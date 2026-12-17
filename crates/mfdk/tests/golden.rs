@@ -65,6 +65,8 @@ pub enum Quirk {
     Watches,
     /// Clears the denormal mode in `reduce`.
     ReduceClears,
+    /// Panics in `reduce`.
+    ReducePanics,
     /// Clears the denormal mode in `derive`.
     DeriveClears,
     /// Takes no output grain and returns this outcome.
@@ -140,6 +142,7 @@ macro_rules! function {
                 match $quirk {
                     Quirk::Watches => seen(Seen::State(s as *const St as usize)),
                     Quirk::ReduceClears => mfdk_rt::fpenv::clear(),
+                    Quirk::ReducePanics => panic!("reduce faults on every command"),
                     _ => {}
                 }
                 Ok(())
@@ -188,6 +191,7 @@ function!(CountsUnbounded, Quirk::CountsUnbounded);
 function!(Watches, Quirk::Watches);
 function!(ReduceClears, Quirk::ReduceClears);
 function!(DeriveClears, Quirk::DeriveClears);
+function!(ReducePanics, Quirk::ReducePanics);
 function!(Invalid, Quirk::Skips(Outcome::Invalid));
 function!(Valid, Quirk::Skips(Outcome::Write));
 function!(Audible, Quirk::Audio);
@@ -331,6 +335,26 @@ fn a_process_that_clears_the_denormal_mode_fails_the_read_back() {
     assert_eq!(
         err,
         Error::Determinism("the denormal mode does not hold after process".into())
+    );
+}
+
+// A panic in `reduce` is a fault, as on a replica, not a crash of golden
+// mode: it writes no row and names the command, and so does a test run.
+#[test]
+fn a_panic_in_reduce_is_a_fault_naming_its_command() {
+    let err = row!(ReducePanics, SCENARIO).unwrap_err();
+    assert_eq!(
+        err,
+        Error::Scenario("reduce faulted on the command at 15".into())
+    );
+    let mut h = Harness::<ReducePanics>::new();
+    h.command_at(3, Cmd::Set { add: 2 });
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.run(0..5)));
+    let run = run.unwrap_err();
+    let message = run.downcast_ref::<String>().unwrap();
+    assert_eq!(
+        message,
+        "the harness cannot run: reduce faulted on the command at 3"
     );
 }
 

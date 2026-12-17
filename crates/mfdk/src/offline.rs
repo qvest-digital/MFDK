@@ -98,6 +98,9 @@ pub enum Error {
     AfterRange(u64),
     /// A state type outside the vocabulary's rules.
     Codec(String),
+    /// `reduce` panicked on the command at this index: a fault, which a
+    /// replica does not apply.
+    Fault(u64),
     /// The thread's denormal mode did not read back set, on a thread
     /// before its first call into the function or after a call: the
     /// content would not run as on a replica.
@@ -118,6 +121,7 @@ impl std::fmt::Display for Error {
                 write!(f, "a command at {at}, at or after the range's end")
             }
             Error::Codec(e) => write!(f, "the state does not encode: {e}"),
+            Error::Fault(at) => write!(f, "reduce faulted on the command at {at}"),
             Error::FpMode(when) => write!(f, "the denormal mode does not hold {when}"),
         }
     }
@@ -386,9 +390,7 @@ where
             let effect = match apply::<F>(&mut self.state, cmd, &ctx, setup.max_state) {
                 Ok(effect) => effect,
                 Err(Fault::Build(e)) => return Err(Error::Codec(e.to_string())),
-                // A golden run fails on a panic in the function's code, in
-                // `reduce` as in `process`.
-                Err(Fault::Panicked) => panic!("reduce panicked on the command at {at}"),
+                Err(Fault::Panicked) => return Err(Error::Fault(*at)),
             };
             held("after reduce")?;
             hash_state(

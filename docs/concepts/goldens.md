@@ -93,7 +93,10 @@ The later start is what a joiner of a function of state class
 run.
 
 A run that differs, or a denormal mode that does not hold, fails with
-exit 1. A debug build writes no row and exits 0 with `skip profile`.
+exit 1. A panic in `reduce` is a fault, as on a replica: the run writes
+no row and exits 2, naming the command's index (`reduce faulted on the
+command at <index>`), and a test's harness run fails with the same line.
+A debug build writes no row and exits 0 with `skip profile`.
 
 | id | fails when |
 |---|---|
