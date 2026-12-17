@@ -2,33 +2,49 @@
 //! at its commit, in log order.
 //!
 //! The decisions read only the log, so every replica takes the same ones:
-//! the highest stamping floor P recorded, the dedup table, the enabled
-//! command digests and the scheduled commands. Nothing here reads a clock
-//! or an apply deadline.
+//! the highest stamping floor P and estimate E recorded, the dedup table,
+//! the enabled command digests and the pending set. Nothing here reads a
+//! clock or an apply deadline.
 //!
 //! ```text
-//! committed entry -> raise P -> retire dedup records -> per command:
+//! committed entry -> raise P and E -> retire dedup records and the
+//!                    pending commands E passed -> per command:
 //!     digest enabled?  no -> internal error (the receiving replica checked)
 //!     key seen?        same payload -> duplicate, other payload -> refused
-//!     ahead of P?      scheduled set full -> refused, else scheduled
-//!     admitted
+//!     pending set full?                 yes -> refused
+//!     admitted, pending until E passes its apply point
 //! ```
+//!
+//! The caps bound the MFDK's part of the state, encoded with keys: 384
+//! KiB of dedup records and 256 KiB of pending commands. A replica's
+//! timeline also holds the commands E passed until its own engine takes
+//! them out. While the engine lags E by at most one lead, those are at
+//! most one more pending set, since every command admitted since then
+//! applies at least a lead later. 384 + 2 x 256 KiB leaves 128 KiB of
+//! [`MFDK_STATE_MAX`](crate::store::MFDK_STATE_MAX) for the enabled set,
+//! the counters and framing. Each further lead of lag allows one more
+//! set; past the store bound the store refuses the write with
+//! `store_full`, the replica exits 70 and rejoins fresh.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Error;
-use crate::entry::{Body, CommandDigest, CommandId, Entry};
+use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope, size};
+use crate::timeline::Slot;
 
 /// How long, in stamping-floor time, a dedup record is kept.
 pub const RETENTION: u64 = 15 * 60 * 1_000_000_000;
 
-/// The most dedup records kept; past it the oldest go first.
-pub const KEYS: usize = 100_000;
+/// The most bytes the dedup records encode to, keys included; past it
+/// the oldest go first.
+pub const KEY_BYTES: u64 = 384 << 10;
 
-/// The most commands scheduled ahead of the stamping floor.
-pub const SCHEDULED: usize = 4096;
+/// The most bytes the pending commands, admitted and not yet passed by
+/// E, add to the state: each envelope with its slot in the timeline, and
+/// its slot and size here.
+pub const PENDING_BYTES: u64 = 256 << 10;
 
 /// How much younger than [`RETENTION`] a keyed command's receipt must be
 /// when the leader orders it: the time an envelope may take from its
@@ -53,21 +69,53 @@ struct Record {
     id: CommandId,
     payload: [u8; 32],
     floor: u64,
-    seq: u64,
+}
+
+/// The dedup records by sequence number, oldest first, and each one's
+/// sequence number by its key. Only the records are encoded, so a
+/// snapshot holds each key once; decoding rebuilds the index.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(transparent)]
+struct Dedup {
+    records: BTreeMap<u64, (Key, Record)>,
+    #[serde(skip)]
+    keys: BTreeMap<Key, u64>,
+}
+
+impl<'de> Deserialize<'de> for Dedup {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let records = BTreeMap::<u64, (Key, Record)>::deserialize(d)?;
+        let keys = records.iter().map(|(s, (k, _))| (k.clone(), *s)).collect();
+        Ok(Dedup { records, keys })
+    }
+}
+
+/// The bytes a record adds to the state.
+fn record_size(seq: u64, key: &Key, record: &Record) -> u64 {
+    size(&(seq, (key, record))) as u64
+}
+
+/// The bytes a pending command at `slot` adds to the state, with
+/// `timeline`, the bytes of its slot and envelope in the timeline.
+fn pending_size(slot: &Slot, timeline: u64) -> u64 {
+    timeline + size(&(slot, timeline)) as u64
 }
 
 /// The admission layer's state. It is part of every snapshot.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Admission {
     floor: u64,
-    records: BTreeMap<Key, Record>,
-    /// The records' keys, oldest first.
-    order: BTreeMap<u64, Key>,
+    /// The highest estimate E any committed entry recorded.
+    e: u64,
+    dedup: Dedup,
     seq: u64,
+    record_bytes: u64,
     enabled: BTreeMap<String, CommandDigest>,
-    /// (apply point, log index, position) of each command admitted ahead
-    /// of the highest floor.
-    scheduled: BTreeSet<(u64, u64, u32)>,
+    /// Each pending command, by slot, with the bytes of its slot and
+    /// envelope in the timeline.
+    pending: BTreeMap<Slot, u64>,
+    /// The bytes the pending commands add to the state.
+    pending_bytes: u64,
 }
 
 impl Admission {
@@ -88,10 +136,26 @@ impl Admission {
         self.enabled.get(name) == Some(digest)
     }
 
-    /// The commands scheduled ahead of the highest floor, in apply-point
-    /// order, as (apply point, log index, position in entry).
-    pub fn scheduled(&self) -> impl Iterator<Item = &(u64, u64, u32)> {
-        self.scheduled.iter()
+    /// The pending commands in apply order. A command is pending from its
+    /// admission until the highest E recorded passes its apply point: by
+    /// then, as far as E estimates it, the engine that reported E has
+    /// applied it.
+    pub fn pending(&self) -> impl Iterator<Item = &Slot> {
+        self.pending.keys()
+    }
+
+    /// Whether `envelope` at `slot` fits the pending set once an entry
+    /// carrying E `e` releases the commands E passes; one that does not
+    /// is refused `schedule_full`. The leader asks with the E of the
+    /// entry it is building, so a full set drains as E advances.
+    pub fn has_room(&self, e: u64, slot: &Slot, envelope: &Envelope) -> bool {
+        let passed: u64 = self
+            .pending
+            .range(..(e, 0, 0))
+            .map(|(at, timeline)| pending_size(at, *timeline))
+            .sum();
+        let added = pending_size(slot, size(&(slot, envelope)) as u64);
+        self.pending_bytes - passed + added <= PENDING_BYTES
     }
 
     /// The first enabled digest `known`, the digests of this build, lacks:
@@ -114,9 +178,13 @@ impl Admission {
         entry: &Entry,
     ) -> Result<Vec<(CommandId, Admitted)>, Error> {
         self.floor = self.floor.max(entry.floor_ns);
+        self.e = self.e.max(entry.e_ns);
         self.retire();
-        let floor = self.floor;
-        self.scheduled = self.scheduled.split_off(&(floor.saturating_add(1), 0, 0));
+        let pending = self.pending.split_off(&(self.e, 0, 0));
+        let passed = std::mem::replace(&mut self.pending, pending);
+        for (slot, timeline) in passed {
+            self.pending_bytes -= pending_size(&slot, timeline);
+        }
 
         let commands = match &entry.body {
             Body::EnableCommands(digests) => {
@@ -148,7 +216,7 @@ impl Admission {
                 .as_ref()
                 .map(|i| ((i.iss.clone(), i.sub.clone(), i.key.clone()), i.payload));
             if let Some((key, payload)) = &key
-                && let Some(r) = self.records.get(key)
+                && let Some((_, r)) = self.dedup.keys.get(key).map(|s| &self.dedup.records[s])
             {
                 let seen = if r.payload == *payload {
                     Admitted::Duplicate(r.id)
@@ -158,13 +226,15 @@ impl Admission {
                 out.push((envelope.id, seen));
                 continue;
             }
-            if stamp.apply_at > floor {
-                if self.scheduled.len() >= SCHEDULED {
+            let slot = (stamp.apply_at, index, position as u32);
+            if stamp.apply_at >= self.e {
+                if !self.has_room(self.e, &slot, envelope) {
                     out.push((envelope.id, Admitted::Refused("schedule_full")));
                     continue;
                 }
-                self.scheduled
-                    .insert((stamp.apply_at, index, position as u32));
+                let timeline = size(&(slot, envelope)) as u64;
+                self.pending.insert(slot, timeline);
+                self.pending_bytes += pending_size(&slot, timeline);
             }
             if let Some((key, payload)) = key {
                 self.record(key, envelope.id, payload);
@@ -180,24 +250,26 @@ impl Admission {
             id,
             payload,
             floor: self.floor,
-            seq: self.seq,
         };
-        self.order.insert(self.seq, key.clone());
-        self.records.insert(key, record);
+        self.record_bytes += record_size(self.seq, &key, &record);
+        self.dedup.keys.insert(key.clone(), self.seq);
+        self.dedup.records.insert(self.seq, (key, record));
         self.retire();
     }
 
     /// Drops the records whose entry's floor lies more than
-    /// [`RETENTION`] below the highest, and the oldest past [`KEYS`].
+    /// [`RETENTION`] below the highest, and the oldest past
+    /// [`KEY_BYTES`].
     fn retire(&mut self) {
         let limit = self.floor.saturating_sub(RETENTION);
-        while let Some(entry) = self.order.first_entry() {
-            let old = self.records[entry.get()].floor < limit;
-            if !old && self.records.len() <= KEYS {
+        while let Some((_, (_, oldest))) = self.dedup.records.first_key_value() {
+            let old = oldest.floor < limit;
+            if !old && self.record_bytes <= KEY_BYTES {
                 return;
             }
-            let key = entry.remove();
-            self.records.remove(&key);
+            let (seq, (key, r)) = self.dedup.records.pop_first().expect("a first record");
+            self.dedup.keys.remove(&key);
+            self.record_bytes -= record_size(seq, &key, &r);
         }
     }
 }
@@ -295,12 +367,19 @@ mod tests {
         }
     }
 
-    fn commands(floor: u64, cs: Vec<(Envelope, u64)>) -> Entry {
+    /// The lead between E and the floor P.
+    const LEAD: u64 = 40_000_000;
+
+    fn stamped(e_ns: u64, floor: u64, cs: Vec<(Envelope, u64)>) -> Entry {
         Entry {
-            e_ns: floor,
+            e_ns,
             floor_ns: floor,
             body: Body::Commands(cs.into_iter().map(|(e, a)| (e, stamp(a))).collect()),
         }
+    }
+
+    fn commands(floor: u64, cs: Vec<(Envelope, u64)>) -> Entry {
+        stamped(floor.saturating_sub(LEAD), floor, cs)
     }
 
     fn enabled() -> Admission {
@@ -360,60 +439,161 @@ mod tests {
         assert_eq!(a.admit(5, &again).unwrap()[0].1, Admitted::Yes);
     }
 
+    // An immediate command stamped at the floor is pending as much as one
+    // scheduled ahead of it, until E passes its apply point.
+    // The smallest commands fill the bytes before 4096 of them are pending.
     #[test]
-    fn past_the_key_cap_the_oldest_record_goes_first() {
+    fn a_command_is_pending_until_e_passes_it() {
         let mut a = enabled();
-        for i in 0..=KEYS {
-            let key = format!("k{i}");
-            a.admit(
-                2 + i as u64,
-                &commands(S, vec![(envelope(1, Some(&key), 0), S)]),
-            )
-            .unwrap();
+        let ahead: Vec<_> = (0..4096)
+            .map(|i| (envelope(1, None, 0), 100 * S + i))
+            .collect();
+        let outcomes = a.admit(2, &commands(S, ahead)).unwrap();
+        let admitted = outcomes.iter().filter(|(_, o)| *o == Admitted::Yes).count();
+        assert!(admitted < 4096);
+        // Each probe is larger than any pending command.
+        let probe = |id| {
+            let mut e = envelope(id, None, 0);
+            e.args = vec![0; 16];
+            e
+        };
+        let one_more = commands(S, vec![(probe(2), 50 * S), (probe(3), S)]);
+        let full = Admitted::Refused("schedule_full");
+        assert_eq!(
+            a.admit(3, &one_more).unwrap(),
+            [(CommandId([2; 16]), full), (CommandId([3; 16]), full)]
+        );
+        // The floor passing them frees nothing; E passing some of them does.
+        let floor = stamped(S, 200 * S, vec![(probe(4), 200 * S)]);
+        assert_eq!(a.admit(4, &floor).unwrap()[0].1, full);
+        let e = stamped(100 * S + 10, 200 * S, vec![(probe(5), 200 * S)]);
+        assert_eq!(a.admit(5, &e).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.pending().count(), admitted - 10 + 1);
+    }
+
+    #[test]
+    fn the_pending_set_holds_256_kib_with_its_slots() {
+        let mut a = enabled();
+        let big = |id| {
+            let mut e = envelope(id, None, 0);
+            e.args = vec![0; 60 << 10];
+            (e, 100 * S)
+        };
+        for i in 0..4 {
+            assert_eq!(
+                a.admit(2 + i, &commands(S, vec![big(1)])).unwrap()[0].1,
+                Admitted::Yes
+            );
         }
-        assert_eq!(a.records.len(), KEYS);
-        let oldest = commands(S, vec![(envelope(9, Some("k0"), 0), S)]);
-        assert_eq!(a.admit(0, &oldest).unwrap()[0].1, Admitted::Yes);
-        let kept = commands(S, vec![(envelope(9, Some("k2"), 0), S)]);
+        let fifth = a.admit(6, &commands(S, vec![big(2)])).unwrap();
+        assert_eq!(fifth[0].1, Admitted::Refused("schedule_full"));
+        let small = envelope(3, None, 0);
+        assert!(
+            a.has_room(a.e, &(S, 10, 0), &small),
+            "a small one still fits"
+        );
+        assert!(a.pending_bytes <= PENDING_BYTES);
+    }
+
+    // Immediates fill the set; the leader's check before ordering counts
+    // the release its own entry's E causes, so later requests are ordered
+    // and admitted as E advances. Counted at the recorded E alone, every
+    // request would be refused and no entry would raise E.
+    #[test]
+    fn a_set_full_of_immediates_drains_as_e_advances() {
+        let mut a = enabled();
+        let sized = |id, bytes| {
+            let mut e = envelope(id, None, 0);
+            e.args = vec![0; bytes];
+            e
+        };
+        let floor = 10 * S;
+        let burst: Vec<_> = (0..300).map(|i| (sized(1, 1 << 10), floor + i)).collect();
+        let outcomes = a.admit(2, &commands(floor, burst)).unwrap();
+        let admitted = outcomes.iter().filter(|(_, o)| *o == Admitted::Yes).count();
+        assert!(admitted < 300, "the burst fills the set");
+        let next = sized(2, 2 << 10);
+        let (index, later) = (3, floor + 2 * LEAD);
+        let slot = (later, index, 0);
+        assert!(!a.has_room(a.e, &slot, &next), "full at the recorded E");
+        assert!(!a.has_room(floor, &slot, &next), "E has passed none yet");
+        let e = floor + 10;
+        assert!(a.has_room(e, &slot, &next));
+        let entry = stamped(e, later - LEAD, vec![(next, later)]);
+        assert_eq!(a.admit(index, &entry).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.pending().count(), admitted - 10 + 1);
+    }
+
+    // The bytes counted are the bytes encoded: the pending commands' in
+    // the timeline and here, slots included, and the dedup records', each
+    // map's length prefix aside.
+    #[test]
+    fn the_counted_bytes_are_the_encoded_bytes() {
+        let mut a = enabled();
+        let mut timeline = BTreeMap::new();
+        for i in 0..200u64 {
+            let mut e = envelope(i as u8, Some(&format!("k{i}")), 0);
+            e.args = vec![0; i as usize];
+            let apply_at = 1_000 * S + i * i * 1_000_003;
+            let index = 2 + i * 1_000;
+            let entry = commands(S + i * S, vec![(e.clone(), apply_at)]);
+            assert_eq!(a.admit(index, &entry).unwrap()[0].1, Admitted::Yes);
+            timeline.insert((apply_at, index, 0u32), e);
+        }
+        let encoded = |bytes: Vec<u8>| bytes.len() as u64;
+        let prefix = size(&timeline.len()) as u64;
+        assert_eq!(
+            a.pending_bytes + 2 * prefix,
+            encoded(postcard::to_stdvec(&timeline).unwrap())
+                + encoded(postcard::to_stdvec(&a.pending).unwrap())
+        );
+        assert_eq!(
+            a.record_bytes + size(&a.dedup.records.len()) as u64,
+            encoded(postcard::to_stdvec(&a.dedup).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_decoded_admission_knows_its_keys() {
+        let mut a = enabled();
+        let first = commands(10 * S, vec![(envelope(1, Some("k"), 7), 11 * S)]);
+        a.admit(2, &first).unwrap();
+        let mut b: Admission = postcard::from_bytes(&postcard::to_stdvec(&a).unwrap()).unwrap();
+        assert_eq!(b, a);
+        let resend = commands(12 * S, vec![(envelope(2, Some("k"), 7), 13 * S)]);
         assert!(matches!(
-            a.admit(0, &kept).unwrap()[0].1,
+            b.admit(3, &resend).unwrap()[0].1,
             Admitted::Duplicate(_)
         ));
     }
 
     #[test]
-    fn the_scheduled_set_holds_4096_ahead_of_the_floor() {
+    fn dedup_retires_the_oldest_records_past_384_kib() {
         let mut a = enabled();
-        let ahead: Vec<_> = (0..SCHEDULED as u64)
-            .map(|i| (envelope(1, None, 0), 100 * S + i))
-            .collect();
-        a.admit(2, &commands(S, ahead)).unwrap();
-        let one_more = commands(
-            S,
-            vec![(envelope(2, None, 0), 50 * S), (envelope(3, None, 0), S)],
-        );
-        // One more ahead is refused; one at the floor is not scheduled.
-        assert_eq!(
-            a.admit(3, &one_more).unwrap(),
-            [
-                (CommandId([2; 16]), Admitted::Refused("schedule_full")),
-                (CommandId([3; 16]), Admitted::Yes)
-            ]
-        );
-        // Once the floor passes some of them, room comes back.
-        let later = commands(100 * S + 9, vec![(envelope(4, None, 0), 200 * S)]);
-        assert_eq!(a.admit(4, &later).unwrap()[0].1, Admitted::Yes);
-        assert_eq!(a.scheduled().count(), SCHEDULED - 10 + 1);
+        let key = |i: usize| format!("{i:01000}");
+        // Applied at once: E is past them, so none is pending.
+        for i in 0..600 {
+            let one = stamped(2 * S, S, vec![(envelope(1, Some(&key(i)), 0), S)]);
+            a.admit(2, &one).unwrap();
+        }
+        assert!(a.record_bytes <= KEY_BYTES);
+        let oldest = stamped(2 * S, S, vec![(envelope(9, Some(&key(0)), 0), S)]);
+        assert_eq!(a.admit(3, &oldest).unwrap()[0].1, Admitted::Yes);
+        let newest = stamped(2 * S, S, vec![(envelope(9, Some(&key(599)), 0), S)]);
+        assert!(matches!(
+            a.admit(4, &newest).unwrap()[0].1,
+            Admitted::Duplicate(_)
+        ));
     }
 
     #[test]
-    fn the_scheduled_set_is_in_apply_point_then_log_order() {
+    fn the_pending_set_is_in_apply_point_then_log_order() {
         let mut a = enabled();
         let e = |i| envelope(i, None, 0);
         a.admit(2, &commands(S, vec![(e(1), 9 * S), (e(2), 5 * S)]))
             .unwrap();
         a.admit(3, &commands(S, vec![(e(3), 5 * S)])).unwrap();
-        let order: Vec<_> = a.scheduled().copied().collect();
+        let order: Vec<_> = a.pending().copied().collect();
         assert_eq!(order, [(5 * S, 2, 1), (5 * S, 3, 0), (9 * S, 2, 0)]);
     }
 

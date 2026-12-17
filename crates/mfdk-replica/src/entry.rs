@@ -144,7 +144,7 @@ pub struct TooLarge {
     pub max: usize,
 }
 
-fn size<T: Serialize>(value: &T) -> usize {
+pub(crate) fn size<T: Serialize>(value: &T) -> usize {
     postcard::serialize_with_flavor::<_, _, usize>(value, postcard::ser_flavors::Size::default())
         .expect("every log type encodes")
 }

@@ -44,7 +44,8 @@ const SNAPSHOT_FILE: &str = "snapshot";
 /// state as the state codec encodes it.
 pub const DEFAULT_MAX_STATE: u64 = 1 << 20;
 
-/// The bound on the MFDK's own part of a snapshot.
+/// The bound on the MFDK's own part of a snapshot. The admission caps
+/// hold it ([`crate::admission`]).
 pub const MFDK_STATE_MAX: u64 = 1 << 20;
 
 /// The log's share of the store bound: the retained entries, the log

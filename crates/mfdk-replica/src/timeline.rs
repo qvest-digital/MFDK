@@ -243,6 +243,95 @@ mod tests {
         assert_eq!(err.exit_code(), 78);
     }
 
+    fn entry(e_ns: u64, floor_ns: u64, commands: Vec<(Envelope, Stamp)>) -> Vec<u8> {
+        let entry = Entry {
+            e_ns,
+            floor_ns,
+            body: Body::Commands(commands),
+        };
+        entry.encode().unwrap()
+    }
+
+    /// Applies entries of 256 commands of `args` bytes, carrying `e` and
+    /// `floor`, the i-th at `apply(i)`, until one is refused, and returns
+    /// how many were admitted.
+    fn fill(
+        c: &mut Commands,
+        index: &mut std::ops::RangeFrom<u64>,
+        (e, floor): (u64, u64),
+        args: usize,
+        apply: impl Fn(u64) -> u64,
+    ) -> usize {
+        let mut admitted = 0;
+        loop {
+            let batch = (0..256)
+                .map(|i| {
+                    let (mut e, stamp) = command(2, None, apply(i));
+                    e.args = vec![0; args];
+                    (e, stamp)
+                })
+                .collect();
+            let batch = entry(e, floor, batch);
+            c.apply(at(index.next().unwrap()), Some(&batch)).unwrap();
+            for (_, _, outcome) in c.take_outcomes() {
+                if outcome != Admitted::Yes {
+                    return admitted;
+                }
+                admitted += 1;
+            }
+        }
+    }
+
+    // The caps bound the MFDK's part while the replica's engine lags E by
+    // up to one lead. A full dedup set, a full pending set E has passed
+    // but the engine has not taken out, and a full pending set at the
+    // floor and an hour ahead encode to at most 1 MiB for every envelope
+    // size. The smallest envelopes fill the most slots; larger ones the
+    // most bytes.
+    #[test]
+    fn a_snapshot_a_lead_behind_with_both_caps_full_fits_the_mfdk_state_bound() {
+        use crate::admission::{KEY_BYTES, PENDING_BYTES};
+        let lead = 40_000_000;
+        let mut largest = 0;
+        for args in (0..=256).step_by(8) {
+            let mut c = enabled();
+            let mut index = 2..;
+            // Keyed commands E passed: dedup records, taken out at once.
+            for i in 0..600 {
+                let key = format!("{i:0900}");
+                let one = entry(2 * S, 2 * S, vec![command(1, Some(&key), S)]);
+                c.apply(at(index.next().unwrap()), Some(&one)).unwrap();
+            }
+            assert_eq!(c.due(S).len(), 600);
+            c.take_outcomes();
+            // A full set at the floor, then entries whose E passes it:
+            // admission counts it no more, the engine has yet to take it.
+            let floor = 2 * S + lead;
+            let passed = fill(&mut c, &mut index, (2 * S, floor), args, |_| floor);
+            let e = floor + 1;
+            let ahead = |i| if i % 2 == 0 { e + lead } else { 3600 * S };
+            let counted = fill(&mut c, &mut index, (e, e + lead), args, ahead);
+            assert!(passed > 0 && counted > 0);
+            assert_eq!(c.pending.len(), passed + counted);
+            let bytes = c.encode().len() as u64;
+            assert!(
+                bytes <= crate::store::MFDK_STATE_MAX,
+                "{bytes} bytes at {args}"
+            );
+            largest = largest.max(bytes);
+        }
+        assert!(
+            largest > KEY_BYTES + 2 * PENDING_BYTES - (16 << 10),
+            "{largest}"
+        );
+        let mut c = enabled();
+        let far = entry(S, S, vec![command(1, Some("k"), 3600 * S)]);
+        c.apply(at(2), Some(&far)).unwrap();
+        let mut restored = known();
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(restored.encode(), c.encode());
+    }
+
     #[test]
     fn an_entry_another_build_wrote_stops_the_log() {
         let mut c = enabled();

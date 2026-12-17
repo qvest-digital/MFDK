@@ -76,19 +76,45 @@ alike.
 
 | Check | Outcome |
 | --- | --- |
-| The entry's floor is above the highest recorded | the highest floor rises to it |
+| The entry's floor or E is above the highest recorded | the highest rises to it |
 | Digest not enabled | internal error, exit 70: the receiving replica refuses it first |
 | Dedup key seen, same payload | duplicate: answers with the first record |
 | Dedup key seen, other payload | rejected: `idempotency_mismatch` |
-| Apply point ahead of the floor, 4096 already scheduled | rejected: `schedule_full` |
+| Pending commands past 256 KiB with their slots | rejected: `schedule_full` |
 | Otherwise | admitted |
 
-- A dedup record is kept for 15 minutes of floor time, at most 100 000
-  of them, the oldest retiring first. Floor time, not apply points: a
-  command scheduled far ahead retires nothing.
+- A dedup record is kept for 15 minutes of floor time, and the records
+  take at most 384 KiB with their keys, the oldest retiring first. A
+  record is so kept for `min(15 min, 384 KiB / (record bytes x record
+  rate))`. Floor time, not apply points: a command scheduled far ahead
+  retires nothing.
+- A command is pending from its admission until the highest E the log
+  recorded passes its apply point, whether it was stamped at the floor
+  or ahead of it. The leader refuses one that would not fit before it
+  orders it (`Admission::has_room`), counting the commands the E of the
+  entry it builds passes as released, so a full set drains as E
+  advances.
+- A replica's timeline also holds the commands E passed until its own
+  engine takes them out. While the engine lags E by at most one lead,
+  those are at most one more pending set: every command admitted since
+  then applies at least a lead later. The MFDK's part of a snapshot is
+  then within its 1 MiB:
+
+  | Part | Bytes |
+  | --- | --- |
+  | dedup records | 384 KiB |
+  | pending commands | 256 KiB |
+  | commands E passed, not yet taken out | 256 KiB |
+  | enabled set, counters, framing | 128 KiB |
+
+  Each further lead of lag allows one more set. Past the store bound the
+  store refuses the write with `store_full`, the replica exits 70 and
+  rejoins fresh.
 - A keyed command received more than 14 minutes before E is refused
-  with `idempotency_expired` before it is ordered (`admission::too_old`),
-  so no resend commits after the record of its first copy retired.
+  with `idempotency_expired` before it is ordered (`admission::too_old`).
+  An envelope that keeps its first receipt is therefore never ordered
+  more than 14 minutes after it. A client resend after the record
+  retired is a new receipt and is admitted again.
 - A rejection is a fact of the log: every replica records the same one.
 
 ## Enabling commands
