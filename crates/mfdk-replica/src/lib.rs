@@ -13,10 +13,14 @@
 use std::io::Cursor;
 
 pub mod admission;
+pub mod answer;
+pub mod baseline;
 pub mod contact;
+pub mod decide;
 pub mod entry;
 mod error;
 pub mod exchange;
+pub mod leader;
 pub mod net;
 pub mod quorum;
 pub mod report;
@@ -25,6 +29,7 @@ pub mod state;
 pub mod store;
 pub mod timeline;
 pub mod wire;
+pub mod withhold;
 
 pub use error::Error;
 

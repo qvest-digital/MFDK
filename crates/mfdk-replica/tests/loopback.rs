@@ -92,7 +92,10 @@ impl<S: State + Clone> Voter<S> {
         let hello = Hello {
             node: id,
             wire,
-            digests: vec![(format!("command-{id}"), [id as u8; 32])],
+            digests: vec![
+                ("cut".to_string(), [1; 32]),
+                (format!("command-{id}"), [id as u8; 32]),
+            ],
         };
         let (endpoint, refusals) = Endpoint::new(hello, start == Start::Joining);
         let (acceptor, connector) = ca.tls();
@@ -133,17 +136,18 @@ async fn listener() -> TcpListener {
 /// Voters 1, 2 and 3: 1 starts the set alone and promotes the others from
 /// learners, as the bootstrap slot does.
 async fn three(ca: &Ca, dirs: &[TempDir; 3]) -> Vec<Voter> {
-    three_with(ca, dirs, Log::default).await
+    voters_with(ca, dirs, Log::default).await
 }
 
-/// [`three`] over the state `state` makes for each voter.
-async fn three_with<S: State + Clone>(
+/// [`three`] with a voter per directory, over the state `state` makes for
+/// each.
+async fn voters_with<S: State + Clone>(
     ca: &Ca,
-    dirs: &[TempDir; 3],
+    dirs: &[TempDir],
     state: impl Fn() -> S,
 ) -> Vec<Voter<S>> {
     let mut v = Vec::new();
-    for (id, dir) in (1..=3).zip(dirs) {
+    for (id, dir) in (1..).zip(dirs) {
         let start = if id == 1 {
             Start::Member
         } else {
@@ -161,16 +165,14 @@ async fn three_with<S: State + Clone>(
         .state(ServerState::Leader, "1 leads")
         .await
         .unwrap();
-    for i in 1..3 {
+    for i in 1..v.len() {
         v[0].raft
             .add_learner(v[i].id, v[i].node(), true)
             .await
             .unwrap();
     }
-    v[0].raft
-        .change_membership(BTreeSet::from([1, 2, 3]), false)
-        .await
-        .unwrap();
+    let ids: BTreeSet<_> = v.iter().map(|x| x.id).collect();
+    v[0].raft.change_membership(ids, false).await.unwrap();
     v
 }
 
@@ -210,12 +212,12 @@ async fn three_voters_replicate_over_mutual_tls() {
     }
     // Each side learned the other's Hello, digests included.
     assert_eq!(
-        v[1].endpoint.peer(1).unwrap().digests,
-        [("command-1".to_string(), [1; 32])]
+        v[1].endpoint.peer(1).unwrap().digests[1],
+        ("command-1".to_string(), [1; 32])
     );
     assert_eq!(
-        v[0].endpoint.peer(2).unwrap().digests,
-        [("command-2".to_string(), [2; 32])]
+        v[0].endpoint.peer(2).unwrap().digests[1],
+        ("command-2".to_string(), [2; 32])
     );
 }
 
@@ -531,10 +533,33 @@ const MS: u64 = 1_000_000;
 struct Contacts {
     exchanges: Vec<Exchange>,
     links: BTreeMap<(NodeId, NodeId), Link>,
+    /// Each voter's contact address and the peers its exchange dials.
+    addrs: Vec<(String, Vec<(NodeId, String)>)>,
+}
+
+fn exchange<S>(
+    ca: &Ca,
+    voter: &Voter<S>,
+    peers: Vec<(NodeId, String)>,
+    listener: std::net::TcpListener,
+) -> Exchange {
+    let timing = Timing {
+        w: 8 * MS,
+        g: 6 * MS,
+        d: 10 * MS,
+        cap: 80 * MS,
+    };
+    let (acceptor, connector) = ca.tls();
+    let contact = Contact::new(voter.id, Role::Engine, timing);
+    let (raft, endpoint) = (voter.raft.clone(), voter.endpoint.clone());
+    Exchange::start(
+        contact, raft, peers, listener, acceptor, connector, endpoint,
+    )
+    .unwrap()
 }
 
 impl Contacts {
-    async fn start(ca: &Ca, voters: &[Voter], links: bool) -> Contacts {
+    async fn start<S>(ca: &Ca, voters: &[Voter<S>], links: bool) -> Contacts {
         let listeners: Vec<_> = voters
             .iter()
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -553,9 +578,9 @@ impl Contacts {
                 proxies.insert((from.id, to.id), link(contact_addr(to.id)).await);
             }
         }
-        let mut exchanges = vec![];
+        let (mut exchanges, mut dialed) = (vec![], vec![]);
         for (voter, listener) in voters.iter().zip(listeners) {
-            let peers = voters
+            let peers: Vec<_> = voters
                 .iter()
                 .filter(|p| p.id != voter.id)
                 .map(|p| match proxies.get(&(voter.id, p.id)) {
@@ -563,27 +588,25 @@ impl Contacts {
                     None => (p.id, contact_addr(p.id)),
                 })
                 .collect();
-            let timing = Timing {
-                w: 8 * MS,
-                g: 6 * MS,
-                d: 10 * MS,
-                cap: 80 * MS,
-            };
-            let (acceptor, connector) = ca.tls();
-            let contact = Contact::new(voter.id, Role::Engine, timing);
-            let raft = voter.raft.clone();
-            let endpoint = voter.endpoint.clone();
-            exchanges.push(
-                Exchange::start(
-                    contact, raft, peers, listener, acceptor, connector, endpoint,
-                )
-                .unwrap(),
-            );
+            dialed.push((contact_addr(voter.id), peers.clone()));
+            exchanges.push(exchange(ca, voter, peers, listener));
         }
         Contacts {
             exchanges,
             links: proxies,
+            addrs: dialed,
         }
+    }
+
+    /// Replaces `voter`'s exchange with a new core on the same contact
+    /// address, as the voter's restarted process starts one.
+    fn restart<S>(&mut self, ca: &Ca, voter: &Voter<S>) {
+        let i = voter.id as usize - 1;
+        drop(self.exchanges.remove(i));
+        let (addr, peers) = self.addrs[i].clone();
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        self.exchanges
+            .insert(i, exchange(ca, voter, peers, listener));
     }
 
     fn cut(&self, from: NodeId, to: NodeId, cut: bool) {
@@ -678,6 +701,46 @@ async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() 
     contacts.cut(2, 3, false);
     until("3 learns it", || contacts.held(3, entry(101)).is_some()).await;
     assert_eq!(contacts.held(3, entry(101)), Some(Held::Unresolved));
+}
+
+// Each exchange follows its voter's store: a command entry it stores is
+// known from then on, and its commit as the state machine applies it, so
+// every voter holds it in time well before its deadline. Once the tick
+// holding its apply point is decided and every voter reports it committed,
+// it leaves the contact core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_store_feeds_stored_and_committed_entries_to_the_contact_core() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
+    for voter in &v {
+        contacts.of(voter.id).follow(&voter.store);
+    }
+    let tai = mfdk_replica::exchange::tai_now();
+    let all: Vec<_> = v.iter().collect();
+    write(&v[0].raft, &all, &command(1, None, 7, 1, tai, 2_000 * MS)).await;
+    let known = |i| {
+        contacts.of(i).with(|c, _| {
+            let known = c.known().iter().map(|k| (k.apply_ns, k.held, k.stored));
+            known.collect::<Vec<_>>()
+        })
+    };
+    let held = [(tai + 2_000 * MS, Held::InTime, true)];
+    until("every voter holds it in time", || {
+        (1..=3).all(|i| known(i) == held)
+    })
+    .await;
+    // Forgotten only once every voter reports it committed.
+    until("every voter forgets it", || {
+        (1..=3).all(|i| {
+            let now = mfdk_replica::exchange::tai_now();
+            contacts
+                .of(i)
+                .with(|c, _| c.forget_through(tai + 2_000 * MS, now));
+            known(i).is_empty()
+        })
+    })
+    .await;
 }
 
 // Reports keep their period while the log carries a burst of large
@@ -840,7 +903,7 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
     let dirs = [(); 3].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
     let commands = || Shared::new(Commands::new(known.clone()));
-    let mut v = three_with(&ca, &dirs, commands).await;
+    let mut v = voters_with(&ca, &dirs, commands).await;
     let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
     let enable = Entry {
         e_ns: 0,
@@ -889,12 +952,262 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
         let ids: Vec<_> = outcomes.iter().map(|&(_, id, a)| (id, a)).collect();
         assert_eq!(ids, expected, "voter {}", voter.id);
         indices.push(outcomes.iter().map(|o| o.0).collect::<Vec<_>>());
-        let due: Vec<_> = state.due(2 * S).into_iter().map(|(_, e)| e.id).collect();
+        let due: Vec<_> = state
+            .advance(2 * S, |_| false, |_| vec![])
+            .into_iter()
+            .map(|(_, e)| e.id)
+            .collect();
         assert_eq!(due, [CommandId([1; 16]), CommandId([5; 16])]);
-        assert_eq!(state.due(3600 * S + 10).len(), 1, "voter {}", voter.id);
+        assert_eq!(
+            state.advance(3600 * S + 10, |_| false, |_| vec![]).len(),
+            1,
+            "voter {}",
+            voter.id
+        );
     }
     assert_eq!(indices[0], indices[1]);
     for voter in v {
+        voter.stop().await;
+    }
+}
+
+// The leader's turn on three voters: it enables the digest every voter
+// announces in its Hello, then stamps a command at or above the floor it
+// takes from E. Every voter admits the command at that stamp and holds it
+// in time. Once the pending set is full, the next command is refused
+// before it reaches the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
+    use mfdk_replica::entry::{
+        Body, CommandId, Envelope, Late, Principal, Receipt, Request, Requested,
+    };
+    use mfdk_replica::exchange::tai_now;
+    use mfdk_replica::leader::{Leader, Refused, Turn};
+    use mfdk_replica::stamp::Lead;
+    use mfdk_replica::timeline::Commands;
+    use mfdk_time::{Harness, Rate};
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| TempDir::new().unwrap());
+    let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+    let v = voters_with(&ca, &dirs, || Shared::new(Commands::new(known.clone()))).await;
+    let contacts = Contacts::start(&ca, &v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    for voter in &v {
+        contacts.of(voter.id).follow(&voter.store);
+        contacts
+            .of(voter.id)
+            .with(|c, now| c.set_processed(Some(now), None));
+    }
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let own: Vec<_> = known.clone().into_iter().collect();
+    let peers: Vec<_> = [2, 3]
+        .map(|p| v[0].endpoint.peer(p).unwrap().digests)
+        .to_vec();
+    let announced = [&own[..], &peers[0][..], &peers[1][..]];
+    let envelope = |id: u8, args: usize, requested| {
+        let request = Request {
+            key: None,
+            principal: Principal::default(),
+            name: "cut".into(),
+            digest: [1; 32],
+            args: vec![0; args],
+            requested,
+            late: Late::Earliest,
+            expires: None,
+        };
+        let receipt = Receipt {
+            replica: 1,
+            tai: tai_now(),
+        };
+        Envelope::receive(request, CommandId([id; 16]), receipt).unwrap()
+    };
+    let turn = async |leader: &mut Leader| -> Turn {
+        let m = v[0].raft.metrics().borrow().clone();
+        let next = m.last_log_index.unwrap_or(0) + 1;
+        let admission = v[0].log.get().admission().clone();
+        let turn = contacts.of(1).with(|c, now| {
+            leader.turn(
+                &Harness,
+                c,
+                &admission,
+                &announced,
+                m.current_term,
+                next,
+                now,
+            )
+        });
+        for entry in &turn.entries {
+            let body = entry.encode().unwrap();
+            let index = v[0].raft.client_write(body).await.unwrap().log_id.index;
+            leader.written(&Harness, index, entry, tai_now());
+            for voter in &v {
+                voter
+                    .raft
+                    .wait(WAIT)
+                    .applied_index_at_least(Some(index), "applied")
+                    .await
+                    .unwrap();
+            }
+        }
+        turn
+    };
+
+    leader
+        .receive(envelope(1, 0, Requested::Immediate))
+        .unwrap();
+    let first = turn(&mut leader).await;
+    assert_eq!(
+        first.entries[0].body,
+        Body::EnableCommands(vec![("cut".into(), [1; 32])])
+    );
+    let Body::Commands(commands) = &first.entries[1].body else {
+        panic!("{first:?}");
+    };
+    let apply_at = commands[0].1.apply_at;
+    assert!(apply_at >= first.entries[1].floor_ns);
+    for voter in &v {
+        let slots: Vec<_> = voter.log.get().admission().pending().map(|s| s.0).collect();
+        assert_eq!(slots, [apply_at], "voter {}", voter.id);
+    }
+    until("every voter holds it in time", || {
+        (1..=3).all(|i| {
+            contacts.of(i).with(|c, _| {
+                c.known()
+                    .iter()
+                    .any(|k| k.apply_ns == apply_at && k.held == Held::InTime)
+            })
+        })
+    })
+    .await;
+
+    // Far ahead, so E passes none of them while the test runs.
+    let ahead = Requested::Absolute(tai_now() + 60 * 1_000_000_000);
+    for id in 2..6 {
+        leader.receive(envelope(id, 56 << 10, ahead)).unwrap();
+    }
+    let full = turn(&mut leader).await;
+    assert_eq!((full.entries.len(), full.refused.len()), (2, 0), "{full:?}");
+    leader.receive(envelope(6, 56 << 10, ahead)).unwrap();
+    let refused = turn(&mut leader).await;
+    assert!(refused.entries.is_empty());
+    assert_eq!(
+        refused.refused,
+        [(CommandId([6; 16]), Refused::ScheduleFull)]
+    );
+}
+
+// Five voters, so a tail stays uncommitted while two of them store it: 3,
+// 4 and 5 are down when the leader 1 appends a command entry, which 1 and
+// 2 store. 2 restarts past its apply point and processes a tick before
+// the entry commits, then 3 comes back and it commits past its deadline.
+// 2's tick lacked the entry, so 2 holds it unresolved like 1, and the
+// leader restamps the command rather than letting it stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
+    use mfdk_replica::entry::{Body, Entry, Verdict};
+    use mfdk_replica::exchange::tai_now;
+    use mfdk_replica::leader::Leader;
+    use mfdk_replica::stamp::Lead;
+    use mfdk_replica::timeline::Commands;
+    use mfdk_time::{Harness, Rate};
+
+    let ca = Ca::new();
+    let dirs = [(); 5].map(|_| TempDir::new().unwrap());
+    let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+    let commands = || Shared::new(Commands::new(known.clone()));
+    let mut v = voters_with(&ca, &dirs, commands).await;
+    let mut contacts = Contacts::start(&ca, &v[..2], false).await;
+    contacts.of(1).follow(&v[0].store);
+    let enable = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::EnableCommands(vec![("cut".into(), [1; 32])]),
+    };
+    write(
+        &v[0].raft,
+        &v.iter().collect::<Vec<_>>(),
+        &enable.encode().unwrap(),
+    )
+    .await;
+    let addrs: Vec<_> = v.iter().map(|x| x.addr.clone()).collect();
+    for voter in v.drain(2..) {
+        voter.stop().await;
+    }
+
+    let tai = tai_now();
+    let a = tai + 50 * MS;
+    let body = command(1, None, 0, 1, tai, 50 * MS);
+    let index = v[0].raft.metrics().borrow().last_log_index.unwrap() + 1;
+    let appended = tokio::spawn({
+        let (leader, body) = (v[0].raft.clone(), body.clone());
+        async move { leader.client_write(body).await.unwrap().log_id }
+    });
+    v[1].raft
+        .wait(WAIT)
+        .log_index_at_least(Some(index), "2 stores it")
+        .await
+        .unwrap();
+    v.pop().unwrap().stop().await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let restart = async |id: NodeId| {
+        let listener = TcpListener::bind(&addrs[id as usize - 1]).await.unwrap();
+        let dir = dirs[id as usize - 1].path();
+        Voter::start_with(&ca, id, dir, WIRE, Start::Member, listener, commands()).await
+    };
+    let two = restart(2).await;
+    contacts.restart(&ca, &two);
+    contacts.of(2).follow(&two.store);
+    for id in [1, 2] {
+        contacts.of(id).with(|c, now| {
+            assert!(now > a);
+            c.set_processed(Some(now), None);
+        });
+    }
+    let term = v[0].raft.metrics().borrow().current_term;
+    let e = LogId::new(CommittedLeaderId::new(term, 1), index);
+    assert_eq!(contacts.held(2, e), Some(Held::Awaited));
+
+    let three = restart(3).await;
+    assert_eq!(appended.await.unwrap(), e);
+    until("2 knows its commit", || {
+        contacts.held(2, e).is_some_and(|h| h != Held::Awaited)
+    })
+    .await;
+    assert_eq!(contacts.held(2, e), Some(Held::Unresolved));
+    let seen = tai_now();
+    until("1 hears it from 2", || {
+        contacts
+            .of(1)
+            .with(|c, _| c.heard(2).is_some_and(|(at, _)| at > seen))
+    })
+    .await;
+
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let log = [(index, Entry::decode(&body).unwrap())];
+    let decided = {
+        let state = v[0].log.get();
+        contacts
+            .of(1)
+            .with(|c, now| leader.decide(&Harness, c, &state, &log, |_| vec![], term, now))
+    };
+    let [decision] = &decided[..] else {
+        panic!("{decided:?}");
+    };
+    let Body::Decide {
+        index: of,
+        verdicts,
+    } = &decision.body
+    else {
+        panic!("{decision:?}");
+    };
+    assert_eq!(*of, index);
+    assert!(
+        matches!(verdicts[..], [Verdict::Restamp { .. }]),
+        "{verdicts:?}"
+    );
+    drop(contacts);
+    for voter in v.into_iter().chain([two, three]) {
         voter.stop().await;
     }
 }

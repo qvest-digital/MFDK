@@ -19,8 +19,15 @@ pub const SLACK: usize = 64;
 /// The most voters a report relays: every member of a joint configuration
 /// but the sender.
 pub const HEARD: usize = 2 * MEMBERS - 1;
-/// The largest frame of a report, length included.
-pub const MAX_REPORT: usize = 8 << 10;
+/// The most status runs one report carries. Each output gets one run in
+/// turn, newest first, so a slow output's status is carried beside a fast
+/// one's.
+pub const RUNS: usize = 16;
+/// The most entries one report names unresolved.
+pub const UNRESOLVED: usize = 64;
+/// The largest frame of a report, length included. A report with every
+/// field at capacity takes about 9.3 KiB, more than 8 KiB.
+pub const MAX_REPORT: usize = 12 << 10;
 
 /// Voter ids, as many as a joint configuration holds.
 pub type Ids = Vec<NodeId, { 2 * MEMBERS }>;
@@ -56,6 +63,36 @@ pub struct Report {
     /// The `own` of each other voter the sender heard directly: one relay
     /// hop.
     pub heard: Vec<Heard, HEARD>,
+    /// The sender's status of its recent ticks, per output, in runs.
+    pub status: Vec<Run, RUNS>,
+    /// The log indices of the entries the sender holds unresolved, lowest
+    /// apply point first.
+    pub unresolved: Vec<u64, UNRESOLVED>,
+}
+
+/// Where a tick of an output stands on one replica.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Passed the fence, degraded, waiting for evidence to commit through.
+    Held,
+    Committed,
+    Withheld,
+}
+
+/// Consecutive ticks of one output with one status.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub output: u16,
+    /// The first tick index, and the one after the last.
+    pub from: u64,
+    pub to: u64,
+    pub kind: Kind,
+    /// What degraded the ticks; 0 when nothing did.
+    pub digest: u64,
+    /// The replica's rank for the ticks; 0 ranks first.
+    pub rank: u8,
+    /// The voters whose silence a commit through counted.
+    pub silence: Ids,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +149,9 @@ pub struct Own {
     pub processed: Option<u64>,
     /// This engine's p99.99 time to prepare a warm entry, in ns.
     pub build_ns: Option<u64>,
+    /// The start of the first tick from which this engine is withdrawn:
+    /// it commits only through on evidence.
+    pub withdrawn: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +198,7 @@ pub(crate) fn full() -> Report {
         required_w: Some(u64::MAX),
         processed: Some(u64::MAX),
         build_ns: Some(u64::MAX),
+        withdrawn: Some(u64::MAX),
     };
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {
@@ -198,6 +239,22 @@ pub(crate) fn full() -> Report {
             })
             .unwrap();
     }
+    for i in 0..RUNS as u64 {
+        r.status
+            .push(Run {
+                output: u16::MAX,
+                from: u64::MAX - i,
+                to: u64::MAX,
+                kind: Kind::Withheld,
+                digest: u64::MAX,
+                rank: u8::MAX,
+                silence: Vec::from_slice(&[u64::MAX; 2 * MEMBERS]).unwrap(),
+            })
+            .unwrap();
+    }
+    for _ in 0..UNRESOLVED {
+        r.unresolved.push(u64::MAX).unwrap();
+    }
     for i in 0..HEARD as u64 {
         r.heard
             .push(Heard {
@@ -219,7 +276,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, &mut buf).unwrap();
-        assert!(len <= MAX_REPORT);
+        assert!(len > 8 << 10 && len <= MAX_REPORT, "{len}");
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

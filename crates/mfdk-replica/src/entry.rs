@@ -254,6 +254,50 @@ pub enum Body {
     /// Commands client requests are admitted under from this entry on,
     /// by name, sorted.
     EnableCommands(Vec<(String, CommandDigest)>),
+    /// The leader's decision on each command of the entry at log index
+    /// `index`, which an engine voter held unresolved, by position.
+    Decide { index: u64, verdicts: Vec<Verdict> },
+    /// The engine replicas' rank order from `apply_ns` on, best first.
+    Baseline { order: Vec<NodeId>, apply_ns: u64 },
+}
+
+/// What becomes of a command an engine voter held unresolved.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It applies at its apply point on every replica.
+    Stands,
+    /// It applies at `apply_ns` instead; restamped for lateness `count`
+    /// times so far.
+    Restamp { apply_ns: u64, count: u8 },
+    /// It never applies.
+    Void(Void),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Void {
+    /// `command_late`: it asked to be refused when late, or was restamped
+    /// as often as allowed.
+    Late,
+    /// `superseded`: a later command sets a key overlapping one it sets.
+    Superseded,
+}
+
+impl Body {
+    /// The earliest apply point the body carries, if any.
+    pub fn apply_min(&self) -> Option<u64> {
+        match self {
+            Body::Commands(commands) => commands.iter().map(|(_, s)| s.apply_at).min(),
+            Body::EnableCommands(_) => None,
+            Body::Decide { verdicts, .. } => verdicts
+                .iter()
+                .filter_map(|v| match v {
+                    Verdict::Restamp { apply_ns, .. } => Some(*apply_ns),
+                    _ => None,
+                })
+                .min(),
+            Body::Baseline { apply_ns, .. } => Some(*apply_ns),
+        }
+    }
 }
 
 impl Entry {
@@ -309,6 +353,11 @@ impl Batch {
         self.bytes += bytes;
         self.commands.push(item);
         Ok(())
+    }
+
+    /// Whether `envelope` with `stamp` fits beside the commands taken.
+    pub fn fits(&self, envelope: &Envelope, stamp: &Stamp) -> bool {
+        self.bytes + size(&(envelope, stamp)) <= MAX_ENTRY
     }
 
     pub fn is_empty(&self) -> bool {

@@ -1,6 +1,8 @@
 //! What `apply` records for a reducer's result.
 
-use mfdk::{ApplyCtx, Component, Data, Describe, Effect, Function, Out, Reject, apply};
+use mfdk::{
+    ApplyCtx, Component, Data, Describe, Effect, EntryPoints, Function, Out, Reject, apply,
+};
 use mfdk_time::Harness;
 
 const OUT: Out<Data> = Out::new("out");
@@ -61,6 +63,19 @@ impl Component for Fixture {
     }
 
     fn derive(_: &St, _: &Config) {}
+}
+
+// What `#[mfdk::function]` emits, written out: this fixture has no
+// descriptor for the macro's descriptor test to read. The timecode
+// example applies its commands through the emitted impl.
+impl EntryPoints for Fixture {
+    fn run_reduce(s: &mut St, cmd: &Cmd, ctx: &ApplyCtx<'_, Config>) -> Result<(), Reject> {
+        Fixture::reduce(s, cmd, ctx)
+    }
+
+    fn run_derive(s: &St, cfg: &Config) {
+        Fixture::derive(s, cfg)
+    }
 }
 
 const AT: u64 = 1_000;

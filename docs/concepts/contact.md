@@ -27,8 +27,14 @@ The contact thread wakes at each multiple of p on the TAI clock. It folds
 the newest report from each peer, builds and encodes one report per
 addressee, and runs the quorum gate. A newer report replaces one not yet
 sent or folded. The thread does not allocate while the core stays within
-its capacities: a configuration that fits a report, 16 timings and 4160
-known entries. Only `forget_through` drops entries held in time.
+its capacities: a configuration that fits a report, 16 timings, 256 tick
+statuses and 4160 known entries. Only `forget_through` drops entries
+held in time, once every counted voter reports a commit index at or
+above them. A voter restarted on its store lists the entries above its
+snapshot again, though some may be uncommitted. One applying before the
+restart stays awaited until its commit is known, degrading every tick
+meanwhile; it then counts as held in time if the voter processed no tick
+since the restart, and as unresolved otherwise.
 `tests/contact.rs` counts every allocation on it. If the contact thread or the contact I/O thread
 ends before the exchange is dropped, the process aborts.
 
@@ -62,10 +68,12 @@ lateness.
 | `unlisted_min` | the lowest apply point left out of a full listing |
 | `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
 | `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender knew its commit |
-| `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time |
+| `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time, and the start of its withdrawal |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
+| `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
+| `unresolved` | log indices of the entries sender holds unresolved: at most 64 |
 
-Every field has a fixed capacity. A report is at most 8 KiB: a 4-byte
+Every field has a fixed capacity. A report is at most 12 KiB: a 4-byte
 little-endian length, then postcard.
 
 ## The fence
@@ -166,5 +174,7 @@ scripts a leader change. The cases cover clock offsets up to 2g, stalls
 of the contact, the log, the commit path or the whole process from below
 w to 2 s, a follower cut off from both the reports and the log while it
 still decides ticks, a new term that overwrites an entry on the old
-leader, raises of w and g at the floor, and a witness. Each asserts that
-no two voters commit one tick with different content.
+leader, raises of w and g at the floor, a witness, and a cut of one
+report link. Each voter decides its ticks with `withhold::step`, so the
+cases cover commit through as well. Each asserts that no two voters
+commit one tick with different content.

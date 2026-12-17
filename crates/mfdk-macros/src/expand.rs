@@ -823,6 +823,24 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             }
         }
 
+        #[automatically_derived]
+        impl #k::reduce::EntryPoints for #ident {
+            fn run_reduce(
+                s: &mut <#ident as #k::describe::Component>::State,
+                cmd: &<#ident as #k::describe::Component>::Command,
+                ctx: &#k::reduce::ApplyCtx<'_, <#ident as #k::describe::Component>::Config>,
+            ) -> ::core::result::Result<(), #k::reduce::Reject> {
+                #ident::mfdk_reduce(s, cmd, ctx)
+            }
+
+            fn run_derive(
+                s: &<#ident as #k::describe::Component>::State,
+                cfg: &<#ident as #k::describe::Component>::Config,
+            ) -> <#ident as #k::describe::Component>::Params {
+                #ident::mfdk_derive(s, cfg)
+            }
+        }
+
         /// The committed descriptor and lock are the ones `describe`
         /// declares; `MFDK_BLESS=1` rewrites them.
         #[cfg(test)]

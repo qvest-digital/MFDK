@@ -3,16 +3,19 @@
 //! [`Commands`] is the replicated [`State`] of a function's command log.
 //! At each commit it runs the admission layer and files every admitted
 //! command under (apply point, log index, position in entry). The
-//! replica takes commands out through [`Commands::due`] as its apply
+//! replica takes commands out through [`Commands::advance`] as its apply
 //! deadline passes their apply points, so a command scheduled far ahead
-//! holds back none stamped earlier.
+//! holds back none stamped earlier, and records the function's state at
+//! that tick boundary in the same step. A snapshot therefore holds the
+//! function's state and the commands still to apply to it, both at one
+//! boundary.
 
 use std::collections::BTreeMap;
 
 use openraft::LogId;
 
 use crate::admission::{Admission, Admitted, entry_lacking};
-use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope};
+use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope, Verdict, Void};
 use crate::state::State;
 use crate::store::Store;
 use crate::{Error, NodeId};
@@ -20,13 +23,23 @@ use crate::{Error, NodeId};
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
 
-/// The command log's state. A snapshot holds the admission state and the
-/// commands not yet taken out by [`Commands::due`].
+/// The command log's state. A snapshot holds the admission state, the
+/// commands not yet taken out by [`Commands::advance`], and the function's
+/// state as that call left it.
 pub struct Commands {
     /// The command digests of this build.
     known: BTreeMap<String, CommandDigest>,
     admission: Admission,
     pending: BTreeMap<Slot, Envelope>,
+    /// The tick boundary the last [`Commands::advance`] reached, and the
+    /// function's state there, as the function encodes it.
+    through: u64,
+    product: Vec<u8>,
+    /// Restamp counts of the commands restamped, by (log index, position)
+    /// of their slot.
+    restamps: BTreeMap<(u64, u32), u8>,
+    /// A decision contradicted what this state already holds.
+    diverged: bool,
     /// What admission did with each command since the last
     /// [`Commands::take_outcomes`], by log index. Not part of a snapshot.
     outcomes: Vec<(u64, CommandId, Admitted)>,
@@ -50,6 +63,10 @@ impl Commands {
             known,
             admission: Admission::default(),
             pending: BTreeMap::new(),
+            through: 0,
+            product: Vec::new(),
+            restamps: BTreeMap::new(),
+            diverged: false,
             outcomes: Vec::new(),
         }
     }
@@ -58,13 +75,101 @@ impl Commands {
         &self.admission
     }
 
-    /// The admitted commands whose apply point is at or before `through`,
-    /// in apply order, taken out of the timeline.
-    pub fn due(&mut self, through: u64) -> Vec<(Slot, Envelope)> {
-        let later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
-        std::mem::replace(&mut self.pending, later)
-            .into_iter()
-            .collect()
+    /// Takes out the admitted commands whose apply point is at or before
+    /// `through`, in apply order, and hands them to `reduce`, which applies
+    /// them to the function's state and returns it encoded. Both happen in
+    /// one call, so a snapshot never holds a state without the commands
+    /// that led to it, or the commands twice. A command of an entry
+    /// `unresolved` names by log index stays until the leader decides it:
+    /// a tick from its apply point is computed without it.
+    pub fn advance(
+        &mut self,
+        through: u64,
+        unresolved: impl Fn(u64) -> bool,
+        reduce: impl FnOnce(&[(Slot, Envelope)]) -> Vec<u8>,
+    ) -> Vec<(Slot, Envelope)> {
+        let mut later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
+        let mut due = Vec::new();
+        for (slot, envelope) in std::mem::take(&mut self.pending) {
+            if unresolved(slot.1) {
+                later.insert(slot, envelope);
+            } else {
+                due.push((slot, envelope));
+            }
+        }
+        self.pending = later;
+        self.product = reduce(&due);
+        self.through = self.through.max(through);
+        due
+    }
+
+    /// The pending commands of the entry at log index `index`, by position.
+    pub fn pending_of(&self, index: u64) -> impl Iterator<Item = (&Slot, &Envelope)> {
+        self.pending.iter().filter(move |(s, _)| s.1 == index)
+    }
+
+    /// Applies the decision the entry at `index` holds on the commands of
+    /// the entry at `of`. A restamped command moves to its new apply point
+    /// under `index`, so its slot follows the entry that placed it there;
+    /// a voided one leaves the timeline with its outcome.
+    ///
+    /// The leader restamps or voids only commands it has not taken out
+    /// itself, and all replicas admit alike, so one no longer pending here
+    /// was taken out and applied: this state diverged. So did it when a
+    /// command stands that this replica held back past its apply point.
+    fn decide(&mut self, index: u64, of: u64, verdicts: &[Verdict]) {
+        let slots: Vec<Slot> = self.pending_of(of).map(|(s, _)| *s).collect();
+        let taken = verdicts.iter().enumerate().any(|(position, v)| {
+            *v != Verdict::Stands && !slots.iter().any(|s| s.2 as usize == position)
+        });
+        self.diverged |= taken;
+        for slot in slots {
+            let verdict = verdicts.get(slot.2 as usize).unwrap_or(&Verdict::Stands);
+            let to = match *verdict {
+                Verdict::Stands => {
+                    self.diverged |= slot.0 <= self.through;
+                    continue;
+                }
+                Verdict::Restamp { apply_ns, count } => {
+                    self.restamps.insert((index, slot.2), count);
+                    Some((apply_ns, index, slot.2))
+                }
+                Verdict::Void(why) => {
+                    let code = match why {
+                        Void::Late => "command_late",
+                        Void::Superseded => "superseded",
+                    };
+                    let id = self.pending[&slot].id;
+                    self.outcomes.push((of, id, Admitted::Refused(code)));
+                    None
+                }
+            };
+            let envelope = self.pending.remove(&slot).expect("listed above");
+            self.restamps.remove(&(slot.1, slot.2));
+            self.admission.decided(&slot, to);
+            if let Some(to) = to {
+                self.pending.insert(to, envelope);
+            }
+        }
+    }
+
+    /// Whether a committed decision contradicted what this state already
+    /// holds: a command it applied was restamped or voided, or one it held
+    /// back past its apply point stands. The replica then withholds until a
+    /// resync replaces the state.
+    pub fn diverged(&self) -> bool {
+        self.diverged
+    }
+
+    /// How often the command at `slot` was restamped for lateness.
+    pub fn restamps(&self, slot: &Slot) -> u8 {
+        self.restamps.get(&(slot.1, slot.2)).copied().unwrap_or(0)
+    }
+
+    /// The tick boundary the function's state was last recorded at, and
+    /// that state as the function encoded it; empty before the first.
+    pub fn product(&self) -> (u64, &[u8]) {
+        (self.through, &self.product)
     }
 
     /// What admission did with each command committed since the last
@@ -85,32 +190,51 @@ impl State for Commands {
         }
         let index = log_id.index;
         let outcomes = self.admission.admit(index, &entry)?;
-        if let Body::Commands(commands) = entry.body {
-            for (position, ((envelope, stamp), (id, admitted))) in
-                commands.into_iter().zip(outcomes).enumerate()
-            {
-                if admitted == Admitted::Yes {
-                    let slot = (stamp.apply_at, index, position as u32);
-                    self.pending.insert(slot, envelope);
+        match entry.body {
+            Body::Commands(commands) => {
+                for (position, ((envelope, stamp), (id, admitted))) in
+                    commands.into_iter().zip(outcomes).enumerate()
+                {
+                    if admitted == Admitted::Yes {
+                        let slot = (stamp.apply_at, index, position as u32);
+                        self.pending.insert(slot, envelope);
+                    }
+                    self.outcomes.push((index, id, admitted));
                 }
-                self.outcomes.push((index, id, admitted));
             }
+            Body::Decide {
+                index: of,
+                verdicts,
+            } => self.decide(index, of, &verdicts),
+            Body::EnableCommands(_) | Body::Baseline { .. } => {}
         }
         Ok(())
     }
 
     fn encode(&self) -> Vec<u8> {
-        postcard::to_stdvec(&(&self.admission, &self.pending)).expect("the state encodes")
+        let state = (
+            &self.admission,
+            &self.pending,
+            self.through,
+            &self.product,
+            &self.restamps,
+            self.diverged,
+        );
+        postcard::to_stdvec(&state).expect("the state encodes")
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let (admission, pending): (Admission, _) =
+        let (admission, pending, through, product, restamps, diverged): (Admission, _, _, _, _, _) =
             postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
         }
         self.admission = admission;
         self.pending = pending;
+        self.through = through;
+        self.product = product;
+        self.restamps = restamps;
+        self.diverged = diverged;
         self.outcomes.clear();
         Ok(())
     }
@@ -187,7 +311,11 @@ mod tests {
         ]));
         c.apply(at(2), Some(&far)).unwrap();
         c.apply(at(3), Some(&near)).unwrap();
-        let due: Vec<_> = c.due(2 * S).into_iter().map(|(s, e)| (s, e.id)).collect();
+        let due: Vec<_> = c
+            .advance(2 * S, |_| false, |_| vec![])
+            .into_iter()
+            .map(|(s, e)| (s, e.id))
+            .collect();
         assert_eq!(
             due,
             [
@@ -195,8 +323,8 @@ mod tests {
                 ((2 * S, 3, 1), CommandId([3; 16]))
             ]
         );
-        assert!(c.due(3599 * S).is_empty());
-        assert_eq!(c.due(3600 * S).len(), 1);
+        assert!(c.advance(3599 * S, |_| false, |_| vec![]).is_empty());
+        assert_eq!(c.advance(3600 * S, |_| false, |_| vec![]).len(), 1);
     }
 
     #[test]
@@ -206,7 +334,7 @@ mod tests {
         let resend = body(Body::Commands(vec![command(2, Some("k"), 2 * S)]));
         c.apply(at(2), Some(&first)).unwrap();
         c.apply(at(3), Some(&resend)).unwrap();
-        assert_eq!(c.due(u64::MAX).len(), 1);
+        assert_eq!(c.advance(u64::MAX, |_| false, |_| vec![]).len(), 1);
         assert_eq!(
             c.take_outcomes(),
             [
@@ -233,7 +361,89 @@ mod tests {
             restored.take_outcomes()[..],
             [(3, _, Admitted::Duplicate(_))]
         ));
-        assert_eq!(restored.due(9 * S).len(), 1);
+        assert_eq!(restored.advance(9 * S, |_| false, |_| vec![]).len(), 1);
+    }
+
+    // The function's state and the commands still to apply to it are
+    // recorded at one boundary: a replica restored from the snapshot
+    // applies each command once.
+    #[test]
+    fn a_snapshot_holds_the_function_state_at_the_last_boundary() {
+        let mut c = enabled();
+        let two = body(Body::Commands(vec![
+            command(1, None, 2 * S),
+            command(2, None, 3 * S),
+        ]));
+        c.apply(at(2), Some(&two)).unwrap();
+        let applied = c.advance(
+            2 * S,
+            |_| false,
+            |due| {
+                assert_eq!(due.len(), 1);
+                b"one applied".to_vec()
+            },
+        );
+        assert_eq!(applied[0].1.id, CommandId([1; 16]));
+        let mut restored = known();
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(restored.product(), (2 * S, &b"one applied"[..]));
+        let rest = restored.advance(3 * S, |_| false, |_| b"two".to_vec());
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].1.id, CommandId([2; 16]));
+    }
+
+    // An entry this replica holds unresolved is not applied at its apply
+    // point; it waits for the leader's decision.
+    #[test]
+    fn an_unresolved_entry_stays_for_its_decision() {
+        let mut c = enabled();
+        c.apply(
+            at(2),
+            Some(&body(Body::Commands(vec![command(1, None, S)]))),
+        )
+        .unwrap();
+        c.apply(
+            at(3),
+            Some(&body(Body::Commands(vec![command(2, None, S)]))),
+        )
+        .unwrap();
+        let due = c.advance(2 * S, |index| index == 2, |_| vec![]);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, (S, 3, 0));
+        assert_eq!(c.advance(2 * S, |_| false, |_| vec![]).len(), 1);
+    }
+
+    // Entries 2 and 3 apply at S; this replica takes out 2 and holds 3
+    // back as unresolved. Restamping 3 or letting a not yet reached
+    // command stand agrees with this state; restamping 2, which it
+    // applied, or letting 3 stand, which it held back past S, does not.
+    #[test]
+    fn a_decision_contradicting_what_this_state_holds_diverges_it() {
+        let restamp = Verdict::Restamp {
+            apply_ns: 3 * S,
+            count: 1,
+        };
+        let decided = |of, verdict| {
+            let mut c = enabled();
+            for (index, id) in [(2, 1), (3, 2)] {
+                let one = body(Body::Commands(vec![command(id, None, S)]));
+                c.apply(at(index), Some(&one)).unwrap();
+            }
+            let far = body(Body::Commands(vec![command(3, None, 9 * S)]));
+            c.apply(at(4), Some(&far)).unwrap();
+            c.advance(2 * S, |index| index == 3, |_| vec![]);
+            let decide = body(Body::Decide {
+                index: of,
+                verdicts: vec![verdict],
+            });
+            c.apply(at(5), Some(&decide)).unwrap();
+            c.diverged()
+        };
+        assert!(!decided(3, restamp), "held back, restamped");
+        assert!(!decided(4, Verdict::Stands), "not reached yet");
+        assert!(decided(2, restamp), "applied, restamped");
+        assert!(decided(2, Verdict::Void(Void::Late)), "applied, voided");
+        assert!(decided(3, Verdict::Stands), "held back past its point");
     }
 
     #[test]
@@ -302,7 +512,7 @@ mod tests {
                 let one = entry(2 * S, 2 * S, vec![command(1, Some(&key), S)]);
                 c.apply(at(index.next().unwrap()), Some(&one)).unwrap();
             }
-            assert_eq!(c.due(S).len(), 600);
+            assert_eq!(c.advance(S, |_| false, |_| vec![]).len(), 600);
             c.take_outcomes();
             // A full set at the floor, then entries whose E passes it:
             // admission counts it no more, the engine has yet to take it.

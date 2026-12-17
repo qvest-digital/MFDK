@@ -100,6 +100,19 @@ impl<'a, C> ApplyCtx<'a, C> {
     }
 }
 
+/// The entry points `#[mfdk::function]` emits for a function: non-generic
+/// and never inlined, in the function's own crate. [`apply`] runs `reduce`
+/// through them, so every binary that applies a command calls the same
+/// compiled code.
+pub trait EntryPoints: Component {
+    fn run_reduce(
+        s: &mut Self::State,
+        cmd: &Self::Command,
+        ctx: &ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), Reject>;
+    fn run_derive(s: &Self::State, cfg: &Self::Config) -> Self::Params;
+}
+
 /// What applying one command did, recorded the same on every replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -113,12 +126,13 @@ pub enum Effect {
     Failed(&'static str),
 }
 
-/// Applies `cmd` to `state` with `F::reduce`, on a copy, and keeps the
+/// Applies `cmd` to `state` with the function's `reduce` entry point, on a
+/// copy, and keeps the
 /// copy only when `reduce` succeeded and the copy encodes, to at most
 /// `max_bytes`. The result depends on the state, the command and `ctx`
 /// alone. An error is a fault of the build, such as a state type outside
 /// the vocabulary's rules.
-pub fn apply<F: Component>(
+pub fn apply<F: EntryPoints>(
     state: &mut F::State,
     cmd: &F::Command,
     ctx: &ApplyCtx<'_, F::Config>,
@@ -128,7 +142,7 @@ where
     F::State: Clone + PartialEq,
 {
     let mut scratch = state.clone();
-    if let Err(reject) = F::reduce(&mut scratch, cmd, ctx) {
+    if let Err(reject) = F::run_reduce(&mut scratch, cmd, ctx) {
         return Ok(Effect::Failed(reject.code()));
     }
     if scratch == *state {
