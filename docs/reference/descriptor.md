@@ -272,29 +272,32 @@ smaller block takes it scaled linearly.
 | Check | Holds when | Refused at |
 |---|---|---|
 | depth 1 in place | a domain with a video, data or event output has a tick of at least 2w | `depth` |
-| latency | C + J <= K + D, J taken as 0 | `computeUs` |
+| latency | C + J <= the latency bound below, J taken as 0 | `computeUs` |
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
 
 w is the contact window, 8 ms, and tau the tick. A domain with a video,
 data or event output is discrete; any other is audio.
 
-| Domain | K + D at depth 1 | K + D at depth k > 1 | f |
+| Domain | latency bound at depth 1 | latency bound at depth k > 1 | f |
 |---|---|---|---|
-| discrete | the smaller of 10 ms and tau - w | (k - 1) tau - w | 0 at depth 1, w above it |
-| audio | 10 ms | (k - 1) tau + 10 ms | 0 |
+| discrete | K + D: the smaller of 10 ms and tau - w | tau - w | 0 at depth 1, w above it |
+| audio | K + D: 10 ms | K + D: (k - 1) tau + 10 ms | 0 |
 
 Above depth 1 a discrete domain's commit of tick k blocks until the
-tick is committed or withheld, which can take the hold D + w. Tick
-k + 1 loses that hold from its latency bound, and the time f from the
-end of the compute to the fence is taken at its bound w. An audio
-commit returns once the block is in the ring, so audio keeps K + D and
-f = 0. J, the wake jitter, and the staging copy are measured where the
-function runs, so the build takes them as 0. Where the latency bound
-lies above the tick less f, the throughput bound is the one that
-refuses: at 25/1 and depth 3 a discrete domain is allowed 72 ms of
-latency and 32 ms of compute, and 48 kHz audio at block 256 and depth
-2 is allowed 15.33 ms of latency and 5.33 ms of compute. A joiner
+tick is committed or withheld, at the latest at the withhold instant
+[due(k)](../concepts/contact.md#the-fence) + K + D + w. Tick k + 1 is
+fenced by `due(k + 1) + K + D`, so it computes within tau - w at every
+depth above 1: at 25/1 a discrete domain is allowed 32 ms of compute at
+depth 2 and at depth 3 alike, and depth 3 adds a tick of latency only.
+The time f from the end of the
+compute to the fence is taken at its bound w. An audio commit returns
+once the block is in the ring, so audio keeps K + D and f = 0. J, the
+wake jitter, and the staging copy are measured where the function
+runs, so the build takes them as 0. Where the latency bound lies above
+the tick, the throughput bound is the one that refuses: 48 kHz audio
+at block 256 and depth 2 is allowed 15.33 ms of latency and 5.33 ms of
+compute. A joiner
 replays the log at twice real time, hence the half tick. The
 throughput and half-tick checks multiply both sides by the rate's
 numerator and the largest block, so nothing rounds; a product beyond

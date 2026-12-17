@@ -296,11 +296,13 @@ impl Admission {
     /// the domain key it is about and why. The wake jitter J and the
     /// staging copy are measured where the function runs, so this check
     /// takes them as zero. A discrete domain above depth 1 commits
-    /// blocking: tick k + 1 loses the hold D + w that the commit of tick k
-    /// can take, and the time f from the end of the compute to the fence
-    /// is taken at its bound w. An audio commit returns once the block is
-    /// in the ring, so audio keeps K + D and C <= tau at every depth. A
-    /// product too large for 128 bits is refused at `rate`.
+    /// blocking: the commit of tick k returns at the latest at its
+    /// withhold instant `due(k) + K + D + w`, and tick k + 1 is fenced by
+    /// `due(k + 1) + K + D`, so tick k + 1 computes within tau - w at
+    /// every depth above 1, and the time f from the end of the compute to
+    /// the fence is taken at its bound w. An audio commit returns once the
+    /// block is in the ring, so audio keeps K + D and C <= tau at every
+    /// depth. A product too large for 128 bits is refused at `rate`.
     pub fn check(&self, rate: Rational, block: u64) -> Result<(), (&'static str, String)> {
         let (num, den) = (i128::from(rate.numerator), i128::from(rate.denominator));
         let (b, b_max, c_us) = (
@@ -344,15 +346,18 @@ impl Admission {
             MAX_HOLD_NS
         };
         let blocking = self.discrete && self.depth > 1;
-        let bound = match self.depth {
-            1 => hold,
-            k if blocking => product(&[i128::from(k - 1), tau_ns])? - w,
-            k => product(&[i128::from(k - 1), tau_ns])? + MAX_HOLD_NS,
+        let (bound, latency) = match self.depth {
+            1 => (hold, "K + D"),
+            _ if blocking => (tau_ns - w, "tau - w"),
+            k => (
+                product(&[i128::from(k - 1), tau_ns])? + MAX_HOLD_NS,
+                "K + D",
+            ),
         };
         if compute_ns > bound {
             return Err((
                 "computeUs",
-                format!("compute exceeds the latency bound C + J <= K + D at {at}"),
+                format!("compute exceeds the latency bound C + J <= {latency} at {at}"),
             ));
         }
         // C(B) + f <= tau and 2 C(B) <= tau, both sides multiplied by n
@@ -596,23 +601,23 @@ mod tests {
             block_max: 256,
             ..a(compute_us, depth, false, false)
         };
-        // Depth 2 at 25/1: K + D = 40 ms - 8 ms.
-        // A discrete hold at 60000/1001: 16.683 ms - 8 ms = 8.683 ms.
-        // Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick at 50/1
-        // is 10 ms, below the 30 ms audio at depth 2 allows there. Depth 3
-        // at 25/1 allows 72 ms of latency, but a blocking commit holds up
-        // to w of each 40 ms tick, so 32 ms of compute. Audio at depth 2
-        // and block 256 allows 5.33 ms + 10 ms of latency, but its tick
-        // bounds the compute at 5.33 ms.
-        let (latency, throughput, half, held) = (
-            Err(("computeUs", "latency")),
+        // A blocking commit leaves a discrete domain tau - w above depth 1:
+        // 40 ms - 8 ms at 25/1 and 20 ms - 8 ms at 50/1, at depth 2 and 3
+        // alike. A discrete hold at 60000/1001: 16.683 ms - 8 ms =
+        // 8.683 ms. Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick
+        // at 50/1 is 10 ms, below the 30 ms audio at depth 2 allows there.
+        // Audio at depth 2 and block 256 allows 5.33 ms + 10 ms of
+        // latency, but its tick bounds the compute at 5.33 ms.
+        let (latency, blocked, throughput, half, held) = (
+            Err(("computeUs", "latency bound C + J <= K + D")),
+            Err(("computeUs", "latency bound C + J <= tau - w")),
             Err(("computeUs", "throughput")),
             Err(("computeUs", "half a tick")),
             Err(("depth", "holds a grain")),
         );
         for (admission, rate, expected) in [
             (a(32_000, 2, true, false), r(25, 1), Ok(())),
-            (a(32_001, 2, true, false), r(25, 1), latency),
+            (a(32_001, 2, true, false), r(25, 1), blocked),
             (a(8_683, 1, true, false), r(60000, 1001), Ok(())),
             (a(8_684, 1, true, false), r(60000, 1001), latency),
             (a(10_000, 1, false, false), r(50, 1), Ok(())),
@@ -628,8 +633,10 @@ mod tests {
             (block_48(1_000), r(48_000, 1), Ok(())),
             (block_48(1_001), r(48_000, 1), throughput),
             (a(32_000, 3, true, false), r(25, 1), Ok(())),
-            (a(32_001, 3, true, false), r(25, 1), throughput),
-            (a(40_000, 3, true, false), r(25, 1), throughput),
+            (a(32_001, 3, true, false), r(25, 1), blocked),
+            (a(40_000, 3, true, false), r(25, 1), blocked),
+            (a(12_000, 3, true, false), r(50, 1), Ok(())),
+            (a(12_001, 3, true, false), r(50, 1), blocked),
             (block_256(5_333, 2), r(48_000, 1), Ok(())),
             (block_256(5_334, 2), r(48_000, 1), throughput),
             (block_256(15_333, 2), r(48_000, 1), throughput),
