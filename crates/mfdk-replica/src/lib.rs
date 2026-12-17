@@ -40,13 +40,16 @@ openraft::declare_raft_types!(
 pub type Raft = openraft::Raft<TypeConfig>;
 
 /// openraft's configuration with the MFDK's defaults: heartbeat every
-/// 100 ms, an election after 300 to 600 ms without a leader, and a snapshot
-/// only when asked for with `Raft::trigger().snapshot()`.
+/// 100 ms, an election after 300 to 600 ms without a leader, a snapshot
+/// only when asked for with `Raft::trigger().snapshot()`, as
+/// [`Store::snapshot_when_due`](store::Store::snapshot_when_due) does, and
+/// [`store::RETAINED`] entries kept below it.
 ///
 /// ```
 /// let config = mfdk_replica::config();
 /// assert_eq!(config.heartbeat_interval, 100);
 /// assert_eq!(config.snapshot_policy, openraft::SnapshotPolicy::Never);
+/// assert_eq!(config.max_in_snapshot_log_to_keep, 8);
 /// ```
 pub fn config() -> openraft::Config {
     openraft::Config {
@@ -56,6 +59,7 @@ pub fn config() -> openraft::Config {
         election_timeout_max: 600,
         snapshot_policy: openraft::SnapshotPolicy::Never,
         snapshot_max_chunk_size: wire::SNAPSHOT_CHUNK as u64,
+        max_in_snapshot_log_to_keep: store::RETAINED,
         ..Default::default()
     }
     .validate()

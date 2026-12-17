@@ -715,3 +715,58 @@ async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
     until("3 learns it", || contacts.held(3, entry).is_some()).await;
     assert_eq!(contacts.held(3, entry), Some(Held::Unresolved));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voter_snapshots_once_due_and_keeps_8_entries_below() {
+    let ca = Ca::new();
+    let dir = TempDir::new().unwrap();
+    let v = Voter::start(&ca, 1, dir.path(), WIRE, Start::Member, listener().await).await;
+    v.raft
+        .initialize(BTreeMap::from([(1, v.node())]))
+        .await
+        .unwrap();
+    v.raft
+        .wait(WAIT)
+        .state(ServerState::Leader, "1 leads")
+        .await
+        .unwrap();
+    let due = tokio::spawn({
+        let (store, raft) = (v.store.clone(), v.raft.clone());
+        async move { store.snapshot_when_due(raft).await }
+    });
+    // Due by entries: the test state holds every body, so a log of 6 MiB
+    // would leave no room for its snapshot in the store bound.
+    let mut last = 0;
+    for i in 0..mfdk_replica::store::SNAPSHOT_ENTRIES {
+        last = v
+            .raft
+            .client_write(vec![i as u8])
+            .await
+            .unwrap()
+            .log_id
+            .index;
+    }
+    let snapshot = v
+        .raft
+        .wait(WAIT)
+        .metrics(
+            |m| m.snapshot.is_some_and(|s| s.index + 2 >= last),
+            "snapshot",
+        )
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let purged = v
+        .raft
+        .wait(WAIT)
+        .metrics(|m| m.purged.is_some(), "purge")
+        .await
+        .unwrap()
+        .purged
+        .unwrap();
+    assert_eq!(purged.index, snapshot.index - mfdk_replica::store::RETAINED);
+    assert!(!v.store.snapshot_due());
+    due.abort();
+    v.stop().await;
+}

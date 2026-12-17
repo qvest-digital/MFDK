@@ -21,6 +21,8 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tokio::sync::Notify;
+
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{
     AnyError, BasicNode, Entry, ErrorSubject, ErrorVerb, LogId, OptionalSend, RaftLogReader,
@@ -45,8 +47,24 @@ pub const DEFAULT_MAX_STATE: u64 = 1 << 20;
 /// The bound on the MFDK's own part of a snapshot.
 pub const MFDK_STATE_MAX: u64 = 1 << 20;
 
-/// Log bytes past which a snapshot is taken and the log compacted.
+/// The log's share of the store bound: the retained entries, the log
+/// above the last snapshot up to [`SNAPSHOT_BYTES`], and 1 MiB that
+/// arrives while the next snapshot is built. That 1 MiB also covers the
+/// framing of the records, which [`MAX_ENTRY`](crate::entry::MAX_ENTRY)
+/// does not count.
 pub const COMPACTION_BYTES: u64 = 8 << 20;
+
+/// Log bytes above the last snapshot's last entry past which the next
+/// snapshot is due.
+pub const SNAPSHOT_BYTES: u64 = 6 << 20;
+
+/// Entries above the last snapshot's last entry past which the next
+/// snapshot is due.
+pub const SNAPSHOT_ENTRIES: u64 = 4096;
+
+/// Entries the log keeps below a snapshot: at most 1 MiB of entry bodies
+/// at [`MAX_ENTRY`](crate::entry::MAX_ENTRY).
+pub const RETAINED: u64 = 8;
 
 /// The store bound for a function's maximum state size: two snapshots, one
 /// built or received beside the current one, plus the log up to its
@@ -79,6 +97,7 @@ enum Record {
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Mutex<Inner>>,
+    due: Arc<Notify>,
 }
 
 struct Inner {
@@ -89,10 +108,13 @@ struct Inner {
     snapshot_bytes: u64,
     vote: Option<Vote<NodeId>>,
     purged: Option<LogId<NodeId>>,
-    entries: BTreeMap<u64, Entry<TypeConfig>>,
+    /// The held entries by index, each with its framed length in the log.
+    entries: BTreeMap<u64, (Entry<TypeConfig>, u64)>,
     snapshot: Option<Snapshot>,
     full: bool,
     refused: bool,
+    /// Log bytes and entries above the last snapshot's last entry.
+    since: (u64, u64),
 }
 
 impl Store {
@@ -100,6 +122,19 @@ impl Store {
     /// absent. A store of another format, or one whose records do not
     /// decode, is refused and left untouched. A record cut short at the end
     /// of the log was never acknowledged and is dropped.
+    ///
+    /// ```
+    /// use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let store = Store::open(dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap();
+    /// assert!(store.is_empty());
+    ///
+    /// // A directory holding files but no store format is not a store.
+    /// let other = tempfile::tempdir().unwrap();
+    /// std::fs::write(other.path().join("log"), b"anything").unwrap();
+    /// let err = Store::open(other.path(), 1 << 20).err().unwrap();
+    /// assert_eq!(err.exit_code(), 78);
+    /// ```
     pub fn open(dir: &Path, bound: u64) -> Result<Store, Error> {
         fs::create_dir_all(dir)?;
         match fs::read(dir.join(FORMAT_FILE)) {
@@ -136,9 +171,18 @@ impl Store {
             snapshot: None,
             full: false,
             refused: false,
+            since: (0, 0),
         };
         let whole = inner.load_log()?;
         inner.load_snapshot()?;
+        // The log since the last snapshot counts towards the next one
+        // across a restart; its whole length stands in for its bytes.
+        let last = inner.snapshot.as_ref().and_then(|(m, _)| m.last_log_id);
+        let above = inner
+            .entries
+            .range(last.map_or(0, |l| l.index + 1)..)
+            .count();
+        inner.since = (inner.log_bytes, above as u64);
 
         // Only a store that reads whole loses its unacknowledged writes: a
         // record cut short at the end of the log, and `.tmp` files cut short
@@ -157,6 +201,7 @@ impl Store {
         }
         Ok(Store {
             inner: Arc::new(Mutex::new(inner)),
+            due: Arc::new(Notify::new()),
         })
     }
 
@@ -213,9 +258,55 @@ impl Store {
         bytes.extend_from_slice(data);
         let needed = g.log_bytes + g.snapshot_bytes + bytes.len() as u64;
         g.check(needed)?;
+        // The log since the snapshot is every entry above its last one:
+        // those stored but not applied when the build began, and those
+        // stored while it ran.
+        let mut since = (0, 0);
+        let above = meta.last_log_id.map_or(0, |l| l.index + 1);
+        for (_, (_, framed)) in g.entries.range(above..) {
+            since.0 += framed;
+            since.1 += 1;
+        }
         write_by_rename(&g.dir, SNAPSHOT_FILE, &bytes)?;
         g.snapshot_bytes = bytes.len() as u64;
         g.snapshot = Some((meta.clone(), data.to_vec()));
+        g.since = since;
+        Ok(())
+    }
+
+    /// Whether the next snapshot is due: [`SNAPSHOT_BYTES`] of log or
+    /// [`SNAPSHOT_ENTRIES`] entries above the last one's last entry.
+    pub fn snapshot_due(&self) -> bool {
+        let (bytes, entries) = self.lock().since;
+        bytes >= SNAPSHOT_BYTES || entries >= SNAPSHOT_ENTRIES
+    }
+
+    /// Asks `raft` for a snapshot each time one comes due, until `raft`
+    /// shuts down. openraft then purges the log below it, keeping
+    /// [`RETAINED`] entries.
+    pub async fn snapshot_when_due(&self, raft: crate::Raft) {
+        loop {
+            self.due.notified().await;
+            if raft.trigger().snapshot().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Writes `entries` and holds them, and signals a snapshot once due.
+    fn keep(&self, entries: Vec<Entry<TypeConfig>>) -> Result<(), Error> {
+        let records: Vec<_> = entries.iter().cloned().map(Record::Entry).collect();
+        let mut g = self.lock();
+        let framed = g.append(&records)?;
+        g.since.0 += framed.iter().sum::<u64>();
+        g.since.1 += entries.len() as u64;
+        for (entry, framed) in entries.into_iter().zip(framed) {
+            g.entries.insert(entry.log_id.index, (entry, framed));
+        }
+        drop(g);
+        if self.snapshot_due() {
+            self.due.notify_one();
+        }
         Ok(())
     }
 
@@ -245,18 +336,19 @@ impl Inner {
                 file: LOG_FILE,
                 offset: at as u64,
             })?;
-            self.replay(record);
+            self.replay(record, used as u64);
             at += used;
         }
         self.log_bytes = at as u64;
         Ok(self.log_bytes)
     }
 
-    fn replay(&mut self, record: Record) {
+    /// Replays `record`, `framed` bytes long in the log.
+    fn replay(&mut self, record: Record, framed: u64) {
         match record {
             Record::Vote(vote) => self.vote = Some(vote),
             Record::Entry(entry) => {
-                self.entries.insert(entry.log_id.index, entry);
+                self.entries.insert(entry.log_id.index, (entry, framed));
             }
             Record::Truncate(index) => {
                 self.entries.split_off(&index);
@@ -286,15 +378,19 @@ impl Inner {
         Ok(())
     }
 
-    fn append(&mut self, records: &[Record]) -> Result<(), Error> {
+    /// Writes `records` and returns each one's framed length.
+    fn append(&mut self, records: &[Record]) -> Result<Vec<u64>, Error> {
         let mut buf = Vec::new();
+        let mut framed = Vec::with_capacity(records.len());
         for record in records {
-            buf.extend(frame(record)?);
+            let bytes = frame(record)?;
+            framed.push(bytes.len() as u64);
+            buf.extend(bytes);
         }
         self.check(self.log_bytes + self.snapshot_bytes + buf.len() as u64)?;
         self.log.write_all(&buf)?;
         self.log_bytes += buf.len() as u64;
-        Ok(())
+        Ok(framed)
     }
 
     /// Writes the log anew with only what it still holds, beside the old
@@ -308,7 +404,7 @@ impl Inner {
         if let Some(id) = self.purged {
             buf.extend(frame(&Record::Purged(id))?);
         }
-        for entry in self.entries.values() {
+        for (entry, _) in self.entries.values() {
             buf.extend(frame(&Record::Entry(entry.clone()))?);
         }
         if self.log_bytes + self.snapshot_bytes + buf.len() as u64 > self.bound {
@@ -342,7 +438,7 @@ impl RaftLogReader<TypeConfig> for Store {
             .lock()
             .entries
             .range(range)
-            .map(|(_, e)| e.clone())
+            .map(|(_, (e, _))| e.clone())
             .collect())
     }
 }
@@ -356,7 +452,7 @@ impl RaftLogStorage<TypeConfig> for Store {
             .entries
             .values()
             .next_back()
-            .map(|e| e.log_id)
+            .map(|(e, _)| e.log_id)
             .or(g.purged);
         Ok(LogState {
             last_purged_log_id: g.purged,
@@ -389,15 +485,8 @@ impl RaftLogStorage<TypeConfig> for Store {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let entries: Vec<_> = entries.into_iter().collect();
-        let records: Vec<_> = entries.iter().cloned().map(Record::Entry).collect();
-        let mut g = self.lock();
-        g.append(&records)
+        self.keep(entries.into_iter().collect())
             .map_err(|e| storage_error(ErrorSubject::Logs, ErrorVerb::Write, e))?;
-        for entry in entries {
-            g.entries.insert(entry.log_id.index, entry);
-        }
-        drop(g);
         callback.log_io_completed(Ok(()));
         Ok(())
     }
@@ -414,7 +503,7 @@ impl RaftLogStorage<TypeConfig> for Store {
         let mut g = self.lock();
         g.append(&[Record::Purged(log_id)])
             .map_err(|e| storage_error(ErrorSubject::Logs, ErrorVerb::Delete, e))?;
-        g.replay(Record::Purged(log_id));
+        g.replay(Record::Purged(log_id), 0);
         g.compact()
             .map_err(|e| storage_error(ErrorSubject::Logs, ErrorVerb::Delete, e))
     }
@@ -449,9 +538,9 @@ mod tests {
     /// Writes `records` and holds them, as the store's trait methods do.
     fn put(store: &Store, records: &[Record]) -> Result<(), Error> {
         let mut g = store.lock();
-        g.append(records)?;
-        for record in records {
-            g.replay(record.clone());
+        let framed = g.append(records)?;
+        for (record, framed) in records.iter().zip(framed) {
+            g.replay(record.clone(), framed);
         }
         Ok(())
     }
@@ -672,6 +761,113 @@ mod tests {
         let state = store.get_log_state().await.unwrap();
         assert_eq!(state.last_purged_log_id, Some(upto));
         assert_eq!(store.lock().entries.keys().next(), Some(&51));
+    }
+
+    #[test]
+    fn a_snapshot_comes_due_by_bytes_or_by_entries_and_a_save_resets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 64 << 20).unwrap();
+        let big: Vec<_> = (1..=48).map(|i| entry(i, &[0; 128 << 10])).collect();
+        store.keep(big[..47].to_vec()).unwrap();
+        assert!(!store.snapshot_due(), "47 x 128 KiB is below 6 MiB");
+        store.keep(big[47..].to_vec()).unwrap();
+        assert!(store.snapshot_due());
+        let meta = SnapshotMeta {
+            last_log_id: Some(big[47].log_id),
+            ..Default::default()
+        };
+        store.save_snapshot(&meta, b"state").unwrap();
+        assert!(!store.snapshot_due());
+
+        let small: Vec<_> = (49..49 + SNAPSHOT_ENTRIES)
+            .map(|i| entry(i, b"a"))
+            .collect();
+        store.keep(small[1..].to_vec()).unwrap();
+        assert!(!store.snapshot_due());
+        store.keep(small[..1].to_vec()).unwrap();
+        assert!(store.snapshot_due());
+    }
+
+    #[test]
+    fn the_log_since_the_last_snapshot_counts_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 64 << 20).unwrap();
+        let big: Vec<_> = (1..=48).map(|i| entry(i, &[0; 128 << 10])).collect();
+        store.keep(big[..47].to_vec()).unwrap();
+        drop(store);
+        let store = Store::open(dir.path(), 64 << 20).unwrap();
+        assert!(!store.snapshot_due());
+        store.keep(big[47..].to_vec()).unwrap();
+        assert!(store.snapshot_due());
+    }
+
+    // A snapshot counts the log above it from each held entry's framed
+    // length, kept when the entry was written or read back.
+    #[test]
+    fn each_held_entry_keeps_its_framed_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store
+            .keep(
+                (1..=3)
+                    .map(|i| entry(i, &vec![0; 100 * i as usize]))
+                    .collect(),
+            )
+            .unwrap();
+        let framed = |store: &Store| {
+            let g = store.lock();
+            for (entry, framed) in g.entries.values() {
+                let bytes = frame(&Record::Entry(entry.clone())).unwrap();
+                assert_eq!(*framed, bytes.len() as u64);
+            }
+            g.entries.len()
+        };
+        assert_eq!(framed(&store), 3);
+        drop(store);
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        assert_eq!(framed(&store), 3);
+        let meta = SnapshotMeta {
+            last_log_id: Some(entry(1, b"").log_id),
+            ..Default::default()
+        };
+        store.save_snapshot(&meta, b"state").unwrap();
+        let above: u64 = store.lock().entries.range(2..).map(|(_, (_, n))| n).sum();
+        assert_eq!(store.lock().since, (above, 2));
+    }
+
+    // openraft takes a snapshot's last entry when the build starts, saves
+    // it once built while the log goes on, then purges below it keeping
+    // RETAINED entries. Entries stored above that last entry count
+    // towards the next snapshot, so the log stays within its share.
+    #[tokio::test]
+    async fn the_log_stays_within_its_share_across_slow_snapshot_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap();
+        let body = vec![0; (128 << 10) - 64];
+        let (mut last, mut most) = (0, 0);
+        let keep = |last: &mut u64, most: &mut u64, store: &Store| {
+            *last += 1;
+            store.keep(vec![entry(*last, &body)]).unwrap();
+            *most = (*most).max(store.lock().log_bytes);
+        };
+        for _ in 0..3 {
+            while !store.snapshot_due() {
+                keep(&mut last, &mut most, &store);
+            }
+            let built = entry(last, b"").log_id;
+            // 896 KiB arrive while the snapshot is built.
+            for _ in 0..7 {
+                keep(&mut last, &mut most, &store);
+            }
+            let meta = SnapshotMeta {
+                last_log_id: Some(built),
+                ..Default::default()
+            };
+            store.save_snapshot(&meta, b"state").unwrap();
+            let below = entry(built.index - RETAINED, b"").log_id;
+            store.purge(below).await.unwrap();
+        }
+        assert!(most <= COMPACTION_BYTES, "{most} bytes of log");
     }
 
     #[tokio::test]
