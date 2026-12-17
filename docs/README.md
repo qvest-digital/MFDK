@@ -35,3 +35,7 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Scheduler](concepts/scheduler.md): a tick's instants, write lateness,
   the params feed, the writer token, the rings and the tick threads'
   priorities.
+- [Verification and observations](concepts/verification.md): the clock
+  guard and clock steps, unit hashes and verdicts, resume after a
+  withdrawal, the timing values the leader observes, input liveness,
+  history and flow, and the margin floor.

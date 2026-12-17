@@ -47,7 +47,8 @@ grid of the reference rate, and every conversion goes through libmxl's
 index math.
 
 ```text
-E  most advanced processed end of a counted engine, aged on the leader's clock
+E  most advanced processed end of the leader and of each counted engine
+   whose clock is verified and not judged out, aged on the leader's clock
 P  = max(E on the grid + lead, every floor the log recorded or a voter reported)
 A  = P + build time of the slowest engine, on the grid
      or the requested instant, on the grid, when it is not earlier

@@ -1,0 +1,159 @@
+# Verification and observations
+
+A replica writes output only while its clock is verified, its content
+matches the others', and the set agrees on its timing. The code is in
+`mfdk-replica`: `contact` (the clock guard, the reports), `verify` (unit
+hashes and verdicts), `observe` (the timing, liveness and clock rules
+and the state they build), and `withhold` (what an unverified clock does
+to a tick); the windows and the step detector are in `mfdk-time`.
+
+```mermaid
+flowchart LR
+    R[engine reports] --> CG{clock within g<br/>of a majority?}
+    CG -- no --> WH[withhold every tick]
+    CG -- yes --> H[hash each unit]
+    H --> L[leader: verdict per unit]
+    L -- minority differs --> UV[UnitVerdict: diverged]
+    R --> O[leader: requirements, votes]
+    O --> T[Timing]
+    O --> IL[InputLiveness]
+    O --> IH[InputHistory, InputFlow]
+    O --> CV[ClockVerdict]
+```
+
+## The clock guard
+
+Each report and its echo give four timestamps: the report's send time,
+its arrival, the echo's send time and the echo's arrival. A voter keeps
+the last 64 such exchanges per peer and takes the offset from the one of
+lowest round trip. A peer counts as within g when that offset plus its
+one-way delay, half the round trip, is at most g, and its node holds the
+same kernel TAI offset.
+
+A voter's clock is verified while, in every set of its configuration, a
+majority, itself included, is within g of it among the voters it does
+not hold silent. Two voters within g of a third are within 2g of each
+other, the bound the fence holds to. A tick decided while the clock is
+not verified is withheld, and the voter withdraws. The report carries
+the result, and E counts a peer's processed end only while the peer
+reports its clock verified.
+
+### Steps
+
+`Reading::read` takes the TAI clock between two reads of
+`CLOCK_MONOTONIC`, and `Steps::wake` compares each reading with the
+previous one. A step is a jump of TAI against the monotonic clock past
+the allowance, `min(tau, g/2)` (`g/2` for a witness), plus the wider of
+the two brackets. On a step, `Contact::clock_step` drops every exchange
+the voter holds, and its reports carry the step instant;
+each peer drops the exchanges measured across it. The voter stays
+unverified until fresh exchanges place it again. An echo of a report the
+voter sent before its step is no exchange, and neither is a peer's
+report sent before it received the report it echoes.
+
+### Clock verdicts
+
+The leader compares every voter's offset with the median. One that lies
+off by more than `max(g, 4 MAD)` is judged out by a `ClockVerdict` and
+leaves E; it is cleared once back within g of the median.
+
+## Unit hashes
+
+The merge switches members at a grain or a page, so each replica hashes
+that unit with XXH3-64 and reports it with a digest of the entries it
+applied.
+
+| essence | hashed per unit |
+|---|---|
+| video | the header and 32 lines drawn by the instance seed and the index; the whole grain for the first grain of each TAI second |
+| audio | the page's sample bit patterns, channels interleaved per sample |
+| data, events | the header and the first `maxBytes` (default 4096) of the slot, which the writer zeroes before each write |
+
+A divergence on lines never drawn shows on the next whole grain, within
+a second. A unit is numbered by the tick that completes it: a grain's
+own tick, or the tick that holds an audio page's last sample.
+
+### Verdicts
+
+The leader judges a unit once every engine that has not withdrawn
+reported it. Among the replicas whose entry digest equals the
+baseline's, a strict majority hash wins and the others are named in a
+`UnitVerdict`; without one, as always with two engines, the baseline's
+hash wins and the disagreement is alarmed. A replica named diverges on
+the commit and withholds until a resync. A withdrawn replica's hash
+takes no part, so it is not named again.
+
+### Resume
+
+Each tick a withdrawn replica decides that completes a unit started
+after its last withheld tick ended, it compares its hash of that unit
+with those of the peers that committed the tick. Equal to every one on a
+whole unit, it commits the tick and resumes from the next unit's
+boundary; different from one, it diverges. A sampled video hash never
+decides.
+
+## Timing
+
+M, w, g and D hold one value per set. Each engine reports what it
+requires:
+
+| value | required by one engine |
+|---|---|
+| w | `2p + p99.99 round trip + p99.99 period lateness + 2 ms` |
+| g | the g its descriptor declares, `clock: {guardMs}` |
+| M | the largest p99.99 of `readable_at - T(j+1)` over its inputs, each over its own arrivals, plus 2 ms |
+
+A clock farther than g from a majority leaves its engine unverified; it
+raises no g. The p99.99 values look back over 300 s, from 10 000
+samples. An input's arrivals count in 1 ms buckets up to 64 ms and in 32
+buckets per doubling from there, up to 4.096 s; an input later than that
+requires a margin no timing meets.
+
+The leader enters the first timing from the floor, w from the table and
+g and M from the descriptor. It takes the requirements in the order of
+what they add to the lead, `w + 2g + M`, least first, and raises at once
+to every one the set's checks still allow on top of those taken. An
+engine whose requirement they do not allow cannot take part and is
+alarmed; the others' raises enter without it. A value is lowered only
+after the requirement stayed below it for 300 s, never below the
+floor. D is `min(10 ms, tau - w)` for video and 10 ms for audio; the
+lead cap is `max(50 ms, c + w + 2g + M + tau)` in whole ticks, at least
+two, with `c = 4 ms`. A `Timing` entry applies from its apply point once
+the voter holds it in time.
+
+### Margin floor
+
+Under `margin: auto` the margin of an input read from output U is at
+least `W_U + m + q + x + 2 ms`, with `x = 2g + J_w`, plus U's tolerance
+when U's merge is ordered and `(Skew_U - 1) tau_U` for an input that
+must not degrade. W_U is U's write lateness, m the mirror latency of a
+cross-node hop and q the merge publish latency.
+
+## Inputs
+
+Each engine reports which inputs it reads, one bit per input. The leader
+counts the engines whose report it holds from a voter it does not hold
+silent, directly or relayed one hop, so a report counts by its arrival
+on the leader's clock, never by the sender's. In a set of three this is
+every engine a majority hears; in a larger set an engine that one voter
+relays counts too. An input goes down once more than half of the
+engines of every set report it unreadable, and up once more than half
+report it readable; an engine not heard counts neither way, so the
+survivor of two engines decides alone. The vote holds 50 ms in whole
+ticks, at least two, before the leader enters `InputLiveness`. From its
+apply point the input's fill is state.
+
+Engines also report each input's readable history, `(grainCount - 1)`
+grains of its flow, and a digest of its flow definition. `InputHistory`
+carries the least history over the engines, `InputFlow` the definition a
+strict majority reads. A joining voter needs history for its read
+window, `(catchup + 2) tau + M + |d|`, plus a resync budget of 50 ms.
+
+The committed observations and clock verdicts are part of the state
+snapshot.
+
+## The admission check
+
+`Admission::check_jitter` takes the wake jitter J measured where the
+function runs into the latency bound `C + J`; `Admission::check` takes
+it as zero.
