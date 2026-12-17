@@ -177,7 +177,7 @@ spec:
 {{- $ca := lookup "v1" "Secret" .Release.Namespace (include "mfdk.caName" .) }}
 {{- $data := dig "data" dict $ca }}
 {{- if not $data }}
-{{- $new := genCA $name 3650 }}
+{{- $new := genCAWithKey $name 1826 (genPrivateKey "ecdsa") }}
 {{- $data = dict "ca.crt" ($new.Cert | b64enc) "ca.key" ($new.Key | b64enc) }}
 {{- end }}
 apiVersion: v1

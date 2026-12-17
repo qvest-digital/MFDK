@@ -47,3 +47,14 @@ if got=$(helm template r "$work/contract" -n ns1 -f "$tests/modes/cluster.yaml" 
 fi
 grep -qF "$want" <<<"$got" || { echo "$got" >&2; exit 1; }
 echo "contract mismatch refused"
+
+# The peer CA is ECDSA P-256 and valid for five years.
+mkdir "$work/ca"
+cp -r "$chart/fixtures/timecode/." "$work/ca"
+helm package "$chart/mfdk-chart" -d "$work/ca/charts" >/dev/null
+helm template r "$work/ca" -n ns1 -f "$tests/modes/cluster.yaml" -f "$tests/modes/timecode/n.yaml" |
+	awk '/^kind: Secret/{s=1} s && /ca.crt:/{print $2; exit}' | base64 -d >"$work/ca.pem"
+openssl x509 -in "$work/ca.pem" -noout -text | grep -q "ASN1 OID: prime256v1" || { echo "peer CA is not P-256" >&2; exit 1; }
+openssl x509 -in "$work/ca.pem" -noout -checkend $((5 * 365 * 86400 - 86400)) || { echo "peer CA is valid for under five years" >&2; exit 1; }
+! openssl x509 -in "$work/ca.pem" -noout -checkend $((6 * 365 * 86400)) || { echo "peer CA is valid for over five years" >&2; exit 1; }
+echo "peer CA is P-256 for five years"

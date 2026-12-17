@@ -88,3 +88,5 @@ tests:
       - matchRegex: {path: 'data["ca.crt"]', pattern: '^[A-Za-z0-9+/]+=*$'}
       - notEqual: {path: 'data["ca.crt"]', value: Y2VydA==}
       - exists: {path: 'data["ca.key"]'}
+      # The key is a PEM "EC PRIVATE KEY"; an RSA key reads "RSA PRIVATE KEY".
+      - matchRegex: {path: 'data["ca.key"]', pattern: '^LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t'}
