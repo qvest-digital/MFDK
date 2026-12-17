@@ -149,11 +149,81 @@ jobs:
         with:
           args: cargo test -p mxl-sys -p mfdk-time --locked -- --include-ignored
 
+  # The library chart, against the fixture charts mfdk-chart generates.
+  chart:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      HELM_VERSION: v4.2.2
+      HELM_UNITTEST_VERSION: 1.1.0
+      KUBECONFORM_VERSION: v0.7.0
+      KUBERNETES_VERSION: 1.33.0
+      # yannh/kubernetes-json-schema: the core schemas.
+      KUBERNETES_SCHEMA_REF: 8f3a9bddccbbf525cf0ec3580f752659011e1fa8
+      # datreeio/CRDs-catalog: the HTTPRoute and ServiceMonitor schemas.
+      CRDS_CATALOG_REF: c8d113b36f975e6aa942b34a80a2074d242dea08
+      # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
+      MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: chart/tests/go.mod
+          cache-dependency-path: chart/tests/go.sum
+
+      - name: Tools
+        run: |
+          set -eu
+          case "$RUNNER_ARCH" in
+            X64)
+              arch=amd64
+              helm_sha=9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6
+              unittest_sha=3a8adc16a6d56cb2176b3668b4c4a3ec55130a8a8a52ae78804fd9b12ddf3418
+              kubeconform_sha=c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
+              ;;
+            ARM64)
+              arch=arm64
+              helm_sha=78803142087a0069fa4b50d3f32a84d3ef25c14d1ee8a40fbccf86a6216d2f36
+              unittest_sha=f75a6e428e24cdd2809d9a5cc8e484e6cfb0dfc145369731279dcb81c311d43c
+              kubeconform_sha=cc907ccf9e3c34523f0f32b69745265e0a6908ca85b92f41931d4537860eb83c
+              ;;
+          esac
+          bin=$RUNNER_TEMP/bin
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          fetch() { curl -fsSL -o "$2" "$1" && echo "$3  $2" | sha256sum -c -; }
+          fetch "https://get.helm.sh/helm-$HELM_VERSION-linux-$arch.tar.gz" helm.tgz "$helm_sha"
+          tar -xzf helm.tgz -C "$bin" --strip-components 1 "linux-$arch/helm"
+          fetch "https://github.com/yannh/kubeconform/releases/download/$KUBECONFORM_VERSION/kubeconform-linux-$arch.tar.gz" kubeconform.tgz "$kubeconform_sha"
+          tar -xzf kubeconform.tgz -C "$bin" kubeconform
+          echo "$bin" >> "$GITHUB_PATH"
+          # The release tarball holds the plugin with its binary, so it
+          # is unpacked in place of an install that downloads it again.
+          fetch "https://github.com/helm-unittest/helm-unittest/releases/download/v$HELM_UNITTEST_VERSION/helm-unittest-linux-$arch-$HELM_UNITTEST_VERSION.tgz" unittest.tgz "$unittest_sha"
+          plugins=$("$bin/helm" env HELM_PLUGINS)
+          mkdir -p "$plugins/unittest"
+          tar -xzf unittest.tgz -C "$plugins/unittest"
+
+      - name: Readiness vectors
+        working-directory: chart/tests
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Charts
+        run: chart/tests/check.sh
+
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, repository, domain-runtime]
+    needs: [rust, repository, domain-runtime, chart]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
