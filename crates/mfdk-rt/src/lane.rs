@@ -91,8 +91,9 @@ pub enum Report {
         digest: u64,
     },
     /// A singleton beyond its catch-up budget resumed at tick `to`; the
-    /// ticks from `from` were not computed, nor written unless already
-    /// queued withheld.
+    /// ticks from `from` were not computed. The newest of them, as many as
+    /// the pending queue takes, are written with each output's fill, and
+    /// so is any the pull host's clock thread withheld.
     Gap { from: u64, to: u64 },
     /// Another writer moved output `output`'s head; the output stopped.
     Foreign { output: usize, tick: u64 },
@@ -1010,6 +1011,26 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             Place::Flow
         } else {
             Place::Staged
+        }
+    }
+
+    /// Queues the newest ticks of the gap `from..to` withheld, as many as
+    /// the gate leaves room for, so each output's fill covers them in
+    /// order after the ticks already pending.
+    pub(crate) fn fill_gap(&mut self, from: u64, to: u64, now: u64) {
+        let room = self.gate.saturating_sub(self.pending.len()) as u64;
+        for tick in from.max(to.saturating_sub(room))..to {
+            let Some(times) = self.schedule.times(tick) else {
+                continue;
+            };
+            self.pending.push_back(Pending {
+                tick,
+                times,
+                outcome: Outcome::Invalid,
+                withheld: Some(Reason::Late),
+                digest: 0,
+                done: now,
+            });
         }
     }
 
