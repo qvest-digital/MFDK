@@ -5,6 +5,8 @@ use mfdk_describe::vocab::{Field, IntKind, MAX_SAFE_INTEGER, Type};
 use mfdk_describe::{codec, jcs};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
 use serde_json::{Map, Value, json};
 
 /// Field names whose UTF-8 and UTF-16 orders differ.
@@ -171,6 +173,7 @@ fn value(ty: &Type) -> BoxedStrategy<Value> {
                 )
             })
             .boxed(),
+        Type::Named { ty, .. } => value(ty),
         Type::Option { item } => prop_oneof![Just(Value::Null), value(item)].boxed(),
         Type::Struct { fields } => fields
             .iter()
@@ -204,16 +207,18 @@ fn written_in_safe_range(x: f64) -> bool {
     x.abs() <= MAX_SAFE_INTEGER as f64 || x.abs() >= 1e21
 }
 
+fn double() -> impl Strategy<Value = f64> {
+    any::<f64>().prop_filter("finite, written in the safe range", |x| {
+        x.is_finite() && written_in_safe_range(*x)
+    })
+}
+
 fn json_value() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![
         Just(Value::Null),
         any::<bool>().prop_map(Value::from),
         (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).prop_map(Value::from),
-        any::<f64>()
-            .prop_filter("finite, written in the safe range", |x| {
-                x.is_finite() && written_in_safe_range(*x)
-            })
-            .prop_map(Value::from),
+        double().prop_map(Value::from),
         text(6).prop_map(Value::from),
     ];
     leaf.prop_recursive(3, 32, 4, |inner| {
@@ -269,19 +274,20 @@ proptest! {
     }
 }
 
-/// A minimal failing input of `canonical_json_is_idempotent` before
-/// `json_value` kept doubles within the safe range: canonical JSON writes
-/// the double as an integer that no double holds, so reading the text
-/// back yields a number the writer refuses.
+/// Every double `json_value` generates is written as text that reads back
+/// and writes again unchanged. 1.3186146114979715e17 is written as an
+/// integer that no double holds, which the writer refuses once read back.
 #[test]
-fn a_double_written_beyond_the_safe_range_is_not_generated() {
-    let x = 1.3186146114979715e17;
-    let text = jcs::to_vec(&json!([{"": x}])).unwrap();
-    assert_eq!(text, br#"[{"":131861461149797150}]"#);
-    let parsed: Value = serde_json::from_slice(&text).unwrap();
-    assert_eq!(
-        jcs::to_vec(&parsed),
-        Err(jcs::InexactInteger("131861461149797150".into()))
-    );
-    assert!(!written_in_safe_range(x));
+fn the_generator_writes_only_doubles_whose_text_reads_back() {
+    let rereads = |x: f64| {
+        let text = jcs::to_vec(&json!(x)).unwrap();
+        let parsed: Value = serde_json::from_slice(&text).unwrap();
+        jcs::to_vec(&parsed).as_ref() == Ok(&text)
+    };
+    assert!(!rereads(1.3186146114979715e17));
+    let mut runner = TestRunner::deterministic();
+    for _ in 0..100_000 {
+        let x = double().new_tree(&mut runner).unwrap().current();
+        assert!(rereads(x), "{x:e}");
+    }
 }

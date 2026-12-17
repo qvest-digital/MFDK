@@ -1,7 +1,7 @@
 //! The derives over a timecode generator, a gain function and a switcher:
 //! what each declares, and its values through the canonical codec.
 
-use mfdk::{Commands, Function, Idx, Param, Rational, State};
+use mfdk::{Commands, Idx, Param, Rational, State};
 use mfdk_describe::codec::{self, ErrorKind};
 use mfdk_describe::declare::{AsValue, OutputName, Vocabulary};
 use mfdk_describe::vocab::Docs;
@@ -51,10 +51,6 @@ pub struct TcState {
     pub tc_frames: u32,
     pub user_bits: u32,
 }
-
-#[mfdk::function(name = "tcgen", compute_version = 1)]
-#[derive(Default)]
-pub struct TcGen;
 
 #[derive(mfdk::Parameters, Clone, PartialEq)]
 pub struct GainConfig {
@@ -362,11 +358,4 @@ fn state_values_outside_the_declaration_do_not_encode() {
     };
     let e = beyond.encode().unwrap_err();
     assert_eq!((e.kind, e.at.as_str()), (ErrorKind::OutOfRange, "/at"));
-}
-
-#[test]
-fn the_function_attribute_names_the_function() {
-    assert_eq!(<TcGen as Function>::NAME, "tcgen");
-    assert_eq!(<TcGen as Function>::COMPUTE_VERSION, 1);
-    let _ = TcGen;
 }

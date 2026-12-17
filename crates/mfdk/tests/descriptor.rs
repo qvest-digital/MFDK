@@ -1,0 +1,870 @@
+//! The descriptor of a component and the check of its committed files.
+
+use mfdk::__private::mfdk_describe::codec::Error;
+use mfdk::__private::mfdk_describe::declare::{AsValue, Vocabulary};
+use mfdk::__private::mfdk_describe::descriptor::{self, check, check_lock};
+use mfdk::__private::mfdk_describe::vocab::{Field, IntKind, Type};
+use mfdk::{
+    Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
+    Extension, Fill, Function, Geometry, Identity, In, InFamily, Margin, MetricKind, Mode, Nmos,
+    Out, OutFamily, Platform, Profile, Rate, Rational, Role, Scalar, State, StateClass,
+    TelemetryType, UiBundle, Video,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::Command;
+
+const OUT: Out<Data> = Out::new("out");
+const TICK: Domain = Domain::new("tick");
+
+#[derive(mfdk::Parameters, Clone)]
+pub struct Config {
+    #[mfdk(change = breaking, default = "50/1")]
+    pub rate: Rational,
+    #[mfdk(change = breaking, default = 48, range = 48..=1024)]
+    pub block_samples: u16,
+    #[mfdk(change = key, default = 0)]
+    pub level: u8,
+    #[mfdk(change = breaking, default = 2, range = 1..=16)]
+    pub channels: u16,
+}
+
+#[derive(mfdk::Commands, Clone)]
+pub enum Cmd {
+    #[mfdk(name = "nudge", keys = ["/at"], affects = [OUT])]
+    Nudge { by: u8 },
+}
+
+#[derive(mfdk::State, Clone, Copy)]
+pub struct Point {
+    pub x: u8,
+}
+
+#[derive(mfdk::State, Clone)]
+#[mfdk(version = 1)]
+pub struct St {
+    pub at: Point,
+    pub last: Option<Point>,
+}
+
+/// A component named `fixture` over `Config` and `Cmd`, with the state
+/// type and `describe` a test gives.
+macro_rules! component {
+    ($name:ident, $state:ty, $describe:expr) => {
+        pub struct $name;
+        impl Function for $name {
+            const NAME: &'static str = "fixture";
+            const COMPUTE_VERSION: u32 = 1;
+        }
+        impl Component for $name {
+            type Config = Config;
+            type Command = Cmd;
+            type State = $state;
+            fn describe(d: &mut Describe) {
+                ($describe)(d)
+            }
+        }
+    };
+}
+
+fn base(d: &mut Describe) {
+    d.domain(TICK)
+        .rate(Rate::param(Config::RATE))
+        .compute_us(1_000);
+    d.output(OUT)
+        .domain(TICK)
+        .format("video/smpte291")
+        .identity(Identity::L3);
+}
+
+component!(Plain, St, base);
+
+#[test]
+fn nested_structs_render_once_as_named_references() {
+    let d = descriptor::descriptor::<Plain>().unwrap();
+    let component = &d["components"][0];
+    assert_eq!(
+        component["state"]["type"],
+        json!({"struct": {
+            "at": {"ref": "Point", "default": {"x": 0}},
+            "last": {"option": {"ref": "Point"}, "default": null},
+        }})
+    );
+    assert_eq!(
+        d["types"],
+        json!({"Point": {"struct": {"x": {"u8": {}, "default": 0}}}})
+    );
+    assert_eq!(
+        component["domains"]["tick"]["execution"], "soft-rt-pull",
+        "a 20 ms tick at the rate parameter's default"
+    );
+    assert!(component.get("replicas").is_none());
+}
+
+mod other {
+    #[derive(mfdk::State, Clone, Copy)]
+    pub struct Point {
+        pub y: u8,
+    }
+}
+
+#[derive(mfdk::State, Clone)]
+#[mfdk(version = 1)]
+pub struct Clash {
+    pub a: Point,
+    pub b: other::Point,
+}
+
+component!(Clashing, Clash, base);
+
+#[test]
+fn one_name_for_two_types_is_refused() {
+    let e = descriptor::descriptor::<Clashing>().unwrap_err();
+    assert!(e.reason.contains("`Point`"), "{e}");
+}
+
+/// A state type whose declared default is 0 while `Default` gives 1, as a
+/// hand-written vocabulary can drift from its type.
+#[derive(Clone, Copy)]
+pub struct Drifting(u8);
+
+impl Default for Drifting {
+    fn default() -> Self {
+        Drifting(1)
+    }
+}
+
+impl AsValue for Drifting {
+    fn to_value(&self) -> Value {
+        json!({"n": self.0})
+    }
+
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Ok(Drifting(u8::from_value(&value["n"])?))
+    }
+}
+
+impl Vocabulary for Drifting {
+    fn ty() -> Type {
+        let n = Field::new("n", Type::int(IntKind::U8)).with_default(json!(0));
+        Type::Struct { fields: vec![n] }
+    }
+}
+
+impl State for Drifting {
+    const VERSION: Option<u32> = Some(1);
+}
+
+component!(Drifted, Drifting, base);
+
+#[test]
+fn a_state_whose_default_is_not_its_declared_default_is_refused() {
+    let e = descriptor::descriptor::<Drifted>().unwrap_err();
+    assert_eq!(e.at, "/components/0/state/type");
+    assert!(e.reason.contains("Default::default()"), "{e}");
+}
+
+/// An `unbounded` component of `profile` on a hard-rt domain at `rate`,
+/// one grain per tick, computing `compute_us` per tick.
+fn replay(d: &mut Describe, profile: Profile, rate: Rate, compute_us: u32) {
+    base(d);
+    d.state_class(StateClass::Unbounded).profile(profile);
+    d.domain(TICK)
+        .rate(rate)
+        .execution(Exec::HardRt)
+        .compute_us(compute_us);
+}
+
+const LOCKSTEP: Profile = Profile::per_booking(Mode::Lockstep);
+
+// At 50/1 half a tick is 10000 us.
+component!(Replay, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::lit(50, 1),
+    10_001
+));
+component!(ReplayWithin, St, |d: &mut Describe| replay(
+    d,
+    Profile::lockstep().witness(),
+    Rate::lit(50, 1),
+    10_000
+));
+component!(ReplayWitness, St, |d: &mut Describe| replay(
+    d,
+    Profile::per_booking(Mode::TwoPlusWitness),
+    Rate::lit(50, 1),
+    10_001
+));
+// At 60000/1001 half a tick is 8341.7 us.
+component!(Replay5994Within, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::lit(60_000, 1001),
+    8_341
+));
+component!(Replay5994Over, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::lit(60_000, 1001),
+    8_342
+));
+component!(ReplayAtParameter, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::param(Config::RATE),
+    1
+));
+component!(ReplaySingleton, St, |d: &mut Describe| replay(
+    d,
+    Profile::singleton(),
+    Rate::param(Config::RATE),
+    10_001
+));
+component!(StatelessReplicated, St, |d: &mut Describe| {
+    base(d);
+    d.profile(Profile::lockstep());
+    d.domain(TICK).compute_us(10_001);
+});
+
+#[test]
+fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
+    let at = "/components/0/domains/tick/computeUs";
+    for e in [
+        descriptor::descriptor::<Replay>(),
+        descriptor::descriptor::<ReplayWitness>(),
+        descriptor::descriptor::<Replay5994Over>(),
+    ] {
+        assert_eq!(e.unwrap_err().at, at);
+    }
+    descriptor::descriptor::<ReplayWithin>().unwrap();
+    descriptor::descriptor::<Replay5994Within>().unwrap();
+    descriptor::descriptor::<ReplaySingleton>().unwrap();
+    descriptor::descriptor::<StatelessReplicated>().unwrap();
+}
+
+#[test]
+fn an_unbounded_component_offering_redundancy_takes_a_literal_rate() {
+    let e = descriptor::descriptor::<ReplayAtParameter>().unwrap_err();
+    assert_eq!(e.at, "/components/0/domains/tick/rate");
+}
+
+component!(NmosOff, St, |d: &mut Describe| {
+    base(d);
+    d.output(Out::<Data>::new("b"))
+        .domain(TICK)
+        .format("video/smpte291")
+        .nmos_sender();
+});
+component!(TwoDomains, St, |d: &mut Describe| {
+    base(d);
+    d.domain(Domain::new("other"))
+        .rate(Rate::lit(25, 1))
+        .compute_us(1_000);
+});
+component!(Undeclared, St, |d: &mut Describe| {
+    base(d);
+    d.output(Out::<Data>::new("b"))
+        .domain(Domain::new("x"))
+        .format("video/smpte291");
+});
+component!(BadReference, St, |d: &mut Describe| {
+    base(d);
+    d.reference(Out::<Data>::new("missing"));
+});
+component!(HardRt, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).execution(Exec::HardRt);
+    d.nmos(Nmos::on());
+});
+component!(NoDomain, St, |d: &mut Describe| {
+    d.output(OUT).format("video/smpte291");
+});
+component!(Twice, St, |d: &mut Describe| {
+    base(d);
+    d.output(OUT).domain(TICK).format("video/smpte291");
+});
+component!(FollowsNothing, St, |d: &mut Describe| {
+    base(d);
+    d.output(Out::<Video>::new("pgm"))
+        .domain(TICK)
+        .format("video/v210")
+        .geometry(Geometry::follow(In::new("src")));
+});
+
+component!(FollowsFamily, St, |d: &mut Describe| {
+    base(d);
+    d.input(InFamily::<Video>::new("srcs", "^src-[0-9]$"))
+        .formats(["video/v210"]);
+    d.output(Out::<Video>::new("pgm"))
+        .domain(TICK)
+        .format("video/v210")
+        .geometry(Geometry::follow(In::new("srcs")));
+});
+
+/// A component whose function has no name.
+pub struct Nameless;
+impl Function for Nameless {
+    const NAME: &'static str = "";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl Component for Nameless {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    fn describe(d: &mut Describe) {
+        base(d);
+    }
+}
+
+#[test]
+fn the_descriptor_refuses_what_no_booking_can_run() {
+    for (e, at) in [
+        (descriptor::descriptor::<NmosOff>(), "/nmos"),
+        (
+            descriptor::descriptor::<TwoDomains>(),
+            "/components/0/domains",
+        ),
+        (
+            descriptor::descriptor::<Undeclared>(),
+            "/components/0/outputs/1",
+        ),
+        (
+            descriptor::descriptor::<BadReference>(),
+            "/referenceEssence",
+        ),
+        (
+            descriptor::descriptor::<NoDomain>(),
+            "/components/0/domains",
+        ),
+        (
+            descriptor::descriptor::<Twice>(),
+            "/components/0/outputs/1/name",
+        ),
+        (
+            descriptor::descriptor::<FollowsNothing>(),
+            "/components/0/outputs/1/geometry/follow",
+        ),
+        (
+            descriptor::descriptor::<FollowsFamily>(),
+            "/components/0/outputs/1/geometry/follow",
+        ),
+        (descriptor::descriptor::<Nameless>(), "/function/name"),
+    ] {
+        assert_eq!(e.unwrap_err().at, at);
+    }
+    let d = descriptor::descriptor::<HardRt>().unwrap();
+    assert_eq!(d["components"][0]["rt"]["mode"], "capabilities");
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn a_missing_or_stale_descriptor_fails_and_bless_rewrites_it() {
+    let dir = scratch("descriptor-check");
+    let e = check::<Plain>(&dir, false).unwrap_err();
+    assert!(e.contains("MFDK_BLESS=1"), "{e}");
+    check::<Plain>(&dir, true).unwrap();
+    check::<Plain>(&dir, false).unwrap();
+
+    let path = dir.join(descriptor::DESCRIPTOR_FILE);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let stale = text.replace("\"computeVersion\":1", "\"computeVersion\":2");
+    std::fs::write(&path, stale).unwrap();
+    let e = check::<Plain>(&dir, false).unwrap_err();
+    assert!(e.contains("~ /function/computeVersion: 2 -> 1"), "{e}");
+    check::<Plain>(&dir, true).unwrap();
+
+    std::fs::write(dir.join(descriptor::LOCK_FILE), "{}").unwrap();
+    let e = check::<Plain>(&dir, false).unwrap_err();
+    assert!(e.contains("mfdk.lock.json is stale"), "{e}");
+}
+
+#[test]
+fn a_lock_matches_only_its_descriptor() {
+    let dir = scratch("lock-check");
+    check::<Plain>(&dir, true).unwrap();
+    let bytes = std::fs::read(dir.join(descriptor::DESCRIPTOR_FILE)).unwrap();
+    let lock = std::fs::read(dir.join(descriptor::LOCK_FILE)).unwrap();
+    check_lock(&lock, &bytes).unwrap();
+    let mut other = bytes.clone();
+    other.push(b' ');
+    assert!(check_lock(&lock, &other).is_err());
+    assert_eq!(
+        descriptor::sha256(b""),
+        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn entries_differ_by_pointer() {
+    let old = json!({"a": {"b": 1, "c": [1, 2], "l": [1]}, "gone": true});
+    let new = json!({"a": {"b": 2, "c": [1, 3], "d/e": 0, "l": [1, 2]}});
+    assert_eq!(
+        descriptor::diff(&old, &new),
+        [
+            "~ /a/b: 1 -> 2",
+            "~ /a/c/1: 2 -> 3",
+            "+ /a/d~1e: 0",
+            "~ /a/l: [1] -> [1,2]",
+            "- /gone: true"
+        ]
+    );
+}
+
+component!(Full, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK)
+        .rate(Rate::lit(50, 1))
+        .params_pool_max_bytes(1 << 20);
+    d.profile(
+        Profile::per_booking(Mode::Lockstep)
+            .witness()
+            .persistent()
+            .provisional(),
+    )
+    .replicas(5, 3..=7)
+    .state_class(StateClass::Unbounded)
+    .state_max_bytes(4096);
+    d.input(In::<Video>::new("src"))
+        .formats(["video/v210"])
+        .caps(Caps::video(["video/v210"]).frame(1920, 1080))
+        .margin(Margin::FloorMs(4))
+        .fill(Fill::Repeat)
+        .nmos_receiver();
+    d.input(InFamily::<Audio>::new("mics", "^mic-[0-9]+$"))
+        .formats(["audio/float32"])
+        .caps_from_plan()
+        .card(Card::param(Config::CHANNELS));
+    d.output(Out::<Video>::new("pgm"))
+        .domain(TICK)
+        .format("video/v210")
+        .identity(Identity::L3)
+        .geometry(Geometry::follow(In::new("src")).provisional());
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .geometry(Geometry::audio(Expr::param(Config::CHANNELS)))
+        .fill_options(&[Fill::Silence, Fill::None], Fill::Silence);
+    d.output(Out::<Event>::new("tally"))
+        .domain(TICK)
+        .format("video/smpte291")
+        .capacity(8, 64);
+    d.output(OutFamily::<Video>::new("aux", "^aux-[0-9]$"))
+        .domain(TICK)
+        .format("video/v210")
+        .geometry(Geometry::video(Expr::lit(1920), Expr::lit(1080)).colorimetry("BT2020", "PQ"));
+    d.telemetry("level", TelemetryType::Array(Scalar::F32, 2));
+    d.nmos(Nmos::on())
+        .roles(&[Role::Operator])
+        .secret("license", &["key"])
+        .metric("frames", MetricKind::Counter)
+        .log_event("jam", &["frames"])
+        .targets(40, 200)
+        .ui(UiBundle::Embedded, Some("default-src 'self'"))
+        .platforms(&[Platform::LinuxAmd64], "one build")
+        .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
+        .device(
+            Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
+                kind: "gpu".into(),
+                arch: "a1".into(),
+            }),
+        )
+        .device(
+            Device::new("example.com/fpga", 1).backend(Backend::Bitstream {
+                digest: "sha256:00".into(),
+            }),
+        )
+        .extension(Extension::new("ext"))
+        .clock_guard_ms(2)
+        .reference(Out::<Video>::new("pgm"));
+});
+
+fn schema(name: &str) -> jsonschema::Validator {
+    let path = format!("{}/../../schemas/{name}", env!("CARGO_MANIFEST_DIR"));
+    let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(jsonschema::draft202012::meta::is_valid(&schema));
+    jsonschema::draft202012::new(&schema).unwrap()
+}
+
+fn examples() -> Vec<PathBuf> {
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples"));
+    let mut dirs: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.join(descriptor::DESCRIPTOR_FILE).exists())
+        .collect();
+    dirs.sort();
+    assert!(!dirs.is_empty(), "no example has a descriptor");
+    dirs
+}
+
+fn read(path: PathBuf) -> Value {
+    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+}
+
+/// Every profile a function can declare, each with the modes the
+/// descriptor writes for it.
+const PROFILES: [(Profile, &str); 9] = [
+    (Profile::singleton(), r#"[["singleton"], false]"#),
+    (Profile::lockstep(), r#"[["lockstep"], false]"#),
+    (Profile::lockstep().witness(), r#"[["lockstep"], true]"#),
+    (
+        Profile::lockstep().witness().default(Mode::TwoPlusWitness),
+        r#"[["lockstep"], true]"#,
+    ),
+    (LOCKSTEP, r#"[["singleton", "lockstep"], false]"#),
+    (
+        LOCKSTEP.default(Mode::Lockstep),
+        r#"[["singleton", "lockstep"], false]"#,
+    ),
+    (
+        Profile::per_booking(Mode::TwoPlusWitness),
+        r#"[["singleton"], true]"#,
+    ),
+    (
+        Profile::per_booking(Mode::TwoPlusWitness).default(Mode::TwoPlusWitness),
+        r#"[["singleton"], true]"#,
+    ),
+    (
+        LOCKSTEP.witness().persistent(),
+        r#"[["singleton", "lockstep"], true]"#,
+    ),
+];
+
+/// [`Plain`] with the profile `PROFILES[I]`.
+pub struct Profiled<const I: usize>;
+impl<const I: usize> Function for Profiled<I> {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl<const I: usize> Component for Profiled<I> {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    fn describe(d: &mut Describe) {
+        base(d);
+        d.profile(PROFILES[I].0.clone());
+    }
+}
+
+/// The descriptors of every fixture the builder accepts and of every
+/// profile.
+fn generated() -> Vec<Value> {
+    let profiled = [
+        descriptor::descriptor::<Profiled<0>>(),
+        descriptor::descriptor::<Profiled<1>>(),
+        descriptor::descriptor::<Profiled<2>>(),
+        descriptor::descriptor::<Profiled<3>>(),
+        descriptor::descriptor::<Profiled<4>>(),
+        descriptor::descriptor::<Profiled<5>>(),
+        descriptor::descriptor::<Profiled<6>>(),
+        descriptor::descriptor::<Profiled<7>>(),
+        descriptor::descriptor::<Profiled<8>>(),
+    ];
+    assert_eq!(profiled.len(), PROFILES.len());
+    let fixtures = [
+        descriptor::descriptor::<Full>(),
+        descriptor::descriptor::<Plain>(),
+        descriptor::descriptor::<HardRt>(),
+        descriptor::descriptor::<MixerWithin>(),
+        descriptor::descriptor::<ReplayWithin>(),
+        descriptor::descriptor::<Replay5994Within>(),
+        descriptor::descriptor::<ReplaySingleton>(),
+        descriptor::descriptor::<StatelessReplicated>(),
+    ];
+    profiled
+        .into_iter()
+        .chain(fixtures)
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn every_profile_writes_its_modes() {
+    for (i, d) in generated().iter().take(PROFILES.len()).enumerate() {
+        let profile = &d["components"][0]["profile"];
+        let modes = json!([profile["values"], profile["witness"]]);
+        let expected: Value = serde_json::from_str(PROFILES[i].1).unwrap();
+        assert_eq!(modes, expected, "{:?}", PROFILES[i].0);
+        let lockstep = profile["values"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lockstep"));
+        assert_eq!(d["components"][0].get("replicas").is_some(), lockstep);
+    }
+}
+
+#[test]
+fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
+    let (descriptors, locks) = (
+        schema("mfdk-descriptor-v1.schema.json"),
+        schema("mfdk-lock-v1.schema.json"),
+    );
+    for d in generated() {
+        let errors: Vec<_> = descriptors.iter_errors(&d).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "{errors:#?}\n{d}");
+        let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&d).unwrap();
+        assert!(locks.is_valid(&descriptor::lock(&bytes)));
+    }
+    let full = descriptor::descriptor::<Full>().unwrap();
+    let component = &full["components"][0];
+    assert_eq!(
+        component["inputs"][1]["cardinality"],
+        json!({"min": 1, "max": {"param": "channels"}})
+    );
+    assert_eq!(
+        component["outputs"][4]["geometry"]["colorspace"],
+        json!("BT2020")
+    );
+    assert_eq!(component["outputs"][4]["namePattern"], "^aux-[0-9]$");
+    assert!(
+        component["outputs"][4].get("verify").is_none(),
+        "no identity"
+    );
+    assert_eq!(component["outputs"][1]["verify"], "sampled");
+    assert_eq!(
+        component["devices"][1]["backend"],
+        json!({"bitstream": {"digest": "sha256:00"}})
+    );
+    assert_eq!(
+        component["domains"]["tick"]["paramsPool"],
+        json!({"maxBytes": 1048576})
+    );
+    assert_eq!(
+        full["telemetry"],
+        json!({"level": {"type": "f32[2]", "maxHz": 25}})
+    );
+    for dir in examples() {
+        let d = read(dir.join(descriptor::DESCRIPTOR_FILE));
+        assert!(descriptors.is_valid(&d), "{}", dir.display());
+        assert!(
+            locks.is_valid(&read(dir.join(descriptor::LOCK_FILE))),
+            "{}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn the_descriptor_schema_refuses_what_the_builder_refuses() {
+    let descriptors = schema("mfdk-descriptor-v1.schema.json");
+    let full = descriptor::descriptor::<Full>().unwrap();
+    for (pointer, value) in [
+        ("/format", json!("mfdk-descriptor/v2")),
+        (
+            "/parameters/redundancy",
+            json!({"bool": {}, "default": true, "change": "breaking"}),
+        ),
+        ("/components/0/replicas/default", json!(4)),
+        ("/components/0/profile/default", json!("witness")),
+        ("/components/0/domains/other", json!({})),
+        ("/components/0/domains/tick/depth", json!(4)),
+        ("/components/0/outputs/0/maxBytes", json!(4097)),
+        ("/components/0/outputs/0/geometry", json!({"channels": 1})),
+        ("/components/0/outputs/1/verify", Value::Null),
+        ("/components/0/outputs/1/identity", json!("L2")),
+        ("/components/0/outputs/4/verify", json!("sampled")),
+        ("/components/0/outputs/4/geometry/width", json!(0)),
+        ("/telemetry/level/type", json!("f16")),
+        ("/telemetry/level/type", json!("f32[0]")),
+        ("/telemetry/level/maxHz", json!(61)),
+        ("/telemetry/", json!({"type": "f32", "maxHz": 25})),
+        ("/ui/dir", json!("/srv/ui")),
+        ("/components/0/outputs/2/geometry", Value::Null),
+        ("/components/0/outputs/3/capacity", Value::Null),
+        ("/components/0/inputs/1/cardinality", Value::Null),
+        ("/components/0/state/type/struct/at/u8", json!({})),
+        ("/logEvents/0/fields", json!(["a", "b", "c", "d", "e", "f"])),
+        ("/unknown", json!(true)),
+    ] {
+        let mut d = full.clone();
+        let (parent, name) = pointer.rsplit_once('/').unwrap();
+        let object = d.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        if value.is_null() {
+            assert!(object.remove(name).is_some(), "{pointer}");
+        } else {
+            object.insert(name.to_owned(), value);
+        }
+        assert!(!descriptors.is_valid(&d), "{pointer}");
+    }
+    let lock = schema("mfdk-lock-v1.schema.json");
+    assert!(!lock.is_valid(&json!({"format": "mfdk-lock/v1", "descriptor": "sha256:00"})));
+}
+
+static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+component!(Impure, St, |d: &mut Describe| {
+    base(d);
+    let calls = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    d.domain(TICK).compute_us(1_000 + calls);
+});
+
+#[test]
+fn a_describe_that_declares_differently_on_a_second_call_is_refused() {
+    let dir = scratch("impure");
+    let e = check::<Impure>(&dir, true).unwrap_err();
+    assert!(e.contains("declared differently"), "{e}");
+    assert!(
+        e.ends_with("\n~ /components/0/domains/tick/computeUs: 1000 -> 1001"),
+        "{e}"
+    );
+    assert!(!dir.join(descriptor::DESCRIPTOR_FILE).exists());
+}
+
+const LEVEL: u8 = 16;
+
+#[derive(mfdk::State, Clone)]
+#[mfdk(version = 1)]
+pub struct Level {
+    #[mfdk(default = LEVEL, range = 0..=15)]
+    pub level: u8,
+}
+
+component!(OutOfRange, Level, base);
+
+#[derive(mfdk::Commands, Clone)]
+pub enum OutOfRangeCmd {
+    #[mfdk(name = "set_level", keys = ["/level"])]
+    SetLevel {
+        #[mfdk(default = LEVEL, range = 0..=15)]
+        level: u8,
+    },
+}
+
+#[derive(mfdk::Commands, Clone)]
+pub enum KeylessCmd {
+    #[mfdk(name = "poke", keys = [])]
+    Poke {},
+}
+
+/// [`Plain`] with the commands `C`.
+pub struct Commanded<C>(std::marker::PhantomData<C>);
+impl<C> Function for Commanded<C> {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl<C: mfdk::Commands> Component for Commanded<C> {
+    type Config = Config;
+    type Command = C;
+    type State = St;
+    fn describe(d: &mut Describe) {
+        base(d);
+    }
+}
+
+#[test]
+fn a_default_written_as_an_expression_outside_its_range_is_refused() {
+    let e = descriptor::descriptor::<OutOfRange>().unwrap_err();
+    assert_eq!(e.at, "/components/0/state/type/struct/level");
+    assert!(e.reason.contains("default"), "{e}");
+    let e = descriptor::descriptor::<Commanded<OutOfRangeCmd>>().unwrap_err();
+    assert_eq!(e.at, "/components/0/commands/set_level/args/level");
+    assert!(e.reason.contains("default"), "{e}");
+}
+
+#[test]
+fn a_command_names_a_key() {
+    let e = descriptor::descriptor::<Commanded<KeylessCmd>>().unwrap_err();
+    assert_eq!(e.at, "/components/0/commands/poke/keys");
+}
+
+/// A mixer at 48 kHz accepting blocks of 48 to 1024 samples, whose
+/// compute is declared at 1024: a tick of 21.3 ms, half of it 10666.7 us.
+fn mixer(d: &mut Describe, compute_us: u32) {
+    d.state_class(StateClass::Unbounded)
+        .profile(Profile::per_booking(Mode::Lockstep).witness());
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(Expr::param(Config::BLOCK_SAMPLES))
+        .compute_us(compute_us);
+    d.output(OUT).domain(TICK).format("video/smpte291");
+}
+
+component!(MixerWithin, St, |d: &mut Describe| mixer(d, 10_666));
+component!(MixerOver, St, |d: &mut Describe| mixer(d, 10_667));
+
+#[test]
+fn compute_is_checked_at_the_largest_block_and_holds_scaled_at_every_smaller_one() {
+    let d = descriptor::descriptor::<MixerWithin>().unwrap();
+    let domain = &d["components"][0]["domains"]["tick"];
+    assert_eq!(domain["block"], json!({"param": "block_samples"}));
+    assert_eq!(
+        domain["execution"], "hard-rt",
+        "a 1 ms tick at the default block"
+    );
+    let e = descriptor::descriptor::<MixerOver>().unwrap_err();
+    assert_eq!(e.at, "/components/0/domains/tick/computeUs");
+}
+
+component!(BlockNotAnInteger, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(Expr::param(Config::RATE));
+});
+component!(BlockFromZero, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(Expr::param(Config::LEVEL));
+});
+component!(BlockZero, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(0);
+});
+
+#[test]
+fn a_block_is_at_least_one_and_a_parameter_block_an_integer() {
+    for e in [
+        descriptor::descriptor::<BlockNotAnInteger>(),
+        descriptor::descriptor::<BlockFromZero>(),
+        descriptor::descriptor::<BlockZero>(),
+    ] {
+        assert_eq!(e.unwrap_err().at, "/components/0/domains/tick/block");
+    }
+}
+
+/// Runs `assert_current` on [`Plain`] in the directory `MFDK_BLESS_DIR`
+/// names. Only `bless_comes_from_the_environment` sets it, in a child it
+/// runs this test in; elsewhere there is nothing to check.
+#[test]
+fn assert_current_in_the_bless_dir() {
+    if let Some(dir) = std::env::var_os("MFDK_BLESS_DIR") {
+        descriptor::assert_current::<Plain>(dir.to_str().unwrap());
+    }
+}
+
+/// `MFDK_BLESS=1` in the environment rewrites the files, and no other
+/// value does. Each run is a child process, so no other test sees the
+/// variable.
+#[test]
+fn bless_comes_from_the_environment() {
+    let dir = scratch("bless-env");
+    let run = |bless: Option<&str>| {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["assert_current_in_the_bless_dir", "--exact", "--nocapture"])
+            .env("MFDK_BLESS_DIR", &dir);
+        match bless {
+            Some(value) => child.env("MFDK_BLESS", value),
+            None => child.env_remove("MFDK_BLESS"),
+        };
+        let out = child.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let file = dir.join(descriptor::DESCRIPTOR_FILE);
+    for bless in [None, Some("0"), Some("true")] {
+        let (ok, text) = run(bless);
+        assert!(!ok && text.contains("MFDK_BLESS=1"), "{bless:?}: {text}");
+        assert!(!file.exists(), "{bless:?}");
+    }
+    let (ok, text) = run(Some("1"));
+    assert!(ok, "{text}");
+    assert!(file.exists() && dir.join(descriptor::LOCK_FILE).exists());
+    let (ok, text) = run(None);
+    assert!(ok, "{text}");
+}

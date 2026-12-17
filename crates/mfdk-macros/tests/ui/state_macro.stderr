@@ -1,32 +1,65 @@
 error: the default 16 lies outside 1..=15
-  --> tests/ui/state_macro.rs:5:30
+  --> tests/ui/state_macro.rs:7:30
    |
- 1 | macro_rules! default_expr {
+ 3 | macro_rules! default_expr {
 ...
- 5 |             #[mfdk(default = $d, range = 1..=15)]
+ 7 |             #[mfdk(default = $d, range = 1..=15)]
    |                              ^^
 ...
-31 | default_expr!(DefaultOutsideRange, 16);
+43 | default_expr!(DefaultOutsideRange, 16);
    | -------------------------------------- in this macro invocation
 
-error: a Rational default is `"n/d"`, integers below 2^53 in magnitude, d at least 1
-  --> tests/ui/state_macro.rs:15:30
+error: the default 16 lies outside 1..=15
+  --> tests/ui/state_macro.rs:7:30
    |
-11 | macro_rules! rational_ty {
+ 3 | macro_rules! default_expr {
 ...
-15 |             #[mfdk(default = "fifty")]
+ 7 |             #[mfdk(default = $d, range = 1..=15)]
+   |                              ^^
+...
+44 | default_expr!(ParenDefaultOutsideRange, (16));
+   | --------------------------------------------- in this macro invocation
+
+error: a Rational default is `"n/d"`, integers below 2^53 in magnitude, d at least 1
+  --> tests/ui/state_macro.rs:17:30
+   |
+13 | macro_rules! rational_ty {
+...
+17 |             #[mfdk(default = "fifty")]
    |                              ^^^^^^^
 ...
-32 | rational_ty!(MalformedRational, mfdk::Rational);
+45 | rational_ty!(MalformedRational, mfdk::Rational);
    | ----------------------------------------------- in this macro invocation
 
-error: the field's default, 0, lies outside `range`; give it `#[mfdk(default = ..)]`
-  --> tests/ui/state_macro.rs:26:17
+error: a Rational default is `"n/d"`, integers below 2^53 in magnitude, d at least 1
+  --> tests/ui/state_macro.rs:37:30
    |
-21 | macro_rules! ranged_ty {
+33 | macro_rules! rational_default {
 ...
-26 |             pub level: $t,
+37 |             #[mfdk(default = $d)]
+   |                              ^^
+...
+46 | rational_default!(MalformedRationalExpr, "fifty");
+   | ------------------------------------------------- in this macro invocation
+
+error: the field's default, 0, lies outside `range`; give it `#[mfdk(default = ..)]`
+  --> tests/ui/state_macro.rs:28:17
+   |
+23 | macro_rules! ranged_ty {
+...
+28 |             pub level: $t,
    |                 ^^^^^
 ...
-33 | ranged_ty!(ZeroOutsideRange, u8);
+47 | ranged_ty!(ZeroOutsideRange, u8);
    | -------------------------------- in this macro invocation
+
+error: the field's default, 0, lies outside `range`; give it `#[mfdk(default = ..)]`
+  --> tests/ui/state_macro.rs:28:17
+   |
+23 | macro_rules! ranged_ty {
+...
+28 |             pub level: $t,
+   |                 ^^^^^
+...
+48 | ranged_ty!(ParenZeroOutsideRange, (u8));
+   | --------------------------------------- in this macro invocation

@@ -2,8 +2,9 @@
 
 A function's descriptor is canonical JSON. This page describes the parts
 the crate `mfdk-describe` defines: canonical JSON, the type vocabulary
-of commands, state and parameters, and the canonical encoding of their
-values.
+of commands, state and parameters, the canonical encoding of their
+values, the descriptor document `describe` produces, and the lock beside
+it.
 
 ## Canonical JSON
 
@@ -20,6 +21,15 @@ Canonical JSON is RFC 8785, the JSON Canonicalization Scheme:
 
 An integer that no double holds exactly, such as `2^53 + 1`, has no
 RFC 8785 form. It is refused, never rounded.
+Reading JSON text, an integer token beyond 64 bits is refused too, since
+serde_json would otherwise read it as a rounded double.
+
+A double between `2^53` and `1e21` in magnitude is written as an integer
+token. Read back, a token that fits a `u64` or an `i64` is that integer,
+refused unless a double holds it exactly, so the writer's own output in
+this band is not always accepted back: the `u64` `2^63` is written
+`9223372036854776000`. Every integer of the vocabulary's JSON form lies
+within `2^53` in magnitude and never meets this.
 
 ## Type vocabulary
 
@@ -67,9 +77,7 @@ edits change nothing that is compared.
 
 Every field of a state type, at any depth, carries a default. Every
 parameter carries a default and a change class. The parameter name
-`redundancy` is the MFDK's: for a function that offers more than one
-redundancy mode, the MFDK adds the group `redundancy: {enabled, witness}`
-to the closed parameter set, both `breaking`.
+`redundancy` is the MFDK's, for the [mode keys](#profile-and-mode-keys).
 
 ## Canonical encoding
 
@@ -101,3 +109,180 @@ not the canonical encoding of what they hold.
 A function declares a bound on the length of its state's canonical
 encoding, by default 1 MiB (1048576 bytes). The codec does not check
 it.
+
+## Document
+
+`#[mfdk::function]` names a type, and that type implements `Component`:
+its parameter, command and state types, and `describe`, which declares
+the rest on a `Describe` builder. The descriptor renders both, with
+every default resolved and the descriptions included, as RFC 8785
+bytes. The lock holds the descriptor's SHA-256.
+
+```mermaid
+flowchart LR
+  types["Config, Command, State<br/>(derives)"] --> desc
+  describe["Component::describe<br/>(Describe builder)"] --> desc
+  desc["descriptor<br/>(RFC 8785 bytes)"] -- "sha256" --> lock["lock"]
+  desc --> dfile["mfdk.descriptor.json"]
+  lock --> lfile["mfdk.lock.json"]
+```
+
+```rust
+impl Component for TcGen {
+    type Config = Config;
+    type Command = Cmd;
+    type State = State;
+
+    fn describe(d: &mut Describe) {
+        d.profile(Profile::per_booking(Mode::Lockstep).witness())
+            .replicas(3, 3..=7);
+        d.nmos(Nmos::on());
+        d.domain(TICK)
+            .rate(Rate::param(Config::GRAIN_RATE))
+            .execution(Exec::SoftRtPull)
+            .compute_us(1_000);
+        d.output(TC)
+            .domain(TICK)
+            .format("video/smpte291")
+            .identity(Identity::L3)
+            .nmos_sender()
+            .anc(&[(0x60, 0x60)]);
+    }
+}
+```
+
+The top level holds `format` (`mfdk-descriptor/v1`), `function` (name and
+compute version), `parameters` (the author's fields), `types` (the named
+struct types the state and parameters use), `components` (one), and the
+function-level keys: `nmos`, `auth`, `image`, `platforms`, `secrets`,
+`metrics`, `logEvents`, `telemetry` and `extensions`, and when declared
+`cpuBaseline`, `targets`, `ui`, `clock` and `referenceEssence`. A struct
+type that derives `State` is written once in `types` and referenced as
+`{"ref": "<name>"}`; one name for two different types is refused.
+Command arguments are written inline.
+
+`schemas/mfdk-descriptor-v1.schema.json` and
+`schemas/mfdk-lock-v1.schema.json` are the JSON Schemas (2020-12) of the
+two files.
+
+### Defaults
+
+| Key | Default |
+|---|---|
+| profile | singleton |
+| replicas | 3 within 3 to 7, written only where lockstep is offered |
+| state class, maxBytes | `stateless`, 1048576 |
+| domain block, depth | 1, 1 |
+| domain execution | `soft-rt-pull` for a tick of 10 ms or more, else `hard-rt` |
+| domain paramsPool maxBytes | 16777216 |
+| rt | `capabilities` with a `hard-rt` domain, else `none`; `require: none`, `strict: false` |
+| input caps, offset, margin | the input's formats, 0, `auto` |
+| family cardinality | 1 to 1 |
+| L3 video output verify | `sampled` |
+| data or event output maxBytes | 4096 |
+| nmos | IS-04, IS-05 and IS-12 off |
+| auth roles | viewer, operator, admin |
+| platforms | linux/amd64, linux/arm64 |
+| telemetry maxHz | 25 |
+| image flavour | `base` |
+
+A rate given as a parameter is taken at its default for the execution
+default. A block given as a parameter is taken at its default for the
+execution default, and its range gives the block sizes the function
+accepts.
+
+A telemetry topic's `type` is a scalar, `bool`, `u8` to `u64`, `i8` to
+`i64`, `f32` or `f64`, or a fixed array of one, such as `f32[2]`;
+`maxHz` is 1 to 60.
+
+### Checks
+
+The descriptor is refused, with the JSON Pointer of the entry, for:
+
+- `witness()` without lockstep, `per_booking` with `Mode::Singleton`,
+  `per_booking(Mode::TwoPlusWitness).witness()`, a default mode not
+  offered, or `persistent` without the singleton;
+- replicas outside 3, 5 and 7, a default outside its range, or replicas
+  without lockstep;
+- a state type without `#[mfdk(version = N)]`, or whose `{}` decodes to
+  something other than its `Default`;
+- no clock domain or more than one, a domain without rate or
+  `computeUs`, a depth outside 1 to 3, a rate parameter that is not a
+  `Rational`, or a params pool or state bound of zero bytes;
+- a block, a geometry dimension, a channel count or a cardinality
+  maximum of zero, or one naming no integer parameter whose values are
+  all at least 1, or a cardinality whose minimum exceeds its maximum;
+- an input without formats, caps of another kind or without formats, a
+  frame on caps not a video input's or channels on caps not an audio
+  input's, a cardinality on a single port, a repeated fill option, or a
+  fill default outside its options;
+- an output without a domain or format, naming an undeclared domain, an
+  audio or video output without a geometry, a geometry, `verify`,
+  `maxBytes`, `anc` or capacity on a kind that has none, `verify` on an
+  output not at L3, interlace or colorimetry on a geometry not a video
+  literal, a geometry following no declared video input, `maxBytes`
+  above 4096, or an event output without a capacity or with one of
+  zero;
+- a port name declared twice among the inputs or among the outputs, or
+  a secret, metric, log event, telemetry topic, extension, device
+  resource, role, platform or CPU baseline platform declared twice;
+- an empty string where the descriptor writes a name, no role, no
+  platform, a secret without keys, a command without keys, or a device
+  count or memory of zero;
+- an NMOS sender or receiver while IS-04 is off, a log event of more
+  than five fields, a telemetry array of no items or rate outside 1 to
+  60, or a reference essence that names no output;
+- an `unbounded` component that offers lockstep or 2 + W and declares a
+  rate parameter, or a compute per tick above half a tick. A joiner
+  replays the log at twice real time. A rate parameter admits rates
+  without bound, so it has no fastest rate to hold the bound at.
+  `computeUs` is the compute at the largest accepted block, and a
+  smaller block takes it scaled linearly, as its tick is, so the bound
+  `2 * computeUs * rate <= 1000000 * largest block` holds at every
+  accepted block or at none.
+
+A refusal of a field of the state points at the field's entry under
+`/components/0/state/type/struct`, and one of a command argument under
+the command's `args`; a field of a nested struct is named by its path
+of field names below that entry.
+
+### Profile and mode keys
+
+The profile lists the modes a booking may run in: `singleton`, `lockstep`
+and, with `witness`, two engines and a witness (`2w`). Without
+`.default(..)` the default is the singleton where offered, else
+lockstep.
+
+The descriptor's `parameters` holds the function's own fields. The mode
+keys are the MFDK's, derived from `profile` by `Profile::redundancy`
+into the group `redundancy` of the closed parameter set, with a key only
+where it tells offered modes apart. Each key is `breaking` and defaults
+from the default mode.
+
+| Profile | Modes | Keys |
+|---|---|---|
+| `singleton()` | singleton | none |
+| `lockstep()` | lockstep | none |
+| `lockstep().witness()` | lockstep, 2w | `witness` |
+| `per_booking(Mode::Lockstep)` | singleton, lockstep | `enabled` |
+| `per_booking(Mode::TwoPlusWitness)` | singleton, 2w | `enabled` |
+| `per_booking(Mode::Lockstep).witness()` | singleton, lockstep, 2w | `enabled`, `witness` |
+
+`enabled: true` runs the redundant mode of `per_booking(m)`: lockstep
+for `Mode::Lockstep`, two engines and a witness for
+`Mode::TwoPlusWitness`. `enabled: false` runs a singleton, and `witness`
+is then ignored.
+
+### Lock and the descriptor test
+
+`mfdk.lock.json` is `{"descriptor": "sha256:<hex>", "format":
+"mfdk-lock/v1"}`: the digest of the descriptor's bytes, and no
+host-dependent field. `check_lock` compares a lock with the lock of the
+descriptor beside it.
+
+`#[mfdk::function]` emits the test `mfdk_descriptor_is_current`. It runs
+`describe` twice and refuses a declaration that differs between the two
+calls, then compares the descriptor and the lock with the files in the
+crate's directory, byte for byte. A stale file fails with one line per
+differing entry: `+` only in the new descriptor, `-` only in the old,
+`~` in both. `MFDK_BLESS=1 cargo test` writes both files.

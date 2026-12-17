@@ -8,9 +8,17 @@
 //!
 //! RFC 8785 serializes doubles only. An integer that no double holds
 //! exactly, such as `2^53 + 1`, has no canonical form and is refused, never
-//! rounded. An integral double above `2^53` in magnitude that fits a `u64`
-//! or an `i64` is written without a fraction, so serde_json reads the text
-//! back as an integer, which is refused unless a double holds it exactly.
+//! rounded. [`from_slice`] refuses an integer token beyond 64 bits, which
+//! serde_json would read as a rounded double.
+//!
+//! A double whose magnitude lies between `2^53` and `1e21` is written as an
+//! integer token, the shortest that reads back as the same double. Read
+//! back by serde_json, a token that fits a `u64` or an `i64` becomes that
+//! integer, which the writer refuses unless a double holds it exactly. So
+//! the writer's own output in that band is not always accepted back: the
+//! `u64` `2^63` is written `9223372036854776000`, which no double holds.
+//! Values that stay within `2^53` in magnitude, as every integer of the
+//! vocabulary's JSON form does, do not meet this.
 //!
 //! ```
 //! use mfdk_describe::jcs;
@@ -34,6 +42,50 @@ impl fmt::Display for InexactInteger {
 }
 
 impl std::error::Error for InexactInteger {}
+
+/// Reads JSON text as serde_json does, but refuses an integer token that
+/// neither a `u64` nor an `i64` holds rather than rounding it to a double.
+pub fn from_slice(bytes: &[u8]) -> Result<Value, String> {
+    let value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    match wide_integer(bytes) {
+        Some(token) => Err(InexactInteger(token).to_string()),
+        None => Ok(value),
+    }
+}
+
+/// The first integer token of valid JSON text beyond 64 bits.
+fn wide_integer(bytes: &[u8]) -> Option<String> {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while bytes
+                    .get(i)
+                    .is_some_and(|b| matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+                {
+                    i += 1;
+                }
+                let token = std::str::from_utf8(&bytes[start..i]).expect("ASCII");
+                if !token.contains(['.', 'e', 'E'])
+                    && token.parse::<u64>().is_err()
+                    && token.parse::<i64>().is_err()
+                {
+                    return Some(token.to_owned());
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
 
 /// The canonical UTF-8 bytes of `value`.
 pub fn to_vec(value: &Value) -> Result<Vec<u8>, InexactInteger> {
@@ -138,6 +190,30 @@ fn write_string(out: &mut String, s: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn integer_tokens_beyond_64_bits_are_refused_not_rounded() {
+        let wide = br#"{"a":"18446744073709551617","b":[18446744073709551617]}"#;
+        let rounded: Value = serde_json::from_slice(wide).unwrap();
+        assert_eq!(rounded["b"][0], 18446744073709551616.0);
+        assert_eq!(
+            from_slice(wide),
+            Err("integer 18446744073709551617 has no exact IEEE 754 double form".to_owned())
+        );
+        assert_eq!(
+            from_slice(br#"[-9223372036854775809]"#).unwrap_err(),
+            "integer -9223372036854775809 has no exact IEEE 754 double form"
+        );
+        for fits in [
+            &br#"{"\"1e99\\":[18446744073709551615,-9223372036854775808,-0,1e300]}"#[..],
+            br#"[1.8446744073709552e19,18446744073709551617.0]"#,
+        ] {
+            assert_eq!(
+                from_slice(fits).unwrap(),
+                serde_json::from_slice::<Value>(fits).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn escapes_controls_quotes_and_backslashes_only() {

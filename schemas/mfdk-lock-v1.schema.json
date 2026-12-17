@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/qvest-digital/MFDK/schemas/mfdk-lock-v1.schema.json",
+  "title": "mfdk-lock/v1",
+  "type": "object",
+  "required": ["format", "descriptor"],
+  "additionalProperties": false,
+  "properties": {
+    "format": {"const": "mfdk-lock/v1"},
+    "descriptor": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  }
+}

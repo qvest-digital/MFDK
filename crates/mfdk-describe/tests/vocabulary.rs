@@ -6,9 +6,8 @@
 //! `MFDK_BLESS=1 cargo test` rewrites the golden files.
 
 use mfdk_describe::codec;
-use mfdk_describe::vocab::{
-    Change, Docs, Field, IntKind, MAX_SAFE_INTEGER, Type, redundancy_parameter,
-};
+use mfdk_describe::describe::{Mode, Profile};
+use mfdk_describe::vocab::{Change, Docs, Field, IntKind, MAX_SAFE_INTEGER, Type};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -299,7 +298,10 @@ fn mfdk_mode_keys_join_a_closed_parameter_set() {
     let Type::Struct { fields } = &mut parameters else {
         unreachable!()
     };
-    fields.push(redundancy_parameter(true, false));
+    let profile = Profile::per_booking(Mode::Lockstep)
+        .witness()
+        .default(Mode::Lockstep);
+    fields.push(profile.redundancy().unwrap());
     parameters.validate().unwrap();
 
     let vocabulary = parameters.vocabulary(Docs::Omit).unwrap();

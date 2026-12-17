@@ -7,11 +7,16 @@
 //! - [`jcs`]: canonical JSON as RFC 8785 defines it, which both write.
 //! - [`declare`]: the Rust types of the vocabulary and the traits the
 //!   declaration derives implement.
+//! - [`describe`]: the builder a function's `describe` fills.
+//! - [`descriptor`]: the descriptor and the lock, rendered from a
+//!   component, and the check of the committed files.
 //!
 //! The crate links nothing native, so the declaration and its encodings are
 //! produced and checked on any build host.
 
 pub mod codec;
 pub mod declare;
+pub mod describe;
+pub mod descriptor;
 pub mod jcs;
 pub mod vocab;

@@ -109,8 +109,7 @@ pub fn encode(ty: &Type, value: &Value) -> Result<Vec<u8>, Error> {
 /// every field present.
 pub fn decode(ty: &Type, bytes: &[u8]) -> Result<Value, Error> {
     valid(ty)?;
-    let parsed: Value =
-        serde_json::from_slice(bytes).map_err(|e| Error::here(ErrorKind::Syntax(e.to_string())))?;
+    let parsed = jcs::from_slice(bytes).map_err(|e| Error::here(ErrorKind::Syntax(e)))?;
     let (full, canonical) = normalize(ty, &parsed)?;
     if jcs::to_vec(&canonical).expect("the vocabulary holds only exact integers") != bytes {
         return Err(Error::here(ErrorKind::NonCanonical));
@@ -220,6 +219,7 @@ fn normalize(ty: &Type, value: &Value) -> Result<(Value, Value), Error> {
             }
             Ok((Value::Object(full), Value::Object(canonical)))
         }
+        Type::Named { ty, .. } => normalize(ty, value),
         Type::Option { item } => match value {
             Value::Null => scalar(Value::Null),
             v => normalize(item, v),
@@ -307,7 +307,7 @@ pub(crate) fn is_uuid(s: &str) -> bool {
 }
 
 /// A JSON Pointer reference token (RFC 6901): `~` as `~0`, `/` as `~1`.
-pub(crate) fn escape_pointer(segment: &str) -> Cow<'_, str> {
+pub fn escape_pointer(segment: &str) -> Cow<'_, str> {
     if segment.contains(['~', '/']) {
         Cow::Owned(segment.replace('~', "~0").replace('/', "~1"))
     } else {
@@ -364,6 +364,9 @@ mod tests {
             assert_eq!(err(&ty, json!(max + 1)).kind, ErrorKind::OutOfRange);
             assert_eq!(err(&ty, json!(u64::MAX)).kind, ErrorKind::OutOfRange);
             assert_eq!(err(&ty, json!(-1)).kind, ErrorKind::OutOfRange);
+            // 2^64 reads as no JSON the codec accepts, not as a rounded double.
+            let wide = decode(&ty, b"18446744073709551616").unwrap_err();
+            assert!(matches!(wide.kind, ErrorKind::Syntax(_)), "{wide}");
         }
         let ty = Type::int(IntKind::I64);
         assert_eq!(encode(&ty, &json!(-max)).unwrap(), b"-9007199254740991");
