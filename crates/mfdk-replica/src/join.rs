@@ -43,7 +43,9 @@ use crate::state::State;
 use crate::store::{PurgeHold, Store};
 use crate::timeline::{Commands, Slot};
 
-/// The largest core a donor sends, in bytes. It travels in chunks of
+/// The largest core any donor sends, in bytes: the transport ceiling,
+/// above the component's declared largest signal state, which bounds a
+/// core below it. A core travels in chunks of
 /// [`SNAPSHOT_CHUNK`](crate::wire::SNAPSHOT_CHUNK), and the joiner holds
 /// it whole before it decodes it; a larger one is refused for good.
 pub const CORE_MAX: usize = 256 << 20;
@@ -126,7 +128,8 @@ pub enum CoreRefused {
     /// runs no class-3 component, or copied a tick before the request's
     /// horizon.
     NotBuilt,
-    /// The encoded core is `bytes` long, more than [`CORE_MAX`].
+    /// The encoded core is `bytes` long, more than the component's
+    /// declared largest signal state or [`CORE_MAX`].
     TooLarge { bytes: u64 },
 }
 
@@ -159,8 +162,9 @@ pub enum Failed {
     /// connection dropped or broke the answers' order mid-core, as the io
     /// error of the core call says.
     Transfer(io::Error),
-    /// The donor's core is this many bytes, more than [`CORE_MAX`]: refused
-    /// for good, and the joiner rebuilds as for [`Failed::Refused`].
+    /// The donor's core is this many bytes, more than the component's
+    /// declared largest signal state or [`CORE_MAX`]: refused for good, and
+    /// the joiner rebuilds as for [`Failed::Refused`].
     TooLarge(u64),
     /// The core is of another `COMPUTE_VERSION` or does not decode:
     /// refused for good, and the joiner rebuilds from its product state.

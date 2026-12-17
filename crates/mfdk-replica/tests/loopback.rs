@@ -378,10 +378,13 @@ async fn a_joiner_takes_a_donors_core_over_mutual_tls() {
     };
     let joiner = Network::new(ca.tls().1, Endpoint::new(hello, true).0);
     let request = CoreRequest { horizon: 40 };
-    let none = joiner.core(1, &donor.addr, request).await.unwrap();
+    let none = joiner
+        .core(1, &donor.addr, request, CORE_MAX)
+        .await
+        .unwrap();
     assert_eq!(none, Err(CoreRefused::NotBuilt));
     let (cores, mut calls) = mpsc::channel(1);
-    donor.endpoint.donate(cores);
+    donor.endpoint.donate(cores, CORE_MAX);
     let frame: Vec<u8> = (0..5120 * 1080).map(|i| (i % 251) as u8).collect();
     assert!(frame.len() > MAX_FRAME);
     // Ticks of 20 start at 20 x k; the donor copies after the first tick
@@ -401,15 +404,124 @@ async fn a_joiner_takes_a_donors_core_over_mutual_tls() {
             answer.send(Ok(core)).unwrap();
         }
     });
-    let core = joiner.core(1, &donor.addr, request).await.unwrap().unwrap();
+    let core = joiner
+        .core(1, &donor.addr, request, CORE_MAX)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!((core.k0, core.next), (1, 40));
     assert!(core.bytes == frame, "the core arrives whole and in order");
     assert!(core.check(1).is_ok());
-    let large = joiner.core(1, &donor.addr, request).await.unwrap();
+    let large = joiner
+        .core(1, &donor.addr, request, CORE_MAX)
+        .await
+        .unwrap();
     let bytes = CORE_MAX as u64 + 1;
     assert_eq!(large, Err(CoreRefused::TooLarge { bytes }));
     assert!(!Failed::from(large.unwrap_err()).retries());
     copier.await.unwrap();
+    donor.stop().await;
+}
+
+/// A class-3 component's signal state: its past samples, and a scratch
+/// buffer the core leaves out.
+#[derive(mfdk::Snapshot, Clone, Debug, PartialEq)]
+struct Filter {
+    gain: f32,
+    at: u32,
+    past: Vec<f32>,
+    #[mfdk(skip)]
+    scratch: Vec<f32>,
+}
+
+const PAST: usize = 48_000;
+/// The declared largest signal state: two scalars, the list's length and
+/// capacity, and every past sample.
+const SIGNAL: usize = 4 + 4 + 16 + 4 * PAST;
+
+impl Default for Filter {
+    fn default() -> Filter {
+        Filter {
+            gain: 1.0,
+            at: 0,
+            past: Vec::with_capacity(PAST),
+            scratch: vec![0.0; 64],
+        }
+    }
+}
+
+// A donor's signal state goes from the tick thread's copy, encoded off RT
+// under its COMPUTE_VERSION, over the transfer channel to a joiner, which
+// installs it over its own Default: the joiner's state is the donor's
+// but for the scratch left out. A core of another version is refused
+// before it is installed, and a state past the declared size is refused
+// by the donor without a byte sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_state_round_trips_from_the_donors_copy_to_the_joiners_install() {
+    assert_eq!(CORE_MAX as u64, mfdk::signal::CORE_MAX_BYTES);
+    let ca = Ca::new();
+    let dir = TempDir::new().unwrap();
+    let donor = one(&ca, &dir).await;
+    let (mut copies, mut copier) = mfdk_rt::donor::donor(SIGNAL);
+    let (cores, mut calls) = mpsc::channel(1);
+    donor.endpoint.donate(cores, SIGNAL);
+    let mut live = Filter {
+        gain: 0.5,
+        at: 17,
+        ..Filter::default()
+    };
+    live.past.extend((0..PAST).map(|i| i as f32 / 3.0));
+    live.scratch[0] = 9.0;
+    let mut grown = live.clone();
+    grown.past.push(1.0);
+    let sent = live.clone();
+    let control = tokio::spawn(async move {
+        for state in [live, grown] {
+            let CoreCall { request, answer } = calls.recv().await.unwrap();
+            assert!(copies.request(request.horizon));
+            // Ticks of 20 ns: the tick thread copies at the first boundary
+            // whose next tick reaches the horizon.
+            let k0 = (0..)
+                .find(|k| copier.copy(*k, 20 * (k + 1), &state))
+                .unwrap();
+            assert_eq!(k0, 1);
+            let core = match copies.copied().unwrap() {
+                Ok(copied) => Ok(Core {
+                    k0: copied.k0,
+                    next: copied.next,
+                    compute_version: 1,
+                    bytes: copied.bytes.to_vec(),
+                }),
+                Err(too_large) => Err(CoreRefused::TooLarge {
+                    bytes: too_large.bytes,
+                }),
+            };
+            answer.send(core).unwrap();
+        }
+    });
+    let hello = Hello {
+        node: 2,
+        wire: WIRE,
+        digests: vec![],
+    };
+    let joiner = Network::new(ca.tls().1, Endpoint::new(hello, true).0);
+    let request = CoreRequest { horizon: 40 };
+    let core = joiner.core(1, &donor.addr, request, SIGNAL).await.unwrap();
+    let core = core.unwrap();
+    assert_eq!((core.k0, core.next, core.bytes.len()), (1, 40, SIGNAL));
+    assert!(matches!(core.check(2), Err(Failed::Refused)));
+    core.check(1).unwrap();
+    let mut installed = Filter::default();
+    mfdk::signal::restore(&mut installed, &core.bytes).unwrap();
+    let carried = Filter {
+        scratch: vec![0.0; 64],
+        ..sent
+    };
+    assert!(installed == carried, "the joiner holds the donor's state");
+    let large = joiner.core(1, &donor.addr, request, SIGNAL).await.unwrap();
+    let bytes = SIGNAL as u64 + 4;
+    assert_eq!(large, Err(CoreRefused::TooLarge { bytes }));
+    control.await.unwrap();
     donor.stop().await;
 }
 

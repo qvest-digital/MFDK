@@ -28,6 +28,10 @@ tokio-rustls = { version = "0.26", default-features = false }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+# A signal state deriving Snapshot and the donor's copy of it, for the
+# core's round trip.
+mfdk = { path = "../mfdk" }
+mfdk-rt = { path = "../mfdk-rt" }
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }
 rcgen = "0.14"
 tempfile = "3"

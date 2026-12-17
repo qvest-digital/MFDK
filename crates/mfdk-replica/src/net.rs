@@ -88,12 +88,15 @@ pub struct CoreCall {
     pub answer: oneshot::Sender<Result<Core, CoreRefused>>,
 }
 
+/// Where a donor's core requests go, and the largest core it sends.
+type Donation = (mpsc::Sender<CoreCall>, usize);
+
 /// This voter's [`Hello`], the ones its peers sent, and where the core
 /// requests it answers go.
 #[derive(Clone)]
 pub struct Endpoint {
     hello: Arc<Hello>,
-    cores: Arc<Mutex<Option<mpsc::Sender<CoreCall>>>>,
+    cores: Arc<Mutex<Option<Donation>>>,
     joining: Arc<AtomicBool>,
     peers: Arc<Mutex<BTreeMap<NodeId, Hello>>>,
     refused: Arc<Mutex<BTreeSet<NodeId>>>,
@@ -134,18 +137,19 @@ impl Endpoint {
     }
 
     /// Hands the core requests peers make to `cores`, whose owner answers
-    /// each once it copied its core. Until then, or once `cores` closed or
-    /// its owner dropped the answer, a request is answered
-    /// [`CoreRefused::NotBuilt`].
-    pub fn donate(&self, cores: mpsc::Sender<CoreCall>) {
-        *lock(&self.cores) = Some(cores);
+    /// each once it copied its core, of at most `max` bytes: the
+    /// component's declared largest signal state, within [`CORE_MAX`].
+    /// Until then, or once `cores` closed or its owner dropped the answer,
+    /// a request is answered [`CoreRefused::NotBuilt`].
+    pub fn donate(&self, cores: mpsc::Sender<CoreCall>, max: usize) {
+        *lock(&self.cores) = Some((cores, max.min(CORE_MAX)));
     }
 
     /// Answers one core request: the donor's core, refused as not built
     /// when its next tick starts before the request's horizon, and as too
-    /// large past [`CORE_MAX`].
+    /// large past the largest core it sends.
     async fn core(&self, request: CoreRequest) -> Result<Core, CoreRefused> {
-        let cores = lock(&self.cores).clone().ok_or(CoreRefused::NotBuilt)?;
+        let (cores, max) = lock(&self.cores).clone().ok_or(CoreRefused::NotBuilt)?;
         let (answer, rx) = oneshot::channel();
         let call = CoreCall { request, answer };
         cores.send(call).await.map_err(|_| CoreRefused::NotBuilt)?;
@@ -153,7 +157,7 @@ impl Endpoint {
         if !request.admits(core.next) {
             return Err(CoreRefused::NotBuilt);
         }
-        if core.bytes.len() > CORE_MAX {
+        if core.bytes.len() > max {
             let bytes = core.bytes.len() as u64;
             return Err(CoreRefused::TooLarge { bytes });
         }
@@ -332,7 +336,8 @@ impl Network {
     /// Asks the voter `target` at `addr` for its core, on the transfer
     /// connection it shares with snapshots. The donor answers once it
     /// copied its core, which may take ticks, and sends it in chunks. A
-    /// head announcing more than [`CORE_MAX`] bytes is refused as too
+    /// head announcing more than `max` bytes, the component's declared
+    /// largest signal state, or more than [`CORE_MAX`], is refused as too
     /// large before any chunk is taken. Dropping the call leaves the
     /// connection open: the chunks still coming are read and dropped, and
     /// a snapshot sent on it goes on. An answer out of order closes it.
@@ -341,6 +346,7 @@ impl Network {
         target: NodeId,
         addr: &str,
         request: CoreRequest,
+        max: usize,
     ) -> io::Result<Result<Core, CoreRefused>> {
         let link = lock(&self.links).entry(target).or_default().clone();
         let dial = || dial(&self.tls, &self.endpoint, target, addr);
@@ -357,7 +363,7 @@ impl Network {
             Answer::Core(Err(refused)) => return Ok(Err(refused)),
             _ => return Err(invalid("a core call answered with another kind")),
         };
-        if head.len > CORE_MAX as u64 {
+        if head.len > max.min(CORE_MAX) as u64 {
             return Ok(Err(CoreRefused::TooLarge { bytes: head.len }));
         }
         let mut bytes = Vec::with_capacity(head.len as usize);
@@ -880,6 +886,15 @@ mod tests {
         answers: Vec<Answer>,
         hang_up: bool,
     ) -> (io::Result<Result<Core, CoreRefused>>, bool) {
+        ask_core_of(answers, hang_up, CORE_MAX).await
+    }
+
+    /// [`ask_core`] by a joiner that takes at most `max` bytes.
+    async fn ask_core_of(
+        answers: Vec<Answer>,
+        hang_up: bool,
+        max: usize,
+    ) -> (io::Result<Result<Core, CoreRefused>>, bool) {
         let (link, _, mut far) = open_link();
         let conn = link.transfer.conn.lock().await.clone().unwrap();
         let network = Network::new(tls(), Endpoint::new(hello(1, WIRE), false).0);
@@ -895,7 +910,7 @@ mod tests {
             (!hang_up).then_some(far)
         });
         let request = CoreRequest { horizon: 0 };
-        let asked = network.core(2, "127.0.0.1:1", request);
+        let asked = network.core(2, "127.0.0.1:1", request, max);
         let got = tokio::time::timeout(Duration::from_secs(5), asked).await;
         let _far = donor.await.unwrap();
         (got.expect("the core call ends"), conn.is_open())
@@ -1037,20 +1052,25 @@ mod tests {
         }
     }
 
-    // The joiner refuses a head announcing more than CORE_MAX bytes before
-    // it takes a chunk, as a donor of another build might send, and keeps
-    // the connection.
+    // The joiner refuses a head announcing more than its declared largest
+    // signal state, or than CORE_MAX whatever it declares, before it takes
+    // a chunk, as a donor of another build might send, and keeps the
+    // connection.
     #[tokio::test]
-    async fn a_core_head_past_core_max_is_refused_by_the_joiner() {
-        let len = CORE_MAX as u64 + 1;
-        let (got, open) = ask_core(vec![Answer::Core(Ok(core_head(len)))], false).await;
-        assert_eq!(got.unwrap(), Err(CoreRefused::TooLarge { bytes: len }));
-        assert!(open);
+    async fn a_core_head_past_the_declared_size_is_refused_by_the_joiner() {
+        for (max, len) in [(1 << 20, (1 << 20) + 1), (usize::MAX, CORE_MAX + 1)] {
+            let head = vec![Answer::Core(Ok(core_head(len as u64)))];
+            let (got, open) = ask_core_of(head, false, max).await;
+            let bytes = len as u64;
+            assert_eq!(got.unwrap(), Err(CoreRefused::TooLarge { bytes }));
+            assert!(open);
+        }
     }
 
     // A donor answers a core request with the core its owner copied, at
-    // most CORE_MAX bytes and of a tick starting at or after the
-    // request's horizon; else, and while it donates nothing, it refuses.
+    // most its declared largest signal state and of a tick starting at or
+    // after the request's horizon; else, and while it donates nothing, it
+    // refuses.
     #[tokio::test]
     async fn a_donor_answers_with_a_core_the_request_admits() {
         let endpoint = Endpoint::new(hello(1, WIRE), false).0;
@@ -1065,13 +1085,14 @@ mod tests {
             bytes: vec![0; len],
         };
         let (cores, mut calls) = mpsc::channel(1);
-        endpoint.donate(cores);
+        let max = 1 << 20;
+        endpoint.donate(cores, max);
         let owner = tokio::spawn(async move {
             let answers = [
                 None,
                 Some(core(20, 1)),
-                Some(core(40, CORE_MAX)),
-                Some(core(40, CORE_MAX + 1)),
+                Some(core(40, max)),
+                Some(core(40, max + 1)),
             ];
             for answer in answers {
                 let call: CoreCall = calls.recv().await.unwrap();
@@ -1083,9 +1104,9 @@ mod tests {
         assert_eq!(endpoint.core(request).await, refused, "answer dropped");
         assert_eq!(endpoint.core(request).await, refused, "before the horizon");
         let fits = endpoint.core(request).await.unwrap();
-        assert_eq!(fits.bytes.len(), CORE_MAX);
+        assert_eq!(fits.bytes.len(), max);
         let large = endpoint.core(request).await;
-        let bytes = CORE_MAX as u64 + 1;
+        let bytes = max as u64 + 1;
         assert_eq!(large, Err(CoreRefused::TooLarge { bytes }));
         owner.await.unwrap();
         assert_eq!(endpoint.core(request).await, refused, "channel closed");
