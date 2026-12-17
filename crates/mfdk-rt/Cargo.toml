@@ -20,6 +20,7 @@ loom = "0.7"
 
 [dev-dependencies]
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }
+tempfile = "3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(mfdk_rtsan)", "cfg(mfdk_lint_probe)"] }
