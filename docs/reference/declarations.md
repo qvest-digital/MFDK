@@ -46,6 +46,37 @@ A 64-bit integer holds values up to 2^53 - 1 in magnitude, as the
 vocabulary does; a larger value does not encode. Floats, `HashMap`,
 `HashSet`, `usize`, tuples and generic types are refused at compile time.
 
+A signal state, the `self` of `process`, derives `Snapshot` instead.
+It has no vocabulary type: `Snapshot` copies the raw bytes of each
+field in declaration order, one `memcpy` per run of integers, floats or
+`bool`s, and allocates nothing, so a class-3 donor's tick thread runs
+it ([Joins](../concepts/joins.md#the-donors-copy)). A field is an
+integer of any width, `f32`, `f64`, `bool`, an array, a `Vec` or a
+`Box<[T]>` of one, or a type deriving `Snapshot`; `#[mfdk(skip)]`
+leaves a field out, and the joiner takes it from `Default`. Any other
+field type does not compile. A type deriving `Snapshot` implements
+`Default`, which a joiner builds the state with and a list of the type
+grows by.
+
+```text
+gain: f32   line: Vec<f32>                                   taps: Box<[f32]>
+4 bytes     len u64, capacity u64, 4 x len bytes (memcpy)    len u64, 4 x len bytes
+```
+
+- A list carries its length and its capacity, a boxed slice its
+  length. The tick thread allocates nothing, but `mem::swap`,
+  `mem::take` or `Vec::swap` move an allocation between fields, so a
+  list may hold the capacity `Default` gave another, and a boxed slice
+  another's length. The joiner gives each list the donor's capacity and
+  each boxed slice the donor's length, off RT, and holds the donor's
+  state and the headroom of each of its lists.
+- The lists and boxed slices of one state hold at most 256 MiB of items
+  in all, a zero-sized item counted as one byte; a core naming more is
+  refused.
+- Admission takes the copy at 2 GB/s, the rate of a `memcpy`. A list of
+  a type deriving `Snapshot` copies field by field for each item, slower
+  than that, and admission does not see it.
+
 ## Attributes
 
 | Derive | On | Keys |
@@ -55,6 +86,7 @@ vocabulary does; a larger value does not encode. Floats, `HashMap`,
 | `Commands` | argument | `default`, `range`, `max_len` |
 | `State` | type | `version` |
 | `State` | field | `default`, `range`, `max_len`, `view = skip` |
+| `Snapshot` | field | `skip` |
 
 - `range = lo..=hi` takes integer literals inside the field type's values.
 - `default` takes a value of the field's type, or a literal the type reads:

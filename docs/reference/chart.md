@@ -151,11 +151,16 @@ and `IPC_LOCK` and may escalate privileges.
 Engine memory is a request equal to the limit:
 
 ```
-memoryBaseMiB + ringsMiB + heapMiB (+ storeMiB at n and 2w)
+memoryBaseMiB + ringsMiB + heapMiB (+ storeMiB at n and 2w) + signal
 ringsMiB = ceil(1.1 x the sum of the output rings in MiB)
 heapMiB  = ceil(8 MiB + state.maxBytes + 1 MiB)
+signal   = 3 x signalMiB at n and 2w, 1 x signalMiB as a singleton
+signalMiB = ceil(state.signalMaxBytes), set for an unbounded component only
 storeMiB = ceil(2 x (2 x (state.maxBytes + 1 MiB) + 8 MiB))
 ```
+
+At n and 2w an engine holds the live signal state, a core in transfer
+and the replay's copy of one; a singleton transfers no core.
 
 An output ring holds 200 ms of history plus one grain at the fastest
 rate a booking can run the domain at: its literal rate, or the fastest
