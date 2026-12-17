@@ -1,0 +1,19 @@
+[package]
+name = "mfdk-cli"
+description = "The mfdk command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "mfdk"
+path = "src/main.rs"
+
+[dependencies]
+mfdk-golden = { path = "../mfdk-golden" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

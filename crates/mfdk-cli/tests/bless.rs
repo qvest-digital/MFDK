@@ -1,0 +1,266 @@
+//! `mfdk bless` against a git repository of its own, whose default branch
+//! holds merged rows: what it adopts from CI, what it prunes, that it
+//! needs a merge base, what a dry run exits with, and that it refuses a
+//! runner built with the offline index math. The function crate's binary
+//! writes a fixed row, standing in for golden mode.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use mfdk_golden::{Key, Platform, Row, Table};
+
+/// A platform other than the host's: the arch a host blesses under
+/// emulation or takes from CI.
+fn other() -> Platform {
+    *mfdk_golden::PLATFORMS
+        .iter()
+        .find(|p| **p != Platform::host())
+        .unwrap()
+}
+
+fn row(triple: &str, compute: u32, hash: &str) -> Row {
+    Row::new(Key::new("s", triple, [1, compute, 1]), [("out", hash)], "0")
+}
+
+fn table(rows: &[Row]) -> String {
+    let mut t = Table::default();
+    for r in rows {
+        t.insert(r.clone());
+    }
+    t.to_text()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn bless(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mfdk"))
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .env_remove("RUSTFLAGS")
+        .arg("bless")
+        .args(["--manifest-path", &dir.join("Cargo.toml").to_string_lossy()])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// Writes the crate's `Cargo.lock`, which a `--locked` build needs.
+fn lockfile(dir: &Path) {
+    let status = Command::new("cargo")
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// A function crate whose default branch `main` holds one merged row of
+/// the other arch, checked out on a branch of its own.
+fn repository() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let golden = dir.join("tests/golden");
+    fs::create_dir_all(&golden).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"f\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [[bin]]\nname = \"f\"\npath = \"main.rs\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    // Golden mode's interface: `--mfdk-golden <scenario> <out>`.
+    let computed = table(&[row(Platform::host().triple, 1, "computed")]);
+    fs::write(
+        dir.join("main.rs"),
+        format!(
+            "fn main() {{\n    let out = std::env::args().nth(3).unwrap();\n    \
+             std::fs::write(out, {computed:?}).unwrap();\n}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+    fs::write(
+        dir.join("mfdk.descriptor.json"),
+        r#"{"platforms": {"values": ["linux/amd64", "linux/arm64"]}}"#,
+    )
+    .unwrap();
+    fs::write(golden.join("s.json"), r#"{"range": [0, 1]}"#).unwrap();
+    fs::write(
+        golden.join("s.rows.json"),
+        table(&[row(other().triple, 1, "merged")]),
+    )
+    .unwrap();
+    lockfile(dir);
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "rows"]);
+    git(dir, &["checkout", "-q", "-b", "work"]);
+    tmp
+}
+
+// CI's rows fill in what the host cannot bless natively, a new version's
+// row here, and leave the merged row and the host's own alone.
+#[test]
+fn from_ci_adopts_the_other_arch_rows_this_branch_lacks() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let ci = dir.join("ci/golden-rows/f");
+    fs::create_dir_all(&ci).unwrap();
+    let new = row(other().triple, 2, "ci");
+    let ci_rows = [
+        row(other().triple, 1, "differs"),
+        new.clone(),
+        row(Platform::host().triple, 2, "host"),
+    ];
+    fs::write(ci.join("s.rows.json"), table(&ci_rows)).unwrap();
+
+    let out = bless(
+        dir,
+        &[
+            "--from-ci",
+            &dir.join("ci").to_string_lossy(),
+            "--base",
+            "main",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("wrote: {}\n", new.key)
+    );
+    let rows = fs::read_to_string(dir.join("tests/golden/s.rows.json")).unwrap();
+    assert_eq!(rows, table(&[row(other().triple, 1, "merged"), new]));
+}
+
+// A scenario removed from the tree takes its rows, merged ones included,
+// only with --prune.
+#[test]
+fn prune_removes_the_rows_of_a_removed_scenario() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let empty = dir.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    fs::remove_file(dir.join("tests/golden/s.json")).unwrap();
+    let from_ci = ["--from-ci", &empty.to_string_lossy(), "--base", "main"].map(String::from);
+
+    let out = bless(dir, &from_ci.each_ref().map(String::as_str));
+    assert!(out.status.success());
+    assert!(dir.join("tests/golden/s.rows.json").exists());
+
+    let mut args = from_ci.to_vec();
+    args.push("--prune".into());
+    let out = bless(dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("pruned: s on "));
+    assert!(!dir.join("tests/golden/s.rows.json").exists());
+}
+
+#[test]
+fn a_bless_without_a_merge_base_is_an_error() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let out = bless(
+        dir,
+        &["--from-ci", &dir.to_string_lossy(), "--base", "origin/main"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no_baseline"));
+}
+
+#[test]
+fn an_unknown_verb_is_a_usage_error() {
+    let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
+        .arg("blss")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: mfdk bless"));
+}
+
+// CI's gate rests on the dry run's exit code: 1 on any finding.
+#[test]
+fn a_dry_run_with_a_finding_exits_1_and_writes_nothing() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let before = fs::read_to_string(dir.join("tests/golden/s.rows.json")).unwrap();
+    let out = bless(dir, &["--dry-run", "--arch", "host", "--base", "main"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("MFDK-GLD-001 missed bless: s on"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("tests/golden/s.rows.json")).unwrap(),
+        before
+    );
+    // The bless writes the row, and the dry run then passes.
+    assert!(
+        bless(dir, &["--arch", "host", "--base", "main"])
+            .status
+            .success()
+    );
+    let out = bless(dir, &["--dry-run", "--arch", "host", "--base", "main"]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+// The offline index math is for tests only: a release build that turns
+// it on is not the binary that ships golden mode.
+#[test]
+fn a_runner_built_with_the_offline_index_math_is_refused() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let time = dir.join("mfdk-time");
+    fs::create_dir_all(&time).unwrap();
+    fs::write(
+        time.join("Cargo.toml"),
+        "[package]\nname = \"mfdk-time\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [lib]\npath = \"lib.rs\"\n\n[features]\nharness = []\n",
+    )
+    .unwrap();
+    fs::write(time.join("lib.rs"), "").unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap().replace(
+        "[workspace]",
+        "[dependencies]\nmfdk-time = { path = \"mfdk-time\", features = [\"harness\"] }\n\n[workspace]",
+    );
+    fs::write(&manifest, text).unwrap();
+    lockfile(dir);
+    let out = bless(dir, &["--dry-run", "--arch", "host", "--base", "main"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("compiles the offline index math"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn emulation_without_a_sysroot_is_an_error() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
+        .env_remove("QEMU_LD_PREFIX")
+        .args(["bless", "--dry-run", "--base", "main", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("QEMU_LD_PREFIX"));
+}

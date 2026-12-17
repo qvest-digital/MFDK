@@ -1010,6 +1010,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-cli"
+version = "0.0.0"
+dependencies = [
+ "mfdk-golden",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mfdk-describe"
 version = "0.0.0"
 dependencies = [
