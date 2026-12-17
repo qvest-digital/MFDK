@@ -292,6 +292,31 @@ component!(FollowsNothing, St, |d: &mut Describe| {
         .geometry(Geometry::follow(In::new("src")));
 });
 
+component!(FollowsFamily, St, |d: &mut Describe| {
+    base(d);
+    d.input(InFamily::<Video>::new("srcs", "^src-[0-9]$"))
+        .formats(["video/v210"]);
+    d.output(Out::<Video>::new("pgm"))
+        .domain(TICK)
+        .format("video/v210")
+        .geometry(Geometry::follow(In::new("srcs")));
+});
+
+/// A component whose function has no name.
+pub struct Nameless;
+impl Function for Nameless {
+    const NAME: &'static str = "";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl Component for Nameless {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    fn describe(d: &mut Describe) {
+        base(d);
+    }
+}
+
 #[test]
 fn the_descriptor_refuses_what_no_booking_can_run() {
     for (e, at) in [
@@ -320,6 +345,11 @@ fn the_descriptor_refuses_what_no_booking_can_run() {
             descriptor::descriptor::<FollowsNothing>(),
             "/components/0/outputs/1/geometry/follow",
         ),
+        (
+            descriptor::descriptor::<FollowsFamily>(),
+            "/components/0/outputs/1/geometry/follow",
+        ),
+        (descriptor::descriptor::<Nameless>(), "/function/name"),
     ] {
         assert_eq!(e.unwrap_err().at, at);
     }

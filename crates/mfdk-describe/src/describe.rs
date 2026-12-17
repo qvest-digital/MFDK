@@ -2108,6 +2108,16 @@ mod tests {
         assert!(audio.render(Rational::new(48_000, 1), 480).is_err());
     }
 
+    #[test]
+    fn a_domain_needs_a_name() {
+        let mut d = Describe::default();
+        let domain = d.domain(Domain::new("")).rate(Rate::lit(50, 1));
+        assert_eq!(
+            domain.render(Rational::new(50, 1), 1).unwrap_err().at,
+            "/components/0/domains/"
+        );
+    }
+
     /// A parameter set with `channels`, an integer of 1 to 16, and `gain`,
     /// one of -16 to 16.
     fn params() -> Type {
@@ -2196,6 +2206,31 @@ mod tests {
         assert_eq!(family.render("/i", &p).unwrap_err().at, "/i/fill/default");
         assert!(d.input(SRC).render("/i", &p).is_err(), "no formats");
         assert_eq!(
+            d.input(In::<Video>::new(""))
+                .formats(["video/v210"])
+                .render("/i", &p)
+                .unwrap_err()
+                .at,
+            "/i/name"
+        );
+        assert_eq!(
+            d.input(InFamily::<Audio>::new("mics", ""))
+                .formats(["audio/float32"])
+                .render("/i", &p)
+                .unwrap_err()
+                .at,
+            "/i/namePattern"
+        );
+        assert_eq!(
+            d.input(MICS)
+                .formats(["audio/float32"])
+                .caps(Caps::audio(["audio/float32"]).frame(1, 1))
+                .render("/i", &p)
+                .unwrap_err()
+                .at,
+            "/i/caps/frame"
+        );
+        assert_eq!(
             d.input(SRC).formats([""]).render("/i", &p).unwrap_err().at,
             "/i/formats/0"
         );
@@ -2281,6 +2316,10 @@ mod tests {
                 Geometry::video(Expr::lit(1), Expr::lit(1)).colorimetry("", "SDR"),
                 "/o/geometry/colorspace",
             ),
+            (
+                Geometry::video(Expr::lit(1), Expr::lit(1)).colorimetry("BT709", ""),
+                "/o/geometry/transfer",
+            ),
         ] {
             pgm.geometry(geometry);
             assert_eq!(pgm.render("/o", &p, &inputs).unwrap_err().at, at);
@@ -2332,6 +2371,23 @@ mod tests {
         );
         aux.format("");
         assert_eq!(aux.render("/o", &p, &inputs).unwrap_err().at, "/o/format");
+        assert_eq!(
+            d.output(Out::<Video>::new(""))
+                .render("/o", &p, &inputs)
+                .unwrap_err()
+                .at,
+            "/o/name"
+        );
+        assert_eq!(
+            d.output(OutFamily::<Video>::new("aux", ""))
+                .domain(V)
+                .format("video/v210")
+                .geometry(Geometry::follow(SRC))
+                .render("/o", &p, &inputs)
+                .unwrap_err()
+                .at,
+            "/o/namePattern"
+        );
         assert!(
             d.output(MIX).render("/o", &p, &inputs).is_err(),
             "no domain"
@@ -2464,7 +2520,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 22] = [
+        let cases: [(Declare, &str); 24] = [
             (
                 |d| {
                     d.roles(&[]);
@@ -2547,6 +2603,12 @@ mod tests {
             ),
             (
                 |d| {
+                    d.log_event("", &[]);
+                },
+                "/logEvents/0/name",
+            ),
+            (
+                |d| {
                     d.log_event("e", &[""]);
                 },
                 "/logEvents/0/fields/0",
@@ -2591,6 +2653,12 @@ mod tests {
             ),
             (
                 |d| {
+                    d.extension(Extension::new(""));
+                },
+                "/extensions/0/name",
+            ),
+            (
+                |d| {
                     d.extension(Extension::new("x"))
                         .extension(Extension::new("x"));
                 },
@@ -2621,6 +2689,13 @@ mod tests {
                     digest: String::new(),
                 }),
                 "/components/0/devices/0/backend/bitstream/digest",
+            ),
+            (
+                Device::new("r", 1).backend(Backend::Accelerator {
+                    kind: String::new(),
+                    arch: "a1".into(),
+                }),
+                "/components/0/devices/0/backend/accelerator/kind",
             ),
             (
                 Device::new("r", 1).backend(Backend::Accelerator {
