@@ -17,6 +17,7 @@ pub mod contact;
 pub mod entry;
 mod error;
 pub mod exchange;
+pub mod leader;
 pub mod net;
 pub mod quorum;
 pub mod report;

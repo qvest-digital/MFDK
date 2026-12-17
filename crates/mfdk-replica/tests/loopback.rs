@@ -92,7 +92,10 @@ impl<S: State + Clone> Voter<S> {
         let hello = Hello {
             node: id,
             wire,
-            digests: vec![(format!("command-{id}"), [id as u8; 32])],
+            digests: vec![
+                ("cut".to_string(), [1; 32]),
+                (format!("command-{id}"), [id as u8; 32]),
+            ],
         };
         let (endpoint, refusals) = Endpoint::new(hello, start == Start::Joining);
         let (acceptor, connector) = ca.tls();
@@ -210,12 +213,12 @@ async fn three_voters_replicate_over_mutual_tls() {
     }
     // Each side learned the other's Hello, digests included.
     assert_eq!(
-        v[1].endpoint.peer(1).unwrap().digests,
-        [("command-1".to_string(), [1; 32])]
+        v[1].endpoint.peer(1).unwrap().digests[1],
+        ("command-1".to_string(), [1; 32])
     );
     assert_eq!(
-        v[0].endpoint.peer(2).unwrap().digests,
-        [("command-2".to_string(), [2; 32])]
+        v[0].endpoint.peer(2).unwrap().digests[1],
+        ("command-2".to_string(), [2; 32])
     );
 }
 
@@ -534,7 +537,7 @@ struct Contacts {
 }
 
 impl Contacts {
-    async fn start(ca: &Ca, voters: &[Voter], links: bool) -> Contacts {
+    async fn start<S>(ca: &Ca, voters: &[Voter<S>], links: bool) -> Contacts {
         let listeners: Vec<_> = voters
             .iter()
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -940,4 +943,128 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
     for voter in v {
         voter.stop().await;
     }
+}
+
+// The leader's turn on three voters: it enables the digest every voter
+// announces in its Hello, then stamps a command at or above the floor it
+// takes from E. Every voter admits the command at that stamp and holds it
+// in time. Once the pending set is full, the next command is refused
+// before it reaches the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
+    use mfdk_replica::entry::{
+        Body, CommandId, Envelope, Late, Principal, Receipt, Request, Requested,
+    };
+    use mfdk_replica::exchange::tai_now;
+    use mfdk_replica::leader::{Leader, Refused, Turn};
+    use mfdk_replica::stamp::Lead;
+    use mfdk_replica::timeline::Commands;
+    use mfdk_time::{Harness, Rate};
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| TempDir::new().unwrap());
+    let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+    let v = three_with(&ca, &dirs, || Shared::new(Commands::new(known.clone()))).await;
+    let contacts = Contacts::start(&ca, &v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    for voter in &v {
+        contacts.of(voter.id).follow(&voter.store);
+        contacts
+            .of(voter.id)
+            .with(|c, now| c.set_processed(Some(now), None));
+    }
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let own: Vec<_> = known.clone().into_iter().collect();
+    let peers: Vec<_> = [2, 3]
+        .map(|p| v[0].endpoint.peer(p).unwrap().digests)
+        .to_vec();
+    let announced = [&own[..], &peers[0][..], &peers[1][..]];
+    let envelope = |id: u8, args: usize, requested| {
+        let request = Request {
+            key: None,
+            principal: Principal::default(),
+            name: "cut".into(),
+            digest: [1; 32],
+            args: vec![0; args],
+            requested,
+            late: Late::Earliest,
+            expires: None,
+        };
+        let receipt = Receipt {
+            replica: 1,
+            tai: tai_now(),
+        };
+        Envelope::receive(request, CommandId([id; 16]), receipt).unwrap()
+    };
+    let turn = async |leader: &mut Leader| -> Turn {
+        let m = v[0].raft.metrics().borrow().clone();
+        let next = m.last_log_index.unwrap_or(0) + 1;
+        let admission = v[0].log.get().admission().clone();
+        let turn = contacts.of(1).with(|c, now| {
+            leader.turn(
+                &Harness,
+                c,
+                &admission,
+                &announced,
+                m.current_term,
+                next,
+                now,
+            )
+        });
+        for entry in &turn.entries {
+            let body = entry.encode().unwrap();
+            let index = v[0].raft.client_write(body).await.unwrap().log_id.index;
+            leader.written(&Harness, index, entry, tai_now());
+            for voter in &v {
+                voter
+                    .raft
+                    .wait(WAIT)
+                    .applied_index_at_least(Some(index), "applied")
+                    .await
+                    .unwrap();
+            }
+        }
+        turn
+    };
+
+    leader.receive(envelope(1, 0, Requested::Immediate));
+    let first = turn(&mut leader).await;
+    assert_eq!(
+        first.entries[0].body,
+        Body::EnableCommands(vec![("cut".into(), [1; 32])])
+    );
+    let Body::Commands(commands) = &first.entries[1].body else {
+        panic!("{first:?}");
+    };
+    let apply_at = commands[0].1.apply_at;
+    assert!(apply_at >= first.entries[1].floor_ns);
+    for voter in &v {
+        let slots: Vec<_> = voter.log.get().admission().pending().map(|s| s.0).collect();
+        assert_eq!(slots, [apply_at], "voter {}", voter.id);
+    }
+    until("every voter holds it in time", || {
+        (1..=3).all(|i| {
+            contacts.of(i).with(|c, _| {
+                c.known()
+                    .iter()
+                    .any(|k| k.apply_ns == apply_at && k.held == Held::InTime)
+            })
+        })
+    })
+    .await;
+
+    // Far ahead, so E passes none of them while the test runs.
+    let ahead = Requested::Absolute(tai_now() + 60 * 1_000_000_000);
+    for id in 2..6 {
+        leader.receive(envelope(id, 56 << 10, ahead));
+    }
+    let full = turn(&mut leader).await;
+    assert_eq!((full.entries.len(), full.refused.len()), (2, 0), "{full:?}");
+    leader.receive(envelope(6, 56 << 10, ahead));
+    let refused = turn(&mut leader).await;
+    assert!(refused.entries.is_empty());
+    assert_eq!(
+        refused.refused,
+        [(CommandId([6; 16]), Refused::ScheduleFull)]
+    );
 }

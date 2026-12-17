@@ -217,6 +217,8 @@ pub struct Contact {
     slack_dropped: u64,
     jitter: Histogram,
     ticks: Fixed<Status, TICKS>,
+    /// Slack records the other voters reported, for the leader's lead.
+    slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     out: Box<Report>,
 }
 
@@ -254,6 +256,7 @@ impl Contact {
             slack_dropped: 0,
             jitter: Histogram::default(),
             ticks: Fixed::new(),
+            slack_in: Fixed::new(),
             out: Box::default(),
         }
     }
@@ -340,7 +343,15 @@ impl Contact {
         }
     }
 
-    /// The slack records dropped because the queue was full.
+    /// Takes the slack records the other voters reported since the last
+    /// call, with who reported each.
+    pub fn take_slack(&mut self) -> std::vec::Vec<(NodeId, Slack)> {
+        let taken = self.slack_in.to_vec();
+        self.slack_in.clear();
+        taken
+    }
+
+    /// The slack records dropped because a queue was full.
     pub fn slack_dropped(&self) -> u64 {
         self.slack_dropped
     }
@@ -538,6 +549,14 @@ impl Contact {
         if peer.last.as_ref().is_some_and(|l| l.seq >= report.seq) {
             return;
         }
+        for &slack in &report.slack {
+            if self.slack_in.push((report.from, slack)).is_err() {
+                self.slack_dropped += 1;
+            }
+        }
+        let Some(peer) = self.peer_mut(report.from) else {
+            return;
+        };
         if peer.silent(received_at, silence) {
             peer.silent_until = Some(received_at);
         }
