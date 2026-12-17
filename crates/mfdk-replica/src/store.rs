@@ -90,13 +90,16 @@ type Guard = Box<dyn Fn(&[u8]) -> Result<(), Error> + Send>;
 /// A change to the stored log, in the order the store makes them.
 #[derive(Debug)]
 pub enum Change<'a> {
-    /// An entry the store held when observing began, which may be
-    /// committed and applied already.
+    /// An entry the store held when observing began at or below its
+    /// snapshot's last entry: committed and applied already.
     Held(&'a Entry<TypeConfig>),
     /// The log dropped every entry from this index on.
     Truncated(u64),
-    /// The store wrote and holds this entry.
+    /// The store holds this entry above its snapshot: written now, or
+    /// held when observing began.
     Stored(&'a Entry<TypeConfig>),
+    /// The log committed this entry, and the state machine applies it now.
+    Committed(&'a Entry<TypeConfig>),
 }
 
 type Observer = Box<dyn Fn(Change<'_>) + Send>;
@@ -354,16 +357,29 @@ impl Store {
         Ok(())
     }
 
-    /// Calls `f` with every entry the store holds, as [`Change::Held`],
-    /// then with every later
-    /// change to the log once it is written: a truncation before any
-    /// entry that replaces what it dropped.
+    /// Calls `f` with every entry the store holds, as [`Change::Held`] up
+    /// to its snapshot's last entry and as [`Change::Stored`] above it,
+    /// then with every later change to the log once it is written: a
+    /// truncation before any entry that replaces what it dropped, and
+    /// each commit as the state machine applies it.
     pub fn observe(&self, f: impl Fn(Change<'_>) + Send + 'static) {
         let mut g = self.lock();
+        let applied = g.snapshot.as_ref().and_then(|(m, _)| m.last_log_id);
         for (entry, _) in g.entries.values() {
-            f(Change::Held(entry));
+            if applied.is_some_and(|a| entry.log_id.index <= a.index) {
+                f(Change::Held(entry));
+            } else {
+                f(Change::Stored(entry));
+            }
         }
         g.observer = Some(Box::new(f));
+    }
+
+    /// Hands the observer an entry the state machine applies.
+    pub(crate) fn committed(&self, entry: &Entry<TypeConfig>) {
+        if let Some(f) = &self.lock().observer {
+            f(Change::Committed(entry));
+        }
     }
 
     /// Writes `entries` and holds them, and signals a snapshot once due.
@@ -608,6 +624,14 @@ mod tests {
         Entry {
             log_id: LogId::new(CommittedLeaderId::new(1, 0), index),
             payload: EntryPayload::Normal(body.to_vec()),
+        }
+    }
+
+    fn snapshot_meta(index: u64) -> SnapshotMeta<NodeId, BasicNode> {
+        SnapshotMeta {
+            last_log_id: Some(entry(index, b"").log_id),
+            snapshot_id: format!("at-{index}"),
+            ..Default::default()
         }
     }
 
@@ -865,6 +889,7 @@ mod tests {
                     Change::Truncated(i) => (i, None),
                     Change::Held(e) => (e.log_id.index, Some(0)),
                     Change::Stored(e) => (e.log_id.index, Some(e.log_id.leader_id.term)),
+                    Change::Committed(e) => (e.log_id.index, Some(u64::MAX)),
                 })
             }
         });
@@ -872,11 +897,36 @@ mod tests {
         let mut replacing = entry(2, b"c");
         replacing.log_id.leader_id.term = 2;
         store.keep(vec![replacing]).unwrap();
-        let held = [(1, Some(0)), (2, Some(0))];
+        let stored = [(1, Some(1)), (2, Some(1))];
         assert_eq!(
             *seen.lock().unwrap(),
-            [held[0], held[1], (2, None), (2, Some(2))]
+            [stored[0], stored[1], (2, None), (2, Some(2))]
         );
+    }
+
+    // After a restart an entry above the snapshot may still be
+    // uncommitted, so the contact core must list it as stored; one at or
+    // below it is applied already.
+    #[test]
+    fn entries_above_the_snapshot_are_observed_as_stored_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.keep(vec![entry(1, b"a"), entry(2, b"b")]).unwrap();
+        store.save_snapshot(&snapshot_meta(1), b"state").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        store.observe({
+            let seen = seen.clone();
+            move |c| {
+                seen.lock().unwrap().push(match c {
+                    Change::Held(e) => (e.log_id.index, "held"),
+                    Change::Stored(e) => (e.log_id.index, "stored"),
+                    _ => (0, "other"),
+                })
+            }
+        });
+        store.committed(&entry(2, b"b"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, [(1, "held"), (2, "stored"), (0, "other")]);
     }
 
     #[test]

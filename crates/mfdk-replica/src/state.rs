@@ -96,6 +96,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
     {
         let mut answers = Vec::new();
         for entry in entries {
+            self.store.committed(&entry);
             let applied = match entry.payload {
                 EntryPayload::Blank => self.state.apply(entry.log_id, None),
                 EntryPayload::Normal(body) => self.state.apply(entry.log_id, Some(&body)),

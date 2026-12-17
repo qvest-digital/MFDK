@@ -439,32 +439,37 @@ impl Contact {
     }
 
     /// Takes in a change to this voter's stored log at `now`: a truncation
-    /// drops the stored entries it overwrote, and a stored command entry
-    /// raises the stamping floor to its own and is held from its earliest
-    /// apply point. An entry the store already held at start only raises
-    /// the floor: it may be applied already, and a peer's listing brings
-    /// back one that is still in time.
+    /// drops the stored entries it overwrote; a stored command entry raises
+    /// the stamping floor to its own and is held from its earliest apply
+    /// point; a commit is known from now on. An entry held at start at or
+    /// below the snapshot only raises the floor: it is applied already.
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
-        let (entry, held) = match change {
-            Change::Truncated(from) => return self.truncated(from),
-            Change::Held(entry) => (entry, true),
-            Change::Stored(entry) => (entry, false),
-        };
+        match change {
+            Change::Truncated(from) => self.truncated(from),
+            Change::Held(entry) => {
+                self.floor_of(entry);
+            }
+            Change::Stored(entry) => {
+                if let Some(a) = self.floor_of(entry) {
+                    self.stored(entry.log_id, a, None, now);
+                }
+            }
+            Change::Committed(entry) => match self.floor_of(entry) {
+                Some(a) => self.committed(entry.log_id, a, None, now),
+                None => self.note_commit(entry.log_id),
+            },
+        }
+    }
+
+    /// Raises the stamping floor to a command entry's own and returns its
+    /// earliest apply point.
+    fn floor_of(&mut self, entry: &openraft::Entry<crate::TypeConfig>) -> Option<u64> {
         let EntryPayload::Normal(body) = &entry.payload else {
-            return;
+            return None;
         };
-        let Ok(e) = crate::entry::Entry::decode(body) else {
-            return;
-        };
+        let e = crate::entry::Entry::decode(body).ok()?;
         self.raise_floor(e.floor_ns);
-        if held {
-            return;
-        }
-        if let Body::Commands(commands) = &e.body
-            && let Some(apply_ns) = commands.iter().map(|(_, s)| s.apply_at).min()
-        {
-            self.stored(entry.log_id, apply_ns, None, now);
-        }
+        e.body.apply_min()
     }
 
     /// This voter's log dropped its entries from index `from` on, to take a
@@ -1148,6 +1153,30 @@ mod tests {
         let mut c = Contact::new(1, Role::Engine, T);
         c.follow(Change::Held(&stored_entry(id(1, 5), 9 * MS, A)), 10 * MS);
         assert_eq!((held(&c, id(1, 5)), c.floor()), (None, Some(9 * MS)));
+    }
+
+    // A voter restarted on its store lists what it stores above its
+    // snapshot, so the storing majority's echo can carry it, and learns
+    // each commit as the state machine applies it.
+    #[test]
+    fn a_stored_entry_is_listed_and_its_commit_followed() {
+        let mut cs = mesh(2);
+        let e = stored_entry(id(1, 5), 9 * MS, A);
+        cs[0].follow(Change::Stored(&e), 10 * MS);
+        let mut listed = None;
+        // Listed once its apply point is within the cap and w of now.
+        cs[0].period(30 * MS, |_, r| listed = Some(r.listed.clone()));
+        assert_eq!(listed.unwrap()[0].log_id, id(1, 5));
+        cs[0].follow(Change::Committed(&e), DEADLINE - 1);
+        assert_eq!(held(&cs[0], id(1, 5)), Some(Held::InTime));
+        let blank = openraft::Entry::<crate::TypeConfig> {
+            log_id: id(1, 6),
+            payload: EntryPayload::Blank,
+        };
+        cs[0].follow(Change::Committed(&blank), DEADLINE);
+        let mut committed = None;
+        cs[0].period(DEADLINE, |_, r| committed = r.committed);
+        assert_eq!(committed, Some(id(1, 6)));
     }
 
     #[test]

@@ -256,6 +256,16 @@ pub enum Body {
     EnableCommands(Vec<(String, CommandDigest)>),
 }
 
+impl Body {
+    /// The earliest apply point the body carries, if any.
+    pub fn apply_min(&self) -> Option<u64> {
+        match self {
+            Body::Commands(commands) => commands.iter().map(|(_, s)| s.apply_at).min(),
+            Body::EnableCommands(_) => None,
+        }
+    }
+}
+
 impl Entry {
     /// The entry in postcard, refused above [`MAX_ENTRY`].
     pub fn encode(&self) -> Result<Vec<u8>, TooLarge> {
