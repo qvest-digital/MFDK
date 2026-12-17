@@ -42,6 +42,9 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Joins, snapshots and restarts](concepts/joins.md): a join as a
   learner, the snapshot's format and config hash, the contact core
   after an install, peer slots and shadow.
+- [Common-mode faults](concepts/faults.md): faults in `reduce`,
+  `derive` and `process`, the fault record, its signal handler and its
+  halt rule, and the leader's verdict.
 - [RT set-up, the denormal mode and the RT gates](concepts/rt-setup.md):
   the CPU baseline preflight, the process and thread steps and their
   report, the CPU plan, the denormal mode, the no-allocation gate,
