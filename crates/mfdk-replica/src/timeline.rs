@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use openraft::LogId;
 
 use crate::admission::{Admission, Admitted, entry_lacking};
-use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope};
+use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope, Verdict, Void};
 use crate::state::State;
 use crate::store::Store;
 use crate::{Error, NodeId};
@@ -35,6 +35,9 @@ pub struct Commands {
     /// function's state there, as the function encodes it.
     through: u64,
     product: Vec<u8>,
+    /// Restamp counts of the commands restamped, by (log index, position)
+    /// of their slot.
+    restamps: BTreeMap<(u64, u32), u8>,
     /// What admission did with each command since the last
     /// [`Commands::take_outcomes`], by log index. Not part of a snapshot.
     outcomes: Vec<(u64, CommandId, Admitted)>,
@@ -60,6 +63,7 @@ impl Commands {
             pending: BTreeMap::new(),
             through: 0,
             product: Vec::new(),
+            restamps: BTreeMap::new(),
             outcomes: Vec::new(),
         }
     }
@@ -96,6 +100,57 @@ impl Commands {
         due
     }
 
+    /// The pending commands of the entry at log index `index`, by position.
+    pub fn pending_of(&self, index: u64) -> impl Iterator<Item = (&Slot, &Envelope)> {
+        self.pending.iter().filter(move |(s, _)| s.1 == index)
+    }
+
+    /// The pending commands applying after `slot`.
+    pub fn after(&self, slot: &Slot) -> impl Iterator<Item = (&Slot, &Envelope)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.pending.range((Excluded(*slot), Unbounded))
+    }
+
+    /// Applies the decision the entry at `index` holds on the commands of
+    /// the entry at `of`. A restamped command moves to its new apply point
+    /// under `index`, so its slot follows the entry that placed it there;
+    /// a voided one leaves the timeline with its outcome.
+    fn decide(&mut self, index: u64, of: u64, verdicts: &[Verdict]) {
+        let slots: Vec<Slot> = self.pending_of(of).map(|(s, _)| *s).collect();
+        for slot in slots {
+            let Some(verdict) = verdicts.get(slot.2 as usize) else {
+                continue;
+            };
+            let to = match *verdict {
+                Verdict::Stands => continue,
+                Verdict::Restamp { apply_ns, count } => {
+                    self.restamps.insert((index, slot.2), count);
+                    Some((apply_ns, index, slot.2))
+                }
+                Verdict::Void(why) => {
+                    let code = match why {
+                        Void::Late => "command_late",
+                        Void::Superseded => "command_superseded",
+                    };
+                    let id = self.pending[&slot].id;
+                    self.outcomes.push((of, id, Admitted::Refused(code)));
+                    None
+                }
+            };
+            let envelope = self.pending.remove(&slot).expect("listed above");
+            self.restamps.remove(&(slot.1, slot.2));
+            self.admission.decided(&slot, to);
+            if let Some(to) = to {
+                self.pending.insert(to, envelope);
+            }
+        }
+    }
+
+    /// How often the command at `slot` was restamped for lateness.
+    pub fn restamps(&self, slot: &Slot) -> u8 {
+        self.restamps.get(&(slot.1, slot.2)).copied().unwrap_or(0)
+    }
+
     /// The tick boundary the function's state was last recorded at, and
     /// that state as the function encoded it; empty before the first.
     pub fn product(&self) -> (u64, &[u8]) {
@@ -120,27 +175,40 @@ impl State for Commands {
         }
         let index = log_id.index;
         let outcomes = self.admission.admit(index, &entry)?;
-        if let Body::Commands(commands) = entry.body {
-            for (position, ((envelope, stamp), (id, admitted))) in
-                commands.into_iter().zip(outcomes).enumerate()
-            {
-                if admitted == Admitted::Yes {
-                    let slot = (stamp.apply_at, index, position as u32);
-                    self.pending.insert(slot, envelope);
+        match entry.body {
+            Body::Commands(commands) => {
+                for (position, ((envelope, stamp), (id, admitted))) in
+                    commands.into_iter().zip(outcomes).enumerate()
+                {
+                    if admitted == Admitted::Yes {
+                        let slot = (stamp.apply_at, index, position as u32);
+                        self.pending.insert(slot, envelope);
+                    }
+                    self.outcomes.push((index, id, admitted));
                 }
-                self.outcomes.push((index, id, admitted));
             }
+            Body::Decide {
+                index: of,
+                verdicts,
+            } => self.decide(index, of, &verdicts),
+            Body::EnableCommands(_) => {}
         }
         Ok(())
     }
 
     fn encode(&self) -> Vec<u8> {
-        let state = (&self.admission, &self.pending, self.through, &self.product);
+        let state = (
+            &self.admission,
+            &self.pending,
+            self.through,
+            &self.product,
+            &self.restamps,
+        );
         postcard::to_stdvec(&state).expect("the state encodes")
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let (admission, pending, through, product): (Admission, _, _, _) =
+        let (admission, pending, through, product, restamps): (Admission, _, _, _, _) =
             postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
@@ -149,6 +217,7 @@ impl State for Commands {
         self.pending = pending;
         self.through = through;
         self.product = product;
+        self.restamps = restamps;
         self.outcomes.clear();
         Ok(())
     }

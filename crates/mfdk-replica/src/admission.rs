@@ -158,6 +158,19 @@ impl Admission {
         self.pending_bytes - passed + added <= PENDING_BYTES
     }
 
+    /// A decision moved the pending command at `from` to `to`, or voided
+    /// it.
+    pub(crate) fn decided(&mut self, from: &Slot, to: Option<Slot>) {
+        let Some(timeline) = self.pending.remove(from) else {
+            return;
+        };
+        self.pending_bytes -= pending_size(from, timeline);
+        if let Some(to) = to {
+            self.pending_bytes += pending_size(&to, timeline);
+            self.pending.insert(to, timeline);
+        }
+    }
+
     /// The first enabled digest `known`, the digests of this build, lacks:
     /// a build that lacks one cannot apply the log and exits 78.
     pub fn lacking(
@@ -201,6 +214,7 @@ impl Admission {
                 return Ok(Vec::new());
             }
             Body::Commands(commands) => commands,
+            Body::Decide { .. } => return Ok(Vec::new()),
         };
 
         let mut out = Vec::with_capacity(commands.len());
@@ -297,6 +311,7 @@ pub fn entry_lacking(
         Body::Commands(commands) => {
             lacking(commands.iter().map(|(e, _)| (&e.name, &e.digest)), known)
         }
+        Body::Decide { .. } => None,
     }
 }
 

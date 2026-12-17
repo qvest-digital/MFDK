@@ -492,35 +492,46 @@ impl Contact {
     /// Takes in a change to this voter's stored log at `now`: a truncation
     /// drops the stored entries it overwrote; a stored command entry raises
     /// the stamping floor to its own and is held from its earliest apply
-    /// point; a commit is known from now on. An entry held at start at or
-    /// below the snapshot only raises the floor: it is applied already.
+    /// point; a commit is known from now on, and a committed decision
+    /// settles the entry it decides. An entry held at start at or below
+    /// the snapshot only raises the floor: it is applied already.
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
         match change {
             Change::Truncated(from) => self.truncated(from),
             Change::Held(entry) => {
-                self.floor_of(entry);
+                self.decode(entry);
             }
             Change::Stored(entry) => {
-                if let Some(a) = self.floor_of(entry) {
+                if let Some(a) = self.decode(entry).and_then(|e| e.body.apply_min()) {
                     self.stored(entry.log_id, a, None, now);
                 }
             }
-            Change::Committed(entry) => match self.floor_of(entry) {
-                Some(a) => self.committed(entry.log_id, a, None, now),
-                None => self.note_commit(entry.log_id),
-            },
+            Change::Committed(entry) => {
+                let decoded = self.decode(entry);
+                if let Some(crate::entry::Body::Decide { index, .. }) =
+                    decoded.as_ref().map(|e| &e.body)
+                {
+                    self.known.retain(|k| k.log_id.index != *index);
+                }
+                match decoded.and_then(|e| e.body.apply_min()) {
+                    Some(a) => self.committed(entry.log_id, a, None, now),
+                    None => self.note_commit(entry.log_id),
+                }
+            }
         }
     }
 
-    /// Raises the stamping floor to a command entry's own and returns its
-    /// earliest apply point.
-    fn floor_of(&mut self, entry: &openraft::Entry<crate::TypeConfig>) -> Option<u64> {
+    /// Decodes a command entry and raises the stamping floor to its own.
+    fn decode(
+        &mut self,
+        entry: &openraft::Entry<crate::TypeConfig>,
+    ) -> Option<crate::entry::Entry> {
         let EntryPayload::Normal(body) = &entry.payload else {
             return None;
         };
         let e = crate::entry::Entry::decode(body).ok()?;
         self.raise_floor(e.floor_ns);
-        e.body.apply_min()
+        Some(e)
     }
 
     /// This voter's log dropped its entries from index `from` on, to take a
@@ -869,6 +880,43 @@ impl Contact {
             && self.config.sets.iter().all(|set| {
                 let yes = set.iter().filter(|&&v| v != voter && holds(v)).count();
                 2 * yes > set.len()
+            })
+    }
+
+    /// The log indices this voter or an engine voter in contact holds
+    /// unresolved, as far as the reports list them.
+    pub fn unresolved_anywhere(&self, now: u64) -> std::collections::BTreeSet<u64> {
+        let own = self.known.iter().filter(|k| k.held == Held::Unresolved);
+        let peers = self.peers.iter().filter(|p| !self.silent(p.id, now));
+        let peers = peers
+            .filter_map(|p| p.last.as_ref())
+            .flat_map(|r| r.unresolved.iter());
+        own.map(|k| k.log_id.index).chain(peers.copied()).collect()
+    }
+
+    /// Whether this voter or an engine voter in contact committed the
+    /// entry at `index`, does not hold it unresolved and processed past
+    /// `apply_ns`: its function state holds the entry's commands. A report
+    /// whose unresolved list is full counts for nothing, since it may
+    /// leave the entry out.
+    pub fn applied_by_some(&self, index: u64, apply_ns: u64, now: u64) -> bool {
+        let own = self.committed.is_some_and(|c| c.index >= index)
+            && self.own.processed.is_some_and(|p| p >= apply_ns)
+            && !self
+                .known
+                .iter()
+                .any(|k| k.log_id.index == index && k.held != Held::InTime);
+        own || self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| p.last.as_ref())
+            .any(|r| {
+                r.own.role == Role::Engine
+                    && r.committed.is_some_and(|c| c.index >= index)
+                    && r.own.processed.is_some_and(|p| p >= apply_ns)
+                    && r.unresolved.len() < crate::report::UNRESOLVED
+                    && !r.unresolved.contains(&index)
             })
     }
 
