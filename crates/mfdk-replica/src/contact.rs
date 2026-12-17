@@ -15,6 +15,7 @@ use openraft::{EntryPayload, LogId};
 use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
+use crate::decide::Seen;
 use crate::depart::{Class, Departing, Departure};
 use crate::observe::{Requirement, required_margin};
 use crate::report::{
@@ -289,6 +290,8 @@ pub struct Contact {
     departures: Fixed<(LogId<NodeId>, Departure, bool), DEPARTURES>,
     /// The last entry of the newest snapshot this voter's store holds.
     snapshot_index: Option<u64>,
+    /// The fault this voter halted on, for its reports.
+    fault: Option<crate::report::Fault>,
     out: Box<Report>,
 }
 
@@ -341,6 +344,7 @@ impl Contact {
             departing: None,
             departures: Fixed::new(),
             snapshot_index: None,
+            fault: None,
             out: Box::default(),
         }
     }
@@ -647,6 +651,25 @@ impl Contact {
     pub fn processed_past(&self, t: u64, now: u64) -> bool {
         self.counted_own(now)
             .all(|(_, own)| own.processed.is_some_and(|p| p >= t))
+    }
+
+    /// Whether every counted engine, this voter included, processed past
+    /// `t` or holds the entry at `index` unresolved: none can still take it
+    /// in time. An engine halted by a fault the entry ends does not
+    /// process past it while it holds it.
+    pub fn processed_or_holding(&self, index: u64, t: u64, now: u64) -> bool {
+        let holds = self
+            .known
+            .iter()
+            .any(|k| k.log_id.index == index && k.held == Held::Unresolved);
+        let own = holds || self.own.processed.is_some_and(|p| p >= t);
+        own && self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| p.last.as_ref())
+            .filter(|r| r.own.role == Role::Engine)
+            .all(|r| r.own.processed.is_some_and(|p| p >= t) || r.unresolved.contains(&index))
     }
 
     /// L_build: the slowest counted engine's p99.99 build time.
@@ -1799,6 +1822,88 @@ impl Contact {
             })
     }
 
+    /// The fault this voter halted on, as
+    /// [`Commands::fault`](crate::timeline::Commands::fault) gives it.
+    pub fn set_fault(&mut self, fault: Option<crate::report::Fault>) {
+        self.fault = fault;
+    }
+
+    /// The faults the engine voters counted at `now` halted on, this voter
+    /// included, by voter.
+    pub fn faults(&self, now: u64) -> std::vec::Vec<(NodeId, crate::report::Fault)> {
+        let own = (self.own.role == Role::Engine)
+            .then_some(self.fault)
+            .flatten()
+            .map(|f| (self.me, f));
+        let peers = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.id, p.last.as_ref()?)))
+            .filter(|(_, r)| r.own.role == Role::Engine)
+            .filter_map(|(id, r)| Some((id, r.fault?)));
+        own.into_iter().chain(peers).collect()
+    }
+
+    /// The engine voters of the configuration: every member but those
+    /// that report themselves a witness. One never heard counts.
+    pub fn engines(&self) -> usize {
+        let mut seen = Ids::new();
+        for &v in self.config.sets.iter().flatten() {
+            let role = match v == self.me {
+                true => Some(self.own.role),
+                false => self
+                    .peer(v)
+                    .and_then(|p| p.last.as_ref())
+                    .map(|r| r.own.role),
+            };
+            if role != Some(Role::Witness) && !seen.contains(&v) {
+                let _ = seen.push(v);
+            }
+        }
+        seen.len()
+    }
+
+    /// What each engine voter counted at `now` reports of the command at
+    /// `slot`: faulted on it, applied it ([`Contact::applied_by_some`]'s
+    /// test, for that voter alone), or neither yet.
+    pub fn seen(&self, slot: &crate::timeline::Slot, now: u64) -> std::vec::Vec<(NodeId, Seen)> {
+        let (a, index) = (slot.0, slot.1);
+        let own = (self.own.role == Role::Engine).then(|| {
+            let applied = self.committed.is_some_and(|c| c.index >= index)
+                && self.own.processed.is_some_and(|p| p >= a)
+                && !self
+                    .known
+                    .iter()
+                    .any(|k| k.log_id.index == index && k.held != Held::InTime);
+            (self.me, self.fault, applied)
+        });
+        let peers = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.id, p.last.as_ref()?)))
+            .filter(|(_, r)| r.own.role == Role::Engine)
+            .map(|(id, r)| {
+                let applied = r.committed.is_some_and(|c| c.index >= index)
+                    && r.own.processed.is_some_and(|p| p >= a)
+                    && r.unresolved.len() < crate::report::UNRESOLVED
+                    && !r.unresolved.contains(&index);
+                (id, r.fault, applied)
+            });
+        own.into_iter()
+            .chain(peers)
+            .map(|(id, fault, applied)| {
+                let seen = match fault.filter(|f| f.covers(slot)) {
+                    Some(f) => Seen::Faulted(f.stage),
+                    None if applied => Seen::Applied,
+                    None => Seen::Pending,
+                };
+                (id, seen)
+            })
+            .collect()
+    }
+
     /// This voter's rank for a tick starting at `t`, under the order
     /// committed last that applies by then; 0 before any.
     pub fn rank(&self, t: u64) -> u8 {
@@ -2172,6 +2277,7 @@ impl Contact {
         out.revision = self.revision;
         out.departing = self.departing;
         out.snapshot_index = self.snapshot_index;
+        out.fault = self.fault;
         out.unresolved.clear();
         for k in self.known.iter().filter(|k| k.held == Held::Unresolved) {
             if out.unresolved.push(k.log_id.index).is_err() {
