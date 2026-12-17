@@ -86,6 +86,17 @@ type Snapshot = (SnapshotMeta<NodeId, BasicNode>, Vec<u8>);
 /// A check of an entry's body before the store keeps it.
 type Guard = Box<dyn Fn(&[u8]) -> Result<(), Error> + Send>;
 
+/// A change to the stored log, in the order the store makes them.
+#[derive(Debug)]
+pub enum Change<'a> {
+    /// The log dropped every entry from this index on.
+    Truncated(u64),
+    /// The store wrote and holds this entry.
+    Stored(&'a Entry<TypeConfig>),
+}
+
+type Observer = Box<dyn Fn(Change<'_>) + Send>;
+
 #[derive(Serialize, Deserialize, Clone)]
 enum Record {
     Vote(Vote<NodeId>),
@@ -119,6 +130,7 @@ struct Inner {
     /// The exit code of an error that stopped the log at apply.
     stopped: Option<u8>,
     guard: Option<Guard>,
+    observer: Option<Observer>,
     /// Log bytes and entries above the last snapshot's last entry.
     since: (u64, u64),
 }
@@ -179,6 +191,7 @@ impl Store {
             refused: false,
             stopped: None,
             guard: None,
+            observer: None,
             since: (0, 0),
         };
         let whole = inner.load_log()?;
@@ -337,6 +350,12 @@ impl Store {
         Ok(())
     }
 
+    /// Calls `f` with every later change to the log, once it is written:
+    /// a truncation before any entry that replaces what it dropped.
+    pub fn observe(&self, f: impl Fn(Change<'_>) + Send + 'static) {
+        self.lock().observer = Some(Box::new(f));
+    }
+
     /// Writes `entries` and holds them, and signals a snapshot once due.
     fn keep(&self, entries: Vec<Entry<TypeConfig>>) -> Result<(), Error> {
         let records: Vec<_> = entries.iter().cloned().map(Record::Entry).collect();
@@ -355,6 +374,9 @@ impl Store {
         g.since.0 += framed.iter().sum::<u64>();
         g.since.1 += entries.len() as u64;
         for (entry, framed) in entries.into_iter().zip(framed) {
+            if let Some(f) = &g.observer {
+                f(Change::Stored(&entry));
+            }
             g.entries.insert(entry.log_id.index, (entry, framed));
         }
         drop(g);
@@ -550,6 +572,9 @@ impl RaftLogStorage<TypeConfig> for Store {
         g.append(&[Record::Truncate(log_id.index)])
             .map_err(|e| storage_error(ErrorSubject::Logs, ErrorVerb::Delete, e))?;
         g.entries.split_off(&log_id.index);
+        if let Some(f) = &g.observer {
+            f(Change::Truncated(log_id.index));
+        }
         Ok(())
     }
 
@@ -815,6 +840,28 @@ mod tests {
         let state = store.get_log_state().await.unwrap();
         assert_eq!(state.last_purged_log_id, Some(upto));
         assert_eq!(store.lock().entries.keys().next(), Some(&51));
+    }
+
+    #[tokio::test]
+    async fn a_truncation_is_observed_before_the_entries_that_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.keep(vec![entry(1, b"a"), entry(2, b"b")]).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        store.observe({
+            let seen = seen.clone();
+            move |c| {
+                seen.lock().unwrap().push(match c {
+                    Change::Truncated(i) => (i, None),
+                    Change::Stored(e) => (e.log_id.index, Some(e.log_id.leader_id.term)),
+                })
+            }
+        });
+        store.truncate(entry(2, b"").log_id).await.unwrap();
+        let mut replacing = entry(2, b"c");
+        replacing.log_id.leader_id.term = 2;
+        store.keep(vec![replacing]).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(2, None), (2, Some(2))]);
     }
 
     #[test]
