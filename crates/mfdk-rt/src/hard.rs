@@ -45,6 +45,7 @@ pub fn run<P, M: IndexMath>(
                     from: tick,
                     to: newest,
                 });
+                lane.fill_gap(tick, newest, now);
                 lane.next = newest;
                 lane.unprepared = None;
                 continue;

@@ -266,6 +266,76 @@ fn every_tick_is_computed_and_one_without_params_is_filled() {
     assert_eq!(r.head(), Ok(fates.last().unwrap().0));
 }
 
+// A singleton held up past its catch-up budget resumes at the newest due
+// tick. The ticks it skipped that the pending queue takes are written with
+// the output's fill, in order, so no tick between the last one written and
+// the resumed one is left out.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_singleton_fills_the_ticks_it_skipped_after_a_gap() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "gap");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (mut feeder, taker) = params(&schedule, first, first + 1, start);
+    feeder.cover(u64::MAX);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::Repeat)],
+        None,
+    )
+    .unwrap();
+    let away = schedule.times(first + 5).unwrap().due + 500 * MS;
+    let end = schedule.times(first + 50).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let stopped = hard::run(
+        &mut lane,
+        |t, p| {
+            if t.index() == first + 5 {
+                clock.sleep_until(away);
+            }
+            copy(t, p)
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    let (mut fates, mut gaps) = (vec![], vec![]);
+    while let Some(report) = reports.pop() {
+        match report {
+            Report::Tick { tick, fate, .. } => fates.push((tick, fate)),
+            Report::Gap { from, to } => gaps.push(from..to),
+            _ => {}
+        }
+    }
+    let [gap] = &gaps[..] else {
+        panic!("{gaps:?}");
+    };
+    let filled: Vec<u64> = fates
+        .iter()
+        .filter(|(tick, _)| gap.contains(tick))
+        .map(|&(tick, fate)| {
+            assert_eq!(fate, Fate::Filled(Reason::Late), "tick {tick}");
+            tick
+        })
+        .collect();
+    assert!(!filled.is_empty(), "{fates:?}");
+    assert_eq!(filled, every(gap.end - filled.len() as u64, filled.len()));
+    let ticks: Vec<u64> = fates.iter().map(|f| f.0).collect();
+    let mut sorted = ticks.clone();
+    sorted.sort_unstable();
+    assert_eq!(ticks, sorted, "written in order");
+}
+
 /// Passes a tick once `after` past its earliest commit.
 struct After(u64);
 

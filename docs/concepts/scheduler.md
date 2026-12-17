@@ -27,8 +27,10 @@ A wake computes the next tick not yet computed, in index order: none is
 skipped and none computed twice. When more ticks are due than the
 catch-up budget, one for video and data and two for audio, the domain is
 beyond it: a replica resyncs and a singleton resumes per its state
-class. A fresh start runs first the first tick due at least the build
-lead after now.
+class. The ticks a singleton skips are not computed; each output's fill
+covers them, the newest the pending queue takes on the hard-rt host and
+every one the clock thread withholds on the pull host. A fresh start
+runs first the first tick due at least the build lead after now.
 
 Each output publishes its write lateness in its flow's IS-04 tags: W,
 `M + K + D + w` for a replica and `M + K + C + J` for a singleton, and E,
@@ -92,7 +94,7 @@ flowchart TD
   W["sleep until due, or a pending tick's next instant"] --> S
   S["settle pending ticks in order"] --> N{"next tick"}
   N -- "not due" --> W
-  N -- "beyond the catch-up budget" --> B["singleton: skip to the newest, report a gap; replica: stop"]
+  N -- "beyond the catch-up budget" --> B["singleton: report a gap, queue its newest ticks withheld, skip to the newest; replica: stop"]
   N -- "due" --> D{"gate full?"}
   D -- yes --> W
   D -- no --> O["swap in reopened readers; read input heads"]

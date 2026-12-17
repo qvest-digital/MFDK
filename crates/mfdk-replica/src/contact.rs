@@ -9,6 +9,7 @@
 //! stay within their capacities.
 
 use heapless::Vec as Fixed;
+use mfdk_time::IndexMath;
 use mfdk_time::window::{Histogram, Window};
 use openraft::{EntryPayload, LogId};
 use serde::{Deserialize, Serialize};
@@ -188,6 +189,39 @@ pub enum Evidence {
     Wait,
 }
 
+/// A committed rank order: from when it applies, the order, the key and
+/// versions of its first, and whether this voter learned it past its
+/// deadline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Order {
+    at: u64,
+    ids: Ids,
+    key: [u8; 32],
+    versions: crate::report::Versions,
+    late: bool,
+}
+
+impl Order {
+    fn new(at: u64, named: &crate::baseline::Named, late: bool) -> Order {
+        let ids = &named.order[..named.order.len().min(crate::report::MEMBERS * 2)];
+        Order {
+            at,
+            ids: Fixed::from_slice(ids).unwrap_or_default(),
+            key: named.key,
+            versions: named.versions,
+            late,
+        }
+    }
+
+    fn named(&self) -> crate::baseline::Named {
+        crate::baseline::Named {
+            order: self.ids.to_vec(),
+            key: self.key,
+            versions: self.versions,
+        }
+    }
+}
+
 /// One voter's side of the contact exchange.
 pub struct Contact {
     me: NodeId,
@@ -215,9 +249,8 @@ pub struct Contact {
     /// The function state differs from what the log decided: every tick
     /// is withheld until a resync.
     diverged: bool,
-    /// The committed rank orders, oldest first: from when each applies,
-    /// the order, and whether this voter learned it past its deadline.
-    baselines: Fixed<(u64, Ids, bool), 4>,
+    /// The committed rank orders, oldest first.
+    baselines: Fixed<Order, 4>,
     /// Slack records the other voters reported, for the leader's lead.
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     /// This voter's newest unit hashes, oldest first.
@@ -227,7 +260,9 @@ pub struct Contact {
     /// that started before it is not wholly this voter's.
     withheld_end: Option<u64>,
     /// Computing and hashing, committing nothing, until a unit's hash
-    /// equals a committed one or a rank order names this voter first.
+    /// equals a committed one or a rank order names this voter first. Set
+    /// by the caller, or by a naming of this voter's key that ends its
+    /// version mismatch and names another first.
     shadow: bool,
     /// This voter's view of each input, for its reports.
     inputs: Fixed<InputRecord, INPUTS>,
@@ -236,6 +271,8 @@ pub struct Contact {
     arrivals: Vec<(u16, Window)>,
     /// The voters the log judged with a clock off the others'.
     clock_out: Ids,
+    /// A digest of the revision this voter's pod runs.
+    revision: Option<u64>,
     out: Box<Report>,
 }
 
@@ -283,6 +320,7 @@ impl Contact {
             inputs: Fixed::new(),
             arrivals: Vec::with_capacity(INPUTS),
             clock_out: Ids::new(),
+            revision: None,
             out: Box::default(),
         }
     }
@@ -313,6 +351,31 @@ impl Contact {
 
     pub fn set_ready(&mut self, ready: bool) {
         self.own.ready = ready;
+    }
+
+    /// This engine's compatibility key, the versions it is built under and
+    /// its config hash, for its reports. A witness sets none.
+    pub fn set_identity(
+        &mut self,
+        key: [u8; 32],
+        versions: crate::report::Versions,
+        config_hash: [u8; 32],
+    ) {
+        self.own.key = Some(key);
+        self.own.versions = Some(versions);
+        self.own.config_hash = Some(config_hash);
+    }
+
+    /// A digest of the revision this voter's pod runs, for its reports.
+    pub fn set_revision(&mut self, revision: u64) {
+        self.revision = Some(revision);
+    }
+
+    /// Whether this engine's function state is built, and whether it still
+    /// fills its inputs' history.
+    pub fn set_built(&mut self, built: bool, filling: bool) {
+        self.own.built = built;
+        self.own.filling = filling;
     }
 
     pub fn set_estimate(&mut self, estimate: Option<u64>) {
@@ -419,10 +482,11 @@ impl Contact {
     }
 
     /// The record of unit `unit` of `output` from each engine counted at
-    /// `now` that has not withdrawn, by voter; `None` while one of them
-    /// has not reported it. A withdrawn engine produces nothing, so its
-    /// hash takes no part in a verdict, and one diverged is not named
-    /// again.
+    /// `now` that has not withdrawn and computes under the key of the
+    /// naming in force at `now`, by voter; `None` while one of them has
+    /// not reported it. A withdrawn engine, or one of another key,
+    /// commits nothing, so its hash takes no part in a verdict, and one
+    /// diverged is not named again.
     pub fn unit_records(
         &self,
         output: u16,
@@ -440,7 +504,7 @@ impl Contact {
             .map(|(id, r)| (id, &r.own, &r.units[..]));
         own.into_iter()
             .chain(peers)
-            .filter(|(_, own, _)| own.withdrawn.is_none())
+            .filter(|(_, own, _)| own.withdrawn.is_none() && !self.other_key(own.key, now))
             .map(|(id, _, units)| Some((id, *units.iter().find(of)?)))
             .collect()
     }
@@ -890,21 +954,35 @@ impl Contact {
                     Some((a, raise)) => self.committed(entry.log_id, a, raise, now),
                     None => self.note_commit(entry.log_id),
                 }
-                if let Some(crate::entry::Body::Baseline { order, apply_ns }) =
-                    decoded.map(|e| e.body)
+                if let Some(crate::entry::Body::Baseline {
+                    order,
+                    key,
+                    versions,
+                    apply_ns,
+                }) = decoded.map(|e| e.body)
                 {
                     let late = self
                         .known
                         .iter()
                         .any(|k| k.log_id == entry.log_id && k.held != Held::InTime);
+                    // A naming of this voter's key that ends its mismatch
+                    // without naming it first puts it in shadow: only the
+                    // first named commits unverified.
+                    if self.version_mismatch(apply_ns)
+                        && self.own.key == Some(key)
+                        && order.first() != Some(&self.me)
+                    {
+                        self.shadow = true;
+                    }
                     if self.baselines.is_full() {
                         self.baselines.remove(0);
                     }
-                    let order =
-                        Fixed::from_slice(&order[..order.len().min(crate::report::MEMBERS * 2)]);
-                    let _ = self
-                        .baselines
-                        .push((apply_ns, order.unwrap_or_default(), late));
+                    let named = crate::baseline::Named {
+                        order,
+                        key,
+                        versions,
+                    };
+                    let _ = self.baselines.push(Order::new(apply_ns, &named, late));
                 }
             }
         }
@@ -951,16 +1029,17 @@ impl Contact {
                 Err(i) => self.timings.insert(i, (key, timing)),
             }
         }
-        for (at, order) in &observed.baselines {
-            let order = &order[..order.len().min(crate::report::MEMBERS * 2)];
-            if self
-                .baselines
-                .iter()
-                .any(|(a, o, _)| a == at && o[..] == *order)
-            {
+        for (at, named) in &observed.baselines {
+            let order = Order::new(*at, named, false);
+            if self.baselines.iter().any(|o| {
+                Order {
+                    late: false,
+                    ..o.clone()
+                } == order
+            }) {
                 continue;
             }
-            let mut i = self.baselines.partition_point(|(a, _, _)| a <= at);
+            let mut i = self.baselines.partition_point(|o| o.at <= *at);
             if self.baselines.is_full() {
                 if i == 0 {
                     continue;
@@ -968,8 +1047,7 @@ impl Contact {
                 self.baselines.remove(0);
                 i -= 1;
             }
-            let order = Fixed::from_slice(order).unwrap_or_default();
-            let _ = self.baselines.insert(i, (*at, order, false));
+            let _ = self.baselines.insert(i, order);
         }
     }
 
@@ -977,10 +1055,23 @@ impl Contact {
     /// entry at or below it is settled: applied in the snapshot's state,
     /// or overwritten. None stays awaited, listed or unresolved, so none
     /// degrades a tick from then on; what still applies is the snapshot's
-    /// pending set.
+    /// pending set. The snapshot replaces the function state, so a voter
+    /// that diverged no longer is; it stays withdrawn until it resumes.
+    ///
+    /// Two things this relies on the caller for:
+    /// - a snapshot carries no signal state, so a function that keeps one
+    ///   reports its state not built ([`Contact::set_built`]) until the
+    ///   signal state is handed over; reported built earlier, it may be
+    ///   named and resume with the signal state it diverged with;
+    /// - a unit that began before the install holds samples computed
+    ///   under the old state, and its hash would diverge the voter again;
+    ///   the shadow bound may still lie before the install, so the caller
+    ///   records no such unit ([`Contact::record_unit`]).
     pub fn installed(&mut self, last: LogId<NodeId>) {
         self.known.retain(|k| k.log_id.index > last.index);
         self.note_commit(last);
+        self.diverged = false;
+        self.own.diverged = false;
     }
 
     /// Folds a report that arrived at `received_at` into what this voter
@@ -1293,6 +1384,7 @@ impl Contact {
     pub fn diverge(&mut self) {
         self.withdraw(0);
         self.diverged = true;
+        self.own.diverged = true;
     }
 
     pub fn diverged(&self) -> bool {
@@ -1409,7 +1501,7 @@ impl Contact {
     /// committed last that applies by then; 0 before any.
     pub fn rank(&self, t: u64) -> u8 {
         match self.baseline_at(t) {
-            Some((_, order, late)) => crate::baseline::rank(order, self.me, *late),
+            Some(o) => crate::baseline::rank(&o.ids, self.me, o.late),
             None => 0,
         }
     }
@@ -1422,13 +1514,154 @@ impl Contact {
             return false;
         };
         !self.diverged
-            && self.baseline_at(t).is_some_and(|(at, order, late)| {
-                *at >= w && !late && order.first() == Some(&self.me)
-            })
+            && self
+                .baseline_at(t)
+                .is_some_and(|o| o.at >= w && !o.late && o.ids.first() == Some(&self.me))
     }
 
-    fn baseline_at(&self, t: u64) -> Option<&(u64, Ids, bool)> {
-        self.baselines.iter().rev().find(|(at, _, _)| *at <= t)
+    fn baseline_at(&self, t: u64) -> Option<&Order> {
+        self.baselines.iter().rev().find(|o| o.at <= t)
+    }
+
+    /// The engine voters of the newest configuration as the leader sees
+    /// them, this voter included, for [`crate::baseline::Naming::name`].
+    /// A voter not heard yet is left out.
+    pub fn candidates(&self, now: u64) -> Vec<crate::baseline::Candidate> {
+        let mut seen = Ids::new();
+        let mut out = Vec::new();
+        for &v in self.config.sets.iter().flatten() {
+            if seen.contains(&v) {
+                continue;
+            }
+            let _ = seen.push(v);
+            let (own, revision, heard) = if v == self.me {
+                let mut own = self.own;
+                own.clock_verified = self.clock_verified(now);
+                (own, self.revision, true)
+            } else {
+                match self.peer(v).and_then(|p| p.last.as_ref()) {
+                    Some(r) => (r.own, r.revision, !self.silent(v, now)),
+                    None => continue,
+                }
+            };
+            if own.role != Role::Engine {
+                continue;
+            }
+            out.push(crate::baseline::Candidate {
+                id: v,
+                heard,
+                clock_verified: own.clock_verified,
+                excluded: self.clock_out.contains(&v),
+                built: own.built,
+                filling: own.filling,
+                ready: own.ready,
+                diverged: own.diverged,
+                committing: self.committing(&own, now),
+                key: own.key,
+                versions: own.versions,
+                revision,
+            });
+        }
+        out
+    }
+
+    /// The naming in force at `now`, whether its baseline is silent or
+    /// another voter committed through on its silence, and whether it
+    /// stalled: it withheld for a cause from its apply point, or a counted
+    /// replica processed past its start bound while it did not process
+    /// the first whole unit from P. P is, per output of `splices`, the
+    /// first switch point at or after the apply point; `lead` is the
+    /// apply lead L, in ns. Without an output the bound never lapses.
+    pub fn current(
+        &self,
+        math: &impl IndexMath,
+        splices: &[crate::baseline::Splice],
+        lead: u64,
+        now: u64,
+    ) -> Option<(crate::baseline::Named, bool, bool)> {
+        let o = self.baseline_at(now)?;
+        let base = *o.ids.first()?;
+        let own = if base == self.me {
+            Some(self.own)
+        } else {
+            self.peer(base).and_then(|p| p.last.as_ref()).map(|r| r.own)
+        };
+        let units: Option<std::vec::Vec<_>> = splices
+            .iter()
+            .map(|s| s.first_unit(math, o.at).map(|u| (s, u)))
+            .collect();
+        let units = units.unwrap_or_default();
+        // A run counts once it reaches P on its output, from a peer not
+        // held silent: a departed voter's last report names nothing.
+        let from_p = |run: &crate::report::Run| {
+            units.iter().any(|(s, (p, _))| {
+                s.output == run.output
+                    && run
+                        .to
+                        .checked_sub(1)
+                        .is_some_and(|last| math.time_of(s.rate, last) >= *p)
+            })
+        };
+        let named_silent = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| p.last.as_ref())
+            .flat_map(|r| r.status.iter())
+            .any(|run| run.kind == Kind::Committed && run.silence.contains(&base) && from_p(run));
+        let silent = (base != self.me && self.silent(base, now)) || named_silent;
+        let timing = self.timing(o.at);
+        let unit_end = units.iter().map(|(_, (_, end))| *end).max();
+        // A bound past the end of time never lapses.
+        let lapsed = unit_end
+            .and_then(|end| crate::baseline::start_bound(end, timing.d, timing.w, lead))
+            .is_some_and(|s| {
+                self.counted_own(now)
+                    .any(|(_, x)| x.processed.is_some_and(|p| p >= s))
+            });
+        let started = |x: &Own| {
+            self.committing(x, now) && unit_end.is_some_and(|e| x.processed.is_some_and(|p| p >= e))
+        };
+        let stalled = (lapsed && !own.is_some_and(|x| started(&x)))
+            || own.is_some_and(|x| x.withdrawn.is_some_and(|w| w >= o.at));
+        Some((o.named(), silent, stalled))
+    }
+
+    /// Whether a member or learner this voter hears reports a config hash
+    /// other than its own: the leader then orders no client command.
+    pub fn config_mismatch(&self, now: u64) -> bool {
+        let Some(own) = self.own.config_hash else {
+            return false;
+        };
+        self.peers
+            .iter()
+            .filter(|p| self.addressees.contains(&p.id) && !self.silent(p.id, now))
+            .filter_map(|p| p.last.as_ref())
+            .any(|r| r.own.config_hash.is_some_and(|h| h != own))
+    }
+
+    /// Whether this voter's key differs from the key of the baseline in
+    /// force at `t`: it computes nothing then, and every tick it decides
+    /// is withheld. A voter that reports no key is never mismatched.
+    pub fn version_mismatch(&self, t: u64) -> bool {
+        self.other_key(self.own.key, t)
+    }
+
+    /// Whether `key` differs from the key of the naming in force at `t`;
+    /// no key, or no naming, never does.
+    fn other_key(&self, key: Option<[u8; 32]>, t: u64) -> bool {
+        key.is_some() && self.baseline_at(t).is_some_and(|o| Some(o.key) != key)
+    }
+
+    /// Whether a voter's `own` shows it committing at `now`: built,
+    /// processing, not withdrawn, not diverged, and of the key of the
+    /// naming in force.
+    fn committing(&self, own: &Own, now: u64) -> bool {
+        own.built
+            && own.processed.is_some()
+            && own.withdrawn.is_none()
+            && !own.diverged
+            && !self.other_key(own.key, now)
     }
 
     /// The digest this voter holds `tick` with, fenced and degraded and
@@ -1570,6 +1803,7 @@ impl Contact {
         out.floor = self.floor;
         out.slack.clone_from(&self.slack);
         out.own = self.own;
+        out.revision = self.revision;
         out.unresolved.clear();
         for k in self.known.iter().filter(|k| k.held == Held::Unresolved) {
             if out.unresolved.push(k.log_id.index).is_err() {
@@ -1720,6 +1954,13 @@ mod tests {
         m: 0,
         cap: 80 * MS,
     };
+
+    fn named(ids: &[NodeId]) -> crate::baseline::Named {
+        crate::baseline::Named {
+            order: ids.to_vec(),
+            ..Default::default()
+        }
+    }
 
     fn id(term: u64, index: u64) -> LogId<NodeId> {
         LogId::new(CommittedLeaderId::new(term, 1), index)
@@ -3022,7 +3263,7 @@ mod tests {
         let raised = Timing { w: 12 * MS, ..T };
         let observed = crate::observe::Observed {
             timing: vec![(50 * MS, raised)],
-            baselines: vec![(40 * MS, vec![3, 1, 2]), (90 * MS, vec![2, 3, 1])],
+            baselines: vec![(40 * MS, named(&[3, 1, 2])), (90 * MS, named(&[2, 3, 1]))],
             ..Default::default()
         };
         let mut c = Contact::new(1, Role::Engine, T);
@@ -3047,6 +3288,8 @@ mod tests {
             floor_ns: 0,
             body: Body::Baseline {
                 order: vec![2, 1, 3],
+                key: [0; 32],
+                versions: Default::default(),
                 apply_ns: AT,
             },
         };
@@ -3058,10 +3301,199 @@ mod tests {
         c.follow(Change::Committed(&raft), AT);
         assert_eq!(c.rank(AT), 3, "learned late");
         c.restore(&crate::observe::Observed {
-            baselines: vec![(40 * MS, vec![1, 2, 3]), (AT, vec![2, 1, 3])],
+            baselines: vec![(40 * MS, named(&[1, 2, 3])), (AT, named(&[2, 1, 3]))],
             ..Default::default()
         });
         assert_eq!([c.rank(40 * MS), c.rank(AT)], [0, 3]);
+    }
+
+    // A snapshot replaces the function state: a diverged voter installing
+    // one is no longer diverged, and stays withdrawn until it resumes.
+    #[test]
+    fn installing_a_snapshot_ends_a_divergence() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.diverge();
+        c.installed(id(1, 9));
+        assert!(!c.diverged());
+        assert_eq!(c.withdrawn(), Some(0));
+        c.resume();
+        assert_eq!(c.withdrawn(), None);
+    }
+
+    // Six orders restored into four slots: the newest four stay, and an
+    // order older than all four held is skipped, whichever comes first.
+    #[test]
+    fn a_restore_past_four_orders_keeps_the_newest_four() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let orders: Vec<_> = (1..=6u64).map(|i| (i * 10 * MS, named(&[i, 1]))).collect();
+        c.restore(&crate::observe::Observed {
+            baselines: orders.clone(),
+            ..Default::default()
+        });
+        let ranks = |c: &Contact| (1..=6u64).map(|i| c.rank(i * 10 * MS)).collect::<Vec<_>>();
+        // Before 30 ms no order held applies: rank 0.
+        assert_eq!(ranks(&c), [0, 0, 1, 1, 1, 1]);
+        let mut late_first = Contact::new(1, Role::Engine, T);
+        let newest: Vec<_> = orders[2..].to_vec();
+        late_first.restore(&crate::observe::Observed {
+            baselines: newest,
+            ..Default::default()
+        });
+        late_first.restore(&crate::observe::Observed {
+            baselines: orders[..2].to_vec(),
+            ..Default::default()
+        });
+        assert_eq!(ranks(&late_first), ranks(&c));
+        assert_eq!(c.baselines.len(), 4);
+        assert_eq!(c.baselines[0].at, 30 * MS);
+    }
+
+    fn keyed(order: &[NodeId], key: u8, at: u64) -> openraft::Entry<crate::TypeConfig> {
+        use crate::entry::{Body, Entry};
+        let e = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Baseline {
+                order: order.to_vec(),
+                key: [key; 32],
+                versions: Default::default(),
+                apply_ns: at,
+            },
+        };
+        openraft::Entry {
+            log_id: id(1, at / MS),
+            payload: EntryPayload::Normal(e.encode().unwrap()),
+        }
+    }
+
+    // A voter of another key than the baseline's is mismatched from the
+    // naming's apply point; a naming of its own key ends that.
+    #[test]
+    fn a_voter_is_mismatched_while_the_baseline_has_another_key() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        assert!(!c.version_mismatch(0), "no key, no mismatch");
+        c.set_identity([1; 32], Default::default(), [7; 32]);
+        c.follow(Change::Committed(&keyed(&[2, 1], 2, 40 * MS)), 0);
+        assert!(!c.version_mismatch(40 * MS - 1));
+        assert!(c.version_mismatch(40 * MS));
+        c.follow(Change::Committed(&keyed(&[1, 2], 1, 80 * MS)), 0);
+        assert!(!c.version_mismatch(80 * MS));
+    }
+
+    // The leader orders no client command while a member reports another
+    // config hash; a silent one counts for nothing.
+    #[test]
+    fn a_member_reporting_another_config_hash_is_a_mismatch_while_heard() {
+        let mut cs = mesh(3);
+        for (i, c) in cs.iter_mut().enumerate() {
+            let hash = if i == 2 { [9; 32] } else { [7; 32] };
+            c.set_identity([1; 32], Default::default(), hash);
+        }
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].config_mismatch(20 * MS));
+        assert!(!cs[0].config_mismatch(200 * MS), "silent");
+        let mut same = mesh(3);
+        for c in &mut same {
+            c.set_identity([1; 32], Default::default(), [7; 32]);
+        }
+        rounds(&mut same, 0, 20 * MS, &[]);
+        assert!(!same[0].config_mismatch(20 * MS));
+    }
+
+    const VIDEO: crate::baseline::Splice = crate::baseline::Splice {
+        output: 0,
+        rate: match mfdk_time::Rate::new(50, 1) {
+            Some(r) => r,
+            None => panic!(),
+        },
+        ticks: 1,
+    };
+
+    // A named baseline that withholds from the naming's apply point, or
+    // has not processed its first unit from P once a counted replica
+    // processed past its start bound, is stalled; one that commits is
+    // not. P is the first grain at or after the apply point, here 20 ms
+    // for a naming at 10 ms, so the bound is 40 + D + w + L = 98 ms.
+    #[test]
+    fn a_baseline_committing_nothing_past_its_start_bound_is_stalled() {
+        const AT: u64 = 10 * MS;
+        let math = mfdk_time::Harness;
+        let lead = 40 * MS;
+        let bound = 40 * MS + T.d + T.w + lead;
+        let current = |c: &Contact, now| c.current(&math, &[VIDEO], lead, now).unwrap();
+        let named_set = || {
+            let mut cs = mesh(3);
+            for c in &mut cs {
+                c.set_built(true, false);
+                c.follow(Change::Committed(&keyed(&[2, 1, 3], 1, AT)), 0);
+            }
+            cs
+        };
+        let mut cs = named_set();
+        cs[1].set_processed(Some(bound - 1), None);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        let (named, silent, stalled) = current(&cs[0], 20 * MS);
+        assert_eq!(
+            (named.order, silent, stalled),
+            (vec![2, 1, 3], false, false)
+        );
+        // The baseline withdrew at the apply point: withheld for a cause.
+        cs[1].withdraw(AT);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(current(&cs[0], 40 * MS).2);
+        // The leader processed past the start bound while the baseline
+        // processed nothing; the apply point plus one unit, D, w and L
+        // is not the bound.
+        let mut cs = named_set();
+        cs[0].set_processed(Some(AT + 20 * MS + T.d + T.w + lead), None);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(!current(&cs[0], 20 * MS).2);
+        cs[0].set_processed(Some(bound), None);
+        assert!(current(&cs[0], 20 * MS).2);
+        // A baseline whose ticks stopped before P while it still reports
+        // does not count as committing.
+        cs[1].set_processed(Some(AT), None);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(current(&cs[0], 40 * MS).2, "stuck");
+        cs[1].set_processed(Some(bound), None);
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        assert!(!current(&cs[0], 60 * MS).2, "it commits");
+        let candidates = cs[0].candidates(60 * MS);
+        assert_eq!(
+            candidates.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(candidates[1].committing && !candidates[2].committing);
+    }
+
+    // A committed run naming the baseline's silence counts while its
+    // sender is heard and the run reaches P; a run from before P, or the
+    // last report of a voter now held silent, renames nothing.
+    #[test]
+    fn only_a_heard_peers_run_from_p_names_the_baseline_silent() {
+        let math = mfdk_time::Harness;
+        let mut cs = mesh(3);
+        for c in &mut cs {
+            c.follow(Change::Committed(&keyed(&[1, 2, 3], 1, 40 * MS)), 0);
+        }
+        let tick = |index: u64| Tick {
+            output: 0,
+            index,
+            start: index * 20 * MS,
+            end: (index + 1) * 20 * MS,
+            due: (index + 1) * 20 * MS + 10 * MS,
+        };
+        let on_silence_of_1 = || Ids::from_slice(&[1]).unwrap();
+        let silent = |c: &Contact, now| c.current(&math, &[VIDEO], 0, now).unwrap().1;
+        cs[1].set_status(&tick(1), Kind::Committed, 0, 1, on_silence_of_1(), u64::MAX);
+        rounds(&mut cs, 0, 40 * MS, &[]);
+        assert!(!silent(&cs[2], 40 * MS), "tick 1 starts before P");
+        cs[1].set_status(&tick(2), Kind::Committed, 0, 1, on_silence_of_1(), u64::MAX);
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        assert!(silent(&cs[2], 60 * MS));
+        let gone = [(2, 1), (2, 3), (1, 2), (3, 2)];
+        rounds(&mut cs, 62 * MS, 300 * MS, &gone);
+        assert!(!silent(&cs[2], 300 * MS), "2 departed");
     }
 
     // An engine that processed no tick yet can still apply an entry at any

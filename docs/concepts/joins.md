@@ -52,6 +52,22 @@ boundary | function state | restamps | diverged | observations
   The rank order in force at the snapshot's boundary and every later one
   stay; older ones are dropped with the boundary.
 
+## Membership
+
+A set grows and shrinks by two voters at a time, so its count stays odd,
+up to the member cap. openraft moves through a joint configuration, and
+the contact core counts both halves meanwhile.
+`membership::next` names the next set.
+
+```text
+3 --(two learners caught up)--> joint(3, 5) --> 5
+5 --(two voters leaving)------> joint(5, 3) --> 3
+```
+
+A learner is promoted only once the set's first timing entry committed,
+once its log holds the leader's commit index, and while it reports the
+leader's config hash.
+
 ## The contact core after an install
 
 The contact core judges each entry it knows: awaited, held in time or
@@ -59,11 +75,17 @@ unresolved. Entries at or below a snapshot never commit in the joiner's
 log, since the snapshot replaces them. On `Change::Installed(n)` the core
 drops every entry at or below `n`: none is listed, awaited or unresolved
 any more, and none degrades a later tick. What still applies is the
-snapshot's pending set. The core then takes the snapshot's timings and
-rank orders with `Contact::restore`; the entries that committed them lie
-below the snapshot. A rank order taken so counts as learned in time. An
-order the core already took from a commit above the snapshot keeps the
-flag that commit gave it, in time or late.
+snapshot's pending set. The snapshot replaces the function state, so a
+replica that diverged no longer is; it stays withdrawn until it resumes.
+Two things are the caller's. A snapshot carries no signal state, so a
+function that keeps one reports its state not built until that state
+is handed over. And a unit that began before the install holds samples
+computed under the old state, so the caller records no such unit: its
+hash would diverge the replica again. The core then takes the
+snapshot's timings and rank orders with `Contact::restore`; the entries
+that committed them lie below the snapshot. A rank order taken so
+counts as learned in time. An order the core already took from a commit
+above the snapshot keeps the flag that commit gave it, in time or late.
 
 ## Peers
 

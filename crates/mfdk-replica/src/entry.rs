@@ -257,8 +257,15 @@ pub enum Body {
     /// The leader's decision on each command of the entry at log index
     /// `index`, which an engine voter held unresolved, by position.
     Decide { index: u64, verdicts: Vec<Verdict> },
-    /// The engine replicas' rank order from `apply_ns` on, best first.
-    Baseline { order: Vec<NodeId>, apply_ns: u64 },
+    /// The engine replicas' rank order from `apply_ns` on, best first,
+    /// and the compatibility key and versions of the first, the
+    /// baseline. A replica of another key computes nothing from then on.
+    Baseline {
+        order: Vec<NodeId>,
+        key: [u8; 32],
+        versions: crate::report::Versions,
+        apply_ns: u64,
+    },
     /// The leader's verdict on unit `unit` of output `output`: the
     /// replicas named computed other content, and withhold until a
     /// resync.

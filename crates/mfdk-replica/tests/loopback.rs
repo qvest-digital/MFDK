@@ -291,6 +291,61 @@ async fn a_restart_keeps_the_store_and_a_new_pod_starts_empty() {
     assert_eq!(fresh.log.bodies(), [b"a", b"b"]);
 }
 
+// The planner grows the set by two learners that caught up and shrinks it
+// by two leaving voters; openraft moves through each step, and every
+// voter of each set applies what the set commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_grows_from_three_to_five_and_back_to_three() {
+    use mfdk_replica::membership::{Learner, next};
+    let ca = Ca::new();
+    let dirs = [(); 5].map(|_| tempfile::tempdir().unwrap());
+    let mut v = voters_with(&ca, &dirs[..3], Log::default).await;
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
+    for (id, dir) in (4..).zip(&dirs[3..]) {
+        let joiner =
+            Voter::start(&ca, id, dir.path(), WIRE, Start::Joining, listener().await).await;
+        v[0].raft
+            .add_learner(id, joiner.node(), true)
+            .await
+            .unwrap();
+        v.push(joiner);
+    }
+    let voters = |raft: &Raft| -> BTreeSet<u64> {
+        let m = raft.metrics().borrow().membership_config.clone();
+        m.membership().voter_ids().collect()
+    };
+    let three = voters(&v[0].raft);
+    let caught_up = |id| Learner {
+        id,
+        caught_up: true,
+        same_config: true,
+    };
+    let five = next(&three, &[caught_up(4), caught_up(5)], &[], 5, true).unwrap();
+    assert_eq!(five, BTreeSet::from([1, 2, 3, 4, 5]));
+    v[0].raft
+        .change_membership(five.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(voters(&v[0].raft), five);
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"b").await;
+    for x in &v {
+        assert_eq!(x.log.bodies(), [b"a", b"b"], "voter {}", x.id);
+    }
+
+    let back = next(&five, &[], &[5, 4], 3, true).unwrap();
+    assert_eq!(back, three);
+    v[0].raft
+        .change_membership(back.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(voters(&v[0].raft), back);
+    write(&v[0].raft, &v[..3].iter().collect::<Vec<_>>(), b"c").await;
+    assert_eq!(v[1].log.bodies(), [b"a", b"b", b"c"]);
+    for voter in v {
+        voter.stop().await;
+    }
+}
+
 async fn one(ca: &Ca, dir: &TempDir) -> Voter {
     let listener = listener().await;
     Voter::start(ca, 1, dir.path(), WIRE, Start::Member, listener).await
@@ -1243,6 +1298,8 @@ async fn snapshotted(
         floor_ns: 0,
         body: mfdk_replica::entry::Body::Baseline {
             order: vec![2, 1, 3],
+            key: [0; 32],
+            versions: Default::default(),
             apply_ns: 0,
         },
     };

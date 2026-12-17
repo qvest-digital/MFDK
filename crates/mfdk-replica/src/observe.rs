@@ -346,7 +346,7 @@ pub struct Observed {
     pub clock_out: BTreeSet<NodeId>,
     /// The engine replicas' rank order from each apply point on, best
     /// first.
-    pub baselines: Vec<(u64, Vec<NodeId>)>,
+    pub baselines: Vec<(u64, crate::baseline::Named)>,
 }
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
@@ -393,8 +393,18 @@ impl Observed {
             Body::ClockVerdict { voter, out: false } => {
                 self.clock_out.remove(voter);
             }
-            Body::Baseline { order, apply_ns } => {
-                keep(&mut self.baselines, *apply_ns, order.clone());
+            Body::Baseline {
+                order,
+                key,
+                versions,
+                apply_ns,
+            } => {
+                let named = crate::baseline::Named {
+                    order: order.clone(),
+                    key: *key,
+                    versions: *versions,
+                };
+                keep(&mut self.baselines, *apply_ns, named);
             }
             _ => {}
         }
