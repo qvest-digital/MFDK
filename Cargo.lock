@@ -987,11 +987,16 @@ name = "mfdk"
 version = "0.0.0"
 dependencies = [
  "jsonschema",
+ "mfdk",
  "mfdk-describe",
+ "mfdk-example-timecode",
+ "mfdk-golden",
  "mfdk-macros",
  "mfdk-rt",
  "mfdk-time",
+ "mxl-sys",
  "serde_json",
+ "xxhash-rust",
 ]
 
 [[package]]
