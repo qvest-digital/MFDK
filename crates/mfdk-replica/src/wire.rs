@@ -1,0 +1,297 @@
+//! What voters send each other: frames, `Hello` and the messages of the
+//! control and transfer channels.
+//!
+//! A frame is a 4-byte little-endian length followed by that many bytes of
+//! postcard. The store writes its records in the same frames.
+
+use std::io;
+
+use openraft::error::{InstallSnapshotError, RaftError};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{Error, NodeId, TypeConfig};
+
+/// The largest frame either side writes or reads. A snapshot travels in
+/// chunks of [`SNAPSHOT_CHUNK`] bytes, well below it.
+pub const MAX_FRAME: usize = 4 << 20;
+
+/// The snapshot chunk size on the transfer channel.
+pub const SNAPSHOT_CHUNK: usize = 1 << 20;
+
+/// The wire versions this build speaks. A build speaks its own version and
+/// the one before it, so a roll may cross one version and no more.
+pub const WIRE: Wire = Wire { min: 1, max: 1 };
+
+/// An inclusive range of wire versions.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wire {
+    pub min: u16,
+    pub max: u16,
+}
+
+/// The first frame on every connection, from each side, read before any
+/// wire version is agreed. A later wire version only appends fields to it.
+/// postcard ignores the bytes after the fields it reads, so every build
+/// reads `node`, `wire` and `digests` from any later build's `Hello`. An
+/// older peer's `Hello` ends before an appended field, and postcard fails
+/// on a struct cut short, so the build that appends a field decodes it from
+/// the bytes after the old ones itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Hello {
+    pub node: NodeId,
+    pub wire: Wire,
+    /// Per command, the digest this build knows it under.
+    pub digests: Vec<(String, [u8; 32])>,
+}
+
+/// The highest wire version both ranges hold.
+///
+/// ```
+/// use mfdk_replica::wire::{Wire, negotiate};
+/// let v1_2 = Wire { min: 1, max: 2 };
+/// assert_eq!(negotiate(v1_2, Wire { min: 2, max: 3 }).unwrap(), 2);
+/// assert!(negotiate(v1_2, Wire { min: 3, max: 4 }).is_err());
+/// ```
+pub fn negotiate(ours: Wire, theirs: Wire) -> Result<u16, Error> {
+    let version = ours.max.min(theirs.max);
+    if version >= ours.min.max(theirs.min) {
+        Ok(version)
+    } else {
+        Err(Error::NoCommonWire { ours, theirs })
+    }
+}
+
+/// A call on the control channel (`Vote`, `Append`) or the transfer channel
+/// (`Snapshot`).
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Call {
+    Vote(VoteRequest<NodeId>),
+    Append(AppendEntriesRequest<TypeConfig>),
+    Snapshot(InstallSnapshotRequest<TypeConfig>),
+}
+
+/// The answer to a [`Call`] of the same kind.
+#[derive(Serialize, Deserialize, Debug)]
+pub enum Answer {
+    Vote(Result<VoteResponse<NodeId>, RaftError<NodeId>>),
+    Append(Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>),
+    Snapshot(Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>),
+}
+
+/// A [`Call`] with the id its [`Response`] carries back.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Request {
+    pub id: u64,
+    pub call: Call,
+}
+
+/// Carries the id of the [`Request`] it answers, so answers may come in
+/// any order.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Response {
+    pub id: u64,
+    pub answer: Answer,
+}
+
+/// Encodes `value` as one frame.
+///
+/// ```
+/// use mfdk_replica::wire::{frame, unframe};
+/// let buf = frame(&(7u64, "seven")).unwrap();
+/// let (value, used) = unframe::<(u64, String)>(&buf).unwrap();
+/// assert_eq!(value.unwrap(), (7, "seven".to_string()));
+/// assert_eq!(used, buf.len());
+/// ```
+pub fn frame<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    let body = postcard::to_stdvec(value).map_err(invalid)?;
+    if body.len() > MAX_FRAME {
+        return Err(invalid(format!("frame of {} bytes", body.len())));
+    }
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&body);
+    Ok(buf)
+}
+
+/// Decodes the frame at the start of `buf` and returns its value and length,
+/// or `None` when `buf` holds less than one whole frame.
+pub fn unframe<T: DeserializeOwned>(buf: &[u8]) -> Option<(io::Result<T>, usize)> {
+    let len = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+    let body = buf.get(4..4 + len)?;
+    Some((postcard::from_bytes(body).map_err(invalid), 4 + len))
+}
+
+/// Writes `value` as one frame and flushes it.
+pub async fn write_frame<W, T>(w: &mut W, value: &T) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    w.write_all(&frame(value)?).await?;
+    w.flush().await
+}
+
+/// Reads one frame and decodes it. A frame longer than [`MAX_FRAME`] is
+/// refused before its body is read.
+pub async fn read_frame<R, T>(r: &mut R) -> io::Result<T>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let len = r.read_u32_le().await? as usize;
+    if len > MAX_FRAME {
+        return Err(invalid(format!("frame of {len} bytes")));
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).await?;
+    postcard::from_bytes(&body).map_err(invalid)
+}
+
+fn invalid(e: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+
+    use openraft::error::Fatal;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, SnapshotMeta, Vote};
+
+    use super::*;
+
+    const fn wire(min: u16, max: u16) -> Wire {
+        Wire { min, max }
+    }
+
+    #[test]
+    fn negotiation_takes_the_highest_common_version() {
+        assert_eq!(negotiate(wire(1, 2), wire(2, 3)).unwrap(), 2);
+        assert_eq!(negotiate(wire(2, 3), wire(1, 2)).unwrap(), 2);
+        assert_eq!(negotiate(wire(1, 1), wire(1, 1)).unwrap(), 1);
+    }
+
+    #[test]
+    fn no_common_version_is_refused_with_exit_78() {
+        let err = negotiate(wire(1, 2), wire(3, 4)).unwrap_err();
+        assert!(matches!(err, Error::NoCommonWire { .. }));
+        assert_eq!(err.exit_code(), 78);
+        assert!(negotiate(wire(3, 4), wire(1, 2)).is_err());
+    }
+
+    fn round_trip<T: Serialize + DeserializeOwned + Debug>(value: &T) -> T {
+        let buf = frame(value).unwrap();
+        let (decoded, used) = unframe::<T>(&buf).unwrap();
+        assert_eq!(used, buf.len());
+        decoded.unwrap()
+    }
+
+    fn log_id(term: u64, index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(term, 1), index)
+    }
+
+    // postcard is not self-describing: a type whose serde attributes need a
+    // self-describing format would encode and then fail to decode.
+    #[test]
+    fn every_message_survives_postcard() {
+        let hello = Hello {
+            node: 7,
+            wire: WIRE,
+            digests: vec![("gain".into(), [9; 32])],
+        };
+        assert_eq!(round_trip(&hello), hello);
+
+        let vote = Vote::new(3, 1);
+        let entry = Entry::<TypeConfig> {
+            log_id: log_id(3, 4),
+            payload: EntryPayload::Normal(b"body".to_vec()),
+        };
+        let calls = [
+            Call::Vote(VoteRequest::new(vote, Some(log_id(2, 3)))),
+            Call::Append(AppendEntriesRequest {
+                vote,
+                prev_log_id: Some(log_id(3, 3)),
+                entries: vec![entry],
+                leader_commit: Some(log_id(3, 3)),
+            }),
+            Call::Snapshot(InstallSnapshotRequest {
+                vote,
+                meta: SnapshotMeta {
+                    last_log_id: Some(log_id(3, 4)),
+                    last_membership: Default::default(),
+                    snapshot_id: "3-4-1".into(),
+                },
+                offset: 0,
+                data: vec![1, 2, 3],
+                done: true,
+            }),
+        ];
+        for call in calls {
+            let request = Request { id: 5, call };
+            let decoded = round_trip(&request);
+            assert_eq!(format!("{decoded:?}"), format!("{request:?}"));
+        }
+
+        let fatal = Fatal::<NodeId>::Stopped;
+        let answers = [
+            Answer::Vote(Ok(VoteResponse::new(vote, Some(log_id(3, 4)), true))),
+            Answer::Append(Ok(AppendEntriesResponse::Conflict)),
+            Answer::Append(Err(RaftError::Fatal(fatal.clone()))),
+            Answer::Snapshot(Ok(InstallSnapshotResponse { vote })),
+            Answer::Snapshot(Err(RaftError::Fatal(fatal))),
+        ];
+        for answer in answers {
+            let response = Response { id: 5, answer };
+            let decoded = round_trip(&response);
+            assert_eq!(format!("{decoded:?}"), format!("{response:?}"));
+        }
+    }
+
+    #[test]
+    fn a_hello_with_fields_appended_reads_as_this_build_s() {
+        let hello = Hello {
+            node: 7,
+            wire: WIRE,
+            digests: vec![("gain".into(), [9; 32])],
+        };
+        let later = frame(&(hello.clone(), "a field appended later", 5u32)).unwrap();
+        let (read, _) = unframe::<Hello>(&later).unwrap();
+        assert_eq!(read.unwrap(), hello);
+
+        // The other way round, a field appended to the struct does not
+        // decode from an older Hello.
+        let older = frame(&hello).unwrap();
+        assert!(unframe::<(Hello, u32)>(&older).unwrap().0.is_err());
+    }
+
+    #[test]
+    fn a_partial_frame_is_not_a_frame() {
+        let buf = frame(&Hello {
+            node: 1,
+            wire: WIRE,
+            digests: vec![],
+        })
+        .unwrap();
+        for cut in 0..buf.len() {
+            assert!(unframe::<Hello>(&buf[..cut]).is_none(), "cut at {cut}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_frame_is_refused_on_both_sides() {
+        let big = vec![0u8; MAX_FRAME + 1];
+        assert_eq!(frame(&big).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let header = ((MAX_FRAME + 1) as u32).to_le_bytes();
+        let err = read_frame::<_, Vec<u8>>(&mut &header[..])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
