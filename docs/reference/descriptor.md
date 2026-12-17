@@ -244,7 +244,8 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   tick boundary to snapshot its signal state at;
 - an audio output of a profile offering lockstep or 2 + W that is not
   at L3, a followed video input without a static frame cap, an event
-  output whose capacity times `maxEventBytes` exceeds a 4096-byte grain,
+  output whose envelope, `8 + capacity x (2 + maxEventBytes)` bytes,
+  exceeds its `maxBytes`,
   a platform narrowing to both platforms or without a reason, or a CPU
   baseline without a reason;
 - a rate parameter without an allowed-rate set (`rates`): the
