@@ -374,6 +374,12 @@ impl<'l> Domain<'l> {
         Ok(reader)
     }
 
+    /// The directory libmxl keeps flow `id` in.
+    pub fn flow_path(&self, id: &str) -> PathBuf {
+        self.path
+            .join(format!("{}.mxl-flow", id.to_ascii_lowercase()))
+    }
+
     /// Whether the files libmxl maps for the flow `id`, which another
     /// process may have made, hold every byte a read or write reaches: a
     /// discrete flow, whose `slot` is its payload bytes, has a grain slot,
@@ -389,9 +395,7 @@ impl<'l> Domain<'l> {
         config: &mxlFlowConfigInfo,
         slot: Option<u32>,
     ) -> Result<(), Mismatch> {
-        let flow = self
-            .path
-            .join(format!("{}.mxl-flow", id.to_ascii_lowercase()));
+        let flow = self.flow_path(id);
         let len = |file: PathBuf| fs::metadata(file).map_or(0, |m| m.len());
         let mismatch = |field, expected: String, found: String| Mismatch {
             field,

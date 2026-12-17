@@ -14,6 +14,8 @@ use mxl_sys::{
     mxlMutableWrappedMultiBufferSlice,
 };
 
+use mfdk_describe::tick::Samples as Block;
+
 use crate::domain::{Domain, Error, check, continuous};
 use crate::read::sample_count;
 
@@ -53,17 +55,17 @@ pub struct GrainWriter<'d, 'l> {
     data: bool,
     last: Option<u64>,
     staging: Vec<Vec<u8>>,
+    /// The grain held open: its header and its payload in the slot.
+    held: Option<(mxlGrainInfo, *mut u8)>,
 }
 
 // SAFETY: the libmxl writer is used by one thread at a time, which &mut
 // self on every write enforces.
 unsafe impl Send for GrainWriter<'_, '_> {}
 
-/// An open grain: its payload, written in place.
+/// A grain the writer holds open, written in place.
 pub struct Grain<'w, 'd, 'l> {
     writer: &'w mut GrainWriter<'d, 'l>,
-    info: mxlGrainInfo,
-    payload: *mut u8,
 }
 
 impl<'d, 'l> GrainWriter<'d, 'l> {
@@ -84,6 +86,7 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
             data,
             last: None,
             staging: Vec::new(),
+            held: None,
         }
     }
 
@@ -101,15 +104,25 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
         self.last
     }
 
-    /// Opens grain `index` for writing in place. libmxl resets only the
-    /// header of a reused slot, so a data grain's payload, its declared
-    /// length, is zeroed here and a step's shorter write leaves zeros behind
-    /// on every replica. The grain's size is the writer's, never the
-    /// `grainSize` the slot's last writer left in its header.
+    /// Opens grain `index` for writing in place: [`GrainWriter::begin`],
+    /// with a guard that commits it.
     pub fn open(&mut self, index: u64) -> Result<Grain<'_, 'd, 'l>, WriteError> {
+        self.begin(index)?;
+        Ok(Grain { writer: self })
+    }
+
+    /// Opens grain `index` and holds it open in the writer until
+    /// [`GrainWriter::finish`], so a tick's grain stays open while the tick
+    /// waits for its commit. libmxl resets only the header of a reused
+    /// slot, so a data grain's payload, its declared length, is zeroed here
+    /// and a step's shorter write leaves zeros behind on every replica. The
+    /// grain's size is the writer's, never the `grainSize` the slot's last
+    /// writer left in its header. A grain held open before is abandoned.
+    pub fn begin(&mut self, index: u64) -> Result<(), WriteError> {
         if let Some(last) = self.last.filter(|&last| index <= last) {
             return Err(WriteError::Overlap { index, last });
         }
+        self.held = None;
         let mut info = mxlGrainInfo::default();
         let mut payload: *mut u8 = ptr::null_mut();
         // SAFETY: the writer is live and the two out-pointers are valid. The
@@ -127,16 +140,63 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
             // least `size` payload bytes; this writer alone holds it open.
             unsafe { ptr::write_bytes(payload, 0, self.size as usize) };
         }
-        Ok(Grain {
-            writer: self,
-            info,
-            payload,
-        })
+        self.held = Some((info, payload));
+        Ok(())
+    }
+
+    /// The index of the grain held open.
+    pub fn held(&self) -> Option<u64> {
+        self.held.map(|(info, _)| info.index)
+    }
+
+    /// The payload of the grain held open: the flow's grain size for video,
+    /// the declared length for data.
+    pub fn payload(&mut self) -> Option<&mut [u8]> {
+        let (info, payload) = self.held?;
+        // SAFETY: libmxl returned the payload of a slot whose file
+        // `Domain::grain_writer` checked holds the slot's size; `begin` set
+        // `grainSize` to the writer's size, at most that slot, not to the
+        // slot header's. The writer holds the grain open until `finish`,
+        // and &mut self is the only access.
+        Some(unsafe { std::slice::from_raw_parts_mut(payload, info.grainSize as usize) })
+    }
+
+    /// Commits the grain held open: whole when `valid`, which a data grain
+    /// commits with its declared length as `grainSize`; otherwise flagged
+    /// INVALID with no valid slice. libmxl treats the latter as a partial
+    /// commit and does not advance its own guard, so the writer's last
+    /// index is the only guard against rewriting it. Panics when no grain
+    /// is held open.
+    pub fn finish(&mut self, valid: bool) -> Result<(), WriteError> {
+        let (mut info, _) = self.held.take().expect("a grain is held open");
+        if valid {
+            info.flags &= !MXL_GRAIN_FLAG_INVALID;
+            info.validSlices = info.totalSlices;
+        } else {
+            info.flags |= MXL_GRAIN_FLAG_INVALID;
+            info.validSlices = 0;
+        }
+        // SAFETY: the writer is live and holds grain info.index open.
+        check("mxlFlowWriterCommitGrain", unsafe {
+            self.domain.libmxl.mxlFlowWriterCommitGrain(self.raw, &info)
+        })?;
+        self.last = Some(info.index);
+        Ok(())
     }
 
     /// Writes grain `index` as INVALID: the replica cannot prove it.
     pub fn write_invalid(&mut self, index: u64) -> Result<(), WriteError> {
         self.open(index)?.commit_invalid()
+    }
+
+    /// The payload bytes of each grain.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Whether ticks are staged: [`GrainWriter::stage_depth`] was called.
+    pub fn staged(&self) -> bool {
+        !self.staging.is_empty()
     }
 
     /// Takes `depth` staging buffers of one grain each, for a domain whose
@@ -175,45 +235,24 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
 
 impl Grain<'_, '_, '_> {
     pub fn index(&self) -> u64 {
-        self.info.index
+        self.writer.held().expect("the guard's grain is held open")
     }
 
-    /// The grain's payload: the flow's grain size for video, the declared
-    /// length for data.
+    /// [`GrainWriter::payload`] of the guard's grain.
     pub fn payload(&mut self) -> &mut [u8] {
-        // SAFETY: libmxl returned the payload of a slot whose file
-        // `Domain::grain_writer` checked holds the slot's size; `open` set
-        // `grainSize` to the writer's size, at most that slot, not to the
-        // slot header's. The writer holds the grain open until commit, and
-        // &mut self is the only access.
-        unsafe { std::slice::from_raw_parts_mut(self.payload, self.info.grainSize as usize) }
+        self.writer
+            .payload()
+            .expect("the guard's grain is held open")
     }
 
-    /// Commits the grain whole. A data grain commits its declared length as
-    /// its `grainSize`, which readers take as its length.
-    pub fn commit(mut self) -> Result<(), WriteError> {
-        self.info.flags &= !MXL_GRAIN_FLAG_INVALID;
-        self.info.validSlices = self.info.totalSlices;
-        self.finish()
+    /// Commits the grain whole: [`GrainWriter::finish`].
+    pub fn commit(self) -> Result<(), WriteError> {
+        self.writer.finish(true)
     }
 
-    /// Commits the grain flagged INVALID with no valid slice. libmxl treats
-    /// that as a partial commit and does not advance its own guard, so the
-    /// writer's last index is the only guard against rewriting it.
-    pub fn commit_invalid(mut self) -> Result<(), WriteError> {
-        self.info.flags |= MXL_GRAIN_FLAG_INVALID;
-        self.info.validSlices = 0;
-        self.finish()
-    }
-
-    fn finish(self) -> Result<(), WriteError> {
-        let w = self.writer;
-        // SAFETY: the writer is live and holds grain info.index open.
-        check("mxlFlowWriterCommitGrain", unsafe {
-            w.domain.libmxl.mxlFlowWriterCommitGrain(w.raw, &self.info)
-        })?;
-        w.last = Some(self.info.index);
-        Ok(())
+    /// Commits the grain flagged INVALID: [`GrainWriter::finish`].
+    pub fn commit_invalid(self) -> Result<(), WriteError> {
+        self.writer.finish(false)
     }
 }
 
@@ -306,6 +345,17 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
         })
     }
 
+    /// Writes `range` from `block`: each channel's two fragments, in order,
+    /// into the range's. Panics when a channel of the block holds other
+    /// than the range's bytes, or the block has fewer channels.
+    pub fn write(&mut self, range: Range<u64>, block: &dyn Block) -> Result<(), WriteError> {
+        let mut samples = self.open(range)?;
+        for channel in 0..samples.channels() {
+            copy_fragments(block.channel(channel), samples.channel(channel));
+        }
+        samples.commit()
+    }
+
     /// Writes `range` as zeros, the bytes libmxl's own gap fill writes: the
     /// replica cannot prove the block.
     pub fn write_zeros(&mut self, range: Range<u64>) -> Result<(), WriteError> {
@@ -357,8 +407,50 @@ impl Samples<'_, '_, '_> {
     }
 }
 
+/// Copies the bytes of `from`'s two fragments, in order, into `to`'s.
+fn copy_fragments(from: [&[u8]; 2], to: [&mut [u8]; 2]) {
+    let total = |a: usize, b: usize| a + b;
+    assert_eq!(
+        total(from[0].len(), from[1].len()),
+        total(to[0].len(), to[1].len()),
+        "a block of the range's length"
+    );
+    let (mut part, mut at) = (0, 0);
+    for target in to {
+        let mut filled = 0;
+        while filled < target.len() {
+            let source = &from[part][at..];
+            let n = source.len().min(target.len() - filled);
+            target[filled..filled + n].copy_from_slice(&source[..n]);
+            filled += n;
+            at += n;
+            if at == from[part].len() {
+                (part, at) = (part + 1, 0);
+            }
+        }
+    }
+}
+
 impl Drop for SampleWriter<'_, '_> {
     fn drop(&mut self) {
         self.domain.writer_released(&self.id, self.raw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_fragments;
+
+    // A block split at one place lands in a range split at another.
+    #[test]
+    fn fragments_copy_across_either_split() {
+        let mut to = [0u8; 6];
+        let (x, y) = to.split_at_mut(4);
+        copy_fragments([b"ab", b"cdef"], [x, y]);
+        assert_eq!(&to, b"abcdef");
+        let mut to = [0u8; 6];
+        let (x, y) = to.split_at_mut(1);
+        copy_fragments([b"abcde", b"f"], [x, y]);
+        assert_eq!(&to, b"abcdef");
     }
 }
