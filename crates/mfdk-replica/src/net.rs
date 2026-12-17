@@ -1,0 +1,903 @@
+//! The control and transfer channels between voters.
+//!
+//! A voter dials each peer twice: a control connection for votes and
+//! appends, and a transfer connection for snapshot chunks, so a snapshot
+//! never holds up a heartbeat. Both run over TLS with client certificates.
+//! Each side sends its [`Hello`] first; a connection without a wire version
+//! in common is dropped and reported to the [`Endpoint`]'s owner. Calls
+//! carry a request id, and answers may come in any order.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use openraft::error::{
+    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
+};
+use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use openraft::{BasicNode, Entry};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::wire::{
+    Answer, Call, Hello, Request, Response, Wire, negotiate, read_frame, write_frame,
+};
+use crate::{Error, NodeId, Raft, TypeConfig};
+
+/// The time an accepted connection has for the TLS handshake and its
+/// `Hello`. A dialer gives up far sooner; this only frees what a silent
+/// client holds.
+const HELLO_WITHIN: Duration = Duration::from_secs(5);
+
+/// The most entry bytes one append carries, and the least it is cut to.
+const APPEND_MAX: usize = 1 << 20;
+const APPEND_MIN: usize = 64 << 10;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A connection dropped because its peer speaks no wire version this build
+/// speaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The peer's node id, from its `Hello`.
+    pub peer: NodeId,
+    pub ours: Wire,
+    pub theirs: Wire,
+    /// Whether this replica was joining when it was refused.
+    pub joining: bool,
+}
+
+impl Refusal {
+    /// What the replica exits with: [`Error::NoCommonWire`], exit code 78,
+    /// for a joiner, before it writes anything. A running voter has nothing
+    /// to exit with; it reports the refusal and keeps running.
+    pub fn exit(&self) -> Option<Error> {
+        self.joining.then_some(Error::NoCommonWire {
+            ours: self.ours,
+            theirs: self.theirs,
+        })
+    }
+}
+
+/// This voter's [`Hello`], and the ones its peers sent.
+#[derive(Clone)]
+pub struct Endpoint {
+    hello: Arc<Hello>,
+    joining: Arc<AtomicBool>,
+    peers: Arc<Mutex<BTreeMap<NodeId, Hello>>>,
+    refused: Arc<Mutex<BTreeSet<NodeId>>>,
+    refusals: mpsc::UnboundedSender<Refusal>,
+}
+
+impl Endpoint {
+    /// Returns the endpoint and the receiving end of its refusals. `joining`
+    /// says whether this replica is joining the set, as a new pod does, or
+    /// runs in it, as the voter that formed the set and a restarted
+    /// container do. A peer's refusal is reported once, and again only
+    /// after a connection to it succeeded.
+    pub fn new(hello: Hello, joining: bool) -> (Endpoint, mpsc::UnboundedReceiver<Refusal>) {
+        let (refusals, rx) = mpsc::unbounded_channel();
+        let endpoint = Endpoint {
+            hello: Arc::new(hello),
+            joining: Arc::new(AtomicBool::new(joining)),
+            peers: Default::default(),
+            refused: Default::default(),
+            refusals,
+        };
+        (endpoint, rx)
+    }
+
+    /// Marks this replica as joined: refusals from now on leave it running.
+    pub fn joined(&self) {
+        self.joining.store(false, Ordering::Relaxed);
+    }
+
+    /// The `Hello` the peer `node` sent last.
+    pub fn peer(&self, node: NodeId) -> Option<Hello> {
+        lock(&self.peers).get(&node).cloned()
+    }
+
+    fn meet(&self, theirs: Hello) -> io::Result<()> {
+        match negotiate(self.hello.wire, theirs.wire) {
+            Ok(_) => {
+                lock(&self.refused).remove(&theirs.node);
+                lock(&self.peers).insert(theirs.node, theirs);
+                Ok(())
+            }
+            Err(e) => {
+                if lock(&self.refused).insert(theirs.node) {
+                    let _ = self.refusals.send(Refusal {
+                        peer: theirs.node,
+                        ours: self.hello.wire,
+                        theirs: theirs.wire,
+                        joining: self.joining.load(Ordering::Relaxed),
+                    });
+                }
+                Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+            }
+        }
+    }
+}
+
+/// Answers the calls peers make on connections accepted from `listener`,
+/// until accepting fails. Dropping the future closes every connection it
+/// accepted.
+pub async fn serve(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    raft: Raft,
+    endpoint: Endpoint,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        let (tcp, _) = listener.accept().await?;
+        while connections.try_join_next().is_some() {}
+        let (tls, raft, endpoint) = (tls.clone(), raft.clone(), endpoint.clone());
+        connections.spawn(answer(tcp, tls, raft, endpoint));
+    }
+}
+
+async fn answer(
+    tcp: TcpStream,
+    tls: TlsAcceptor,
+    raft: Raft,
+    endpoint: Endpoint,
+) -> io::Result<()> {
+    tcp.set_nodelay(true)?;
+    let stream = tokio::time::timeout(HELLO_WITHIN, greet(tcp, &tls, &endpoint))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+
+    let (mut reader, writer) = tokio::io::split(stream);
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let mut calls = JoinSet::new();
+    loop {
+        let Request { id, call } = read_frame(&mut reader).await?;
+        while calls.try_join_next().is_some() {}
+        let (raft, writer) = (raft.clone(), writer.clone());
+        calls.spawn(async move {
+            let answer = match call {
+                Call::Vote(req) => Answer::Vote(raft.vote(req).await),
+                Call::Append(req) => Answer::Append(raft.append_entries(req).await),
+                Call::Snapshot(req) => Answer::Snapshot(raft.install_snapshot(req).await),
+            };
+            let _ = write_frame(&mut *writer.lock().await, &Response { id, answer }).await;
+        });
+    }
+}
+
+/// The TLS handshake and the `Hello` exchange of an accepted connection. A
+/// client without a certificate is dropped, whatever the acceptor allows.
+async fn greet(
+    tcp: TcpStream,
+    tls: &TlsAcceptor,
+    endpoint: &Endpoint,
+) -> io::Result<TlsStream<TcpStream>> {
+    let mut stream = tls.accept(tcp).await?;
+    if stream.get_ref().1.peer_certificates().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no client certificate",
+        ));
+    }
+    let theirs: Hello = read_frame(&mut stream).await?;
+    write_frame(&mut stream, &*endpoint.hello).await?;
+    endpoint.meet(theirs)?;
+    Ok(stream)
+}
+
+/// openraft's network. Every client openraft asks for to one peer shares
+/// that peer's two connections.
+#[derive(Clone)]
+pub struct Network {
+    tls: TlsConnector,
+    endpoint: Endpoint,
+    links: Arc<Mutex<HashMap<NodeId, Arc<Link>>>>,
+}
+
+impl Network {
+    pub fn new(tls: TlsConnector, endpoint: Endpoint) -> Network {
+        Network {
+            tls,
+            endpoint,
+            links: Default::default(),
+        }
+    }
+}
+
+impl RaftNetworkFactory<TypeConfig> for Network {
+    type Network = Peer;
+
+    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Peer {
+        let link = lock(&self.links).entry(target).or_default().clone();
+        Peer {
+            target,
+            addr: node.addr.clone(),
+            link,
+            tls: self.tls.clone(),
+            endpoint: self.endpoint.clone(),
+            budget: Budget::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Link {
+    control: Channel,
+    transfer: Channel,
+}
+
+/// A client of one peer, as openraft uses it.
+pub struct Peer {
+    target: NodeId,
+    addr: String,
+    link: Arc<Link>,
+    tls: TlsConnector,
+    endpoint: Endpoint,
+    budget: Budget,
+}
+
+/// The entry bytes an append carries. openraft gives up on an append after
+/// one heartbeat interval, so an append the deadline cuts off halves the
+/// budget, down to [`APPEND_MIN`]. An append that carried at least half the
+/// budget and was answered within a quarter of its deadline doubles it, up
+/// to [`APPEND_MAX`].
+struct Budget {
+    bytes: usize,
+    waiting: bool,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget {
+            bytes: APPEND_MAX,
+            waiting: false,
+        }
+    }
+}
+
+impl Budget {
+    fn start(&mut self) -> usize {
+        if self.waiting {
+            self.bytes = (self.bytes / 2).max(APPEND_MIN);
+        }
+        self.waiting = true;
+        self.bytes
+    }
+
+    /// The append returned: `carried` is what it carried if it was
+    /// answered, and 0 if it failed.
+    fn returned(&mut self, carried: usize, took: Duration, deadline: Duration) {
+        self.waiting = false;
+        if carried >= self.bytes / 2 && took < deadline / 4 {
+            self.bytes = (self.bytes * 2).min(APPEND_MAX);
+        }
+    }
+}
+
+/// How many entries from the front fit in `budget` bytes, at least one, and
+/// their bytes.
+fn fitting(entries: &[Entry<TypeConfig>], budget: usize) -> (usize, usize) {
+    let mut bytes = 0;
+    for (n, entry) in entries.iter().enumerate() {
+        let size = postcard::serialize_with_flavor::<_, _, usize>(
+            entry,
+            postcard::ser_flavors::Size::default(),
+        )
+        .unwrap_or(usize::MAX);
+        if n > 0 && bytes + size > budget {
+            return (n, bytes);
+        }
+        bytes = bytes.saturating_add(size);
+    }
+    (entries.len(), bytes)
+}
+
+/// Why a call got no answer. Only a refused connection is `Unreachable`, on
+/// which openraft backs off; anything else, a timeout included, is retried
+/// at the next heartbeat.
+#[derive(Debug)]
+enum Fail {
+    Unreachable(io::Error),
+    Network(io::Error),
+}
+
+impl Fail {
+    fn rpc<E: std::error::Error>(self) -> RPCError<NodeId, BasicNode, E> {
+        match self {
+            Fail::Unreachable(e) => RPCError::Unreachable(Unreachable::new(&e)),
+            Fail::Network(e) => RPCError::Network(NetworkError::new(&e)),
+        }
+    }
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Self {
+        Fail::Network(e)
+    }
+}
+
+impl Peer {
+    /// Makes `call` on the transfer connection if it is a snapshot chunk, and
+    /// on the control connection otherwise.
+    async fn call(&self, call: Call) -> Result<Answer, Fail> {
+        let channel = match call {
+            Call::Snapshot(_) => &self.link.transfer,
+            Call::Vote(_) | Call::Append(_) => &self.link.control,
+        };
+        let dial = || dial(&self.tls, &self.endpoint, self.target, &self.addr);
+        Ok(channel.connection(dial).await?.call(call).await?)
+    }
+
+    fn remote<E: std::error::Error>(
+        &self,
+        e: RaftError<NodeId, E>,
+    ) -> RPCError<NodeId, BasicNode, RaftError<NodeId, E>> {
+        RPCError::RemoteError(RemoteError::new(self.target, e))
+    }
+}
+
+fn mismatch<E: std::error::Error>(answer: Answer) -> RPCError<NodeId, BasicNode, E> {
+    let e = io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("answer of another kind: {answer:?}"),
+    );
+    RPCError::Network(NetworkError::new(&e))
+}
+
+impl RaftNetwork<TypeConfig> for Peer {
+    /// Sends the entries that fit in the budget. When that is not all of
+    /// them, a success matches only the entries sent, and openraft sends the
+    /// rest at once in the next call.
+    async fn append_entries(
+        &mut self,
+        mut rpc: AppendEntriesRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        let (sent, bytes) = fitting(&rpc.entries, self.budget.start());
+        let cut = sent < rpc.entries.len();
+        rpc.entries.truncate(sent);
+        let last = rpc.entries.last().map(|e| e.log_id);
+        let started = Instant::now();
+        let answer = self.call(Call::Append(rpc)).await;
+        let carried = if answer.is_ok() { bytes } else { 0 };
+        self.budget
+            .returned(carried, started.elapsed(), option.hard_ttl());
+        match answer.map_err(Fail::rpc)? {
+            Answer::Append(Ok(AppendEntriesResponse::Success)) if cut => {
+                Ok(AppendEntriesResponse::PartialSuccess(last))
+            }
+            Answer::Append(r) => r.map_err(|e| self.remote(e)),
+            other => Err(mismatch(other)),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<NodeId>,
+        _: RPCOption,
+    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        match self.call(Call::Vote(rpc)).await.map_err(Fail::rpc)? {
+            Answer::Vote(r) => r.map_err(|e| self.remote(e)),
+            other => Err(mismatch(other)),
+        }
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<TypeConfig>,
+        _: RPCOption,
+    ) -> Result<
+        InstallSnapshotResponse<NodeId>,
+        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
+    > {
+        match self.call(Call::Snapshot(rpc)).await.map_err(Fail::rpc)? {
+            Answer::Snapshot(r) => r.map_err(|e| self.remote(e)),
+            other => Err(mismatch(other)),
+        }
+    }
+}
+
+/// Connects to `target` at `addr`. A peer whose `Hello` names another node
+/// is not `target`, so its connection is dropped.
+async fn dial(
+    tls: &TlsConnector,
+    endpoint: &Endpoint,
+    target: NodeId,
+    addr: &str,
+) -> Result<Conn, Fail> {
+    let tcp = TcpStream::connect(addr).await.map_err(|e| match e.kind() {
+        io::ErrorKind::ConnectionRefused => Fail::Unreachable(e),
+        _ => Fail::Network(e),
+    })?;
+    tcp.set_nodelay(true)?;
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut stream = tls.connect(name, tcp).await?;
+    write_frame(&mut stream, &*endpoint.hello).await?;
+    let theirs: Hello = read_frame(&mut stream).await?;
+    if theirs.node != target {
+        let e = format!("{addr} is node {}, not {target}", theirs.node);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, e).into());
+    }
+    endpoint.meet(theirs)?;
+    Ok(Conn::start(stream))
+}
+
+/// One connection, dialed when first needed and again once it closed.
+#[derive(Default)]
+struct Channel {
+    conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+}
+
+impl Channel {
+    async fn connection<F, D>(&self, dial: D) -> Result<Arc<Conn>, Fail>
+    where
+        D: FnOnce() -> F,
+        F: Future<Output = Result<Conn, Fail>>,
+    {
+        let mut slot = self.conn.lock().await;
+        match &*slot {
+            Some(conn) if conn.is_open() => Ok(conn.clone()),
+            _ => {
+                let conn = Arc::new(dial().await?);
+                *slot = Some(conn.clone());
+                Ok(conn)
+            }
+        }
+    }
+}
+
+/// A connection: calls go out with fresh ids, a reader task hands each
+/// answer to the call waiting for its id.
+struct Conn {
+    writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    waiting: Arc<Mutex<Waiting>>,
+    next: AtomicU64,
+    reader: JoinHandle<()>,
+}
+
+struct Waiting {
+    open: bool,
+    calls: HashMap<u64, oneshot::Sender<Answer>>,
+}
+
+impl Conn {
+    fn start<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S) -> Conn {
+        let (mut r, w) = tokio::io::split(stream);
+        let waiting = Arc::new(Mutex::new(Waiting {
+            open: true,
+            calls: HashMap::new(),
+        }));
+        let shared = waiting.clone();
+        let reader = tokio::spawn(async move {
+            while let Ok(Response { id, answer }) = read_frame(&mut r).await {
+                if let Some(call) = lock(&shared).calls.remove(&id) {
+                    let _ = call.send(answer);
+                }
+            }
+            let mut g = lock(&shared);
+            g.open = false;
+            g.calls.clear();
+        });
+        Conn {
+            writer: tokio::sync::Mutex::new(Box::new(w)),
+            waiting,
+            next: AtomicU64::new(0),
+            reader,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        lock(&self.waiting).open
+    }
+
+    fn close(&self) {
+        lock(&self.waiting).open = false;
+    }
+
+    async fn call(&self, call: Call) -> io::Result<Answer> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = lock(&self.waiting);
+            if !g.open {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            g.calls.insert(id, tx);
+        }
+        let pending = Pending { conn: self, id };
+        if let Err(e) = write_frame(&mut *self.writer.lock().await, &Request { id, call }).await {
+            self.close();
+            return Err(e);
+        }
+        let answer = rx
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted));
+        std::mem::forget(pending);
+        answer
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+/// A call in flight. Dropped before its answer came, as when openraft
+/// gives up on the call, it closes the connection: the peer's state is then
+/// unknown, and the next call dials anew instead of queueing behind it.
+struct Pending<'a> {
+    conn: &'a Conn,
+    id: u64,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let mut g = lock(&self.conn.waiting);
+        g.calls.remove(&self.id);
+        g.open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::raft::VoteRequest;
+    use openraft::{CommittedLeaderId, EntryPayload, LogId, SnapshotMeta, Vote};
+    use tokio::io::DuplexStream;
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    use super::*;
+    use crate::wire::WIRE;
+
+    fn vote_call(term: u64) -> Call {
+        Call::Vote(VoteRequest::new(Vote::new(term, 1), None))
+    }
+
+    fn vote_answer(term: u64) -> Answer {
+        Answer::Vote(Ok(VoteResponse::new(Vote::new(term, 2), None, true)))
+    }
+
+    fn term_of(answer: Answer) -> u64 {
+        match answer {
+            Answer::Vote(Ok(r)) => r.vote.leader_id().term,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn hello(node: NodeId, wire: Wire) -> Hello {
+        Hello {
+            node,
+            wire,
+            digests: vec![],
+        }
+    }
+
+    fn entries(count: u64, size: usize) -> Vec<Entry<TypeConfig>> {
+        (1..=count)
+            .map(|i| Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), i),
+                payload: EntryPayload::Normal(vec![0; size]),
+            })
+            .collect()
+    }
+
+    /// Control and transfer connections already open, to the far ends
+    /// returned beside them.
+    fn open_link() -> (Arc<Link>, DuplexStream, DuplexStream) {
+        let (control, control_far) = tokio::io::duplex(1 << 16);
+        let (transfer, transfer_far) = tokio::io::duplex(1 << 16);
+        let open = |near| Channel {
+            conn: tokio::sync::Mutex::new(Some(Arc::new(Conn::start(near)))),
+        };
+        let link = Link {
+            control: open(control),
+            transfer: open(transfer),
+        };
+        (Arc::new(link), control_far, transfer_far)
+    }
+
+    /// A client over `link`, as openraft asks for one per replication
+    /// stream.
+    fn peer(link: &Arc<Link>) -> Peer {
+        #[allow(deprecated)]
+        let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+        let tls = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        Peer {
+            target: 2,
+            addr: "127.0.0.1:1".into(),
+            link: link.clone(),
+            tls: TlsConnector::from(Arc::new(tls)),
+            endpoint: Endpoint::new(hello(1, WIRE), false).0,
+            budget: Budget::default(),
+        }
+    }
+
+    fn opt() -> RPCOption {
+        RPCOption::new(Duration::from_secs(5))
+    }
+
+    /// Reads one request from `far` and answers it with `answer`.
+    async fn answer_one(far: &mut DuplexStream, answer: Answer) -> Call {
+        let Request { id, call } = read_frame(far).await.unwrap();
+        write_frame(far, &Response { id, answer }).await.unwrap();
+        call
+    }
+
+    #[tokio::test]
+    async fn answers_reach_their_calls_in_any_order() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let conn = Conn::start(near);
+        let peer = tokio::spawn(async move {
+            let first: Request = read_frame(&mut far).await.unwrap();
+            let second: Request = read_frame(&mut far).await.unwrap();
+            for req in [second, first] {
+                let Call::Vote(v) = req.call else { panic!() };
+                let answer = vote_answer(v.vote.leader_id().term);
+                write_frame(&mut far, &Response { id: req.id, answer })
+                    .await
+                    .unwrap();
+            }
+            far
+        });
+
+        let (a, b) = tokio::join!(conn.call(vote_call(1)), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            conn.call(vote_call(2)).await
+        });
+        assert_eq!(term_of(a.unwrap()), 1);
+        assert_eq!(term_of(b.unwrap()), 2);
+        assert!(conn.is_open());
+        drop(peer.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_call_given_up_closes_its_connection() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let conn = Conn::start(near);
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(20), conn.call(vote_call(1))).await;
+        assert!(timed_out.is_err());
+        assert!(!conn.is_open());
+
+        // A late answer finds nobody waiting, and no later call is made on
+        // this connection.
+        let req: Request = read_frame(&mut far).await.unwrap();
+        write_frame(
+            &mut far,
+            &Response {
+                id: req.id,
+                answer: vote_answer(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            conn.call(vote_call(2)).await.unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_is_dialed_anew() {
+        let channel = Channel::default();
+        let dials = AtomicU64::new(0);
+        let mut far_ends = Vec::new();
+        let mut dial = || {
+            dials.fetch_add(1, Ordering::Relaxed);
+            let (near, far) = tokio::io::duplex(1 << 16);
+            far_ends.push(far);
+            async move { Ok(Conn::start(near)) }
+        };
+        let first = channel.connection(&mut dial).await.unwrap();
+        let again = channel.connection(&mut dial).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        first.close();
+        let fresh = channel.connection(&mut dial).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &fresh));
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn a_peer_hanging_up_fails_the_calls_waiting() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let conn = Conn::start(near);
+        let hang_up = async move {
+            let _: Request = read_frame(&mut far).await.unwrap();
+            drop(far);
+        };
+        let (answer, ()) = tokio::join!(conn.call(vote_call(1)), hang_up);
+        assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert!(!conn.is_open());
+    }
+
+    // A snapshot chunk the peer is still taking holds up no vote or append.
+    #[tokio::test]
+    async fn snapshots_take_the_transfer_connection() {
+        let (link, mut control, mut transfer) = open_link();
+        let mut snapshots = peer(&link);
+        let chunk = InstallSnapshotRequest {
+            vote: Vote::new(1, 1),
+            meta: SnapshotMeta::default(),
+            offset: 0,
+            data: vec![1; 100],
+            done: true,
+        };
+        let snapshot = tokio::spawn(async move { snapshots.install_snapshot(chunk, opt()).await });
+        let unanswered = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut transfer));
+        let unanswered: Request = unanswered.await.expect("on transfer").unwrap();
+        assert!(matches!(unanswered.call, Call::Snapshot(_)));
+
+        let mut replication = peer(&link);
+        let (voted, call) = tokio::join!(
+            replication.vote(VoteRequest::new(Vote::new(2, 1), None), opt()),
+            answer_one(&mut control, vote_answer(2))
+        );
+        assert!(matches!(call, Call::Vote(_)));
+        assert!(voted.unwrap().vote_granted);
+        let request = AppendEntriesRequest {
+            vote: Vote::new(1, 1),
+            prev_log_id: None,
+            entries: entries(1, 10),
+            leader_commit: None,
+        };
+        let success = Answer::Append(Ok(AppendEntriesResponse::Success));
+        let (appended, call) = tokio::join!(
+            replication.append_entries(request, opt()),
+            answer_one(&mut control, success)
+        );
+        assert!(matches!(call, Call::Append(_)));
+        assert_eq!(appended.unwrap(), AppendEntriesResponse::Success);
+        assert!(!snapshot.is_finished());
+        snapshot.abort();
+    }
+
+    #[tokio::test]
+    async fn an_append_past_the_budget_sends_a_prefix() {
+        let (link, mut control, _transfer) = open_link();
+        let all = entries(300, 16 << 10);
+        let request = AppendEntriesRequest {
+            vote: Vote::new(1, 1),
+            prev_log_id: None,
+            entries: all.clone(),
+            leader_commit: None,
+        };
+        let mut replication = peer(&link);
+        let (appended, call) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                replication.append_entries(request, opt()),
+                answer_one(
+                    &mut control,
+                    Answer::Append(Ok(AppendEntriesResponse::Success))
+                )
+            )
+        })
+        .await
+        .expect("the append and its answer finish within 10 s");
+        let Call::Append(sent) = call else {
+            panic!("{call:?}")
+        };
+        assert!(!sent.entries.is_empty() && sent.entries.len() < all.len());
+        let frame = crate::wire::frame(&Request {
+            id: 0,
+            call: Call::Append(sent.clone()),
+        });
+        assert!(frame.unwrap().len() <= APPEND_MAX + 1024);
+        let last = sent.entries.last().unwrap().log_id;
+        assert_eq!(
+            appended.unwrap(),
+            AppendEntriesResponse::PartialSuccess(Some(last))
+        );
+    }
+
+    // Only a deadline cutting an append off halves the budget; an append
+    // that fails on its own says nothing about its size.
+    #[tokio::test]
+    async fn the_deadline_cutting_an_append_off_halves_its_budget() {
+        let (link, _control, _transfer) = open_link();
+        let mut replication = peer(&link);
+        let request = || AppendEntriesRequest {
+            vote: Vote::new(1, 1),
+            prev_log_id: None,
+            entries: entries(1, 10),
+            leader_commit: None,
+        };
+        let deadline = Duration::from_millis(20);
+        let cut_off = tokio::time::timeout(
+            deadline,
+            replication.append_entries(request(), RPCOption::new(deadline)),
+        );
+        assert!(cut_off.await.is_err());
+        assert_eq!(replication.budget.start(), APPEND_MAX / 2);
+
+        // The cut-off closed the connection, so the next append dials a
+        // port nobody listens on and fails at once.
+        let mut fresh = peer(&link);
+        assert!(fresh.append_entries(request(), opt()).await.is_err());
+        assert_eq!(fresh.budget.start(), APPEND_MAX);
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_budget_travels_alone() {
+        assert_eq!(fitting(&entries(3, 1000), 10).0, 1);
+        assert_eq!(fitting(&entries(3, 1000), 1 << 20).0, 3);
+        assert_eq!(fitting(&[], 10), (0, 0));
+    }
+
+    #[test]
+    fn the_budget_halves_when_the_deadline_cuts_an_append_off() {
+        let deadline = Duration::from_millis(100);
+        let mut budget = Budget::default();
+        assert_eq!(budget.start(), APPEND_MAX);
+        // Given up: the next append carries half, and never less than the
+        // floor.
+        assert_eq!(budget.start(), APPEND_MAX / 2);
+        for _ in 0..10 {
+            budget.start();
+        }
+        assert_eq!(budget.start(), APPEND_MIN);
+
+        // A heartbeat answered at once carries nothing, so it is no evidence.
+        budget.returned(0, Duration::ZERO, deadline);
+        assert_eq!(budget.start(), APPEND_MIN);
+        // A full append answered late is not grown on.
+        budget.returned(APPEND_MIN, deadline / 2, deadline);
+        assert_eq!(budget.start(), APPEND_MIN);
+        // A full append answered early is.
+        budget.returned(APPEND_MIN, deadline / 8, deadline);
+        assert_eq!(budget.start(), 2 * APPEND_MIN);
+        budget.returned(2 * APPEND_MIN, Duration::ZERO, deadline);
+        for _ in 0..10 {
+            let b = budget.start();
+            budget.returned(b, Duration::ZERO, deadline);
+        }
+        assert_eq!(budget.start(), APPEND_MAX);
+    }
+
+    #[test]
+    fn a_refusal_ends_a_joiner_and_is_reported_once() {
+        let later = Wire {
+            min: WIRE.max + 1,
+            max: WIRE.max + 1,
+        };
+        let (joiner, mut joiner_refusals) = Endpoint::new(hello(2, later), true);
+        let (voter, mut voter_refusals) = Endpoint::new(hello(1, WIRE), false);
+        for _ in 0..3 {
+            assert!(joiner.meet(hello(1, WIRE)).is_err());
+            assert!(voter.meet(hello(2, later)).is_err());
+        }
+        let refusal = joiner_refusals.try_recv().unwrap();
+        assert_eq!(refusal.exit().unwrap().exit_code(), 78);
+        assert!(joiner_refusals.try_recv().is_err(), "reported once");
+
+        let refusal = voter_refusals.try_recv().unwrap();
+        assert_eq!((refusal.peer, refusal.joining), (2, false));
+        assert!(refusal.exit().is_none(), "a running voter keeps running");
+        assert!(voter_refusals.try_recv().is_err(), "reported once");
+
+        // Joined, a replica keeps running whoever refuses it.
+        joiner.joined();
+        assert!(joiner.meet(hello(3, WIRE)).is_err());
+        assert!(joiner_refusals.try_recv().unwrap().exit().is_none());
+    }
+}

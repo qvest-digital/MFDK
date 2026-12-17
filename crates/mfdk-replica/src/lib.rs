@@ -1,0 +1,54 @@
+//! The replicated log of a function instance.
+//!
+//! One embedded openraft log per replicated component, with openraft pinned
+//! at 0.9.26. Each voter keeps its log, vote and snapshot in a
+//! [`store::Store`] in its pod's memory, applies committed entries to a
+//! [`state::State`], and talks to the other voters over the channels of
+//! [`net`] in the messages of [`wire`].
+
+use std::io::Cursor;
+
+mod error;
+pub mod net;
+pub mod state;
+pub mod store;
+pub mod wire;
+
+pub use error::Error;
+
+/// A voter's id in the log.
+pub type NodeId = u64;
+
+openraft::declare_raft_types!(
+    /// openraft's types for the log. An entry's body is bytes the layer
+    /// above encodes.
+    pub TypeConfig:
+        D = Vec<u8>,
+        R = (),
+);
+
+/// One voter's handle on the log.
+pub type Raft = openraft::Raft<TypeConfig>;
+
+/// openraft's configuration with the MFDK's defaults: heartbeat every
+/// 100 ms, an election after 300 to 600 ms without a leader, and a snapshot
+/// only when asked for with `Raft::trigger().snapshot()`.
+///
+/// ```
+/// let config = mfdk_replica::config();
+/// assert_eq!(config.heartbeat_interval, 100);
+/// assert_eq!(config.snapshot_policy, openraft::SnapshotPolicy::Never);
+/// ```
+pub fn config() -> openraft::Config {
+    openraft::Config {
+        cluster_name: "mfdk".into(),
+        heartbeat_interval: 100,
+        election_timeout_min: 300,
+        election_timeout_max: 600,
+        snapshot_policy: openraft::SnapshotPolicy::Never,
+        snapshot_max_chunk_size: wire::SNAPSHOT_CHUNK as u64,
+        ..Default::default()
+    }
+    .validate()
+    .expect("the defaults are valid")
+}

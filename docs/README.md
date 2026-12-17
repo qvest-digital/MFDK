@@ -7,3 +7,5 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Domain runtime and BOM](reference/domain-runtime.md): libmxl built per
   arch from the pinned revision, its key, and the `mxl-sys` bindings that
   load it.
+- [Replication](concepts/replication.md): the log's store, the channels
+  between voters, and the openraft behaviours the log relies on.

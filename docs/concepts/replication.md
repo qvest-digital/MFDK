@@ -1,0 +1,160 @@
+# Replication
+
+A replicated function instance keeps one Raft log per replicated
+component. Every voter holds a copy of the log, and the voters agree on
+it before anything in it acts. The log is openraft, pinned at 0.9.26, in
+the crate `mfdk-replica`.
+
+This page covers the log's storage and the channels between voters.
+
+```mermaid
+flowchart LR
+  subgraph A[voter A]
+    RA[openraft] --> SA[(store: format, log, snapshot)]
+    RA --> MA[state]
+  end
+  subgraph B[voter B]
+    RB[openraft] --> SB[(store)]
+    RB --> MB[state]
+  end
+  RA -- "control: votes, appends" --> RB
+  RA -- "transfer: snapshot chunks" --> RB
+```
+
+## The store
+
+Each voter keeps its log, its vote and its latest snapshot in one
+directory, the pod's `emptyDir` with `medium: Memory`. No voter has a
+persistent volume.
+
+- The store survives a container restart in the same pod. A new pod
+  starts with an empty store.
+- A write reaches the store's files before openraft is told it is done.
+  Nothing is fsynced, since the files are memory. The store does not
+  check that they are: `medium: Memory` is what keeps a store from
+  outliving a node reboot.
+- The store holds one storage format. A store of another format, or one
+  with a record that does not decode, is refused with exit code 78 and
+  left as it is. A record cut short at the end of the log was never
+  acknowledged and is dropped.
+- The store has a bound: two snapshots, one built or received beside the
+  current one, plus 8 MiB of log. With the default maximum state of
+  1 MiB and the MFDK's own 1 MiB that is 12 MiB. A write past the bound
+  is refused whole, with the error `store_full` and exit code 70.
+- The bound counts bytes, and tmpfs charges each file in whole pages.
+  The `emptyDir`'s `sizeLimit` is twice the bound, so kubelet eviction
+  never comes before `store_full`.
+- A purge rewrites the log with what it still holds when that copy fits
+  beside the log within the bound, which gives the bytes back. Otherwise
+  the log stays as long as it was.
+
+openraft applies committed entries in log order to the function's
+replicated state. A snapshot is that state, encoded, with openraft's
+metadata. A voter builds one only when asked, off the state machine's
+task, so a snapshot can be installed while one is being built. The store
+never replaces a snapshot with an older one, by last log id.
+
+A snapshot whose state does not decode is refused: at start, with exit
+code 78; at install, the store is left as it was and marked refused,
+openraft stops, and the replica exits 78.
+
+## Channels
+
+A voter dials each peer twice, both connections over TLS with client
+certificates.
+
+| channel | carries |
+|---|---|
+| control | votes and appends |
+| transfer | snapshot chunks of 1 MiB |
+
+A snapshot on the transfer channel never holds up a heartbeat on the
+control channel. An accepted connection whose client presented no
+certificate is dropped, whatever the TLS acceptor allows, and so is one
+that has not finished its handshake and `Hello` within 5 s.
+
+Messages are postcard, each in a frame of a 4-byte little-endian length
+and at most 4 MiB. A call carries a request id, and answers come back in
+any order. A call that openraft gives up on closes its connection, and
+the next call dials anew.
+
+openraft gives each append one heartbeat interval and may ask for up to
+300 entries in it. An append carries only the entries that fit in its
+budget of at most 1 MiB, and at least one entry; a success then matches
+those entries, and openraft sends the rest at once in the next append.
+An append the deadline cuts off halves the budget, down to 64 KiB, and
+one that carried at least half the budget within a quarter of its
+deadline doubles it again. A batch therefore never has to cross within
+one heartbeat, only one budget of it. An entry is sent whole, so it must
+fit in one frame.
+
+```mermaid
+sequenceDiagram
+  participant L as leader (openraft)
+  participant N as network
+  participant F as follower
+  L->>N: append entries 1..300
+  N->>F: entries 1..k, within the budget
+  F-->>N: success
+  N-->>L: partial success up to k
+  L->>N: append entries k+1..300
+```
+
+A refused connection counts as unreachable, after which openraft backs
+off. Any other failure, a timeout included, is retried at the next
+heartbeat.
+
+## Hello
+
+Each side of a connection first sends a `Hello`:
+
+| field | content |
+|---|---|
+| `node` | the voter's id in the log |
+| `wire` | the wire versions it speaks, `min` to `max`: its own and the one before |
+| `digests` | per command, the digest it knows the command under |
+
+The connection uses the highest version both sides speak. With none in
+common, both sides drop the connection and report the refusal to their
+owner, once per peer until a connection to it succeeds. Nothing reaches
+either store over it. What follows depends on the side:
+
+| side | after a refusal |
+|---|---|
+| a replica joining the set | exits with code 78 before writing anything |
+| a voter running in the set | keeps running; the roll stops at the joiner |
+
+The owner says whether its replica is joining when it creates the
+endpoint, and marks it joined later.
+
+A later wire version only appends fields to `Hello`. postcard ignores
+the bytes after the fields it reads, so every build reads `node`, `wire`
+and `digests` from a later build's `Hello`.
+
+## What openraft 0.9.26 does
+
+Tests in `crates/mfdk-replica/tests/library_checks.rs` pin these
+behaviours of the pinned version:
+
+- A leader can stop its heartbeats at run time, and another voter then
+  takes over. A voter with election turned off never campaigns.
+- A voter builds a snapshot only when asked to.
+- A leader declines to send a snapshot by failing the send in its
+  network. A leader that has no snapshot when one must be sent stops.
+- A leader cut off from every other voter does not step down. It commits
+  nothing, and its time since a quorum acknowledged it grows.
+- A voter that heard its leader within the lease refuses votes.
+- A partial partition at three voters, where the link between the
+  leader and one follower is cut and the third voter hears both: the
+  third voter refuses the cut follower's votes and keeps its term, and
+  the leader keeps leading and committing. The cut follower's term
+  climbs while the link is down. When it heals, that term unseats the
+  leader once, and the set settles on one leader. Leadership does not
+  flap during the cut; the one election on healing is the cost of having
+  no pre-vote.
+- A voter made to campaign while the leader hears it directly raises the
+  term, and the leader steps down.
+- `initialize` runs only on an empty store: no log entry and no vote.
+- A set can be formed anew from one voter's state: a fresh instance
+  holding that state initialises alone, compacts to a snapshot, and new
+  members join as learners, install the snapshot and become voters.
