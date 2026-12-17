@@ -76,6 +76,8 @@ pub struct Known {
     pub stored: bool,
     /// The timing the entry changes to, from its apply point.
     pub raise: Option<Timing>,
+    /// Whether its slack was queued for the reports.
+    pub slack_sent: bool,
 }
 
 /// Counts of samples in buckets of 50 us, the last for 12.8 ms and above.
@@ -172,6 +174,7 @@ pub struct Contact {
     floor: Option<u64>,
     estimate: Option<u64>,
     slack: Fixed<Slack, SLACK>,
+    slack_dropped: u64,
     jitter: Histogram,
     out: Box<Report>,
 }
@@ -207,6 +210,7 @@ impl Contact {
             floor: None,
             estimate: None,
             slack: Fixed::new(),
+            slack_dropped: 0,
             jitter: Histogram::default(),
             out: Box::default(),
         }
@@ -241,6 +245,42 @@ impl Contact {
         self.estimate = estimate;
     }
 
+    /// The end of the last tick this engine processed, and its p99.99
+    /// build time.
+    pub fn set_processed(&mut self, processed: Option<u64>, build_ns: Option<u64>) {
+        self.own.processed = processed;
+        self.own.build_ns = build_ns;
+    }
+
+    /// The engines counted at `now`: this voter and every engine it does
+    /// not hold silent, by the `own` of each, with the age of a peer's on
+    /// this voter's clock.
+    fn counted_own(&self, now: u64) -> impl Iterator<Item = (Own, u64)> + '_ {
+        let peers = self.peers.iter().filter_map(move |p| {
+            let r = p.last.as_ref()?;
+            let engine = r.own.role == Role::Engine && !self.silent(p.id, now);
+            engine.then_some((r.own, now.saturating_sub(p.rx_at)))
+        });
+        std::iter::once((self.own, 0)).chain(peers)
+    }
+
+    /// E: the most advanced processed end of a counted engine, each aged by
+    /// the time since its report arrived. Only this voter's clock enters
+    /// it, so the leader's clock offset does not move it.
+    pub fn estimate(&self, now: u64) -> Option<u64> {
+        self.counted_own(now)
+            .filter_map(|(own, age)| own.processed.map(|p| p.saturating_add(age)))
+            .max()
+    }
+
+    /// L_build: the slowest counted engine's p99.99 build time.
+    pub fn build_lead(&self, now: u64) -> u64 {
+        self.counted_own(now)
+            .filter_map(|(own, _)| own.build_ns)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Raises the stamping floor this voter has seen; it never falls.
     pub fn raise_floor(&mut self, floor: u64) {
         self.floor = self.floor.max(Some(floor));
@@ -251,9 +291,16 @@ impl Contact {
     }
 
     /// Queues a slack record for the next period's reports. One that finds
-    /// the queue full is dropped.
+    /// the queue full is dropped and counted.
     pub fn slack(&mut self, slack: Slack) {
-        let _ = self.slack.push(slack);
+        if self.slack.push(slack).is_err() {
+            self.slack_dropped += 1;
+        }
+    }
+
+    /// The slack records dropped because the queue was full.
+    pub fn slack_dropped(&self) -> u64 {
+        self.slack_dropped
     }
 
     /// Records how late the period that builds the next reports started.
@@ -298,6 +345,7 @@ impl Contact {
             held: Held::Awaited,
             stored: false,
             raise: None,
+            slack_sent: false,
         };
         if now >= self.deadline(&k) {
             k.held = Held::Unresolved;
@@ -310,9 +358,21 @@ impl Contact {
         i
     }
 
-    fn committed_at(&mut self, i: usize) {
+    /// The commit of known entry `i` is known at `now`. The first time, its
+    /// slack, the apply deadline less `now`, is queued for the reports.
+    fn committed_at(&mut self, i: usize, now: u64) {
         if self.known[i].held == Held::Awaited {
             self.known[i].held = Held::InTime;
+        }
+        if !self.known[i].slack_sent {
+            self.known[i].slack_sent = true;
+            let k = self.known[i];
+            let slack = self.deadline(&k) as i128 - now as i128;
+            self.slack(Slack {
+                log_index: k.log_id.index,
+                slack_ns: slack.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+                stamp_ns: k.apply_ns,
+            });
         }
         let id = self.known[i].log_id;
         self.settle(id);
@@ -366,7 +426,7 @@ impl Contact {
     ) {
         self.stored(log_id, apply_ns, raise, now);
         let i = self.learn(log_id, apply_ns, now);
-        self.committed_at(i);
+        self.committed_at(i, now);
         self.note_commit(log_id);
     }
 
@@ -430,7 +490,7 @@ impl Contact {
             }
             let i = self.learn(l.log_id, l.apply_ns, now);
             if report.committed.is_some_and(|c| c.index >= l.log_id.index) {
-                self.committed_at(i);
+                self.committed_at(i, now);
             }
         }
     }
@@ -1048,6 +1108,58 @@ mod tests {
         cs[1].raise_floor(30 * MS);
         round(&mut cs, PERIOD, &[]);
         assert_eq!(cs[0].floor(), Some(50 * MS));
+    }
+
+    #[test]
+    fn each_entry_reports_its_slack_once_when_its_commit_is_known() {
+        let mut c = mesh(2).remove(0);
+        c.stored(id(1, 5), A, None, 10 * MS);
+        c.committed(id(1, 5), A, None, DEADLINE - 3 * MS);
+        // Late: learned committed 2 ms past its deadline.
+        c.fold(
+            &report(2, 1, &[(id(1, 6), A)], Some(id(1, 6))),
+            DEADLINE + 2 * MS,
+            DEADLINE + 2 * MS,
+        );
+        c.fold(
+            &report(2, 2, &[(id(1, 6), A)], Some(id(1, 6))),
+            DEADLINE + 3 * MS,
+            DEADLINE + 3 * MS,
+        );
+        let mut sent = None;
+        c.period(DEADLINE + 4 * MS, |_, r| sent = Some(r.slack.clone()));
+        let slack: std::vec::Vec<_> = sent
+            .unwrap()
+            .iter()
+            .map(|s| (s.log_index, s.slack_ns))
+            .collect();
+        assert_eq!(slack, [(5, 3 * MS as i64), (6, -2 * MS as i64)]);
+    }
+
+    #[test]
+    fn a_slack_record_that_finds_the_queue_full_is_counted() {
+        let mut c = mesh(2).remove(0);
+        for i in 0..=SLACK as u64 {
+            c.committed(id(1, 5 + i), A, None, DEADLINE - 3 * MS);
+        }
+        assert_eq!(c.slack_dropped(), 1);
+        let mut sent = 0;
+        c.period(DEADLINE, |_, r| sent = r.slack.len());
+        assert_eq!(sent, SLACK);
+    }
+
+    #[test]
+    fn e_is_the_most_advanced_counted_processed_end_aged_on_the_own_clock() {
+        let mut cs = mesh(3);
+        cs[0].set_processed(Some(100 * MS), Some(MS));
+        cs[1].set_processed(Some(104 * MS), Some(30 * MS));
+        cs[2].set_processed(Some(90 * MS), None);
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].estimate(3 * MS), Some(107 * MS));
+        assert_eq!(cs[0].build_lead(3 * MS), 30 * MS);
+        // 2 silent: no longer counted.
+        assert_eq!(cs[0].estimate(T.silence()), Some(100 * MS));
+        assert_eq!(cs[0].build_lead(T.silence()), MS);
     }
 
     #[test]

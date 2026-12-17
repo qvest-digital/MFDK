@@ -61,8 +61,8 @@ lateness.
 | `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w: at most 64, lowest apply point first |
 | `unlisted_min` | the lowest apply point left out of a full listing |
 | `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
-| `slack` | slack records since the sender's last period |
-| `own` | role (engine or witness), readiness, and the w its measurements require |
+| `slack` | slack records since the sender's last period: per entry, once, its apply deadline less the instant the sender knew its commit |
+| `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 
 Every field has a fixed capacity. A report is at most 8 KiB: a 4-byte

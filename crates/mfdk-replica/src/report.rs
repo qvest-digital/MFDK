@@ -108,6 +108,10 @@ pub struct Own {
     /// The contact window w this voter's measurements require, in ns, once
     /// they count; a witness requires none.
     pub required_w: Option<u64>,
+    /// The end of the last tick this engine processed, TAI ns.
+    pub processed: Option<u64>,
+    /// This engine's p99.99 time to prepare a warm entry, in ns.
+    pub build_ns: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +156,8 @@ pub(crate) fn full() -> Report {
         role: Role::Witness,
         ready: true,
         required_w: Some(u64::MAX),
+        processed: Some(u64::MAX),
+        build_ns: Some(u64::MAX),
     };
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {
