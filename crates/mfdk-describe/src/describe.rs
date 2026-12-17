@@ -102,7 +102,7 @@ fn samples(field: &Field) -> Vec<Value> {
             vec![(*range.start()).into(), (*range.end()).into()]
         }
         Type::Enum { values } => values.iter().map(|v| v.as_str().into()).collect(),
-        Type::Rational => field.one_of.clone().unwrap_or_default(),
+        Type::Rational => field.rates.clone().unwrap_or_default(),
         _ => Vec::new(),
     }
 }

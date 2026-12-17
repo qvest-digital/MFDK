@@ -64,10 +64,12 @@ canonical form and reaches an ECMAScript client unchanged.
 A struct field's entry is its type's object with members beside the
 type name: `default`, the value an absent field takes, written with every
 field of it present; `change` on parameters, one of `roll`, `key` and
-`breaking`; `oneOf`, the allowed set of a `Rational` parameter;
-`provisional` on a `breaking` parameter's undecided default; `view` on
-state fields; and `description`. A field without a default is required. A rendering can leave the descriptions out, so documentation
-edits change nothing that is compared.
+`breaking`; `provisional` on a `breaking` parameter's undecided default;
+`view` on state fields; and `description`. A field without a default is
+required. A `Rational` parameter with an allowed-rate set carries it in
+its type object, `{"rational": {"rates": [..]}}`. A rendering can leave
+the descriptions out, so documentation edits change nothing that is
+compared.
 
 ```json
 {"struct": {
@@ -240,12 +242,13 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   output whose capacity times `maxEventBytes` exceeds a 4096-byte grain,
   a platform narrowing to both platforms or without a reason, or a CPU
   baseline without a reason;
-- a rate parameter of a profile offering lockstep or 2 + W without an
-  allowed-rate set (`one_of`);
-- a name pattern that does not compile or does not anchor every branch
-  at `^` and `$`;
-- an accelerator `arch` naming no string parameter of class `key` or
-  `breaking`;
+- a rate parameter without an allowed-rate set (`rates`) on a component
+  offering lockstep or 2 + W, so that its admission holds at every rate
+  a booking can choose;
+- a name pattern that does not compile, does not anchor every branch at
+  `^` and `$`, or holds a nested class or a class set operation (`&&`,
+  `--`, `~~`), which RE2 does not have and reads as literal characters;
+- an accelerator `arch` naming no string parameter of class `key`;
 - a parameter that sizes a domain's rate or block, an output geometry
   or an input family's cardinality and is not `breaking`;
 - a domain the admission checks refuse, or a booking the change-class
@@ -254,9 +257,11 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 ### Admission
 
 `Admission::check` takes one domain at one rate and one block, in
-integers. The descriptor runs it at every rate a booking can choose, the
-literal or each value of the rate parameter's allowed set, at the
-smallest and the largest accepted block. Each bound is linear in the
+integers. The descriptor runs it at the literal rate, at each value of
+the rate parameter's allowed-rate set, or at the parameter's default
+for a rate parameter without a set, which only a component offering no
+redundant mode declares; each at the smallest and the largest accepted
+block. Each bound is linear in the
 block or the minimum of linear terms, so those two blocks hold the
 extremes. `computeUs` is the compute at the largest accepted block; a
 smaller block takes it scaled linearly.

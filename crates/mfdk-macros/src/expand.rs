@@ -98,11 +98,11 @@ fn field(f: &NamedField, default: Option<TokenStream>) -> Result<TokenStream> {
         .provisional
         .as_ref()
         .map(|_| quote!(.with_provisional()));
-    let one_of = f.attrs.one_of.as_ref().map(|values| {
+    let rates = f.attrs.rates.as_ref().map(|values| {
         let ty = f.ty;
-        quote!(.with_one_of(::std::vec![#(#k::declare::default_value::<#ty, _>(#values)),*]))
+        quote!(.with_rates(::std::vec![#(#k::declare::default_value::<#ty, _>(#values)),*]))
     });
-    Ok(quote!(#k::vocab::Field::new(#name, #ty) #default #change #doc #view #one_of #provisional))
+    Ok(quote!(#k::vocab::Field::new(#name, #ty) #default #change #doc #view #rates #provisional))
 }
 
 fn declared_default(f: &NamedField) -> Option<TokenStream> {
@@ -167,7 +167,7 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
             "change",
             "range",
             "max_len",
-            "one_of",
+            "rates",
             "provisional",
         ],
         "a parameter set",

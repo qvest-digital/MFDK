@@ -249,7 +249,7 @@ fn normalize(ty: &Type, value: &Value) -> Result<(Value, Value), Error> {
                         return Err(Error::here(ErrorKind::MissingField).within(&field.name));
                     }
                 };
-                if field.one_of.as_ref().is_some_and(|set| !set.contains(&f)) {
+                if field.rates.as_ref().is_some_and(|set| !set.contains(&f)) {
                     return Err(Error::here(ErrorKind::NotAllowed).within(&field.name));
                 }
                 if default.as_ref() != Some(&f) {
@@ -359,7 +359,7 @@ mod tests {
             fields: vec![
                 Field::new("rate", Type::Rational)
                     .with_default(rate(50))
-                    .with_one_of(vec![rate(25), rate(50)]),
+                    .with_rates(vec![rate(25), rate(50)]),
             ],
         };
         encode(&ty, &json!({"rate": rate(25)})).unwrap();

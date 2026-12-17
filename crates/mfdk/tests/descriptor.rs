@@ -19,7 +19,7 @@ const TICK: Domain = Domain::new("tick");
 
 #[derive(mfdk::Parameters, Clone)]
 pub struct Config {
-    #[mfdk(change = breaking, default = "50/1", one_of = ["25/1", "50/1", "60000/1001"])]
+    #[mfdk(change = breaking, default = "50/1", rates = ["25/1", "50/1", "60000/1001"])]
     pub rate: Rational,
     #[mfdk(change = breaking, default = "50/1")]
     pub free_rate: Rational,
@@ -278,14 +278,35 @@ fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
     descriptor::descriptor::<StatelessReplicated>().unwrap();
 }
 
+component!(StatelessAtParameter, St, |d: &mut Describe| {
+    base(d);
+    d.profile(LOCKSTEP);
+    d.domain(TICK).rate(Rate::param(Config::FREE_RATE));
+});
+component!(StatelessAtRates, St, |d: &mut Describe| {
+    base(d);
+    d.profile(LOCKSTEP);
+});
+component!(SingletonAtParameter, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).rate(Rate::param(Config::FREE_RATE));
+});
+
 #[test]
-fn a_rate_parameter_of_a_redundant_profile_declares_its_allowed_rates() {
-    let e = descriptor::descriptor::<ReplayAtParameter>().unwrap_err();
-    assert_eq!(e.at, "/components/0/domains/tick/rate");
-    assert!(e.reason.contains("one_of"), "{e}");
+fn a_rate_parameter_of_a_replicated_component_declares_its_rates() {
+    for e in [
+        descriptor::descriptor::<ReplayAtParameter>(),
+        descriptor::descriptor::<StatelessAtParameter>(),
+    ] {
+        let e = e.unwrap_err();
+        assert_eq!(e.at, "/components/0/domains/tick/rate");
+        assert!(e.reason.contains("rates"), "{e}");
+    }
+    descriptor::descriptor::<StatelessAtRates>().unwrap();
+    descriptor::descriptor::<SingletonAtParameter>().unwrap();
     let d = descriptor::descriptor::<Profiled<4>>().unwrap();
     assert_eq!(
-        d["parameters"]["rate"]["oneOf"],
+        d["parameters"]["rate"]["rational"]["rates"],
         json!([
             {"numerator": 25, "denominator": 1},
             {"numerator": 50, "denominator": 1},

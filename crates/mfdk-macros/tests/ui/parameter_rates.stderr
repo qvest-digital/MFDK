@@ -1,0 +1,29 @@
+error: `rates` is a Rational parameter's
+ --> tests/ui/parameter_rates.rs:6:11
+  |
+6 |     rate: u32,
+  |           ^^^
+
+error: `rates` holds the default `50/1`
+  --> tests/ui/parameter_rates.rs:11:58
+   |
+11 |     #[mfdk(change = breaking, default = "50/1", rates = ["25/1", "60000/1001"])]
+   |                                                          ^^^^^^
+
+error: `50/1` is given twice
+  --> tests/ui/parameter_rates.rs:17:66
+   |
+17 |     #[mfdk(change = breaking, default = "50/1", rates = ["50/1", "50/1"])]
+   |                                                                  ^^^^^^
+
+error: a rate is `"n/d"`, d at least 1
+  --> tests/ui/parameter_rates.rs:23:66
+   |
+23 |     #[mfdk(change = breaking, default = "50/1", rates = ["50/1", "50/0"])]
+   |                                                                  ^^^^^^
+
+error: `rates` names at least one rate
+  --> tests/ui/parameter_rates.rs:30:11
+   |
+30 |     rate: Rational,
+   |           ^^^^^^^^

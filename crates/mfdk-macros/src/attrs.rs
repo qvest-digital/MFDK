@@ -16,7 +16,7 @@ pub struct FieldAttrs {
     pub range: Option<(i64, i64)>,
     pub max_len: Option<u32>,
     pub view_skip: bool,
-    pub one_of: Option<Vec<LitStr>>,
+    pub rates: Option<Vec<LitStr>>,
     pub provisional: Option<Ident>,
 }
 
@@ -44,7 +44,7 @@ pub fn field_attrs(attrs: &[Attribute], allowed: &[&str]) -> Result<FieldAttrs> 
                 one_of(meta, &["skip"])?;
                 out.view_skip = true;
             }
-            "one_of" => out.one_of = Some(strings(meta)?),
+            "rates" => out.rates = Some(strings(meta)?),
             "provisional" => out.provisional = meta.path.get_ident().cloned(),
             _ => unreachable!("keys are checked against `allowed`"),
         }
@@ -167,21 +167,21 @@ pub fn check_type(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
         ));
     }
     check_default(ty, attrs)?;
-    check_one_of(ty, attrs)
+    check_rates(ty, attrs)
 }
 
-/// Refuses an allowed set on a type other than `Rational`, an empty one, a
+/// Refuses an allowed-rate set on a type other than `Rational`, an empty one, a
 /// value a `Rational` cannot read, a repeated value, and a literal default
 /// outside the set.
-fn check_one_of(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
-    let Some(values) = &attrs.one_of else {
+fn check_rates(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
+    let Some(values) = &attrs.rates else {
         return Ok(());
     };
     if last_name(ty).as_deref() != Some("Rational") {
-        return Err(Error::new(ty.span(), "`one_of` is a Rational parameter's"));
+        return Err(Error::new(ty.span(), "`rates` is a Rational parameter's"));
     }
     let Some(first) = values.first() else {
-        return Err(Error::new(ty.span(), "`one_of` names at least one rate"));
+        return Err(Error::new(ty.span(), "`rates` names at least one rate"));
     };
     let mut seen = Vec::new();
     for v in values {
@@ -202,7 +202,7 @@ fn check_one_of(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
     {
         return Err(Error::new(
             first.span(),
-            format!("`one_of` holds the default `{}`", default.value()),
+            format!("`rates` holds the default `{}`", default.value()),
         ));
     }
     Ok(())

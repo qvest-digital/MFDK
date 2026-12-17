@@ -96,11 +96,12 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     }
     for domain in &d.domains {
         let at = domain.at();
+        let unbounded = d.state_class == StateClass::Unbounded;
         let (rate, rates) = rates_of(domain.rate.as_ref(), &params, &at, redundant)?;
         let (block, blocks) = domain.block.bounds(&params, &format!("{at}/block"))?;
         let entry = domain.render(rate, block)?;
         hard_rt |= entry["execution"] == "hard-rt";
-        if d.state_class == StateClass::Unbounded && entry["execution"] == "soft-rt-pull" {
+        if unbounded && entry["execution"] == "soft-rt-pull" {
             return Err(DescribeError::new(
                 format!("{at}/execution"),
                 "an unbounded component has no pull domain: a pull loop holds its signal \
@@ -115,7 +116,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
                 .outputs
                 .iter()
                 .any(|o| o.domain == Some(domain.name()) && o.kind != describe::Audio::NAME),
-            half_tick: d.state_class == StateClass::Unbounded && redundant,
+            half_tick: unbounded && redundant,
         };
         for rate in &rates {
             for block in [*blocks.start(), *blocks.end()] {
@@ -204,15 +205,15 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
 
 /// A domain's rates: the default its execution class is taken at, and
 /// every rate a booking can run it at. A literal is both. A `Rational`
-/// parameter gives its default and its allowed set, or its default alone;
-/// on a profile offering lockstep or 2 + W it needs the set, so the
-/// admission checks cover every rate a booking can choose. `domain` is the
-/// domain's entry.
+/// parameter gives its default and its allowed-rate set, or its default
+/// alone; `needs_set` refuses the latter, for a component offering
+/// lockstep or 2 + W, whose admission must hold at every rate a booking
+/// can choose. `domain` is the domain's entry.
 fn rates_of(
     rate: Option<&Rate>,
     params: &Type,
     domain: &str,
-    redundant: bool,
+    needs_set: bool,
 ) -> Result<(Rational, Vec<Rational>), DescribeError> {
     let at = format!("{domain}/rate");
     let read =
@@ -229,13 +230,13 @@ fn rates_of(
                 .find(|f| f.name == *name && f.ty == Type::Rational)
                 .ok_or_else(|| DescribeError::new(&at, "the rate names no Rational parameter"))?;
             let default = read(field.default.as_ref().expect("a validated parameter"))?;
-            match &field.one_of {
+            match &field.rates {
                 Some(values) => (default, values.iter().map(read).collect::<Result<_, _>>()?),
-                None if redundant => {
+                None if needs_set => {
                     return Err(DescribeError::new(
                         at,
-                        "a rate parameter of a profile offering lockstep or 2 + W declares \
-                         its allowed rates with one_of",
+                        "a rate parameter of a component offering lockstep or 2 + W \
+                         declares its allowed rates with rates",
                     ));
                 }
                 None => (default, vec![default]),
