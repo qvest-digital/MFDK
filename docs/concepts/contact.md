@@ -65,7 +65,7 @@ lateness.
 | `own` | role (engine or witness), readiness, the w its measurements require, and an engine's processed end and p99.99 build time |
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 
-Every field has a fixed capacity. A report is at most 8 KiB: a 4-byte
+Every field has a fixed capacity. A report is at most 12 KiB: a 4-byte
 little-endian length, then postcard.
 
 ## The fence
