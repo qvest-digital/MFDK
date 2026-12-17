@@ -50,6 +50,17 @@ jobs:
           sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
           cargo test --workspace --locked
 
+      # A build that aborts on a panic cannot catch one in reduce or
+      # derive as a fault, so mfdk-describe refuses it.
+      - name: Refuses panic = "abort"
+        run: |
+          if cargo check -p mfdk-describe --locked \
+            --config 'profile.dev.panic="abort"' 2> abort.log; then
+            echo "mfdk-describe builds with panic = \"abort\""
+            exit 1
+          fi
+          grep -F 'which needs panic = "unwind"' abort.log
+
       # The lock-free structures, every interleaving loom finds.
       - name: Loom
         env:
