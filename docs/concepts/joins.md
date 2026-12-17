@@ -116,6 +116,69 @@ sequenceDiagram
   core after the backoff; a refused core and an error the live state
   refuses as well do not.
 
+### The replay thread and the hand-off
+
+The replay runs on a thread of its own, never the tick thread and never
+the reducer: `mfdk_rt::replay::run`, SCHED_OTHER under the denormal
+mode. It starts with the core as its signal state, the state after
+`k0`, and runs each tick from `k0 + 1` on:
+
+```mermaid
+sequenceDiagram
+    participant R as replay thread
+    participant H as input history
+    participant T as tick thread
+    R->>H: read tick k0 + 1's inputs: index k0 + 1 - d
+    alt an index gone
+        R-->>R: replay_too_slow
+    end
+    loop each tick k, holding the state after k - 1
+        alt the tick thread last asked below k
+            R->>T: offer (k, state) over the hand-off slot
+            alt T asks for k
+                T-->>R: taken: the state it replaced, dropped here
+                R-->>R: handed over at k
+            else T asks for a later tick
+                T-->>R: missed: the offer back
+            end
+        end
+        R->>R: advance the copy to k: reduce, derive
+        R->>H: read tick k's inputs
+        R->>R: process
+        R->>R: judge the pace
+    end
+```
+
+- **Copy.** `replay::Log` is the replay's copy of the command log: the
+  replica crate's `Replay`, which takes tick `k`'s commands, runs
+  `reduce`, and whose product state `derive` turns into the params.
+  While it cannot take a tick yet, the replay asks it again.
+- **History.** `replay::History` reads each input by index, at the
+  indices the tick thread reads for that tick: shifted back by the
+  content offset `d`. A read whose index aged out of the ring, or whose
+  slot holds a later index, ends the attempt as `replay_too_slow` at
+  once. The reads of the first tick, `k0 + 1 - d`, are checked so before
+  the copy advances, so a core that arrived too late fails before any
+  work. Any other failed read follows the tick thread's rule: an index
+  not there yet is waited for until the tick is due, then the input's
+  fill stands in.
+- **Pace.** After each tick the copy judges the ticks run, the input
+  time they hold and the wall time since the replay started, with
+  `Budget::judge`; too slow ends the attempt as `replay_too_slow`.
+- **Denormal mode.** A tick run without the mode, or one `process` left
+  changed, ends the attempt: its state would differ from the other
+  replicas'.
+
+The hand-off slot (`mfdk_rt::handoff`) holds one offer at a time and
+one answer. The tick thread asks for each tick's state from its first
+tick on, where it would run `process`. Asked for tick `h`, it takes the
+offer for `h`, runs `h` on it and hands back the state it replaced;
+asked for a later tick, it hands the offer back, and the replay goes on
+from it. The tick thread neither allocates, frees nor blocks in the
+slot. The replay offers only while the tick thread last asked below the
+tick, so it offers once it caught up, and the hand-off is at the first
+tick boundary the tick thread had not reached.
+
 ## What a snapshot carries
 
 `Commands`, the replicated state of the command log, encodes as one

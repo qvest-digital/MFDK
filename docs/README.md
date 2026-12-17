@@ -40,9 +40,9 @@ The documentation of the MFDK is indexed here, one entry per document.
   withdrawal, the timing values the leader observes, input liveness,
   history and flow, and the margin floor.
 - [Joins, snapshots and restarts](concepts/joins.md): a join as a
-  learner, the class-3 join by core transfer and replay, the
-  snapshot's format and config hash, the contact core after an install,
-  peer slots and shadow.
+  learner, the class-3 join by core transfer and replay, the replay
+  thread and the hand-off slot, the snapshot's format and config hash,
+  the contact core after an install, peer slots and shadow.
 - [Common-mode faults](concepts/faults.md): faults in `reduce`,
   `derive` and `process`, the fault record, its signal handler and its
   halt rule, and the leader's verdict.

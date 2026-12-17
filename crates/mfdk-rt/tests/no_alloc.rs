@@ -1,4 +1,5 @@
-//! The RT halves of the rings, the params feed and the writer token make
+//! The RT halves of the rings, the params feed, the hand-off slot and the
+//! writer token make
 //! no allocation and no free. Under RealtimeSanitizer (`--cfg mfdk_rtsan`)
 //! the same code also makes no blocking call, and an allocation aborts.
 
@@ -13,6 +14,7 @@ use std::hint::black_box;
 
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
+use mfdk_rt::handoff::{Answer, slot};
 use mfdk_rt::params::{Slot, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
@@ -54,6 +56,26 @@ fn taking_params_frees_nothing() {
     assert_eq!(n, 0);
     assert_eq!(lens, [Some(8), Some(8), Some(16)]);
     feeder.reclaim();
+}
+
+// The tick thread asks for each tick's state: it keeps an offer for a
+// later tick, takes the one for its own tick and hands back the state it
+// replaces, and hands back an offer it passed. It frees nothing.
+#[test]
+fn handing_the_state_over_frees_nothing_on_the_tick_thread() {
+    let (mut giver, mut taker) = slot::<Vec<u8>>();
+    let mut live = Box::new(vec![0; 8]);
+    giver.offer(2, Box::new(vec![2; 16]));
+    let (taken, n) = rt(|| [0, 1, 2].map(|k| taker.take(k, &mut live)));
+    assert_eq!(n, 0);
+    assert_eq!(taken, [false, false, true]);
+    assert_eq!(live.len(), 16);
+    assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if old.len() == 8));
+    giver.offer(4, Box::new(vec![4; 32]));
+    let (taken, n) = rt(|| taker.take(5, &mut live));
+    assert_eq!(n, 0);
+    assert!(!taken);
+    assert!(matches!(giver.answer(), Some(Answer::Missed(o)) if o.at == 4));
 }
 
 // The tick thread enters each call of `process` on its slot of the fault
