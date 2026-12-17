@@ -79,6 +79,30 @@ fn stalls_from_below_w_to_2_s_never_commit_different_content() {
     assert!(withheld > 0 && unresolved > 0, "{withheld} {unresolved}");
 }
 
+// A follower cut off from both the reports and the appends while the
+// leader keeps stamping still decides ticks. Only the fence keeps it from
+// committing them without the entries it never saw.
+#[test]
+fn a_follower_cut_from_reports_and_appends_never_commits_different_content() {
+    let w = Case::new(0).timing.w;
+    let lens = [w / 2, w, 3 * w, 100 * MS, 500 * MS, 2_000 * MS];
+    let mut withheld = 0;
+    for (seed, len) in (100..).zip(lens) {
+        let mut case = Case::new(seed);
+        case.run_ms = 2_600;
+        case.stalls = [Part::Contact, Part::Control]
+            .map(|part| Stall {
+                voter: 1,
+                part,
+                at_ms: 300,
+                len,
+            })
+            .to_vec();
+        withheld += safe(&case).withheld_late;
+    }
+    assert!(withheld > 0);
+}
+
 // Offsets L 0, Q -5 ms, R +5 ms. The entry at 2000 ms has its apply
 // deadline at 1980 ms. Its append reaches Q and R only at 1980 ms, so the
 // leader learns the commit just past its deadline, Q learns it in time on
