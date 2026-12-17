@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":semanticCommits"],
+  "minimumReleaseAge": "3 days",
+  "prHourlyLimit": 2,
+  "packageRules": [
+    {
+      "description": "Group Cargo dependency bumps into one PR; deps(cargo) so release-please lists the move under Dependencies in the next release",
+      "matchManagers": ["cargo"],
+      "groupName": "Cargo dependencies",
+      "semanticCommitType": "deps",
+      "semanticCommitScope": "cargo"
+    },
+    {
+      "description": "Group GitHub Actions bumps into one PR; they reach no release artifact, so they keep chore(deps)",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions"
+    }
+  ]
+}

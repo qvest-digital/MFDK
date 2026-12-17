@@ -1,0 +1,12 @@
+# Cargo build output
+/target/
+
+# Agent harness state stays per checkout, worktrees included; skills are
+# shared.
+.claude/*
+!.claude/skills/
+.omc/*
+!.omc/skills/
+
+# Locally built knowledge graph
+graphify-out/
