@@ -1,0 +1,49 @@
+name: release-please
+
+on:
+  push:
+    branches: [main]
+  # Re-runs the release-please pass without a new push to main, for a
+  # release pull request that fell out of sync with main.
+  workflow_dispatch: {}
+
+# No step uses GITHUB_TOKEN; the App token below does every write.
+permissions: {}
+
+concurrency:
+  group: release-please
+
+jobs:
+  # Every merge to main opens or updates one release pull request proposing
+  # the next tag.
+  #
+  # Authenticated as a GitHub App rather than with GITHUB_TOKEN: a pull
+  # request or tag pushed with GITHUB_TOKEN starts no workflow, so the
+  # release pull request would never report the required checks.
+  #
+  # The job runs only while the repository variable RELEASE_PLEASE_ENABLED
+  # is 'true'. It is set once the App is installed on the repository and
+  # its private key is stored as RELEASE_APP_PRIVATE_KEY; before that, the
+  # token step would fail on every push to main.
+  release-please:
+    if: vars.RELEASE_PLEASE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      # An installation token valid for this run and this repository only.
+      # Issues write covers the labels release-please puts on its pull
+      # request.
+      - name: Get app token
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ steps.token.outputs.token }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
