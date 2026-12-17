@@ -11,7 +11,9 @@ publish = false
 # SCHED_FIFO for the tick threads.
 libc = "0.2.191"
 mfdk-describe = { path = "../mfdk-describe" }
+mfdk-mxl = { path = "../mfdk-mxl" }
 mfdk-time = { path = "../mfdk-time" }
+mxl-sys = { path = "../mxl-sys" }
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"

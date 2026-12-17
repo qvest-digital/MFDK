@@ -44,6 +44,24 @@ impl Token {
             .is_ok()
     }
 
+    /// The tick whose turn it is, held or free.
+    pub fn turn(&self) -> u64 {
+        self.0.load(Ordering::Acquire) / 4
+    }
+
+    /// Moves a token free for tick `from` on to tick `to`, past ticks nobody
+    /// writes; false when `from` is not free or `to` is not later.
+    pub fn skip(&self, from: u64, to: u64) -> bool {
+        let (Some(free), Some(next)) = (word(from, 0), word(to, 0)) else {
+            return false;
+        };
+        to > from
+            && self
+                .0
+                .compare_exchange(free, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+    }
+
     /// Releases tick `tick`, held by `holder`, to the tick after it.
     pub fn release(&self, tick: u64, holder: Holder) {
         let next = tick.checked_add(1).and_then(|t| word(t, 0));
@@ -71,6 +89,20 @@ mod tests {
         token.release(5, Holder::Step);
         assert!(token.claim(6, Holder::Clock));
         assert!(!token.claim(u64::MAX, Holder::Step));
+        assert_eq!(token.turn(), 6);
+    }
+
+    #[test]
+    fn a_free_token_skips_ahead_and_a_held_one_does_not() {
+        let token = Token::new(5);
+        assert!(token.claim(5, Holder::Step));
+        assert!(!token.skip(5, 9), "tick 5 is held");
+        token.release(5, Holder::Step);
+        assert!(!token.skip(6, 6), "not later");
+        assert!(token.skip(6, 9));
+        assert_eq!(token.turn(), 9);
+        assert!(!token.claim(8, Holder::Clock));
+        assert!(token.claim(9, Holder::Clock));
     }
 }
 
