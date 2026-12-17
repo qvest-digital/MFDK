@@ -127,6 +127,13 @@ impl Commands {
         due
     }
 
+    /// The slots of the pending commands that apply at or before `t`.
+    pub(crate) fn due_through(&self, t: u64) -> impl Iterator<Item = &Slot> {
+        self.pending
+            .range(..=(t, u64::MAX, u32::MAX))
+            .map(|(s, _)| s)
+    }
+
     /// The pending commands of the entry at log index `index`, by position.
     pub fn pending_of(&self, index: u64) -> impl Iterator<Item = (&Slot, &Envelope)> {
         self.pending.iter().filter(move |(s, _)| s.1 == index)
@@ -287,7 +294,7 @@ impl State for Commands {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use openraft::CommittedLeaderId;
 
     use super::*;
@@ -295,11 +302,11 @@ mod tests {
 
     const S: u64 = 1_000_000_000;
 
-    fn at(index: u64) -> LogId<NodeId> {
+    pub(crate) fn at(index: u64) -> LogId<NodeId> {
         LogId::new(CommittedLeaderId::new(1, 1), index)
     }
 
-    fn command(id: u8, key: Option<&str>, apply_at: u64) -> (Envelope, Stamp) {
+    pub(crate) fn command(id: u8, key: Option<&str>, apply_at: u64) -> (Envelope, Stamp) {
         let envelope = Envelope {
             id: CommandId([id; 16]),
             idem: key.map(|k| Idem {
@@ -327,7 +334,7 @@ mod tests {
         (envelope, stamp)
     }
 
-    fn body(body: Body) -> Vec<u8> {
+    pub(crate) fn body(body: Body) -> Vec<u8> {
         let entry = Entry {
             e_ns: S,
             floor_ns: S,
@@ -336,11 +343,11 @@ mod tests {
         entry.encode().unwrap()
     }
 
-    fn known() -> Commands {
+    pub(crate) fn known() -> Commands {
         Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [0; 32])
     }
 
-    fn enabled() -> Commands {
+    pub(crate) fn enabled() -> Commands {
         let mut c = known();
         let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
         c.apply(at(1), Some(&enable)).unwrap();

@@ -1,0 +1,844 @@
+//! Class-3 joins: the core transfer, the replay's command order and its
+//! speed.
+//!
+//! A class-3 component carries content from tick to tick in its signal
+//! state, the `self` of `process`, which no snapshot holds. A replica that
+//! joins or resyncs takes that state, its core, from a donor and replays
+//! the ticks since:
+//!
+//! ```text
+//! joiner                                       donor
+//!   seed: the snapshot it holds, or the
+//!   initial state; hold its own purges
+//!   CoreRequest { horizon }  ---------------->  copies its core after a
+//!                                               tick k0 whose successor
+//!                            <----------------  starts at or after horizon
+//!   CoreHead { k0, next, compute version, len }, then the bytes in chunks
+//!   replay k0 + 1, k0 + 2, ...: commands from
+//!   the seed and the log, inputs from history
+//!   hand-off at the first tick boundary h at
+//!   which the replay holds the signal state
+//!   after h - 1; drop the replay, which
+//!   releases the purges; shadow
+//!
+//!   a failure drops the replay too, releasing the purges; one that
+//!   retries seeds again when Attempts::failed says
+//! ```
+//!
+//! The core is the function's signal state as the function encodes it:
+//! bytes to the MFDK, versioned by the function's `COMPUTE_VERSION`. The
+//! replay's copy of the product state is its own and never becomes live:
+//! the live reducer applied the log as usual and runs ahead of the tick,
+//! so at the hand-off only the signal state moves.
+
+use std::io;
+use std::time::Duration;
+
+use openraft::EntryPayload;
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+use crate::entry::Envelope;
+use crate::state::State;
+use crate::store::{PurgeHold, Store};
+use crate::timeline::{Commands, Slot};
+
+/// The largest core a donor sends, in bytes. It travels in chunks of
+/// [`SNAPSHOT_CHUNK`](crate::wire::SNAPSHOT_CHUNK), and the joiner holds
+/// it whole before it decodes it; a larger one is refused for good.
+pub const CORE_MAX: usize = 256 << 20;
+
+/// A joiner's request for a donor's core.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreRequest {
+    /// The joiner's seed horizon, TAI ns: the last tick boundary its seed
+    /// state was reduced through.
+    pub horizon: u64,
+}
+
+impl CoreRequest {
+    /// Whether a donor may copy its core after the tick before the one
+    /// starting at `next`: the seed then holds no command of a tick the
+    /// replay computes. A donor whose newest tick is too early waits for a
+    /// later one.
+    ///
+    /// ```
+    /// use mfdk_replica::join::CoreRequest;
+    /// let request = CoreRequest { horizon: 40 };
+    /// assert!(!request.admits(20));
+    /// assert!(request.admits(40));
+    /// ```
+    pub fn admits(&self, next: u64) -> bool {
+        next >= self.horizon
+    }
+}
+
+/// A donor's signal state after tick `k0`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Core {
+    pub k0: u64,
+    /// The start of tick `k0 + 1`, TAI ns: the first tick the joiner
+    /// replays.
+    pub next: u64,
+    /// The `COMPUTE_VERSION` of the donor's build, which versions the
+    /// encoding.
+    pub compute_version: u32,
+    /// The signal state as the function encodes it.
+    pub bytes: Vec<u8>,
+}
+
+/// The first answer to a core request: the core without its bytes, and
+/// how many bytes follow in chunks.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreHead {
+    pub k0: u64,
+    pub next: u64,
+    pub compute_version: u32,
+    pub len: u64,
+}
+
+impl Core {
+    /// Whether a joiner built under `compute_version` takes this core. A
+    /// core of another version is refused for good: the joiner rebuilds
+    /// from its product state, as it does for one that does not decode.
+    pub fn check(&self, compute_version: u32) -> Result<(), Failed> {
+        if self.compute_version == compute_version {
+            Ok(())
+        } else {
+            Err(Failed::Refused)
+        }
+    }
+
+    pub(crate) fn head(&self) -> CoreHead {
+        CoreHead {
+            k0: self.k0,
+            next: self.next,
+            compute_version: self.compute_version,
+            len: self.bytes.len() as u64,
+        }
+    }
+}
+
+/// Why a donor sent no core.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreRefused {
+    /// It holds no signal state the request admits: it is joining itself,
+    /// runs no class-3 component, or copied a tick before the request's
+    /// horizon.
+    NotBuilt,
+    /// The encoded core is `bytes` long, more than [`CORE_MAX`].
+    TooLarge { bytes: u64 },
+}
+
+/// Why a join attempt ended without a hand-off. Every attempt ends by
+/// dropping its [`Replay`], which releases the purges it held.
+#[derive(Debug)]
+pub enum Failed {
+    /// The replay runs too slowly to finish while its first inputs stay in
+    /// the history ([`Budget::judge`]), or read an input index the history
+    /// no longer holds. Reported as `replay_too_slow`; the joiner stays
+    /// running and unready.
+    TooSlow,
+    /// A snapshot install replaced the log under the replay: the caller
+    /// raises it on [`Change::Installed`](crate::store::Change::Installed).
+    Installed,
+    /// The store lacks this entry, which the replay needs.
+    MissingEntry(u64),
+    /// A snapshot of the joiner's own came due while the replay held its
+    /// purges ([`PurgeHold::deferred`]). The next attempt seeds from it
+    /// as soon as the store saved it ([`Retry::Saved`]).
+    SnapshotDue,
+    /// A decision the log committed contradicts a command the replay took
+    /// or held back: its copy left the committed timeline.
+    Diverged,
+    /// The donor holds no core the request admits yet. The next attempt
+    /// asks the donor [`Contact::donor`](crate::contact::Contact::donor)
+    /// names then.
+    NoCore,
+    /// The core did not arrive: the donor was unreachable, or the
+    /// connection dropped or broke the answers' order mid-core, as the io
+    /// error of the core call says.
+    Transfer(io::Error),
+    /// The donor's core is this many bytes, more than [`CORE_MAX`]: refused
+    /// for good, and the joiner rebuilds as for [`Failed::Refused`].
+    TooLarge(u64),
+    /// The core is of another `COMPUTE_VERSION` or does not decode:
+    /// refused for good, and the joiner rebuilds from its product state.
+    Refused,
+    /// The copy refused an entry the live state refuses too: the replica
+    /// exits with the error's code.
+    Exit(Error),
+}
+
+impl Failed {
+    /// Whether the joiner tries again ([`Attempts::failed`]). It does not
+    /// for a core it refused for good, nor for an exit.
+    ///
+    /// ```
+    /// use std::io;
+    /// use mfdk_replica::join::{CoreRefused, Failed};
+    /// assert!(Failed::from(CoreRefused::NotBuilt).retries());
+    /// assert!(!Failed::from(CoreRefused::TooLarge { bytes: 1 << 30 }).retries());
+    /// let dropped = io::Error::from(io::ErrorKind::ConnectionAborted);
+    /// assert!(Failed::from(dropped).retries());
+    /// ```
+    pub fn retries(&self) -> bool {
+        !matches!(
+            self,
+            Failed::TooLarge(_) | Failed::Refused | Failed::Exit(_)
+        )
+    }
+}
+
+impl From<CoreRefused> for Failed {
+    fn from(refused: CoreRefused) -> Failed {
+        match refused {
+            CoreRefused::NotBuilt => Failed::NoCore,
+            CoreRefused::TooLarge { bytes } => Failed::TooLarge(bytes),
+        }
+    }
+}
+
+impl From<io::Error> for Failed {
+    fn from(e: io::Error) -> Failed {
+        Failed::Transfer(e)
+    }
+}
+
+/// How long a joiner waits after its `failures`-th failure that backs off,
+/// the first being 1: 1 s, doubling, up to 30 s.
+///
+/// ```
+/// use std::time::Duration;
+/// use mfdk_replica::join::retry_after;
+/// assert_eq!(retry_after(1), Duration::from_secs(1));
+/// assert_eq!(retry_after(3), Duration::from_secs(4));
+/// assert_eq!(retry_after(40), Duration::from_secs(30));
+/// ```
+pub fn retry_after(failures: u32) -> Duration {
+    let doubled = 1u64 << failures.saturating_sub(1).min(5);
+    Duration::from_secs(doubled.min(30))
+}
+
+/// When a joiner seeds again after a failed attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// As soon as the store saved the snapshot that came due, which
+    /// [`Store::snapshot_due`] turning false shows, with no wait: the next
+    /// attempt then has the log's whole snapshot period.
+    Saved,
+    /// After this wait.
+    After(Duration),
+    /// Never: the joiner rebuilds, or exits with the error's code.
+    Never,
+}
+
+/// The failed attempts of one join, from its first attempt to its
+/// hand-off: when the next one seeds, and whether the joiner reports
+/// `replay_too_slow`.
+#[derive(Clone, Copy, Debug)]
+pub struct Attempts {
+    /// The [`Budget::history`] every attempt of the join keeps within.
+    history: u64,
+    /// The failures that backed off.
+    backoffs: u32,
+    /// The core request of the first of the attempts in a row that each
+    /// ended [`Failed::SnapshotDue`], TAI ns.
+    cut_since: Option<u64>,
+    too_slow: bool,
+}
+
+impl Attempts {
+    /// The attempts of a join whose replay reads inputs that stay readable
+    /// for `history` ns, as [`Budget::history`].
+    pub fn new(history: u64) -> Attempts {
+        Attempts {
+            history,
+            backoffs: 0,
+            cut_since: None,
+            too_slow: false,
+        }
+    }
+
+    /// Records an attempt that asked for its core at `requested` and ended
+    /// in `failed` at `now`, TAI ns, and says when the next one seeds. A
+    /// snapshot that came due counts toward no backoff, so a steady
+    /// snapshot period shorter than the backoff cannot starve the join:
+    /// the next attempt seeds as soon as the store saved it. Every other
+    /// failure that retries waits [`retry_after`] the failures that backed
+    /// off so far.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use mfdk_replica::join::{Attempts, Failed, Retry};
+    /// const S: u64 = 1_000_000_000;
+    /// let mut attempts = Attempts::new(2 * S);
+    /// let wait = |s| Retry::After(Duration::from_secs(s));
+    /// assert_eq!(attempts.failed(&Failed::NoCore, 0, S), wait(1));
+    /// assert_eq!(attempts.failed(&Failed::SnapshotDue, 2 * S, 3 * S), Retry::Saved);
+    /// assert_eq!(attempts.failed(&Failed::NoCore, 3 * S, 4 * S), wait(2));
+    /// assert_eq!(attempts.failed(&Failed::Refused, 6 * S, 7 * S), Retry::Never);
+    /// ```
+    pub fn failed(&mut self, failed: &Failed, requested: u64, now: u64) -> Retry {
+        if !failed.retries() {
+            return Retry::Never;
+        }
+        if let Failed::SnapshotDue = failed {
+            let since = *self.cut_since.get_or_insert(requested);
+            self.too_slow = now.saturating_sub(since) > self.history;
+            return Retry::Saved;
+        }
+        self.cut_since = None;
+        self.too_slow = matches!(failed, Failed::TooSlow);
+        self.backoffs += 1;
+        Retry::After(retry_after(self.backoffs))
+    }
+
+    /// Whether the joiner reports `replay_too_slow` until its next attempt
+    /// ends: the last one was judged too slow ([`Failed::TooSlow`]), or it
+    /// ended a run of attempts in a row that each ended
+    /// [`Failed::SnapshotDue`] and that, from the first one's core request,
+    /// outlasted the history, the bound [`Budget::judge`] holds one attempt
+    /// to: the replay does not finish within the log's snapshot period.
+    /// Otherwise a joiner that has not handed off reports join progress,
+    /// its state not built.
+    ///
+    /// ```
+    /// use mfdk_replica::join::{Attempts, Failed};
+    /// const S: u64 = 1_000_000_000;
+    /// let mut attempts = Attempts::new(2 * S);
+    /// attempts.failed(&Failed::SnapshotDue, 0, S);
+    /// attempts.failed(&Failed::SnapshotDue, S, 2 * S);
+    /// assert!(!attempts.too_slow(), "two seconds of history");
+    /// attempts.failed(&Failed::SnapshotDue, 2 * S, 3 * S);
+    /// assert!(attempts.too_slow());
+    /// ```
+    pub fn too_slow(&self) -> bool {
+        self.too_slow
+    }
+}
+
+/// The replay ticks and the replayed input judged before a first verdict:
+/// a cold first tick weighs at most an eighth, and 50 ms of input outlasts
+/// a scheduler slice at the shortest ticks.
+pub const JUDGE_TICKS: u64 = 8;
+pub const JUDGE_INPUT_NS: u64 = 50_000_000;
+
+/// The join budget of one attempt, in ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    /// From the core request to the first replayed tick: the donor's
+    /// copy, the transfer and the decode.
+    pub prepared: u64,
+    /// How far the live tick ran ahead of the replay's first tick when the
+    /// replay started.
+    pub lag: u64,
+    /// How long an input index stays readable: the input history less the
+    /// read window.
+    pub history: u64,
+}
+
+/// A verdict of [`Budget::judge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// Too little replayed to judge.
+    Judging,
+    /// The replay finishes within the budget at the speed measured.
+    Keeping,
+    /// It does not: the attempt fails as `replay_too_slow`.
+    TooSlow,
+}
+
+impl Budget {
+    /// Judges a replay that replayed `ticks` ticks holding `input` ns of
+    /// input in `wall` ns since it started. Its speed is `input / wall`. At
+    /// or below real time it never catches up; faster, it catches the lag
+    /// up in `lag / (speed - 1)`, and it keeps the budget while that and
+    /// the preparation stay within the history:
+    /// `prepared + lag x wall / (input - wall) <= history`. A dip in speed
+    /// therefore fails the attempt only while the budget is missed.
+    ///
+    /// ```
+    /// use mfdk_replica::join::{Budget, Pace};
+    /// const MS: u64 = 1_000_000;
+    /// let budget = Budget { prepared: 100 * MS, lag: 200 * MS, history: 500 * MS };
+    /// assert_eq!(budget.judge(4, 80 * MS, 40 * MS), Pace::Judging);
+    /// // Twice real time: 100 + 200 = 300 ms within 500 ms.
+    /// assert_eq!(budget.judge(10, 100 * MS, 50 * MS), Pace::Keeping);
+    /// // 1.5 times: 100 + 400 = 500 ms, still within.
+    /// assert_eq!(budget.judge(10, 150 * MS, 100 * MS), Pace::Keeping);
+    /// // 1.25 times: 100 + 800 ms, past it.
+    /// assert_eq!(budget.judge(10, 125 * MS, 100 * MS), Pace::TooSlow);
+    /// ```
+    pub fn judge(&self, ticks: u64, input: u64, wall: u64) -> Pace {
+        if ticks < JUDGE_TICKS || input < JUDGE_INPUT_NS {
+            return Pace::Judging;
+        }
+        let gain = u128::from(input.saturating_sub(wall));
+        if gain == 0 {
+            return Pace::TooSlow;
+        }
+        let catch_up = (u128::from(self.lag) * u128::from(wall)).div_ceil(gain);
+        if u128::from(self.prepared) + catch_up <= u128::from(self.history) {
+            Pace::Keeping
+        } else {
+            Pace::TooSlow
+        }
+    }
+}
+
+/// One join attempt's copy of the command log: the seed's state and every
+/// committed entry above it, taken out tick by tick in apply order with
+/// the log's restamps and voids, as the live reducer takes them. Its
+/// product state is the replay's own and never becomes live. It holds the
+/// voter's own purges while it lives.
+pub struct Replay {
+    commands: Commands,
+    horizon: u64,
+    /// The index of the last entry applied to the copy.
+    applied: u64,
+    hold: PurgeHold,
+}
+
+impl Replay {
+    /// Holds the purges of `store` and seeds a replay from it into
+    /// `empty`, the empty command log of this build and booking: the
+    /// snapshot the store holds, received or its own, else the initial
+    /// state while the log still starts at the first index. `None`, the
+    /// hold released, when neither holds or the snapshot's state diverged:
+    /// the joiner waits for a snapshot. A snapshot this build refuses is
+    /// refused here as at start.
+    pub fn seed(store: &Store, mut empty: Commands) -> Result<Option<Replay>, Error> {
+        let hold = store.hold_purges();
+        let (horizon, applied) = match store.snapshot() {
+            Some((meta, data)) => {
+                empty.decode(&data)?;
+                if empty.diverged() {
+                    return Ok(None);
+                }
+                let last = meta.last_log_id.map_or(0, |l| l.index);
+                (empty.product().0, last)
+            }
+            None if store.purged().is_none() => (0, 0),
+            None => return Ok(None),
+        };
+        Ok(Some(Replay {
+            commands: empty,
+            horizon,
+            applied,
+            hold,
+        }))
+    }
+
+    /// The core request this seed makes.
+    pub fn request(&self) -> CoreRequest {
+        CoreRequest {
+            horizon: self.horizon,
+        }
+    }
+
+    /// Applies the entries `store` holds above the last one applied, in
+    /// log order, through index `through`, the last the log committed.
+    /// Never call it from the store's observer. Fails once a snapshot of
+    /// the voter's own came due while held, so the hold ends within the
+    /// store's bound; on an entry the store lacks; and on a decision that
+    /// contradicts what the copy took ([`Commands::diverged`]).
+    pub fn catch_up(&mut self, store: &Store, through: u64) -> Result<(), Failed> {
+        if self.hold.deferred() {
+            return Err(Failed::SnapshotDue);
+        }
+        while self.applied < through {
+            let next = self.applied + 1;
+            let entry = store.entry(next).ok_or(Failed::MissingEntry(next))?;
+            let body = match &entry.payload {
+                EntryPayload::Normal(body) => Some(&body[..]),
+                _ => None,
+            };
+            self.commands
+                .apply(entry.log_id, body)
+                .map_err(Failed::Exit)?;
+            self.applied = next;
+            if self.commands.diverged() {
+                return Err(Failed::Diverged);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes out the commands of the tick starting at `start` and hands
+    /// them to `reduce`, as [`Commands::advance`] does. `None`, taking
+    /// nothing:
+    /// - while the live reducer has not reduced through `start` (`live`,
+    ///   the first value of its [`Commands::product`]);
+    /// - while an entry holding a command due by then is `unresolved`, as
+    ///   [`Contact::unresolved_anywhere`](crate::contact::Contact::unresolved_anywhere)
+    ///   lists it: the replay applies what the log decided, so it waits
+    ///   for the decision;
+    /// - while the copy has not applied through `committed`, the last
+    ///   index the log committed, read after `live` and `unresolved` were
+    ///   judged. A decision that settled an entry, and a command the live
+    ///   reducer took, committed before that read, so the copy holds them
+    ///   before it takes anything: [`Replay::catch_up`], then again.
+    pub fn advance(
+        &mut self,
+        start: u64,
+        live: u64,
+        unresolved: impl Fn(u64) -> bool,
+        committed: impl FnOnce() -> u64,
+        reduce: impl FnOnce(&[(Slot, Envelope)]) -> Vec<u8>,
+    ) -> Option<Vec<(Slot, Envelope)>> {
+        if start > live
+            || self.commands.due_through(start).any(|s| unresolved(s.1))
+            || self.applied < committed()
+        {
+            return None;
+        }
+        Some(self.commands.advance(start, |_| false, reduce))
+    }
+
+    /// The tick boundary the copy's product state was last recorded at, and
+    /// that state as the function encoded it.
+    pub fn product(&self) -> (u64, &[u8]) {
+        self.commands.product()
+    }
+
+    /// The last entry applied to the copy.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use openraft::storage::RaftLogStorage;
+    use openraft::{Entry, SnapshotMeta};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::TypeConfig;
+    use crate::entry::{Body, Verdict, Void};
+    use crate::store::{RETAINED, SNAPSHOT_ENTRIES, store_bound};
+    use crate::timeline::tests::{at, body, command, enabled, known};
+
+    const S: u64 = 1_000_000_000;
+
+    fn normal(index: u64, bytes: Vec<u8>) -> Entry<TypeConfig> {
+        Entry {
+            log_id: at(index),
+            payload: EntryPayload::Normal(bytes),
+        }
+    }
+
+    fn seeded(r: &Replay) -> (u64, u64) {
+        (r.applied, r.horizon)
+    }
+
+    fn ids(due: &[(Slot, Envelope)]) -> Vec<u8> {
+        due.iter().map(|(_, e)| e.id.0[0]).collect()
+    }
+
+    fn decide(index: u64, verdicts: Vec<Verdict>) -> Vec<u8> {
+        body(Body::Decide { index, verdicts })
+    }
+
+    fn save(store: &Store, c: &Commands, last: u64) {
+        let meta = SnapshotMeta {
+            last_log_id: Some(at(last)),
+            ..Default::default()
+        };
+        store.save_snapshot(&meta, &c.encode()).unwrap();
+    }
+
+    /// A store holding `entries`, and a snapshot of `seed` through its
+    /// last entry when given.
+    fn store(entries: Vec<Entry<TypeConfig>>, seed: Option<(&Commands, u64)>) -> (TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 64 << 20).unwrap();
+        store.keep(entries).unwrap();
+        if let Some((c, last)) = seed {
+            save(&store, c, last);
+        }
+        (dir, store)
+    }
+
+    // The seed is the snapshot the store holds, with its reduced horizon;
+    // without one, the initial state while the log starts at index 1.
+    #[tokio::test]
+    async fn the_seed_is_the_snapshot_held_or_the_initial_state() {
+        let mut c = enabled();
+        c.advance(3 * S, |_| false, |_| b"three".to_vec());
+        let (_d1, held) = store(vec![], Some((&c, 1)));
+        let replay = Replay::seed(&held, known()).unwrap().unwrap();
+        assert_eq!(seeded(&replay), (1, 3 * S));
+        assert_eq!(replay.request(), CoreRequest { horizon: 3 * S });
+        assert_eq!(replay.product(), (3 * S, &b"three"[..]));
+
+        let (_d2, fresh) = store(vec![normal(1, vec![])], None);
+        let replay = Replay::seed(&fresh, known()).unwrap().unwrap();
+        assert_eq!(seeded(&replay), (0, 0));
+
+        let (_d3, mut purged) = store(vec![normal(1, vec![]), normal(2, vec![])], None);
+        purged.purge(at(1)).await.unwrap();
+        assert!(Replay::seed(&purged, known()).unwrap().is_none());
+
+        let mut other = Commands::new(BTreeMap::new(), [7; 32]);
+        other.advance(S, |_| false, |_| vec![]);
+        let (_d4, foreign) = store(vec![], Some((&other, 1)));
+        let err = Replay::seed(&foreign, known()).err().unwrap();
+        assert_eq!(err.exit_code(), 78);
+    }
+
+    // A snapshot whose state left the committed timeline seeds nothing.
+    #[test]
+    fn a_diverged_snapshot_is_no_seed() {
+        let mut c = enabled();
+        let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        c.advance(2 * S, |_| false, |_| vec![]);
+        let restamp = Verdict::Restamp {
+            apply_ns: 3 * S,
+            count: 1,
+        };
+        c.apply(at(3), Some(&decide(2, vec![restamp]))).unwrap();
+        assert!(c.diverged());
+        let (_d, s) = store(vec![], Some((&c, 3)));
+        assert!(Replay::seed(&s, known()).unwrap().is_none());
+    }
+
+    // The copy takes commands in apply order, not log order, and follows
+    // a restamp and a void decided after the commands were logged.
+    #[tokio::test]
+    async fn the_replay_takes_commands_in_apply_order_with_the_logs_decisions() {
+        let seed = enabled();
+        let late = body(Body::Commands(vec![command(1, None, 4 * S)]));
+        let early = body(Body::Commands(vec![command(2, None, 2 * S)]));
+        let moved = body(Body::Commands(vec![command(3, None, 2 * S)]));
+        let voided = body(Body::Commands(vec![command(4, None, 3 * S)]));
+        let restamp = Verdict::Restamp {
+            apply_ns: 5 * S,
+            count: 1,
+        };
+        let log = vec![
+            normal(1, vec![]),
+            normal(2, late),
+            normal(3, early),
+            normal(4, moved),
+            normal(5, voided),
+            normal(6, decide(4, vec![restamp])),
+            normal(7, decide(5, vec![Verdict::Void(Void::Late)])),
+        ];
+        let (_d, s) = store(log, Some((&seed, 1)));
+        let mut replay = Replay::seed(&s, known()).unwrap().unwrap();
+        replay.catch_up(&s, 7).unwrap();
+        let mut taken = vec![];
+        for t in 1..=5 {
+            let due = replay.advance(t * S, u64::MAX, |_| false, || 7, |_| vec![t as u8]);
+            taken.push(ids(&due.unwrap()));
+        }
+        assert_eq!(taken, [vec![], vec![2], vec![], vec![1], vec![3]]);
+        assert_eq!(replay.product(), (5 * S, &[5u8][..]));
+    }
+
+    // The replay never runs ahead of the live reducer, and waits on an
+    // entry the log has not decided.
+    #[tokio::test]
+    async fn the_replay_waits_for_the_live_reducer_and_for_decisions() {
+        let seed = enabled();
+        let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        let (_d, s) = store(vec![normal(1, vec![]), normal(2, one)], Some((&seed, 1)));
+        let mut replay = Replay::seed(&s, known()).unwrap().unwrap();
+        replay.catch_up(&s, 2).unwrap();
+        let unresolved = |i| i == 2;
+        assert!(
+            replay
+                .advance(2 * S, S, |_| false, || 2, |_| vec![])
+                .is_none()
+        );
+        assert!(
+            replay
+                .advance(2 * S, 2 * S, unresolved, || 2, |_| vec![])
+                .is_none()
+        );
+        assert!(
+            replay
+                .advance(S, 2 * S, unresolved, || 2, |_| vec![])
+                .is_some()
+        );
+        let due = replay.advance(2 * S, 2 * S, |_| false, || 2, |_| vec![]);
+        assert_eq!(ids(&due.unwrap()), [1]);
+    }
+
+    // The contact core stops listing an entry as unresolved once the
+    // decision on it commits. The copy that has not applied that decision
+    // yet takes nothing until it has, so the command moves with the
+    // restamp and is not taken at its old slot.
+    #[tokio::test]
+    async fn the_replay_takes_nothing_before_it_applied_what_the_log_committed() {
+        let seed = enabled();
+        let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        let restamp = Verdict::Restamp {
+            apply_ns: 3 * S,
+            count: 1,
+        };
+        let log = vec![
+            normal(1, vec![]),
+            normal(2, one),
+            normal(3, decide(2, vec![restamp])),
+        ];
+        let (_d, s) = store(log, Some((&seed, 1)));
+        let mut replay = Replay::seed(&s, known()).unwrap().unwrap();
+        replay.catch_up(&s, 2).unwrap();
+        let settled = |_| false;
+        assert!(
+            replay
+                .advance(2 * S, 2 * S, settled, || 3, |_| vec![])
+                .is_none()
+        );
+        replay.catch_up(&s, 3).unwrap();
+        let due = replay.advance(2 * S, 2 * S, settled, || 3, |_| vec![]);
+        assert!(ids(&due.unwrap()).is_empty());
+        let due = replay.advance(3 * S, 3 * S, settled, || 3, |_| vec![]);
+        assert_eq!(ids(&due.unwrap()), [1]);
+    }
+
+    // A decision that restamps a command the copy already took fails the
+    // attempt: the copy is off the committed timeline.
+    #[tokio::test]
+    async fn a_decision_against_a_command_taken_fails_the_attempt() {
+        let seed = enabled();
+        let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        let (_d, s) = store(vec![normal(1, vec![]), normal(2, one)], Some((&seed, 1)));
+        let mut replay = Replay::seed(&s, known()).unwrap().unwrap();
+        replay.catch_up(&s, 2).unwrap();
+        let due = replay.advance(2 * S, 2 * S, |_| false, || 2, |_| vec![]);
+        assert_eq!(ids(&due.unwrap()), [1]);
+        let restamp = Verdict::Restamp {
+            apply_ns: 3 * S,
+            count: 1,
+        };
+        s.keep(vec![normal(3, decide(2, vec![restamp]))]).unwrap();
+        let failed = replay.catch_up(&s, 3);
+        assert!(matches!(failed, Err(Failed::Diverged)), "{failed:?}");
+        assert!(failed.unwrap_err().retries());
+    }
+
+    // An entry the store no longer holds fails the attempt.
+    #[tokio::test]
+    async fn a_missing_entry_fails_the_attempt() {
+        let seed = enabled();
+        let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        let log = vec![normal(1, vec![]), normal(2, one), normal(3, vec![])];
+        let (_d, mut s) = store(log, Some((&seed, 1)));
+        let mut replay = Replay::seed(&s, known()).unwrap().unwrap();
+        replay.catch_up(&s, 2).unwrap();
+        s.purge(at(3)).await.unwrap();
+        assert!(matches!(
+            replay.catch_up(&s, 3),
+            Err(Failed::MissingEntry(3))
+        ));
+        assert_eq!(replay.applied(), 2);
+    }
+
+    // A replay holds the store's own purges while it lives, and ends its
+    // attempt once a snapshot comes due, here by bytes. Attempt after
+    // attempt, each one too slow, the store takes that snapshot between
+    // them, as openraft does when asked, and never fills: an attempt that
+    // went on to SNAPSHOT_ENTRIES of these entries would outgrow the
+    // log's share.
+    #[tokio::test]
+    async fn the_purge_hold_ends_with_the_attempt_and_never_fills_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), store_bound(1 << 10)).unwrap();
+        save(&s, &enabled(), 0);
+        let mut large = command(1, None, 2 * S);
+        large.0.args = vec![0; 60 << 10];
+        let large = body(Body::Commands(vec![large]));
+        let mut last = 0;
+        for attempt in 0..4 {
+            let mut replay = Replay::seed(&s, known()).unwrap().unwrap();
+            let first = last;
+            while last - first < SNAPSHOT_ENTRIES {
+                last += 1;
+                s.keep(vec![normal(last, large.clone())]).unwrap();
+                if let Err(failed) = replay.catch_up(&s, last) {
+                    assert!(matches!(failed, Failed::SnapshotDue), "{failed:?}");
+                    break;
+                }
+            }
+            assert!(last - first < SNAPSHOT_ENTRIES, "attempt {attempt}");
+            assert!(s.snapshot_due(), "attempt {attempt}");
+            drop(replay);
+            let mut c = enabled();
+            c.advance(last, |_| false, |_| vec![]);
+            save(&s, &c, last);
+            RaftLogStorage::purge(&mut s.clone(), at(last - RETAINED))
+                .await
+                .unwrap();
+            assert!(!s.is_full(), "attempt {attempt}");
+        }
+    }
+
+    // A run of attempts cut short by snapshots reports join progress until
+    // it outlasts the history, counts toward no backoff, and ends with any
+    // other failure; a replay judged too slow reports at once.
+    #[test]
+    fn a_run_of_snapshot_ends_is_too_slow_once_it_outlasts_the_history() {
+        let mut attempts = Attempts::new(2 * S);
+        for k in 0..3 {
+            let retry = attempts.failed(&Failed::SnapshotDue, k * S, (k + 1) * S);
+            assert_eq!(retry, Retry::Saved);
+            assert_eq!(attempts.too_slow(), k == 2, "after {k} s");
+        }
+        let retry = attempts.failed(&Failed::NoCore, 3 * S, 4 * S);
+        assert_eq!(retry, Retry::After(Duration::from_secs(1)));
+        assert!(!attempts.too_slow());
+        attempts.failed(&Failed::SnapshotDue, 5 * S, 6 * S);
+        assert!(!attempts.too_slow(), "a new run from 5 s");
+        let retry = attempts.failed(&Failed::TooSlow, 6 * S, 7 * S);
+        assert_eq!(retry, Retry::After(Duration::from_secs(2)));
+        assert!(attempts.too_slow());
+    }
+
+    #[test]
+    fn a_core_of_another_compute_version_is_refused_for_good() {
+        let core = Core {
+            k0: 9,
+            next: 10 * S,
+            compute_version: 2,
+            bytes: vec![1],
+        };
+        assert!(core.check(2).is_ok());
+        let refused = core.check(3).unwrap_err();
+        assert!(matches!(refused, Failed::Refused));
+        assert!(!refused.retries());
+    }
+
+    #[test]
+    fn a_replay_at_or_below_real_time_is_too_slow_once_judged() {
+        let budget = Budget {
+            prepared: 0,
+            lag: 0,
+            history: u64::MAX,
+        };
+        let ms = 1_000_000;
+        assert_eq!(budget.judge(7, 900 * ms, 1), Pace::Judging);
+        assert_eq!(budget.judge(100, 49 * ms, 1), Pace::Judging);
+        assert_eq!(budget.judge(8, 50 * ms, 50 * ms), Pace::TooSlow);
+        assert_eq!(budget.judge(8, 50 * ms, 50 * ms - 1), Pace::Keeping);
+        let wide = Budget {
+            prepared: u64::MAX,
+            lag: u64::MAX,
+            history: u64::MAX,
+        };
+        assert_eq!(wide.judge(8, u64::MAX, 1), Pace::TooSlow);
+    }
+
+    #[test]
+    fn retries_back_off_from_one_second_to_thirty() {
+        let waits: Vec<u64> = (0..8).map(|n| retry_after(n).as_secs()).collect();
+        assert_eq!(waits, [1, 1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(retry_after(u32::MAX).as_secs(), 30);
+    }
+}
