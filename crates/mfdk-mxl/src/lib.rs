@@ -2,7 +2,7 @@
 //! flow ids, and the event envelope.
 //!
 //! - [`domain`]: the libmxl instance on the domain, stale-flow collection,
-//!   and creation of the process's own flows.
+//!   and creation or take-over of the process's own flows.
 //! - [`read`]: readers that poll the head and read by index, and how
 //!   each input's read settles for a tick.
 //! - [`write`](mod@write): writers of member flows, in place or from

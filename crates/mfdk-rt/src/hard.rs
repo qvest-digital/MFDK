@@ -18,8 +18,9 @@ use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInput
 use crate::schedule::{Next, Profile};
 
 /// Runs `lane`'s ticks through `process`, a [`crate::host::Signal`]'s
-/// as a rule, until `stop` is set or the lane cannot go on. Ticks
-/// computed and not yet committed when it returns are not written.
+/// as a rule, until `stop` is set or the lane cannot go on, such as once
+/// an output found another writer. Ticks computed and not yet committed
+/// when it returns are not written.
 pub fn run<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
     mut process: impl FnMut(&mut Tick<'_>, &P) -> Outcome,
@@ -32,6 +33,9 @@ pub fn run<P, M: IndexMath>(
         }
         let now = clock.now();
         settle(lane, now);
+        if let Some(stop) = lane.foreign {
+            return stop;
+        }
         let next = match lane.schedule.next(lane.next, now) {
             None => return Stop::Timeline,
             Some(next) => next,
@@ -97,8 +101,7 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
         let w = unsafe { lane.outputs[output].writing() };
         w.check_foreign();
         if w.foreign_found() {
-            let tick = lane.next;
-            lane.report(Report::Foreign { output, tick });
+            lane.found_foreign(output, lane.next);
         }
     }
 }

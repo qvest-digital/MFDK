@@ -28,9 +28,9 @@ pub enum Error {
     /// The process already holds a writer for the flow, through this
     /// `Domain` or another on the same directory.
     SecondWriter { flow: String },
-    /// The flow exists with the same definition. After
-    /// [`Domain::collect_stale`] only a live writer keeps a flow of this
-    /// uid, so another process writes it.
+    /// Another process committed to one of the process's own flows after
+    /// the process's first commit on it: a second producer of the flow id.
+    /// The runtime finds it at the flow's head; `Domain` never returns it.
     ForeignWriter { flow: String },
     /// The flow's files do not hold what a write reaches: no grain slot, a
     /// slot shorter than a grain, or a ring file of another length than
@@ -45,11 +45,20 @@ pub enum Error {
 
 impl Error {
     /// 78 for a flow this booking cannot run with, 70 for a second writer
-    /// of a flow, in the process or another, 1 for anything else.
+    /// of a flow in the process, 73 `foreign_writer` for another process's
+    /// commit to it, 1 for anything else.
+    ///
+    /// ```
+    /// use mfdk_mxl::domain::Error;
+    /// let e = Error::ForeignWriter { flow: "f".into() };
+    /// assert_eq!(e.exit_code(), 73);
+    /// assert_eq!(e.to_string(), "foreign_writer: another process committed to flow f");
+    /// ```
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::Definition { .. } | Error::Layout { .. } => 78,
-            Error::SecondWriter { .. } | Error::ForeignWriter { .. } => 70,
+            Error::SecondWriter { .. } => 70,
+            Error::ForeignWriter { .. } => 73,
             Error::Instance { .. } | Error::Mxl { .. } => 1,
         }
     }
@@ -68,7 +77,7 @@ impl fmt::Display for Error {
             Error::ForeignWriter { flow } => {
                 write!(
                     f,
-                    "flow {flow} exists after collection: another process writes it"
+                    "foreign_writer: another process committed to flow {flow}"
                 )
             }
             Error::Layout { flow, mismatch } => write!(f, "flow {flow}: {mismatch}"),
@@ -163,10 +172,11 @@ impl<'l> Domain<'l> {
     }
 
     /// Creates the flow `def` names for writing video or data grains, after
-    /// [`Domain::collect_stale`]. A flow that exists is refused: with the
-    /// same definition as [`Error::ForeignWriter`], with another as
-    /// [`Error::Definition`]. Releasing the last writer of a flow deletes
-    /// it.
+    /// [`Domain::collect_stale`]. A flow that still exists has a live
+    /// writer in another process. With the same definition it is taken
+    /// over: opened as a second writer, which writes it from its first
+    /// commit. With another it is refused as [`Error::Definition`].
+    /// Releasing the last writer of a flow deletes it.
     pub fn grain_writer(&self, def: &FlowDef) -> Result<GrainWriter<'_, 'l>, Error> {
         let declared = match def.essence {
             Essence::Audio { .. } => {
@@ -180,7 +190,8 @@ impl<'l> Domain<'l> {
         };
         let json = def.to_json();
         let (raw, config) = self.create(&def.id, &json)?;
-        // The flow's definition is `json`, which created it.
+        // The flow's definition is `json`, or one that differs from it only
+        // in the lateness tags, which a grain's size does not depend on.
         let Some(slot) = grain_size(&config, &json) else {
             self.writer_released(&def.id, raw);
             return Err(Error::Mxl {
@@ -242,14 +253,16 @@ impl<'l> Domain<'l> {
             let fields = self
                 .flow_def(id)
                 .map(|theirs| differing_fields(json, &theirs));
-            self.release_writer(raw);
-            return Err(match fields? {
-                fields if fields.is_empty() => Error::ForeignWriter { flow: id.into() },
-                fields => Error::Definition {
-                    flow: id.into(),
-                    fields,
-                },
-            });
+            match fields {
+                Ok(fields) if fields.is_empty() => {}
+                fields => {
+                    self.release_writer(raw);
+                    return Err(Error::Definition {
+                        flow: id.into(),
+                        fields: fields?,
+                    });
+                }
+            }
         }
         writing.insert(key);
         Ok((raw, config))

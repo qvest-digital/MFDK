@@ -24,6 +24,8 @@
 //!
 //! A video or data commit sleeps until the tick is committed or withheld.
 //! An audio output is refused: its commit would wait for the fence too.
+//! Once an output found another writer, by either thread, the next tick
+//! is refused with [`Stop::Foreign`].
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -117,6 +119,9 @@ fn guard<M: IndexMath>(
                 if w.withhold(k, range, fill).is_err() {
                     output.failed.store(k, Ordering::Relaxed);
                 }
+                if w.foreign_found() {
+                    output.foreign.store(k, Ordering::Relaxed);
+                }
                 output.token.release(k, Holder::Clock);
                 wake = now;
             }
@@ -141,6 +146,9 @@ impl<'d, 'l, P, M: IndexMath, C: Clock> Puller<'_, 'd, 'l, P, M, C> {
     pub fn next_tick(&mut self) -> Result<PullTick<'_, 'd, 'l, P, M, C>, Stop> {
         if let Some(tick) = self.fault {
             return Err(Stop::Fault { tick });
+        }
+        if let Some(stop) = self.lane.foreign {
+            return Err(stop);
         }
         let tick = loop {
             if self.stop.load(Ordering::Acquire) {
@@ -361,6 +369,9 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 tick: self.tick,
             });
         }
+        if w.foreign_found() {
+            lane.found_foreign(i, self.tick);
+        }
         output.token.release(self.tick, Holder::Step);
     }
 
@@ -401,6 +412,10 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             let tick = o.failed.swap(u64::MAX, Ordering::Relaxed);
             if tick != u64::MAX {
                 lane.report(Report::WriteFailed { output, tick });
+            }
+            let tick = o.foreign.swap(u64::MAX, Ordering::Relaxed);
+            if tick != u64::MAX {
+                lane.found_foreign(output, tick);
             }
         }
         lane.report(Report::Tick {

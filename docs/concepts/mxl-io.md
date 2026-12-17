@@ -224,9 +224,16 @@ rewriting it.
 | when | what |
 |---|---|
 | start | stale flows are collected: every flow no process writes that the pod's uid may open |
-| create | the flow is created; one that exists after collection has a live writer in another process, so it is refused, exit 70, or with another definition an error naming the differing fields, exit 78 |
+| create | the flow is created; one that exists after collection has a live writer in another process, and is taken over, or with another definition is an error naming the differing fields, exit 78 |
 | a second writer for one flow id in the process, through any `Domain` on the directory | refused, exit 70 |
+| another process commits to an output's flow after the process's first commit on it | the lane stops, exit 73 `foreign_writer` ([Scheduler](scheduler.md)) |
 | exit | releasing the last writer of a flow deletes it |
+
+A flow taken over is opened by libmxl as a second writer, and the
+process writes it from its first commit. The other writer's commits
+before that commit are not counted as another writer's. When the other
+writer releases the flow, libmxl keeps it, since the process still
+holds it.
 
 libmxl opens each flow's data file with `O_NOATIME` to test whether a
 process holds it. That open fails on another uid's file without
@@ -244,7 +251,9 @@ channel count. The output's write lateness W and earliest commit E are
 tags of it, `urn:x-mfdk:write-lateness-ns` and
 `urn:x-mfdk:earliest-commit-ns`, whole nanoseconds as strings. A writer
 that finds its flow existing leaves both out of the comparison, so a flow
-that differs only in them is refused as held, exit 70.
+that differs only in them is taken over. A flow taken over keeps the
+definition it was created from, the other writer's W and E included,
+for as long as it exists.
 
 An output's geometry comes from its descriptor entry: each dimension a
 literal or a parameter the booking sets, or, for a followed geometry,

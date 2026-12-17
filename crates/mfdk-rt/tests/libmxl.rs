@@ -19,7 +19,7 @@ use std::{env, fs, process, ptr, thread};
 use mfdk_describe::describe::{Audio, In, Out, Video};
 use mfdk_describe::describe::{Fill, Refuse};
 use mfdk_describe::tick::{InputState, Outcome, Read, Tick};
-use mfdk_mxl::domain::Domain;
+use mfdk_mxl::domain::{Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black, digest};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Failure;
@@ -33,7 +33,7 @@ use mfdk_rt::params::{Change, Feeder, Slot, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::{hard, opener, pull};
 use mfdk_time::{IndexMath, Mxl, Rate};
-use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlGrainInfo};
+use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo, mxlInstance};
 
 const MS: u64 = 1_000_000;
 const OUTPUT: &str = "6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b";
@@ -1695,50 +1695,193 @@ fn a_panicking_pull_body_returns() {
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
 }
 
-/// Commits grain `index` of `def`'s flow through a writer of its own
-/// libmxl instance, as another process would.
-fn write_foreign(libmxl: &Libmxl, dir: &Path, def: &FlowDef, index: u64) {
-    let path = CString::new(dir.to_str().unwrap()).unwrap();
-    let json = CString::new(def.to_json()).unwrap();
-    let mut writer = ptr::null_mut();
-    let mut config = mxlFlowConfigInfo::default();
-    let mut created = false;
-    let mut info = mxlGrainInfo::default();
-    let mut payload = ptr::null_mut();
-    // SAFETY: the strings are NUL-terminated and outlive the calls, the
-    // out-pointers are valid, and the writer and instance are released
-    // once, after their last use.
-    unsafe {
-        let instance = libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr());
-        assert!(!instance.is_null());
-        let status = libmxl.mxlCreateFlowWriter(
+/// A writer of a flow on a libmxl instance of its own, as another process
+/// holds one: it creates the flow, or opens it when it exists.
+struct Holder<'l> {
+    libmxl: &'l Libmxl,
+    instance: mxlInstance,
+    writer: mxlFlowWriter,
+}
+
+impl<'l> Holder<'l> {
+    fn new(libmxl: &'l Libmxl, dir: &Path, def: &FlowDef) -> Self {
+        let path = CString::new(dir.to_str().unwrap()).unwrap();
+        let json = CString::new(def.to_json()).unwrap();
+        let mut writer = ptr::null_mut();
+        let mut config = mxlFlowConfigInfo::default();
+        let mut created = false;
+        // SAFETY: the strings are NUL-terminated and outlive the calls, and
+        // the out-pointers are valid.
+        let instance = unsafe {
+            let instance = libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr());
+            assert!(!instance.is_null());
+            let status = libmxl.mxlCreateFlowWriter(
+                instance,
+                json.as_ptr(),
+                ptr::null(),
+                &mut writer,
+                &mut config,
+                &mut created,
+            );
+            assert_eq!(status, MXL_STATUS_OK);
+            instance
+        };
+        Holder {
+            libmxl,
             instance,
-            json.as_ptr(),
-            ptr::null(),
-            &mut writer,
-            &mut config,
-            &mut created,
-        );
-        assert_eq!(status, MXL_STATUS_OK);
-        let status = libmxl.mxlFlowWriterOpenGrain(writer, index, &mut info, &mut payload);
-        assert_eq!(status, MXL_STATUS_OK);
-        info.validSlices = info.totalSlices;
-        assert_eq!(
-            libmxl.mxlFlowWriterCommitGrain(writer, &info),
-            MXL_STATUS_OK
-        );
-        libmxl.mxlReleaseFlowWriter(instance, writer);
-        libmxl.mxlDestroyInstance(instance);
+            writer,
+        }
+    }
+
+    /// Commits grain `index` whole.
+    fn commit(&self, index: u64) {
+        let mut info = mxlGrainInfo::default();
+        let mut payload = ptr::null_mut();
+        // SAFETY: the writer is live and the out-pointers are valid; the
+        // grain it opens is the one committed.
+        unsafe {
+            let status =
+                self.libmxl
+                    .mxlFlowWriterOpenGrain(self.writer, index, &mut info, &mut payload);
+            assert_eq!(status, MXL_STATUS_OK);
+            info.validSlices = info.totalSlices;
+            assert_eq!(
+                self.libmxl.mxlFlowWriterCommitGrain(self.writer, &info),
+                MXL_STATUS_OK
+            );
+        }
     }
 }
 
-// Another writer that commits to an output's flow stops the output and is
-// reported, on the pull host as on the hard-rt one.
+impl Drop for Holder<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the writer and the instance are live and released once.
+        unsafe {
+            self.libmxl.mxlReleaseFlowWriter(self.instance, self.writer);
+            self.libmxl.mxlDestroyInstance(self.instance);
+        }
+    }
+}
+
+fn foreign(reports: &mut Reports) -> Vec<(usize, u64)> {
+    let mut foreign = vec![];
+    while let Some(report) = reports.pop() {
+        if let Report::Foreign { output, tick } = report {
+            foreign.push((output, tick));
+        }
+    }
+    foreign
+}
+
+// A writer of another process holding an output's member flow with the
+// same definition, such as a mirror of it left on the node, is taken
+// over. Its commits before the lane's first are not another writer's:
+// detection arms at the first own commit, and the lane writes every tick.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-fn another_writer_stops_a_pull_output() {
+fn a_held_member_flow_is_taken_over_and_its_earlier_commits_are_not_foreign() {
     let libmxl = libmxl();
-    let dir = domain_dir(&libmxl, "foreign");
+    let dir = domain_dir(&libmxl, "takeover");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let spec = output(Fill::None);
+    let id = spec.def.id.clone();
+    let holder = Holder::new(&libmxl, &dir.0, &spec.def);
+    holder.commit(first - 2);
+    domain.collect_stale().unwrap();
+    let (mut lane, mut reports, _opener) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
+    // The head moves past where it stood when the lane took the flow over.
+    holder.commit(first - 1);
+    let end = schedule.times(first + 10).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    assert_eq!(hard::run(&mut lane, copy, &clock, &stop), Stop::Stopped);
+    drop(holder);
+    let (mut committed, mut foreign) = (vec![], vec![]);
+    while let Some(report) = reports.pop() {
+        match report {
+            Report::Tick { tick, fate, .. } => committed.push((tick, fate)),
+            Report::Foreign { output, tick } => foreign.push((output, tick)),
+            _ => {}
+        }
+    }
+    assert!(committed.len() >= 5, "{committed:?}");
+    for (n, &(tick, fate)) in committed.iter().enumerate() {
+        assert_eq!((tick, fate), (first + n as u64, Fate::Committed));
+    }
+    assert_eq!(foreign, []);
+    let r = domain.reader(&id, Format::Video, rate()).unwrap();
+    assert_eq!(r.head(), Ok(committed.last().unwrap().0));
+}
+
+// Another process's commit after the lane's first commit on an output is a
+// second producer of the flow: the output writes no more, and the lane
+// stops for the process to exit 73 naming the flow. A commit behind the
+// head, such as a grain still in flight from a writer that should be gone,
+// is one as well as a commit past it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_foreign_commit_stops_a_hard_rt_lane_for_exit_73() {
+    let libmxl = libmxl();
+    for behind in [0, 3] {
+        let dir = domain_dir(&libmxl, &format!("foreign-hard-{behind}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+        let spec = output(Fill::None);
+        let def = spec.def.clone();
+        let (mut lane, mut reports, _opener) =
+            Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
+        let end = schedule.times(first + 20).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        // At tick first + 5 the lane's head is first + 4, its own commit.
+        let stopped = hard::run(
+            &mut lane,
+            |t, p| {
+                if t.index() == first + 5 {
+                    Holder::new(&libmxl, &dir.0, &def).commit(first + 5 - behind);
+                }
+                copy(t, p)
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(
+            stopped,
+            Stop::Foreign {
+                output: 0,
+                tick: first + 5
+            },
+            "{behind} behind"
+        );
+        let e = lane.foreign_writer(0);
+        assert_eq!(
+            e,
+            DomainError::ForeignWriter {
+                flow: def.id.clone()
+            }
+        );
+        assert_eq!(e.exit_code(), 73);
+        assert_eq!(foreign(&mut reports), [(0, first + 5)]);
+    }
+}
+
+// The same on the pull host: the step's commit finds the other writer, and
+// the next tick is refused.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_foreign_commit_stops_a_pull_lane_for_exit_73() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "foreign-pull");
     let domain = Domain::open(&libmxl, &dir.0).unwrap();
     let math = Mxl::new(&libmxl);
     let schedule = schedule(math);
@@ -1749,28 +1892,91 @@ fn another_writer_stops_a_pull_output() {
     let (mut lane, mut reports, _opener) =
         Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
     let stop = AtomicBool::new(false);
-    pull::run(
+    let stopped = pull::run(
         &mut lane,
         &math,
         &stop,
         || {},
         |puller| {
-            for n in 0..10 {
+            for n in 0..6 {
                 let mut tick = puller.next_tick().unwrap();
                 if n == 5 {
-                    write_foreign(&libmxl, &dir.0, &def, tick.index());
+                    Holder::new(&libmxl, &dir.0, &def).commit(tick.index());
                 }
                 tick.run(copy).unwrap();
                 tick.commit();
             }
+            puller.next_tick().err()
         },
     )
     .unwrap();
-    let mut foreign = vec![];
-    while let Some(report) = reports.pop() {
-        if let Report::Foreign { output, tick } = report {
-            foreign.push((output, tick));
-        }
-    }
-    assert_eq!(foreign, [(0, first + 5)]);
+    assert_eq!(
+        stopped,
+        Some(Stop::Foreign {
+            output: 0,
+            tick: first + 5
+        })
+    );
+    assert_eq!(lane.foreign_writer(0).exit_code(), 73);
+    assert_eq!(foreign(&mut reports), [(0, first + 5)]);
+}
+
+// The pull host's clock thread finds another writer when it withholds a
+// tick the step is away for, and hands the find to the step through the
+// output: the step reports it at its next commit, with the tick the clock
+// thread found it at, and the next tick is refused.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_clock_threads_find_of_a_foreign_commit_stops_a_pull_lane() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "foreign-clock");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let spec = output(Fill::None);
+    let def = spec.def.clone();
+    let (mut lane, mut reports, _opener) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
+    let holder = Holder::new(&libmxl, &dir.0, &def);
+    let stop = AtomicBool::new(false);
+    let (k, stopped) = pull::run(
+        &mut lane,
+        &math,
+        &stop,
+        || {},
+        |puller| {
+            let mut k = 0;
+            for _ in 0..3 {
+                let mut tick = puller.next_tick().unwrap();
+                k = tick.index();
+                tick.run(copy).unwrap();
+                tick.commit();
+            }
+            holder.commit(k + 10);
+            // Away past tick k + 1's last instant: the clock thread
+            // withholds it, and the step's claim of a later tick waits for
+            // that withhold.
+            math.sleep_until(schedule.times(k + 1).unwrap().withhold + 10 * MS);
+            let stopped = (0..5).find_map(|_| match puller.next_tick() {
+                Ok(mut tick) => {
+                    tick.run(copy).unwrap();
+                    tick.commit();
+                    None
+                }
+                Err(stop) => Some(stop),
+            });
+            (k, stopped)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        stopped,
+        Some(Stop::Foreign {
+            output: 0,
+            tick: k + 1
+        })
+    );
+    assert_eq!(foreign(&mut reports), [(0, k + 1)]);
 }

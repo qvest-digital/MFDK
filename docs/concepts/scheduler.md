@@ -158,10 +158,38 @@ A pending tick is settled by its fate:
 | replicated | done after its bound | INVALID, zeros for audio, at its last instant |
 | replicated | withheld by the runtime | INVALID, zeros for audio, at its last instant |
 
-An output whose head moves by any commit but the lane's own has a
-second writer; it stops writing and the lane reports it. The head is
-checked before every write, and by the hard-rt host at every wake. An
-input whose head stands still for 2 s and 50 ticks, or that has no
+Each output keeps a last-committed-index guard: the head its next commit
+moves the flow to, the grain's index or the exclusive end of the sample
+range. The thread holding the output's token sets it before libmxl
+commits. Own commits go in index order, as the token passes, so the
+guard only rises. The output also keeps the head its last successful
+commit moved the flow to. libmxl moves the head to the index of every
+commit, any writer's. From the output's first own commit on, a head past
+the guard is another process's commit, and from its first successful one
+on, so is a head behind that last success, such as a grain still in
+flight from a writer that should be gone. Either is a second producer of
+the member flow id: the output writes no more, the lane reports it and
+stops with `Stop::Foreign`, and the process ends with
+`Lane::foreign_writer`, which names the flow, exit 73 `foreign_writer`.
+Before the first own commit nothing is checked, so the commits of a
+writer whose flow the output took over ([MXL I/O](mxl-io.md)) are not
+counted. A head from the last success up to the guard is the output's
+own, its newer writes failed.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Unarmed: flow created or taken over
+  Unarmed --> Armed: first own commit sets the guard
+  Armed --> Armed: own commit, the guard set before it
+  Armed --> Foreign: head past the guard, or behind the last success
+  Foreign --> [*]: lane stops, exit 73
+```
+
+The head is checked before every write, and by the hard-rt host at
+every wake. On the pull host the clock thread's find reaches the step
+at its next commit, and `next_tick` then refuses.
+
+An input whose head stands still for 2 s and 50 ticks, or that has no
 reader, goes to the opener thread, which reopens a flow created again
 and sizes the input's held slot from the flow. One request per input
 is unanswered at a time, and another follows no sooner than a stall

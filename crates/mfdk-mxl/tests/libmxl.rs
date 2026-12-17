@@ -362,12 +362,6 @@ fn a_grain_size_past_the_slot_is_malformed_and_never_reused() {
     up_data.commit(&info);
     assert_eq!(rd.grain(I).unwrap_err(), Failure::Malformed { size: 4097 });
 
-    // The process's own writer never opens the flow another writer holds.
-    assert_eq!(
-        domain.grain_writer(&v).err(),
-        Some(Error::ForeignWriter { flow: v.id.clone() })
-    );
-
     // A slot whose file holds less than the flow's grain size is never
     // mapped for reading.
     let short = def(2, rate(50, 1), video(64));
@@ -889,18 +883,16 @@ fn a_second_writer_and_another_definition_are_refused() {
         }
     );
     assert_eq!(e.exit_code(), 78);
-    let e = domain.grain_writer(&d).err().unwrap();
-    assert_eq!(e, Error::ForeignWriter { flow: d.id.clone() });
-    assert_eq!(e.exit_code(), 70);
-    // Another write lateness alone is the same flow.
+    // Another write lateness alone is the same flow, taken over; the
+    // process then holds it.
     let moved = FlowDef {
         lateness: Some((60_000_000, 40_000_000)),
         ..d.clone()
     };
-    assert_eq!(
-        domain.grain_writer(&moved).err(),
-        Some(Error::ForeignWriter { flow: d.id.clone() })
-    );
+    let _taken = domain.grain_writer(&moved).unwrap();
+    let e = domain.grain_writer(&d).err().unwrap();
+    assert_eq!(e, Error::SecondWriter { flow: d.id.clone() });
+    assert_eq!(e.exit_code(), 70);
 
     let own = def(1, rate(50, 1), video(64));
     let _w = domain.grain_writer(&own).unwrap();
@@ -1012,9 +1004,12 @@ fn a_crashed_writers_flow_is_collected_at_start() {
     assert!(domain.grain_writer(&d).is_ok());
 }
 
+// A flow another process holds a writer of, committing nothing, survives
+// collection. With the same definition it is taken over: the process
+// writes it as a second writer, and keeps it once the other writer left.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-fn a_flow_another_process_writes_survives_collection_and_is_refused() {
+fn a_flow_another_process_holds_survives_collection_and_is_taken_over() {
     let libmxl = libmxl();
     let dir = domain_dir(&libmxl, "held");
     let mut holder = child_command(&dir, "hold:5", None)
@@ -1037,19 +1032,29 @@ fn a_flow_another_process_writes_survives_collection_and_is_refused() {
     let domain = Domain::open(&libmxl, &dir).unwrap();
     domain.collect_stale().unwrap();
     assert!(flow_dir(&dir, &d.id).exists(), "collected a held flow");
-    let e = domain.grain_writer(&d).err().unwrap();
-    assert_eq!(e, Error::ForeignWriter { flow: d.id.clone() });
-    assert_eq!(e.exit_code(), 70);
     // Another definition stays a configuration error.
     let other = domain.grain_writer(&def(5, rate(50, 1), video(96))).err();
     assert_eq!(other.map(|e| e.exit_code()), Some(78));
+    let mut w = domain.grain_writer(&d).unwrap();
+    let r = domain.reader(&d.id, Format::Video, rate(50, 1)).unwrap();
+    let mut grain = w.open(I).unwrap();
+    grain.payload().fill(0x5a);
+    grain.commit().unwrap();
+    assert_eq!(r.head(), Ok(I));
+    assert!(r.grain(I).unwrap().payload.iter().all(|&b| b == 0x5a));
 
-    // Released by its writer, the flow is gone and created anew.
+    // Released by the other process, the flow stays this one's.
     drop(holder.stdin.take());
     io::copy(&mut out, &mut io::sink()).unwrap();
     assert!(holder.wait().unwrap().success(), "the child failed");
+    assert!(
+        flow_dir(&dir, &d.id).exists(),
+        "the flow left with the child"
+    );
+    w.write_invalid(I + 1).unwrap();
+    assert_eq!(r.head(), Ok(I + 1));
+    drop((r, w));
     assert!(!flow_dir(&dir, &d.id).exists());
-    assert!(domain.grain_writer(&d).is_ok());
 }
 
 #[test]
