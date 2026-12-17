@@ -13,6 +13,8 @@ mfdk-time = { path = "../mfdk-time" }
 mxl-sys = { path = "../mxl-sys" }
 serde_json = "1"
 sha1 = "0.10"
+# XXH3-64, the flow definition digest every replica computes alike.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 # _exit, so a test can leave a flow behind as a crashed writer does.
