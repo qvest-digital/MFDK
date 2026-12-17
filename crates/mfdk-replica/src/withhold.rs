@@ -17,6 +17,9 @@
 //!                                            end of the hold)--> withheld
 //! fenced --(commit bound)----------> withheld
 //! ```
+//!
+//! A tick first looked at past its commit bound is withheld even if it
+//! passed the fence: the bound is what lets the others count on it.
 
 use crate::contact::{Contact, Evidence, Tick};
 use crate::report::{Ids, Kind};
@@ -69,14 +72,19 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if contact.named(t.output).is_some_and(|k| k <= t.index) && contact.withdrawn().is_none() {
         contact.withdraw(t.start);
     }
+    let held = contact.holds(t);
     let decision = if contact.named_at(t) {
         Decision::Withheld
-    } else if !contact.passed(t.start, t.end, t.due, now) {
-        if now < bound {
-            return None;
-        }
+    } else if !held && now >= bound {
+        // First looked at past its commit bound: too late to commit,
+        // whether or not it passed the fence.
         Decision::Withheld
-    } else if digest == 0 && c.may_commit_through && contact.withdrawn().is_none_or(|w| w > t.start)
+    } else if !held && !contact.passed(t.start, t.end, t.due, now) {
+        return None;
+    } else if !held
+        && digest == 0
+        && c.may_commit_through
+        && contact.withdrawn().is_none_or(|w| w > t.start)
     {
         Decision::Committed
     } else {
@@ -234,9 +242,22 @@ mod tests {
         let mut cs = in_contact();
         step(&mut cs[1], &computed(9), TICK.due);
         round(&mut cs, TICK.due, &[]);
+        assert_eq!(step(&mut cs[0], &computed(7), TICK.due), None);
         assert_eq!(step(&mut cs[0], &computed(7), HOLD_END - 1), None);
         let decided = step(&mut cs[0], &computed(7), HOLD_END);
         assert_eq!(decided, Some(Decision::Withheld));
+    }
+
+    #[test]
+    fn a_clean_tick_first_looked_at_past_its_bound_is_withheld() {
+        let mut cs = in_contact();
+        for now in (TICK.due..=BOUND).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        assert_eq!(
+            step(&mut cs[0], &computed(0), BOUND),
+            Some(Decision::Withheld)
+        );
     }
 
     #[test]
@@ -250,6 +271,7 @@ mod tests {
             may_commit_through: false,
             ..computed(7)
         };
+        assert_eq!(step(&mut cs[0], &suspect, TICK.due), None);
         assert_eq!(step(&mut cs[0], &suspect, HOLD_END - 1), None);
         assert_eq!(
             step(&mut cs[0], &suspect, HOLD_END),

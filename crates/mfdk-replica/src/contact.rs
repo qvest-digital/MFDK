@@ -708,13 +708,16 @@ impl Contact {
     }
 
     /// A digest of the entries that degrade a tick holding apply points up
-    /// to `t` at `now`, as [`Contact::unresolved_through`] finds them; 0
-    /// when none does. Replicas that hold the same entries unresolved
+    /// to `t` at `now`: those unresolved or still awaited past their
+    /// deadline, and the lowest apply point a peer in contact left
+    /// unlisted; 0 when none does. Replicas that hold the same entries unresolved
     /// compute the same digest.
     pub fn unresolved_digest(&self, t: u64, now: u64) -> u64 {
         let mut digest = 0;
         for k in &self.known {
-            if k.held == Held::Unresolved && k.apply_ns <= t {
+            let late =
+                k.held == Held::Unresolved || k.held == Held::Awaited && now >= self.deadline(k);
+            if late && k.apply_ns <= t {
                 digest = mix(digest, k.log_id.index);
             }
         }
@@ -848,6 +851,14 @@ impl Contact {
                 let yes = set.iter().filter(|&&v| v != voter && holds(v)).count();
                 2 * yes > set.len()
             })
+    }
+
+    /// Whether this voter holds `tick`: fenced and degraded, waiting for
+    /// evidence.
+    pub fn holds(&self, tick: &Tick) -> bool {
+        self.ticks
+            .iter()
+            .any(|s| s.output == tick.output && s.index == tick.index && s.kind == Kind::Held)
     }
 
     /// Whether another voter committed `tick` through on this voter's
