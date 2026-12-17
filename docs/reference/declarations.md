@@ -123,3 +123,6 @@ pub struct TcGen;
 
 `name` is a DNS label (RFC 1123) of at most 63 characters. Both values are
 the `Function` trait's constants `NAME` and `COMPUTE_VERSION`.
+The type implements `Component`, whose `describe` declares the rest, and
+the attribute emits the test that checks the committed descriptor and
+lock: see [Document](descriptor.md#document).
