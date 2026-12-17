@@ -128,7 +128,7 @@
           "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:70527e17f21653c130fd69306b9a09e1cbf8195f094d7c52dfbcfb7d3d2cd9bf"
+          "const": "sha256:45602be638b7eb357d42182ae3fc16fe14c0f26860b2078f287609437e78d7e1"
         },
         "devices": {
           "const": []
@@ -180,6 +180,7 @@
         "memory": {
           "const": {
             "heapMiB": 10,
+            "signalMiB": 2,
             "storeMiB": 24
           }
         },

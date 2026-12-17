@@ -72,7 +72,8 @@ livenessProbe:
 {{- $hardRt := gt (int .Values.mfdk.hardRtDomains) 0 -}}
 {{- $caps := and $hardRt (eq .Values.rt.mode "capabilities") -}}
 {{- $m := .Values.mfdk.memory -}}
-{{- $memory := add .Values.resources.memoryBaseMiB (include "mfdk.ringsMiB" .) $m.heapMiB (ternary $m.storeMiB 0 $replicated) -}}
+{{- $signal := mul (ternary 3 1 $replicated) ($m.signalMiB | default 0) -}}
+{{- $memory := add .Values.resources.memoryBaseMiB (include "mfdk.ringsMiB" .) $m.heapMiB (ternary $m.storeMiB 0 $replicated) $signal -}}
 {{- $engineTerm := dict "labelSelector" (dict "matchLabels" (include "mfdk.engineSelector" . | fromYaml)) -}}
 {{- $affinity := deepCopy .Values.affinity -}}
 {{- if $replicated -}}
