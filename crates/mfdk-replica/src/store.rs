@@ -104,6 +104,10 @@ pub enum Change<'a> {
     Restored(&'a Entry<TypeConfig>),
     /// The log committed this entry, and the state machine applies it now.
     Committed(&'a Entry<TypeConfig>),
+    /// The state machine installed a leader's snapshot through this entry.
+    /// Every entry at or below it is applied in the snapshot's state or
+    /// was overwritten, and the store no longer needs it.
+    Installed(LogId<NodeId>),
 }
 
 type Observer = Box<dyn Fn(Change<'_>) + Send>;
@@ -391,8 +395,9 @@ impl Store {
     /// Calls `f` with every entry the store holds, as [`Change::Held`] up
     /// to its snapshot's last entry and as [`Change::Restored`] above it,
     /// then with every later change to the log once it is written: a
-    /// truncation before any entry that replaces what it dropped, and
-    /// each commit as the state machine applies it.
+    /// truncation before any entry that replaces what it dropped, each
+    /// commit as the state machine applies it, and each snapshot it
+    /// installs.
     pub fn observe(&self, f: impl Fn(Change<'_>) + Send + 'static) {
         let mut g = self.lock();
         let applied = g.snapshot.as_ref().and_then(|(m, _)| m.last_log_id);
@@ -410,6 +415,14 @@ impl Store {
     pub(crate) fn committed(&self, entry: &Entry<TypeConfig>) {
         if let Some(f) = &self.lock().observer {
             f(Change::Committed(entry));
+        }
+    }
+
+    /// Hands the observer the last entry of a snapshot the state machine
+    /// installed.
+    pub(crate) fn installed(&self, last: LogId<NodeId>) {
+        if let Some(f) = &self.lock().observer {
+            f(Change::Installed(last));
         }
     }
 
@@ -940,6 +953,7 @@ mod tests {
                         (e.log_id.index, Some(e.log_id.leader_id.term))
                     }
                     Change::Committed(e) => (e.log_id.index, Some(u64::MAX)),
+                    Change::Installed(l) => (l.index, Some(u64::MAX - 1)),
                 })
             }
         });

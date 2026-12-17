@@ -841,10 +841,13 @@ impl Contact {
     /// above it is listed again, and may still be uncommitted. If its apply
     /// point is not after the restart, it stays awaited until its commit is
     /// known; it counts as held in time then only if this voter processed
-    /// no tick since the restart, and as unresolved otherwise.
+    /// no tick since the restart, and as unresolved otherwise. An
+    /// installed snapshot settles every entry at or below its last one
+    /// ([`Contact::installed`]).
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
         match change {
             Change::Truncated(from) => self.truncated(from),
+            Change::Installed(last) => self.installed(last),
             Change::Held(entry) => {
                 self.decode(entry);
             }
@@ -927,6 +930,57 @@ impl Contact {
     /// committed.
     pub fn truncated(&mut self, from: u64) {
         self.known.retain(|k| !(k.stored && k.log_id.index >= from));
+    }
+
+    /// Takes the timings and rank orders of `observed`, the state of a
+    /// snapshot this voter installed at a join or loaded at a restart.
+    /// The entries that committed them lie below the snapshot, so its log
+    /// never shows them again. A rank order taken so counts as learned in
+    /// time: the voter computed nothing under it before.
+    ///
+    /// It merges, so it may run at any point after the install or the
+    /// load: an order this voter already holds, the same order at the same
+    /// apply point from an entry it saw commit, keeps the flag that commit
+    /// gave it. Like the commit path, it keeps the newest four orders,
+    /// which can drop the one in force at the snapshot's boundary.
+    pub fn restore(&mut self, observed: &crate::observe::Observed) {
+        for &(at, timing) in &observed.timing {
+            let key = (at, 0);
+            match self.timings.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(i) => self.timings[i].1 = timing,
+                Err(i) => self.timings.insert(i, (key, timing)),
+            }
+        }
+        for (at, order) in &observed.baselines {
+            let order = &order[..order.len().min(crate::report::MEMBERS * 2)];
+            if self
+                .baselines
+                .iter()
+                .any(|(a, o, _)| a == at && o[..] == *order)
+            {
+                continue;
+            }
+            let mut i = self.baselines.partition_point(|(a, _, _)| a <= at);
+            if self.baselines.is_full() {
+                if i == 0 {
+                    continue;
+                }
+                self.baselines.remove(0);
+                i -= 1;
+            }
+            let order = Fixed::from_slice(order).unwrap_or_default();
+            let _ = self.baselines.insert(i, (*at, order, false));
+        }
+    }
+
+    /// This voter installed a leader's snapshot through `last`. Every
+    /// entry at or below it is settled: applied in the snapshot's state,
+    /// or overwritten. None stays awaited, listed or unresolved, so none
+    /// degrades a tick from then on; what still applies is the snapshot's
+    /// pending set.
+    pub fn installed(&mut self, last: LogId<NodeId>) {
+        self.known.retain(|k| k.log_id.index > last.index);
+        self.note_commit(last);
     }
 
     /// Folds a report that arrived at `received_at` into what this voter
@@ -2939,6 +2993,75 @@ mod tests {
         c.set_processed(Some(now + 20 * MS), None);
         c.follow(Change::Committed(&e), now + 30 * MS);
         assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    }
+
+    // A restored entry a leader's snapshot covers never commits in this
+    // log: the snapshot replaces it. Without the install it stays awaited
+    // and degrades every later tick.
+    #[test]
+    fn an_installed_snapshot_settles_the_entries_it_covers() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let now = 100 * MS;
+        let covered = stored_entry(id(1, 5), 0, 50 * MS);
+        let above = stored_entry(id(1, 7), 0, 400 * MS);
+        c.follow(Change::Restored(&covered), now);
+        c.follow(Change::Stored(&above), now);
+        assert_ne!(c.unresolved_digest(now, now + 20 * MS), 0);
+        c.follow(Change::Installed(id(1, 6)), now + 10 * MS);
+        assert_eq!(held(&c, id(1, 5)), None);
+        assert_eq!(c.unresolved_digest(now, now + 20 * MS), 0);
+        assert_eq!(held(&c, id(1, 7)), Some(Held::Awaited));
+        assert_eq!(c.last_committed(), Some(id(1, 6)));
+    }
+
+    // A joiner learns the rank order and the timing from the snapshot it
+    // installs; without them it ranks first under every order and keeps
+    // the timing it started with.
+    #[test]
+    fn a_restored_snapshot_gives_the_rank_order_and_the_timing() {
+        let raised = Timing { w: 12 * MS, ..T };
+        let observed = crate::observe::Observed {
+            timing: vec![(50 * MS, raised)],
+            baselines: vec![(40 * MS, vec![3, 1, 2]), (90 * MS, vec![2, 3, 1])],
+            ..Default::default()
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        assert_eq!(c.rank(60 * MS), 0);
+        c.restore(&observed);
+        assert_eq!(
+            [c.rank(30 * MS), c.rank(60 * MS), c.rank(90 * MS)],
+            [0, 1, 2]
+        );
+        assert_eq!([c.timing(40 * MS), c.timing(50 * MS)], [T, raised]);
+    }
+
+    // An order committed above the snapshot reaches the core before the
+    // caller may get to restore. Learned past its deadline, it ranks this
+    // voter last, and a restore that holds the same order keeps that.
+    #[test]
+    fn a_restore_after_a_late_commit_keeps_the_order_late() {
+        use crate::entry::{Body, Entry};
+        const AT: u64 = 90 * MS;
+        let order = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Baseline {
+                order: vec![2, 1, 3],
+                apply_ns: AT,
+            },
+        };
+        let raft = openraft::Entry::<crate::TypeConfig> {
+            log_id: id(1, 7),
+            payload: EntryPayload::Normal(order.encode().unwrap()),
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Committed(&raft), AT);
+        assert_eq!(c.rank(AT), 3, "learned late");
+        c.restore(&crate::observe::Observed {
+            baselines: vec![(40 * MS, vec![1, 2, 3]), (AT, vec![2, 1, 3])],
+            ..Default::default()
+        });
+        assert_eq!([c.rank(40 * MS), c.rank(AT)], [0, 3]);
     }
 
     // An engine that processed no tick yet can still apply an entry at any

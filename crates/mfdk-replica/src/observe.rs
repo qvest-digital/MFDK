@@ -344,6 +344,9 @@ pub struct Observed {
     pub flow: BTreeMap<u16, String>,
     /// The voters whose clock the leader judged off the others'.
     pub clock_out: BTreeSet<NodeId>,
+    /// The engine replicas' rank order from each apply point on, best
+    /// first.
+    pub baselines: Vec<(u64, Vec<NodeId>)>,
 }
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
@@ -364,7 +367,8 @@ fn at<T: Copy>(schedule: &[(u64, T)], t: u64) -> Option<T> {
 }
 
 impl Observed {
-    /// Records `body` if it is an observation or a clock verdict.
+    /// Records `body` if it is an observation, a clock verdict or a rank
+    /// order.
     pub fn apply(&mut self, body: &Body) {
         match body {
             Body::Timing { timing, apply_ns } => keep(&mut self.timing, *apply_ns, *timing),
@@ -389,6 +393,9 @@ impl Observed {
             Body::ClockVerdict { voter, out: false } => {
                 self.clock_out.remove(voter);
             }
+            Body::Baseline { order, apply_ns } => {
+                keep(&mut self.baselines, *apply_ns, order.clone());
+            }
             _ => {}
         }
     }
@@ -408,6 +415,7 @@ impl Observed {
     /// computes no earlier tick.
     pub fn prune(&mut self, through: u64) {
         prune(&mut self.timing, through);
+        prune(&mut self.baselines, through);
         for s in self.live.values_mut() {
             prune(s, through);
         }
