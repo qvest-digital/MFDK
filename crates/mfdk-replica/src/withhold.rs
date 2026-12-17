@@ -36,6 +36,10 @@
 //! ([`Contact::shadow`]), so it commits again only from a unit equal to
 //! the committed one.
 //!
+//! A voter whose own `Departure` committed withholds every tick from its
+//! apply point A on, so it writes until A and its merges read it skipped
+//! from there.
+//!
 //! A tick first looked at past its commit bound is withheld even if it
 //! passed the fence: the bound is what lets the others count on it. A
 //! replica whose clock is not verified withholds every tick it decides
@@ -150,36 +154,38 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         contact.diverge();
     }
     let held = held.is_some();
-    let decision = if contact.named_at(t) || contact.diverged() || shadow || !c.clock_verified {
-        Decision::Withheld
-    } else if !held && now >= bound {
-        // First looked at past its commit bound: too late to commit,
-        // whether or not it passed the fence.
-        Decision::Withheld
-    } else if !held && !contact.passed(t.start, t.end, t.due, now) {
-        return None;
-    } else if !held
-        && digest == 0
-        && c.may_commit_through
-        && contact.withdrawn().is_none_or(|w| w > t.start)
-    {
-        Decision::Committed
-    } else {
-        let evidence = if c.may_commit_through {
-            contact.evidence(t, digest, c.rank, now)
+    let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
+    let decision =
+        if departed || contact.named_at(t) || contact.diverged() || shadow || !c.clock_verified {
+            Decision::Withheld
+        } else if !held && now >= bound {
+            // First looked at past its commit bound: too late to commit,
+            // whether or not it passed the fence.
+            Decision::Withheld
+        } else if !held && !contact.passed(t.start, t.end, t.due, now) {
+            return None;
+        } else if !held
+            && digest == 0
+            && c.may_commit_through
+            && contact.withdrawn().is_none_or(|w| w > t.start)
+        {
+            Decision::Committed
         } else {
-            Evidence::Wait
-        };
-        match evidence {
-            Evidence::Through(silence) => Decision::Through(silence),
-            Evidence::Withhold => Decision::Withheld,
-            Evidence::Wait if now >= hold_end => Decision::Withheld,
-            Evidence::Wait => {
-                contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
-                return None;
+            let evidence = if c.may_commit_through {
+                contact.evidence(t, digest, c.rank, now)
+            } else {
+                Evidence::Wait
+            };
+            match evidence {
+                Evidence::Through(silence) => Decision::Through(silence),
+                Evidence::Withhold => Decision::Withheld,
+                Evidence::Wait if now >= hold_end => Decision::Withheld,
+                Evidence::Wait => {
+                    contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
+                    return None;
+                }
             }
-        }
-    };
+        };
     // Withheld for a cause, the voter withdraws; a tick it would commit
     // but for its key it withholds and stays.
     let decision = match decision {
@@ -1190,5 +1196,30 @@ mod tests {
             ..computed(0)
         };
         assert_eq!(step(&mut cs[0], &next, TICK.due), Some(Decision::Withheld));
+    }
+
+    // A voter whose own Departure committed writes until A: a tick before
+    // A commits, a tick from A is withheld. A Departure not committed yet
+    // changes nothing.
+    #[test]
+    fn a_departing_voter_withholds_from_its_departures_apply_point() {
+        use crate::depart::{Class, Departure};
+        let id = openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 5);
+        let cases = [
+            (TICK.end, true, Decision::Committed),
+            (TICK.start, false, Decision::Committed),
+            (TICK.start, true, Decision::Withheld),
+        ];
+        for (a, committed, decision) in cases {
+            let mut cs = in_contact();
+            let d = Departure {
+                voter: 1,
+                class: Class::Roll,
+                apply_ns: a,
+            };
+            cs[0].note_departure(id, d, committed);
+            let decided = step(&mut cs[0], &computed(0), TICK.due);
+            assert_eq!(decided, Some(decision), "{a} {committed}");
+        }
     }
 }

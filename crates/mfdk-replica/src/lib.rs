@@ -17,6 +17,7 @@ pub mod answer;
 pub mod baseline;
 pub mod contact;
 pub mod decide;
+pub mod depart;
 pub mod entry;
 mod error;
 pub mod exchange;

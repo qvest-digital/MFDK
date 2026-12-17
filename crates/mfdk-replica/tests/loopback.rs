@@ -1542,3 +1542,191 @@ async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
         voter.stop().await;
     }
 }
+
+// The leader departs. It hands leadership over by silence: with its
+// election off and nothing appended, its heartbeats stop once a follower
+// matches its log, and one election makes another voter the leader. That
+// leader stamps the departure, and the departed voter learns its apply
+// point committed. Without the silence nobody campaigns while the leader's
+// heartbeats arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
+    use mfdk_replica::depart::Class;
+    use mfdk_replica::leader::Leader;
+    use mfdk_replica::stamp::Lead;
+    use mfdk_time::{Harness, Rate};
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
+    for x in &v {
+        contacts.of(x.id).follow(&x.store);
+        contacts
+            .of(x.id)
+            .with(|c, now| c.set_processed(Some(now), None));
+    }
+    let term = v[0].raft.metrics().borrow().current_term;
+    contacts
+        .of(1)
+        .with(|c, _| c.depart(Some(Class::Roll), true));
+    contacts.of(1).hand_over();
+    let m = v[1]
+        .raft
+        .wait(WAIT)
+        .metrics(
+            |m| m.current_leader.is_some_and(|l| l != 1),
+            "another leads",
+        )
+        .await
+        .unwrap();
+    assert_eq!(m.current_term, term + 1, "one election");
+    let new = m.current_leader.unwrap();
+    let raft = &v[new as usize - 1].raft;
+    raft.wait(WAIT)
+        .state(ServerState::Leader, "it leads")
+        .await
+        .unwrap();
+
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let mut entries = Vec::new();
+    until("the departure is granted", || {
+        contacts.of(new).with(|c, now| {
+            c.set_processed(Some(now), None);
+            entries = leader.depart(&Harness, c, m.current_term, now);
+        });
+        !entries.is_empty()
+    })
+    .await;
+    let [entry] = &entries[..] else {
+        panic!("{entries:?}");
+    };
+    raft.client_write(entry.encode().unwrap()).await.unwrap();
+    until("1 knows its departure committed", || {
+        contacts.of(1).with(|c, _| c.departure()) == Some((entry.floor_ns, true))
+    })
+    .await;
+    assert_ne!(v[0].raft.metrics().borrow().state, ServerState::Leader);
+}
+
+// Voters 1 and 2 depart, 1 leading, and 3 is the sole successor. 2's
+// election is off, as after it led and handed over in turn. Once 1 is
+// silent, 3 goes away; 1 holds it silent and appends with 2. 3 comes back
+// on an address nobody dials and loses a campaign on its older log, at a
+// newer term. Back on its own address, that term deposes 1, and its log
+// keeps it from winning. 1 has its election back, so a leader emerges and
+// 3 catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_sole_successor_does_not_leave_the_set_without_a_leader() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (mut v, mut contacts) = three_in_contact(&ca, &dirs, true).await;
+    for id in [1, 2] {
+        contacts
+            .of(id)
+            .with(|c, _| c.depart(Some(Class::Roll), true));
+    }
+    v[1].raft.runtime_config().elect(false);
+    contacts.of(1).hand_over();
+    v[0].raft
+        .wait(WAIT)
+        .metrics(
+            |m| m.millis_since_quorum_ack.is_some_and(|ms| ms > 500),
+            "1 is silent",
+        )
+        .await
+        .unwrap();
+
+    let three_ = v.pop().unwrap();
+    let addr = three_.addr.clone();
+    three_.stop().await;
+    for other in [1, 2] {
+        contacts.cut(3, other, true);
+        contacts.cut(other, 3, true);
+    }
+    until("1 holds 3 silent", || {
+        contacts.of(1).with(|c, now| !c.has_successor(now))
+    })
+    .await;
+    let b = v[0].raft.client_write(b"b".to_vec()).await.unwrap().log_id;
+    let term = v[0].raft.metrics().borrow().current_term;
+
+    let away = Voter::start(
+        &ca,
+        3,
+        dirs[2].path(),
+        WIRE,
+        Start::Member,
+        listener().await,
+    )
+    .await;
+    away.raft.trigger().elect().await.unwrap();
+    away.raft
+        .wait(WAIT)
+        .metrics(|m| m.current_term > term, "3 campaigned")
+        .await
+        .unwrap();
+    away.stop().await;
+    let back = Voter::start(
+        &ca,
+        3,
+        dirs[2].path(),
+        WIRE,
+        Start::Member,
+        TcpListener::bind(&addr).await.unwrap(),
+    )
+    .await;
+    v.push(back);
+    contacts.restart(&ca, &v[2]);
+    for other in [1, 2] {
+        contacts.cut(3, other, false);
+        contacts.cut(other, 3, false);
+    }
+    v[0].raft
+        .wait(WAIT)
+        .metrics(|m| m.state != ServerState::Leader, "3 deposes 1")
+        .await
+        .unwrap();
+    v[2].raft
+        .wait(Some(Duration::from_secs(60)))
+        .applied_index_at_least(Some(b.index), "3 caught up")
+        .await
+        .unwrap();
+    assert_eq!(v[2].log.bodies(), [b"a", b"b"]);
+}
+
+// Voter 2 asks to roll, and the gate passes it. Then the links between 1,
+// the leader, and 3 are cut: rolling 2 would leave 1 and 3 without a
+// majority each, so the gate passes nothing until the links heal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_departure_gate_holds_a_roll_while_a_voter_is_out_of_contact() {
+    use mfdk_replica::depart::Class;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (_v, contacts) = three_in_contact(&ca, &dirs, true).await;
+    contacts
+        .of(2)
+        .with(|c, _| c.depart(Some(Class::Roll), true));
+    until("the gate passes the roll", || {
+        contacts.of(1).with(|c, now| c.grant(now, &[])) == [(2, Class::Roll)]
+    })
+    .await;
+    contacts.cut(1, 3, true);
+    contacts.cut(3, 1, true);
+    until("3 is out of contact", || {
+        contacts.of(1).with(|c, now| !c.in_contact(3, now))
+    })
+    .await;
+    for _ in 0..20 {
+        assert_eq!(contacts.of(1).with(|c, now| c.grant(now, &[])), []);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    contacts.cut(1, 3, false);
+    contacts.cut(3, 1, false);
+    until("the gate passes the roll", || {
+        contacts.of(1).with(|c, now| c.grant(now, &[])) == [(2, Class::Roll)]
+    })
+    .await;
+}

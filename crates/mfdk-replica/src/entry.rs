@@ -306,6 +306,9 @@ pub enum Body {
     /// The leader judged `voter`'s clock off the others' (`out`), or back
     /// within g of them. A voter out counts towards no estimate.
     ClockVerdict { voter: NodeId, out: bool },
+    /// A voter departs: it writes until the apply point and withholds
+    /// from there.
+    Departure(crate::depart::Departure),
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -344,6 +347,7 @@ impl Body {
                 .min(),
             Body::Baseline { apply_ns, .. } => Some(*apply_ns),
             Body::UnitVerdict { .. } | Body::ClockVerdict { .. } => None,
+            Body::Departure(d) => Some(d.apply_ns),
             Body::Timing { apply_ns, .. }
             | Body::InputLiveness { apply_ns, .. }
             | Body::InputHistory { apply_ns, .. }
@@ -351,11 +355,14 @@ impl Body {
         }
     }
 
-    /// The earliest apply point, with the timing it changes to for a
-    /// timing entry.
+    /// The earliest apply point of a body that changes what a tick
+    /// computes, with the timing it changes to for a timing entry. A
+    /// departure changes no tick's content, so no tick waits on its
+    /// commit.
     pub fn change_at(&self) -> Option<(u64, Option<crate::contact::Timing>)> {
         let raise = match self {
             Body::Timing { timing, .. } => Some(*timing),
+            Body::Departure(_) => return None,
             _ => None,
         };
         Some((self.apply_min()?, raise))

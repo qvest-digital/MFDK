@@ -1,0 +1,143 @@
+# Departures
+
+A voter that gets SIGTERM leaves its set through a hand-over: it hands
+the leadership over first if it leads and a successor is there, then a
+`Departure` entry names the point A it writes until. The others'
+content continues from A without a splice. `mfdk-replica`'s `depart`
+module holds the classification, the departure's steps and the
+hand-over by silence; the contact core holds the gate.
+
+## The sequence
+
+```mermaid
+stateDiagram-v2
+    [*] --> Classify: SIGTERM
+    Classify --> Leave: stop, all departing
+    Classify --> HandOver: leads, a successor there
+    Classify --> Wait: follows, leads alone, or unknown and no peer produces
+    HandOver --> Wait: another leads, or no successor left
+    Wait --> HandOver: leads, a successor there
+    Wait --> Write: its Departure committed
+    Write --> Leave: A plus the skew budget passed
+    HandOver --> Leave: past the bound
+    Wait --> Leave: past the bound
+    Leave --> [*]: writers released, exit 0
+```
+
+A successor is an engine voter of the newest configuration, not held
+silent, that does not depart (`Contact::successor`). `Drain` returns the
+step for each instant: `HandOver`, `Wait` (unready, client connections
+closed with the retry answer, the departure reported in the contact
+reports), `Write { until: A }`, or `Leave`, naming the step a deadline
+cut short. A voter whose own `Departure` committed withholds every tick
+from A, or from when it learnt of the commit if that was later, for the
+skew budget, so the merge reads it as skipped from there.
+
+## Classes
+
+The API read that classifies a departure has 500 ms
+(`CLASSIFY_BUDGET`). All departing, from the contact reports, overrides
+any answer but a stop or a roll; without an answer by then the class is
+all departing or `Unknown`.
+
+| class | from | gate | hands over | asks for a `Departure` |
+|---|---|---|---|---|
+| stop | `spec.replicas` 0, StatefulSet or booking deleting | no | no | no |
+| roll | revision not the StatefulSet's update revision | yes | yes | yes |
+| all departing | every other engine voter reports departing, outside a roll | no | no | no |
+| scale-in | ordinal at or above `spec.replicas` | no | yes | yes, then the voter is removed |
+| eviction | any other API answer: eviction, drain, node shutdown | no | yes | yes |
+| unknown | no API answer within the budget | yes | if another engine produces | yes |
+
+A witness classifies against its own StatefulSet of one replica or
+none, so it never scales in. A committed scale-in `Departure` puts its
+voter in `Contact::leaving`, which the leader passes to
+`membership::next` to remove voters in pairs.
+
+## The gate
+
+A departing voter reports `departing` with its class and whether it
+waits at the gate, in the direct part of its report. The leader stamps a
+`Departure` at its floor, the earliest apply point the set can make, for
+each request `Contact::grant` passes:
+
+```text
+ungated request ----------------------------------------> Departure
+gated request --(every voter of the newest configuration
+                 in contact, none outstanding)----------> one Departure:
+                                                          witness first,
+                                                          then lowest id
+the leader's own, while another voter asks -------------> waits
+```
+
+A gated `Departure` is outstanding while the configuration still names
+its voter and the leader's log holds it, the leader stamped it in this
+term, or the voter reports it committed. A rolled voter leaves the
+configuration only once its replacement is swapped in, so the next roll
+waits for the replacement. Phase 1 of a Parallel StatefulSet roll
+deletes every old-revision pod that is not available; the gate keeps
+those deletes from taking two voters at once. When every voter rolls,
+the leader has no successor: it leads on, passes the others' rolls first
+and keeps the log going for their replacements, and the first
+replacement to join takes the leadership over.
+
+| bound | value | applies to |
+|---|---|---|
+| `T_GATE` | 120 s | a gated wait |
+| grace less `T_DRAIN` and 10 s | 660 s at a 690 s grace | a roll at 2 + W: the witness's gated wait, and an engine's whose wait finds the witness out of contact at `T_gate` |
+| `T_DRAIN` | 20 s | everything after the gate, or after SIGTERM without one |
+
+Past its gate bound a voter reports its departure ungated, which the
+leader stamps at once, and `Drain::timed_out` reports
+`departure_gate_timeout`.
+
+## The hand-over by silence
+
+openraft 0.9.26 has no leader transfer. While a successor is there a
+departing leader appends nothing, and once a successor in contact
+matches its last log index, it turns its heartbeats and its own
+election off. An engine whose log is as new as the leader's can then
+win the election; at 2 + W the witness may win first and hand over
+again. A witness that leads hands over the same way once a successor
+caught up. Without a successor a departing leader leads on, appending
+and stamping, and its quorum gate keeps running.
+
+```mermaid
+sequenceDiagram
+    participant L as departing leader
+    participant E as engine voter
+    L->>L: Exchange::hand_over: nothing appended
+    L->>E: entries up to its last index
+    E-->>L: matched at its last index
+    L->>L: heartbeats and election off (Silence)
+    Note over E: election timeout, 300 to 600 ms
+    E->>L: vote request of a new term
+    E->>E: leads; grants and stamps L's Departure
+```
+
+`Silence` runs on the contact thread beside the quorum gate, which
+leaves the heartbeats to it while a hand-over runs. Its heartbeats come
+back on once another voter leads, or once no successor is left, one held
+silent counting as gone, until one catches up again.
+
+A departing leader with no successor left also turns its election back
+on. A successor that lost a campaign while the leader was silent holds
+a newer term. Once the leader holds it silent, the leader appends
+again, and the successor may miss those entries. Back in contact, it
+deposes the leader and cannot win on its older log. The deposed leader
+campaigns again, so a voter with the newest log wins, and it hands over
+once the successor caught up.
+
+```text
+leads, a successor caught up --> silent: heartbeats and election off
+silent, another leads        --> heartbeats on, election stays off
+leads, no successor left     --> heartbeats on, election on
+```
+
+## Left to the runtime
+
+The runtime reads the API within `CLASSIFY_BUDGET`, drives `Drain` from
+SIGTERM on, calls `Exchange::hand_over` on each `HandOver`, turns
+`/readyz` false and closes client connections at `Wait`, and at `Leave`
+releases its writers, flushes telemetry and exits 0 with a termination
+message naming any unfinished step.
