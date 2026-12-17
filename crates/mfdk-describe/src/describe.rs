@@ -69,6 +69,64 @@ pub(crate) fn name(at: &str, name: &str) -> Result<(), DescribeError> {
     Ok(())
 }
 
+/// Refuses a family's name pattern at `at` unless it compiles, with
+/// Unicode classes off, every match of it starts at `^` and ends at `$`,
+/// and it holds no nested class and no class set operation (`&&`, `--`,
+/// `~~`). RE2 has neither and reads their characters as members of the
+/// class, so such a pattern would name other members in RE2.
+fn pattern(at: &str, pattern: &str) -> Result<(), DescribeError> {
+    use regex_syntax::ast::{self, Visitor};
+    use regex_syntax::hir::Look;
+    struct Re2Classes;
+    impl Visitor for Re2Classes {
+        type Output = ();
+        type Err = &'static str;
+        fn finish(self) -> Result<(), Self::Err> {
+            Ok(())
+        }
+        fn visit_class_set_item_pre(&mut self, item: &ast::ClassSetItem) -> Result<(), Self::Err> {
+            match item {
+                ast::ClassSetItem::Bracketed(_) => Err("a nested class"),
+                _ => Ok(()),
+            }
+        }
+        fn visit_class_set_binary_op_pre(
+            &mut self,
+            _: &ast::ClassSetBinaryOp,
+        ) -> Result<(), Self::Err> {
+            Err("a class set operation")
+        }
+    }
+    let compile = |e: &dyn fmt::Display| {
+        DescribeError::new(at, format!("a name pattern that does not compile: {e}"))
+    };
+    let tree = ast::parse::Parser::new()
+        .parse(pattern)
+        .map_err(|e| compile(&e))?;
+    ast::visit(&tree, Re2Classes).map_err(|what| {
+        DescribeError::new(
+            at,
+            format!("a name pattern holds {what}, which RE2 reads as literal characters"),
+        )
+    })?;
+    let hir = regex_syntax::ParserBuilder::new()
+        .unicode(false)
+        .utf8(false)
+        .build()
+        .parse(pattern)
+        .map_err(|e| compile(&e))?;
+    let props = hir.properties();
+    if !props.look_set_prefix().contains(Look::Start)
+        || !props.look_set_suffix().contains(Look::End)
+    {
+        return Err(DescribeError::new(
+            at,
+            "a name pattern is anchored at both ends, ^ to $, on every branch",
+        ));
+    }
+    Ok(())
+}
+
 /// The index and the name of the first name that repeats an earlier one.
 fn repeated<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<(usize, &'a str)> {
     let mut seen = std::collections::BTreeSet::new();
@@ -917,7 +975,7 @@ impl InputDecl {
             },
         });
         if let Some(pattern) = self.pattern {
-            name(&format!("{at}/namePattern"), pattern)?;
+            self::pattern(&format!("{at}/namePattern"), pattern)?;
             input["namePattern"] = pattern.into();
             let card = self.card.clone().unwrap_or(Card::range(1, 1));
             let (_, max) = card.max.bounds(params, &format!("{at}/cardinality/max"))?;
@@ -1236,7 +1294,7 @@ impl OutputDecl {
             "format": format,
         });
         if let Some(pattern) = self.pattern {
-            name(&format!("{at}/namePattern"), pattern)?;
+            self::pattern(&format!("{at}/namePattern"), pattern)?;
             output["namePattern"] = pattern.into();
         }
         if let Some(identity) = self.identity {
@@ -2858,5 +2916,30 @@ mod tests {
             d.state_entry().unwrap_err().at,
             "/components/0/state/maxBytes"
         );
+    }
+
+    #[test]
+    fn a_name_pattern_is_anchored_on_every_branch_and_compiles() {
+        for ok in [
+            "^mic-[0-9]{2}$",
+            "^(?:mic|line)-[0-9]+$",
+            "^(a|b)$",
+            "^[[:alpha:]_-]+$",
+        ] {
+            pattern("/p", ok).unwrap();
+        }
+        for (bad, reason) in [
+            ("mic-[0-9]+", "anchored"),
+            ("^mic-[0-9]+", "anchored"),
+            ("^a|b$", "anchored"),
+            ("^(a$", "compile"),
+            ("^[a-z&&[^x]]$", "class set operation"),
+            ("^[a-z--x]$", "class set operation"),
+            ("^[a-z~~x]$", "class set operation"),
+            ("^[a[0-9]]$", "nested class"),
+        ] {
+            let e = pattern("/p", bad).unwrap_err();
+            assert!(e.reason.contains(reason), "{bad}: {e}");
+        }
     }
 }
