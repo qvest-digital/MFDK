@@ -1,0 +1,17 @@
+{
+  "jsonSchema": {
+    "items": {
+      "maxLength": 8,
+      "type": "string"
+    },
+    "type": "array",
+    "uniqueItems": true
+  },
+  "vocabulary": {
+    "set": {
+      "string": {
+        "maxLen": 8
+      }
+    }
+  }
+}

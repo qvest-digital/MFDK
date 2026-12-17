@@ -1,0 +1,19 @@
+{
+  "jsonSchema": {
+    "enum": [
+      "progressive",
+      "tff",
+      "bff"
+    ],
+    "type": "string"
+  },
+  "vocabulary": {
+    "enum": {
+      "values": [
+        "progressive",
+        "tff",
+        "bff"
+      ]
+    }
+  }
+}

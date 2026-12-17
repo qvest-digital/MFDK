@@ -1,0 +1,10 @@
+{
+  "jsonSchema": {
+    "maximum": 127,
+    "minimum": -128,
+    "type": "integer"
+  },
+  "vocabulary": {
+    "i8": {}
+  }
+}

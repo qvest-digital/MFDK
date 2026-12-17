@@ -1,0 +1,19 @@
+{
+  "jsonSchema": {
+    "anyOf": [
+      {
+        "maximum": 255,
+        "minimum": 0,
+        "type": "integer"
+      },
+      {
+        "type": "null"
+      }
+    ]
+  },
+  "vocabulary": {
+    "option": {
+      "u8": {}
+    }
+  }
+}

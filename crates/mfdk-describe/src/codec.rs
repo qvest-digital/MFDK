@@ -1,0 +1,537 @@
+//! The canonical encoding of a value of the vocabulary: state, command
+//! arguments and parameters.
+//!
+//! A value has one encoding. It is the RFC 8785 canonical JSON of the value
+//! with members sorted, every struct field equal to its default left out
+//! and set items in ascending order. A state written before a defaulted
+//! field existed therefore encodes, and decodes, like a state that holds
+//! the field's default.
+//!
+//! [`encode`] takes a value in any member and item order, with defaulted
+//! fields present or absent. [`decode`] takes only canonical bytes and
+//! returns the value with every field present.
+//!
+//! ```
+//! use mfdk_describe::codec;
+//! use mfdk_describe::vocab::{Field, IntKind, Type};
+//! use serde_json::json;
+//!
+//! let state = Type::Struct {
+//!     fields: vec![
+//!         Field::new("gain", Type::int(IntKind::I32)).with_default(json!(0)),
+//!         Field::new("mute", Type::Bool).with_default(json!(false)),
+//!     ],
+//! };
+//! let bytes = codec::encode(&state, &json!({"mute": true, "gain": 0})).unwrap();
+//! assert_eq!(bytes, br#"{"mute":true}"#);
+//! assert_eq!(codec::decode(&state, &bytes).unwrap(), json!({"gain": 0, "mute": true}));
+//! ```
+
+use crate::jcs;
+use crate::vocab::{MAX_SAFE_INTEGER, Type};
+use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::fmt;
+
+/// The bound on a state's canonical encoding that applies when a function
+/// declares none: 1 MiB.
+pub const DEFAULT_MAX_STATE_BYTES: usize = 1 << 20;
+
+/// A value that is not a value of its type, or bytes that are not its
+/// canonical encoding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Error {
+    /// Where in the value, as a JSON Pointer (RFC 6901).
+    pub at: String,
+    pub kind: ErrorKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ErrorKind {
+    /// Bytes that are not JSON.
+    Syntax(String),
+    /// A JSON value of another JSON type than the one named.
+    Expected(&'static str),
+    /// An integer outside the type's range.
+    OutOfRange,
+    /// A string or list longer than the type's `max_len`.
+    TooLong,
+    /// A string that is not one of the enum's values.
+    UnknownValue,
+    /// A string that is not a lowercase hyphenated UUID.
+    MalformedId,
+    /// A member that the struct does not declare.
+    UnknownField,
+    /// A field without a default that the value lacks.
+    MissingField,
+    /// A set item given twice.
+    Repeated,
+    /// Bytes of a value that differ from its canonical encoding.
+    NonCanonical,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            ErrorKind::Syntax(e) => write!(f, "not JSON: {e}")?,
+            ErrorKind::Expected(json_type) => write!(f, "expected {json_type}")?,
+            ErrorKind::OutOfRange => f.write_str("integer out of range")?,
+            ErrorKind::TooLong => f.write_str("longer than max_len")?,
+            ErrorKind::UnknownValue => f.write_str("not a value of the enum")?,
+            ErrorKind::MalformedId => f.write_str("not a lowercase hyphenated UUID")?,
+            ErrorKind::UnknownField => f.write_str("unknown field")?,
+            ErrorKind::MissingField => f.write_str("missing field without a default")?,
+            ErrorKind::Repeated => f.write_str("set item repeated")?,
+            ErrorKind::NonCanonical => f.write_str("not the canonical encoding")?,
+        }
+        write!(f, " at `{}`", self.at)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The canonical encoding of `value` as a value of `ty`.
+pub fn encode(ty: &Type, value: &Value) -> Result<Vec<u8>, Error> {
+    let (_, canonical) = normalize(ty, value)?;
+    Ok(jcs::to_vec(&canonical).expect("the vocabulary holds only exact integers"))
+}
+
+/// The value whose canonical encoding as a value of `ty` is `bytes`, with
+/// every field present.
+pub fn decode(ty: &Type, bytes: &[u8]) -> Result<Value, Error> {
+    let parsed: Value =
+        serde_json::from_slice(bytes).map_err(|e| Error::here(ErrorKind::Syntax(e.to_string())))?;
+    let (full, canonical) = normalize(ty, &parsed)?;
+    if jcs::to_vec(&canonical).expect("the vocabulary holds only exact integers") != bytes {
+        return Err(Error::here(ErrorKind::NonCanonical));
+    }
+    Ok(full)
+}
+
+/// `value` with every field present and set items in order.
+pub(crate) fn complete(ty: &Type, value: &Value) -> Result<Value, Error> {
+    normalize(ty, value).map(|(full, _)| full)
+}
+
+/// The value with every field present, and the value as it is encoded.
+fn normalize(ty: &Type, value: &Value) -> Result<(Value, Value), Error> {
+    let scalar = |v: Value| Ok((v.clone(), v));
+    match ty {
+        Type::Int { .. } | Type::Idx => {
+            let bounds = ty.int_bounds().expect("an integer type");
+            scalar(integer(value, *bounds.start(), *bounds.end())?.into())
+        }
+        Type::Bool => match value {
+            Value::Bool(b) => scalar((*b).into()),
+            _ => Err(Error::here(ErrorKind::Expected("boolean"))),
+        },
+        Type::Rational => {
+            let members = expect_object(value)?;
+            if let Some(name) = members
+                .keys()
+                .find(|k| *k != "numerator" && *k != "denominator")
+            {
+                return Err(Error::here(ErrorKind::UnknownField).within(name));
+            }
+            let part = |name: &str, min: i64| {
+                let v = members
+                    .get(name)
+                    .ok_or_else(|| Error::here(ErrorKind::MissingField).within(name))?;
+                integer(v, min, MAX_SAFE_INTEGER).map_err(|e| e.within(name))
+            };
+            let numerator = part("numerator", -MAX_SAFE_INTEGER)?;
+            let denominator = part("denominator", 1)?;
+            scalar(serde_json::json!({"numerator": numerator, "denominator": denominator}))
+        }
+        Type::String { max_len } => {
+            let s = expect_string(value)?;
+            if s.chars().count() > *max_len as usize {
+                return Err(Error::here(ErrorKind::TooLong));
+            }
+            scalar(value.clone())
+        }
+        Type::FlowId | Type::SourceId => {
+            if !is_uuid(expect_string(value)?) {
+                return Err(Error::here(ErrorKind::MalformedId));
+            }
+            scalar(value.clone())
+        }
+        Type::Enum { values } => {
+            let s = expect_string(value)?;
+            if !values.iter().any(|v| v == s) {
+                return Err(Error::here(ErrorKind::UnknownValue));
+            }
+            scalar(value.clone())
+        }
+        Type::List { item, max_len } => {
+            let items = expect_array(value)?;
+            if items.len() > *max_len as usize {
+                return Err(Error::here(ErrorKind::TooLong));
+            }
+            let (full, canonical) = items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| normalize(item, v).map_err(|e| e.within(&i.to_string())))
+                .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
+            Ok((Value::Array(full), Value::Array(canonical)))
+        }
+        Type::Set { item } => {
+            let mut items = expect_array(value)?
+                .iter()
+                .enumerate()
+                .map(|(i, v)| complete(item, v).map_err(|e| e.within(&i.to_string())))
+                .collect::<Result<Vec<_>, _>>()?;
+            items.sort_by(set_order);
+            if items.windows(2).any(|w| w[0] == w[1]) {
+                return Err(Error::here(ErrorKind::Repeated));
+            }
+            scalar(Value::Array(items))
+        }
+        Type::Map {
+            key,
+            value: value_ty,
+        } => {
+            let mut full = Map::new();
+            let mut canonical = Map::new();
+            for (name, v) in expect_object(value)? {
+                complete(key, &Value::String(name.clone())).map_err(|e| e.within(name))?;
+                let (f, c) = normalize(value_ty, v).map_err(|e| e.within(name))?;
+                full.insert(name.clone(), f);
+                canonical.insert(name.clone(), c);
+            }
+            Ok((Value::Object(full), Value::Object(canonical)))
+        }
+        Type::Option { item } => match value {
+            Value::Null => scalar(Value::Null),
+            v => normalize(item, v),
+        },
+        Type::Struct { fields } => {
+            let members = expect_object(value)?;
+            if let Some(name) = members
+                .keys()
+                .find(|k| !fields.iter().any(|f| &f.name == *k))
+            {
+                return Err(Error::here(ErrorKind::UnknownField).within(name));
+            }
+            let mut full = Map::new();
+            let mut canonical = Map::new();
+            for field in fields {
+                let default = match &field.default {
+                    Some(d) => Some(complete(&field.ty, d).map_err(|e| e.within(&field.name))?),
+                    None => None,
+                };
+                let (f, c) = match (members.get(&field.name), &default) {
+                    (Some(v), _) => normalize(&field.ty, v).map_err(|e| e.within(&field.name))?,
+                    (None, Some(d)) => (d.clone(), Value::Null),
+                    (None, None) => {
+                        return Err(Error::here(ErrorKind::MissingField).within(&field.name));
+                    }
+                };
+                if default.as_ref() != Some(&f) {
+                    canonical.insert(field.name.clone(), c);
+                }
+                full.insert(field.name.clone(), f);
+            }
+            Ok((Value::Object(full), Value::Object(canonical)))
+        }
+    }
+}
+
+/// Integers ascending, strings by UTF-16 code units as RFC 8785 orders
+/// member names.
+fn set_order(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_i64().cmp(&y.as_i64()),
+        (Value::String(x), Value::String(y)) => x.encode_utf16().cmp(y.encode_utf16()),
+        _ => unreachable!("set items are integers or strings"),
+    }
+}
+
+fn integer(value: &Value, min: i64, max: i64) -> Result<i64, Error> {
+    let Value::Number(n) = value else {
+        return Err(Error::here(ErrorKind::Expected("integer")));
+    };
+    match (n.as_i64(), n.as_u64()) {
+        (Some(i), _) if (min..=max).contains(&i) => Ok(i),
+        (Some(_), _) | (None, Some(_)) => Err(Error::here(ErrorKind::OutOfRange)),
+        (None, None) => Err(Error::here(ErrorKind::Expected("integer"))),
+    }
+}
+
+fn expect_string(value: &Value) -> Result<&str, Error> {
+    value
+        .as_str()
+        .ok_or_else(|| Error::here(ErrorKind::Expected("string")))
+}
+
+fn expect_array(value: &Value) -> Result<&Vec<Value>, Error> {
+    value
+        .as_array()
+        .ok_or_else(|| Error::here(ErrorKind::Expected("array")))
+}
+
+fn expect_object(value: &Value) -> Result<&Map<String, Value>, Error> {
+    value
+        .as_object()
+        .ok_or_else(|| Error::here(ErrorKind::Expected("object")))
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+/// A JSON Pointer reference token (RFC 6901): `~` as `~0`, `/` as `~1`.
+pub(crate) fn escape_pointer(segment: &str) -> Cow<'_, str> {
+    if segment.contains(['~', '/']) {
+        Cow::Owned(segment.replace('~', "~0").replace('/', "~1"))
+    } else {
+        Cow::Borrowed(segment)
+    }
+}
+
+impl Error {
+    fn here(kind: ErrorKind) -> Self {
+        Error {
+            at: String::new(),
+            kind,
+        }
+    }
+
+    fn within(mut self, segment: &str) -> Self {
+        self.at = format!("/{}{}", escape_pointer(segment), self.at);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vocab::{Field, IntKind};
+    use serde_json::json;
+
+    fn err(ty: &Type, value: Value) -> Error {
+        encode(ty, &value).unwrap_err()
+    }
+
+    fn list_of(item: Type) -> Type {
+        Type::List {
+            item: Box::new(item),
+            max_len: 4,
+        }
+    }
+
+    #[test]
+    fn integers_hold_their_range_and_refuse_floats() {
+        let ty = Type::int_in(IntKind::U16, 1..=64);
+        assert_eq!(encode(&ty, &json!(64)).unwrap(), b"64");
+        assert_eq!(err(&ty, json!(0)).kind, ErrorKind::OutOfRange);
+        assert_eq!(err(&ty, json!(65)).kind, ErrorKind::OutOfRange);
+        assert_eq!(err(&ty, json!(1.0)).kind, ErrorKind::Expected("integer"));
+        assert_eq!(err(&ty, json!("1")).kind, ErrorKind::Expected("integer"));
+    }
+
+    #[test]
+    fn sixty_four_bit_integers_stop_at_the_largest_safe_integer() {
+        let max = MAX_SAFE_INTEGER;
+        for ty in [Type::int(IntKind::U64), Type::Idx] {
+            assert_eq!(encode(&ty, &json!(max)).unwrap(), b"9007199254740991");
+            assert_eq!(err(&ty, json!(max + 1)).kind, ErrorKind::OutOfRange);
+            assert_eq!(err(&ty, json!(u64::MAX)).kind, ErrorKind::OutOfRange);
+            assert_eq!(err(&ty, json!(-1)).kind, ErrorKind::OutOfRange);
+        }
+        let ty = Type::int(IntKind::I64);
+        assert_eq!(encode(&ty, &json!(-max)).unwrap(), b"-9007199254740991");
+        assert_eq!(err(&ty, json!(-max - 1)).kind, ErrorKind::OutOfRange);
+        assert_eq!(err(&ty, json!(i64::MIN)).kind, ErrorKind::OutOfRange);
+    }
+
+    #[test]
+    fn rationals_keep_their_terms_and_need_a_positive_denominator() {
+        let half = json!({"numerator": 2, "denominator": 4});
+        assert_eq!(
+            encode(&Type::Rational, &half).unwrap(),
+            br#"{"denominator":4,"numerator":2}"#
+        );
+        let zero = json!({"numerator": 1, "denominator": 0});
+        let e = err(&Type::Rational, zero);
+        assert_eq!(
+            (e.kind, e.at.as_str()),
+            (ErrorKind::OutOfRange, "/denominator")
+        );
+        let missing = err(&Type::Rational, json!({"numerator": 1}));
+        assert_eq!(missing.kind, ErrorKind::MissingField);
+        let extra = json!({"numerator": 1, "denominator": 1, "d": 1});
+        assert_eq!(err(&Type::Rational, extra).kind, ErrorKind::UnknownField);
+    }
+
+    #[test]
+    fn strings_count_code_points() {
+        let ty = Type::String { max_len: 2 };
+        assert!(encode(&ty, &json!("\u{e9}\u{1f600}")).is_ok());
+        assert_eq!(err(&ty, json!("abc")).kind, ErrorKind::TooLong);
+    }
+
+    #[test]
+    fn ids_are_lowercase_hyphenated_uuids() {
+        let id = "01234567-89ab-4cde-8f01-23456789abcd";
+        assert!(encode(&Type::FlowId, &json!(id)).is_ok());
+        let upper = id.to_uppercase();
+        assert_eq!(
+            err(&Type::SourceId, json!(upper)).kind,
+            ErrorKind::MalformedId
+        );
+        let bare = id.replace('-', "");
+        assert_eq!(err(&Type::FlowId, json!(bare)).kind, ErrorKind::MalformedId);
+    }
+
+    #[test]
+    fn enums_take_only_their_values() {
+        let ty = Type::Enum {
+            values: vec!["tff".into(), "bff".into()],
+        };
+        assert_eq!(encode(&ty, &json!("bff")).unwrap(), br#""bff""#);
+        assert_eq!(err(&ty, json!("progressive")).kind, ErrorKind::UnknownValue);
+    }
+
+    #[test]
+    fn lists_keep_order_and_bound_their_length() {
+        let ty = list_of(Type::int(IntKind::U8));
+        assert_eq!(encode(&ty, &json!([3, 1, 2])).unwrap(), b"[3,1,2]");
+        let e = err(&ty, json!([1, 2, 3, 4, 5]));
+        assert_eq!(e.kind, ErrorKind::TooLong);
+        let e = err(&ty, json!([1, 256]));
+        assert_eq!((e.kind, e.at.as_str()), (ErrorKind::OutOfRange, "/1"));
+    }
+
+    #[test]
+    fn sets_sort_and_refuse_repeats() {
+        let ints = Type::Set {
+            item: Box::new(Type::int(IntKind::I32)),
+        };
+        assert_eq!(encode(&ints, &json!([10, -1, 2])).unwrap(), b"[-1,2,10]");
+        assert_eq!(err(&ints, json!([1, 1])).kind, ErrorKind::Repeated);
+        let names = Type::Set {
+            item: Box::new(Type::String { max_len: 4 }),
+        };
+        // U+10000 sorts before U+E000 in UTF-16 code units.
+        let bytes = encode(&names, &json!(["\u{e000}", "\u{10000}", "b"])).unwrap();
+        assert_eq!(bytes, "[\"b\",\"\u{10000}\",\"\u{e000}\"]".as_bytes());
+    }
+
+    #[test]
+    fn maps_check_their_keys() {
+        let ty = Type::Map {
+            key: Box::new(Type::FlowId),
+            value: Box::new(Type::Bool),
+        };
+        let e = err(&ty, json!({"not-an-id": true}));
+        assert_eq!(
+            (e.kind, e.at.as_str()),
+            (ErrorKind::MalformedId, "/not-an-id")
+        );
+    }
+
+    #[test]
+    fn an_option_with_a_present_default_encodes_none_as_null() {
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new(
+                    "limit",
+                    Type::Option {
+                        item: Box::new(Type::int(IntKind::U8)),
+                    },
+                )
+                .with_default(json!(3)),
+            ],
+        };
+        assert_eq!(encode(&ty, &json!({"limit": 3})).unwrap(), b"{}");
+        assert_eq!(
+            encode(&ty, &json!({"limit": null})).unwrap(),
+            br#"{"limit":null}"#
+        );
+        assert_eq!(decode(&ty, b"{}").unwrap(), json!({"limit": 3}));
+        assert_eq!(
+            decode(&ty, br#"{"limit":null}"#).unwrap(),
+            json!({"limit": null})
+        );
+    }
+
+    #[test]
+    fn structs_omit_defaults_at_every_depth_and_refuse_unknown_fields() {
+        let ramp = Type::Struct {
+            fields: vec![
+                Field::new("to", Type::int(IntKind::I32)).with_default(json!(0)),
+                Field::new("len", Type::int(IntKind::U32)).with_default(json!(0)),
+            ],
+        };
+        let state = Type::Struct {
+            fields: vec![
+                Field::new("gain", list_of(ramp.clone())).with_default(json!([])),
+                Field::new("ramp", ramp).with_default(json!({})),
+            ],
+        };
+        let value = json!({"gain": [{"to": 0, "len": 0}, {"to": 5, "len": 0}], "ramp": {"len": 0}});
+        assert_eq!(
+            encode(&state, &value).unwrap(),
+            br#"{"gain":[{},{"to":5}]}"#
+        );
+        let e = err(&state, json!({"ramp": {"from": 1}}));
+        assert_eq!(
+            (e.kind, e.at.as_str()),
+            (ErrorKind::UnknownField, "/ramp/from")
+        );
+    }
+
+    #[test]
+    fn a_field_without_a_default_is_required() {
+        let ty = Type::Struct {
+            fields: vec![Field::new("ch", Type::int(IntKind::U16))],
+        };
+        assert_eq!(err(&ty, json!({})).kind, ErrorKind::MissingField);
+        assert_eq!(encode(&ty, &json!({"ch": 0})).unwrap(), br#"{"ch":0}"#);
+    }
+
+    #[test]
+    fn decode_refuses_every_encoding_but_the_canonical_one() {
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new("a", Type::int(IntKind::U8)).with_default(json!(0)),
+                Field::new("b", Type::Bool).with_default(json!(false)),
+            ],
+        };
+        assert_eq!(
+            decode(&ty, br#"{"a":1,"b":true}"#).unwrap(),
+            json!({"a": 1, "b": true})
+        );
+        for bytes in [
+            &br#"{"b":true,"a":1}"#[..],
+            br#"{"a":1, "b":true}"#,
+            br#"{"a":1,"b":true} "#,
+            br#"{"a":0,"b":true}"#,
+            br#"{"a":2,"a":1,"b":true}"#,
+        ] {
+            assert_eq!(
+                decode(&ty, bytes).unwrap_err().kind,
+                ErrorKind::NonCanonical
+            );
+        }
+        assert!(matches!(
+            decode(&ty, b"{").unwrap_err().kind,
+            ErrorKind::Syntax(_)
+        ));
+    }
+
+    #[test]
+    fn pointers_escape_tilde_and_slash() {
+        let ty = Type::Map {
+            key: Box::new(Type::String { max_len: 8 }),
+            value: Box::new(Type::Bool),
+        };
+        assert_eq!(err(&ty, json!({"a/b~c": 1})).at, "/a~1b~0c");
+    }
+}

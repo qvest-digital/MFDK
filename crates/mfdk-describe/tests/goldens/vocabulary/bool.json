@@ -1,0 +1,8 @@
+{
+  "jsonSchema": {
+    "type": "boolean"
+  },
+  "vocabulary": {
+    "bool": {}
+  }
+}

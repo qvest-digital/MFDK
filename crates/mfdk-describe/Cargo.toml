@@ -1,0 +1,16 @@
+[package]
+name = "mfdk-describe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ryu-js = "1"
+serde_json = "1"
+
+[dev-dependencies]
+jsonschema = { version = "0.66", default-features = false }
+proptest = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
