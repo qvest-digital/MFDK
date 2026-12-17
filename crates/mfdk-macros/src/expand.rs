@@ -182,8 +182,9 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
         entries.push(field(f, Some(default))?);
         let (vis, ty) = (&data_vis(input, f), f.ty);
         let constant = format_ident!("{}", wire.to_uppercase(), span = f.ident.span());
+        let doc = format!("The parameter `{wire}`.");
         consts.push(quote! {
-            #[doc = concat!("The parameter `", #wire, "`.")]
+            #[doc = #doc]
             #vis const #constant: #k::declare::Param<#ty> = #k::declare::Param::new(#wire);
         });
     }
@@ -262,21 +263,58 @@ fn state_struct(name: &Ident, fields: &Fields) -> Result<TokenStream> {
         "a state struct",
     )?;
     let mut entries = Vec::new();
-    let mut needs_default = None;
+    let mut inits = Vec::new();
     for f in &fields {
-        let default = declared_default(f).unwrap_or_else(|| {
-            needs_default.get_or_insert(f.ident.span());
-            let ident = f.ident;
-            quote!(#k::declare::AsValue::to_value(&defaults.#ident))
-        });
+        let (ident, ty) = (f.ident, f.ty);
+        if f.attrs.default.is_none()
+            && let Some((lo, hi)) = f.attrs.range
+            && attrs::option_inner(ty).is_none()
+        {
+            match attrs::primitive_bounds(ty) {
+                Some(_) if (lo..=hi).contains(&0) => {}
+                Some(_) => {
+                    return Err(Error::new(
+                        ident.span(),
+                        "the field's default, 0, lies outside `range`; give it `#[mfdk(default = ..)]`",
+                    ));
+                }
+                None => {
+                    return Err(Error::new(
+                        ty.span(),
+                        "with `range`, a type not written as an integer or an `Option` needs `#[mfdk(default = ..)]`",
+                    ));
+                }
+            }
+        }
+        let expect = format!(
+            "the default of `{}` is a value of its type",
+            attrs::wire(ident)
+        );
+        let init = match &f.attrs.default {
+            Some(expr) => quote_spanned! {expr.span()=>
+                <#ty as #k::declare::AsValue>::from_value(
+                    &#k::declare::default_value::<#ty, _>(#expr),
+                )
+                .expect(#expect)
+            },
+            None => quote_spanned!(ty.span()=> <#ty as #k::declare::FieldDefault>::field_default()),
+        };
+        inits.push(quote!(#ident: #init));
+        let default = quote!(#k::declare::AsValue::to_value(&defaults.#ident));
         entries.push(field(f, Some(default))?);
     }
-    let defaults = needs_default.map(|span| {
-        quote_spanned!(span=> let defaults = <#name as #k::declare::StateDefault>::state_default();)
-    });
+    let defaults = (!fields.is_empty())
+        .then(|| quote!(let defaults = <Self as ::core::default::Default>::default();));
     let values = struct_values(name, &fields);
     Ok(quote! {
         #values
+
+        #[automatically_derived]
+        impl ::core::default::Default for #name {
+            fn default() -> Self {
+                Self { #(#inits,)* }
+            }
+        }
 
         #[automatically_derived]
         impl #k::declare::Vocabulary for #name {
@@ -518,6 +556,12 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
             "Commands derives on an enum, one variant per command",
         ));
     };
+    if data.variants.is_empty() {
+        return Err(Error::new(
+            input.ident.span(),
+            "Commands derives on an enum with a variant",
+        ));
+    }
     let (k, name) = (krate(), &input.ident);
     let mut declarations = Vec::new();
     let mut names: Vec<(String, Span)> = Vec::new();

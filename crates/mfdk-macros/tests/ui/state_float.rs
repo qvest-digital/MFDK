@@ -1,4 +1,4 @@
-#[derive(mfdk::State, Default)]
+#[derive(mfdk::State)]
 pub struct S {
     pub level: f32,
 }

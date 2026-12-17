@@ -760,18 +760,19 @@ pub fn default_value<T, L: DefaultValue<T>>(literal: L) -> Value {
     literal.default_value()
 }
 
-/// A state type's default, for the fields without `#[mfdk(default = ..)]`.
+/// The default of a state field without `#[mfdk(default = ..)]`.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
-    message = "a field of `{Self}` has no default",
+    message = "the state field type `{Self}` has no default",
+    label = "no default",
     note = "give the field `#[mfdk(default = ..)]`, or implement `Default` for `{Self}`"
 )]
-pub trait StateDefault: Sized {
-    fn state_default() -> Self;
+pub trait FieldDefault: Sized {
+    fn field_default() -> Self;
 }
 
-impl<T: Default> StateDefault for T {
-    fn state_default() -> Self {
+impl<T: Default> FieldDefault for T {
+    fn field_default() -> Self {
         T::default()
     }
 }

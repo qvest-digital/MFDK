@@ -1,0 +1,95 @@
+error[E0277]: `usize` is not a type of the MFDK vocabulary
+ --> tests/ui/state_not_in_the_vocabulary.rs:3:10
+  |
+3 | #[derive(mfdk::State)]
+  |          ^^^^^^^^^^^ not in the MFDK vocabulary
+  |
+  = help: the trait `AsValue` is not implemented for `usize`
+  = note: integers are u8 to u64 and i8 to i64; floats, usize, isize, tuples and arrays are not in the vocabulary
+  = help: the following other types implement trait `AsValue`:
+            i16
+            i32
+            i64
+            i8
+            u16
+            u32
+            u64
+            u8
+  = note: this error originates in the derive macro `mfdk::State` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `usize` is not a type of the MFDK vocabulary
+ --> tests/ui/state_not_in_the_vocabulary.rs:3:10
+  |
+3 | #[derive(mfdk::State)]
+  |          ^^^^^^^^^^^ not in the MFDK vocabulary
+  |
+  = help: the trait `AsValue` is not implemented for `usize`
+  = note: integers are u8 to u64 and i8 to i64; floats, usize, isize, tuples and arrays are not in the vocabulary
+  = help: the following other types implement trait `AsValue`:
+            i16
+            i32
+            i64
+            i8
+            u16
+            u32
+            u64
+            u8
+note: required by a bound in `mfdk::__private::mfdk_describe::declare::field`
+ --> $WORKSPACE/crates/mfdk-describe/src/declare.rs
+  |
+  | pub fn field<T: AsValue>(members: &Map<String, Value>, name: &str) -> Result<T, Error> {
+  |                 ^^^^^^^ required by this bound in `field`
+  = note: this error originates in the derive macro `mfdk::State` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `usize` is not a type of the MFDK vocabulary
+ --> tests/ui/state_not_in_the_vocabulary.rs:5:16
+  |
+5 |     pub count: usize,
+  |                ^^^^^ not in the MFDK vocabulary
+  |
+  = help: the trait `Vocabulary` is not implemented for `usize`
+  = note: a String or a Vec needs the field's `max_len`; maps and sets are BTreeMap and BTreeSet; floats are not in the vocabulary
+  = help: the following other types implement trait `Vocabulary`:
+            i16
+            i32
+            i64
+            i8
+            u16
+            u32
+            u64
+            u8
+
+error[E0277]: `bool` cannot be the item of a set in the MFDK vocabulary
+  --> tests/ui/state_not_in_the_vocabulary.rs:10:16
+   |
+10 |     pub flags: BTreeSet<bool>,
+   |                ^^^^^^^^^^^^^^ not a set item
+   |
+   = help: the trait `mfdk::__private::mfdk_describe::declare::SetItem` is not implemented for `bool`
+   = note: a set holds integers, Idx, strings, ids or enums deriving State
+   = help: the following other types implement trait `mfdk::__private::mfdk_describe::declare::SetItem`:
+             FlowId
+             Idx
+             SourceId
+             Wipe
+             i16
+             i32
+             i64
+             i8
+           and $N others
+   = note: required for `BTreeSet<bool>` to implement `Vocabulary`
+
+error[E0277]: the state field type `Wipe` has no default
+  --> tests/ui/state_not_in_the_vocabulary.rs:21:15
+   |
+21 |     pub wipe: Wipe,
+   |               ^^^^ no default
+   |
+   = help: the trait `Default` is not implemented for `Wipe`
+   = note: give the field `#[mfdk(default = ..)]`, or implement `Default` for `Wipe`
+   = note: required for `Wipe` to implement `mfdk::__private::mfdk_describe::declare::FieldDefault`
+help: consider annotating `Wipe` with `#[derive(Default)]`
+   |
+14 + #[derive(Default)]
+15 | pub enum Wipe {
+   |

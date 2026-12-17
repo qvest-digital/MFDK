@@ -1,4 +1,4 @@
-#[derive(mfdk::State, Default)]
+#[derive(mfdk::State)]
 pub struct S {
     #[mfdk(range = 0..=4, max_len = 4)]
     pub level: u8,

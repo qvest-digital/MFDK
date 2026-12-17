@@ -23,7 +23,7 @@
 //!     TimeOfDay {},
 //! }
 //!
-//! #[derive(mfdk::State, Clone, Copy, PartialEq, Default)]
+//! #[derive(mfdk::State, Clone, Copy, PartialEq)]
 //! #[mfdk(version = 1)]
 //! pub struct Tc { pub mode: u32, pub at: Idx, pub tc_frames: u32 }
 //!
@@ -42,43 +42,57 @@
 //! no bound:
 //!
 //! ```compile_fail,E0277
-//! #[derive(mfdk::State, Default)]
+//! #[derive(mfdk::State)]
 //! pub struct Names { #[mfdk(max_len = 8)] pub names: Vec<String> }
 //! ```
 //!
-//! or a state struct with a field that has no default, neither from
-//! `#[mfdk(default = ..)]` nor from a `Default` implementation:
+//! or a state field with no default, neither from `#[mfdk(default = ..)]`
+//! nor from its type's `Default`:
 //!
 //! ```compile_fail,E0277
+//! #[derive(mfdk::State, Clone, Copy)]
+//! pub enum Mode { Free, Locked }
+//!
 //! #[derive(mfdk::State)]
+//! pub struct Clock { pub mode: Mode }
+//! ```
+//!
+//! The derive implements `Default` for a state struct from those defaults,
+//! so decoding `{}` gives `Default::default()`. Literal defaults are
+//! checked against the declaration when compiled, for a field type written
+//! by its name rather than through an alias. A second `Default` for the
+//! struct conflicts:
+//!
+//! ```compile_fail,E0119
+//! #[derive(mfdk::State, Default)]
 //! pub struct Counter { pub count: u32 }
 //! ```
 //!
 //! or a set of values without one order:
 //!
 //! ```compile_fail,E0277
-//! #[derive(mfdk::State, Default)]
+//! #[derive(mfdk::State)]
 //! pub struct Flags { pub flags: std::collections::BTreeSet<bool> }
 //! ```
 //!
 //! or a map keyed by integers, whose keys are strings on the wire:
 //!
 //! ```compile_fail,E0277
-//! #[derive(mfdk::State, Default)]
+//! #[derive(mfdk::State)]
 //! pub struct Levels { pub levels: std::collections::BTreeMap<u8, bool> }
 //! ```
 //!
 //! or an integer whose width depends on the platform:
 //!
 //! ```compile_fail,E0277
-//! #[derive(mfdk::State, Default)]
+//! #[derive(mfdk::State)]
 //! pub struct Count { pub count: usize }
 //! ```
 //!
 //! or a tuple:
 //!
 //! ```compile_fail,E0277
-//! #[derive(mfdk::State, Default)]
+//! #[derive(mfdk::State)]
 //! pub struct Pair { pub pair: (u8, u8) }
 //! ```
 
@@ -113,7 +127,8 @@ pub fn derive_commands(input: TokenStream) -> TokenStream {
 /// Declares a state type on a struct, or a type within one on a struct or
 /// a fieldless enum. The type carries `version`; a field `default`,
 /// `range`, `max_len` and `view = skip`. A field without `default` takes
-/// the struct's `Default`.
+/// its type's `Default`. A state struct gets `Default` from these
+/// defaults.
 #[proc_macro_derive(State, attributes(mfdk))]
 pub fn derive_state(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

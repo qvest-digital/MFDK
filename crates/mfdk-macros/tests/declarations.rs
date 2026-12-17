@@ -43,7 +43,7 @@ pub enum TcCmd {
     SetUserBits { bits: u32 },
 }
 
-#[derive(mfdk::State, Clone, Copy, PartialEq, Default, Debug)]
+#[derive(mfdk::State, Clone, Copy, PartialEq, Debug)]
 #[mfdk(version = 1)]
 pub struct TcState {
     pub mode: u32,
@@ -81,7 +81,7 @@ pub enum GainCmd {
     SetMute { ch: u16, mute: bool },
 }
 
-#[derive(mfdk::State, Clone, PartialEq, Default, Debug)]
+#[derive(mfdk::State, Clone, PartialEq, Debug)]
 #[mfdk(version = 1)]
 pub struct GainState {
     #[mfdk(max_len = 64)]
@@ -90,7 +90,7 @@ pub struct GainState {
     pub mute: Vec<bool>,
 }
 
-#[derive(mfdk::State, Clone, Copy, PartialEq, Default, Debug)]
+#[derive(mfdk::State, Clone, Copy, PartialEq, Debug)]
 pub struct Ramp {
     pub from_q8: i32,
     pub to_q8: i32,
@@ -98,7 +98,7 @@ pub struct Ramp {
     pub len: u32,
 }
 
-#[derive(mfdk::State, Clone, PartialEq, Default, Debug)]
+#[derive(mfdk::State, Clone, PartialEq, Debug)]
 #[mfdk(version = 1)]
 pub struct SwitcherState {
     #[mfdk(range = 0..=15)]
@@ -297,6 +297,20 @@ fn state_defaults_come_from_default_or_the_attribute() {
     );
     assert_eq!(<SwitcherState as State>::VERSION, Some(1));
     assert_eq!(<Ramp as State>::VERSION, None);
+}
+
+#[test]
+fn decoding_nothing_gives_the_default_state() {
+    // The attribute wins over the field type's own default, in both.
+    assert_eq!(SwitcherState::default().wipe, Wipe::Mix);
+    assert_eq!(Wipe::default(), Wipe::Cut);
+    assert_eq!(
+        SwitcherState::decode(b"{}").unwrap(),
+        SwitcherState::default()
+    );
+    assert_eq!(SwitcherState::default().encode().unwrap(), b"{}");
+    assert_eq!(GainState::decode(b"{}").unwrap(), GainState::default());
+    assert_eq!(TcState::decode(b"{}").unwrap(), TcState::default());
 }
 
 #[test]

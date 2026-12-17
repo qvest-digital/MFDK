@@ -1,4 +1,4 @@
-#[derive(mfdk::State, Default)]
+#[derive(mfdk::State)]
 pub struct S {
     #[mfdk(view = hide)]
     pub level: u8,

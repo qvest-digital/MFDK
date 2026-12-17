@@ -60,8 +60,34 @@ vocabulary does; a larger value does not encode. Floats, `HashMap`,
 - `default` takes a value of the field's type, or a literal the type reads:
   `"50/1"` for a `Rational`, an id's text for a `FlowId`, an integer for an
   `Idx`, a string literal for a `String`.
-- A state field without `default` takes its value from the type's
-  `Default` implementation.
+- A state field without `default` takes its type's `Default`. The derive
+  implements `Default` for a state struct from these defaults, so decoding
+  `{}` gives `Default::default()`; a second `Default` for the struct does
+  not compile.
+- A state field with `range` but no `default` compiles only when its type
+  is written as an integer, whose default 0 the `range` must hold, or as
+  an `Option`, whose default is `None`. Any other type, such as an alias,
+  needs a `default`.
+- The derive names a field's type by the last segment of its path, after
+  taking off parentheses and the invisible group around a `macro_rules!`
+  `$t:ty` or `$d:expr`. When the function is compiled it refuses
+  - an integer literal default outside the field's `range`, or without a
+    `range` outside the integer type or `Idx` the type names;
+  - a `range` outside the integer type the type names, through an
+    `Option`;
+  - an integer literal default or a `range` beyond 2^53 - 1 in magnitude,
+    whatever the type;
+  - a string literal default longer than `max_len` for a `String`, text a
+    `Rational` cannot read for a `Rational`, and text that is not an IS-04
+    resource id for a `FlowId` or a `SourceId`.
+- Anything else is checked when the type is validated, which encode and
+  decode do first, answering `InvalidType` for a default outside its
+  declaration: a default written as another expression, and text for a
+  type named otherwise, such as an alias of `Rational`. A state's
+  `Default::default()` panics on text its type cannot read.
+- `view = skip` leaves a state field out of the view a client reads.
+- `version` is the derivation version of a component's state type,
+  `State::VERSION`; a state type nested in another needs none.
 - A doc comment on a field or variant is its description.
 - Each parameter field gets a const naming it, `GRAIN_RATE` for
   `grain_rate`.
