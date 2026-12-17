@@ -38,6 +38,12 @@ pub enum Essence {
     Data { max_bytes: u32 },
 }
 
+/// The tags of an output's write lateness W and earliest commit E.
+const LATENESS_TAGS: [&str; 2] = [
+    "urn:x-mfdk:write-lateness-ns",
+    "urn:x-mfdk:earliest-commit-ns",
+];
+
 /// The definition of a flow a writer creates. For interlaced video `rate`
 /// is the frame rate; libmxl runs the flow at the field rate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +52,9 @@ pub struct FlowDef {
     pub label: String,
     /// The IS-04 group hint, `<group>:<role>`.
     pub group_hint: String,
+    /// The output's write lateness W and earliest commit E, in
+    /// nanoseconds after a grain's end, as tags for downstream margins.
+    pub lateness: Option<(u64, u64)>,
     pub rate: Rate,
     pub essence: Essence,
 }
@@ -60,10 +69,12 @@ impl FlowDef {
     ///     id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
     ///     label: "gain out".into(),
     ///     group_hint: "gain:out".into(),
+    ///     lateness: Some((38_000_000, 10_000_000)),
     ///     rate: Rate::new(48000, 1).unwrap(),
     ///     essence: Essence::Audio { channels: 2 },
     /// };
     /// assert!(def.to_json().contains(r#""channel_count":2"#));
+    /// assert!(def.to_json().contains(r#""urn:x-mfdk:write-lateness-ns":["38000000"]"#));
     /// ```
     pub fn to_json(&self) -> String {
         let rate =
@@ -75,6 +86,12 @@ impl FlowDef {
             "tags": {"urn:x-nmos:tag:grouphint/v1.0": [self.group_hint]},
             "parents": [],
         });
+        if let Some((write, earliest)) = self.lateness {
+            let tags = &mut def["tags"];
+            for (tag, ns) in LATENESS_TAGS.into_iter().zip([write, earliest]) {
+                tags[tag] = json!([ns.to_string()]);
+            }
+        }
         let fields = match &self.essence {
             Essence::Video {
                 media_type,
@@ -126,10 +143,19 @@ impl FlowDef {
 }
 
 /// The top-level fields in which two flow documents differ, in name order.
-/// A document that is not a JSON object differs in every field.
+/// A document that is not a JSON object differs in every field. The write
+/// lateness tags are left out: they describe the output's timing, not the
+/// flow, so a moved value is the same flow.
 pub fn differing_fields(ours: &str, theirs: &str) -> Vec<String> {
     let parse = |s: &str| match serde_json::from_str(s) {
-        Ok(Value::Object(map)) => map,
+        Ok(Value::Object(mut map)) => {
+            if let Some(Value::Object(tags)) = map.get_mut("tags") {
+                for tag in LATENESS_TAGS {
+                    tags.remove(tag);
+                }
+            }
+            map
+        }
         _ => serde_json::Map::new(),
     };
     let (ours, theirs) = (parse(ours), parse(theirs));
@@ -253,6 +279,7 @@ mod tests {
             id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
             label: "f out".into(),
             group_hint: "f:out".into(),
+            lateness: None,
             rate,
             essence,
         };
@@ -321,6 +348,26 @@ mod tests {
         assert_eq!(differing_fields(a, b), ["frame_width", "interlace_mode"]);
         assert!(differing_fields(a, a).is_empty());
         assert_eq!(differing_fields(a, "[]"), ["frame_width", "id", "label"]);
+    }
+
+    #[test]
+    fn the_write_lateness_is_not_part_of_the_definition() {
+        let flow = |lateness, group_hint: &str| {
+            FlowDef {
+                id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                label: "f out".into(),
+                group_hint: group_hint.into(),
+                lateness,
+                rate: rate(50, 1),
+                essence: Essence::Data { max_bytes: 64 },
+            }
+            .to_json()
+        };
+        let ours = flow(Some((48_000_000, 30_000_000)), "f:out");
+        let measured = flow(Some((49_000_000, 31_000_000)), "f:out");
+        assert!(differing_fields(&ours, &measured).is_empty());
+        assert!(differing_fields(&ours, &flow(None, "f:out")).is_empty());
+        assert_eq!(differing_fields(&ours, &flow(None, "g:out")), ["tags"]);
     }
 
     fn config(format: u32, n: i64, d: i64) -> mxlFlowConfigInfo {

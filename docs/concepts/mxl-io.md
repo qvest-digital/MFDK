@@ -148,7 +148,11 @@ A flow definition is the NMOS IS-04 flow document libmxl creates the flow
 from: id, label, group hint, format, media type, rate, and the resolved
 geometry. Video carries width, height, interlace mode, colorspace,
 transfer characteristic and its components; audio is 32-bit float with a
-channel count.
+channel count. The output's write lateness W and earliest commit E are
+tags of it, `urn:x-mfdk:write-lateness-ns` and
+`urn:x-mfdk:earliest-commit-ns`, whole nanoseconds as strings. A writer
+that finds its flow existing leaves both out of the comparison, so a flow
+that differs only in them is refused as held, exit 70.
 
 ## Event envelope
 
