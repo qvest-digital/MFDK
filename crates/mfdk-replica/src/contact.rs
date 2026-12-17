@@ -9,10 +9,12 @@
 //! stay within their capacities.
 
 use heapless::Vec as Fixed;
-use openraft::LogId;
+use openraft::{EntryPayload, LogId};
 
 use crate::NodeId;
+use crate::entry::Body;
 use crate::report::{Config, Echo, Heard, Ids, Listed, Own, Report, Role, SLACK, Slack};
+use crate::store::Change;
 
 /// The report period p, in ns.
 pub const PERIOD: u64 = 2_000_000;
@@ -434,6 +436,35 @@ impl Contact {
     pub fn note_commit(&mut self, log_id: LogId<NodeId>) {
         self.settle(log_id);
         self.committed = self.committed.max(Some(log_id));
+    }
+
+    /// Takes in a change to this voter's stored log at `now`: a truncation
+    /// drops the stored entries it overwrote, and a stored command entry
+    /// raises the stamping floor to its own and is held from its earliest
+    /// apply point. An entry the store already held at start only raises
+    /// the floor: it may be applied already, and a peer's listing brings
+    /// back one that is still in time.
+    pub fn follow(&mut self, change: Change<'_>, now: u64) {
+        let (entry, held) = match change {
+            Change::Truncated(from) => return self.truncated(from),
+            Change::Held(entry) => (entry, true),
+            Change::Stored(entry) => (entry, false),
+        };
+        let EntryPayload::Normal(body) = &entry.payload else {
+            return;
+        };
+        let Ok(e) = crate::entry::Entry::decode(body) else {
+            return;
+        };
+        self.raise_floor(e.floor_ns);
+        if held {
+            return;
+        }
+        if let Body::Commands(commands) = &e.body
+            && let Some(apply_ns) = commands.iter().map(|(_, s)| s.apply_at).min()
+        {
+            self.stored(entry.log_id, apply_ns, None, now);
+        }
     }
 
     /// This voter's log dropped its entries from index `from` on, to take a
@@ -1057,6 +1088,66 @@ mod tests {
         // 2 still lists x under its stale view of 1's commit index; 1
         // does not learn it again.
         assert_eq!(held(&cs[0], x), None);
+    }
+
+    fn stored_entry(
+        log_id: LogId<NodeId>,
+        floor_ns: u64,
+        apply_at: u64,
+    ) -> openraft::Entry<crate::TypeConfig> {
+        use crate::entry::{CommandId, Envelope, Late, Principal, Receipt, Stamp, When};
+        let envelope = Envelope {
+            id: CommandId([0; 16]),
+            idem: None,
+            principal: Principal::default(),
+            name: "cut".into(),
+            digest: [0; 32],
+            args: vec![],
+            requested: When::Immediate,
+            late: Late::Earliest,
+            expires: None,
+            received: Receipt { replica: 1, tai: 0 },
+        };
+        let stamp = Stamp {
+            apply_at,
+            floor: floor_ns,
+            lead: 0,
+            late_by: 0,
+            term: 1,
+        };
+        let body = Body::Commands(vec![(envelope, stamp)]);
+        let entry = crate::entry::Entry {
+            e_ns: floor_ns,
+            floor_ns,
+            body,
+        };
+        openraft::Entry {
+            log_id,
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_truncation_drops_the_overwritten_entry_before_its_replacement_is_held() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        // Stored, never committed: its floor already counts.
+        c.follow(Change::Stored(&stored_entry(id(1, 5), 7 * MS, A)), 10 * MS);
+        assert_eq!(
+            (held(&c, id(1, 5)), c.floor()),
+            (Some(Held::Awaited), Some(7 * MS))
+        );
+        c.follow(Change::Truncated(5), 11 * MS);
+        assert_eq!(held(&c, id(1, 5)), None);
+        c.follow(Change::Stored(&stored_entry(id(2, 5), 3 * MS, A)), 12 * MS);
+        assert_eq!(held(&c, id(2, 5)), Some(Held::Awaited));
+        assert_eq!(c.floor(), Some(7 * MS), "the floor never falls");
+    }
+
+    #[test]
+    fn an_entry_held_at_a_restart_raises_the_floor_and_awaits_nothing() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Held(&stored_entry(id(1, 5), 9 * MS, A)), 10 * MS);
+        assert_eq!((held(&c, id(1, 5)), c.floor()), (None, Some(9 * MS)));
     }
 
     #[test]

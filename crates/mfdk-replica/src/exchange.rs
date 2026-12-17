@@ -236,6 +236,14 @@ impl Exchange {
         f(&mut contact, tai_now())
     }
 
+    /// Feeds every entry `store` holds and every later change to its log
+    /// to the contact core, in log order. The store calls in with its lock
+    /// held, so nothing calls the store from inside [`Exchange::with`].
+    pub fn follow(&self, store: &crate::store::Store) {
+        let shared = self.shared.clone();
+        store.observe(move |change| lock(&shared.contact).follow(change, tai_now()));
+    }
+
     pub fn load(&self) -> Load {
         lock(&self.shared.load).clone()
     }

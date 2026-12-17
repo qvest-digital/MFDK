@@ -89,6 +89,9 @@ type Guard = Box<dyn Fn(&[u8]) -> Result<(), Error> + Send>;
 /// A change to the stored log, in the order the store makes them.
 #[derive(Debug)]
 pub enum Change<'a> {
+    /// An entry the store held when observing began, which may be
+    /// committed and applied already.
+    Held(&'a Entry<TypeConfig>),
     /// The log dropped every entry from this index on.
     Truncated(u64),
     /// The store wrote and holds this entry.
@@ -350,10 +353,16 @@ impl Store {
         Ok(())
     }
 
-    /// Calls `f` with every later change to the log, once it is written:
-    /// a truncation before any entry that replaces what it dropped.
+    /// Calls `f` with every entry the store holds, as [`Change::Held`],
+    /// then with every later
+    /// change to the log once it is written: a truncation before any
+    /// entry that replaces what it dropped.
     pub fn observe(&self, f: impl Fn(Change<'_>) + Send + 'static) {
-        self.lock().observer = Some(Box::new(f));
+        let mut g = self.lock();
+        for (entry, _) in g.entries.values() {
+            f(Change::Held(entry));
+        }
+        g.observer = Some(Box::new(f));
     }
 
     /// Writes `entries` and holds them, and signals a snapshot once due.
@@ -853,6 +862,7 @@ mod tests {
             move |c| {
                 seen.lock().unwrap().push(match c {
                     Change::Truncated(i) => (i, None),
+                    Change::Held(e) => (e.log_id.index, Some(0)),
                     Change::Stored(e) => (e.log_id.index, Some(e.log_id.leader_id.term)),
                 })
             }
@@ -861,7 +871,11 @@ mod tests {
         let mut replacing = entry(2, b"c");
         replacing.log_id.leader_id.term = 2;
         store.keep(vec![replacing]).unwrap();
-        assert_eq!(*seen.lock().unwrap(), [(2, None), (2, Some(2))]);
+        let held = [(1, Some(0)), (2, Some(0))];
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [held[0], held[1], (2, None), (2, Some(2))]
+        );
     }
 
     #[test]
