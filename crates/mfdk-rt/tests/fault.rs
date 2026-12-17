@@ -850,3 +850,45 @@ fn freeing_a_slot_takes_down_the_alternate_stack_it_set_up() {
     ];
     assert_eq!(step.addr(), 0, "{}", failed[step.addr()]);
 }
+
+fn altstack() -> libc::stack_t {
+    // SAFETY: a zeroed stack_t is valid.
+    let mut now: libc::stack_t = unsafe { mem::zeroed() };
+    // SAFETY: sigaltstack only writes the thread's current stack.
+    assert_eq!(unsafe { libc::sigaltstack(ptr::null(), &mut now) }, 0);
+    now
+}
+
+// The kernel's signal frame takes up to AT_MINSIGSTKSZ of an alternate
+// stack, and the handler needs room below it. std sizes the stack it gives
+// a thread it spawns as the larger of the two, not their sum: arming
+// replaces it while the slot is held, and gives it back when it is freed.
+#[test]
+fn arming_replaces_an_alternate_stack_without_room_for_the_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let before = altstack();
+            assert_eq!(before.ss_flags & libc::SS_DISABLE, 0, "std's");
+            // SAFETY: getauxval reads the auxiliary vector.
+            let frame = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) };
+            // Where the kernel does not report AT_MINSIGSTKSZ, std's stack
+            // is SIGSTKSZ, no smaller than the room checked for below.
+            if frame == 0 {
+                return;
+            }
+            let room = usize::try_from(frame).unwrap() + libc::SIGSTKSZ;
+            assert!(before.ss_size < room, "std's: {}", before.ss_size);
+            let armed = record.arm().unwrap();
+            let during = altstack();
+            assert!(during.ss_size >= room, "{} < {room}", during.ss_size);
+            drop(armed);
+            let after = altstack();
+            let same = |s: &libc::stack_t| (s.ss_sp, s.ss_size, s.ss_flags);
+            assert_eq!(same(&after), same(&before));
+        })
+        .join()
+        .unwrap();
+    });
+}

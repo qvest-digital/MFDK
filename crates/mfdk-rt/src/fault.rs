@@ -5,12 +5,13 @@
 //!
 //! Each thread that runs the function's code arms a slot of the record
 //! once. Arming records where the guard page below the thread's stack
-//! lies, and gives the thread an alternate signal stack if it has none, so
-//! the handler runs after the stack overflowed. Before each call the
-//! thread enters it: the stage, the tick, the commands applied in the
-//! tick, and the last command applied before them. Entering copies into
-//! the slot's fixed buffer and allocates nothing, and the call stays
-//! entered until the [`InCall`] it returns drops.
+//! lies, and gives the thread an alternate signal stack with room for the
+//! kernel's signal frame and the handler, in place of a smaller one until
+//! the slot is freed, so the handler runs after the stack overflowed.
+//! Before each call the thread enters it: the stage, the tick, the
+//! commands applied in the tick, and the last command applied before them.
+//! Entering copies into the slot's fixed buffer and allocates nothing, and
+//! the call stays entered until the [`InCall`] it returns drops.
 //!
 //! ```text
 //! start:   Record::open(path) -> the fault an earlier run recorded, if any
@@ -265,8 +266,9 @@ impl Record {
 
     /// Gives the calling thread a slot until the handle drops. Records the
     /// guard page below the thread's stack, and sets up an alternate
-    /// signal stack for the thread if it has none, so the handler can run
-    /// after the stack overflowed. Off the per-call path: it allocates.
+    /// signal stack for the thread unless it has one with room for the
+    /// kernel's signal frame and the handler, so the handler can run after
+    /// the stack overflowed. Off the per-call path: it allocates.
     ///
     /// Fails when every slot is held, and when the thread holds one
     /// already: the handler writes a thread's one slot.
@@ -483,17 +485,24 @@ impl Drop for InCall<'_> {
     }
 }
 
-/// An alternate signal stack `arm` mapped, a guard page below it.
+/// An alternate signal stack `arm` mapped, a guard page below it, and the
+/// one the thread had before, which it gets back when this drops.
 struct AltStack {
     map: *mut libc::c_void,
     len: usize,
     page: usize,
+    before: libc::stack_t,
 }
 
 impl AltStack {
-    /// Sets up an alternate signal stack for the calling thread, if it has
-    /// none, sized as std sizes its own: at least `SIGSTKSZ` and the
-    /// kernel's minimum for a signal frame on this CPU.
+    /// Sets up an alternate signal stack for the calling thread, unless the
+    /// one it has holds the kernel's signal frame and the handler's.
+    ///
+    /// The kernel's documentation sizes a stack as `AT_MINSIGSTKSZ`, the
+    /// most a signal frame takes on this CPU, plus `SIGSTKSZ` for the
+    /// handler. std sizes its own as the larger of the two, so the handler
+    /// gets what the frame leaves, which a large register state such as
+    /// AVX-512's shrinks.
     fn set_up() -> io::Result<Option<AltStack>> {
         // SAFETY: a zeroed stack_t is valid.
         let mut now: libc::stack_t = unsafe { mem::zeroed() };
@@ -502,15 +511,13 @@ impl AltStack {
         if unsafe { libc::sigaltstack(ptr::null(), &mut now) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        if now.ss_flags & libc::SS_DISABLE == 0 {
-            return Ok(None);
-        }
         let page = page_size();
         // SAFETY: getauxval reads the auxiliary vector; 0 if absent.
-        let min = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) };
-        let size = libc::SIGSTKSZ
-            .max(usize::try_from(min).unwrap_or(0))
-            .next_multiple_of(page);
+        let frame = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) };
+        let size = (usize::try_from(frame).unwrap_or(0) + libc::SIGSTKSZ).next_multiple_of(page);
+        if now.ss_flags & libc::SS_DISABLE == 0 && now.ss_size >= size {
+            return Ok(None);
+        }
         let len = page + size;
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK;
         let prot = libc::PROT_READ | libc::PROT_WRITE;
@@ -519,7 +526,12 @@ impl AltStack {
         if map == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        let stack = AltStack { map, len, page };
+        let stack = AltStack {
+            map,
+            len,
+            page,
+            before: now,
+        };
         // SAFETY: the first page of the mapping above.
         if unsafe { libc::mprotect(map, page, libc::PROT_NONE) } != 0 {
             return Err(io::Error::last_os_error());
@@ -530,7 +542,7 @@ impl AltStack {
             ss_size: size,
         };
         // SAFETY: the stack lies in the mapping, which outlives its use:
-        // `drop` disables it before unmapping.
+        // `drop` puts the thread's earlier stack back, then unmaps.
         if unsafe { libc::sigaltstack(&new, ptr::null_mut()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -544,17 +556,13 @@ impl AltStack {
 
 impl Drop for AltStack {
     fn drop(&mut self) {
-        // SAFETY: sigaltstack only reads `off` and writes `now`, and the
+        // SAFETY: sigaltstack only reads `before` and writes `now`; the
+        // stack it names is its owner's, which outlives the slot, and the
         // mapping is unmapped once the thread no longer uses it.
         unsafe {
             let mut now: libc::stack_t = mem::zeroed();
             if libc::sigaltstack(ptr::null(), &mut now) == 0 && now.ss_sp == self.sp() {
-                let off = libc::stack_t {
-                    ss_sp: ptr::null_mut(),
-                    ss_flags: libc::SS_DISABLE,
-                    ss_size: 0,
-                };
-                libc::sigaltstack(&off, ptr::null_mut());
+                libc::sigaltstack(&self.before, ptr::null_mut());
             }
             libc::munmap(self.map, self.len);
         }
