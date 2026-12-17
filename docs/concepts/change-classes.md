@@ -44,14 +44,17 @@ flowchart LR
 ## The sweep
 
 `Component::plan` computes the capabilities of each input declared
-`caps_from_plan` from a booking, or refuses a booking whose values
-cannot run together. It defaults to no capabilities and no refusal.
+`caps_from_plan` from a booking's values and the member names of each
+family of its claim, `InputFlows`, or refuses a booking whose values
+and members cannot run together. It defaults to no capabilities and no
+refusal.
 `Component::accept` judges one committed flow of one input, not a
 booking, so the sweep does not call it.
 
 ```mermaid
 flowchart LR
   booking["booking values"] --> plan["plan"]
+  members["family members"] --> plan
   plan -- "Ok" --> caps["caps of the caps_from_plan inputs"]
   plan -- "Err" --> refused["booking refused"]
   flow["committed input flow"] --> accept["accept"]

@@ -18,6 +18,7 @@
 
 use crate::codec::escape_pointer;
 use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, Role, State};
+use crate::family::Families;
 use crate::vocab::{Change, Field, RESERVED_PARAMETER, Type};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -37,11 +38,12 @@ pub trait Component: Function {
 
     /// The capabilities a booking gives each input declared
     /// `caps_from_plan`, or the refusal of a booking whose parameter
-    /// values, each within its declared type, cannot run together. A pure
-    /// function of `config`: the build calls it twice per sampled booking
-    /// and refuses two different answers.
-    fn plan(config: &Self::Config) -> Result<Plan, Refuse> {
-        let _ = config;
+    /// values and family members, each within its declared bounds, cannot
+    /// run together. A pure function of `config` and `flows`: the build
+    /// calls it twice per sampled booking and refuses two different
+    /// answers.
+    fn plan(config: &Self::Config, flows: &InputFlows) -> Result<Plan, Refuse> {
+        let _ = (config, flows);
         Ok(Plan::default())
     }
 
@@ -67,6 +69,42 @@ impl Refuse {
         Refuse {
             reason: reason.into(),
         }
+    }
+}
+
+/// What [`Component::plan`] reads of a booking's claim: the member names
+/// of each family, both directions. The build's sweep has no claim, so it
+/// plans with none.
+///
+/// ```
+/// use mfdk_describe::describe::{Audio, InFamily, InputFlows, OutFamily};
+/// use mfdk_describe::family::Families;
+///
+/// const MICS: InFamily<Audio> = InFamily::new("mics", "^mic-[0-9]{2}$");
+/// const OUTS: OutFamily<Audio> = OutFamily::new("mics", "^mic-[0-9]{2}$");
+/// let mut families = Families::default();
+/// families.inputs.insert("mics".into(), vec!["mic-00".into(), "mic-01".into()]);
+/// let flows = InputFlows::new(families);
+/// assert_eq!(flows.members(MICS), ["mic-00", "mic-01"]);
+/// // A family of the other direction, though of the same name.
+/// assert!(flows.members(OUTS).is_empty());
+/// assert!(InputFlows::default().members(MICS).is_empty());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputFlows {
+    families: Families,
+}
+
+impl InputFlows {
+    /// The flows of a claim whose ports resolve into `families`.
+    pub fn new(families: Families) -> Self {
+        InputFlows { families }
+    }
+
+    /// The members of `family`, ordered byte-wise; none where the claim
+    /// has no port of it.
+    pub fn members(&self, family: impl FamilyRef) -> &[String] {
+        family.members(&self.families).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -132,8 +170,9 @@ pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), Des
         let config = F::Config::from_value(&Value::Object(values.clone())).map_err(|e| {
             DescribeError::new(at, format!("a sampled booking does not decode: {e}"))
         })?;
-        let planned = F::plan(&config);
-        if F::plan(&config) != planned {
+        let flows = InputFlows::default();
+        let planned = F::plan(&config, &flows);
+        if F::plan(&config, &flows) != planned {
             return Err(DescribeError::new(
                 at,
                 "plan answered one booking twice differently; it reads nothing but the booking",
@@ -814,6 +853,24 @@ impl<K: Kind> InputPort for In<K> {}
 impl<K: Kind> InputPort for InFamily<K> {}
 impl<K: Kind> OutputPort for Out<K> {}
 impl<K: Kind> OutputPort for OutFamily<K> {}
+
+/// A family handle, of inputs or of outputs.
+pub trait FamilyRef: PortRef {
+    /// The family's members among `families`.
+    fn members<'a>(&self, families: &'a Families) -> Option<&'a Vec<String>>;
+}
+
+impl<K: Kind> FamilyRef for InFamily<K> {
+    fn members<'a>(&self, families: &'a Families) -> Option<&'a Vec<String>> {
+        families.inputs.get(self.name)
+    }
+}
+
+impl<K: Kind> FamilyRef for OutFamily<K> {
+    fn members<'a>(&self, families: &'a Families) -> Option<&'a Vec<String>> {
+        families.outputs.get(self.name)
+    }
+}
 
 impl<K> In<K> {
     pub const fn new(name: &'static str) -> Self {

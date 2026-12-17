@@ -6,9 +6,9 @@ use mfdk::__private::mfdk_describe::descriptor::{self, check, check_lock};
 use mfdk::__private::mfdk_describe::vocab::{Field, IntKind, Type};
 use mfdk::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
-    Extension, Fill, FlowDef, Function, Geometry, Identity, In, InFamily, Margin, MetricKind, Mode,
-    Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Rational, Refuse, Role, Scalar, State,
-    StateClass, TelemetryType, UiBundle, Video,
+    Extension, Fill, FlowDef, Function, Geometry, Identity, In, InFamily, InputFlows, Margin,
+    MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Rational, Refuse, Role,
+    Scalar, State, StateClass, TelemetryType, UiBundle, Video,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -63,7 +63,9 @@ pub struct St {
 /// type and `describe` a test gives.
 macro_rules! component {
     ($name:ident, $state:ty, $describe:expr) => {
-        component!($name, $state, $describe, |_: &Config| Ok(Plan::default()));
+        component!($name, $state, $describe, |_: &Config, _: &InputFlows| Ok(
+            Plan::default()
+        ));
     };
     ($name:ident, $state:ty, $describe:expr, $plan:expr) => {
         pub struct $name;
@@ -78,8 +80,8 @@ macro_rules! component {
             fn describe(d: &mut Describe) {
                 ($describe)(d)
             }
-            fn plan(config: &Config) -> Result<Plan, Refuse> {
-                ($plan)(config)
+            fn plan(config: &Config, flows: &InputFlows) -> Result<Plan, Refuse> {
+                ($plan)(config, flows)
             }
         }
     };
@@ -593,34 +595,55 @@ fn caps(channels: u16) -> Result<Plan, Refuse> {
         Caps::audio(["audio/float32"]).channels(channels.into()),
     ))
 }
-component!(PlanFromBreaking, St, planned, |c: &Config| caps(c.channels));
-component!(PlanFromKey, St, planned, |c: &Config| caps(c.lanes.into()));
-component!(PlanFromRoll, St, planned, |c: &Config| caps(if c.mute {
-    1
-} else {
-    2
-}));
-component!(PlanFromRefusedRoll, St, planned, |c: &Config| if c.mute {
-    Err(Refuse::new("muted"))
-} else {
-    caps(2)
-});
-component!(PlanRefusingEveryDefault, St, planned, |_: &Config| Err(
-    Refuse::new("never")
+component!(
+    PlanFromBreaking,
+    St,
+    planned,
+    |c: &Config, _: &InputFlows| caps(c.channels)
+);
+component!(PlanFromKey, St, planned, |c: &Config, _: &InputFlows| caps(
+    c.lanes.into()
 ));
+component!(
+    PlanFromRoll,
+    St,
+    planned,
+    |c: &Config, _: &InputFlows| caps(if c.mute { 1 } else { 2 })
+);
+component!(
+    PlanFromRefusedRoll,
+    St,
+    planned,
+    |c: &Config, _: &InputFlows| if c.mute {
+        Err(Refuse::new("muted"))
+    } else {
+        caps(2)
+    }
+);
+component!(
+    PlanRefusingEveryDefault,
+    St,
+    planned,
+    |_: &Config, _: &InputFlows| Err(Refuse::new("never"))
+);
 component!(PlanWithoutCaps, St, planned);
 // The default booking gets caps, the sampled level 255 none.
 component!(
     PlanDroppingCaps,
     St,
     planned,
-    |c: &Config| if c.level == u8::MAX {
+    |c: &Config, _: &InputFlows| if c.level == u8::MAX {
         Ok(Plan::default())
     } else {
         caps(2)
     }
 );
-component!(PlanForUndeclaredInput, St, base, |_: &Config| caps(2));
+component!(
+    PlanForUndeclaredInput,
+    St,
+    base,
+    |_: &Config, _: &InputFlows| caps(2)
+);
 component!(
     PlanForStaticInput,
     St,
@@ -628,21 +651,26 @@ component!(
         base(d);
         d.input(MICS).formats(["audio/float32"]);
     },
-    |_: &Config| caps(2)
+    |_: &Config, _: &InputFlows| caps(2)
 );
 static PLANS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
-component!(PlanImpure, St, planned, |_: &Config| caps(
+component!(PlanImpure, St, planned, |_: &Config, _: &InputFlows| caps(
     PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 ));
 static REFUSALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // Refuses every other call, so one booking is planned once and refused once.
-component!(PlanRefusingAlternately, St, planned, |_: &Config| {
-    if REFUSALS.fetch_xor(true, std::sync::atomic::Ordering::Relaxed) {
-        Err(Refuse::new("again"))
-    } else {
-        caps(2)
+component!(
+    PlanRefusingAlternately,
+    St,
+    planned,
+    |_: &Config, _: &InputFlows| {
+        if REFUSALS.fetch_xor(true, std::sync::atomic::Ordering::Relaxed) {
+            Err(Refuse::new("again"))
+        } else {
+            caps(2)
+        }
     }
-});
+);
 
 #[test]
 fn a_roll_parameter_leaves_the_plan_unchanged() {
@@ -681,6 +709,46 @@ fn plan_refuses_a_booking_and_the_sweep_needs_the_default_one() {
     assert!(e.reason.contains("every default"), "{e}");
 }
 
+const LINES: InFamily<Audio> = InFamily::new("lines", "^line-[0-9]$");
+// One channel per member of the line family, which the sweep plans with
+// none.
+component!(
+    PlanFromMembers,
+    St,
+    |d: &mut Describe| {
+        base(d);
+        d.input(LINES)
+            .formats(["audio/float32"])
+            .caps_from_plan()
+            .card(Card::range(0, 8));
+    },
+    |_: &Config, flows: &InputFlows| Ok(Plan::default().caps(
+        LINES,
+        Caps::audio(["audio/float32"]).channels(flows.members(LINES).len().max(1) as u32)
+    ))
+);
+
+/// The booking of every default of `d`.
+fn defaults(d: &Value) -> Config {
+    use mfdk::__private::mfdk_describe::declare::AsValue;
+    let defaults = d["parameters"].as_object().unwrap().iter();
+    let defaults = defaults.map(|(name, p)| (name.clone(), p["default"].clone()));
+    Config::from_value(&Value::Object(defaults.collect())).unwrap()
+}
+
+#[test]
+fn plan_reads_the_family_members_of_the_claim() {
+    use mfdk::__private::mfdk_describe::family::resolve;
+    let d = descriptor::descriptor::<PlanFromMembers>().unwrap();
+    let config = defaults(&d);
+    let families = resolve(&d, &json!({}), &["line-1", "line-0", "line-2"], &[]).unwrap();
+    let three = Plan::default().caps(LINES, Caps::audio(["audio/float32"]).channels(3));
+    assert_eq!(
+        PlanFromMembers::plan(&config, &InputFlows::new(families)),
+        Ok(three)
+    );
+}
+
 /// Takes a video flow of an even frame width only.
 pub struct EvenWidths;
 impl Function for EvenWidths {
@@ -704,11 +772,7 @@ impl Component for EvenWidths {
 
 #[test]
 fn accept_judges_one_committed_flow_of_one_input() {
-    use mfdk::__private::mfdk_describe::declare::AsValue;
-    let d = descriptor::descriptor::<Plain>().unwrap();
-    let defaults = d["parameters"].as_object().unwrap().iter();
-    let defaults = defaults.map(|(name, p)| (name.clone(), p["default"].clone()));
-    let config = Config::from_value(&Value::Object(defaults.collect())).unwrap();
+    let config = defaults(&descriptor::descriptor::<Plain>().unwrap());
     let flow = |width: u32| FlowDef(json!({"media_type": "video/v210", "frame_width": width}));
     EvenWidths::accept("src", &flow(1920), &config).unwrap();
     assert_eq!(
@@ -908,7 +972,7 @@ component!(
             .clock_guard_ms(2)
             .reference(Out::<Video>::new("pgm"));
     },
-    |c: &Config| Ok(Plan::default().caps(
+    |c: &Config, _: &InputFlows| Ok(Plan::default().caps(
         InFamily::<Audio>::new("mics", "^mic-[0-9]+$"),
         Caps::audio(["audio/float32"]).channels(c.channels.into())
     ))

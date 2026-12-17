@@ -11,9 +11,9 @@ pub use mfdk_describe::declare::{
 };
 pub use mfdk_describe::describe::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
-    Extension, Fill, FlowDef, Geometry, Identity, In, InFamily, Interlace, Margin, MetricKind,
-    Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Refuse, Scalar, StateClass,
-    TelemetryType, UiBundle, Verify, Video,
+    Extension, FamilyRef, Fill, FlowDef, Geometry, Identity, In, InFamily, InputFlows, Interlace,
+    Margin, MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Refuse, Scalar,
+    StateClass, TelemetryType, UiBundle, Verify, Video,
 };
 pub use mfdk_macros::{Commands, Parameters, State, function};
 
