@@ -6,8 +6,9 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use mfdk_replica::Error;
 use mfdk_replica::state::State;
+use mfdk_replica::{Error, NodeId};
+use openraft::LogId;
 
 #[derive(Clone, Default)]
 pub struct Log(Arc<Mutex<Applied>>);
@@ -29,8 +30,11 @@ impl Log {
 }
 
 impl State for Log {
-    fn apply(&mut self, body: &[u8]) {
-        self.get().bodies.push(body.to_vec());
+    fn apply(&mut self, _: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
+        if let Some(body) = body {
+            self.get().bodies.push(body.to_vec());
+        }
+        Ok(())
     }
 
     fn encode(&self) -> Vec<u8> {

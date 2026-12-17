@@ -25,8 +25,8 @@ use tokio::sync::Notify;
 
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{
-    AnyError, BasicNode, Entry, ErrorSubject, ErrorVerb, LogId, OptionalSend, RaftLogReader,
-    SnapshotMeta, StorageError, StorageIOError, Vote,
+    AnyError, BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend,
+    RaftLogReader, SnapshotMeta, StorageError, StorageIOError, Vote,
 };
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,9 @@ pub const fn store_bound(max_state: u64) -> u64 {
 
 type Snapshot = (SnapshotMeta<NodeId, BasicNode>, Vec<u8>);
 
+/// A check of an entry's body before the store keeps it.
+type Guard = Box<dyn Fn(&[u8]) -> Result<(), Error> + Send>;
+
 #[derive(Serialize, Deserialize, Clone)]
 enum Record {
     Vote(Vote<NodeId>),
@@ -113,6 +116,9 @@ struct Inner {
     snapshot: Option<Snapshot>,
     full: bool,
     refused: bool,
+    /// The exit code of an error that stopped the log at apply.
+    stopped: Option<u8>,
+    guard: Option<Guard>,
     /// Log bytes and entries above the last snapshot's last entry.
     since: (u64, u64),
 }
@@ -171,6 +177,8 @@ impl Store {
             snapshot: None,
             full: false,
             refused: false,
+            stopped: None,
+            guard: None,
             since: (0, 0),
         };
         let whole = inner.load_log()?;
@@ -225,6 +233,24 @@ impl Store {
 
     pub(crate) fn refuse(&self) {
         self.lock().refused = true;
+    }
+
+    pub(crate) fn stop(&self, e: &Error) {
+        self.lock().stopped.get_or_insert(e.exit_code());
+    }
+
+    /// The code the replica exits with once openraft stopped: 70 for a
+    /// full store, 78 for a refused snapshot or entry, or the code of the
+    /// error that stopped the log at apply.
+    pub fn exit_code(&self) -> Option<u8> {
+        let g = self.lock();
+        if g.full {
+            Some(70)
+        } else if g.refused {
+            Some(78)
+        } else {
+            g.stopped
+        }
     }
 
     /// The bytes the store's files hold.
@@ -293,10 +319,38 @@ impl Store {
         }
     }
 
+    /// Checks the body of every entry the store holds with `check`, and
+    /// from then on the body of every entry before the store keeps it. An
+    /// entry that fails is refused, and the replica exits 78 with the
+    /// store left as it was.
+    pub fn guard(
+        &self,
+        check: impl Fn(&[u8]) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        let mut g = self.lock();
+        for (entry, _) in g.entries.values() {
+            if let EntryPayload::Normal(body) = &entry.payload {
+                check(body)?;
+            }
+        }
+        g.guard = Some(Box::new(check));
+        Ok(())
+    }
+
     /// Writes `entries` and holds them, and signals a snapshot once due.
     fn keep(&self, entries: Vec<Entry<TypeConfig>>) -> Result<(), Error> {
         let records: Vec<_> = entries.iter().cloned().map(Record::Entry).collect();
         let mut g = self.lock();
+        if let Some(check) = &g.guard {
+            let refused = entries.iter().find_map(|e| match &e.payload {
+                EntryPayload::Normal(body) => check(body).err(),
+                _ => None,
+            });
+            if let Some(e) = refused {
+                g.refused = true;
+                return Err(e);
+            }
+        }
         let framed = g.append(&records)?;
         g.since.0 += framed.iter().sum::<u64>();
         g.since.1 += entries.len() as u64;
@@ -511,7 +565,7 @@ impl RaftLogStorage<TypeConfig> for Store {
 
 #[cfg(test)]
 mod tests {
-    use openraft::{CommittedLeaderId, EntryPayload};
+    use openraft::CommittedLeaderId;
 
     use super::*;
 
@@ -761,6 +815,29 @@ mod tests {
         let state = store.get_log_state().await.unwrap();
         assert_eq!(state.last_purged_log_id, Some(upto));
         assert_eq!(store.lock().entries.keys().next(), Some(&51));
+    }
+
+    #[test]
+    fn a_guard_refuses_a_held_entry_at_start_and_a_new_one_before_writing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.keep(vec![entry(1, b"ok"), entry(2, b"bad")]).unwrap();
+        let check = |b: &[u8]| match b {
+            b"bad" => Err(Error::UnknownDigest {
+                command: "cut".into(),
+            }),
+            _ => Ok(()),
+        };
+        assert_eq!(store.guard(check).unwrap_err().exit_code(), 78);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.guard(check).unwrap();
+        store.keep(vec![entry(1, b"ok")]).unwrap();
+        let before = files(dir.path());
+        assert!(store.keep(vec![entry(2, b"ok"), entry(3, b"bad")]).is_err());
+        assert_eq!(store.exit_code(), Some(78));
+        assert_eq!(files(dir.path()), before);
     }
 
     #[test]
