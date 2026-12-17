@@ -1,0 +1,717 @@
+//! The replay thread of a class-3 join: it runs the ticks after the
+//! donor's core off the tick thread, and hands the signal state over at
+//! the first tick boundary the tick thread has not reached
+//! (`docs/concepts/joins.md`).
+//!
+//! For each tick from `k0 + 1` on, it advances the replay's copy of the
+//! command log, which runs `reduce` and `derive` ([`Log`]), reads the
+//! tick's inputs from their history by index ([`History`]) and runs
+//! `process` on its own signal state, which starts as the core. Its
+//! thread runs SCHED_OTHER under the denormal mode, which it takes with
+//! [`crate::setup::thread`] before it calls [`run`]; a tick computed
+//! without the mode ends the attempt.
+//!
+//! A read of an index the history no longer holds, aged out of the ring
+//! or overwritten by a later index, ends the attempt as `replay_too_slow`
+//! at once, and so does a replay the copy judges too slow. The reads of
+//! the first tick, input index `k0 + 1 - d` at content offset `d`, are
+//! checked so before anything else runs. Any other failed read follows
+//! the tick thread's rule: an index not there yet is waited for until
+//! the tick is due, then the input's fill stands in.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mfdk_describe::tick::{Inputs, Outcome, Outputs, Tick};
+use mfdk_mxl::read::{Failure, input_range, settle};
+use mfdk_time::IndexMath;
+
+use crate::clock::Clock;
+use crate::fpenv;
+use crate::handoff::{Answer, Giver, Offer};
+use crate::lane::{InputSpec, POLL_NS};
+use crate::schedule::Schedule;
+
+/// The replay's copy of the command log: in a runtime, the replica
+/// crate's `Replay`, whose `catch_up` and `advance` take each tick's
+/// commands in apply order and run `reduce`, and whose product state
+/// `derive` turns into the tick's params.
+pub trait Log {
+    /// What `process` takes for a tick.
+    type Params;
+    /// Why the copy ended the attempt.
+    type Failed;
+    /// Takes the commands of tick `k`, which starts at TAI `start`, and
+    /// derives its params: `Ok(false)` while the copy cannot take the tick
+    /// yet. Asked again until it answers true, then never again for `k`.
+    fn advance(&mut self, k: u64, start: u64) -> Result<bool, Self::Failed>;
+    /// The params of the tick the copy advanced to last.
+    fn params(&self) -> &Self::Params;
+    /// Whether a replay that ran `ticks` ticks holding `input` ns of input
+    /// in `wall` ns since it started keeps its budget: the replica crate's
+    /// `Budget::judge`.
+    fn keeps_pace(&self, ticks: u64, input: u64, wall: u64) -> bool;
+}
+
+/// The inputs of the replayed ticks, read from each input's flow by
+/// index: in a runtime, readers of the flows whose rings hold the
+/// history.
+pub trait History {
+    /// Reads the indices `range` of input `input`, as numbered in
+    /// [`Attempt::inputs`], for the tick being replayed.
+    fn read(&mut self, input: usize, range: Range<u64>) -> Result<(), Failure>;
+    /// The tick's inputs as `process` reads them, a failed read with the
+    /// input's fill as on the tick thread, and outputs written nowhere.
+    fn views(&mut self) -> (&dyn Inputs, &mut dyn Outputs);
+}
+
+/// What one replay attempt runs on.
+pub struct Attempt<'a, M, L, H> {
+    pub schedule: &'a Schedule<M>,
+    /// The domain's inputs: their rates and content offsets say which
+    /// indices a tick reads.
+    pub inputs: &'a [InputSpec],
+    pub log: L,
+    pub history: H,
+}
+
+/// How an attempt ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End<F> {
+    /// The tick thread took the state at tick `at`.
+    Handed { at: u64 },
+    /// `replay_too_slow`: the copy judged the replay too slow, or a read
+    /// found its index gone from the history.
+    TooSlow,
+    /// The copy ended the attempt.
+    Failed(F),
+    /// Tick `tick` ran without the denormal mode, or `process` changed it.
+    Fpenv { tick: u64 },
+    /// Asked to. An offer out then stays with the tick thread, which may
+    /// still take it.
+    Stopped,
+    /// The next tick has no instants on the timeline.
+    Timeline,
+}
+
+/// Replays the ticks from `core`, the donor's state after tick `k0`
+/// offered for tick `k0 + 1`, through `process`, a
+/// [`crate::host::Signal`]'s as a rule, until the tick thread takes the
+/// state over `giver`, the attempt fails, or `stop` is set.
+pub fn run<M, L, H, S>(
+    a: &mut Attempt<'_, M, L, H>,
+    core: Offer<S>,
+    mut process: impl FnMut(&mut S, &mut Tick<'_>, &L::Params) -> Outcome,
+    giver: &mut Giver<S>,
+    clock: &impl Clock,
+    stop: &AtomicBool,
+) -> End<L::Failed>
+where
+    M: IndexMath,
+    L: Log,
+    H: History,
+{
+    let started = clock.now();
+    let Offer {
+        at: first,
+        mut state,
+    } = core;
+    let Some(range) = a.schedule.range(first) else {
+        return End::Timeline;
+    };
+    if matches!(a.read(&range, true), Reads::Aged) {
+        return End::TooSlow;
+    }
+    let (mut k, mut ticks, mut input) = (first, 0, 0);
+    loop {
+        let (Some(times), Some(range)) = (a.schedule.times(k), a.schedule.range(k)) else {
+            return End::Timeline;
+        };
+        // The state is the one after tick k - 1 until tick k runs.
+        let mut advanced = false;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return End::Stopped;
+            }
+            if giver.asked().is_some_and(|asked| asked < k) {
+                match hand(giver, k, state, clock, stop) {
+                    Hand::Taken => return End::Handed { at: k },
+                    Hand::Missed(back) => state = back,
+                    Hand::Stopped => return End::Stopped,
+                }
+                continue;
+            }
+            if !advanced {
+                match a.log.advance(k, times.start) {
+                    Ok(done) => advanced = done,
+                    Err(failed) => return End::Failed(failed),
+                }
+            }
+            if advanced {
+                match a.read(&range, clock.now() >= times.due) {
+                    Reads::Settled => break,
+                    Reads::Aged => return End::TooSlow,
+                    Reads::Waiting => {}
+                }
+            }
+            clock.sleep_until(clock.now().saturating_add(POLL_NS));
+        }
+        let mode = fpenv::is_set();
+        let (ins, outs) = a.history.views();
+        let mut tick = Tick::new(range, times.start, ins, outs);
+        process(&mut *state, &mut tick, a.log.params());
+        if !(mode && fpenv::is_set()) {
+            return End::Fpenv { tick: k };
+        }
+        ticks += 1;
+        input += times.end - times.start;
+        if !a
+            .log
+            .keeps_pace(ticks, input, clock.now().saturating_sub(started))
+        {
+            return End::TooSlow;
+        }
+        k += 1;
+    }
+}
+
+enum Reads {
+    Settled,
+    /// An index is not there yet and the tick is not due.
+    Waiting,
+    /// An index is gone from the history.
+    Aged,
+}
+
+impl<M: IndexMath, L, H: History> Attempt<'_, M, L, H> {
+    /// Reads every input of the tick over `range` of the domain's rate,
+    /// the tick being `due` or not.
+    fn read(&mut self, range: &Range<u64>, due: bool) -> Reads {
+        let mut waiting = false;
+        for (i, spec) in self.inputs.iter().enumerate() {
+            let indices = input_range(
+                self.schedule.math(),
+                self.schedule.rate(),
+                range.clone(),
+                spec.rate,
+                spec.format.discrete(),
+                spec.offset,
+            );
+            match self.history.read(i, indices.clone()) {
+                Err(failure) if aged(failure, indices.start) => return Reads::Aged,
+                read => waiting |= settle(read, due, true).is_none(),
+            }
+        }
+        if waiting {
+            Reads::Waiting
+        } else {
+            Reads::Settled
+        }
+    }
+}
+
+/// Whether a failed read of `index` found it gone from the history: aged
+/// out of the ring, or its slot holding a later index.
+fn aged(failure: Failure, index: u64) -> bool {
+    match failure {
+        Failure::TooLate => true,
+        Failure::Stale { found } => found > index,
+        _ => false,
+    }
+}
+
+enum Hand<S> {
+    Taken,
+    Missed(Box<S>),
+    Stopped,
+}
+
+/// Offers `state` for tick `at` and waits for the tick thread's answer.
+fn hand<S>(
+    giver: &mut Giver<S>,
+    at: u64,
+    state: Box<S>,
+    clock: &impl Clock,
+    stop: &AtomicBool,
+) -> Hand<S> {
+    giver.offer(at, state);
+    loop {
+        match giver.answer() {
+            Some(Answer::Taken(replaced)) => {
+                drop(replaced);
+                return Hand::Taken;
+            }
+            Some(Answer::Missed(offer)) => return Hand::Missed(offer.state),
+            None if stop.load(Ordering::Acquire) => return Hand::Stopped,
+            None => clock.sleep_until(clock.now().saturating_add(POLL_NS)),
+        }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    use std::thread;
+    use std::time::Duration;
+
+    use mfdk_describe::describe::{Fill, In, Video};
+    use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
+    use mfdk_describe::tick::{Read, Samples, SamplesMut};
+    use mfdk_mxl::flow::Format;
+    use mfdk_time::{Harness, Rate};
+
+    use super::*;
+    use crate::handoff::slot;
+    use crate::schedule::{Profile, Timing};
+
+    const MS: u64 = 1_000_000;
+    const TICK: u64 = 20 * MS;
+    const IN: In<Video> = In::new("in");
+
+    fn schedule() -> Schedule<Harness> {
+        let timing = Timing {
+            margin: 10 * MS,
+            hold: 10 * MS,
+            window: 8 * MS,
+            compute: 2 * MS,
+            jitter: 0,
+        };
+        let rate = Rate::new(50, 1).unwrap();
+        Schedule::new(Harness, rate, 1, 1, false, Profile::Replicated, timing).unwrap()
+    }
+
+    fn due(k: u64) -> u64 {
+        schedule().times(k).unwrap().due
+    }
+
+    fn input(offset: u64) -> InputSpec {
+        InputSpec {
+            name: "in".into(),
+            flow: String::new(),
+            format: Format::Video,
+            events: false,
+            rate: Rate::new(50, 1).unwrap(),
+            offset,
+            fill: Fill::Empty,
+            channels: 0,
+            frame: None,
+        }
+    }
+
+    /// TAI ns, which a sleep moves on to the instant slept until when it
+    /// `jumps`, and otherwise only the test moves.
+    struct Clocked {
+        now: AtomicU64,
+        jumps: bool,
+    }
+
+    fn clocked(now: u64, jumps: bool) -> Clocked {
+        Clocked {
+            now: AtomicU64::new(now),
+            jumps,
+        }
+    }
+
+    impl Clock for Clocked {
+        fn now(&self) -> u64 {
+            self.now.load(Ordering::SeqCst)
+        }
+
+        fn sleep_until(&self, t: u64) {
+            if self.jumps {
+                self.now.fetch_max(t, Ordering::SeqCst);
+            } else {
+                thread::sleep(Duration::from_micros(50));
+            }
+        }
+    }
+
+    /// A copy that cannot take each tick in `waits` once per entry, fails
+    /// at tick `fails`, and judges the replay too slow from `slow` ticks.
+    #[derive(Default)]
+    struct Script {
+        advanced: Vec<u64>,
+        waits: Vec<u64>,
+        fails: Option<u64>,
+        slow: Option<u64>,
+        judged: RefCell<Vec<(u64, u64, u64)>>,
+        params: u64,
+    }
+
+    impl Log for Script {
+        type Params = u64;
+        type Failed = u64;
+
+        fn advance(&mut self, k: u64, _: u64) -> Result<bool, u64> {
+            self.advanced.push(k);
+            if self.fails == Some(k) {
+                return Err(k);
+            }
+            if let Some(i) = self.waits.iter().position(|&w| w == k) {
+                self.waits.remove(i);
+                return Ok(false);
+            }
+            self.params = k;
+            Ok(true)
+        }
+
+        fn params(&self) -> &u64 {
+            &self.params
+        }
+
+        fn keeps_pace(&self, ticks: u64, input: u64, wall: u64) -> bool {
+            self.judged.borrow_mut().push((ticks, input, wall));
+            self.slow.is_none_or(|n| ticks < n)
+        }
+    }
+
+    /// Histories of grains that hold indices `oldest..=head`, but for a
+    /// read of `fails.0`, which fails with `fails.1`. Input 0's grain is
+    /// its index.
+    struct Ring {
+        oldest: u64,
+        head: Arc<AtomicU64>,
+        fails: Option<(u64, Failure)>,
+        reads: Vec<(usize, Range<u64>)>,
+        got: Got,
+        scratch: Scratch,
+    }
+
+    fn ring(oldest: u64, head: u64) -> Ring {
+        Ring {
+            oldest,
+            head: Arc::new(AtomicU64::new(head)),
+            fails: None,
+            reads: Vec::new(),
+            got: Got(None),
+            scratch: Scratch,
+        }
+    }
+
+    struct Got(Option<[u8; 8]>);
+
+    impl Inputs for Got {
+        fn grain(&self, _: &str) -> Read<&[u8]> {
+            match &self.0 {
+                Some(bytes) => Read::Ready(bytes),
+                None => Read::Missing,
+            }
+        }
+
+        fn samples(&self, _: &str) -> Read<&dyn Samples> {
+            Read::Missing
+        }
+
+        fn events(&self, _: &str) -> Read<Envelope<'_>> {
+            Read::Missing
+        }
+    }
+
+    struct Scratch;
+
+    impl Outputs for Scratch {
+        fn grain(&mut self, _: &str) -> &mut [u8] {
+            &mut []
+        }
+
+        fn samples(&mut self, _: &str) -> &mut dyn SamplesMut {
+            unimplemented!("no audio output")
+        }
+
+        fn events(&mut self, _: &str) -> EnvelopeWriter<'_> {
+            unimplemented!("no event output")
+        }
+    }
+
+    impl History for Ring {
+        fn read(&mut self, input: usize, range: Range<u64>) -> Result<(), Failure> {
+            self.reads.push((input, range.clone()));
+            let index = range.start;
+            let read = match self.fails {
+                Some((at, failure)) if at == index => Err(failure),
+                _ if index < self.oldest => Err(Failure::TooLate),
+                _ if index > self.head.load(Ordering::SeqCst) => Err(Failure::TooEarly),
+                _ => Ok(()),
+            };
+            if input == 0 {
+                self.got = Got(read.ok().map(|()| index.to_le_bytes()));
+            }
+            read
+        }
+
+        fn views(&mut self) -> (&dyn Inputs, &mut dyn Outputs) {
+            (&self.got, &mut self.scratch)
+        }
+    }
+
+    /// A tick and the grain of input 0 it read.
+    type Seen = (u64, Option<u64>);
+
+    fn seen(t: &mut Tick<'_>) -> Seen {
+        let k = t.index();
+        let got = match t.split().0.get(IN) {
+            Read::Ready(bytes) => Some(u64::from_le_bytes(bytes.try_into().unwrap())),
+            _ => None,
+        };
+        (k, got)
+    }
+
+    /// Runs an attempt from tick `first` on this thread, under the
+    /// denormal mode, and returns how it ended and the ticks `process` ran.
+    fn replay(
+        inputs: &[InputSpec],
+        log: Script,
+        history: Ring,
+        first: u64,
+        clock: &Clocked,
+    ) -> (End<u64>, Vec<Seen>, Script, Ring) {
+        fpenv::set();
+        let s = schedule();
+        let mut a = Attempt {
+            schedule: &s,
+            inputs,
+            log,
+            history,
+        };
+        let (mut giver, _taker) = slot();
+        let mut ran = Vec::new();
+        let core = Offer {
+            at: first,
+            state: Box::new(()),
+        };
+        let process = |_: &mut (), t: &mut Tick<'_>, _: &u64| {
+            ran.push(seen(t));
+            Outcome::Write
+        };
+        let end = run(
+            &mut a,
+            core,
+            process,
+            &mut giver,
+            clock,
+            &AtomicBool::new(false),
+        );
+        (end, ran, a.log, a.history)
+    }
+
+    fn fails(at: u64) -> Script {
+        Script {
+            fails: Some(at),
+            ..Script::default()
+        }
+    }
+
+    // Before the first replayed tick k0 + 1, its reads are checked: input
+    // index k0 + 1 - d at content offset d. One aged out of the history
+    // ends the attempt as replay_too_slow before the copy advances or
+    // `process` runs.
+    #[test]
+    fn the_first_ticks_reads_are_checked_before_anything_runs() {
+        let inputs = [input(3), input(0)];
+        let clock = clocked(due(100), true);
+        let (end, ran, log, history) = replay(&inputs, fails(13), ring(9, 100), 11, &clock);
+        assert_eq!(end, End::TooSlow);
+        assert_eq!(history.reads, [(0, 8..9)]);
+        assert!(log.advanced.is_empty());
+        assert!(ran.is_empty());
+
+        let (end, ran, log, history) = replay(&inputs, fails(13), ring(8, 100), 11, &clock);
+        assert_eq!(end, End::Failed(13));
+        assert_eq!(history.reads[..2], [(0, 8..9), (1, 11..12)]);
+        assert_eq!(log.advanced, [11, 12, 13]);
+        assert_eq!(ran, [(11, Some(8)), (12, Some(9))]);
+    }
+
+    // A read whose index aged out of the ring, or whose slot holds a later
+    // index, ends the attempt as replay_too_slow. A slot holding an
+    // earlier index is a failed read like any other: the fill stands in.
+    #[test]
+    fn a_read_gone_from_the_history_is_replay_too_slow() {
+        let inputs = [input(0)];
+        let clock = clocked(due(100), true);
+        let gone = [Failure::TooLate, Failure::Stale { found: 14 + 64 }];
+        for failure in gone {
+            let mut history = ring(0, 100);
+            history.fails = Some((14, failure));
+            let (end, ran, ..) = replay(&inputs, fails(16), history, 11, &clock);
+            assert_eq!(end, End::TooSlow, "{failure:?}");
+            assert_eq!(ran, [(11, Some(11)), (12, Some(12)), (13, Some(13))]);
+        }
+        let mut history = ring(0, 100);
+        history.fails = Some((14, Failure::Stale { found: 13 }));
+        let (end, ran, ..) = replay(&inputs, fails(16), history, 11, &clock);
+        assert_eq!(end, End::Failed(16));
+        assert_eq!(ran[3], (14, None));
+        assert_eq!(ran.len(), 5);
+    }
+
+    // An index not in the ring yet is waited for until its tick is due,
+    // as on the tick thread, and then the fill stands in.
+    #[test]
+    fn a_read_not_there_yet_waits_until_the_tick_is_due() {
+        let clock = clocked(due(11), true);
+        let (end, ran, ..) = replay(&[input(0)], fails(13), ring(0, 11), 11, &clock);
+        assert_eq!(end, End::Failed(13));
+        assert_eq!(ran, [(11, Some(11)), (12, None)]);
+        let now = clock.now();
+        assert!(due(12) <= now && now < due(12) + POLL_NS, "{now}");
+    }
+
+    // A copy that cannot take a tick yet is asked again, and the tick runs
+    // once it advanced; a copy that fails ends the attempt.
+    #[test]
+    fn the_replay_waits_for_its_copy_and_ends_with_its_failure() {
+        let log = Script {
+            waits: vec![12, 12],
+            ..fails(13)
+        };
+        let clock = clocked(due(100), true);
+        let (end, ran, log, _) = replay(&[input(0)], log, ring(0, 100), 11, &clock);
+        assert_eq!(end, End::Failed(13));
+        assert_eq!(log.advanced, [11, 12, 12, 12, 13]);
+        assert_eq!(ran, [(11, Some(11)), (12, Some(12))]);
+    }
+
+    // After every tick the copy judges the replay by the ticks run, the
+    // input time they hold and the wall time since the replay started.
+    #[test]
+    fn the_copy_judges_the_pace_after_every_tick() {
+        fpenv::set();
+        let s = schedule();
+        let clock = clocked(due(100), true);
+        let log = Script {
+            slow: Some(3),
+            ..fails(20)
+        };
+        let inputs = [input(0)];
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log,
+            history: ring(0, 100),
+        };
+        let (mut giver, _taker) = slot();
+        let core = Offer {
+            at: 11,
+            state: Box::new(()),
+        };
+        let process = |_: &mut (), _: &mut Tick<'_>, _: &u64| {
+            clock.now.fetch_add(5 * MS, Ordering::SeqCst);
+            Outcome::Write
+        };
+        let stop = AtomicBool::new(false);
+        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        assert_eq!(end, End::TooSlow);
+        let judged = a.log.judged.into_inner();
+        assert_eq!(
+            judged,
+            [
+                (1, TICK, 5 * MS),
+                (2, 2 * TICK, 10 * MS),
+                (3, 3 * TICK, 15 * MS)
+            ]
+        );
+    }
+
+    // A tick run without the denormal mode, or one `process` left
+    // changed, would hand over a state the other replicas do not hold.
+    #[test]
+    fn a_tick_without_the_denormal_mode_ends_the_attempt() {
+        fpenv::set();
+        let s = schedule();
+        let clock = clocked(due(100), true);
+        let inputs = [input(0)];
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log: fails(20),
+            history: ring(0, 100),
+        };
+        let stop = AtomicBool::new(false);
+        let (mut giver, _taker) = slot();
+        let core = |at| Offer {
+            at,
+            state: Box::new(()),
+        };
+        let clears = |_: &mut (), t: &mut Tick<'_>, _: &u64| {
+            if t.index() == 12 {
+                fpenv::clear();
+            }
+            Outcome::Write
+        };
+        let end = run(&mut a, core(11), clears, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Fpenv { tick: 12 });
+        let keeps = |_: &mut (), _: &mut Tick<'_>, _: &u64| Outcome::Write;
+        let end = run(&mut a, core(13), keeps, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Fpenv { tick: 13 });
+    }
+
+    // The replay runs off the tick thread, which takes the state after the
+    // tick before its own. The tick thread asks for tick 20, then passes
+    // 21 as one that asked just before an offer for 21 arrived, so that
+    // offer comes back and the replay goes on from it.
+    #[test]
+    fn the_tick_thread_takes_the_state_after_the_tick_before_its_own() {
+        let s = schedule();
+        let clock = clocked(due(20), false);
+        let history = ring(0, 20);
+        let head = history.head.clone();
+        let (mut giver, mut taker) = slot();
+        let mut live = Box::new(Vec::new());
+        assert!(!taker.take(20, &mut live));
+        let stop = AtomicBool::new(false);
+        let inputs = [input(0)];
+        let (end, handed) = thread::scope(|scope| {
+            let replay = scope.spawn(|| {
+                fpenv::set();
+                let mut a = Attempt {
+                    schedule: &s,
+                    inputs: &inputs,
+                    log: Script::default(),
+                    history,
+                };
+                let core = Offer {
+                    at: 11,
+                    state: Box::new(Vec::new()),
+                };
+                let process = |state: &mut Vec<Seen>, t: &mut Tick<'_>, _: &u64| {
+                    state.push(seen(t));
+                    Outcome::Write
+                };
+                run(&mut a, core, process, &mut giver, &clock, &stop)
+            });
+            thread::sleep(Duration::from_millis(20));
+            let mut k = 21;
+            let handed = loop {
+                k += 1;
+                head.store(k, Ordering::SeqCst);
+                clock.now.store(due(k), Ordering::SeqCst);
+                if taker.take(k, &mut live) {
+                    break Some(k);
+                }
+                if k > 5000 {
+                    stop.store(true, Ordering::Release);
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            (replay.join().unwrap(), handed)
+        });
+        let at = handed.expect("handed over");
+        assert_eq!(end, End::Handed { at });
+        assert!(at > 21);
+        let replayed: Vec<Seen> = (11..at).map(|t| (t, Some(t))).collect();
+        assert_eq!(*live, replayed);
+    }
+
+    #[test]
+    fn only_an_index_gone_or_overwritten_by_a_later_one_is_aged() {
+        assert!(aged(Failure::TooLate, 5));
+        assert!(aged(Failure::Stale { found: 6 }, 5));
+        assert!(!aged(Failure::Stale { found: 4 }, 5));
+        assert!(!aged(Failure::TooEarly, 5));
+        assert!(!aged(Failure::Late, 5));
+    }
+}

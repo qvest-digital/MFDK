@@ -14,6 +14,8 @@
 //! - [`gate`]: the no-allocation gate of RT code.
 //! - [`fault`]: the record of a fault in the function's code, written
 //!   before the process exits.
+//! - [`replay`]: the replay thread of a class-3 join, and [`handoff`],
+//!   the slot that hands its signal state to the tick thread.
 //!
 //! `docs/concepts/scheduler.md` describes the threads and rings.
 
@@ -32,6 +34,7 @@ pub mod clock;
 pub mod fault;
 pub mod fpenv;
 pub mod gate;
+pub mod handoff;
 pub mod hard;
 pub mod host;
 pub mod lane;
@@ -41,6 +44,7 @@ pub mod opener;
 pub mod params;
 pub mod preflight;
 pub mod pull;
+pub mod replay;
 pub mod ring;
 pub mod schedule;
 pub mod setup;
