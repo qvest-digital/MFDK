@@ -421,7 +421,7 @@ mod tests {
             .iter()
             .map(|e| match &e.body {
                 Body::Commands(c) => c.len(),
-                Body::EnableCommands(_) | Body::Decide { .. } => 0,
+                _ => 0,
             })
             .collect();
         assert_eq!(sizes, [2, 1]);

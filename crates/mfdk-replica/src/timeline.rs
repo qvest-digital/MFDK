@@ -191,7 +191,7 @@ impl State for Commands {
                 index: of,
                 verdicts,
             } => self.decide(index, of, &verdicts),
-            Body::EnableCommands(_) => {}
+            Body::EnableCommands(_) | Body::Baseline { .. } => {}
         }
         Ok(())
     }

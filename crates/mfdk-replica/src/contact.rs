@@ -217,6 +217,9 @@ pub struct Contact {
     slack_dropped: u64,
     jitter: Histogram,
     ticks: Fixed<Status, TICKS>,
+    /// The committed rank orders, oldest first: from when each applies,
+    /// the order, and whether this voter learned it past its deadline.
+    baselines: Fixed<(u64, Ids, bool), 4>,
     /// Slack records the other voters reported, for the leader's lead.
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     out: Box<Report>,
@@ -257,6 +260,7 @@ impl Contact {
             jitter: Histogram::default(),
             ticks: Fixed::new(),
             slack_in: Fixed::new(),
+            baselines: Fixed::new(),
             out: Box::default(),
         }
     }
@@ -513,9 +517,26 @@ impl Contact {
                 {
                     self.known.retain(|k| k.log_id.index != *index);
                 }
-                match decoded.and_then(|e| e.body.apply_min()) {
+                let apply = decoded.as_ref().and_then(|e| e.body.apply_min());
+                match apply {
                     Some(a) => self.committed(entry.log_id, a, None, now),
                     None => self.note_commit(entry.log_id),
+                }
+                if let Some(crate::entry::Body::Baseline { order, apply_ns }) =
+                    decoded.map(|e| e.body)
+                {
+                    let late = self
+                        .known
+                        .iter()
+                        .any(|k| k.log_id == entry.log_id && k.held != Held::InTime);
+                    if self.baselines.is_full() {
+                        self.baselines.remove(0);
+                    }
+                    let order =
+                        Fixed::from_slice(&order[..order.len().min(crate::report::MEMBERS * 2)]);
+                    let _ = self
+                        .baselines
+                        .push((apply_ns, order.unwrap_or_default(), late));
                 }
             }
         }
@@ -918,6 +939,29 @@ impl Contact {
                     && r.unresolved.len() < crate::report::UNRESOLVED
                     && !r.unresolved.contains(&index)
             })
+    }
+
+    /// This voter's rank for a tick starting at `t`, under the order
+    /// committed last that applies by then; 0 before any.
+    pub fn rank(&self, t: u64) -> u8 {
+        match self.baseline_at(t) {
+            Some((_, order, late)) => crate::baseline::rank(order, self.me, *late),
+            None => 0,
+        }
+    }
+
+    /// Whether the order that applies at `t` names this voter, learned in
+    /// time, from or after the start of its withdrawal: it resumes there.
+    pub fn named_from(&self, t: u64) -> bool {
+        let Some(w) = self.own.withdrawn else {
+            return false;
+        };
+        self.baseline_at(t)
+            .is_some_and(|(at, order, late)| *at >= w && !late && order.contains(&self.me))
+    }
+
+    fn baseline_at(&self, t: u64) -> Option<&(u64, Ids, bool)> {
+        self.baselines.iter().rev().find(|(at, _, _)| *at <= t)
     }
 
     /// Whether this voter holds `tick`: fenced and degraded, waiting for

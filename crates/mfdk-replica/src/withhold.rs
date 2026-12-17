@@ -6,8 +6,9 @@
 //! withheld when another committed other content, or at the end of the
 //! hold, `due + K + D + w`. A tick not fenced by its commit bound
 //! `due + K + D` is withheld. Every withheld tick withdraws the replica on
-//! every output; withdrawn, it commits only through on evidence until the
-//! caller resumes it at a unit boundary.
+//! every output; withdrawn, it commits only through on evidence until it
+//! resumes: at a unit boundary the caller chose, or where a committed
+//! rank order names it.
 //!
 //! ```text
 //! fenced --(passed, not degraded)--> committed
@@ -71,6 +72,9 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // that tick itself.
     if contact.named(t.output).is_some_and(|k| k <= t.index) && contact.withdrawn().is_none() {
         contact.withdraw(t.start);
+    }
+    if contact.named_from(t.start) {
+        contact.resume();
     }
     let held = contact.holds(t);
     let decision = if contact.named_at(t) {
@@ -345,5 +349,60 @@ mod tests {
         );
         assert_eq!(cs[0].withdrawn(), Some(0));
         assert_ne!(step(&mut cs[0], &next, TICK.due), Some(Decision::Committed));
+    }
+
+    // An order committed in time and naming a withdrawn replica resumes
+    // it where the order applies; one learned past its deadline ranks the
+    // replica last and resumes nothing.
+    #[test]
+    fn a_rank_order_naming_a_withdrawn_replica_resumes_it_where_it_applies() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::entry::{Body, Entry};
+        use crate::store::Change;
+
+        const AT: u64 = 40 * MS;
+        let mut cs = in_contact();
+        let order = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Baseline {
+                order: vec![2, 1, 3],
+                apply_ns: AT,
+            },
+        };
+        let raft = openraft::Entry::<crate::TypeConfig> {
+            log_id: LogId::new(CommittedLeaderId::new(1, 1), 7),
+            payload: EntryPayload::Normal(order.encode().unwrap()),
+        };
+        for (c, now) in [(0, 0), (1, AT)] {
+            cs[c].withdraw(0);
+            cs[c].follow(Change::Committed(&raft), now);
+        }
+        assert_eq!([cs[0].rank(AT - 1), cs[0].rank(AT)], [0, 1]);
+        assert_eq!(cs[1].rank(AT), 3, "learned late");
+        let tick = |index: u64| Computed {
+            tick: Tick {
+                index,
+                start: index * 20 * MS,
+                end: (index + 1) * 20 * MS,
+                due: (index + 1) * 20 * MS + 10 * MS,
+                ..TICK
+            },
+            ..computed(0)
+        };
+        assert_eq!(step(&mut cs[0], &tick(0), TICK.due), None, "withdrawn");
+        for now in (TICK.due..=70 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        assert_eq!(
+            step(&mut cs[0], &tick(2), 70 * MS),
+            Some(Decision::Committed)
+        );
+        assert_eq!(cs[0].withdrawn(), None);
+        assert_ne!(
+            step(&mut cs[1], &tick(2), 70 * MS),
+            Some(Decision::Committed)
+        );
     }
 }

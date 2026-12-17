@@ -257,6 +257,8 @@ pub enum Body {
     /// The leader's decision on each command of the entry at log index
     /// `index`, which an engine voter held unresolved, by position.
     Decide { index: u64, verdicts: Vec<Verdict> },
+    /// The engine replicas' rank order from `apply_ns` on, best first.
+    Baseline { order: Vec<NodeId>, apply_ns: u64 },
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -293,6 +295,7 @@ impl Body {
                     _ => None,
                 })
                 .min(),
+            Body::Baseline { apply_ns, .. } => Some(*apply_ns),
         }
     }
 }
