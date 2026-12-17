@@ -27,6 +27,8 @@ pub const RUNS: usize = 16;
 pub const UNRESOLVED: usize = 64;
 /// The most unit records one report carries.
 pub const UNITS: usize = 16;
+/// The most input records one report carries.
+pub const INPUTS: usize = 16;
 /// The largest frame of a report, length included. A report with every
 /// field at capacity takes about 9.3 KiB, more than 8 KiB.
 pub const MAX_REPORT: usize = 12 << 10;
@@ -72,6 +74,18 @@ pub struct Report {
     pub unresolved: Vec<u64, UNRESOLVED>,
     /// The sender's newest unit hashes, oldest first.
     pub units: Vec<UnitRecord, UNITS>,
+    /// What the sender reads of each input.
+    pub inputs: Vec<InputRecord, INPUTS>,
+}
+
+/// One engine's view of one input.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRecord {
+    pub input: u16,
+    /// The readable history of its flow, in ns.
+    pub history_ns: u64,
+    /// A digest of its flow definition.
+    pub flow: u64,
 }
 
 /// One replica's hash of one unit of an output.
@@ -179,6 +193,13 @@ pub struct Own {
     /// The sender's clock lay within g of a majority when it built the
     /// report.
     pub clock_verified: bool,
+    /// The clock guard the sender's descriptor declares, in ns: the g it
+    /// requires of the set.
+    pub required_g: Option<u64>,
+    /// The margin the sender's input arrivals require, in ns.
+    pub required_m: Option<u64>,
+    /// Bit i: the sender reads input i.
+    pub readable: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +250,9 @@ pub(crate) fn full() -> Report {
         tai_offset_s: i32::MIN,
         stepped_at: Some(u64::MAX),
         clock_verified: true,
+        required_g: Some(u64::MAX),
+        required_m: Some(u64::MAX),
+        readable: u64::MAX,
     };
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {
@@ -284,6 +308,15 @@ pub(crate) fn full() -> Report {
     }
     for _ in 0..UNRESOLVED {
         r.unresolved.push(u64::MAX).unwrap();
+    }
+    for _ in 0..INPUTS {
+        r.inputs
+            .push(InputRecord {
+                input: u16::MAX,
+                history_ns: u64::MAX,
+                flow: u64::MAX,
+            })
+            .unwrap();
     }
     for _ in 0..UNITS {
         r.units

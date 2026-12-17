@@ -354,7 +354,7 @@ fn reverted(
                     }
                 }
             }
-            Body::EnableCommands(_) | Body::Baseline { .. } | Body::UnitVerdict { .. } => {}
+            _ => {}
         }
     }
     placed
@@ -388,6 +388,7 @@ mod tests {
             w: 8 * MS,
             g: 6 * MS,
             d: 10 * MS,
+            m: 0,
             cap: 80 * MS,
         };
         let mut c = Contact::new(1, Role::Engine, timing);

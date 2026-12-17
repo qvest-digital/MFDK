@@ -152,6 +152,7 @@ impl Case {
             w: 8 * MS,
             g: 6 * MS,
             d: 10 * MS,
+            m: 0,
             cap: 80 * MS,
         };
         Case {

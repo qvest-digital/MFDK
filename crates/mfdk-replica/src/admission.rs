@@ -214,9 +214,7 @@ impl Admission {
                 return Ok(Vec::new());
             }
             Body::Commands(commands) => commands,
-            Body::Decide { .. } | Body::Baseline { .. } | Body::UnitVerdict { .. } => {
-                return Ok(Vec::new());
-            }
+            _ => return Ok(Vec::new()),
         };
 
         let mut out = Vec::with_capacity(commands.len());
@@ -313,7 +311,7 @@ pub fn entry_lacking(
         Body::Commands(commands) => {
             lacking(commands.iter().map(|(e, _)| (&e.name, &e.digest)), known)
         }
-        Body::Decide { .. } | Body::Baseline { .. } | Body::UnitVerdict { .. } => None,
+        _ => None,
     }
 }
 

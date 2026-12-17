@@ -187,6 +187,7 @@ mod tests {
         w: 8 * MS,
         g: 6 * MS,
         d: 10 * MS,
+        m: 0,
         cap: 80 * MS,
     };
     // Tick 0 of a 50p output with M = 10 ms: ends at 20 ms, due at 30 ms,
