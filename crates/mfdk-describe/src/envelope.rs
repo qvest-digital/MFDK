@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-pub use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, EVENT_HEADER_BYTES};
+pub use crate::describe::{ENVELOPE_HEADER_BYTES, EVENT_HEADER_BYTES};
 
 const MAGIC: &[u8; 4] = b"MFEV";
 const VERSION: u8 = 1;
@@ -125,7 +125,7 @@ impl<'a> EnvelopeWriter<'a> {
     /// refuses an output whose envelope exceeds its `maxBytes`.
     ///
     /// ```
-    /// use mfdk_mxl::envelope::{Envelope, EnvelopeWriter};
+    /// use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
     /// let mut grain = [0u8; 64];
     /// let mut tally = EnvelopeWriter::start(&mut grain, 4, 8);
     /// tally.push(b"cam 1").unwrap();

@@ -11,16 +11,18 @@
 //! - [`flow`]: flow definitions from a resolved geometry, and the check of
 //!   an input flow against its port.
 //! - [`member`]: the member flow id of each engine slot.
-//! - [`envelope`]: the events of a tick in one data grain.
+//! - [`envelope`]: the events of a tick in one data grain, from
+//!   `mfdk-describe`, where a tick's event views read and write it.
 //!
 //! libmxl is loaded at run time through `mxl-sys`; `docs/concepts/mxl-io.md`
 //! describes the policy.
 
 pub mod domain;
-pub mod envelope;
 pub mod flow;
 pub mod member;
 pub mod read;
 pub mod write;
+
+pub use mfdk_describe::envelope;
 
 pub use member::{MEMBER_NAMESPACE, MemberError, check_listed, member_flow_id};
