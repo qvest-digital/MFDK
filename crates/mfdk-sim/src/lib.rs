@@ -41,6 +41,18 @@
 //! because the install restored the product state. It does not run
 //! `Replay`: the seed, the apply order, the waits and the purge hold are
 //! tested in `mfdk-replica`.
+//! A case can have voters depart: each runs the real [`Drain`] from its
+//! departure on, and the leader stamps a `Departure` for each one the
+//! real departure gate ([`Contact::grant`]) passes, which the voter writes
+//! until; a voter that leaves sends, folds and decides nothing from then
+//! on. A departing leader hands over by the real [`Silence`]: once an
+//! engine voter that does not depart caught up with its log, the model
+//! elects the first such one after an election timeout drawn from 300 to
+//! 600 ms, and the old leader appends nothing meanwhile; heartbeats back
+//! on before then cancel that election. A case can
+//! replace each voter that left: after a delay a new incarnation with a
+//! fresh id installs the leader's snapshot as above, and the model swaps
+//! it into the configuration at every voter at once.
 //! The content of a tick is the entries held in time up to it; an
 //! unresolved entry is left out. The run reports every tick two voters
 //! committed with different content.
@@ -49,6 +61,7 @@ use std::collections::BTreeMap;
 
 use mfdk_replica::NodeId;
 use mfdk_replica::contact::{Contact, Held, Known, PERIOD, Tick, Timing};
+use mfdk_replica::depart::{Class, Departure, Drain, Seen, Set, Silence, Step};
 use mfdk_replica::join::{Attempts, Budget, CoreRequest, Failed, Pace, Retry};
 use mfdk_replica::report::{Config, Report, Role, UnitRecord};
 use mfdk_replica::withhold::{self, Computed, Decision};
@@ -150,6 +163,14 @@ pub struct Class3 {
     pub snapshots: Option<u64>,
 }
 
+/// From this true time, ms after the start, `voter` departs as `class`.
+#[derive(Clone, Copy, Debug)]
+pub struct Depart {
+    pub voter: usize,
+    pub at_ms: u64,
+    pub class: Class,
+}
+
 /// A change of timing the leader stamps at its floor.
 #[derive(Clone, Copy, Debug)]
 pub struct Raise {
@@ -172,6 +193,12 @@ pub struct Case {
     pub elect: Option<Elect>,
     pub install: Option<Install>,
     pub class3: Option<Class3>,
+    pub departs: Vec<Depart>,
+    /// The leader stamps departures with the gate open whatever it finds,
+    /// as a leader without the gate would.
+    pub no_gate: bool,
+    /// A voter that left is replaced this many ms later.
+    pub replace_ms: Option<u64>,
     /// The output's tick and margin M.
     pub tau: u64,
     pub margin: u64,
@@ -217,6 +244,9 @@ impl Case {
             elect: None,
             install: None,
             class3: None,
+            departs: vec![],
+            no_gate: false,
+            replace_ms: None,
             tau: 20 * MS,
             margin: 10 * MS,
             timing,
@@ -259,6 +289,18 @@ pub struct Outcome {
     pub handoffs: u64,
     /// When the last hand-off was, true ms after the start.
     pub handoff_ms: Option<u64>,
+    /// Each voter's committed `Departure`'s apply point, ms after the start.
+    pub departed_ms: Vec<Option<u64>>,
+    /// The start of the last tick each voter committed, ms after the start.
+    pub last_ms: Vec<Option<u64>>,
+    /// The leader at the end, and the elections the model held.
+    pub leader: usize,
+    pub elections: u64,
+    /// When each replacement joined, ms after the start; voters are
+    /// numbered in the order they joined.
+    pub joined_ms: Vec<Option<u64>>,
+    /// The most voters of the configuration gone at once.
+    pub gone_at_once: usize,
 }
 
 /// A class-3 join in flight: its attempt seeded and asked at `at`, true
@@ -276,9 +318,10 @@ struct Join {
 #[derive(Clone, Copy)]
 struct Entry {
     log_id: LogId<NodeId>,
-    /// None for the entry a new term opens with.
+    /// None for the entry a new term opens with and for a departure.
     apply: Option<u64>,
     raise: Option<Timing>,
+    departure: Option<Departure>,
 }
 
 enum Msg {
@@ -326,6 +369,9 @@ struct Voter {
     /// The state of each tick computed while a join runs, by tick.
     states: BTreeMap<u64, u64>,
     join: Option<Join>,
+    drain: Option<Drain>,
+    /// It left: it sends, folds and decides nothing more.
+    gone: bool,
 }
 
 impl Voter {
@@ -357,6 +403,17 @@ struct Sim<'a> {
     contents: BTreeMap<u64, (usize, u64)>,
     install: Option<Install>,
     installed: Option<usize>,
+    departs: Vec<Depart>,
+    /// The departures this term's leader stamped.
+    granted: Vec<(NodeId, Class)>,
+    silence: Silence,
+    /// The pending election is the hand-over's: heartbeats back on cancel
+    /// it.
+    succession: bool,
+    /// The voters of the configuration.
+    config: Vec<usize>,
+    /// Voters that left, each with the true time its replacement joins.
+    replacing: Vec<(u64, usize)>,
     out: Outcome,
 }
 
@@ -370,6 +427,9 @@ fn id(term: u64, leader: usize, index: u64) -> LogId<NodeId> {
 
 impl Sim<'_> {
     fn stalled(&self, v: usize, part: Part) -> Option<u64> {
+        if self.voters[v].gone {
+            return Some(u64::MAX);
+        }
         self.case
             .stalls
             .iter()
@@ -388,6 +448,13 @@ impl Sim<'_> {
             return;
         }
         self.install = None;
+        self.install_into(i.voter, i.len);
+        self.installed = Some(i.voter);
+    }
+
+    /// Voter `v` takes the leader's snapshot and decides no tick for `len`
+    /// ns.
+    fn install_into(&mut self, v: usize, len: u64) {
         let leader = &self.voters[self.leader];
         let newest = leader.folded.iter().map(|id| id.index).max().unwrap_or(0);
         let Some(last) = leader.log.get(&leader.committed.max(newest)) else {
@@ -414,7 +481,7 @@ impl Sim<'_> {
             leader.lacking,
             leader.next_tick,
         );
-        let voter = &mut self.voters[i.voter];
+        let voter = &mut self.voters[v];
         voter.log.retain(|&k, _| k > last.index);
         voter.log.extend(log);
         voter.committed = voter.committed.max(last.index);
@@ -426,7 +493,7 @@ impl Sim<'_> {
         voter.next_tick = next_tick;
         voter.unit = next_tick;
         voter.starting = false;
-        voter.installing = self.t + i.len;
+        voter.installing = self.t + len;
         voter.contact.installed(last);
         voter.contact.set_shadow(true);
         if self.case.class3.is_some() {
@@ -444,7 +511,6 @@ impl Sim<'_> {
                 attempts: Attempts::new(c3.history),
             });
         }
-        self.installed = Some(i.voter);
     }
 
     /// The class-3 join of voter `v`: asks the donor its contact core names
@@ -594,6 +660,9 @@ impl Sim<'_> {
                         if let Some(apply) = e.apply {
                             v.contact.stored(e.log_id, apply, e.raise, now);
                         }
+                        if let Some(d) = e.departure {
+                            v.contact.note_departure(e.log_id, d, false);
+                        }
                     }
                     let last = v.last();
                     while v.committed < commit.min(last) {
@@ -613,7 +682,7 @@ impl Sim<'_> {
     }
 
     fn advance_commit(&mut self) {
-        let mut acked = self.acked.clone();
+        let mut acked: Vec<u64> = self.config.iter().map(|&v| self.acked[v]).collect();
         acked.sort_unstable();
         let majority = acked[acked.len() - (acked.len() / 2 + 1)];
         let v = &mut self.voters[self.leader];
@@ -644,6 +713,7 @@ impl Sim<'_> {
             log_id: id(self.term, l, index),
             apply: Some(apply),
             raise,
+            departure: None,
         };
         let v = &mut self.voters[l];
         v.log.insert(index, e);
@@ -658,7 +728,7 @@ impl Sim<'_> {
     fn replicate(&mut self) {
         let (l, term) = (self.leader, self.term);
         let commit = self.voters[l].committed;
-        for to in (0..self.voters.len()).filter(|&to| to != l) {
+        for to in self.config.clone().into_iter().filter(|&to| to != l) {
             let entries = self.voters[l]
                 .log
                 .range(self.acked[to] + 1..)
@@ -692,16 +762,185 @@ impl Sim<'_> {
             log_id: id(self.term, self.leader, index),
             apply: None,
             raise: None,
+            departure: None,
         };
         v.log.insert(index, opening);
         self.acked.fill(0);
         self.acked[self.leader] = index;
+        self.granted.clear();
+        self.silence = Silence::new(false);
+        self.succession = false;
+        self.out.elections += 1;
+    }
+
+    /// Stamps a `Departure` for each departure the leader's gate passes,
+    /// at the floor.
+    fn grant(&mut self) {
+        let l = self.leader;
+        let now = self.voters[l].local(self.t);
+        let grants = if self.case.no_gate {
+            let all: Vec<_> = (0..self.voters.len())
+                .filter_map(|v| Some((v as NodeId + 1, self.voters[v].drain.as_ref()?.class())))
+                .filter(|(v, _)| !self.granted.iter().any(|g| g.0 == *v))
+                .collect();
+            all
+        } else {
+            self.voters[l].contact.grant(now, &self.granted)
+        };
+        for (voter, class) in grants {
+            let tick = self.case.tau;
+            let floor = (now.div_ceil(tick) * tick + self.case.lead_ticks * tick).max(self.floor);
+            self.floor = floor;
+            let index = self.voters[l].last() + 1;
+            let departure = Departure {
+                voter,
+                class,
+                apply_ns: floor,
+            };
+            let e = Entry {
+                log_id: id(self.term, l, index),
+                apply: None,
+                raise: None,
+                departure: Some(departure),
+            };
+            let v = &mut self.voters[l];
+            v.log.insert(index, e);
+            v.contact.raise_floor(floor);
+            v.contact.note_departure(e.log_id, departure, false);
+            self.acked[l] = index;
+            self.granted.push((voter, class));
+        }
+    }
+
+    /// Starts the departures whose time came, and steps every departing
+    /// voter's drain: a departing leader goes silent once a successor
+    /// caught up, which schedules an election; a voter that leaves is gone,
+    /// and replaced if the case says so.
+    fn depart(&mut self) {
+        let start = self.t - ORIGIN;
+        while let Some(i) = self.departs.iter().position(|d| start >= d.at_ms * MS) {
+            let d = self.departs.remove(i);
+            let set = Set {
+                role: self.voter_role(d.voter),
+                two_plus_w: self.case.witness,
+                grace: 690_000 * MS,
+                skew: 40 * MS,
+            };
+            let voter = &mut self.voters[d.voter];
+            voter.contact.depart(Some(d.class), d.class.gated());
+            voter.drain = Some(Drain::new(
+                d.class,
+                d.class.hands_over(true),
+                set,
+                voter.local(self.t),
+            ));
+        }
+        for v in 0..self.voters.len() {
+            let leads = v == self.leader;
+            let voter = &self.voters[v];
+            if voter.drain.is_none() || voter.gone {
+                continue;
+            }
+            let now = voter.local(self.t);
+            let contact = &voter.contact;
+            let successor = contact.has_successor(now);
+            let other_set = self.config.iter().any(|&u| {
+                self.voters[u].contact.role() != contact.role()
+                    && contact.in_contact(u as NodeId + 1, now)
+            });
+            if leads && voter.drain.as_ref().unwrap().class().hands_over(true) {
+                self.silence.depart();
+                let last = voter.last();
+                let caught_up = self.config.iter().copied().find(|&u| {
+                    let id = u as NodeId + 1;
+                    self.acked[u] == last
+                        && contact.successor(id, now)
+                        && contact.in_contact(id, now)
+                });
+                let quiet = self.silence.observe(true, successor, caught_up.is_some());
+                if quiet == Some(true) && self.succession {
+                    self.elect = None;
+                    self.succession = false;
+                }
+                if let (Some(false), None, Some(u)) = (quiet, &self.elect, caught_up) {
+                    self.succession = true;
+                    let timeout = self.rng.range(300, 600);
+                    let mut voters = vec![u];
+                    voters.extend(self.config.iter().filter(|&&x| x != u));
+                    self.elect = Some(Elect {
+                        at_ms: start / MS + timeout,
+                        voters,
+                    });
+                }
+            }
+            let voter = &mut self.voters[v];
+            let seen = Seen {
+                leads,
+                departure: voter.contact.departure(),
+                other_set,
+                successor,
+            };
+            let drain = voter.drain.as_mut().unwrap();
+            let step = drain.step(seen, now);
+            voter.contact.depart(Some(drain.class()), drain.gated());
+            if let Some(a) = voter.contact.departure().filter(|d| d.1).map(|d| d.0) {
+                self.out.departed_ms[v] = Some((a - ORIGIN) / MS);
+            }
+            if let Step::Leave(_) = step {
+                voter.gone = true;
+                if let Some(after) = self.case.replace_ms {
+                    self.replacing.push((self.t + after * MS, v));
+                }
+            }
+        }
+        let gone = self.config.iter().filter(|&&v| self.voters[v].gone);
+        self.out.gone_at_once = self.out.gone_at_once.max(gone.count());
+    }
+
+    /// Replaces each voter that left once its replacement's time came: a
+    /// new voter of its role and a fresh id installs the leader's
+    /// snapshot, and takes its place in the configuration at every voter.
+    fn replace(&mut self) {
+        while let Some(i) = self.replacing.iter().position(|r| self.t >= r.0) {
+            let (_, old) = self.replacing.remove(i);
+            let v = self.voters.len();
+            let role = self.voter_role(old);
+            let mut voter = new_voter(self.case, &mut self.rng, v, role);
+            voter.term = self.term;
+            self.voters.push(voter);
+            self.acked.push(0);
+            self.out.committed_by.push(0);
+            self.out.departed_ms.push(None);
+            self.out.last_ms.push(None);
+            self.out.joined_ms.push(Some((self.t - ORIGIN) / MS));
+            for slot in &mut self.config {
+                if *slot == old {
+                    *slot = v;
+                }
+            }
+            let config = config_of(&self.config);
+            for &u in &self.config {
+                self.voters[u].contact.set_config(config.clone(), &[]);
+            }
+            self.install_into(v, 50 * MS);
+        }
+    }
+
+    fn voter_role(&self, v: usize) -> mfdk_replica::report::Role {
+        self.voters[v].contact.role()
     }
 
     fn leader(&mut self) {
         if self.stalled(self.leader, Part::Control).is_some() {
             return;
         }
+        if self.silence.handing_over() {
+            if self.t.is_multiple_of(2 * MS) {
+                self.replicate();
+            }
+            return;
+        }
+        self.grant();
         let case = self.case;
         let start = self.t - ORIGIN;
         if let Some(i) = self.raises.iter().position(|r| start >= r.at_ms * MS) {
@@ -729,6 +968,9 @@ impl Sim<'_> {
         if self.stalled(v, Part::Commit).is_none() {
             let voter = &mut self.voters[v];
             for e in std::mem::take(&mut voter.commits) {
+                if let Some(d) = e.departure {
+                    voter.contact.note_departure(e.log_id, d, true);
+                }
                 match e.apply {
                     Some(apply) => voter.contact.committed(e.log_id, apply, e.raise, local),
                     None => voter.contact.note_commit(e.log_id),
@@ -799,7 +1041,7 @@ impl Sim<'_> {
             let state = applied.iter().fold(voter.state, |s, &index| {
                 s.wrapping_mul(0x100_0000_01b3) ^ index
             });
-            let units = case.install.is_some();
+            let units = case.install.is_some() || case.replace_ms.is_some();
             let joining = voter.join.is_some();
             let signal = mix(voter.signal, state);
             let content = if case.class3.is_some() { signal } else { state };
@@ -860,6 +1102,7 @@ impl Sim<'_> {
             }
             self.out.committed += 1;
             self.out.committed_by[v] += 1;
+            self.out.last_ms[v] = Some((start - ORIGIN) / MS);
             if self.installed == Some(v) {
                 self.out.after_install += 1;
             }
@@ -874,58 +1117,71 @@ impl Sim<'_> {
     }
 }
 
+/// The configuration of the voters `voters`.
+fn config_of(voters: &[usize]) -> Config {
+    let ids = voters.iter().map(|&v| v as NodeId + 1);
+    let mut config = Config::default();
+    config.sets.push(heapless::Vec::from_iter(ids)).unwrap();
+    config
+}
+
+/// Voter `v` of `role`, its clock offset drawn within g unless the case
+/// gives it.
+fn new_voter(case: &Case, rng: &mut Rng, v: usize, role: Role) -> Voter {
+    let mut contact = Contact::new(v as NodeId + 1, role, case.timing);
+    if role == Role::Engine {
+        contact.set_identity([1; 32], Default::default(), [0; 32]);
+        contact.set_built(true, false);
+    }
+    let g = case.timing.g;
+    let offset = case
+        .offsets
+        .get(v)
+        .copied()
+        .unwrap_or_else(|| rng.range(0, 2 * g) as i64 - g as i64);
+    let local = ORIGIN.checked_add_signed(offset).unwrap();
+    Voter {
+        contact,
+        offset,
+        term: 1,
+        next_period: local + rng.range(0, PERIOD - 1),
+        inbox: BTreeMap::new(),
+        log: BTreeMap::new(),
+        commits: vec![],
+        committed: 0,
+        next_tick: 0,
+        state: 0,
+        folded: std::collections::BTreeSet::new(),
+        lacking: 0,
+        starting: offset.unsigned_abs() > g,
+        pending: vec![],
+        installing: 0,
+        unit: 0,
+        signal: 0,
+        states: BTreeMap::new(),
+        join: None,
+        drain: None,
+        gone: false,
+    }
+}
+
 /// Runs `case` and returns what it produced. The same case always
 /// produces the same outcome.
 pub fn run(case: &Case) -> Outcome {
     let mut rng = Rng::new(case.seed);
-    let ids: Vec<NodeId> = (1..=case.voters as NodeId).collect();
-    let mut config = Config::default();
-    config
-        .sets
-        .push(heapless::Vec::from_slice(&ids).unwrap())
-        .unwrap();
+    let members: Vec<usize> = (0..case.voters).collect();
+    let config = config_of(&members);
     let engines = case.voters - usize::from(case.witness);
     let voters = (0..case.voters)
-        .map(|i| {
-            let role = if i < engines {
+        .map(|v| {
+            let role = if v < engines {
                 Role::Engine
             } else {
                 Role::Witness
             };
-            let mut contact = Contact::new(ids[i], role, case.timing);
-            contact.set_config(config.clone(), &[]);
-            if role == Role::Engine {
-                contact.set_identity([1; 32], Default::default(), [0; 32]);
-                contact.set_built(true, false);
-            }
-            let g = case.timing.g;
-            let offset = case
-                .offsets
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| rng.range(0, 2 * g) as i64 - g as i64);
-            let local = ORIGIN.checked_add_signed(offset).unwrap();
-            Voter {
-                contact,
-                offset,
-                term: 1,
-                next_period: local + rng.range(0, PERIOD - 1),
-                inbox: BTreeMap::new(),
-                log: BTreeMap::new(),
-                commits: vec![],
-                committed: 0,
-                next_tick: 0,
-                state: 0,
-                folded: std::collections::BTreeSet::new(),
-                lacking: 0,
-                starting: false,
-                pending: vec![],
-                installing: 0,
-                unit: 0,
-                signal: 0,
-                states: BTreeMap::new(),
-                join: None,
-            }
+            let mut voter = new_voter(case, &mut rng, v, role);
+            voter.contact.set_config(config.clone(), &[]);
+            voter
         })
         .collect();
     let mut sim = Sim {
@@ -946,26 +1202,36 @@ pub fn run(case: &Case) -> Outcome {
         contents: BTreeMap::new(),
         install: case.install,
         installed: None,
+        departs: case.departs.clone(),
+        granted: vec![],
+        silence: Silence::new(false),
+        succession: false,
+        config: members,
+        replacing: vec![],
         out: Outcome {
             committed_by: vec![0; case.voters],
+            departed_ms: vec![None; case.voters],
+            last_ms: vec![None; case.voters],
+            joined_ms: vec![None; case.voters],
             ..Outcome::default()
         },
     };
-    for v in &mut sim.voters {
-        v.starting = v.offset.unsigned_abs() > case.timing.g;
-    }
     let end = ORIGIN + case.run_ms * MS;
     while sim.t < end {
         sim.elect();
         sim.install();
+        sim.depart();
+        sim.replace();
         sim.deliver();
         sim.leader();
-        for v in 0..case.voters {
+        for v in 0..sim.voters.len() {
             sim.contact(v);
         }
-        for v in 0..engines {
-            sim.join(v);
-            sim.ticks(v);
+        for v in 0..sim.voters.len() {
+            if sim.voters[v].contact.role() == Role::Engine {
+                sim.join(v);
+                sim.ticks(v);
+            }
         }
         sim.t += STEP;
     }
@@ -989,5 +1255,6 @@ pub fn run(case: &Case) -> Outcome {
             .push(sim.explicit.iter().map(|&id| held(id)).collect());
     }
     sim.out.unresolved = unresolved.len() as u64;
+    sim.out.leader = sim.leader;
     sim.out
 }
