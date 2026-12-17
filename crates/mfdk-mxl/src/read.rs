@@ -102,6 +102,23 @@ impl<'r> SampleView<'r> {
     }
 }
 
+impl Reader<'_, '_> {
+    /// The payload bytes of each grain slot of a discrete flow.
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+}
+
+impl mfdk_describe::tick::Samples for SampleView<'_> {
+    fn channels(&self) -> usize {
+        SampleView::channels(self)
+    }
+
+    fn channel(&self, channel: usize) -> [&[u8]; 2] {
+        SampleView::channel(self, channel)
+    }
+}
+
 /// A reader of one input flow.
 pub struct Reader<'d, 'l> {
     domain: &'d Domain<'l>,

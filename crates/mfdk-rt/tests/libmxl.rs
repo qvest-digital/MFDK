@@ -1,0 +1,787 @@
+//! The tick loops against libmxl, on a tmpfs domain. Ignored unless
+//! MFDK_DOMAIN_RUNTIME names a domain runtime's prefix.
+
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use std::{env, fs, process, ptr, thread};
+
+use mfdk_describe::describe::Fill;
+use mfdk_describe::describe::{Audio, In, Out, Video};
+use mfdk_describe::tick::{Outcome, Read, Tick};
+use mfdk_mxl::domain::Domain;
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
+use mfdk_mxl::member_flow_id;
+use mfdk_mxl::read::Failure;
+use mfdk_mxl::write::GrainWriter;
+use mfdk_rt::clock::Clock;
+use mfdk_rt::lane::{
+    Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
+};
+use mfdk_rt::params::{Feeder, Slot, feed};
+use mfdk_rt::schedule::{Profile, Schedule, Timing};
+use mfdk_rt::{hard, opener, pull};
+use mfdk_time::{IndexMath, Mxl, Rate};
+use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlGrainInfo};
+
+const MS: u64 = 1_000_000;
+const OUTPUT: &str = "6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b";
+const INPUT: &str = "0b9e8d7c-6f5a-4b3c-9d2e-1f0a9b8c7d6e";
+const IN: In<Video> = In::new("in");
+const OUT: Out<Video> = Out::new("out");
+const AUDIO: Out<Audio> = Out::new("out");
+
+fn libmxl() -> Libmxl {
+    let runtime = PathBuf::from(env::var_os("MFDK_DOMAIN_RUNTIME").expect("a runtime prefix"));
+    // SAFETY: the path names libmxl, whose initialisers need nothing from
+    // the caller.
+    unsafe { Libmxl::new(runtime.join("lib/libmxl.so.1")) }.expect("libmxl loads")
+}
+
+/// A fresh domain directory on tmpfs, removed when the test ends.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn domain_dir(libmxl: &Libmxl, name: &str) -> TempDir {
+    let dir = PathBuf::from(format!("/dev/shm/mfdk-rt-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = CString::new(dir.to_str().unwrap()).unwrap();
+    let mut tmpfs = false;
+    // SAFETY: `path` is NUL-terminated and `tmpfs` a valid out-pointer.
+    assert_eq!(
+        unsafe { libmxl.mxlIsTmpFs(path.as_ptr(), &mut tmpfs) },
+        MXL_STATUS_OK
+    );
+    assert!(tmpfs);
+    TempDir(dir)
+}
+
+/// A clock that jumps to each instant it is asked to sleep until and then
+/// runs `at` with it, so a hard-rt loop runs its ticks without waiting.
+struct Virtual<F> {
+    now: AtomicU64,
+    at: Mutex<F>,
+}
+
+impl<F: FnMut(u64) + Send> Virtual<F> {
+    fn new(now: u64, at: F) -> Self {
+        Virtual {
+            now: AtomicU64::new(now),
+            at: Mutex::new(at),
+        }
+    }
+}
+
+impl<F: FnMut(u64) + Send> Clock for Virtual<F> {
+    fn now(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn sleep_until(&self, t: u64) {
+        let now = self.now.fetch_max(t, Ordering::SeqCst).max(t);
+        (self.at.lock().unwrap())(now);
+    }
+}
+
+fn rate() -> Rate {
+    Rate::new(50, 1).unwrap()
+}
+
+fn video(id: String, width: u32, height: u32) -> FlowDef {
+    FlowDef {
+        id,
+        label: "test".into(),
+        group_hint: "test:video".into(),
+        lateness: Some((48 * MS, 30 * MS)),
+        rate: rate(),
+        essence: Essence::Video {
+            media_type: "video/v210".into(),
+            width,
+            height,
+            scan: Scan::Progressive,
+            colorspace: "BT709".into(),
+            transfer: "SDR".into(),
+        },
+    }
+}
+
+fn timing() -> Timing {
+    Timing {
+        margin: 10 * MS,
+        hold: 10 * MS,
+        window: 8 * MS,
+        compute: 2 * MS,
+        jitter: 0,
+    }
+}
+
+fn schedule(math: Mxl<'_>) -> Schedule<Mxl<'_>> {
+    Schedule::new(math, rate(), 1, 1, false, Profile::Singleton, timing()).unwrap()
+}
+
+/// Params from tick `first`, covering the ticks below `upto`.
+fn params<M: IndexMath>(
+    schedule: &Schedule<M>,
+    first: u64,
+    upto: u64,
+    now: u64,
+) -> (Feeder<u8>, mfdk_rt::params::Taker<u8>) {
+    let (mut feeder, taker) = feed::<u8>();
+    let slot = Slot {
+        from: first,
+        params: Box::new(1),
+    };
+    let start = schedule.times(first).unwrap().start;
+    assert!(feeder.push(slot, start, now).is_ok());
+    feeder.cover(upto);
+    (feeder, taker)
+}
+
+fn input(fill: Fill) -> InputSpec {
+    InputSpec {
+        name: "in".into(),
+        flow: INPUT.into(),
+        format: Format::Video,
+        events: false,
+        rate: rate(),
+        offset: 0,
+        fill,
+        channels: 0,
+    }
+}
+
+fn output(fill: Fill) -> OutputSpec {
+    OutputSpec {
+        name: "out".into(),
+        def: video(member_flow_id(OUTPUT, 0), 64, 4),
+        fill,
+        events: None,
+    }
+}
+
+/// Copies the input's first byte, or for a repeat its last byte flagged,
+/// or 0xee without either, into the whole output grain.
+fn copy(t: &mut Tick<'_>, _: &u8) -> Outcome {
+    let (ins, mut outs) = t.split();
+    let byte = match ins.get(IN) {
+        Read::Ready(bytes) => bytes[0],
+        Read::Filled(bytes) if !bytes.is_empty() => bytes[bytes.len() - 1] | 0x80,
+        _ => 0xee,
+    };
+    outs.get_mut(OUT).fill(byte);
+    Outcome::Write
+}
+
+fn fates(reports: &mut Reports) -> Vec<(u64, Fate)> {
+    let mut fates = vec![];
+    while let Some(report) = reports.pop() {
+        if let Report::Tick { tick, fate, .. } = report {
+            fates.push((tick, fate));
+        }
+    }
+    fates
+}
+
+/// The ticks from `first`, `n` of them.
+fn every(first: u64, n: usize) -> Vec<u64> {
+    (first..first + n as u64).collect()
+}
+
+// Every tick is computed in order and commits by its bound. A tick whose
+// params arrive after its due time is filled, and still computed into
+// scratch once they arrive; the ticks after it commit again.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn every_tick_is_computed_and_one_without_params_is_filled() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "order");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (mut feeder, taker) = params(&schedule, first, first + 10, start);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let arrive = schedule.times(first + 10).unwrap().due + MS;
+    let end = schedule.times(first + 30).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| {
+        if now >= arrive {
+            feeder.cover(u64::MAX);
+        }
+        stop.store(now >= end, Ordering::Release);
+    });
+    let mut computed = Vec::with_capacity(64);
+    let stopped = hard::run(
+        &mut lane,
+        |t, p| {
+            computed.push(t.index());
+            copy(t, p)
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    assert!(computed.len() >= 30, "{computed:?}");
+    assert_eq!(computed, every(first, computed.len()));
+    let fates = fates(&mut reports);
+    assert!(fates.len() >= 25, "{fates:?}");
+    for (n, &(tick, fate)) in fates.iter().enumerate() {
+        assert_eq!(tick, first + n as u64);
+        let want = if tick == first + 10 {
+            Fate::Filled(Reason::Preparation)
+        } else {
+            Fate::Committed
+        };
+        assert_eq!(fate, want, "tick {tick}");
+    }
+    let r = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
+        .unwrap();
+    assert_eq!(r.head(), Ok(fates.last().unwrap().0));
+}
+
+/// Passes a tick once `after` past its earliest commit.
+struct After(u64);
+
+impl Fence for After {
+    fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
+        (now >= held.times.earliest + self.0).then_some(true)
+    }
+}
+
+// An audio replica at 1 ms ticks computes its next ticks while its fence
+// holds earlier ones and while a tick waits for its params, so it stays
+// within its catch-up budget of two ticks.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "audio");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 48, 1, true, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (mut feeder, taker) = params(&schedule, first, first + 10, start);
+    let def = FlowDef {
+        id: member_flow_id(OUTPUT, 0),
+        label: "test".into(),
+        group_hint: "test:audio".into(),
+        lateness: Some((48 * MS, 30 * MS)),
+        rate,
+        essence: Essence::Audio { channels: 1 },
+    };
+    let out = OutputSpec {
+        name: "out".into(),
+        def,
+        fill: Fill::None,
+        events: None,
+    };
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![out],
+        Some(Box::new(After(5 * MS))),
+    )
+    .unwrap();
+    let arrive = schedule.times(first + 10).unwrap().due + MS / 2;
+    let end = schedule.times(first + 60).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| {
+        if now >= arrive {
+            feeder.cover(u64::MAX);
+        }
+        stop.store(now >= end, Ordering::Release);
+    });
+    let mut computed = Vec::with_capacity(128);
+    let stopped = hard::run(
+        &mut lane,
+        |t, _| {
+            computed.push(t.index() / 48);
+            let (_, mut outs) = t.split();
+            let block = outs.samples(AUDIO);
+            for c in 0..block.channels() {
+                for part in block.channel(c) {
+                    part.fill(0x3f);
+                }
+            }
+            Outcome::Write
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    assert!(computed.len() >= 60, "{computed:?}");
+    assert_eq!(computed, every(first, computed.len()));
+    let fates = fates(&mut reports);
+    assert!(fates.len() >= 40, "{fates:?}");
+    for (n, &(tick, fate)) in fates.iter().enumerate() {
+        assert_eq!(tick, first + n as u64);
+        let want = if tick == first + 10 {
+            Fate::Withheld(Reason::Preparation)
+        } else {
+            Fate::Committed
+        };
+        assert_eq!(fate, want, "tick {tick}");
+    }
+}
+
+// An input whose flow appears after the lane is built is opened once,
+// however many ticks pass while the opener works.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_opener_opens_a_late_flow_once() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "opener");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, mut reports, end) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input(Fill::None)],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let _input = domain.grain_writer(&video(INPUT.into(), 64, 4)).unwrap();
+    let stop = AtomicBool::new(false);
+    let reopened = AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    thread::scope(|s| {
+        s.spawn(|| opener::run(end, &stop));
+        let clock = Virtual::new(start, |_| {
+            while let Some(report) = reports.pop() {
+                if let Report::Reopen { .. } = report {
+                    reopened.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if Instant::now() >= deadline {
+                stop.store(true, Ordering::Release);
+            }
+        });
+        assert_eq!(hard::run(&mut lane, copy, &clock, &stop), Stop::Stopped);
+    });
+    assert_eq!(reopened.load(Ordering::Relaxed), 1);
+    assert_eq!(reports.dropped(), 0);
+}
+
+// An input that stops is read as its last good grain, whole, and an input
+// whose flow is created again is reopened by the opener and read again.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "repeat");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    // A 720p frame, far larger than a data grain.
+    let def = video(INPUT.into(), 1280, 720);
+    let stop = AtomicBool::new(false);
+    let writing = AtomicBool::new(true);
+    // The input's writer, a grain per tick at its index's start, the
+    // index's low byte as content and its complement as the last byte.
+    let write = |w: &mut GrainWriter<'_, '_>, from: u64, upto: u64| {
+        for i in from..upto {
+            math.sleep_until(math.time_of(rate(), i));
+            let mut g = w.open(i).unwrap();
+            let payload = g.payload();
+            payload.fill(i as u8 & 0x7f);
+            *payload.last_mut().unwrap() = !(i as u8) & 0x7f;
+            g.commit().unwrap();
+        }
+    };
+    let (mut lane, mut reports, opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input(Fill::Repeat)],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    // The flow appears after the lane is built, before its first tick.
+    let mut w = domain.grain_writer(&def).unwrap();
+    // What each tick wrote, allocated up front.
+    let mut seen = Vec::with_capacity(400);
+    let (fates, reopened) = thread::scope(|s| {
+        s.spawn(|| opener::run(opener, &stop));
+        let feed = s.spawn(|| {
+            write(&mut w, first.saturating_sub(5), first + 10);
+            // Gone for ten ticks, then created again: past the stall time
+            // of 2 s, the opener reopens it.
+            drop(w);
+            let _ = fs::remove_dir_all(domain.flow_path(INPUT));
+            math.sleep_until(math.time_of(rate(), first + 20));
+            let mut w = domain.grain_writer(&def).unwrap();
+            write(&mut w, first + 20, first + 200);
+            writing.store(false, Ordering::Release);
+        });
+        let run = s.spawn(|| {
+            hard::run(
+                &mut lane,
+                |t, p| {
+                    let outcome = copy(t, p);
+                    let tick = t.index();
+                    let (_, mut outs) = t.split();
+                    seen.push((tick, outs.get_mut(OUT)[0]));
+                    outcome
+                },
+                &math,
+                &stop,
+            )
+        });
+        feed.join().unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(run.join().unwrap(), Stop::Stopped);
+        let (mut fates, mut reopened) = (vec![], 0);
+        while let Some(report) = reports.pop() {
+            match report {
+                Report::Tick { tick, fate, .. } => fates.push((tick, fate)),
+                Report::Reopen { .. } => reopened += 1,
+                _ => {}
+            }
+        }
+        (fates, reopened)
+    });
+    assert!(!writing.load(Ordering::Acquire));
+    assert_eq!(reopened, 2, "opened when it appeared and when recreated");
+    // A test thread is not SCHED_FIFO, so a tick may commit late.
+    assert!(
+        fates
+            .iter()
+            .all(|&(_, fate)| matches!(fate, Fate::Committed | Fate::Late)),
+        "{fates:?}"
+    );
+    // Ticks past the input's last grain repeat all of it, flagged by the
+    // step, and the last ticks read the recreated input.
+    let held = !(first + 9) as u8 & 0x7f | 0x80;
+    assert!(
+        seen.iter()
+            .any(|&(tick, byte)| tick > first + 10 && byte == held),
+        "{seen:?}"
+    );
+    let &(last, byte) = seen.last().unwrap();
+    assert_eq!(byte, last as u8 & 0x7f, "tick {last}");
+}
+
+// The function's thread pulls, runs and commits every tick, in order.
+// While it is away, the clock thread withholds the ticks it misses, so the
+// output's head keeps moving, and the function still computes them.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_host_computes_the_ticks_its_function_misses() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let out = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let mut computed = Vec::with_capacity(64);
+    let (before, after, written, late, stopped) = pull::run(
+        &mut lane,
+        &math,
+        &stop,
+        || {},
+        |puller| {
+            let (mut before, mut after, mut written, mut late) = (0, 0, None, 0);
+            let mut next = first;
+            for n in 0..30 {
+                if n == 10 {
+                    // Beyond the catch-up budget: the ticks missed are a gap.
+                    before = out.head().unwrap();
+                    thread::sleep(Duration::from_millis(300));
+                    after = out.head().unwrap();
+                    written = out.grain(after).err();
+                }
+                if n == 20 {
+                    // Past the next tick's last instant, within the budget.
+                    math.sleep_until(schedule.times(next).unwrap().due + 31 * MS);
+                }
+                let mut tick = puller.next_tick().unwrap();
+                next = tick.index() + 1;
+                late += usize::from(tick.is_late());
+                tick.run(|t, p| {
+                    computed.push(t.index());
+                    copy(t, p)
+                })
+                .unwrap();
+                // Dropped after it ran, the tick is committed all the same.
+                if n != 25 {
+                    tick.commit();
+                }
+            }
+            stop.store(true, Ordering::Release);
+            let stopped = puller.next_tick().err();
+            (before, after, written, late, stopped)
+        },
+    )
+    .unwrap();
+    // Ten ticks at 50 Hz in 300 ms, less the last instant's lag.
+    assert!(after >= before + 10, "{before} -> {after}");
+    assert_eq!(stopped, Some(Stop::Stopped));
+    let (mut fates, mut gaps) = (vec![], vec![]);
+    while let Some(report) = reports.pop() {
+        match report {
+            Report::Tick { tick, fate, .. } => fates.push((tick, fate)),
+            Report::Gap { from, to } => gaps.push(from..to),
+            _ => {}
+        }
+    }
+    assert!(!gaps.is_empty());
+    let want: Vec<u64> = (first..)
+        .filter(|t| !gaps.iter().any(|gap| gap.contains(t)))
+        .take(30)
+        .collect();
+    assert_eq!(computed, want);
+    assert_eq!(fates.iter().map(|f| f.0).collect::<Vec<_>>(), computed);
+    let withheld = fates
+        .iter()
+        .filter(|&&(_, fate)| fate == Fate::Filled(Reason::Late))
+        .count();
+    assert!(late > 0 && withheld >= late, "{fates:?}");
+    assert!(
+        fates
+            .iter()
+            .filter(|&&(_, fate)| fate == Fate::Committed)
+            .count()
+            >= 15,
+        "{fates:?}"
+    );
+    // The clock thread wrote the missed ticks INVALID, the output's fill.
+    assert_eq!(written, Some(Failure::Invalid));
+}
+
+// A tick whose last instant passes between `next_tick` and `run` belongs
+// to the clock thread and is still computed; a panic in `process` ends
+// the run with a fault and the tick withheld.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_tick_the_clock_took_is_computed_and_a_panic_ends_the_run() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "fault");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let (mut lane, _reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let (computed, fate, fault, faulted, after) = pull::run(
+        &mut lane,
+        &math,
+        &stop,
+        || {},
+        |puller| {
+            let mut tick = puller.next_tick().unwrap();
+            let k = tick.index();
+            let last = schedule.times(k).unwrap().withhold;
+            math.sleep_until(last + 20 * MS);
+            let mut computed = None;
+            tick.run(|t, p| {
+                computed = Some(t.index());
+                copy(t, p)
+            })
+            .unwrap();
+            let fate = tick.commit();
+            let mut tick = puller.next_tick().unwrap();
+            let fault = tick.run(|_, _| panic!("a fault in process"));
+            let faulted = tick.commit();
+            (
+                computed == Some(k),
+                fate,
+                fault,
+                faulted,
+                puller.next_tick().err(),
+            )
+        },
+    )
+    .unwrap();
+    assert!(computed);
+    assert_eq!(fate, Fate::Filled(Reason::Late));
+    assert!(matches!(fault, Err(Stop::Fault { .. })), "{fault:?}");
+    assert_eq!(faulted, Fate::Filled(Reason::Fault));
+    assert!(matches!(after, Some(Stop::Fault { .. })), "{after:?}");
+}
+
+// A pull body that panics ends the clock thread, and the panic reaches
+// the caller instead of a run that never returns.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_panicking_pull_body_returns() {
+    let libmxl: &'static Libmxl = Box::leak(Box::new(libmxl()));
+    let dir = domain_dir(libmxl, "body");
+    let domain: &'static Domain<'static> =
+        Box::leak(Box::new(Domain::open(libmxl, &dir.0).unwrap()));
+    let math = Mxl::new(libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let (mut lane, _reports, _opener) = Lane::new(
+        domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let stop = AtomicBool::new(false);
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pull::run(
+                &mut lane,
+                &math,
+                &stop,
+                || {},
+                |_| -> u8 { panic!("a fault in the body") },
+            )
+        }));
+        tx.send(ended.is_err()).unwrap();
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
+}
+
+/// Commits grain `index` of `def`'s flow through a writer of its own
+/// libmxl instance, as another process would.
+fn write_foreign(libmxl: &Libmxl, dir: &Path, def: &FlowDef, index: u64) {
+    let path = CString::new(dir.to_str().unwrap()).unwrap();
+    let json = CString::new(def.to_json()).unwrap();
+    let mut writer = ptr::null_mut();
+    let mut config = mxlFlowConfigInfo::default();
+    let mut created = false;
+    let mut info = mxlGrainInfo::default();
+    let mut payload = ptr::null_mut();
+    // SAFETY: the strings are NUL-terminated and outlive the calls, the
+    // out-pointers are valid, and the writer and instance are released
+    // once, after their last use.
+    unsafe {
+        let instance = libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr());
+        assert!(!instance.is_null());
+        let status = libmxl.mxlCreateFlowWriter(
+            instance,
+            json.as_ptr(),
+            ptr::null(),
+            &mut writer,
+            &mut config,
+            &mut created,
+        );
+        assert_eq!(status, MXL_STATUS_OK);
+        let status = libmxl.mxlFlowWriterOpenGrain(writer, index, &mut info, &mut payload);
+        assert_eq!(status, MXL_STATUS_OK);
+        info.validSlices = info.totalSlices;
+        assert_eq!(
+            libmxl.mxlFlowWriterCommitGrain(writer, &info),
+            MXL_STATUS_OK
+        );
+        libmxl.mxlReleaseFlowWriter(instance, writer);
+        libmxl.mxlDestroyInstance(instance);
+    }
+}
+
+// Another writer that commits to an output's flow stops the output and is
+// reported, on the pull host as on the hard-rt one.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn another_writer_stops_a_pull_output() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "foreign");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let spec = output(Fill::None);
+    let def = spec.def.clone();
+    let (mut lane, mut reports, _opener) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
+    let stop = AtomicBool::new(false);
+    pull::run(
+        &mut lane,
+        &math,
+        &stop,
+        || {},
+        |puller| {
+            for n in 0..10 {
+                let mut tick = puller.next_tick().unwrap();
+                if n == 5 {
+                    write_foreign(&libmxl, &dir.0, &def, tick.index());
+                }
+                tick.run(copy).unwrap();
+                tick.commit();
+            }
+        },
+    )
+    .unwrap();
+    let mut foreign = vec![];
+    while let Some(report) = reports.pop() {
+        if let Report::Foreign { output, tick } = report {
+            foreign.push((output, tick));
+        }
+    }
+    assert_eq!(foreign, [(0, first + 5)]);
+}

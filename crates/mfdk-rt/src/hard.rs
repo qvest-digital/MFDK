@@ -1,0 +1,165 @@
+//! The hard-rt host: one thread runs a lane's ticks, from `process` to
+//! the commit, and never blocks but in its sleep until the next instant.
+//!
+//! The thread takes its SCHED_FIFO priority with [`crate::host::run_fifo`]
+//! before it calls [`run`]. Everything the loop touches was allocated when
+//! the lane was built.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mfdk_describe::tick::{Outcome, Tick};
+use mfdk_time::IndexMath;
+
+use crate::clock::Clock;
+use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs, TickOutputs};
+use crate::schedule::{Next, Profile};
+
+/// Runs `lane`'s ticks through `process`, a [`crate::host::Signal`]'s
+/// as a rule, until `stop` is set or the lane cannot go on. Ticks
+/// computed and not yet committed when it returns are not written.
+pub fn run<P, M: IndexMath>(
+    lane: &mut Lane<'_, '_, P, M>,
+    mut process: impl FnMut(&mut Tick<'_>, &P) -> Outcome,
+    clock: &impl Clock,
+    stop: &AtomicBool,
+) -> Stop {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Stop::Stopped;
+        }
+        let now = clock.now();
+        settle(lane, now);
+        let next = match lane.schedule.next(lane.next, now) {
+            None => return Stop::Timeline,
+            Some(next) => next,
+        };
+        let tick = match next {
+            Next::Beyond { tick, newest } => {
+                if lane.schedule.profile() == Profile::Replicated {
+                    return Stop::Beyond { tick, newest };
+                }
+                lane.report(Report::Gap {
+                    from: tick,
+                    to: newest,
+                });
+                lane.next = newest;
+                lane.unprepared = None;
+                continue;
+            }
+            Next::Wait { due, .. } => {
+                clock.sleep_until(lane.pending_wake(now).map_or(due, |w| w.min(due)));
+                continue;
+            }
+            Next::Run { tick, .. } => tick,
+        };
+        // A grain in place stays open until its commit, and an audio block
+        // waits in the hold ring, so no more ticks run ahead of their
+        // commits than the lane's gate allows.
+        if lane.unprepared != Some(tick) && lane.full() {
+            if let Some(wake) = lane.pending_wake(now) {
+                clock.sleep_until(wake);
+            }
+            continue;
+        }
+        match compute(lane, &mut process, clock, tick, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                let poll = now.saturating_add(POLL_NS);
+                clock.sleep_until(lane.pending_wake(now).map_or(poll, |w| w.min(poll)));
+            }
+            Err(stop) => return stop,
+        }
+    }
+}
+
+/// Commits or withholds every pending tick whose verdict is in, in order,
+/// and checks each output for another writer.
+pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
+    while let Some(p) = lane.pending.front().copied() {
+        let Some(verdict) = lane.verdict(&p, now) else {
+            break;
+        };
+        lane.pending.pop_front();
+        // SAFETY: this thread is the only one using the outputs.
+        let fate = lane.apply(&p, &verdict, |o| unsafe { o.writing() });
+        lane.report(Report::Tick {
+            tick: p.tick,
+            fate,
+            digest: p.digest,
+        });
+    }
+    for output in 0..lane.outputs.len() {
+        // SAFETY: as above.
+        let w = unsafe { lane.outputs[output].writing() };
+        w.check_foreign();
+        if w.foreign_found() {
+            let tick = lane.next;
+            lane.report(Report::Foreign { output, tick });
+        }
+    }
+}
+
+/// Runs `process` for due tick `tick` and queues it for its commit. A tick
+/// whose params do not cover it at its first wake is queued withheld, and
+/// computed into scratch once they do; `Ok(false)` while it waits.
+fn compute<P, M: IndexMath>(
+    lane: &mut Lane<'_, '_, P, M>,
+    process: &mut impl FnMut(&mut Tick<'_>, &P) -> Outcome,
+    clock: &impl Clock,
+    tick: u64,
+    now: u64,
+) -> Result<bool, Stop> {
+    let (Some(times), Some(range)) = (lane.schedule.times(tick), lane.schedule.range(tick)) else {
+        return Err(Stop::Timeline);
+    };
+    let unprepared = lane.unprepared == Some(tick);
+    if !unprepared {
+        lane.swap_readers(now);
+        lane.prepare(tick, now);
+    }
+    let place = if unprepared {
+        Place::Scratch
+    } else {
+        lane.place()
+    };
+    let Some(params) = lane.params.take(tick) else {
+        if !unprepared {
+            lane.unprepared = Some(tick);
+            lane.pending.push_back(Pending {
+                tick,
+                times,
+                outcome: Outcome::Invalid,
+                withheld: Some(Reason::Preparation),
+                digest: 0,
+                done: now,
+            });
+        }
+        return Ok(false);
+    };
+    let inputs = TickInputs(&lane.inputs);
+    let mut outputs = TickOutputs {
+        outputs: &lane.outputs,
+        scratch: &mut lane.scratch,
+        tick,
+        place,
+    };
+    let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
+    let outcome = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)))
+        .map_err(|_| Stop::Fault { tick })?;
+    lane.next = tick + 1;
+    if unprepared {
+        lane.unprepared = None;
+        return Ok(true);
+    }
+    let digest = lane.digest();
+    lane.pending.push_back(Pending {
+        tick,
+        times,
+        outcome,
+        withheld: None,
+        digest,
+        done: clock.now(),
+    });
+    Ok(true)
+}

@@ -581,6 +581,69 @@ fn an_event_envelope_round_trips_through_a_data_flow() {
     );
 }
 
+// A tick's grain stays open in the writer while the tick waits for its
+// commit: readers see nothing of it until then.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_grain_held_open_is_readable_only_once_finished() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "open-grain");
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let d = def(0, rate(50, 1), video(64));
+    let mut w = domain.grain_writer(&d).unwrap();
+    let r = domain.reader(&d.id, Format::Video, rate(50, 1)).unwrap();
+
+    w.begin(I).unwrap();
+    assert_eq!(w.held(), Some(I));
+    w.payload().unwrap().fill(0x21);
+    assert_eq!(r.grain(I).unwrap_err(), Failure::TooEarly);
+    w.finish(true).unwrap();
+    assert_eq!((w.held(), w.last()), (None, Some(I)));
+    assert!(r.grain(I).unwrap().payload.iter().all(|&b| b == 0x21));
+    assert!(w.payload().is_none());
+
+    w.begin(I + 1).unwrap();
+    w.finish(false).unwrap();
+    assert_eq!(r.grain(I + 1).unwrap_err(), Failure::Invalid);
+}
+
+// A block rendered off the ring lands in a range that wraps around it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_block_is_written_across_the_ring_end() {
+    struct Block(Vec<u8>);
+    impl mfdk_describe::tick::Samples for Block {
+        fn channels(&self) -> usize {
+            2
+        }
+        fn channel(&self, channel: usize) -> [&[u8]; 2] {
+            let half = self.0.len() / 2;
+            [&self.0[channel * half..(channel + 1) * half], &[]]
+        }
+    }
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "block");
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let d = def(0, rate(48000, 1), Essence::Audio { channels: 2 });
+    let mut w = domain.sample_writer(&d).unwrap();
+    // SAFETY: both variants of the union are plain integers, so any bytes
+    // are a valid value; an audio flow's hold the continuous one.
+    let ring = u64::from(unsafe { w.config().__bindgen_anon_1.continuous }.bufferLength);
+    // A range of 48 samples whose ring position starts 16 before the end.
+    let end = (Z / ring + 1) * ring + 32;
+    let bytes: Vec<u8> = (0..2 * 48 * 4).map(|b| b as u8).collect();
+    w.write(end - 48..end, &Block(bytes.clone())).unwrap();
+
+    let r = domain.reader(&d.id, Format::Audio, rate(48000, 1)).unwrap();
+    let view = r.samples(end - 48..end).unwrap();
+    for channel in 0..2 {
+        let [x, y] = view.channel(channel);
+        assert_eq!((x.len(), y.len()), (16 * 4, 32 * 4), "the range wraps");
+        let read: Vec<u8> = x.iter().chain(y).copied().collect();
+        assert_eq!(read, bytes[channel * 192..(channel + 1) * 192]);
+    }
+}
+
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_withheld_audio_block_reads_back_as_zeros() {

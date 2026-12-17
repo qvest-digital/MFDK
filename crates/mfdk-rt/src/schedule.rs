@@ -162,6 +162,25 @@ impl<M: IndexMath> Schedule<M> {
         Ok(Schedule { timing, ..self })
     }
 
+    /// The domain's rate.
+    pub fn rate(&self) -> Rate {
+        self.rate
+    }
+
+    /// The index math the instants come from.
+    pub fn math(&self) -> &M {
+        &self.math
+    }
+
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    /// The tick period, rounded up to a whole nanosecond.
+    pub fn tick_ns(&self) -> u64 {
+        self.tick_ns
+    }
+
     /// K, the compute allowance.
     pub fn allowance(&self) -> u64 {
         self.allowance

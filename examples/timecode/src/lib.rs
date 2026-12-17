@@ -257,11 +257,23 @@ mod tests {
         fn grain(&self, _: &str) -> mfdk::Read<&[u8]> {
             mfdk::Read::Missing
         }
+        fn samples(&self, _: &str) -> mfdk::Read<&dyn mfdk::Samples> {
+            mfdk::Read::Missing
+        }
+        fn events(&self, _: &str) -> mfdk::Read<mfdk::Envelope<'_>> {
+            mfdk::Read::Missing
+        }
     }
     struct Grain([u8; 4096]);
     impl mfdk::Outputs for Grain {
         fn grain(&mut self, _: &str) -> &mut [u8] {
             &mut self.0
+        }
+        fn samples(&mut self, _: &str) -> &mut dyn mfdk::SamplesMut {
+            unreachable!("the generator has no audio output")
+        }
+        fn events(&mut self, _: &str) -> mfdk::EnvelopeWriter<'_> {
+            unreachable!("the generator has no event output")
         }
     }
 

@@ -3,12 +3,15 @@
 //!
 //! A host builds a [`Tick`] over its own inputs and outputs, through the
 //! [`Inputs`] and [`Outputs`] traits, and calls the function's entry
-//! point with it. Video and data ports are grains: an input's view is the
-//! grain's bytes, an output's the bytes it commits.
+//! point with it. A video or data port is a grain: an input's view is the
+//! grain's bytes, an output's the bytes it commits. An audio port is a
+//! block of samples per channel, and an event port the events of the
+//! tick's envelope.
 //!
 //! ```
 //! use mfdk_describe::describe::{Data, In, Out};
-//! use mfdk_describe::tick::{Inputs, Outputs, Read, Tick};
+//! use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
+//! use mfdk_describe::tick::{Inputs, Outputs, Read, Samples, SamplesMut, Tick};
 //!
 //! const SRC: In<Data> = In::new("src");
 //! const DST: Out<Data> = Out::new("dst");
@@ -18,11 +21,23 @@
 //!     fn grain(&self, _: &str) -> Read<&[u8]> {
 //!         Read::Ready(b"in")
 //!     }
+//!     fn samples(&self, _: &str) -> Read<&dyn Samples> {
+//!         Read::Missing
+//!     }
+//!     fn events(&self, _: &str) -> Read<Envelope<'_>> {
+//!         Read::Missing
+//!     }
 //! }
 //! struct Outs([u8; 2]);
 //! impl Outputs for Outs {
 //!     fn grain(&mut self, _: &str) -> &mut [u8] {
 //!         &mut self.0
+//!     }
+//!     fn samples(&mut self, _: &str) -> &mut dyn SamplesMut {
+//!         unimplemented!("no audio output")
+//!     }
+//!     fn events(&mut self, _: &str) -> EnvelopeWriter<'_> {
+//!         unimplemented!("no event output")
 //!     }
 //! }
 //!
@@ -37,7 +52,8 @@
 
 use std::ops::Range;
 
-use crate::describe::{Data, In, Out, PortRef, Video};
+use crate::describe::{Audio, Data, Event, In, Out, PortRef, Video};
+use crate::envelope::{Envelope, EnvelopeWriter};
 
 /// How the read of one input settled for the tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,18 +79,44 @@ pub enum Outcome {
     Suspect(&'static str),
 }
 
+/// The samples of one input's block: per channel, 32-bit float samples
+/// as bytes, in two fragments, the second empty unless the block wraps
+/// around the flow's ring.
+pub trait Samples {
+    fn channels(&self) -> usize;
+    /// Panics past [`Samples::channels`].
+    fn channel(&self, channel: usize) -> [&[u8]; 2];
+}
+
+/// The samples of one output's block, as [`Samples`], to write.
+pub trait SamplesMut {
+    fn channels(&self) -> usize;
+    /// Panics past [`SamplesMut::channels`].
+    fn channel(&mut self, channel: usize) -> [&mut [u8]; 2];
+}
+
 /// The inputs a host gives a tick, by port name.
 pub trait Inputs {
     /// The grain of a video or data input.
     fn grain(&self, port: &str) -> Read<&[u8]>;
+    /// The block of an audio input for the tick's range.
+    fn samples(&self, port: &str) -> Read<&dyn Samples>;
+    /// The envelope of an event input's grain.
+    fn events(&self, port: &str) -> Read<Envelope<'_>>;
 }
 
-/// The outputs a host gives a tick, by port name.
+/// The outputs a host gives a tick, by port name. Each is the member
+/// grain or block in place, a staging buffer, or a scratch slot when the
+/// host already withholds the tick.
 pub trait Outputs {
-    /// The bytes of a video or data output's grain for the tick: the member
-    /// grain in place, a staging buffer, or a scratch slot when the host
-    /// already withholds the tick.
+    /// The bytes of a video or data output's grain, zeroed for data.
     fn grain(&mut self, port: &str) -> &mut [u8];
+    /// The block of an audio output.
+    fn samples(&mut self, port: &str) -> &mut dyn SamplesMut;
+    /// An envelope started in an event output's zeroed grain, with the
+    /// output's declared capacity and event length. Starting it again in
+    /// the same tick empties it.
+    fn events(&mut self, port: &str) -> EnvelopeWriter<'_>;
 }
 
 /// Port kinds whose ticks are whole grains.
@@ -138,6 +180,14 @@ impl<'t> Ins<'t> {
     {
         self.0.grain(port.port().0)
     }
+
+    pub fn samples(&self, port: In<Audio>) -> Read<&'t dyn Samples> {
+        self.0.samples(port.port().0)
+    }
+
+    pub fn events(&self, port: In<Event>) -> Read<Envelope<'t>> {
+        self.0.events(port.port().0)
+    }
 }
 
 /// A tick's outputs.
@@ -149,6 +199,14 @@ impl Outs<'_> {
         Out<K>: PortRef,
     {
         self.0.grain(port.port().0)
+    }
+
+    pub fn samples(&mut self, port: Out<Audio>) -> &mut dyn SamplesMut {
+        self.0.samples(port.port().0)
+    }
+
+    pub fn events(&mut self, port: Out<Event>) -> EnvelopeWriter<'_> {
+        self.0.events(port.port().0)
     }
 }
 
@@ -167,7 +225,36 @@ mod tests {
     const B: In<Video> = In::new("b");
     const X: Out<Data> = Out::new("x");
 
-    struct Two;
+    const MIC: In<Audio> = In::new("mic");
+    const TALLY: In<Event> = In::new("tally");
+    const MIX: Out<Audio> = Out::new("mix");
+    const CUES: Out<Event> = Out::new("cues");
+
+    /// One channel of two samples, wrapped after the first.
+    struct Wrapped([u8; 8]);
+    impl Samples for Wrapped {
+        fn channels(&self) -> usize {
+            1
+        }
+        fn channel(&self, _: usize) -> [&[u8]; 2] {
+            [&self.0[..4], &self.0[4..]]
+        }
+    }
+    struct Block([u8; 8]);
+    impl SamplesMut for Block {
+        fn channels(&self) -> usize {
+            1
+        }
+        fn channel(&mut self, _: usize) -> [&mut [u8]; 2] {
+            let (a, b) = self.0.split_at_mut(4);
+            [a, b]
+        }
+    }
+
+    struct Two {
+        mic: Wrapped,
+        tally: [u8; 16],
+    }
     impl Inputs for Two {
         fn grain(&self, port: &str) -> Read<&[u8]> {
             match port {
@@ -175,25 +262,85 @@ mod tests {
                 _ => Read::Filled(b"fill"),
             }
         }
+        fn samples(&self, port: &str) -> Read<&dyn Samples> {
+            assert_eq!(port, "mic");
+            Read::Ready(&self.mic)
+        }
+        fn events(&self, port: &str) -> Read<Envelope<'_>> {
+            assert_eq!(port, "tally");
+            Read::Filled(Envelope::read(&self.tally).unwrap())
+        }
     }
-    #[derive(Default)]
-    struct One(Vec<String>, [u8; 4]);
+    struct One(Vec<String>, [u8; 4], Block, [u8; 16]);
+    impl Default for One {
+        fn default() -> Self {
+            One(Vec::new(), [0; 4], Block([0; 8]), [0; 16])
+        }
+    }
     impl Outputs for One {
         fn grain(&mut self, port: &str) -> &mut [u8] {
             self.0.push(port.into());
             &mut self.1
+        }
+        fn samples(&mut self, port: &str) -> &mut dyn SamplesMut {
+            self.0.push(port.into());
+            &mut self.2
+        }
+        fn events(&mut self, port: &str) -> EnvelopeWriter<'_> {
+            self.0.push(port.into());
+            EnvelopeWriter::start(&mut self.3, 1, 4)
+        }
+    }
+
+    fn two() -> Two {
+        let mut tally = [0; 16];
+        EnvelopeWriter::start(&mut tally, 1, 4)
+            .push(b"cam")
+            .unwrap();
+        Two {
+            mic: Wrapped(*b"abcdefgh"),
+            tally,
         }
     }
 
     #[test]
     fn a_tick_routes_each_port_to_the_host_by_name() {
         let mut outs = One::default();
-        let mut t = Tick::new(48..96, 9, &Two, &mut outs);
+        let two = two();
+        let mut t = Tick::new(48..96, 9, &two, &mut outs);
         assert_eq!((t.index(), t.range(), t.time()), (48, 48..96, 9));
         let (ins, mut o) = t.split();
         assert_eq!(ins.get(A), Read::Ready(&b"a"[..]));
         assert_eq!(ins.get(B), Read::Filled(&b"fill"[..]));
         o.get_mut(X)[0] = 1;
         assert_eq!((outs.0, outs.1), (vec!["x".to_string()], [1, 0, 0, 0]));
+    }
+
+    // Audio and event ports reach the host's blocks and envelopes by name.
+    #[test]
+    fn audio_and_event_ports_route_by_name() {
+        let mut outs = One::default();
+        let two = two();
+        let mut t = Tick::new(0..2, 0, &two, &mut outs);
+        let (ins, mut o) = t.split();
+        let Read::Ready(mic) = ins.samples(MIC) else {
+            panic!("the mic is ready")
+        };
+        assert_eq!(
+            (mic.channels(), mic.channel(0)),
+            (1, [&b"abcd"[..], b"efgh"])
+        );
+        let Read::Filled(tally) = ins.events(TALLY) else {
+            panic!("the tally is filled")
+        };
+        assert_eq!(tally.events().collect::<Vec<_>>(), [b"cam"]);
+        let [a, b] = o.samples(MIX).channel(0);
+        a.copy_from_slice(b"1234");
+        b.copy_from_slice(b"5678");
+        o.events(CUES).push(b"go").unwrap();
+        assert_eq!(outs.0, ["mix", "cues"]);
+        assert_eq!(&outs.2.0, b"12345678");
+        let cues: Vec<&[u8]> = Envelope::read(&outs.3).unwrap().events().collect();
+        assert_eq!(cues, [b"go"]);
     }
 }

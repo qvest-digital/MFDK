@@ -44,6 +44,11 @@ impl Token {
             .is_ok()
     }
 
+    /// The tick whose turn it is, held or free.
+    pub fn turn(&self) -> u64 {
+        self.0.load(Ordering::Acquire) / 4
+    }
+
     /// Releases tick `tick`, held by `holder`, to the tick after it.
     pub fn release(&self, tick: u64, holder: Holder) {
         let next = tick.checked_add(1).and_then(|t| word(t, 0));
@@ -71,6 +76,7 @@ mod tests {
         token.release(5, Holder::Step);
         assert!(token.claim(6, Holder::Clock));
         assert!(!token.claim(u64::MAX, Holder::Step));
+        assert_eq!(token.turn(), 6);
     }
 }
 
@@ -114,6 +120,69 @@ mod loom_tests {
             assert_eq!(writer.with(|w| unsafe { *w }), 5);
             let clock = clock.join().unwrap();
             assert!(step ^ clock);
+        });
+    }
+
+    // The pull host's clock thread claims whichever tick it reads as each
+    // output's turn, while the step claims ticks 5 and 6 on both outputs,
+    // all or none: when the clock claimed one first, the step withholds
+    // the tick on every output it claimed before it releases them. Each
+    // output's ticks are written in order, none skipped, each by one
+    // thread.
+    #[test]
+    fn every_output_writes_every_tick_whoever_claims_it() {
+        loom::model(|| {
+            let outputs = Arc::new([
+                (Token::new(5), UnsafeCell::new(4u64)),
+                (Token::new(5), UnsafeCell::new(4u64)),
+            ]);
+            let write = |(token, writer): &(Token, UnsafeCell<u64>), k: u64, holder| {
+                // SAFETY: the caller holds the token for tick k.
+                writer.with_mut(|w| unsafe {
+                    assert_eq!(*w + 1, k, "tick {k} follows the last one written");
+                    *w = k;
+                });
+                token.release(k, holder);
+            };
+            let clock = {
+                let outputs = outputs.clone();
+                loom::thread::spawn(move || {
+                    for output in outputs.iter() {
+                        let k = output.0.turn();
+                        if output.0.claim(k, Holder::Clock) {
+                            write(output, k, Holder::Clock);
+                        }
+                    }
+                })
+            };
+            for k in 5..7 {
+                let mut lost = false;
+                for (i, output) in outputs.iter().enumerate() {
+                    while output.0.turn() < k {
+                        loom::thread::yield_now();
+                    }
+                    let claimed = output.0.claim(k, Holder::Step);
+                    if !claimed && !lost {
+                        lost = true;
+                        for earlier in &outputs[..i] {
+                            write(earlier, k, Holder::Step);
+                        }
+                    } else if claimed && lost {
+                        write(output, k, Holder::Step);
+                    }
+                }
+                if !lost {
+                    for output in outputs.iter() {
+                        write(output, k, Holder::Step);
+                    }
+                }
+            }
+            clock.join().unwrap();
+            for (_, writer) in outputs.iter() {
+                // SAFETY: both threads are done.
+                let last = writer.with(|w| unsafe { *w });
+                assert!(last == 6 || last == 7);
+            }
         });
     }
 }

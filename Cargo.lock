@@ -1077,7 +1077,9 @@ dependencies = [
  "libc",
  "loom",
  "mfdk-describe",
+ "mfdk-mxl",
  "mfdk-time",
+ "mxl-sys",
 ]
 
 [[package]]

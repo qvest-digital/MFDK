@@ -115,6 +115,7 @@ pub trait IndexMath {
 }
 
 /// libmxl's index math and clock.
+#[derive(Clone, Copy)]
 pub struct Mxl<'a> {
     libmxl: &'a Libmxl,
 }
@@ -129,6 +130,12 @@ impl<'a> Mxl<'a> {
     pub fn now(&self) -> u64 {
         // SAFETY: mxlGetTime takes no arguments and only reads a clock.
         unsafe { self.libmxl.mxlGetTime() }
+    }
+
+    /// Sleeps until the TAI time `t`: `mxlSleepUntil`.
+    pub fn sleep_until(&self, t: u64) {
+        // SAFETY: mxlSleepUntil takes a time by value and only sleeps.
+        unsafe { self.libmxl.mxlSleepUntil(t) }
     }
 }
 
