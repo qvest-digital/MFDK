@@ -5,3 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+
+[dependencies]
+mfdk-describe = { path = "../mfdk-describe" }
+mfdk-macros = { path = "../mfdk-macros" }

@@ -1,0 +1,5 @@
+error: key given twice
+ --> tests/ui/command_key_twice.rs:3:29
+  |
+3 |     #[mfdk(keys = ["/gain", "/gain"])]
+  |                             ^^^^^^^

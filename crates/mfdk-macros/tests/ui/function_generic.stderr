@@ -1,0 +1,5 @@
+error: a declared type takes no generic parameters
+ --> tests/ui/function_generic.rs:2:16
+  |
+2 | pub struct Gain<T>(T);
+  |                ^

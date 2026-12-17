@@ -1,0 +1,5 @@
+error: `range` and `max_len` exclude each other
+ --> tests/ui/range_with_max_len.rs:4:16
+  |
+4 |     pub level: u8,
+  |                ^^

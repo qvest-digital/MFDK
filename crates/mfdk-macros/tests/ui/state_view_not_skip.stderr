@@ -1,0 +1,5 @@
+error: expected one of `skip`
+ --> tests/ui/state_view_not_skip.rs:3:19
+  |
+3 |     #[mfdk(view = hide)]
+  |                   ^^^^

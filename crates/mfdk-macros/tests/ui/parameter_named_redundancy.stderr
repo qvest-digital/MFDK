@@ -1,0 +1,5 @@
+error: the parameter `redundancy` is the MFDK's: it selects the redundancy mode the profile offers
+ --> tests/ui/parameter_named_redundancy.rs:4:9
+  |
+4 |     pub redundancy: bool,
+  |         ^^^^^^^^^^

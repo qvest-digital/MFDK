@@ -1,0 +1,35 @@
+error: a HashSet has no order; use a BTreeSet
+ --> tests/ui/state_types.rs:5:14
+  |
+5 |     pub ids: HashSet<u8>,
+  |              ^^^^^^^
+
+error: an option of an option is not in the MFDK vocabulary
+  --> tests/ui/state_types.rs:10:16
+   |
+10 |     pub level: Option<Option<u8>>,
+   |                ^^^^^^
+
+error: `range` reaches outside 0..=255
+  --> tests/ui/state_types.rs:16:16
+   |
+16 |     pub level: Option<u8>,
+   |                ^^^^^^
+
+error: `range` reaches outside 0..=9007199254740991
+  --> tests/ui/state_types.rs:22:16
+   |
+22 |     pub count: u64,
+   |                ^^^
+
+error: `max_len` is an integer from 1 to 2^32 - 1
+  --> tests/ui/state_types.rs:27:22
+   |
+27 |     #[mfdk(max_len = 0)]
+   |                      ^
+
+error: `range` is `lo..=hi` of integer literals
+  --> tests/ui/state_types.rs:33:20
+   |
+33 |     #[mfdk(range = 0..10)]
+   |                    ^

@@ -1,0 +1,5 @@
+error: unknown key; expected one of `name`, `keys`, `affects`, `timing`, `lock`, `role`, `ui`
+ --> tests/ui/command_unknown_key.rs:3:12
+  |
+3 |     #[mfdk(effect = ramp)]
+  |            ^^^^^^

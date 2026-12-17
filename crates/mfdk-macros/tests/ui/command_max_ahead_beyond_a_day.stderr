@@ -1,0 +1,5 @@
+error: `max_ahead_ms` is at least 1 and at most 24 h, 86400000
+ --> tests/ui/command_max_ahead_beyond_a_day.rs:3:34
+  |
+3 |     #[mfdk(timing(max_ahead_ms = 86_400_001))]
+  |                                  ^^^^^^^^^^

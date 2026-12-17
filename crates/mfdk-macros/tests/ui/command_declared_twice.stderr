@@ -1,0 +1,5 @@
+error: command `set_gain` declared twice
+ --> tests/ui/command_declared_twice.rs:4:19
+  |
+4 |     #[mfdk(name = "set_gain")]
+  |                   ^^^^^^^^^^

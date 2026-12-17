@@ -1,0 +1,17 @@
+error: Parameters derives on a struct
+ --> tests/ui/derive_targets.rs:2:10
+  |
+2 | pub enum ParametersOnAnEnum {
+  |          ^^^^^^^^^^^^^^^^^^
+
+error: Commands derives on an enum, one variant per command
+ --> tests/ui/derive_targets.rs:7:12
+  |
+7 | pub struct CommandsOnAStruct {
+  |            ^^^^^^^^^^^^^^^^^
+
+error: State derives on a struct or an enum
+  --> tests/ui/derive_targets.rs:12:11
+   |
+12 | pub union StateOnAUnion {
+   |           ^^^^^^^^^^^^^

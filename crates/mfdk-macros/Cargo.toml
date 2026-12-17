@@ -1,0 +1,21 @@
+[package]
+name = "mfdk-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+proc-macro = true
+
+[dependencies]
+mfdk-describe = { path = "../mfdk-describe" }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+[dev-dependencies]
+mfdk = { path = "../mfdk" }
+serde_json = "1"
+trybuild = "1"

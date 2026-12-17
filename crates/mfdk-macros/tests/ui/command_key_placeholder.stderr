@@ -1,0 +1,5 @@
+error: a key is a literal JSON Pointer (RFC 6901) into the state, without placeholders
+ --> tests/ui/command_key_placeholder.rs:3:20
+  |
+3 |     #[mfdk(keys = ["/gain/{ch}"])]
+  |                    ^^^^^^^^^^^^

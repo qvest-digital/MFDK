@@ -1,0 +1,99 @@
+# Declarations
+
+A function declares its parameters, commands and state as Rust types. The
+derives `Parameters`, `Commands` and `State` turn each type into a
+[vocabulary type](descriptor.md#type-vocabulary), and the attribute
+`#[mfdk::function]` names the function. A function depends on the `mfdk`
+crate, which re-exports the derives, the traits and the value types.
+
+```mermaid
+flowchart LR
+    rust["Rust type + #[mfdk(..)]"] --> derive["derive"]
+    derive --> ty["vocabulary Type"]
+    derive --> value["AsValue: Rust value <-> JSON"]
+    ty --> descriptor["descriptor entry, JSON Schema"]
+    ty --> codec["canonical codec"]
+    value --> codec
+```
+
+A command crosses the log as its name and its canonical arguments:
+
+```mermaid
+flowchart LR
+    cmd["Cmd value"] -->|"name(), args()"| json["JSON"]
+    json -->|encode| bytes["canonical bytes"]
+    bytes -->|decode| full["JSON, every default written"]
+    full -->|"from_args(name, ..)"| back["Cmd value"]
+```
+
+## Field types
+
+| Rust type | Vocabulary type | Needs |
+|---|---|---|
+| `u8` to `u64`, `i8` to `i64` | the integer of that width | `range` optional |
+| `bool` | `bool` | |
+| `String` | `string` | `max_len` |
+| `Vec<T>` | `list` | `max_len` |
+| `BTreeSet<T>` | `set` of integers, `Idx`, strings, enums or ids | `max_len` for strings |
+| `BTreeMap<K, V>` | `map`, keys strings, enums or ids | `max_len` for string keys |
+| `Option<T>` | `option` | what `T` needs |
+| `Idx` | `idx` | |
+| `Rational` | `rational` | |
+| `FlowId`, `SourceId` | `flowId`, `sourceId` | |
+| a type deriving `State` | `struct` or `enum` | |
+
+A 64-bit integer holds values up to 2^53 - 1 in magnitude, as the
+vocabulary does; a larger value does not encode. Floats, `HashMap`,
+`HashSet`, `usize`, tuples and generic types are refused at compile time.
+
+## Attributes
+
+| Derive | On | Keys |
+|---|---|---|
+| `Parameters` | field | `default` and `change = roll \| key \| breaking` (both required), `range`, `max_len` |
+| `Commands` | variant | `name`, `keys`, `affects`, `timing(modes, max_ahead_ms, late)`, `lock = none \| scheduled`, `role = viewer \| operator \| admin`, `ui(label, unit, group, order, continuous, max_rate_hz)` |
+| `Commands` | argument | `default`, `range`, `max_len` |
+| `State` | type | `version` |
+| `State` | field | `default`, `range`, `max_len`, `view = skip` |
+
+- `range = lo..=hi` takes integer literals inside the field type's values.
+- `default` takes a value of the field's type, or a literal the type reads:
+  `"50/1"` for a `Rational`, an id's text for a `FlowId`, an integer for an
+  `Idx`, a string literal for a `String`.
+- A state field without `default` takes its value from the type's
+  `Default` implementation.
+- A doc comment on a field or variant is its description.
+- Each parameter field gets a const naming it, `GRAIN_RATE` for
+  `grain_rate`.
+- A parameter named `redundancy` is refused: that key is the MFDK's.
+
+## Commands
+
+A variant is one command; its named fields are the arguments. The command
+name is `name`, or the variant's name in snake case: `TimeOfDay` is
+`time_of_day`. Names are lower-case letters, digits and underscores, and
+unique within the enum.
+
+| Key | Default | Declares |
+|---|---|---|
+| `keys` | `["/<name>"]` | JSON Pointers into the state the command writes, without placeholders |
+| `affects` | left out, meaning every output | the outputs the command changes, as values implementing `OutputName` |
+| `timing.modes` | `immediate`, `absolute`, `relative` | the apply modes the command takes |
+| `timing.max_ahead_ms` | 300000 | how far ahead of now an apply point may lie, at most 86400000 (24 h) |
+| `timing.late` | `earliest` | what a request for an instant already past gets: the earliest safe instant, or with `reject` a refusal |
+| `lock` | `none` | with `scheduled`, a scheduled command locks what it sets until it applies |
+| `role` | `operator` | the role the command is declared for |
+| `ui` | none | presentation hints, written only into a descriptor with documentation |
+
+The descriptor entry lists keys, outputs and modes sorted, so the order of
+the attribute does not change it.
+
+## Function
+
+```rust
+#[mfdk::function(name = "tcgen", compute_version = 1)]
+pub struct TcGen;
+```
+
+`name` is a DNS label (RFC 1123) of at most 63 characters. Both values are
+the `Function` trait's constants `NAME` and `COMPUTE_VERSION`.

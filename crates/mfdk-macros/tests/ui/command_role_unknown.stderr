@@ -1,0 +1,5 @@
+error: expected one of `viewer`, `operator`, `admin`
+ --> tests/ui/command_role_unknown.rs:3:19
+  |
+3 |     #[mfdk(role = engineer)]
+  |                   ^^^^^^^^

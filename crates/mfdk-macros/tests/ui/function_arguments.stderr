@@ -1,0 +1,11 @@
+error: expected `name = ".."` and `compute_version = N`, each once
+ --> tests/ui/function_arguments.rs:1:54
+  |
+1 | #[mfdk::function(name = "gain", compute_version = 1, version = 2)]
+  |                                                      ^^^^^^^
+
+error: expected `name = ".."` and `compute_version = N`, each once
+ --> tests/ui/function_arguments.rs:4:33
+  |
+4 | #[mfdk::function(name = "gain", name = "other", compute_version = 1)]
+  |                                 ^^^^

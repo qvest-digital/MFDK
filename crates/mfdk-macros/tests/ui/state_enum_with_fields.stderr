@@ -1,0 +1,5 @@
+error: an enum of the vocabulary has fieldless variants only
+ --> tests/ui/state_enum_with_fields.rs:3:5
+  |
+3 |     Free { at: u64 },
+  |     ^^^^

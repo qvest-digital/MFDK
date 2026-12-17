@@ -1,0 +1,5 @@
+error: a function name is a DNS label: at most 63 lower-case letters, digits and hyphens, starting with a letter and ending with a letter or digit
+ --> tests/ui/function_name_not_a_dns_label.rs:1:25
+  |
+1 | #[mfdk::function(name = "Gain", compute_version = 1)]
+  |                         ^^^^^^

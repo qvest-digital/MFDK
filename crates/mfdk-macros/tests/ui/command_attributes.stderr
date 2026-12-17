@@ -1,0 +1,71 @@
+error: a command applies in at least one mode
+  --> tests/ui/command_attributes.rs:13:19
+   |
+13 |     #[mfdk(timing(modes = []))]
+   |                   ^^^^^^^^^^
+
+error: mode given twice
+  --> tests/ui/command_attributes.rs:19:38
+   |
+19 |     #[mfdk(timing(modes = [absolute, absolute]))]
+   |                                      ^^^^^^^^
+
+error: expected one of `immediate`, `absolute`, `relative`
+  --> tests/ui/command_attributes.rs:25:28
+   |
+25 |     #[mfdk(timing(modes = [later]))]
+   |                            ^^^^^
+
+error: unknown key; expected one of `modes`, `max_ahead_ms`, `late`
+  --> tests/ui/command_attributes.rs:31:19
+   |
+31 |     #[mfdk(timing(quantise = 1))]
+   |                   ^^^^^^^^
+
+error: unknown key; expected one of `label`, `unit`, `group`, `order`, `continuous`, `max_rate_hz`
+  --> tests/ui/command_attributes.rs:37:15
+   |
+37 |     #[mfdk(ui(colour = "red"))]
+   |               ^^^^^^
+
+error: `max_rate_hz` is at least 1
+  --> tests/ui/command_attributes.rs:43:41
+   |
+43 |     #[mfdk(ui(continuous, max_rate_hz = 0))]
+   |                                         ^
+
+error: output given twice
+  --> tests/ui/command_attributes.rs:49:30
+   |
+49 |     #[mfdk(affects = [VIDEO, VIDEO])]
+   |                              ^^^^^
+
+error: expected a string literal
+  --> tests/ui/command_attributes.rs:55:20
+   |
+55 |     #[mfdk(keys = [gain])]
+   |                    ^^^^
+
+error: a command name is lower-case letters, digits and underscores, starting with a letter
+  --> tests/ui/command_attributes.rs:61:19
+   |
+61 |     #[mfdk(name = "Go")]
+   |                   ^^^^
+
+error: the variant's command name needs `#[mfdk(name = "..")]`
+  --> tests/ui/command_attributes.rs:67:5
+   |
+67 |     _Go {},
+   |     ^^^
+
+error: the default 0 lies outside 1..=5
+  --> tests/ui/command_attributes.rs:73:26
+   |
+73 |         #[mfdk(default = 0, range = 1..=5)]
+   |                          ^
+
+error: Commands derives on an enum with a variant
+  --> tests/ui/command_attributes.rs:79:10
+   |
+79 | pub enum Empty {}
+   |          ^^^^^
