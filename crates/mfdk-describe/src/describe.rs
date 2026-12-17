@@ -2111,11 +2111,13 @@ mod tests {
     #[test]
     fn a_domain_needs_a_name() {
         let mut d = Describe::default();
-        let domain = d.domain(Domain::new("")).rate(Rate::lit(50, 1));
-        assert_eq!(
-            domain.render(Rational::new(50, 1), 1).unwrap_err().at,
-            "/components/0/domains/"
-        );
+        let domain = d
+            .domain(Domain::new(""))
+            .rate(Rate::lit(50, 1))
+            .compute_us(1_000);
+        let err = domain.render(Rational::new(50, 1), 1).unwrap_err();
+        assert_eq!(err.at, "/components/0/domains/");
+        assert_eq!(err.reason, "an empty name");
     }
 
     /// A parameter set with `channels`, an integer of 1 to 16, and `gain`,
