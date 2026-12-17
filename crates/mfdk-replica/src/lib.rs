@@ -20,6 +20,7 @@ pub mod exchange;
 pub mod net;
 pub mod quorum;
 pub mod report;
+pub mod stamp;
 pub mod state;
 pub mod store;
 pub mod wire;
