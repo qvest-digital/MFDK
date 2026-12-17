@@ -1058,7 +1058,7 @@ impl Contact {
     /// pending set. The snapshot replaces the function state, so a voter
     /// that diverged no longer is; it stays withdrawn until it resumes.
     ///
-    /// Two things this relies on the caller for:
+    /// Three things this relies on the caller for:
     /// - a snapshot carries no signal state, so a function that keeps one
     ///   reports its state not built ([`Contact::set_built`]) until the
     ///   signal state is handed over; reported built earlier, it may be
@@ -1066,7 +1066,10 @@ impl Contact {
     /// - a unit that began before the install holds samples computed
     ///   under the old state, and its hash would diverge the voter again;
     ///   the shadow bound may still lie before the install, so the caller
-    ///   records no such unit ([`Contact::record_unit`]).
+    ///   records no such unit ([`Contact::record_unit`]);
+    /// - the caller puts the voter in shadow ([`Contact::set_shadow`]): a
+    ///   naming the snapshot carries reaches the core through
+    ///   [`Contact::restore`], which sets none.
     pub fn installed(&mut self, last: LogId<NodeId>) {
         self.known.retain(|k| k.log_id.index > last.index);
         self.note_commit(last);
@@ -1565,6 +1568,27 @@ impl Contact {
         out
     }
 
+    /// The peer this engine takes a class-3 core from at `now`: an engine
+    /// heard and not held silent, of this engine's key and config hash,
+    /// built and not diverged; one committing first, then the lowest id.
+    /// `None` while no peer qualifies.
+    pub fn donor(&self, now: u64) -> Option<NodeId> {
+        let key = self.own.key?;
+        self.peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.id, p.last.as_ref()?.own)))
+            .filter(|(_, o)| {
+                o.role == Role::Engine
+                    && o.built
+                    && !o.diverged
+                    && o.key == Some(key)
+                    && o.config_hash == self.own.config_hash
+            })
+            .min_by_key(|(id, o)| (!self.committing(o, now), *id))
+            .map(|(id, _)| id)
+    }
+
     /// The naming in force at `now`, whether its baseline is silent or
     /// another voter committed through on its silence, and whether it
     /// stalled: it withheld for a cause from its apply point, or a counted
@@ -2008,6 +2032,44 @@ mod tests {
         for now in (from..=to).step_by(PERIOD as usize) {
             round(cs, now, cut);
         }
+    }
+
+    // A core comes from a built engine of the joiner's key and config
+    // hash, heard and not diverged; a committing one before a withdrawn
+    // one of a lower id.
+    #[test]
+    fn the_donor_is_a_built_engine_of_the_joiners_key_committing_first() {
+        let mut cs = mesh(7);
+        cs[5] = Contact::new(6, Role::Witness, T);
+        cs[5].set_config(config(&[&[1, 2, 3, 4, 5, 6, 7]]), &[]);
+        for c in cs.iter_mut() {
+            c.set_identity([1; 32], Default::default(), [7; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+        cs[0].set_built(false, false);
+        cs[1].withdraw(0);
+        cs[2].set_identity([2; 32], Default::default(), [7; 32]);
+        cs[3].diverge();
+        cs[6].set_identity([1; 32], Default::default(), [8; 32]);
+        rounds(&mut cs, 0, 10 * MS, &[]);
+        assert_eq!(cs[0].donor(10 * MS), Some(5));
+        // A witness and an engine of another config hash give none.
+        cs[4].set_built(false, false);
+        cs[1].set_built(false, false);
+        rounds(&mut cs, 12 * MS, 14 * MS, &[]);
+        assert_eq!(cs[0].donor(14 * MS), None);
+        cs[1].set_built(true, false);
+        rounds(&mut cs, 16 * MS, 20 * MS, &[]);
+        assert_eq!(cs[0].donor(20 * MS), Some(2), "withdrawn, still built");
+        let silent = 20 * MS + T.silence() + PERIOD;
+        rounds(&mut cs, 22 * MS, silent, &[(1, 2)]);
+        assert_eq!(cs[0].donor(silent), None);
+        assert_eq!(
+            cs[1].donor(silent),
+            None,
+            "no other built engine of its key"
+        );
     }
 
     // Tick 0 of a 50p output with M = 10 ms: ends at 20 ms, due at 30 ms.

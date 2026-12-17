@@ -148,6 +148,10 @@ struct Inner {
     observer: Option<Observer>,
     /// Log bytes and entries above the last snapshot's last entry.
     since: (u64, u64),
+    /// The [`PurgeHold`]s alive, and whether a snapshot came due while
+    /// one was.
+    holds: u32,
+    deferred: bool,
 }
 
 impl Store {
@@ -208,6 +212,8 @@ impl Store {
             guard: None,
             observer: None,
             since: (0, 0),
+            holds: 0,
+            deferred: false,
         };
         let whole = inner.load_log()?;
         inner.load_snapshot()?;
@@ -358,8 +364,7 @@ impl Store {
     /// Whether the next snapshot is due: [`SNAPSHOT_BYTES`] of log or
     /// [`SNAPSHOT_ENTRIES`] entries above the last one's last entry.
     pub fn snapshot_due(&self) -> bool {
-        let (bytes, entries) = self.lock().since;
-        bytes >= SNAPSHOT_BYTES || entries >= SNAPSHOT_ENTRIES
+        self.lock().due()
     }
 
     /// Asks `raft` for a snapshot each time one comes due, until `raft`
@@ -372,6 +377,31 @@ impl Store {
                 return;
             }
         }
+    }
+
+    /// Holds this voter's own purges until the hold is dropped: a snapshot
+    /// that comes due meanwhile is not asked for, so the log keeps every
+    /// entry above the snapshot the store holds. The hold is bounded by
+    /// that snapshot: the log share of the store bound has room for the
+    /// log up to [`SNAPSHOT_BYTES`] and the entries that arrive while the
+    /// snapshot is built, and no more, so its holder ends the hold once
+    /// [`PurgeHold::deferred`] says one came due. A snapshot asked for
+    /// before the hold still purges, and a leader's snapshot install
+    /// replaces the log whatever the hold.
+    pub fn hold_purges(&self) -> PurgeHold {
+        self.lock().holds += 1;
+        PurgeHold(self.clone())
+    }
+
+    /// The entry at `index`, if the store holds it.
+    pub(crate) fn entry(&self, index: u64) -> Option<Entry<TypeConfig>> {
+        self.lock().entries.get(&index).map(|(e, _)| e.clone())
+    }
+
+    /// The last entry purged from the log; `None` while the log still
+    /// starts at index 1.
+    pub fn purged(&self) -> Option<LogId<NodeId>> {
+        self.lock().purged
     }
 
     /// Checks the body of every entry the store holds with `check`, and
@@ -427,7 +457,7 @@ impl Store {
     }
 
     /// Writes `entries` and holds them, and signals a snapshot once due.
-    fn keep(&self, entries: Vec<Entry<TypeConfig>>) -> Result<(), Error> {
+    pub(crate) fn keep(&self, entries: Vec<Entry<TypeConfig>>) -> Result<(), Error> {
         let records: Vec<_> = entries.iter().cloned().map(Record::Entry).collect();
         let mut g = self.lock();
         if let Some(check) = &g.guard {
@@ -449,8 +479,13 @@ impl Store {
             }
             g.entries.insert(entry.log_id.index, (entry, framed));
         }
+        let due = g.due();
+        if due && g.holds > 0 {
+            g.deferred = true;
+        }
+        let ask = due && g.holds == 0;
         drop(g);
-        if self.snapshot_due() {
+        if ask {
             self.due.notify_one();
         }
         Ok(())
@@ -461,7 +496,43 @@ impl Store {
     }
 }
 
+/// A hold on the voter's own purges ([`Store::hold_purges`]), released
+/// when dropped, on whatever path its holder ends. The release asks for
+/// the snapshot that came due meanwhile.
+pub struct PurgeHold(Store);
+
+impl PurgeHold {
+    /// Whether a snapshot came due while the hold deferred it, and is due
+    /// still: the log has reached the bound the store was sized for, and
+    /// the holder ends the hold. A snapshot saved meanwhile, one asked for
+    /// before the hold, leaves nothing deferred.
+    pub fn deferred(&self) -> bool {
+        let g = self.0.lock();
+        g.deferred && g.due()
+    }
+}
+
+impl Drop for PurgeHold {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.holds -= 1;
+        let ask = g.holds == 0 && g.due();
+        if g.holds == 0 {
+            g.deferred = false;
+        }
+        drop(g);
+        if ask {
+            self.0.due.notify_one();
+        }
+    }
+}
+
 impl Inner {
+    fn due(&self) -> bool {
+        let (bytes, entries) = self.since;
+        bytes >= SNAPSHOT_BYTES || entries >= SNAPSHOT_ENTRIES
+    }
+
     fn check(&mut self, needed: u64) -> Result<(), Error> {
         if needed > self.bound {
             self.full = true;
@@ -1043,6 +1114,50 @@ mod tests {
         store.keep(vec![enable(2)]).unwrap();
         let err = crate::timeline::guard(&store, known).unwrap_err();
         assert_eq!(err.exit_code(), 78);
+    }
+
+    // A held store asks for no snapshot as one comes due, and says the
+    // hold deferred it; dropping the hold, on whatever path, asks for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_defers_the_snapshot_due_until_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 64 << 20).unwrap();
+        let asked = || {
+            let notified = store.due.notified();
+            async { tokio::time::timeout(std::time::Duration::from_secs(1), notified).await }
+        };
+        let hold = store.hold_purges();
+        let entries: Vec<_> = (1..SNAPSHOT_ENTRIES).map(|i| entry(i, b"")).collect();
+        store.keep(entries).unwrap();
+        assert!(!hold.deferred(), "nothing due yet");
+        store.keep(vec![entry(SNAPSHOT_ENTRIES, b"")]).unwrap();
+        assert!(hold.deferred());
+        assert!(asked().await.is_err(), "no snapshot while held");
+        drop(hold);
+        assert!(asked().await.is_ok(), "the deferred snapshot once dropped");
+        assert_eq!(store.entry(1).unwrap().log_id.index, 1);
+
+        // Unheld, a due store asks at once, and a new hold starts clean.
+        store.keep(vec![entry(SNAPSHOT_ENTRIES + 1, b"")]).unwrap();
+        assert!(asked().await.is_ok());
+        assert!(!store.hold_purges().deferred());
+    }
+
+    // A snapshot asked for before a hold and saved while it lasts leaves
+    // nothing deferred, though a keep came while it was due.
+    #[test]
+    fn a_snapshot_saved_while_held_leaves_nothing_deferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 64 << 20).unwrap();
+        let entries: Vec<_> = (1..=SNAPSHOT_ENTRIES).map(|i| entry(i, b"")).collect();
+        store.keep(entries).unwrap();
+        let hold = store.hold_purges();
+        store.keep(vec![entry(SNAPSHOT_ENTRIES + 1, b"")]).unwrap();
+        assert!(hold.deferred());
+        store
+            .save_snapshot(&snapshot_meta(SNAPSHOT_ENTRIES), b"")
+            .unwrap();
+        assert!(!hold.deferred());
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //!
 //! A voter dials each peer twice: a control connection for votes and
 //! appends, and a transfer connection for snapshot chunks, so a snapshot
-//! never holds up a heartbeat. Both run over TLS with client certificates.
+//! never holds up a heartbeat. The transfer connection also carries a
+//! class-3 joiner's request for a donor's core, which the donor answers in
+//! chunks. Both run over TLS with client certificates.
 //! Each side sends its [`Hello`] first; a connection without a wire version
 //! in common is dropped and reported to the [`Endpoint`]'s owner. Calls
 //! carry a request id, and answers may come in any order.
@@ -31,8 +33,10 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 
+use crate::join::{CORE_MAX, Core, CoreRefused, CoreRequest};
 use crate::wire::{
-    Answer, Call, Hello, Request, Response, Wire, negotiate, read_frame, write_frame,
+    Answer, Call, Hello, Request, Response, SNAPSHOT_CHUNK, Wire, negotiate, read_frame,
+    write_frame,
 };
 use crate::{Error, NodeId, Raft, TypeConfig};
 
@@ -78,10 +82,18 @@ impl Refusal {
     }
 }
 
-/// This voter's [`Hello`], and the ones its peers sent.
+/// A joiner's core request this voter answers, and where the answer goes.
+pub struct CoreCall {
+    pub request: CoreRequest,
+    pub answer: oneshot::Sender<Result<Core, CoreRefused>>,
+}
+
+/// This voter's [`Hello`], the ones its peers sent, and where the core
+/// requests it answers go.
 #[derive(Clone)]
 pub struct Endpoint {
     hello: Arc<Hello>,
+    cores: Arc<Mutex<Option<mpsc::Sender<CoreCall>>>>,
     joining: Arc<AtomicBool>,
     peers: Arc<Mutex<BTreeMap<NodeId, Hello>>>,
     refused: Arc<Mutex<BTreeSet<NodeId>>>,
@@ -111,6 +123,7 @@ impl Endpoint {
         let (refusals, rx) = mpsc::unbounded_channel();
         let endpoint = Endpoint {
             hello: Arc::new(hello),
+            cores: Default::default(),
             joining: Arc::new(AtomicBool::new(joining)),
             peers: Default::default(),
             refused: Default::default(),
@@ -118,6 +131,33 @@ impl Endpoint {
             refusals,
         };
         (endpoint, rx)
+    }
+
+    /// Hands the core requests peers make to `cores`, whose owner answers
+    /// each once it copied its core. Until then, or once `cores` closed or
+    /// its owner dropped the answer, a request is answered
+    /// [`CoreRefused::NotBuilt`].
+    pub fn donate(&self, cores: mpsc::Sender<CoreCall>) {
+        *lock(&self.cores) = Some(cores);
+    }
+
+    /// Answers one core request: the donor's core, refused as not built
+    /// when its next tick starts before the request's horizon, and as too
+    /// large past [`CORE_MAX`].
+    async fn core(&self, request: CoreRequest) -> Result<Core, CoreRefused> {
+        let cores = lock(&self.cores).clone().ok_or(CoreRefused::NotBuilt)?;
+        let (answer, rx) = oneshot::channel();
+        let call = CoreCall { request, answer };
+        cores.send(call).await.map_err(|_| CoreRefused::NotBuilt)?;
+        let core = rx.await.map_err(|_| CoreRefused::NotBuilt)??;
+        if !request.admits(core.next) {
+            return Err(CoreRefused::NotBuilt);
+        }
+        if core.bytes.len() > CORE_MAX {
+            let bytes = core.bytes.len() as u64;
+            return Err(CoreRefused::TooLarge { bytes });
+        }
+        Ok(core)
     }
 
     /// Marks this replica as joined: refusals from now on leave it running.
@@ -199,15 +239,42 @@ async fn answer(
     loop {
         let Request { id, call } = read_frame(&mut reader).await?;
         while calls.try_join_next().is_some() {}
-        let (raft, writer) = (raft.clone(), writer.clone());
+        let (raft, writer, endpoint) = (raft.clone(), writer.clone(), endpoint.clone());
         calls.spawn(async move {
             let answer = match call {
                 Call::Vote(req) => Answer::Vote(raft.vote(req).await),
                 Call::Append(req) => Answer::Append(raft.append_entries(req).await),
                 Call::Snapshot(req) => Answer::Snapshot(raft.install_snapshot(req).await),
+                Call::Core(req) => return send_core(&writer, id, endpoint.core(req).await).await,
             };
             let _ = write_frame(&mut *writer.lock().await, &Response { id, answer }).await;
         });
+    }
+}
+
+/// Answers the core call `id` with the core's head, then its bytes in
+/// chunks of [`SNAPSHOT_CHUNK`], each in a frame of its own, so answers to
+/// other calls on the connection go out between them.
+async fn send_core<W: AsyncWrite + Unpin>(
+    writer: &tokio::sync::Mutex<W>,
+    id: u64,
+    core: Result<Core, CoreRefused>,
+) {
+    let (head, bytes) = match core {
+        Ok(core) => (Ok(core.head()), core.bytes),
+        Err(refused) => (Err(refused), vec![]),
+    };
+    let chunks = bytes.chunks(SNAPSHOT_CHUNK);
+    let answers =
+        std::iter::once(Answer::Core(head)).chain(chunks.map(|c| Answer::CoreChunk(c.to_vec())));
+    for answer in answers {
+        let response = Response { id, answer };
+        if write_frame(&mut *writer.lock().await, &response)
+            .await
+            .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -260,6 +327,54 @@ impl Network {
             endpoint,
             links: Default::default(),
         }
+    }
+
+    /// Asks the voter `target` at `addr` for its core, on the transfer
+    /// connection it shares with snapshots. The donor answers once it
+    /// copied its core, which may take ticks, and sends it in chunks. A
+    /// head announcing more than [`CORE_MAX`] bytes is refused as too
+    /// large before any chunk is taken. Dropping the call leaves the
+    /// connection open: the chunks still coming are read and dropped, and
+    /// a snapshot sent on it goes on. An answer out of order closes it.
+    pub async fn core(
+        &self,
+        target: NodeId,
+        addr: &str,
+        request: CoreRequest,
+    ) -> io::Result<Result<Core, CoreRefused>> {
+        let link = lock(&self.links).entry(target).or_default().clone();
+        let dial = || dial(&self.tls, &self.endpoint, target, addr);
+        let conn = link.transfer.connection(dial).await.map_err(|f| match f {
+            Fail::Unreachable(e) | Fail::Network(e) => e,
+        })?;
+        let invalid = |what| {
+            conn.close();
+            io::Error::new(io::ErrorKind::InvalidData, what)
+        };
+        let mut answers = conn.answers(Call::Core(request)).await?;
+        let head = match answers.next().await? {
+            Answer::Core(Ok(head)) => head,
+            Answer::Core(Err(refused)) => return Ok(Err(refused)),
+            _ => return Err(invalid("a core call answered with another kind")),
+        };
+        if head.len > CORE_MAX as u64 {
+            return Ok(Err(CoreRefused::TooLarge { bytes: head.len }));
+        }
+        let mut bytes = Vec::with_capacity(head.len as usize);
+        while (bytes.len() as u64) < head.len {
+            match answers.next().await? {
+                Answer::CoreChunk(c) if (bytes.len() + c.len()) as u64 <= head.len => {
+                    bytes.extend_from_slice(&c)
+                }
+                _ => return Err(invalid("a core chunk past the head's length")),
+            }
+        }
+        Ok(Ok(Core {
+            k0: head.k0,
+            next: head.next,
+            compute_version: head.compute_version,
+            bytes,
+        }))
     }
 }
 
@@ -381,7 +496,7 @@ impl Peer {
     /// on the control connection otherwise.
     async fn call(&self, call: Call) -> Result<Answer, Fail> {
         let channel = match call {
-            Call::Snapshot(_) => &self.link.transfer,
+            Call::Snapshot(_) | Call::Core(_) => &self.link.transfer,
             Call::Vote(_) | Call::Append(_) => &self.link.control,
         };
         let dial = || dial(&self.tls, &self.endpoint, self.target, &self.addr);
@@ -535,7 +650,14 @@ struct Conn {
 
 struct Waiting {
     open: bool,
-    calls: HashMap<u64, oneshot::Sender<Answer>>,
+    calls: HashMap<u64, Waiter>,
+}
+
+/// Where the answers to one call go: a call takes one, a core call takes
+/// several.
+enum Waiter {
+    One(oneshot::Sender<Answer>),
+    Many(mpsc::UnboundedSender<Answer>),
 }
 
 impl Conn {
@@ -548,8 +670,15 @@ impl Conn {
         let shared = waiting.clone();
         let reader = tokio::spawn(async move {
             while let Ok(Response { id, answer }) = read_frame(&mut r).await {
-                if let Some(call) = lock(&shared).calls.remove(&id) {
-                    let _ = call.send(answer);
+                let mut g = lock(&shared);
+                match g.calls.remove(&id) {
+                    Some(Waiter::One(call)) => {
+                        let _ = call.send(answer);
+                    }
+                    Some(Waiter::Many(call)) if call.send(answer).is_ok() => {
+                        g.calls.insert(id, Waiter::Many(call));
+                    }
+                    Some(Waiter::Many(_)) | None => {}
                 }
             }
             let mut g = lock(&shared);
@@ -573,25 +702,61 @@ impl Conn {
     }
 
     async fn call(&self, call: Call) -> io::Result<Answer> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        {
-            let mut g = lock(&self.waiting);
-            if !g.open {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
-            g.calls.insert(id, tx);
-        }
-        let pending = Pending { conn: self, id };
-        if let Err(e) = write_frame(&mut *self.writer.lock().await, &Request { id, call }).await {
-            self.close();
-            return Err(e);
-        }
+        let pending = self.send(call, Waiter::One(tx)).await?;
         let answer = rx
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted));
         std::mem::forget(pending);
         answer
+    }
+
+    /// Makes `call`, whose answers come in several frames.
+    async fn answers(&self, call: Call) -> io::Result<Answers<'_>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pending = self.send(call, Waiter::Many(tx)).await?;
+        let id = pending.id;
+        std::mem::forget(pending);
+        Ok(Answers { conn: self, id, rx })
+    }
+
+    /// Writes `call` with a fresh id, its answers going to `waiter`.
+    async fn send(&self, call: Call, waiter: Waiter) -> io::Result<Pending<'_>> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut g = lock(&self.waiting);
+            if !g.open {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            g.calls.insert(id, waiter);
+        }
+        let pending = Pending { conn: self, id };
+        write_frame(&mut *self.writer.lock().await, &Request { id, call }).await?;
+        Ok(pending)
+    }
+}
+
+/// The answers to a call that takes several, once the call is written.
+/// Dropped, it stops taking them and leaves the connection open: the call
+/// only reads the peer's state, and the answers still coming are dropped.
+struct Answers<'a> {
+    conn: &'a Conn,
+    id: u64,
+    rx: mpsc::UnboundedReceiver<Answer>,
+}
+
+impl Answers<'_> {
+    async fn next(&mut self) -> io::Result<Answer> {
+        self.rx
+            .recv()
+            .await
+            .ok_or_else(|| io::ErrorKind::ConnectionAborted.into())
+    }
+}
+
+impl Drop for Answers<'_> {
+    fn drop(&mut self) {
+        lock(&self.conn.waiting).calls.remove(&self.id);
     }
 }
 
@@ -603,7 +768,8 @@ impl Drop for Conn {
 
 /// A call in flight. Dropped before its answer came, as when openraft
 /// gives up on the call, it closes the connection: the peer's state is then
-/// unknown, and the next call dials anew instead of queueing behind it.
+/// unknown, and the next call dials anew instead of queueing behind it. So
+/// does a call dropped while it is written, which leaves part of a frame.
 struct Pending<'a> {
     conn: &'a Conn,
     id: u64,
@@ -611,9 +777,8 @@ struct Pending<'a> {
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        let mut g = lock(&self.conn.waiting);
-        g.calls.remove(&self.id);
-        g.open = false;
+        lock(&self.conn.waiting).calls.remove(&self.id);
+        self.conn.close();
     }
 }
 
@@ -625,6 +790,7 @@ mod tests {
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
     use super::*;
+    use crate::join::{CoreHead, Failed};
     use crate::wire::WIRE;
 
     fn vote_call(term: u64) -> Call {
@@ -674,9 +840,7 @@ mod tests {
         (Arc::new(link), control_far, transfer_far)
     }
 
-    /// A client over `link`, as openraft asks for one per replication
-    /// stream.
-    fn peer(link: &Arc<Link>) -> Peer {
+    fn tls() -> TlsConnector {
         #[allow(deprecated)]
         let provider = tokio_rustls::rustls::crypto::ring::default_provider();
         let tls = ClientConfig::builder_with_provider(Arc::new(provider))
@@ -684,14 +848,57 @@ mod tests {
             .unwrap()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
+        TlsConnector::from(Arc::new(tls))
+    }
+
+    /// A client over `link`, as openraft asks for one per replication
+    /// stream.
+    fn peer(link: &Arc<Link>) -> Peer {
         Peer {
             target: 2,
             addr: "127.0.0.1:1".into(),
             link: link.clone(),
-            tls: TlsConnector::from(Arc::new(tls)),
+            tls: tls(),
             endpoint: Endpoint::new(hello(1, WIRE), false).0,
             budget: Budget::default(),
         }
+    }
+
+    fn core_head(len: u64) -> CoreHead {
+        CoreHead {
+            k0: 0,
+            next: 0,
+            compute_version: 1,
+            len,
+        }
+    }
+
+    /// Asks voter 2 for its core over an open transfer connection, whose
+    /// far end answers with `answers` and then hangs up or stays. Returns
+    /// the result, and whether the connection is open after it.
+    async fn ask_core(
+        answers: Vec<Answer>,
+        hang_up: bool,
+    ) -> (io::Result<Result<Core, CoreRefused>>, bool) {
+        let (link, _, mut far) = open_link();
+        let conn = link.transfer.conn.lock().await.clone().unwrap();
+        let network = Network::new(tls(), Endpoint::new(hello(1, WIRE), false).0);
+        lock(&network.links).insert(2, link);
+        let donor = tokio::spawn(async move {
+            let Request { id, call } = read_frame(&mut far).await.unwrap();
+            assert!(matches!(call, Call::Core(_)), "{call:?}");
+            for answer in answers {
+                write_frame(&mut far, &Response { id, answer })
+                    .await
+                    .unwrap();
+            }
+            (!hang_up).then_some(far)
+        });
+        let request = CoreRequest { horizon: 0 };
+        let asked = network.core(2, "127.0.0.1:1", request);
+        let got = tokio::time::timeout(Duration::from_secs(5), asked).await;
+        let _far = donor.await.unwrap();
+        (got.expect("the core call ends"), conn.is_open())
     }
 
     fn opt() -> RPCOption {
@@ -757,6 +964,131 @@ mod tests {
             conn.call(vote_call(2)).await.unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
+    }
+
+    // A core call dropped before its last chunk leaves the connection open
+    // for the snapshot chunks it carries; the chunks still coming are
+    // dropped.
+    #[tokio::test]
+    async fn a_core_call_given_up_keeps_its_connection() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let conn = Conn::start(near);
+        let mut answers = conn.answers(Call::Core(CoreRequest { horizon: 0 })).await;
+        let Request { id, .. } = read_frame(&mut far).await.unwrap();
+        for answer in [Answer::Core(Ok(core_head(2))), Answer::CoreChunk(vec![1])] {
+            write_frame(&mut far, &Response { id, answer })
+                .await
+                .unwrap();
+        }
+        let answers_ref = answers.as_mut().unwrap();
+        assert!(matches!(answers_ref.next().await, Ok(Answer::Core(Ok(_)))));
+        drop(answers);
+        let rest = Answer::CoreChunk(vec![2]);
+        write_frame(&mut far, &Response { id, answer: rest })
+            .await
+            .unwrap();
+        let (voted, call) = tokio::join!(conn.call(vote_call(3)), async {
+            let Request { id, call } = read_frame(&mut far).await.unwrap();
+            let answer = vote_answer(3);
+            write_frame(&mut far, &Response { id, answer })
+                .await
+                .unwrap();
+            call
+        });
+        assert!(matches!(call, Call::Vote(_)));
+        assert_eq!(term_of(voted.unwrap()), 3);
+        assert!(conn.is_open());
+    }
+
+    // A connection dropped mid-core ends the call with the io error, the
+    // bytes taken so far dropped, and the joiner retries it as a transfer
+    // that failed.
+    #[tokio::test]
+    async fn a_connection_dropped_mid_core_fails_the_transfer() {
+        let answers = vec![Answer::Core(Ok(core_head(3))), Answer::CoreChunk(vec![1])];
+        let (got, open) = ask_core(answers, true).await;
+        let e = got.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(!open);
+        let failed = Failed::from(e);
+        assert!(matches!(failed, Failed::Transfer(_)), "{failed:?}");
+        assert!(failed.retries());
+    }
+
+    // An answer out of order closes the connection: a chunk before the
+    // head, a second head, or a chunk past the head's length.
+    #[tokio::test]
+    async fn a_core_answer_out_of_order_closes_the_connection() {
+        let head = || Answer::Core(Ok(core_head(2)));
+        let cases = [
+            vec![Answer::CoreChunk(vec![1, 2])],
+            vec![head(), head()],
+            vec![
+                head(),
+                Answer::CoreChunk(vec![1]),
+                Answer::CoreChunk(vec![2, 3]),
+            ],
+        ];
+        for (case, answers) in cases.into_iter().enumerate() {
+            let (got, open) = ask_core(answers, false).await;
+            let e = got.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "case {case}");
+            assert!(!open, "case {case}");
+        }
+    }
+
+    // The joiner refuses a head announcing more than CORE_MAX bytes before
+    // it takes a chunk, as a donor of another build might send, and keeps
+    // the connection.
+    #[tokio::test]
+    async fn a_core_head_past_core_max_is_refused_by_the_joiner() {
+        let len = CORE_MAX as u64 + 1;
+        let (got, open) = ask_core(vec![Answer::Core(Ok(core_head(len)))], false).await;
+        assert_eq!(got.unwrap(), Err(CoreRefused::TooLarge { bytes: len }));
+        assert!(open);
+    }
+
+    // A donor answers a core request with the core its owner copied, at
+    // most CORE_MAX bytes and of a tick starting at or after the
+    // request's horizon; else, and while it donates nothing, it refuses.
+    #[tokio::test]
+    async fn a_donor_answers_with_a_core_the_request_admits() {
+        let endpoint = Endpoint::new(hello(1, WIRE), false).0;
+        let request = CoreRequest { horizon: 40 };
+        let refused = Err(CoreRefused::NotBuilt);
+        assert_eq!(endpoint.core(request).await, refused, "donates nothing");
+        let core = |next, len| Core {
+            k0: 0,
+            next,
+            compute_version: 1,
+            // Zeroed and never touched, so no page of it is written.
+            bytes: vec![0; len],
+        };
+        let (cores, mut calls) = mpsc::channel(1);
+        endpoint.donate(cores);
+        let owner = tokio::spawn(async move {
+            let answers = [
+                None,
+                Some(core(20, 1)),
+                Some(core(40, CORE_MAX)),
+                Some(core(40, CORE_MAX + 1)),
+            ];
+            for answer in answers {
+                let call: CoreCall = calls.recv().await.unwrap();
+                if let Some(core) = answer {
+                    call.answer.send(Ok(core)).unwrap();
+                }
+            }
+        });
+        assert_eq!(endpoint.core(request).await, refused, "answer dropped");
+        assert_eq!(endpoint.core(request).await, refused, "before the horizon");
+        let fits = endpoint.core(request).await.unwrap();
+        assert_eq!(fits.bytes.len(), CORE_MAX);
+        let large = endpoint.core(request).await;
+        let bytes = CORE_MAX as u64 + 1;
+        assert_eq!(large, Err(CoreRefused::TooLarge { bytes }));
+        owner.await.unwrap();
+        assert_eq!(endpoint.core(request).await, refused, "channel closed");
     }
 
     #[tokio::test]

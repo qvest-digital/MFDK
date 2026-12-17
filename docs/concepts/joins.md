@@ -30,6 +30,92 @@ The diagram leaves out two calls this crate does not make itself:
 or the load. `restore` merges, so its result does not depend on whether
 entries above `n` reached the core before it.
 
+## A class-3 join
+
+A class-3 component carries content from tick to tick in its signal
+state, the `self` of `process`, which no snapshot holds. After the
+snapshot, a joiner or a replica that resyncs takes that state, its
+core, from a donor and replays the ticks since. The core is the signal
+state as the function encodes it; the MFDK moves it as bytes.
+
+```mermaid
+sequenceDiagram
+    participant J as joiner
+    participant D as donor
+    J->>J: seed: the snapshot it holds, else the initial state
+    J->>J: hold its own purges
+    J->>D: CoreRequest(horizon of the seed)
+    D->>D: wait for a tick k0 whose successor starts at or after it
+    D-->>J: CoreHead(k0, next, compute version, length)
+    D-->>J: the bytes, in chunks
+    loop k0 + 1, k0 + 2, ... until caught up
+        J->>J: replay: commands from the seed and the log, inputs from history
+    end
+    alt caught up
+        J->>J: hand-off at boundary h: signal state after h - 1
+        J->>J: drop the replay, releasing the purges; shadow
+    else a snapshot of its own came due
+        J->>J: drop the replay, releasing the purges
+        J->>J: seed again as soon as the store saved that snapshot
+    else failed otherwise and retried
+        J->>J: drop the replay, releasing the purges
+        J->>J: wait 1 s, doubling up to 30 s, then seed again
+    else refused for good
+        J->>J: drop the replay, releasing the purges; rebuild
+    end
+```
+
+- **Seed.** `Replay::seed` takes the snapshot the store holds, received
+  or its own, and its horizon, the last tick boundary its state was
+  reduced through; with none, the initial state while the log still
+  starts at index 1. A snapshot whose state diverged is no seed. The
+  request carries the horizon, so the seed holds no command of a tick
+  the replay computes.
+- **Donor.** `Contact::donor` names an engine heard and not held silent,
+  of the joiner's key and config hash, built and not diverged, a
+  committing one first. The core travels on the transfer channel
+  (`Network::core`, `Endpoint::donate`): a head, then the bytes in
+  chunks of 1 MiB. A core of more than `CORE_MAX` bytes (256 MiB), or
+  of another `COMPUTE_VERSION`, or one that does not decode, is refused
+  for good and the joiner rebuilds.
+- **Replay.** The replay's copy of the command log takes the seed's
+  state and every committed entry above it, tick by tick in apply order
+  with the log's restamps and voids, as the live reducer does. It never
+  runs ahead of the live reducer, waits for the decision on an
+  unresolved entry, and takes nothing before it applied every entry
+  committed by then. A decision that contradicts a command it took or
+  held back fails the attempt. Its product state is its own and is
+  dropped at the hand-off: only the signal state moves. Until then the
+  joiner reports its state not built.
+- **Speed.** `Budget::judge` judges the replay from its eighth tick and
+  50 ms of input on. At its measured speed it must catch up while the
+  first inputs it read stay in the history less the read window:
+  `prepared + lag / (speed - 1) <= history`. A replay that misses it,
+  or reads an input index the history no longer holds, fails as
+  `replay_too_slow`: the joiner stays running and unready.
+- **Purge hold.** The replay holds the joiner's own purges while it
+  lives, so its store keeps the entries above the seed. A snapshot of
+  its own that comes due meanwhile ends the attempt: the store's log
+  share has room for no more log. Every end of an attempt drops the
+  replay, which releases the hold, and the store then takes that
+  snapshot, so retries never fill it.
+- **Snapshot period.** After a snapshot of its own came due, the joiner
+  seeds again as soon as the store saved it (`Retry::Saved`), with no
+  wait, and the attempt counts toward no backoff. The next attempt
+  then has the log's whole snapshot period, so a steady period shorter
+  than the backoff does not starve the join; only one shorter than an
+  attempt does. A run of attempts in a row that each end this way
+  reports join progress, the state not built and no reason, until the
+  run outlasts the history less the read window, counted from the
+  first attempt's core request: the bound the speed rule holds one
+  attempt to. From then on it reports `replay_too_slow`, as a replay
+  that cannot catch up does (`Attempts::too_slow`).
+- **Failures.** A snapshot install, an entry the store lacks, a donor
+  without a core, a transfer that failed and a decision against the
+  copy fail the attempt too. Each of these retries on a fresh seed and
+  core after the backoff; a refused core and an error the live state
+  refuses as well do not.
+
 ## What a snapshot carries
 
 `Commands`, the replicated state of the command log, encodes as one

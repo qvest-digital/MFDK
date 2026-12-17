@@ -27,6 +27,20 @@
 //! tick. Every engine then hashes its state at each tick as a whole unit,
 //! so the installed voter ends shadow on the first unit equal to the
 //! committers'.
+//!
+//! A case can make the component class 3: each engine also folds every
+//! tick's state into a signal state, which its units and content hash, and
+//! which no snapshot holds. The installing voter then takes a core from
+//! the donor its contact core names and hands off once a modelled replay
+//! caught up, judged at the case's speed under the real join budget. A
+//! case can give the joiner's own snapshots a steady period: one that
+//! comes due ends the attempt holding the purges, and the model takes it
+//! at once. After a replay judged too slow or a snapshot that came due,
+//! the voter seeds again when the real `Attempts` say. The model folds
+//! the joiner's own states of the ticks since, which equal the donor's
+//! because the install restored the product state. It does not run
+//! `Replay`: the seed, the apply order, the waits and the purge hold are
+//! tested in `mfdk-replica`.
 //! The content of a tick is the entries held in time up to it; an
 //! unresolved entry is left out. The run reports every tick two voters
 //! committed with different content.
@@ -35,6 +49,7 @@ use std::collections::BTreeMap;
 
 use mfdk_replica::NodeId;
 use mfdk_replica::contact::{Contact, Held, Known, PERIOD, Tick, Timing};
+use mfdk_replica::join::{Attempts, Budget, CoreRequest, Failed, Pace, Retry};
 use mfdk_replica::report::{Config, Report, Role, UnitRecord};
 use mfdk_replica::withhold::{self, Computed, Decision};
 use openraft::{CommittedLeaderId, LogId};
@@ -118,6 +133,23 @@ pub struct Install {
     pub len: u64,
 }
 
+/// The component is class 3, and how the installing voter's join runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Class3 {
+    /// The joiner takes a core and replays; without, it keeps the signal
+    /// state it restarts with.
+    pub core: bool,
+    /// From the core request to the first replayed tick, in ns.
+    pub prepared: u64,
+    /// Ticks replayed per tick period, as a fraction.
+    pub speed: (u64, u64),
+    /// How long an input index stays readable, in ns.
+    pub history: u64,
+    /// The period of the joiner's own snapshots in true time, in ns, from
+    /// the start of the run; `None` for none.
+    pub snapshots: Option<u64>,
+}
+
 /// A change of timing the leader stamps at its floor.
 #[derive(Clone, Copy, Debug)]
 pub struct Raise {
@@ -139,6 +171,7 @@ pub struct Case {
     pub raises: Vec<Raise>,
     pub elect: Option<Elect>,
     pub install: Option<Install>,
+    pub class3: Option<Class3>,
     /// The output's tick and margin M.
     pub tau: u64,
     pub margin: u64,
@@ -183,6 +216,7 @@ impl Case {
             raises: vec![],
             elect: None,
             install: None,
+            class3: None,
             tau: 20 * MS,
             margin: 10 * MS,
             timing,
@@ -216,6 +250,25 @@ pub struct Outcome {
     pub conflicts: Vec<(u64, usize, usize)>,
     /// Each voter's held state of every explicit stamp, in stamp order.
     pub explicit: Vec<Vec<Option<Held>>>,
+    /// Ticks the installing voter committed after its install.
+    pub after_install: u64,
+    /// Failed attempts after which the joiner reports `replay_too_slow`,
+    /// attempts a snapshot of its own cut short, and hand-offs.
+    pub too_slow: u64,
+    pub cut: u64,
+    pub handoffs: u64,
+}
+
+/// A class-3 join in flight: its attempt seeded and asked at `at`, true
+/// time; the core of tick `k0` and its signal, replayed from `from`, once
+/// a donor sent it; the ticks replayed when last judged; the attempts
+/// that failed.
+struct Join {
+    request: CoreRequest,
+    at: u64,
+    core: Option<(u64, u64, u64)>,
+    judged: u64,
+    attempts: Attempts,
 }
 
 #[derive(Clone, Copy)]
@@ -266,6 +319,11 @@ struct Voter {
     installing: u64,
     /// The next tick whose unit it records.
     unit: u64,
+    /// Class 3: every tick's state folded in, from the first tick computed.
+    signal: u64,
+    /// The state of each tick computed while a join runs, by tick.
+    states: BTreeMap<u64, u64>,
+    join: Option<Join>,
 }
 
 impl Voter {
@@ -296,7 +354,12 @@ struct Sim<'a> {
     explicit: Vec<LogId<NodeId>>,
     contents: BTreeMap<u64, (usize, u64)>,
     install: Option<Install>,
+    installed: Option<usize>,
     out: Outcome,
+}
+
+fn mix(s: u64, x: u64) -> u64 {
+    s.wrapping_mul(0x100_0000_01b3) ^ x
 }
 
 fn id(term: u64, leader: usize, index: u64) -> LogId<NodeId> {
@@ -364,6 +427,110 @@ impl Sim<'_> {
         voter.installing = self.t + i.len;
         voter.contact.installed(last);
         voter.contact.set_shadow(true);
+        if self.case.class3.is_some() {
+            voter.signal = 0;
+        }
+        if let Some(c3) = self.case.class3.filter(|c| c.core) {
+            voter.contact.set_built(false, false);
+            voter.join = Some(Join {
+                request: CoreRequest {
+                    horizon: ORIGIN + next_tick * self.case.tau,
+                },
+                at: self.t,
+                core: None,
+                judged: 0,
+                attempts: Attempts::new(c3.history),
+            });
+        }
+        self.installed = Some(i.voter);
+    }
+
+    /// The class-3 join of voter `v`: asks the donor its contact core names
+    /// for a core, then replays and hands off, or fails as too slow or as
+    /// cut short by a snapshot.
+    fn join(&mut self, v: usize) {
+        let Some(c3) = self.case.class3 else {
+            return;
+        };
+        let tau = self.case.tau;
+        let now = self.voters[v].local(self.t);
+        let Some(j) = self.voters[v].join.as_ref().filter(|j| self.t >= j.at) else {
+            return;
+        };
+        // A snapshot of the joiner's own that came due since the attempt
+        // seeded ends it.
+        if let Some(p) = c3.snapshots
+            && (self.t - ORIGIN) / p > (j.at - ORIGIN) / p
+        {
+            self.out.cut += 1;
+            self.fail(v, Failed::SnapshotDue);
+            return;
+        }
+        let Some((k0, core, from)) = j.core else {
+            let Some(d) = self.voters[v].contact.donor(now) else {
+                return;
+            };
+            let donor = &self.voters[d as usize - 1];
+            let next = ORIGIN + donor.next_tick * tau;
+            if donor.next_tick > 0 && j.request.admits(next) {
+                let core = (donor.next_tick - 1, donor.signal, self.t + c3.prepared);
+                self.voters[v].join.as_mut().unwrap().core = Some(core);
+            }
+            return;
+        };
+        if self.t < from {
+            return;
+        }
+        let voter = &mut self.voters[v];
+        let elapsed = self.t - from;
+        let target = elapsed * c3.speed.0 / (c3.speed.1 * tau);
+        let available = voter.next_tick.saturating_sub(k0 + 1);
+        if target >= available {
+            // The replay holds the signal state after the tick before the
+            // next one the voter computes: the hand-off.
+            voter.signal = voter
+                .states
+                .range(k0 + 1..)
+                .fold(core, |s, (_, &x)| mix(s, x));
+            voter.states.clear();
+            voter.join = None;
+            voter.contact.set_built(true, false);
+            self.out.handoffs += 1;
+            return;
+        }
+        // The replay is judged as each tick completes.
+        let j = voter.join.as_mut().unwrap();
+        if target == j.judged {
+            return;
+        }
+        j.judged = target;
+        let budget = Budget {
+            prepared: c3.prepared,
+            lag: from.saturating_sub(ORIGIN + (k0 + 1) * tau),
+            history: c3.history,
+        };
+        if budget.judge(target, target * tau, elapsed) == Pace::TooSlow {
+            self.fail(v, Failed::TooSlow);
+        }
+    }
+
+    /// Ends voter `v`'s join attempt in `failed`, and seeds the next one
+    /// when its attempts say. The model takes a snapshot that came due at
+    /// once, so after one the next attempt seeds now.
+    fn fail(&mut self, v: usize, failed: Failed) {
+        let t = self.t;
+        let j = self.voters[v].join.as_mut().unwrap();
+        let wait = match j.attempts.failed(&failed, j.at, t) {
+            Retry::Saved => 0,
+            Retry::After(wait) => wait.as_nanos() as u64,
+            Retry::Never => unreachable!("{failed:?} retries"),
+        };
+        if j.attempts.too_slow() {
+            self.out.too_slow += 1;
+        }
+        j.at = t + wait;
+        j.core = None;
+        j.judged = 0;
     }
 
     fn send(&mut self, from: usize, to: usize, msg: Msg) {
@@ -630,12 +797,15 @@ impl Sim<'_> {
                 s.wrapping_mul(0x100_0000_01b3) ^ index
             });
             let units = case.install.is_some();
-            if units && voter.unit <= i {
+            let joining = voter.join.is_some();
+            let signal = mix(voter.signal, state);
+            let content = if case.class3.is_some() { signal } else { state };
+            if units && voter.unit <= i && !joining {
                 voter.unit = i + 1;
                 voter.contact.record_unit(UnitRecord {
                     output: 0,
                     unit: i,
-                    hash: state,
+                    hash: content,
                     fingerprint: 0,
                     whole: true,
                 });
@@ -658,7 +828,7 @@ impl Sim<'_> {
                 } else {
                     !voter.starting
                 },
-                unit_start: units.then_some(start),
+                unit_start: (units && !joining).then_some(start),
                 boundary: start,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
@@ -667,6 +837,11 @@ impl Sim<'_> {
             // The function's state advances at every tick, whatever became
             // of its output.
             voter.state = state;
+            if joining {
+                voter.states.insert(i, state);
+            } else {
+                voter.signal = signal;
+            }
             voter.lacking = missing;
             voter.folded.extend(taken);
             voter.next_tick += 1;
@@ -682,11 +857,14 @@ impl Sim<'_> {
             }
             self.out.committed += 1;
             self.out.committed_by[v] += 1;
+            if self.installed == Some(v) {
+                self.out.after_install += 1;
+            }
             match self.contents.get(&i) {
-                Some(&(other, s)) if s != state => self.out.conflicts.push((i, other, v)),
+                Some(&(other, s)) if s != content => self.out.conflicts.push((i, other, v)),
                 Some(_) => {}
                 None => {
-                    self.contents.insert(i, (v, state));
+                    self.contents.insert(i, (v, content));
                 }
             }
         }
@@ -713,6 +891,10 @@ pub fn run(case: &Case) -> Outcome {
             };
             let mut contact = Contact::new(ids[i], role, case.timing);
             contact.set_config(config.clone(), &[]);
+            if role == Role::Engine {
+                contact.set_identity([1; 32], Default::default(), [0; 32]);
+                contact.set_built(true, false);
+            }
             let g = case.timing.g;
             let offset = case
                 .offsets
@@ -737,6 +919,9 @@ pub fn run(case: &Case) -> Outcome {
                 pending: vec![],
                 installing: 0,
                 unit: 0,
+                signal: 0,
+                states: BTreeMap::new(),
+                join: None,
             }
         })
         .collect();
@@ -757,6 +942,7 @@ pub fn run(case: &Case) -> Outcome {
         explicit: vec![],
         contents: BTreeMap::new(),
         install: case.install,
+        installed: None,
         out: Outcome {
             committed_by: vec![0; case.voters],
             ..Outcome::default()
@@ -775,6 +961,7 @@ pub fn run(case: &Case) -> Outcome {
             sim.contact(v);
         }
         for v in 0..engines {
+            sim.join(v);
             sim.ticks(v);
         }
         sim.t += STEP;
