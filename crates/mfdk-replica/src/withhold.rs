@@ -127,7 +127,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         contact.diverge();
     }
     let held = held.is_some();
-    let decision = if contact.named_at(t) || contact.diverged() || !c.clock_verified {
+    let shadow = contact.shadow();
+    let decision = if contact.named_at(t) || contact.diverged() || shadow || !c.clock_verified {
         Decision::Withheld
     } else if !held && now >= bound {
         // First looked at past its commit bound: too late to commit,
@@ -166,7 +167,9 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         }
     };
     contact.set_status(t, kind, digest, c.rank, silence, until);
-    if unit == Resume::Resume && decision != Decision::Withheld {
+    // In shadow every tick is withheld; a matching unit resumes the voter
+    // all the same, and it commits from the next tick.
+    if unit == Resume::Resume && (shadow || decision != Decision::Withheld) {
         contact.resume();
     }
     contact.forget_through(t.start, now);
@@ -460,6 +463,62 @@ mod tests {
                 assert_eq!(cs[0].withdrawn(), w);
             }
         }
+    }
+
+    // 1 is in shadow: it withholds tick 0, clean as it is, and tick 1,
+    // whose whole unit 2 and 3 commit with hash 5. Its own hash 5 resumes
+    // it and ends shadow, so tick 2 commits at once.
+    #[test]
+    fn a_shadow_replica_withholds_until_a_unit_matches() {
+        use crate::report::UnitRecord;
+        let mut cs = in_contact();
+        cs[0].set_shadow(true);
+        assert_eq!(
+            step(&mut cs[0], &computed(0), TICK.due),
+            Some(Decision::Withheld)
+        );
+        let tick = |index: u64| Tick {
+            index,
+            start: index * 20 * MS,
+            end: (index + 1) * 20 * MS,
+            due: (index + 1) * 20 * MS + 10 * MS,
+            ..TICK
+        };
+        let next = Computed {
+            tick: tick(1),
+            unit_start: Some(20 * MS),
+            ..computed(0)
+        };
+        for c in cs.iter_mut() {
+            c.record_unit(UnitRecord {
+                output: 0,
+                unit: 1,
+                hash: 5,
+                fingerprint: 1,
+                whole: true,
+            });
+        }
+        for now in (TICK.due..=50 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        for c in &mut cs[1..] {
+            assert_eq!(step(c, &next, 50 * MS), Some(Decision::Committed));
+        }
+        round(&mut cs, 50 * MS + PERIOD, &[]);
+        assert_eq!(
+            step(&mut cs[0], &next, 50 * MS + PERIOD),
+            Some(Decision::Withheld)
+        );
+        assert!(!cs[0].shadow());
+        assert_eq!(cs[0].withdrawn(), None);
+        for now in (50 * MS + 2 * PERIOD..=70 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        let last = Computed {
+            tick: tick(2),
+            ..computed(0)
+        };
+        assert_eq!(step(&mut cs[0], &last, 70 * MS), Some(Decision::Committed));
     }
 
     // 2 and 3 committed tick 0 through on 1's silence while 1, cut off

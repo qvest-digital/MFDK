@@ -222,8 +222,13 @@ pub struct Contact {
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     /// This voter's newest unit hashes, oldest first.
     units: Fixed<UnitRecord, UNITS>,
-    /// The end of the latest tick this voter withheld.
+    /// The end of the latest tick this voter withheld outside shadow,
+    /// or else the start of the first tick it reported in shadow: a unit
+    /// that started before it is not wholly this voter's.
     withheld_end: Option<u64>,
+    /// Computing and hashing, committing nothing, until a unit's hash
+    /// equals a committed one or a rank order names this voter first.
+    shadow: bool,
     /// This voter's view of each input, for its reports.
     inputs: Fixed<InputRecord, INPUTS>,
     /// How late each of this voter's inputs became readable after its
@@ -274,6 +279,7 @@ impl Contact {
             baselines: Fixed::new(),
             units: Fixed::new(),
             withheld_end: None,
+            shadow: false,
             inputs: Fixed::new(),
             arrivals: Vec::with_capacity(INPUTS),
             clock_out: Ids::new(),
@@ -477,14 +483,15 @@ impl Contact {
     /// started at `unit_start`: [`crate::verify::resume`] on its own
     /// record and the records of the peers that committed the tick. A unit
     /// that started before the end of this voter's last withheld tick
-    /// waits.
+    /// waits, and so does one in shadow that started before the first
+    /// tick reported there, or any before that tick is reported.
     pub fn unit_resume(&self, tick: &Tick, unit_start: u64) -> crate::verify::Resume {
         let own = self
             .units
             .iter()
             .find(|u| u.output == tick.output && u.unit == tick.index);
         match own {
-            Some(own) if self.withheld_end.is_none_or(|e| unit_start >= e) => {
+            Some(own) if self.withheld_end.map_or(!self.shadow, |e| unit_start >= e) => {
                 crate::verify::resume(own, &self.committed_units(tick.output, tick.index))
             }
             _ => crate::verify::Resume::Wait,
@@ -1187,7 +1194,9 @@ impl Contact {
             silence,
             until,
         };
-        if kind == Kind::Withheld {
+        if self.shadow {
+            self.withheld_end.get_or_insert(tick.start);
+        } else if kind == Kind::Withheld {
             self.withheld_end = self.withheld_end.max(Some(tick.end));
         }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
@@ -1197,16 +1206,30 @@ impl Contact {
         }
     }
 
+    /// Puts this voter in shadow, or takes it out. In shadow
+    /// [`crate::withhold::step`] withholds every tick, and those ticks do
+    /// not count against resuming by hash: the first unit whose hash
+    /// equals a committed one, or a rank order naming this voter first,
+    /// resumes it and ends shadow.
+    pub fn set_shadow(&mut self, shadow: bool) {
+        self.shadow = shadow;
+    }
+
+    pub fn shadow(&self) -> bool {
+        self.shadow
+    }
+
     /// Withdraws this voter from the tick starting at `from` on, every
     /// output alike: from then it commits only through on evidence.
     pub fn withdraw(&mut self, from: u64) {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal; a diverged voter stays withdrawn.
+    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn.
     pub fn resume(&mut self) {
         if !self.diverged {
             self.own.withdrawn = None;
+            self.shadow = false;
         }
     }
 
@@ -2643,6 +2666,56 @@ mod tests {
     fn status(c: &mut Contact, kind: Kind, digest: u64, rank: u8, silence: &[NodeId]) {
         let silence = Fixed::from_slice(silence).unwrap();
         c.set_status(&TICK, kind, digest, rank, silence, u64::MAX);
+    }
+
+    // A shadow voter reports its ticks withheld, so its peers commit
+    // through on that, but they do not hold back its own resume: the
+    // first unit whose hash equals a committed one resumes it.
+    #[test]
+    fn a_shadow_voter_resumes_on_its_first_matching_unit() {
+        let mut cs = mesh(2);
+        let own = unit(TICK.index, 5);
+        status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+        cs[1].record_unit(own);
+        cs[0].set_shadow(true);
+        status(&mut cs[0], Kind::Withheld, 0, 1, &[]);
+        cs[0].record_unit(own);
+        round(&mut cs, 0, &[]);
+        assert_eq!(
+            cs[0].unit_resume(&TICK, TICK.start),
+            crate::verify::Resume::Resume
+        );
+        // Outside shadow the same withheld tick waits.
+        cs[0].set_shadow(false);
+        status(&mut cs[0], Kind::Withheld, 0, 1, &[]);
+        assert_eq!(
+            cs[0].unit_resume(&TICK, TICK.start),
+            crate::verify::Resume::Wait
+        );
+    }
+
+    // A joiner in shadow starts mid-unit: an audio page spans many ticks,
+    // and one that began before the joiner's first tick holds samples it
+    // did not compute, so its hash differs from the committed one without
+    // the state differing. Such a unit waits; one that began at the first
+    // tick is compared.
+    #[test]
+    fn a_shadow_voter_waits_on_a_unit_begun_before_its_first_tick() {
+        use crate::verify::Resume;
+        let mut cs = mesh(2);
+        status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+        cs[1].record_unit(unit(TICK.index, 5));
+        cs[0].set_shadow(true);
+        cs[0].record_unit(unit(TICK.index, 6));
+        round(&mut cs, 0, &[]);
+        let first = Tick {
+            start: 5 * MS,
+            ..TICK
+        };
+        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Wait);
+        cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
+        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Diverged);
     }
 
     // Voter 1 holds the tick with digest 7 at rank 1; 2 and 3 report.
