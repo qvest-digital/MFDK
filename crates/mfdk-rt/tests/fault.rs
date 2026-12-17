@@ -488,6 +488,12 @@ extern "C" fn raises_sigbus(_: libc::c_int) {
 // action again, and a SIGABRT on a thread without a slot goes to its
 // action from before install, not back to the record's handler, which
 // would call itself until the stack overflowed.
+//
+// The two passes nest two signal frames and the handlers on one stack.
+// Where std's alternate stack is SIGSTKSZ, 8 KiB on x86_64, and a frame
+// carries AVX-512 state, they do not fit, and the kernel kills the child
+// with SIGSEGV. The child takes the thread's alternate stack away, so
+// they nest on the thread's own stack on every CPU.
 #[test]
 fn a_pass_inside_a_pass_leaves_sigabrt_its_action_from_before() {
     if child_after(
@@ -498,6 +504,13 @@ fn a_pass_inside_a_pass_leaves_sigabrt_its_action_from_before() {
             set_action(libc::SIGBUS, returns as libc::sighandler_t, 0);
         },
         |_| {
+            let off = libc::stack_t {
+                ss_sp: ptr::null_mut(),
+                ss_flags: libc::SS_DISABLE,
+                ss_size: 0,
+            };
+            // SAFETY: sigaltstack only reads `off`.
+            assert_eq!(unsafe { libc::sigaltstack(&off, ptr::null_mut()) }, 0);
             // SAFETY: raise sends the signal to this thread.
             unsafe { libc::raise(libc::SIGSEGV) };
             assert_ne!(action(libc::SIGABRT).sa_sigaction, libc::SIG_DFL);
