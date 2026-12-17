@@ -96,17 +96,93 @@ names it.
 ## The rank order
 
 The leader names the order in a `Baseline` entry, best first; rank 0 is
-the baseline.
+the baseline. The entry also carries the baseline's compatibility key
+and the versions that key is built under (content, compute, derivation,
+compared in that order).
 
 ```text
 named:     in contact, clock verified, not excluded, state built
 order:     not filling, then ready, then not diverged, then by id
-apply at:  no earlier than P + one unit + D + w + L
-naming:    on a change of order, one in flight for at most 1 s
+first:     none named yet: a committing replica that reports a key,
+           else the top named
+           while the baseline commits: the baseline
+           once it left, diverged, fell silent, or another replica
+           committed through on its silence: the top committing
+           replica, else the top named
+           once it stalled: the same; it stalled when it withheld for
+           a cause from the apply point, or when a counted replica
+           processed past the start bound while it committed nothing
+apply at:  the floor the entry is stamped at
+P:         per output, the first switch point at or after the apply
+           point
+start:     the end of the first whole unit from P on every output,
+           + D + w + L, checked for overflow
+stalled:   withheld for a cause from the apply point, or the start
+           bound processed by a counted replica while the baseline
+           did not process its first unit from P
+naming:    on a change of order or key, one in flight for at most 1 s
 ```
 
-A replica that learned an order past its apply deadline ranks after
-every named one.
+A committed run counts as committed through on the baseline's silence
+only once it reaches P, and only from a peer not held silent, so a
+departed voter's last report renames nothing.
+
+A sole voter commits unnamed. A replica that learned an order past its
+apply deadline ranks after every named one.
+
+### Version mismatch
+
+A replica whose compatibility key differs from the baseline's computes
+nothing that commits: on each output, from the first switch point at or
+after the naming's apply point, it withholds every tick. A switch point
+is a tick start that is also a unit start: every grain, and for audio
+the first tick that starts a page, so the old key's last page and the
+new key's first are whole. It decides each such tick as any other and
+withholds it where it would commit. The key alone does not withdraw it,
+since it computed under another key, not wrongly; every other cause
+does. The leader counts it as not committing, and its unit hashes take
+no part in a verdict.
+
+```mermaid
+stateDiagram-v2
+  state "mismatched, withdrawn" as withdrawn
+  [*] --> mismatched
+  mismatched --> mismatched: a tick withheld for the key alone
+  mismatched --> withdrawn: a tick withheld for any other cause
+  mismatched --> committing: a naming of its key names it first
+  withdrawn --> committing: a naming of its key, learned in time, names it first
+  mismatched --> shadow: a naming of its key names another first
+  withdrawn --> shadow: a naming of its key names another first
+  shadow --> committing: a whole unit equal to the committed one
+```
+
+The replica a naming of its key names first commits from each output's
+switch point unverified: no replica of its key commits before it. Every
+other replica that was mismatched until that naming proves a unit
+before it commits.
+
+The key the leader names:
+
+```mermaid
+flowchart TD
+  T{"a ready replica at the roll's target revision, of another key and versions equal or higher?"}
+  T -- "yes: one, or two from five engines on" --> N["name its top ready replica"]
+  T -- no --> K{"a live voter carries the baseline's key and versions?"}
+  K -- yes --> S["keep the baseline's key"]
+  K -- "no, for 3 s" --> M["name the highest versions live"]
+```
+
+Each report carries a digest of the revision its sender's pod runs, and
+the leader's caller passes the target revision of the roll. The first
+ready replica of the new key is named as soon as it is ready, so a
+naming of the new key is in force before the last old-key replica
+leaves, whether the versions rose or stayed equal: a change of a `key`
+value, a `depth`, the NMOS projection version or the target triple
+raises none. A replica of another revision never takes the baseline
+back. Without the target, a key of equal versions takes over only once
+no live voter carried the baseline's key and versions for 3 s. A roll
+back to lower versions is no hand-over: it takes that same path, the
+3 s counted from the departure of the last replica of the higher ones.
 
 ## The leader's turn
 
@@ -124,8 +200,10 @@ flowchart LR
 Each turn enables the digests every voter announces and the set has not
 enabled, takes the floor P from the estimate E and raises it in the
 contact core, stamps each command, and packs the commands into entries.
-Without an estimate the queue waits. A command is refused before the log
-when:
+Without an estimate the queue waits, and so it does while a member or
+learner the leader hears reports a config hash other than its own. A
+command held so gets no answer until the hashes agree; its client sees
+only its own timeout. A command is refused before the log when:
 
 | refusal | condition |
 | --- | --- |

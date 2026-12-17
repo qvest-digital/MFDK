@@ -21,6 +21,19 @@
 //! fenced --(commit bound)----------> withheld
 //! ```
 //!
+//! A replica whose compatibility key differs from the baseline's
+//! withholds every tick of an output from the output's first switch point
+//! at or after the naming's apply point ([`Computed::boundary`]), so one
+//! key's last unit and the next key's first are whole. It decides such a
+//! tick as any other and withholds it where it would commit: the key
+//! alone does not withdraw it, since it computed under another key, not
+//! wrongly, but every other cause does. Nor does it compare its units
+//! while mismatched, since its content is not the committed key's. A
+//! naming of its own key that names it first lets it commit from that
+//! output's switch point; one that names another first puts it in shadow
+//! ([`Contact::shadow`]), so it commits again only from a unit equal to
+//! the committed one.
+//!
 //! A tick first looked at past its commit bound is withheld even if it
 //! passed the fence: the bound is what lets the others count on it. A
 //! replica whose clock is not verified withholds every tick it decides
@@ -65,6 +78,10 @@ pub struct Computed {
     /// holds an audio page's first sample for a page. `None` when the tick
     /// completes none.
     pub unit_start: Option<u64>,
+    /// The start of the latest tick of its output, this one or an earlier
+    /// one, where the output may switch keys
+    /// ([`crate::baseline::Splice`]): the tick's own start for a grain.
+    pub boundary: u64,
 }
 
 /// What became of a tick.
@@ -117,8 +134,9 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // Withdrawn, the voter compares the unit this tick completes with the
     // peers that committed it: equal, it resumes from the next unit's
     // boundary; different, its content is not the set's.
+    let mismatch = contact.version_mismatch(c.boundary);
     let unit = match c.unit_start {
-        Some(s) if contact.withdrawn().is_some() && !contact.diverged() => {
+        Some(s) if contact.withdrawn().is_some() && !contact.diverged() && !mismatch => {
             contact.unit_resume(t, s)
         }
         _ => Resume::Wait,
@@ -158,13 +176,20 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             }
         }
     };
+    // Withheld for a cause, the voter withdraws; a tick it would commit
+    // but for its key it withholds and stays.
+    let decision = match decision {
+        Decision::Withheld => {
+            contact.withdraw(t.start);
+            Decision::Withheld
+        }
+        _ if mismatch => Decision::Withheld,
+        d => d,
+    };
     let (kind, silence) = match &decision {
         Decision::Committed => (Kind::Committed, Ids::new()),
         Decision::Through(s) => (Kind::Committed, s.clone()),
-        Decision::Withheld => {
-            contact.withdraw(t.start);
-            (Kind::Withheld, Ids::new())
-        }
+        Decision::Withheld => (Kind::Withheld, Ids::new()),
     };
     contact.set_status(t, kind, digest, c.rank, silence, until);
     // In shadow every tick is withheld; a matching unit resumes the voter
@@ -242,6 +267,7 @@ mod tests {
             diverged: false,
             clock_verified: true,
             unit_start: None,
+            boundary: TICK.start,
         }
     }
 
@@ -544,6 +570,328 @@ mod tests {
         assert_ne!(step(&mut cs[0], &next, TICK.due), Some(Decision::Committed));
     }
 
+    fn naming(
+        order: &[NodeId],
+        key: u8,
+        at: u64,
+        index: u64,
+    ) -> openraft::Entry<crate::TypeConfig> {
+        use crate::entry::{Body, Entry};
+        let order = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Baseline {
+                order: order.to_vec(),
+                key: [key; 32],
+                versions: Default::default(),
+                apply_ns: at,
+            },
+        };
+        openraft::Entry {
+            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+            payload: openraft::EntryPayload::Normal(order.encode().unwrap()),
+        }
+    }
+
+    fn at_tick(index: u64) -> Computed {
+        Computed {
+            tick: Tick {
+                index,
+                start: index * 20 * MS,
+                end: (index + 1) * 20 * MS,
+                due: (index + 1) * 20 * MS + 10 * MS,
+                ..TICK
+            },
+            boundary: index * 20 * MS,
+            ..computed(0)
+        }
+    }
+
+    // A shadow voter that a rank order learned in time names first ends
+    // shadow where the order applies, with no unit compared.
+    #[test]
+    fn a_rank_order_naming_a_shadow_voter_first_ends_its_shadow() {
+        use crate::store::Change;
+        let mut cs = in_contact();
+        cs[0].set_shadow(true);
+        assert_eq!(
+            step(&mut cs[0], &at_tick(0), TICK.due),
+            Some(Decision::Withheld)
+        );
+        cs[0].follow(Change::Committed(&naming(&[1], 0, 40 * MS, 7)), 0);
+        step(&mut cs[0], &at_tick(1), at_tick(1).tick.due);
+        assert!(cs[0].shadow(), "the order applies from tick 2");
+        step(&mut cs[0], &at_tick(2), at_tick(2).tick.due);
+        assert!(!cs[0].shadow());
+        assert_eq!(cs[0].withdrawn(), None);
+    }
+
+    // A voter whose key differs from the baseline's withholds every tick
+    // of an output from the output's first switch point at or after the
+    // naming's apply point, without withdrawing, and commits again from
+    // a naming of its own key. A tick past the apply point but before its
+    // output's switch point, as inside an audio page, still commits.
+    #[test]
+    fn a_voter_of_another_key_withholds_from_its_outputs_switch_point() {
+        use crate::store::Change;
+        let mut cs = mismatched();
+        for now in (TICK.due..=80 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        let inside = Computed {
+            boundary: 20 * MS,
+            ..at_tick(2)
+        };
+        let due = inside.tick.due;
+        assert_eq!(step(&mut cs[0], &inside, due), Some(Decision::Committed));
+        let k3 = at_tick(3);
+        assert_eq!(step(&mut cs[0], &k3, k3.tick.due), Some(Decision::Withheld));
+        assert_eq!(cs[0].withdrawn(), None);
+        cs[0].follow(Change::Committed(&naming(&[1], 1, 100 * MS, 8)), 0);
+        for now in (80 * MS..=140 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        let k5 = at_tick(5);
+        assert_eq!(
+            step(&mut cs[0], &k5, k5.tick.due),
+            Some(Decision::Committed)
+        );
+    }
+
+    /// Voter 1, of key 1, under a naming of key 2 from 40 ms, in contact
+    /// with the others, which report no key.
+    fn mismatched() -> std::vec::Vec<Contact> {
+        use crate::store::Change;
+        let mut cs = in_contact();
+        cs[0].set_identity([1; 32], Default::default(), [0; 32]);
+        for c in &mut cs {
+            c.follow(Change::Committed(&naming(&[2], 2, 40 * MS, 7)), 0);
+        }
+        cs
+    }
+
+    // The key alone withholds a tick without withdrawing the voter; every
+    // other cause withdraws it as it would any voter: a tick first looked
+    // at past its commit bound, one decided with the clock unverified, and
+    // one degraded with no evidence by the end of its hold.
+    #[test]
+    fn a_voter_of_another_key_withdraws_for_every_other_cause() {
+        let k3 = at_tick(3);
+        let due = k3.tick.due;
+        let bound = due + T.d;
+        let unverified = Computed {
+            clock_verified: false,
+            ..k3
+        };
+        let degraded = Computed { digest: 7, ..k3 };
+        let cases: [(&str, &Computed, &[u64]); 4] = [
+            ("the key alone", &k3, &[due]),
+            ("late", &k3, &[bound]),
+            ("clock unverified", &unverified, &[due]),
+            ("degraded", &degraded, &[due, bound + T.w]),
+        ];
+        for (why, c, at) in cases {
+            let mut cs = mismatched();
+            for now in (TICK.due..=*at.last().unwrap()).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            let decided: std::vec::Vec<_> =
+                at.iter().map(|&now| step(&mut cs[0], c, now)).collect();
+            assert_eq!(decided.last(), Some(&Some(Decision::Withheld)), "{why}");
+            let withdrawn = cs[0].withdrawn().is_some();
+            assert_eq!(withdrawn, why != "the key alone", "{why}");
+        }
+    }
+
+    // A naming of its own key that names another first puts a voter of
+    // another key in shadow: it withholds from where that naming applies
+    // and commits again only after a unit equal to the baseline's.
+    #[test]
+    fn a_voter_named_second_for_its_key_resumes_through_shadow() {
+        use crate::report::UnitRecord;
+        use crate::store::Change;
+        let mut cs = mismatched();
+        for c in &mut cs {
+            c.follow(Change::Committed(&naming(&[3, 1], 1, 100 * MS, 8)), 0);
+        }
+        assert!(cs[0].shadow());
+        let mut done = TICK.due;
+        let mut decided = std::vec::Vec::new();
+        for i in 5..=7 {
+            let k = Computed {
+                unit_start: Some(i * 20 * MS),
+                ..at_tick(i)
+            };
+            for now in (done..=k.tick.due).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            done = k.tick.due;
+            for c in &mut cs {
+                c.record_unit(UnitRecord {
+                    output: 0,
+                    unit: i,
+                    hash: 9,
+                    fingerprint: 0,
+                    whole: true,
+                });
+            }
+            let baseline = step(&mut cs[2], &k, done);
+            assert_eq!(baseline, Some(Decision::Committed), "tick {i}");
+            round(&mut cs, done, &[]);
+            decided.push(step(&mut cs[0], &k, done));
+        }
+        let (w, c) = (Some(Decision::Withheld), Some(Decision::Committed));
+        assert_eq!(decided, [w.clone(), w, c]);
+    }
+
+    /// Three voters under a naming of key 1, the third of key 2 and at the
+    /// roll's target revision: the leader names it at `now`, and every
+    /// voter follows that naming. Returns the voters, the naming's apply
+    /// point and `now`.
+    fn handed_over() -> (std::vec::Vec<Contact>, u64, u64) {
+        use mfdk_time::{Harness, Rate};
+
+        use crate::baseline::Splice;
+        use crate::leader::Leader;
+        use crate::stamp::Lead;
+        use crate::store::Change;
+        let rate = Rate::new(50, 1).unwrap();
+        let mut cs = mesh();
+        for (i, c) in cs.iter_mut().enumerate() {
+            let (key, revision) = if i == 2 { (2, 12) } else { (1, 11) };
+            c.set_identity([key; 32], Default::default(), [0; 32]);
+            c.set_revision(revision);
+            c.set_built(true, false);
+            c.set_ready(true);
+            c.follow(Change::Committed(&naming(&[1], 1, 40 * MS, 1)), 0);
+        }
+        for t in (0..TICK.due).step_by(PERIOD as usize) {
+            round(&mut cs, t, &[]);
+        }
+        let video = Splice {
+            output: 0,
+            rate,
+            ticks: 1,
+        };
+        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS));
+        let now = 50 * MS;
+        for t in (TICK.due..=now).step_by(PERIOD as usize) {
+            for c in &mut cs {
+                c.set_processed(Some(t), None);
+            }
+            round(&mut cs, t, &[]);
+        }
+        let entry = leader.name(&Harness, &mut cs[0], &[video], Some(12), now);
+        let entry = entry.expect("a naming of the new key");
+        let crate::entry::Body::Baseline {
+            order,
+            key,
+            apply_ns,
+            ..
+        } = &entry.body
+        else {
+            panic!("{entry:?}");
+        };
+        assert_eq!((&order[..], *key), (&[3][..], [2; 32]));
+        let at = *apply_ns;
+        let raft = openraft::Entry {
+            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 2),
+            payload: openraft::EntryPayload::Normal(entry.encode().unwrap()),
+        };
+        for c in &mut cs {
+            c.follow(Change::Committed(&raft), now);
+        }
+        (cs, at, now)
+    }
+
+    /// Runs exchanges from `from` to the time tick `i` is decided at, within
+    /// its commit bound once they passed the fence, and returns that time.
+    fn exchange_to(cs: &mut [Contact], from: u64, i: u64) -> u64 {
+        let decide_at = at_tick(i).tick.due + 4 * MS;
+        for t in (from..=decide_at).step_by(PERIOD as usize) {
+            round(cs, t, &[]);
+        }
+        decide_at
+    }
+
+    // A roll that changes the key but no version: the leader names the
+    // ready replica of the new key at the roll's target revision, and every
+    // tick is committed by one key, the old one up to the switch point and
+    // the new one from it.
+    #[test]
+    fn an_equal_versions_roll_hands_over_with_no_tick_withheld() {
+        let (mut cs, at, now) = handed_over();
+        let mut done = now;
+        for i in 2..at / (20 * MS) + 4 {
+            let k = at_tick(i);
+            done = exchange_to(&mut cs, done, i);
+            let decided: std::vec::Vec<_> = cs.iter_mut().map(|c| step(c, &k, done)).collect();
+            let committed = |d: &Option<Decision>| d == &Some(Decision::Committed);
+            let new = k.tick.start >= at;
+            assert_eq!(
+                decided.iter().map(committed).collect::<std::vec::Vec<_>>(),
+                [!new, !new, new],
+                "tick {i}"
+            );
+        }
+    }
+
+    // After the hand-over the voters of the old key commit nothing: the
+    // leader counts them as not committing, and their units, hashed under
+    // the old key, take no part in a verdict. Two of them would outvote
+    // the new baseline and diverge it.
+    #[test]
+    fn the_old_keys_units_never_diverge_the_new_baseline() {
+        use mfdk_time::{Harness, Rate};
+
+        use crate::leader::Leader;
+        use crate::report::UnitRecord;
+        use crate::stamp::Lead;
+        use crate::store::Change;
+        let (mut cs, at, now) = handed_over();
+        let first = at.div_ceil(20 * MS);
+        let mut done = now;
+        for i in 2..=first {
+            let k = at_tick(i);
+            done = exchange_to(&mut cs, done, i);
+            for (c, key) in cs.iter_mut().zip([1, 1, 2]) {
+                c.record_unit(UnitRecord {
+                    output: 0,
+                    unit: i,
+                    hash: key,
+                    fingerprint: 0,
+                    whole: true,
+                });
+                step(c, &k, done);
+            }
+        }
+        let next = first + 1;
+        done = exchange_to(&mut cs, done, next);
+        let committing: std::vec::Vec<_> = cs[0]
+            .candidates(done)
+            .iter()
+            .map(|c| c.committing)
+            .collect();
+        assert_eq!(committing, [false, false, true]);
+        let rate = Rate::new(50, 1).unwrap();
+        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS));
+        let (verdicts, _) = leader.verify(&cs[0], 3, done);
+        for (index, v) in (3..).zip(&verdicts) {
+            let raft = openraft::Entry {
+                log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+                payload: openraft::EntryPayload::Normal(v.encode().unwrap()),
+            };
+            for c in &mut cs {
+                c.follow(Change::Committed(&raft), done);
+            }
+        }
+        assert_eq!(
+            step(&mut cs[2], &at_tick(next), done),
+            Some(Decision::Committed),
+            "{verdicts:?}"
+        );
+    }
+
     // An order committed in time and naming a withdrawn replica its
     // baseline resumes it where the order applies; one naming it second,
     // or learned past its deadline, resumes nothing.
@@ -561,6 +909,8 @@ mod tests {
             floor_ns: 0,
             body: Body::Baseline {
                 order: vec![1, 2, 3],
+                key: [0; 32],
+                versions: Default::default(),
                 apply_ns: AT,
             },
         };

@@ -1243,6 +1243,8 @@ async fn snapshotted(
         floor_ns: 0,
         body: mfdk_replica::entry::Body::Baseline {
             order: vec![2, 1, 3],
+            key: [0; 32],
+            versions: Default::default(),
             apply_ns: 0,
         },
     };

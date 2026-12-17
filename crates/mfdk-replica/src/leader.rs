@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use mfdk_time::IndexMath;
 
 use crate::admission::{Admission, to_enable, too_old};
+use crate::baseline::{Current, Naming, Splice};
 use crate::contact::Contact;
 use crate::decide::{Unresolved, verdict};
 use crate::entry::{Batch, Body, CommandDigest, CommandId, Entry, Envelope, Verdict, When};
@@ -59,6 +60,7 @@ pub struct Leader {
     decided: BTreeSet<u64>,
     /// Units judged, while the baseline still reports them.
     judged: BTreeSet<(u16, u64)>,
+    naming: Naming,
 }
 
 impl Leader {
@@ -70,6 +72,7 @@ impl Leader {
             build: 0,
             decided: BTreeSet::new(),
             judged: BTreeSet::new(),
+            naming: Naming::default(),
         }
     }
 
@@ -86,7 +89,8 @@ impl Leader {
     /// One turn at `now`, in term `term`, the next entry going to log
     /// index `next_index`. `announced` holds the `Hello` digests of each
     /// engine voter and learner of the configuration. Without an estimate
-    /// E the queue waits.
+    /// E the queue waits, and so it does while a member or learner reports
+    /// another config hash ([`Contact::config_mismatch`]).
     #[allow(clippy::too_many_arguments)]
     pub fn turn(
         &mut self,
@@ -121,6 +125,9 @@ impl Leader {
             });
         }
         self.build = contact.build_lead(now);
+        if contact.config_mismatch(now) {
+            return turn;
+        }
         let mut batch = Batch::new(e, floor);
         let mut index = next_index + turn.entries.len() as u64;
         let mut position = 0;
@@ -297,6 +304,43 @@ impl Leader {
             }
         }
         (entries, alarms)
+    }
+
+    /// The `Baseline` to append at `now`, if the rank order or the key
+    /// changes ([`Naming::name`]). It is stamped at its floor, which is
+    /// its apply point; `splices` place each output's P and first unit
+    /// for its start bound, and `target` is the digest of the revision a
+    /// roll moves the engines to. Without an estimate E nothing is named.
+    pub fn name(
+        &mut self,
+        math: &impl IndexMath,
+        contact: &mut Contact,
+        splices: &[Splice],
+        target: Option<u64>,
+        now: u64,
+    ) -> Option<Entry> {
+        let e = contact.estimate(now)?;
+        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let lead = self.lead.ns(math);
+        let current = contact.current(math, splices, lead, now);
+        let current = current.as_ref().map(|(named, silent, stalled)| Current {
+            named,
+            silent: *silent,
+            stalled: *stalled,
+        });
+        let candidates = contact.candidates(now);
+        let named = self.naming.name(&candidates, current, target, now)?;
+        contact.raise_floor(floor);
+        Some(Entry {
+            e_ns: e,
+            floor_ns: floor,
+            body: Body::Baseline {
+                order: named.order,
+                key: named.key,
+                versions: named.versions,
+                apply_ns: floor,
+            },
+        })
     }
 
     /// The caller appended `entry` at log index `index`: its commands'
@@ -495,6 +539,87 @@ mod tests {
         c.set_processed(Some(NOW), None);
         let turn = l.turn(&Harness, &mut c, &a, &[&all, &all], 1, 5, NOW);
         assert_eq!(turn.entries.len(), 2, "the enable, then the command");
+    }
+
+    /// Three engine voters of one configuration, 3 reporting the config
+    /// hash `third`, after report exchanges up to `NOW + 10 ms`.
+    fn three_hashes(third: [u8; 32]) -> Vec<Contact> {
+        use crate::report::Config;
+        let mut config = Config::default();
+        config
+            .sets
+            .push(heapless::Vec::from_slice(&[1, 2, 3]).unwrap())
+            .unwrap();
+        let mut cs: Vec<Contact> = (1..=3)
+            .map(|me| {
+                let mut c = Contact::new(me, Role::Engine, contact().timing(0));
+                c.set_config(config.clone(), &[]);
+                c.set_processed(Some(NOW), None);
+                c.set_built(true, false);
+                c.set_ready(true);
+                let hash = if me == 3 { third } else { [7; 32] };
+                c.set_identity([1; 32], Default::default(), hash);
+                c
+            })
+            .collect();
+        for now in (NOW..=NOW + 10 * MS).step_by(crate::contact::PERIOD as usize) {
+            let mut sent = Vec::new();
+            for c in cs.iter_mut() {
+                c.period(now, |to, r| sent.push((to, r.clone())));
+            }
+            for (to, r) in sent {
+                cs[to as usize - 1].fold(&r, now, now);
+            }
+        }
+        cs
+    }
+
+    // While a member reports another config hash the leader orders no
+    // client command; the same queue goes out once all agree.
+    #[test]
+    fn a_member_of_another_config_hash_holds_every_client_command() {
+        let a = Admission::default();
+        let all = cut();
+        let mut cs = three_hashes([9; 32]);
+        let mut l = leader();
+        l.receive(envelope(1, None, NOW, 0)).unwrap();
+        let at = NOW + 10 * MS;
+        let turn = l.turn(&Harness, &mut cs[0], &a, &[&all, &all, &all], 1, 5, at);
+        let [only] = &turn.entries[..] else {
+            panic!("{:?}", turn.entries);
+        };
+        assert!(matches!(only.body, Body::EnableCommands(_)) && turn.refused.is_empty());
+        let mut cs = three_hashes([7; 32]);
+        let turn = l.turn(&Harness, &mut cs[0], &a, &[&all, &all, &all], 1, 5, at);
+        assert_eq!(turn.entries.len(), 2, "the enable, then the command");
+    }
+
+    // With none named, the leader names the top candidate with its key at
+    // the floor, and names nothing again while that naming is in flight.
+    #[test]
+    fn a_naming_is_stamped_at_the_floor_with_the_first_ones_key() {
+        let mut cs = three_hashes([7; 32]);
+        let mut l = leader();
+        let at = NOW + 10 * MS;
+        let video = Splice {
+            output: 0,
+            rate: Rate::new(50, 1).unwrap(),
+            ticks: 1,
+        };
+        let entry = l.name(&Harness, &mut cs[0], &[video], None, at).unwrap();
+        let Body::Baseline {
+            order,
+            key,
+            apply_ns,
+            ..
+        } = entry.body
+        else {
+            panic!("{entry:?}");
+        };
+        assert_eq!((order, key), (vec![1, 2, 3], [1; 32]));
+        assert_eq!(apply_ns, entry.floor_ns);
+        assert!(apply_ns > entry.e_ns);
+        assert!(l.name(&Harness, &mut cs[0], &[video], None, at).is_none());
     }
 
     // A digest every voter announces is enabled in an entry before the

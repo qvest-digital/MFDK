@@ -568,7 +568,12 @@ mod tests {
             (vec![3, 2, 1], 4 * S),
         ];
         for (index, (order, apply_ns)) in (2..).zip(orders) {
-            let b = body(Body::Baseline { order, apply_ns });
+            let b = body(Body::Baseline {
+                order,
+                key: [0; 32],
+                versions: Default::default(),
+                apply_ns,
+            });
             c.apply(at(index), Some(&b)).unwrap();
         }
         c.advance(3 * S, |_| false, |_| Vec::new());
@@ -576,7 +581,13 @@ mod tests {
         joiner.decode(&c.encode()).unwrap();
         assert_eq!(
             joiner.observed().baselines,
-            [(2 * S, vec![2, 1, 3]), (4 * S, vec![3, 2, 1])]
+            [(2 * S, vec![2, 1, 3]), (4 * S, vec![3, 2, 1])].map(|(at, order)| {
+                let named = crate::baseline::Named {
+                    order,
+                    ..Default::default()
+                };
+                (at, named)
+            })
         );
     }
 

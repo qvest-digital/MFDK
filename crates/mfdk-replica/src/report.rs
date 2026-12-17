@@ -30,7 +30,7 @@ pub const UNITS: usize = 16;
 /// The most input records one report carries.
 pub const INPUTS: usize = 16;
 /// The largest frame of a report, length included. A report with every
-/// field at capacity takes about 9.3 KiB, more than 8 KiB.
+/// field at capacity takes about 11.8 KiB, more than 8 KiB.
 pub const MAX_REPORT: usize = 12 << 10;
 
 /// Voter ids, as many as a joint configuration holds.
@@ -64,6 +64,11 @@ pub struct Report {
     pub floor: Option<u64>,
     pub slack: Vec<Slack, SLACK>,
     pub own: Own,
+    /// A digest of the revision the sender's pod runs (`MFDK_REVISION`):
+    /// a key change hands over to a replica at the roll's target. Not
+    /// relayed in `heard`, since the leader names from direct reports
+    /// alone.
+    pub revision: Option<u64>,
     /// The `own` of each other voter the sender heard directly: one relay
     /// hop.
     pub heard: Vec<Heard, HEARD>,
@@ -200,6 +205,31 @@ pub struct Own {
     pub required_m: Option<u64>,
     /// Bit i: the sender reads input i.
     pub readable: u64,
+    /// The sender's compatibility key; a witness reports none.
+    pub key: Option<[u8; 32]>,
+    /// The versions under the sender's key; a witness reports none.
+    pub versions: Option<Versions>,
+    /// The sender's config hash; a witness reports none.
+    pub config_hash: Option<[u8; 32]>,
+    /// The sender's function state is built: it applies no log tail, and
+    /// takes no snapshot or core.
+    pub built: bool,
+    /// The sender still fills its inputs' history.
+    pub filling: bool,
+    /// The sender's state differs from what the log decided.
+    pub diverged: bool,
+}
+
+/// The versions a compatibility key is built under, compared field by
+/// field in this order: a replica of higher versions may take over from
+/// a baseline of lower ones, never the other way round.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Versions {
+    /// The core's content version: entry semantics, hashing and
+    /// fingerprint rules.
+    pub content: u32,
+    pub compute: u32,
+    pub derivation: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +269,10 @@ pub fn decode(frame: &[u8]) -> postcard::Result<Report> {
 
 #[cfg(test)]
 pub(crate) fn full() -> Report {
-    let id = |i: u64| LogId::new(openraft::CommittedLeaderId::new(u64::MAX, i), u64::MAX - i);
+    let id = |i: u64| {
+        let leader = openraft::CommittedLeaderId::new(u64::MAX, u64::MAX - i);
+        LogId::new(leader, u64::MAX - i)
+    };
     let own = Own {
         role: Role::Witness,
         ready: true,
@@ -253,6 +286,16 @@ pub(crate) fn full() -> Report {
         required_g: Some(u64::MAX),
         required_m: Some(u64::MAX),
         readable: u64::MAX,
+        key: Some([u8::MAX; 32]),
+        versions: Some(Versions {
+            content: u32::MAX,
+            compute: u32::MAX,
+            derivation: u32::MAX,
+        }),
+        config_hash: Some([u8::MAX; 32]),
+        built: true,
+        filling: true,
+        diverged: true,
     };
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {
@@ -274,6 +317,7 @@ pub(crate) fn full() -> Report {
         estimate: Some(u64::MAX),
         floor: Some(u64::MAX),
         own,
+        revision: Some(u64::MAX),
         ..Report::default()
     };
     for i in 0..LISTED as u64 {
@@ -345,12 +389,14 @@ pub(crate) fn full() -> Report {
 mod tests {
     use super::*;
 
+    // Every list at capacity and every number at its widest varint, the
+    // leader ids of the log ids included: the largest report there is.
     #[test]
     fn a_full_report_fits_one_frame_and_round_trips() {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, &mut buf).unwrap();
-        assert!(len > 8 << 10 && len <= MAX_REPORT, "{len}");
+        assert_eq!((len, MAX_REPORT - len), (12_091, 197));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

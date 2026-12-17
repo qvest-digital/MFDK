@@ -1,25 +1,68 @@
-//! The baseline: the order in which the engine replicas rank.
+//! The baseline: the order in which the engine replicas rank, and the
+//! compatibility key the set computes under.
 //!
 //! A held tick commits through on another replica's status only if that
 //! replica holds it at a lower rank, so the order decides whose content
 //! continues when replicas differ. The leader names the order in a
-//! `Baseline` entry; rank 0 is the baseline.
+//! `Baseline` entry; rank 0 is the baseline, and the entry carries its
+//! key and versions. A replica of another key computes nothing.
 //!
 //! ```text
 //! candidate: heard, clock verified, not excluded, state built
 //! order:     not filling, then ready, then not diverged, then by id
-//! naming:    on a change of order, one naming in flight at a time
-//! apply at:  no earlier than P + one unit + D + w + L
+//! key:       another key at the roll's target revision, of versions
+//!            equal to or above the baseline's, once enough of its
+//!            replicas are ready; else the baseline's, while a live
+//!            voter carries its key and versions; after DEPARTED
+//!            without a carrier, the highest live one
+//! first:     none named:     a committing replica reporting a key, else
+//!                            the top candidate
+//!            same key:       the baseline, unless it left, diverged, is
+//!                            silent or stalled: then the top committing
+//!                            replica, else the top candidate
+//!            other key:      the top ready replica of that key
+//! naming:    stamped at its floor, one in flight at a time
+//! P:         per output, the first switch point at or after the
+//!            naming's apply point ([`Splice`])
+//! stalled:   its start bound, the end of the first unit from P plus
+//!            D + w + L, processed by a counted replica while it did not
+//!            process that unit, or withheld for a cause from the apply
+//!            point
 //! ```
 //!
-//! A replica that learned the naming only past its apply deadline ranks
-//! after every named one, since the others may have ranked it before it
-//! knew. A withdrawn replica the order names resumes at its apply point.
+//! A sole voter commits unnamed. A replica that learned the naming only
+//! past its apply deadline ranks after every named one, since the others
+//! may have ranked it before it knew. A withdrawn replica the order names
+//! resumes at its apply point.
+//!
+//! The hand-over needs the roll's target: the leader's caller passes it,
+//! and every report carries its sender's revision. A rollback to lower
+//! versions is no hand-over: it names the lower key once no live voter
+//! carried the baseline's for [`DEPARTED`].
+
+use std::collections::BTreeMap;
+
+use mfdk_time::{IndexMath, Rate};
+use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
+use crate::report::Versions;
 
 /// How long a naming stays in flight before the leader names again.
 pub const INFLIGHT: u64 = 1_000_000_000;
+
+/// How long no live voter may carry the baseline's key and versions
+/// before the leader names the highest live ones instead.
+pub const DEPARTED: u64 = 3_000_000_000;
+
+/// A committed naming: the rank order, best first, and the key and
+/// versions of its first.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Named {
+    pub order: Vec<NodeId>,
+    pub key: [u8; 32],
+    pub versions: Versions,
+}
 
 /// What the leader knows of one engine replica.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,48 +80,199 @@ pub struct Candidate {
     pub ready: bool,
     /// Its unit hash differed from a committing peer's.
     pub diverged: bool,
+    /// It commits its ticks: it processes, is not withdrawn, and computes
+    /// under the key of the naming in force.
+    pub committing: bool,
+    pub key: Option<[u8; 32]>,
+    pub versions: Option<Versions>,
+    /// A digest of the revision its pod runs.
+    pub revision: Option<u64>,
+}
+
+impl Candidate {
+    fn eligible(&self) -> bool {
+        self.heard && self.clock_verified && !self.excluded && self.built
+    }
+
+    fn rank(&self) -> (bool, bool, bool, NodeId) {
+        (self.filling, !self.ready, self.diverged, self.id)
+    }
 }
 
 /// The order to name: the candidates that may be named, best first.
 pub fn order(candidates: &[Candidate]) -> Vec<NodeId> {
-    let mut named: Vec<_> = candidates
-        .iter()
-        .filter(|c| c.heard && c.clock_verified && !c.excluded && c.built)
-        .collect();
-    named.sort_by_key(|c| (c.filling, !c.ready, c.diverged, c.id));
+    let mut named: Vec<_> = candidates.iter().filter(|c| c.eligible()).collect();
+    named.sort_by_key(|c| c.rank());
     named.into_iter().map(|c| c.id).collect()
 }
 
-/// The earliest apply point of a naming: past the floor `p`, one unit, D,
-/// w and the lead `l`, so every replica applies it at a unit boundary it
-/// has not computed yet.
-pub fn start_bound(p: u64, unit: u64, d: u64, w: u64, l: u64) -> u64 {
-    p + unit + d + w + l
+/// Where one output may switch from one key to another: at every
+/// `ticks`-th index at `rate`, the rate of its ticks, counted from index
+/// 0. One tick for a grain. For audio, the fewest ticks that end on a
+/// page boundary, so that neither key's last or first page is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Splice {
+    pub output: u16,
+    pub rate: Rate,
+    pub ticks: u64,
+}
+
+impl Splice {
+    /// The first switch point at or after `t` and the next one, in ns:
+    /// the first whole unit from there. `None` on overflow or with
+    /// `ticks` 0.
+    pub fn first_unit(&self, math: &impl IndexMath, t: u64) -> Option<(u64, u64)> {
+        let at = math
+            .first_index_from(self.rate, t)
+            .checked_next_multiple_of(self.ticks)?;
+        let next = at.checked_add(self.ticks)?;
+        Some((math.time_of(self.rate, at), math.time_of(self.rate, next)))
+    }
+}
+
+/// The start bound of a naming whose first whole units end at
+/// `unit_end`: past it, D, w and the lead `l`, every counted replica has
+/// seen whether the baseline commits. `None` on overflow.
+pub fn start_bound(unit_end: u64, d: u64, w: u64, l: u64) -> Option<u64> {
+    unit_end.checked_add(d)?.checked_add(w)?.checked_add(l)
+}
+
+/// The baseline in force, as the leader judges it.
+#[derive(Clone, Copy, Debug)]
+pub struct Current<'a> {
+    pub named: &'a Named,
+    /// It is silent, or another replica committed through on its silence.
+    pub silent: bool,
+    /// Its start bound lapsed while it committed nothing, or it withheld
+    /// for a cause from its P.
+    pub stalled: bool,
 }
 
 /// The leader's naming state.
 #[derive(Default)]
 pub struct Naming {
-    named: Vec<NodeId>,
+    named: Option<Named>,
     sent: Option<u64>,
+    /// When a live voter last carried the baseline's key and versions.
+    carried: Option<u64>,
 }
 
 impl Naming {
-    /// The order to name at `now`, if it differs from the last named one
-    /// and no naming is in flight.
-    pub fn next(&mut self, order: Vec<NodeId>, now: u64) -> Option<Vec<NodeId>> {
-        let in_flight = self.sent.is_some_and(|at| now < at + INFLIGHT);
-        if order.is_empty() || order == self.named || in_flight {
+    /// The naming to stamp at `now`, if it differs from the last one named
+    /// and none is in flight. `candidates` are the engine voters of the
+    /// newest configuration; `current` is the baseline in force; `target`
+    /// the digest of the revision a roll moves the engines to.
+    pub fn name(
+        &mut self,
+        candidates: &[Candidate],
+        current: Option<Current<'_>>,
+        target: Option<u64>,
+        now: u64,
+    ) -> Option<Named> {
+        if current.is_some_and(|c| Some(c.named) == self.named.as_ref()) {
+            self.sent = None;
+        }
+        if current.is_none() && candidates.len() <= 1 {
             return None;
         }
-        self.named = order.clone();
+        let target = self.target(candidates, current, target, now);
+        let pool = {
+            let mut pool: Vec<&Candidate> = candidates
+                .iter()
+                .filter(|c| c.eligible())
+                .filter(|c| target.is_none_or(|(k, v)| c.key == Some(k) && c.versions == Some(v)))
+                .collect();
+            pool.sort_by_key(|c| c.rank());
+            pool
+        };
+        let committing = |c: &&&Candidate| c.committing && !c.diverged;
+        let first = match current {
+            None => pool
+                .iter()
+                .filter(committing)
+                .find(|c| c.key.is_some())
+                .or_else(|| pool.iter().find(committing))
+                .or(pool.first()),
+            Some(cur) if target == Some((cur.named.key, cur.named.versions)) => {
+                let base = cur.named.order.first();
+                let kept = pool
+                    .iter()
+                    .find(|c| Some(&c.id) == base)
+                    .filter(|c| !c.diverged && !cur.silent && !cur.stalled);
+                kept.or_else(|| {
+                    let others = pool.iter().filter(|c| Some(&c.id) != base);
+                    let mut others = others.peekable();
+                    let top = others.peek().copied();
+                    others.find(committing).or(top)
+                })
+            }
+            Some(_) => pool.iter().find(|c| c.ready && !c.diverged),
+        }?;
+        let mut order = vec![first.id];
+        order.extend(pool.iter().map(|c| c.id).filter(|&id| id != first.id));
+        let named = Named {
+            order,
+            key: first.key.unwrap_or_default(),
+            versions: first.versions.unwrap_or_default(),
+        };
+        let in_flight = self
+            .sent
+            .is_some_and(|at| now < at.saturating_add(INFLIGHT));
+        if Some(&named) == current.map(|c| c.named) || in_flight {
+            return None;
+        }
+        self.named = Some(named.clone());
         self.sent = Some(now);
-        Some(order)
+        Some(named)
     }
 
-    /// The naming committed: the next may follow at once.
-    pub fn committed(&mut self) {
-        self.sent = None;
+    /// The key and versions the next naming is for: `None`, any, while
+    /// none is named.
+    fn target(
+        &mut self,
+        candidates: &[Candidate],
+        current: Option<Current<'_>>,
+        revision: Option<u64>,
+        now: u64,
+    ) -> Option<([u8; 32], Versions)> {
+        let cur = current?.named;
+        let carriers = candidates
+            .iter()
+            .any(|c| c.heard && c.key == Some(cur.key) && c.versions == Some(cur.versions));
+        let carried = *self.carried.insert(match self.carried {
+            Some(at) if !carriers => at,
+            _ => now,
+        });
+        // The hand-over: another key at the roll's target revision, of
+        // versions equal to or above the baseline's, once enough of its
+        // replicas are ready: two from five engines on, else one.
+        let need = if candidates.len() >= 5 { 2 } else { 1 };
+        let at_target = |c: &&Candidate| c.revision.is_some() && c.revision == revision;
+        let mut ready: BTreeMap<(Versions, [u8; 32]), usize> = BTreeMap::new();
+        for c in candidates
+            .iter()
+            .filter(|c| c.eligible() && c.ready && !c.diverged)
+            .filter(at_target)
+        {
+            if let (Some(k), Some(v)) = (c.key, c.versions)
+                && k != cur.key
+                && v >= cur.versions
+            {
+                *ready.entry((v, k)).or_default() += 1;
+            }
+        }
+        if let Some(((v, k), _)) = ready.iter().rev().find(|(_, n)| **n >= need) {
+            return Some((*k, *v));
+        }
+        if now.saturating_sub(carried) < DEPARTED {
+            return Some((cur.key, cur.versions));
+        }
+        let highest = candidates
+            .iter()
+            .filter(|c| c.eligible())
+            .filter_map(|c| Some((c.versions?, c.key?)))
+            .max();
+        Some(highest.map_or((cur.key, cur.versions), |(v, k)| (k, v)))
     }
 }
 
@@ -96,6 +290,19 @@ pub fn rank(order: &[NodeId], id: NodeId, late: bool) -> u8 {
 mod tests {
     use super::*;
 
+    const K1: [u8; 32] = [1; 32];
+    const K2: [u8; 32] = [2; 32];
+    const V1: Versions = Versions {
+        content: 1,
+        compute: 1,
+        derivation: 1,
+    };
+    const V2: Versions = Versions { compute: 2, ..V1 };
+    /// The revisions before and after a roll.
+    const R1: u64 = 11;
+    const R2: u64 = 12;
+    const MS: u64 = 1_000_000;
+
     fn ready(id: NodeId) -> Candidate {
         Candidate {
             id,
@@ -103,7 +310,42 @@ mod tests {
             clock_verified: true,
             built: true,
             ready: true,
+            key: Some(K1),
+            versions: Some(V1),
+            revision: Some(R1),
             ..Candidate::default()
+        }
+    }
+
+    fn committing(id: NodeId) -> Candidate {
+        Candidate {
+            committing: true,
+            ..ready(id)
+        }
+    }
+
+    fn newer(id: NodeId) -> Candidate {
+        Candidate {
+            key: Some(K2),
+            versions: Some(V2),
+            revision: Some(R2),
+            ..ready(id)
+        }
+    }
+
+    fn named(order: &[NodeId], key: [u8; 32], versions: Versions) -> Named {
+        Named {
+            order: order.to_vec(),
+            key,
+            versions,
+        }
+    }
+
+    fn current(named: &Named) -> Current<'_> {
+        Current {
+            named,
+            silent: false,
+            stalled: false,
         }
     }
 
@@ -152,23 +394,275 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_order_is_named_once_the_last_naming_left_flight() {
-        let mut n = Naming::default();
-        assert_eq!(n.next(vec![1, 2], 0), Some(vec![1, 2]));
-        assert_eq!(n.next(vec![1, 2], INFLIGHT), None, "unchanged");
-        assert_eq!(n.next(vec![2, 1], INFLIGHT - 1), None, "in flight");
-        assert_eq!(n.next(vec![2, 1], INFLIGHT), Some(vec![2, 1]));
-        n.committed();
-        assert_eq!(n.next(vec![1, 2], INFLIGHT + 1), Some(vec![1, 2]));
-        assert_eq!(n.next(vec![], 9 * INFLIGHT), None, "nobody to name");
-    }
-
-    #[test]
     fn a_replica_not_named_or_named_late_ranks_after_every_named_one() {
         let order = [3, 1, 2];
         assert_eq!([rank(&order, 3, false), rank(&order, 2, false)], [0, 2]);
         assert_eq!(rank(&order, 3, true), 3);
         assert_eq!(rank(&order, 4, false), 3);
-        assert_eq!(start_bound(10, 20, 3, 2, 5), 40);
+    }
+
+    // An apply point off the grid starts the first unit at the next switch
+    // point: the next grain, or for audio the next tick that starts a
+    // page, here every 64 ticks of 48 samples at 48 kHz.
+    #[test]
+    fn the_first_unit_starts_at_the_switch_point_at_or_after_the_apply_point() {
+        let math = mfdk_time::Harness;
+        let video = Splice {
+            output: 0,
+            rate: Rate::new(50, 1).unwrap(),
+            ticks: 1,
+        };
+        assert_eq!(video.first_unit(&math, 10 * MS), Some((20 * MS, 40 * MS)));
+        assert_eq!(video.first_unit(&math, 20 * MS), Some((20 * MS, 40 * MS)));
+        let audio = Splice {
+            output: 1,
+            rate: Rate::new(1000, 1).unwrap(),
+            ticks: 64,
+        };
+        assert_eq!(audio.first_unit(&math, 1), Some((64 * MS, 128 * MS)));
+        assert_eq!(Splice { ticks: 0, ..audio }.first_unit(&math, 1), None);
+    }
+
+    #[test]
+    fn the_start_bound_adds_d_w_and_the_lead_to_the_unit_end_and_refuses_overflow() {
+        assert_eq!(start_bound(30, 3, 2, 5), Some(40));
+        assert_eq!(start_bound(u64::MAX - 9, 3, 2, 5), None);
+    }
+
+    #[test]
+    fn a_sole_voter_commits_unnamed() {
+        assert_eq!(
+            Naming::default().name(&[committing(1)], None, None, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn with_none_committing_the_top_candidate_is_named_with_its_key() {
+        let not_ready = Candidate {
+            ready: false,
+            ..ready(1)
+        };
+        let n = Naming::default().name(&[not_ready, ready(3), ready(2)], None, None, 0);
+        assert_eq!(n, Some(named(&[2, 3, 1], K1, V1)));
+    }
+
+    #[test]
+    fn with_none_named_a_committing_replica_that_reports_a_key_is_named() {
+        let keyless = Candidate {
+            key: None,
+            ..committing(1)
+        };
+        let n = Naming::default().name(&[keyless, ready(2), committing(3)], None, None, 0);
+        assert_eq!(n.map(|n| n.order), Some(vec![3, 1, 2]));
+        let none = Candidate {
+            key: None,
+            ..ready(1)
+        };
+        let n = Naming::default().name(&[none, keyless_of(2)], None, None, 0);
+        assert_eq!(n.map(|n| n.order), Some(vec![2, 1]), "any when none does");
+    }
+
+    fn keyless_of(id: NodeId) -> Candidate {
+        Candidate {
+            key: None,
+            ..committing(id)
+        }
+    }
+
+    #[test]
+    fn a_baseline_that_commits_is_kept_and_one_that_stops_is_renamed() {
+        let all = [committing(1), committing(2), committing(3)];
+        let base = named(&[1, 2, 3], K1, V1);
+        let mut n = Naming::default();
+        assert_eq!(n.name(&all, Some(current(&base)), None, 0), None, "kept");
+        for stop in [
+            Current {
+                silent: true,
+                ..current(&base)
+            },
+            Current {
+                stalled: true,
+                ..current(&base)
+            },
+        ] {
+            let mut n = Naming::default();
+            let to = n.name(&all, Some(stop), None, 0).map(|n| n.order);
+            assert_eq!(to, Some(vec![2, 1, 3]));
+        }
+        let diverged = Candidate {
+            diverged: true,
+            ..committing(1)
+        };
+        let to = Naming::default().name(
+            &[diverged, ready(2), committing(3)],
+            Some(current(&base)),
+            None,
+            0,
+        );
+        assert_eq!(
+            to.map(|n| n.order),
+            Some(vec![3, 2, 1]),
+            "a committing one first"
+        );
+        let gone = Naming::default().name(&[ready(2), ready(3)], Some(current(&base)), None, 0);
+        assert_eq!(gone.map(|n| n.order), Some(vec![2, 3]), "the top candidate");
+    }
+
+    #[test]
+    fn one_naming_is_in_flight_until_it_commits_or_its_time_passes() {
+        let base = named(&[1, 2, 3], K1, V1);
+        let stalled = Current {
+            stalled: true,
+            ..current(&base)
+        };
+        let all = [committing(1), committing(2), committing(3)];
+        let mut n = Naming::default();
+        let first = n.name(&all, Some(stalled), None, 0).unwrap();
+        assert_eq!(first.order, [2, 1, 3]);
+        let quiet = [committing(1), ready(2), committing(3)];
+        assert_eq!(
+            n.name(&quiet, Some(stalled), None, INFLIGHT - 1),
+            None,
+            "in flight"
+        );
+        // Committed: the next naming may follow at once.
+        let renamed = Current {
+            stalled: true,
+            ..current(&first)
+        };
+        let next = n
+            .name(&quiet, Some(renamed), None, INFLIGHT - 1)
+            .map(|n| n.order);
+        assert_eq!(next, Some(vec![1, 2, 3]));
+        assert_eq!(
+            n.name(&[], Some(renamed), None, 9 * INFLIGHT),
+            None,
+            "nobody to name"
+        );
+    }
+
+    #[test]
+    fn a_ready_replica_at_the_target_of_higher_versions_takes_over_with_its_key_alone() {
+        let base = named(&[1, 2], K1, V1);
+        let not_ready = Candidate {
+            ready: false,
+            ..newer(3)
+        };
+        let mut n = Naming::default();
+        let all = [committing(1), committing(2), not_ready];
+        let none = n.name(&all, Some(current(&base)), Some(R2), 0);
+        assert_eq!(none, None, "none ready");
+        let all = [committing(1), committing(2), newer(3)];
+        let to = Naming::default().name(&all, Some(current(&base)), None, 0);
+        assert_eq!(to, None, "no target known");
+        let to = Naming::default().name(&all, Some(current(&base)), Some(R2), 0);
+        assert_eq!(to, Some(named(&[3], K2, V2)));
+        // From five engines on, two of the new key must be ready.
+        let base = named(&[1, 2, 4, 5], K1, V1);
+        let five = [
+            committing(1),
+            committing(2),
+            committing(4),
+            committing(5),
+            newer(3),
+        ];
+        let to = Naming::default().name(&five, Some(current(&base)), Some(R2), 0);
+        assert_eq!(to, None);
+        let five = [
+            committing(1),
+            committing(2),
+            committing(4),
+            newer(5),
+            newer(3),
+        ];
+        let to = Naming::default().name(&five, Some(current(&base)), Some(R2), 0);
+        assert_eq!(to.map(|n| n.order), Some(vec![3, 5]));
+    }
+
+    // A roll that changes the key but no version: each old replica is
+    // replaced by one of the new key at the target revision. The first
+    // ready one is named at once, so a naming of the new key is in force
+    // before the last old replica leaves, and an old one never takes the
+    // baseline back.
+    #[test]
+    fn an_equal_versions_roll_names_the_new_key_before_the_last_old_replica_leaves() {
+        let k2 = |id| Candidate {
+            key: Some(K2),
+            revision: Some(R2),
+            ..ready(id)
+        };
+        let base = named(&[1, 2], K1, V1);
+        let mut n = Naming::default();
+        let joining = Candidate {
+            ready: false,
+            ..k2(13)
+        };
+        let step = [committing(1), committing(2), joining];
+        assert_eq!(n.name(&step, Some(current(&base)), Some(R2), 0), None);
+        let step = [committing(1), committing(2), k2(13)];
+        let to = n.name(&step, Some(current(&base)), Some(R2), MS);
+        let handed = named(&[13], K2, V1);
+        assert_eq!(to, Some(handed.clone()));
+        // The roll goes on: every later naming keeps the new key first.
+        let mut in_force = handed;
+        let rest: [&[Candidate]; 3] = [
+            &[committing(1), committing(2), k2(13)],
+            &[committing(1), k2(12), k2(13)],
+            &[k2(11), k2(12), k2(13)],
+        ];
+        for (i, step) in rest.iter().enumerate() {
+            let now = (i as u64 + 2) * DEPARTED;
+            if let Some(next) = n.name(step, Some(current(&in_force)), Some(R2), now) {
+                assert_eq!((next.order[0], next.key), (13, K2), "{i}");
+                in_force = next;
+            }
+        }
+        assert_eq!(in_force, named(&[13, 11, 12], K2, V1));
+    }
+
+    // Without the target, a key of equal versions takes over once no live
+    // voter carried the baseline's key and versions for DEPARTED.
+    #[test]
+    fn without_a_target_an_equal_versions_key_takes_over_after_departed() {
+        let base = named(&[1], K1, V1);
+        let gone = Current {
+            silent: true,
+            ..current(&base)
+        };
+        let k2 = |id| Candidate {
+            key: Some(K2),
+            ..ready(id)
+        };
+        let mut n = Naming::default();
+        let left = [k2(2), k2(3)];
+        assert_eq!(n.name(&left, Some(gone), None, 0), None);
+        assert_eq!(n.name(&left, Some(gone), None, DEPARTED - 1), None);
+        let to = n.name(&left, Some(gone), None, DEPARTED);
+        assert_eq!(to, Some(named(&[2, 3], K2, V1)));
+    }
+
+    // A roll back to lower versions is no hand-over, even at the target:
+    // the lower key is named once none carried the baseline's for
+    // DEPARTED.
+    #[test]
+    fn lower_versions_wait_until_none_carried_the_baselines_for_departed() {
+        let base = named(&[3], K2, V2);
+        let old = [committing(1), committing(2)];
+        let mut n = Naming::default();
+        let with_carrier = [committing(1), committing(2), newer(3)];
+        let none = n.name(&with_carrier, Some(current(&base)), Some(R1), 0);
+        assert_eq!(none, None);
+        let gone = Current {
+            silent: true,
+            ..current(&base)
+        };
+        assert_eq!(
+            n.name(&old, Some(gone), Some(R1), DEPARTED - 1),
+            None,
+            "still carried"
+        );
+        let to = n.name(&old, Some(gone), Some(R1), DEPARTED);
+        assert_eq!(to, Some(named(&[1, 2], K1, V1)));
     }
 }

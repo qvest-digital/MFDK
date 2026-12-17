@@ -100,6 +100,11 @@ impl Lead {
         self.ticks
     }
 
+    /// The lead in ns.
+    pub fn ns(&self, math: &impl IndexMath) -> u64 {
+        ns(math, self.rate, self.ticks)
+    }
+
     /// The replica whose slack holds the lead at its cap, if it is there.
     pub fn raised_by(&self) -> Option<NodeId> {
         self.capped
