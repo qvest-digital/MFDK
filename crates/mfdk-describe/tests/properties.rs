@@ -192,13 +192,25 @@ fn typed_value() -> impl Strategy<Value = (Type, Value)> {
     ty().prop_flat_map(|t| (Just(t.clone()), value(&t)))
 }
 
+/// Whether canonical JSON writes the finite double `x` as an integer
+/// within `-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER` or as no integer at all.
+/// ECMAScript writes a double below 1e21 without an exponent, and every
+/// double beyond 2^53 is integral. Some of those integer tokens (the ones
+/// serde_json reads as a 64-bit integer) come back as an integer no double
+/// holds exactly, which the writer refuses. The band is excluded whole.
+fn written_in_safe_range(x: f64) -> bool {
+    x.abs() <= MAX_SAFE_INTEGER as f64 || x.abs() >= 1e21
+}
+
 fn json_value() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![
         Just(Value::Null),
         any::<bool>().prop_map(Value::from),
         (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).prop_map(Value::from),
         any::<f64>()
-            .prop_filter("finite", |x| x.is_finite())
+            .prop_filter("finite, written in the safe range", |x| {
+                x.is_finite() && written_in_safe_range(*x)
+            })
             .prop_map(Value::from),
         text(6).prop_map(Value::from),
     ];
@@ -253,4 +265,21 @@ proptest! {
         let text = jcs::number(x).unwrap();
         prop_assert_eq!(text.parse::<f64>().unwrap(), if x == 0.0 { 0.0 } else { x });
     }
+}
+
+/// A minimal failing input of `canonical_json_is_idempotent` before
+/// `json_value` kept doubles within the safe range: canonical JSON writes
+/// the double as an integer that no double holds, so reading the text
+/// back yields a number the writer refuses.
+#[test]
+fn a_double_written_beyond_the_safe_range_is_not_generated() {
+    let x = 1.3186146114979715e17;
+    let text = jcs::to_vec(&json!([{"": x}])).unwrap();
+    assert_eq!(text, br#"[{"":131861461149797150}]"#);
+    let parsed: Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(
+        jcs::to_vec(&parsed),
+        Err(jcs::InexactInteger("131861461149797150".into()))
+    );
+    assert!(!written_in_safe_range(x));
 }
