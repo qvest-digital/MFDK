@@ -1,0 +1,11 @@
+# Generated from mfdk.descriptor.json; do not edit.
+apiVersion: "v2"
+dependencies:
+-
+  name: "mfdk-chart"
+  repository: "oci://ghcr.io/qvest-digital/charts"
+  version: "0.0.0"
+description: "The function detector, rendered by mfdk-chart."
+name: "detector"
+type: "application"
+version: "1.0.0"

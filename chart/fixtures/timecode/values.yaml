@@ -1,0 +1,78 @@
+# Generated from mfdk.descriptor.json; do not edit.
+affinity: {}
+config:
+  drop_frame: false
+  grain_rate:
+    denominator: 1
+    numerator: 50
+  tai_utc_s: 37
+  utc_offset_s: 0
+identity:
+  gid: 65532
+  uid: 65532
+image: "ghcr.io/qvest-digital/mfdk-example-timecode:1.0.0"
+imagePullSecrets: []
+ingress:
+  clusterDomain: ""
+  hostname: ""
+  hostnameSuffix: ""
+  httproute:
+    enabled: false
+    parentRefs: []
+mfdk:
+  chartContract: "0.0.0"
+  component: "tcgen"
+  descriptorDigest: "sha256:db75d4b4f3bc382e2d2ebcbcc2a34134b4102d4a62c1d4f7a8968c6b62129398"
+  devices: []
+  function: "tcgen"
+  hardRtDomains: 0
+  io: []
+  memory:
+    heapMiB: 10
+    ringsMiB: 1
+    storeMiB: 24
+  nmos: true
+  outputs:
+  -
+    name: "timecode"
+    preference: "FirstArrival"
+  profile:
+    lockstep: true
+    persistent: false
+    singleton: true
+    witness: true
+  replicas: 3
+monitoring:
+  serviceMonitor:
+    enabled: false
+    labels: {}
+mxl:
+  csi:
+    enabled: false
+  domainName: ""
+  volume: {}
+networkPolicy:
+  apiFrom: []
+  enabled: false
+  nmosFrom: []
+  opsFrom: []
+nmos:
+  clusterSeed: ""
+  registry: ""
+nodeSelector: {}
+redundancy:
+  enabled: false
+  witness: false
+replicaCount: 1
+resources:
+  cpu: ""
+  memoryBaseMiB: 256
+rt:
+  mode: "none"
+  smt: true
+startup:
+  maxSeconds: 60
+tolerations: []
+witness:
+  nodeSelector: {}
+  tolerations: []
