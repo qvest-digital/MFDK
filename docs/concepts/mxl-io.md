@@ -154,6 +154,24 @@ tags of it, `urn:x-mfdk:write-lateness-ns` and
 that finds its flow existing leaves both out of the comparison, so a flow
 that differs only in them is refused as held, exit 70.
 
+An output's geometry comes from its descriptor entry: each dimension a
+literal or a parameter the booking sets, or, for a followed geometry,
+the width, height, interlace mode and colorimetry of the input's
+committed flow definition. A definition without a transfer
+characteristic is SDR, as IS-04 defaults it. The rate is never
+followed. A parameter the booking does not set is a configuration
+error. A video input with a static frame cap is not opened on a flow
+whose width or height is above it, and a followed geometry does not
+resolve from such a flow, so a following output's ring, sized at the
+cap, always holds the followed frame. A frame cap on an input that is
+not video is refused when the lane is built.
+
+A black grain is libmxl's v210 layout filled with black, Y 64 and Cb
+and Cr 512: `(width + 47) / 48 * 128` bytes a line, one line per frame
+line, or per field line for interlaced video. For `video/v210a` the key
+plane follows, `(width + 2) / 3 * 4` bytes a line, every key value at
+1023.
+
 ## Event envelope
 
 A replicated event output writes one data grain per tick, empty when the

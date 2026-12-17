@@ -266,6 +266,237 @@ pub fn check_input(
     Ok(())
 }
 
+/// Why an output's geometry does not resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unresolved {
+    /// The geometry entry, or the booking's `config` for a parameter,
+    /// gives no valid value for `field`: a configuration error no flow
+    /// fixes.
+    Config { field: &'static str },
+    /// The followed input has no committed flow definition, or one that
+    /// cannot give the output its geometry.
+    Follow(Mismatch),
+}
+
+/// An output's flow essence from the `geometry` entry of its descriptor:
+/// each dimension a literal or a `{"param": name}` the booking's `config`
+/// object gives, or `{"follow": input}`, the geometry of `followed`, the
+/// committed flow definition of that input with the input's static frame
+/// cap. `media_type` is the output's declared format. The rate is never
+/// followed. A followed frame above the cap, which the output's ring
+/// cannot hold, does not resolve; a followed definition without a
+/// transfer characteristic is SDR, as in IS-04.
+///
+/// ```
+/// use mfdk_mxl::flow::{Essence, Scan, Unresolved, geometry};
+/// use serde_json::json;
+///
+/// let entry = json!({"width": {"param": "width"}, "height": 720,
+///     "interlace": "progressive", "colorspace": "BT709", "transfer": "SDR"});
+/// let video = geometry(&entry, "video/v210", &json!({"width": 1280}), None).unwrap();
+/// assert!(matches!(video, Essence::Video { width: 1280, height: 720, scan: Scan::Progressive, .. }));
+/// let unset = geometry(&entry, "video/v210", &json!({}), None);
+/// assert_eq!(unset, Err(Unresolved::Config { field: "width" }));
+/// let followed = r#"{"frame_width": 1920, "frame_height": 1080,
+///     "interlace_mode": "interlaced_tff", "colorspace": "BT2020",
+///     "transfer_characteristic": "HLG"}"#;
+/// let follow = |f| geometry(&json!({"follow": "src"}), "video/v210", &json!({}), f);
+/// let fits = follow(Some((followed, (1920, 1080))));
+/// assert!(matches!(fits, Ok(Essence::Video { width: 1920, scan: Scan::Tff, .. })));
+/// assert!(matches!(follow(Some((followed, (1280, 720)))), Err(Unresolved::Follow(_))));
+/// assert!(matches!(follow(None), Err(Unresolved::Follow(_))));
+/// ```
+pub fn geometry(
+    entry: &Value,
+    media_type: &str,
+    config: &Value,
+    followed: Option<(&str, (u32, u32))>,
+) -> Result<Essence, Unresolved> {
+    let count = |field: &'static str| {
+        let value = match &entry[field] {
+            Value::Object(param) => param
+                .get("param")
+                .and_then(Value::as_str)
+                .and_then(|name| config.get(name)),
+            value => Some(value),
+        };
+        value
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(Unresolved::Config { field })
+    };
+    if entry.get("channels").is_some() {
+        return Ok(Essence::Audio {
+            channels: count("channels")?,
+        });
+    }
+    if entry.get("follow").is_some() {
+        return follow(media_type, followed).map_err(Unresolved::Follow);
+    }
+    let text = |field: &'static str| {
+        entry[field]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Unresolved::Config { field })
+    };
+    let scan = match entry["interlace"].as_str() {
+        Some("progressive") => Scan::Progressive,
+        Some("tff") => Scan::Tff,
+        Some("bff") => Scan::Bff,
+        _ => return Err(Unresolved::Config { field: "interlace" }),
+    };
+    Ok(Essence::Video {
+        media_type: media_type.into(),
+        width: count("width")?,
+        height: count("height")?,
+        scan,
+        colorspace: text("colorspace")?,
+        transfer: text("transfer")?,
+    })
+}
+
+/// The video essence a followed geometry takes from `followed`, the
+/// committed flow definition and the frame cap [`geometry`] is given.
+fn follow(media_type: &str, followed: Option<(&str, (u32, u32))>) -> Result<Essence, Mismatch> {
+    let mismatch = |field: &'static str, expected: &str, found: String| Mismatch {
+        field,
+        expected: expected.into(),
+        found,
+    };
+    let (def, cap) =
+        followed.ok_or_else(|| mismatch("follow", "a committed flow definition", "none".into()))?;
+    let def: Value = serde_json::from_str(def).unwrap_or(Value::Null);
+    let (width, height) = within(&def, cap)?;
+    let scan = match def.get("interlace_mode").map(Value::as_str) {
+        None | Some(Some("progressive")) => Scan::Progressive,
+        Some(Some("interlaced_tff")) => Scan::Tff,
+        Some(Some("interlaced_bff")) => Scan::Bff,
+        Some(_) => {
+            let found = def["interlace_mode"].to_string();
+            return Err(mismatch("interlace_mode", "libmxl's scan", found));
+        }
+    };
+    let text = |key: &'static str, absent: Option<&str>| match def.get(key) {
+        None => absent
+            .map(str::to_owned)
+            .ok_or_else(|| mismatch(key, "a string", "none".into())),
+        Some(value) => value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| mismatch(key, "a string", value.to_string())),
+    };
+    Ok(Essence::Video {
+        media_type: media_type.into(),
+        width,
+        height,
+        scan,
+        colorspace: text("colorspace", None)?,
+        transfer: text("transfer_characteristic", Some("SDR"))?,
+    })
+}
+
+/// The frame width and height of a video flow definition, read as libmxl
+/// reads them: numbers, truncated to whole pixels.
+fn frame(def: &Value) -> Option<(u32, u32)> {
+    let dim = |key| def[key].as_f64().map(|n| n as u32);
+    Some((dim("frame_width")?, dim("frame_height")?))
+}
+
+/// The frame of a video flow definition `def`, refused when it has none
+/// or one above `cap`.
+fn within(def: &Value, cap: (u32, u32)) -> Result<(u32, u32), Mismatch> {
+    let Some((width, height)) = frame(def) else {
+        return Err(Mismatch {
+            field: "frame_width",
+            expected: format!("at most {}x{}", cap.0, cap.1),
+            found: "no frame".into(),
+        });
+    };
+    for (field, found, max) in [
+        ("frame_width", width, cap.0),
+        ("frame_height", height, cap.1),
+    ] {
+        if found > max {
+            return Err(Mismatch {
+                field,
+                expected: format!("at most {max}"),
+                found: found.to_string(),
+            });
+        }
+    }
+    Ok((width, height))
+}
+
+/// Checks a video input's flow definition `def` against the input's static
+/// frame cap, a maximum of width and height: a larger frame cannot serve
+/// the input, nor fit the ring of an output that follows it.
+///
+/// ```
+/// use mfdk_mxl::flow::check_frame;
+///
+/// let def = r#"{"frame_width": 1920, "frame_height": 1080}"#;
+/// assert!(check_frame(def, (1920, 1080)).is_ok());
+/// assert_eq!(check_frame(def, (1280, 1080)).unwrap_err().field, "frame_width");
+/// assert_eq!(check_frame(def, (1920, 720)).unwrap_err().field, "frame_height");
+/// ```
+pub fn check_frame(def: &str, cap: (u32, u32)) -> Result<(), Mismatch> {
+    within(&serde_json::from_str(def).unwrap_or(Value::Null), cap).map(drop)
+}
+
+/// One v210 group of six black pixels, Y 64 and Cb and Cr 512, as the four
+/// little-endian words that pack its twelve 10-bit values three a word.
+const V210_BLACK: [u32; 4] = [0x2001_0200, 0x0408_0040, 0x2001_0200, 0x0408_0040];
+
+/// Three 10-bit key values at 1023 in one little-endian word.
+const KEY_OPAQUE: u32 = 0x3fff_ffff;
+
+/// A black grain of the video flow definition `def`: every line of the
+/// v210 fill plane black, and for `video/v210a` every line of the key plane
+/// after it at 1023. Lines are libmxl's: `(width + 47) / 48 * 128` bytes of
+/// fill and `(width + 2) / 3 * 4` of key, one per frame line, or per field
+/// line for interlaced video. `None` for a definition that is not v210 or
+/// v210a.
+///
+/// ```
+/// use mfdk_mxl::flow::black;
+///
+/// let def = r#"{"media_type": "video/v210", "frame_width": 48, "frame_height": 2,
+///     "interlace_mode": "progressive"}"#;
+/// let grain = black(def).unwrap();
+/// assert_eq!(grain.len(), 2 * 128);
+/// // Cb, Y and Cr of the first pixel, 10 bits each from the low end.
+/// let word = u32::from_le_bytes(grain[..4].try_into().unwrap());
+/// assert_eq!([word & 0x3ff, word >> 10 & 0x3ff, word >> 20], [512, 64, 512]);
+/// ```
+pub fn black(def: &str) -> Option<Vec<u8>> {
+    let def: Value = serde_json::from_str(def).ok()?;
+    let key = match def["media_type"].as_str()? {
+        "video/v210" => false,
+        "video/v210a" => true,
+        _ => return None,
+    };
+    let (width, height) = frame(&def)?;
+    let interlaced = def["interlace_mode"]
+        .as_str()
+        .is_some_and(|mode| mode.starts_with("interlaced"));
+    let lines = if interlaced { height / 2 } else { height } as usize;
+    let fill = (width as usize).checked_add(47)? / 48 * 128;
+    let alpha = if key {
+        (width as usize).checked_add(2)? / 3 * 4
+    } else {
+        0
+    };
+    let fill_bytes = fill.checked_mul(lines)?;
+    let mut grain = Vec::with_capacity(fill_bytes.checked_add(alpha.checked_mul(lines)?)?);
+    for word in V210_BLACK.iter().cycle().take(fill_bytes / 4) {
+        grain.extend_from_slice(&word.to_le_bytes());
+    }
+    for _ in 0..alpha * lines / 4 {
+        grain.extend_from_slice(&KEY_OPAQUE.to_le_bytes());
+    }
+    Some(grain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +672,139 @@ mod tests {
                 .field,
             "format"
         );
+    }
+
+    /// The 10-bit values of v210 words, three a little-endian word from
+    /// its low bits, the top two bits clear.
+    fn ten_bit(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks(4)
+            .flat_map(|w| {
+                let w = u32::from_le_bytes(w.try_into().unwrap());
+                assert_eq!(w >> 30, 0, "{w:#x}");
+                [w & 0x3ff, w >> 10 & 0x3ff, w >> 20 & 0x3ff]
+            })
+            .collect()
+    }
+
+    // 1920 pixels are 40 groups of 48, 5120 bytes of fill a line; the key
+    // line holds 640 words. Interlaced, a grain holds one field's lines.
+    // A group of six pixels carries Cb Y Cr Y Cb Y Cr Y Cb Y Cr Y; black
+    // is Y 64 and Cb and Cr 512 in the narrow range, the only one a flow
+    // definition states.
+    #[test]
+    fn a_black_v210a_grain_is_black_fill_then_an_opaque_key() {
+        let def = |media: &str, scan: &str| {
+            json!({"media_type": media, "frame_width": 1920, "frame_height": 1080,
+                "interlace_mode": scan})
+            .to_string()
+        };
+        let grain = black(&def("video/v210a", "interlaced_bff")).unwrap();
+        let (fill, key) = grain.split_at(5120 * 540);
+        assert_eq!(key.len(), 2560 * 540);
+        assert!(ten_bit(key).iter().all(|&v| v == 1023));
+        assert_eq!(ten_bit(&fill[..16]), [512u32, 64].repeat(6));
+        assert!(fill.chunks(16).all(|g| g == &fill[..16]));
+        assert_eq!(
+            black(&def("video/v210", "progressive")).unwrap().len(),
+            5120 * 1080
+        );
+        assert_eq!(black(&def("video/smpte291", "progressive")), None);
+    }
+
+    #[test]
+    fn a_geometry_resolves_its_parameters_and_refuses_what_it_lacks() {
+        let config = json!({"channels": 16, "huge": 1u64 << 40});
+        let channels = |c: Value| geometry(&json!({"channels": c}), "", &config, None);
+        assert_eq!(
+            channels(json!({"param": "channels"})),
+            Ok(Essence::Audio { channels: 16 })
+        );
+        assert_eq!(channels(json!(2)), Ok(Essence::Audio { channels: 2 }));
+        for absent in [json!({"param": "huge"}), json!({"param": "none"})] {
+            assert_eq!(
+                channels(absent),
+                Err(Unresolved::Config { field: "channels" })
+            );
+        }
+        let literal = |interlace: Value| {
+            let entry = json!({"width": 1280, "height": 720, "interlace": interlace,
+                "colorspace": "BT709", "transfer": "SDR"});
+            geometry(&entry, "video/v210", &config, None)
+        };
+        let bff = literal(json!("bff"));
+        assert!(matches!(
+            bff,
+            Ok(Essence::Video {
+                scan: Scan::Bff,
+                ..
+            })
+        ));
+        for other in [json!("interlaced_tff"), Value::Null] {
+            assert_eq!(
+                literal(other),
+                Err(Unresolved::Config { field: "interlace" })
+            );
+        }
+    }
+
+    // IS-04 requires a video flow definition's frame and colorspace, and
+    // defaults a transfer characteristic it leaves out to SDR and an
+    // interlace mode to progressive; libmxl's own definitions leave both
+    // out. libmxl reads the frame as a number, so 1280.0 is 1280 wide.
+    #[test]
+    fn a_followed_geometry_takes_the_flows_frame_scan_and_colorimetry() {
+        let follow = |def: Value, cap| {
+            let def = def.to_string();
+            geometry(
+                &json!({"follow": "src"}),
+                "video/v210a",
+                &json!({}),
+                Some((&def, cap)),
+            )
+        };
+        let video = |width, scan, transfer: &str| Essence::Video {
+            media_type: "video/v210a".into(),
+            width,
+            height: 720,
+            scan,
+            colorspace: "BT709".into(),
+            transfer: transfer.into(),
+        };
+        let def = json!({"frame_width": 1280, "frame_height": 720, "colorspace": "BT709"});
+        assert_eq!(
+            follow(def.clone(), (1920, 1080)),
+            Ok(video(1280, Scan::Progressive, "SDR"))
+        );
+        let full = json!({"frame_width": 1280.0, "frame_height": 720,
+            "interlace_mode": "interlaced_bff", "colorspace": "BT709",
+            "transfer_characteristic": "PQ"});
+        assert_eq!(follow(full, (1280, 720)), Ok(video(1280, Scan::Bff, "PQ")));
+        let refused = |def: Value, cap| match follow(def, cap) {
+            Err(Unresolved::Follow(m)) => m.field,
+            other => panic!("{other:?}"),
+        };
+        let with = |key: &str, value: Value| {
+            let mut def = def.clone();
+            def[key] = value;
+            def
+        };
+        assert_eq!(refused(def.clone(), (1280, 576)), "frame_height");
+        let bare = json!({"frame_width": 1280, "frame_height": 720});
+        assert_eq!(refused(bare, (1920, 1080)), "colorspace");
+        for (key, value) in [
+            ("interlace_mode", json!("interlaced_psf")),
+            ("transfer_characteristic", json!(7)),
+        ] {
+            assert_eq!(refused(with(key, value), (1920, 1080)), key);
+        }
+        let none = geometry(&json!({"follow": "src"}), "video/v210", &json!({}), None);
+        assert!(matches!(
+            none,
+            Err(Unresolved::Follow(Mismatch {
+                field: "follow",
+                ..
+            }))
+        ));
     }
 }
