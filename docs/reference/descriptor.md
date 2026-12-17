@@ -266,8 +266,8 @@ integers. The descriptor runs it at the literal rate or at each value
 of the rate parameter's allowed-rate set, each at the smallest and the
 largest accepted block. Each bound is linear in the
 block or the minimum of linear terms, so those two blocks hold the
-extremes. `computeUs` is the compute at the largest accepted block; a
-smaller block takes it scaled linearly.
+extremes. `computeUs` is the p99.99 compute per tick at the largest
+accepted block; a smaller block takes it scaled linearly.
 
 | Check | Holds when | Refused at |
 |---|---|---|

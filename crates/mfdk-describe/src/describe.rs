@@ -737,7 +737,7 @@ impl DomainDecl {
         self
     }
 
-    /// The mean compute per tick at the largest accepted block, in
+    /// The p99.99 compute per tick at the largest accepted block, in
     /// microseconds; a smaller block takes it scaled linearly.
     pub fn compute_us(&mut self, us: u32) -> &mut Self {
         self.compute_us = Some(us);
