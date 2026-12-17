@@ -1,0 +1,178 @@
+# Commit and withhold
+
+Every engine replica computes every tick of every output and decides on
+its own whether to commit it or withhold it. The replicas must never
+commit one tick with different content. The code is in `mfdk-replica`:
+`withhold` (the decision per tick), `contact` (statuses and evidence),
+`baseline` (the rank order), `leader` and `decide` (the leader's turn
+and its decisions), and `answer` (the client's answer).
+
+## One tick
+
+A tick of an output has a start, an end and a due time. K is the compute
+allowance, D and w come from the timing in force at the tick's start.
+
+```text
+commit no earlier than   due + K
+commit bound             due + K + D
+end of the hold          due + K + D + w
+```
+
+```mermaid
+stateDiagram-v2
+  [*] --> fenced
+  fenced --> committed: passed, nothing degraded, not withdrawn
+  fenced --> held: passed, degraded or withdrawn
+  fenced --> withheld: commit bound reached
+  held --> committed: evidence from every other engine replica
+  held --> withheld: other content committed, or committed on this one's silence
+  held --> withheld: end of the hold
+  committed --> [*]
+  withheld --> [*]
+```
+
+A tick is degraded by an input read that failed, an entry held
+unresolved or still awaited past its apply deadline, a peer in contact
+that left an apply point up to the tick unlisted, or an entry the
+replica decided a tick without. Its digest names what degraded it, and
+replicas degraded alike compute equal digests. A tick first looked at
+past its commit bound is withheld even if it passed the fence: the bound
+is what the other replicas count on. A tick whose result is suspect, or
+whose output lacks its writer, never commits through.
+
+The sequence of one tick on replica R, degraded alike on R and L, with
+Q stalled:
+
+```mermaid
+sequenceDiagram
+  participant R
+  participant L
+  participant Q
+  Note over R,Q: due + K: R and L passed the fence, entry e unresolved on both
+  R->>L: report, status held, digest d
+  L->>R: report, status held, digest d
+  Note over Q: stalled: no report for w + D
+  R->>L: report: Q silent, sent at or after due
+  L->>R: report: Q silent, sent at or after due
+  Note over R: L holds with digest d, Q silent by a majority
+  Note over R: commit through, counting Q's silence
+  R->>L: report, status committed, silence Q
+  Note over Q: resumes, reads committed on its silence
+  Note over Q: withholds the tick, withdraws
+```
+
+## Evidence
+
+A held tick commits through once every other engine voter of each set
+of the configuration gave evidence. A voter gives evidence when it:
+
+- withheld the tick;
+- holds the tick at a lower rank;
+- holds or committed it with an equal digest;
+- is silent: a majority of every set, this voter included, held it
+  silent in reports sent at or after the tick's due time.
+
+A voter that committed the tick with another digest, or committed it
+through counting this voter's silence, makes it withhold. A voter's own
+view of a peer's silence is not enough: cut off from that peer alone, it
+would commit through content the peer committed differently. The
+simulation's cut-link case commits a conflict when silence counts on one
+view.
+
+Each report carries the sender's recent statuses in runs per output, and
+the entries it holds unresolved; [Contact and the fence](contact.md) has
+the fields.
+
+## Withdrawal
+
+A withheld tick withdraws the replica from that tick's start on, on
+every output. So does a commit through that counted this replica's
+silence, which it also withholds. Withdrawn, a replica commits only
+through on evidence. It resumes at a unit boundary the caller chooses,
+or where a committed rank order names it.
+
+## The rank order
+
+The leader names the order in a `Baseline` entry, best first; rank 0 is
+the baseline.
+
+```text
+named:     in contact, clock verified, not excluded, state built
+order:     not filling, then ready, then not diverged, then by id
+apply at:  no earlier than P + one unit + D + w + L
+naming:    on a change of order, one in flight for at most 1 s
+```
+
+A replica that learned an order past its apply deadline ranks after
+every named one.
+
+## The leader's turn
+
+```mermaid
+flowchart LR
+  RX[received commands] --> Q[queue]
+  Q --> T[turn]
+  C[contact: E, floor, slack] --> T
+  H[Hello digests of every voter] --> T
+  T -- "EnableCommands" --> LOG[log]
+  T -- "Commands, at most 128 KiB each" --> LOG
+  T -- "refused" --> A[answers]
+```
+
+Each turn enables the digests every voter announces and the set has not
+enabled, takes the floor P from the estimate E and raises it in the
+contact core, stamps each command, and packs the commands into entries.
+Without an estimate the queue waits. A command is refused before the log
+when:
+
+| refusal | condition |
+| --- | --- |
+| `idempotency_expired` | keyed, and received more than the retention less 60 s before E |
+| not enabled | its digest is not enabled and not announced by every voter |
+| `schedule_full` | the pending set has no room for it once E released what it passed |
+
+## Decisions
+
+Being withdrawn is no evidence: a withdrawn voter still commits through,
+so only its status shows what it did with the tick. A voter keeps each
+status in its reports until `2g` past the tick's hold end, giving each
+output one run in turn, so a slow output's status is not crowded out by
+a fast one's. A held tick keeps the digest it was held with.
+
+An entry an engine voter holds unresolved stays out of that voter's
+timeline. The leader decides each such entry once, in a `Decide` entry
+with a verdict per command, once each command is decidable: some voter
+applied it, its apply point is at or after the point a restamp gets, or
+every engine voter in contact processed past its apply point.
+
+```text
+applied by a voter that held it in time  -> stands
+apply point at or after the restamp point -> stands
+asked to be refused when late            -> void, command_late
+a later command sets an overlapping key  -> void, superseded
+restamped 3 times                        -> void, command_late
+otherwise                                -> restamp at the earliest point a decision gets
+```
+
+A later command is one later in the leader's log that applies after the
+late command's point, at or before the restamp point. Two keys overlap
+when one is the other or a JSON Pointer prefix of it by whole segments.
+Every command counts as setting the keys it names. A restamped command
+moves to its new apply point under the deciding entry, which the fence
+holds like any other. The decision's commit settles the decided entry in
+the contact core. A replica whose state a decision contradicts, a
+command it applied restamped or voided, or one it held back past its
+apply point standing, is diverged: the first tick it steps from that
+state diverges its contact core, which withholds every tick until a
+resync.
+
+## Answers
+
+The receiving replica answers a command once its apply point is final
+there: at its commit if held in time, otherwise at the commit of the
+decision on it. A restamped command waits for its new point. A decision
+can revise an answer given in time while no replica holding the command
+in time has applied it; once the receiving replica processed past the
+apply point the answer stands. A client that waits for the output is
+answered once the output flow consumers read holds the tick with the
+apply point.

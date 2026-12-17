@@ -132,13 +132,20 @@ or uses the digest (`store::Store::guard`).
 ## The timeline
 
 Admitted commands wait in the timeline (`timeline::Commands`), ordered by
-apply point, then log index, then position in the entry. The replica
-takes out what its apply deadline has passed. A command scheduled an hour
-ahead holds back nothing stamped after it.
+apply point, then log index, then position in the entry. At a tick
+boundary `Commands::advance` takes out what the boundary has passed,
+hands it to the caller to reduce, and records the function's state the
+caller returns, in one call. A snapshot therefore holds the function's
+state and the commands still to apply to it at the same boundary. A
+command scheduled an hour ahead holds back nothing stamped after it. A
+command of an entry the replica holds unresolved stays until the
+leader's decision on it, described in
+[Commit and withhold](commit-and-withhold.md).
 
 ## Applying
 
-At its turn a command goes to the function's `Component::reduce`, with an
+At its turn a command goes to the function's reducer through the entry
+point `#[mfdk::function]` emits (`EntryPoints::run_reduce`), with an
 `ApplyCtx` as its only source of time: `apply_at()`, `requested_at()`,
 `config()`, and per clock domain `index(D)`, the first grain the command
 affects, and `samples(D, ms)`. `mfdk::apply` runs it on a copy of the
