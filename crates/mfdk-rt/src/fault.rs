@@ -574,7 +574,8 @@ fn gettid() -> libc::pid_t {
     unsafe { libc::gettid() }
 }
 
-fn page_size() -> usize {
+/// The page size the kernel reports, or 4096 where it reports none.
+pub(crate) fn page_size() -> usize {
     // SAFETY: getauxval reads the auxiliary vector; 0 if absent.
     let page = unsafe { libc::getauxval(libc::AT_PAGESZ) };
     usize::try_from(page)
