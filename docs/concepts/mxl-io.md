@@ -63,19 +63,20 @@ flowchart LR
     F --> FV{declared fill<br/>renderable here?}
     FV -- yes --> FR[Ready: the fill, not degraded]
     FV -- "fill none" --> FM[Missing, not degraded]
-    FV -- "black, no flow opened" --> FF[Filled: empty, degraded]
+    FV -- "black, nothing to render" --> FF[Filled: empty, degraded]
 ```
 
-A black fill renders the black grain of the flow this replica opened.
-One that never opened the flow cannot render the picture its peers hand
-over, so its read fails and the tick is degraded rather than computed
-from other bytes. `source` names the flow id and content offset the
-input reads, never which member or node served the bytes.
+A black fill renders the black grain of the flow the set committed for
+the input, or before any is committed, of the flow this replica opened.
+One with neither cannot render the picture its peers hand over, so its
+read fails and the tick is degraded rather than computed from other
+bytes. `source` names the flow id and content offset the input reads,
+never which member or node served the bytes.
 
 | fill | failed read | content of a down or refused input |
 |---|---|---|
 | repeat | the last good grain, empty before the first | the same |
-| black | the opened flow's black grain | the same; a failed read without a flow |
+| black | the committed flow's black grain, else the opened flow's | the same; a failed read with nothing to render |
 | constant | the function's bytes | the same |
 | empty | an empty grain or envelope | the same |
 | silence | zeros on every channel | the same |
@@ -86,6 +87,58 @@ an output it must be one grain of the output's flow; on an input it is
 handed over as given, since no input flow is known when the lane is
 built. Constant on an audio or event port, or an input constant without
 content, refuses the lane.
+
+### Committed flows
+
+The set commits each input's flow as the digest of the definition most
+engines read, with the definition only where the leader reads that flow
+too. The digest is XXH3-64 of the definition's media: its format, media
+type, rate, geometry and a data flow's ancillary data ids, `DID_SDID`,
+with the keys of every object in name order and no whitespace
+(`mfdk_mxl::flow::media` and `digest`). Copies of one flow
+may differ in the other fields, such as the label and the lateness tags
+of the output that wrote each, and have one digest. Where the committed
+flow applies, each replica judges the media of a definition of that
+digest off RT (`mfdk_rt::accept::judge`), the entry's or its own
+flow's, and `accept` sees that media alone, so every replica that judges
+judges alike:
+
+```mermaid
+flowchart TD
+    C[committed digest D] --> H{definition of D held?<br/>the entry's, or its own flow's}
+    H -- no --> U[unjudged: no read of the input is the set's]
+    H -- "yes: its media" --> F{frame above the cap?}
+    F -- yes --> A[Absent]
+    F -- no --> G{changes the geometry of<br/>an output that follows it?}
+    G -- "yes: shape_change_breaking" --> A
+    G -- no --> P{"the function's accept"}
+    P -- refuses --> A
+    P -- takes --> L[state from liveness]
+```
+
+A refusal names its reason, the cap's field, `shape_change_breaking` or
+the reason `accept` gives, for status. An output that follows the input
+keeps the geometry of the flow it was created from. The MFDK carries
+out `accept`'s answer alike on every replica and decides nothing about
+the content of a refused input beyond its declared fill.
+
+Once a flow is committed, a live input reads only a flow of digest D,
+and a black fill renders D's definition. An input without a reader,
+before its flow opens or once the opener detached it, reads no other
+flow: its read fails as its peers' failed reads do, and a repeat fill
+holds no grain of the detached flow. A read that cannot hand over what
+the set's other replicas do fails apart from other failed reads in the
+tick's digest, and its repeat or black fill is an empty grain, so equal
+digests mean equal fills and the tick never commits through with a
+replica that reads the set's flow:
+
+- a read of a flow of another digest, and with a repeat fill any read of
+  one, whatever the input's state;
+- any read of an unjudged input, whatever its state;
+- a black fill with nothing to render.
+
+A joiner's replay ends its attempt at a tick with a read of the first two
+kinds ([Joins](joins.md#the-replay-thread-and-the-hand-off)).
 
 A flow's files and the slot header a read takes `grainSize` from are
 written by another process. A reader takes each slot's size from the

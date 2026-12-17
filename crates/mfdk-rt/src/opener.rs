@@ -52,7 +52,7 @@ pub fn run(mut end: OpenerEnd<'_, '_>, stop: &AtomicBool) {
             Answer::Detach
         } else {
             match open(end.domain, spec, end.rate) {
-                Ok((reader, slot)) => Answer::Opened(reader, found, slot),
+                Ok((reader, slot, own)) => Answer::Opened(reader, found, slot, own),
                 Err(_) => Answer::Unchanged,
             }
         };
