@@ -16,6 +16,7 @@ use crate::describe::Kind;
 use crate::describe::{self, Component, Describe, DescribeError, Rate, StateClass};
 use crate::jcs;
 use crate::key;
+use crate::signal::{CORE_COPY_BYTES_PER_S, CORE_MAX_BYTES};
 use crate::vocab::{Docs, Refs, Type, VocabError};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -118,11 +119,27 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
                 .any(|o| o.domain == Some(domain.name()) && o.kind != describe::Audio::NAME),
             half_tick: unbounded && redundant,
         };
+        // A donor's tick thread copies the signal state: only a redundant
+        // booking has a donor.
+        let copied = d.signal_max_bytes.filter(|_| redundant);
+        let signal_at = "/components/0/state/signalMaxBytes";
+        if copied.is_some_and(|bytes| bytes > CORE_MAX_BYTES) {
+            return Err(DescribeError::new(
+                signal_at,
+                "a profile offering lockstep or 2 + W declares at most 256 MiB of signal \
+                 state, the largest core a donor sends",
+            ));
+        }
         for rate in &rates {
             for block in [*blocks.start(), *blocks.end()] {
                 admission
                     .check(*rate, block)
                     .map_err(|(key, reason)| DescribeError::new(format!("{at}/{key}"), reason))?;
+                if let Some(bytes) = copied {
+                    admission
+                        .check_copy(*rate, block, bytes)
+                        .map_err(|reason| DescribeError::new(signal_at, reason))?;
+                }
             }
         }
         domains.insert(domain.name().to_owned(), entry);
@@ -352,20 +369,8 @@ impl Admission {
             ));
         }
         let compute_ns = (c_us * 1000 * b + b_max - 1) / b_max;
-        let hold = if self.discrete {
-            MAX_HOLD_NS.min((tau_ns - w).max(0))
-        } else {
-            MAX_HOLD_NS
-        };
         let blocking = self.discrete && self.depth > 1;
-        let (bound, latency) = match self.depth {
-            1 => (hold, "K + D"),
-            _ if blocking => (tau_ns - w, "tau - w"),
-            k => (
-                product(&[i128::from(k - 1), tau_ns])? + MAX_HOLD_NS,
-                "K + D",
-            ),
-        };
+        let (bound, latency) = self.latency_bound(tau_ns).ok_or_else(overflow)?;
         if compute_ns
             .checked_add(i128::from(jitter_ns))
             .ok_or_else(overflow)?
@@ -394,6 +399,87 @@ impl Admission {
                     "an unbounded component offering lockstep or 2 + W computes within half a \
                      tick, at {at}"
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The latency bound b that compute and wake jitter keep within at a
+    /// tick of `tau_ns`, and its name; `None` when it overflows.
+    fn latency_bound(&self, tau_ns: i128) -> Option<(i128, &'static str)> {
+        let w = CONTACT_WINDOW_NS;
+        Some(match self.depth {
+            1 if self.discrete => (MAX_HOLD_NS.min((tau_ns - w).max(0)), "K + D"),
+            1 => (MAX_HOLD_NS, "K + D"),
+            _ if self.discrete => (tau_ns - w, "tau - w"),
+            k => (
+                i128::from(k - 1).checked_mul(tau_ns)? + MAX_HOLD_NS,
+                "K + D",
+            ),
+        })
+    }
+
+    /// Checks that a class-3 donor's copy of `bytes` of signal state on its
+    /// tick thread, at [`CORE_COPY_BYTES_PER_S`], fits the tick's slack at
+    /// `rate` and the booked `block`, so the copy makes no tick late:
+    /// `s = min(tau + b - 2 C, (1 + budget) tau - C)`, b the latency bound
+    /// of [`Admission::check`] and budget the catch-up budget, one tick for
+    /// a discrete domain and two for audio. The first term keeps the tick
+    /// after the copy within b, the second keeps the donor within its
+    /// catch-up budget. J is taken as zero, as [`Admission::check`] takes
+    /// it. The slack is a minimum of linear terms in the block, so the
+    /// smallest and the largest block hold its extremes. A refusal says
+    /// why.
+    ///
+    /// ```
+    /// use mfdk_describe::declare::Rational;
+    /// use mfdk_describe::descriptor::Admission;
+    ///
+    /// // 48 kHz audio in 1 ms blocks at half a tick of compute: the slack
+    /// // is 3 x 1 ms - 0.5 ms, which a copy of 5 MB fills.
+    /// let audio = Admission {
+    ///     compute_us: 500,
+    ///     block_max: 48,
+    ///     depth: 1,
+    ///     discrete: false,
+    ///     half_tick: true,
+    /// };
+    /// let rate = Rational::new(48_000, 1);
+    /// assert!(audio.check_copy(rate, 48, 5_000_000).is_ok());
+    /// assert!(audio.check_copy(rate, 48, 5_000_001).is_err());
+    /// ```
+    pub fn check_copy(&self, rate: Rational, block: u64, bytes: u64) -> Result<(), String> {
+        let at = format!(
+            "rate {}/{} and block {block}",
+            rate.numerator, rate.denominator
+        );
+        let (num, den) = (i128::from(rate.numerator), i128::from(rate.denominator));
+        if num <= 0 || den <= 0 {
+            return Err(format!("a rate above zero, at {at}"));
+        }
+        let overflow = || format!("the admission arithmetic overflows at {at}");
+        let b_max = i128::from(self.block_max);
+        let tau_ns = i128::from(block)
+            .checked_mul(1_000_000_000 * den)
+            .ok_or_else(overflow)?
+            / num;
+        let compute_ns =
+            (i128::from(self.compute_us) * 1000 * i128::from(block) + b_max - 1) / b_max;
+        let budget = if self.discrete { 1 } else { 2 };
+        let slack = self
+            .latency_bound(tau_ns)
+            .and_then(|(bound, _)| {
+                let next = tau_ns.checked_add(bound)? - 2 * compute_ns;
+                let catch_up = tau_ns.checked_mul(1 + budget)? - compute_ns;
+                Some(next.min(catch_up))
+            })
+            .ok_or_else(overflow)?;
+        let rate_copy = i128::from(CORE_COPY_BYTES_PER_S);
+        let copy_ns = (i128::from(bytes) * 1_000_000_000 + rate_copy - 1) / rate_copy;
+        if copy_ns > slack {
+            return Err(format!(
+                "a copy of {bytes} bytes of signal state at 2 GB/s takes {copy_ns} ns, more \
+                 than the tick's slack of {slack} ns at {at}"
             ));
         }
         Ok(())
@@ -705,5 +791,44 @@ mod tests {
             .unwrap_err();
         assert_eq!(at, "rate");
         assert!(reason.contains("overflows"), "{reason}");
+    }
+
+    // The slack of each kind of tick, at its edge in bytes copied at
+    // 2 GB/s, one byte per half ns: the catch-up budget binds short audio
+    // ticks, the next tick's latency bound binds video.
+    #[test]
+    fn the_donors_copy_fits_the_ticks_slack_at_its_edge() {
+        let a = |compute_us, block_max, discrete| Admission {
+            compute_us,
+            block_max,
+            depth: 1,
+            discrete,
+            half_tick: true,
+        };
+        let audio = Rational::new(48_000, 1);
+        let video = Rational::new(25, 1);
+        // 1 ms blocks at half a tick: 3 x 1 ms - 0.5 ms = 2.5 ms.
+        // 16-sample blocks at 167 us: 3 x 333_333 - 167_000 ns.
+        // 25p at half a tick: 40 + 10 - 2 x 20 = 10 ms.
+        // 25p at 1 ms of compute: 40 + 10 - 2 x 1 = 48 ms.
+        for (admission, rate, block, edge) in [
+            (a(500, 48, false), audio, 48, 5_000_000),
+            (a(167, 16, false), audio, 16, 1_665_998),
+            (a(20_000, 1, true), video, 1, 20_000_000),
+            (a(1_000, 1, true), video, 1, 96_000_000),
+        ] {
+            assert!(admission.check_copy(rate, block, edge).is_ok(), "{edge}");
+            let over = admission.check_copy(rate, block, edge + 1).unwrap_err();
+            assert!(over.contains("more than the tick's slack"), "{over}");
+        }
+        // Two ticks of audio: a deeper domain still owes its catch-up.
+        let deep = Admission {
+            depth: 2,
+            ..a(500, 48, false)
+        };
+        assert!(deep.check_copy(audio, 48, 5_000_000).is_ok());
+        assert!(deep.check_copy(audio, 48, 5_000_001).is_err());
+        let zero = a(500, 48, false).check_copy(Rational::new(0, 1), 48, 1);
+        assert!(zero.unwrap_err().contains("above zero"));
     }
 }

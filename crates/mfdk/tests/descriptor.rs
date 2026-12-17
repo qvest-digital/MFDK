@@ -200,12 +200,18 @@ fn a_state_whose_default_is_not_its_declared_default_is_refused() {
     assert!(e.reason.contains("Default::default()"), "{e}");
 }
 
+/// The largest signal state of the `unbounded` components here: 64 KiB,
+/// a copy of 33 us.
+const SIGNAL: u64 = 64 << 10;
+
 /// An `unbounded` component of `profile` on a hard-rt domain at `rate`,
 /// one grain per tick, computing `compute_us` per tick, two ticks in
 /// flight at 25/1 so the latency bound lies above half a tick.
 fn replay(d: &mut Describe, profile: Profile, rate: Rate, compute_us: u32) {
     base(d);
-    d.state_class(StateClass::Unbounded).profile(profile);
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(SIGNAL)
+        .profile(profile);
     let depth = if rate == Rate::lit(25, 1) { 2 } else { 1 };
     d.domain(TICK)
         .rate(rate)
@@ -294,6 +300,77 @@ fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
     descriptor::descriptor::<Replay5994Within>().unwrap();
     descriptor::descriptor::<ReplaySingleton>().unwrap();
     descriptor::descriptor::<StatelessReplicated>().unwrap();
+}
+
+/// An `unbounded` 48 kHz component of `profile` in blocks of 16 samples,
+/// a tick of 333 us computing 100 us, with `signal` bytes of signal state.
+/// The donor's copy has `3 tau - C`, 899_999 ns, of slack: 1_799_998
+/// bytes at 2 GB/s.
+fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(signal)
+        .profile(profile);
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(16)
+        .execution(Exec::HardRt)
+        .compute_us(100);
+}
+
+component!(CopyWithin, St, |d: &mut Describe| short_tick(
+    d, LOCKSTEP, 1_799_998
+));
+component!(CopyOver, St, |d: &mut Describe| short_tick(
+    d,
+    LOCKSTEP,
+    4 << 20
+));
+component!(CopyOverSingleton, St, |d: &mut Describe| short_tick(
+    d,
+    Profile::singleton(),
+    4 << 20
+));
+component!(CopyAboveTheCeiling, St, |d: &mut Describe| short_tick(
+    d,
+    LOCKSTEP,
+    (256 << 20) + 1
+));
+component!(SingletonAboveTheCeiling, St, |d: &mut Describe| short_tick(
+    d,
+    Profile::singleton(),
+    1 << 30
+));
+component!(UnboundedUndeclared, St, |d: &mut Describe| {
+    base(d);
+    d.state_class(StateClass::Unbounded);
+});
+component!(StatelessDeclared, St, |d: &mut Describe| {
+    base(d);
+    d.signal_state_max_bytes(SIGNAL);
+});
+
+// A donor's tick thread copies its signal state between two ticks, so a
+// redundant profile declares no more than the shortest tick's slack lets
+// it copy at 2 GB/s, and no more than 256 MiB. A singleton has no donor.
+#[test]
+fn the_largest_signal_state_fits_the_donors_copy() {
+    let at = "/components/0/state/signalMaxBytes";
+    let d = descriptor::descriptor::<CopyWithin>().unwrap();
+    assert_eq!(d["components"][0]["state"]["signalMaxBytes"], 1_799_998);
+    let e = descriptor::descriptor::<CopyOver>().unwrap_err();
+    assert_eq!(e.at, at);
+    assert!(e.reason.contains("slack of 899999 ns"), "{e}");
+    let e = descriptor::descriptor::<CopyAboveTheCeiling>().unwrap_err();
+    assert_eq!(e.at, at);
+    assert!(e.reason.contains("256 MiB"), "{e}");
+    descriptor::descriptor::<CopyOverSingleton>().unwrap();
+    descriptor::descriptor::<SingletonAboveTheCeiling>().unwrap();
+    for e in [
+        descriptor::descriptor::<UnboundedUndeclared>(),
+        descriptor::descriptor::<StatelessDeclared>(),
+    ] {
+        assert_eq!(e.unwrap_err().at, at);
+    }
 }
 
 component!(StatelessAtParameter, St, |d: &mut Describe| {
@@ -418,11 +495,13 @@ impl Component for Nameless {
 
 component!(UnboundedPull, St, |d: &mut Describe| {
     base(d);
-    d.state_class(StateClass::Unbounded);
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(SIGNAL);
 });
 component!(UnboundedPullBlock, St, |d: &mut Describe| {
     base(d);
-    d.state_class(StateClass::Unbounded);
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(SIGNAL);
     d.domain(TICK)
         .rate(Rate::lit(48_000, 1))
         .block(Expr::param(Config::BLOCK_SAMPLES))
@@ -958,7 +1037,8 @@ component!(
         )
         .replicas(5, 3..=7)
         .state_class(StateClass::Unbounded)
-        .state_max_bytes(4096);
+        .state_max_bytes(4096)
+        .signal_state_max_bytes(SIGNAL);
         d.input(In::<Video>::new("src"))
             .formats(["video/v210"])
             .caps(Caps::video(["video/v210"]).frame(1920, 1080))
@@ -1213,6 +1293,9 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
         ("/components/0/profile/default", json!("witness")),
         ("/components/0/domains/other", json!({})),
         ("/components/0/domains/tick/depth", json!(4)),
+        ("/components/0/state/signalMaxBytes", json!(0)),
+        ("/components/0/state/signalMaxBytes", Value::Null),
+        ("/components/0/state/class", json!("stateless")),
         ("/components/0/outputs/0/maxBytes", json!(4097)),
         ("/components/0/outputs/0/geometry", json!({"channels": 1})),
         ("/components/0/outputs/1/verify", Value::Null),
@@ -1343,6 +1426,7 @@ fn a_command_names_a_key() {
 /// compute is declared at 1024: a tick of 21.3 ms.
 fn mixer(d: &mut Describe, compute_us: u32) {
     d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(SIGNAL)
         .profile(Profile::per_booking(Mode::Lockstep).witness());
     d.domain(TICK)
         .rate(Rate::lit(48_000, 1))

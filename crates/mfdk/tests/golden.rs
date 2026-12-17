@@ -127,7 +127,8 @@ macro_rules! function {
                     .max_bytes(16);
                 match $quirk {
                     Quirk::CountsUnbounded => {
-                        d.state_class(StateClass::Unbounded);
+                        d.state_class(StateClass::Unbounded)
+                            .signal_state_max_bytes(4);
                     }
                     Quirk::Audio => {
                         d.input(MICS).formats(["audio/float32"]);

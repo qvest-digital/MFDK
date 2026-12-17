@@ -1966,6 +1966,7 @@ pub struct Describe {
     replicas: Option<(u32, RangeInclusive<u32>)>,
     pub(crate) state_class: StateClass,
     state_max_bytes: Option<u64>,
+    pub(crate) signal_max_bytes: Option<u64>,
     pub(crate) domains: Vec<DomainDecl>,
     pub(crate) inputs: Vec<InputDecl>,
     pub(crate) outputs: Vec<OutputDecl>,
@@ -2013,6 +2014,14 @@ impl Describe {
     /// The bound on the state's canonical encoding; 1 MiB unless given.
     pub fn state_max_bytes(&mut self, bytes: u64) -> &mut Self {
         self.state_max_bytes = Some(bytes);
+        self
+    }
+
+    /// The largest signal state, the bytes `Snapshot` copies of the
+    /// component's `self`: required of an `unbounded` component, refused
+    /// on a `stateless` one.
+    pub fn signal_state_max_bytes(&mut self, bytes: u64) -> &mut Self {
+        self.signal_max_bytes = Some(bytes);
         self
     }
 
@@ -2207,13 +2216,35 @@ impl Describe {
                 "a state bound of zero bytes",
             ));
         }
-        Ok(json!({
+        let mut entry = json!({
             "class": match self.state_class {
                 StateClass::Stateless => "stateless",
                 StateClass::Unbounded => "unbounded",
             },
             "maxBytes": max_bytes,
-        }))
+        });
+        let at = "/components/0/state/signalMaxBytes";
+        match (self.state_class, self.signal_max_bytes) {
+            (StateClass::Unbounded, None) => {
+                return Err(DescribeError::new(
+                    at,
+                    "an unbounded component declares its largest signal state with \
+                     signal_state_max_bytes",
+                ));
+            }
+            (StateClass::Stateless, Some(_)) => {
+                return Err(DescribeError::new(
+                    at,
+                    "a stateless component transfers no signal state",
+                ));
+            }
+            (_, Some(0)) => {
+                return Err(DescribeError::new(at, "a signal state bound of zero bytes"));
+            }
+            (_, Some(bytes)) => entry["signalMaxBytes"] = bytes.into(),
+            (StateClass::Stateless, None) => {}
+        }
+        Ok(entry)
     }
 
     /// The function-level keys, defaults resolved.
@@ -3268,6 +3299,23 @@ mod tests {
             d.state_entry().unwrap_err().at,
             "/components/0/state/maxBytes"
         );
+    }
+
+    // An unbounded component declares its largest signal state, a
+    // stateless one none; the entry records it beside the class.
+    #[test]
+    fn the_largest_signal_state_is_an_unbounded_components() {
+        let at = "/components/0/state/signalMaxBytes";
+        let mut d = Describe::default();
+        assert!(d.state_entry().unwrap().get("signalMaxBytes").is_none());
+        d.state_class(StateClass::Unbounded);
+        assert_eq!(d.state_entry().unwrap_err().at, at);
+        d.signal_state_max_bytes(0);
+        assert_eq!(d.state_entry().unwrap_err().at, at);
+        d.signal_state_max_bytes(4 << 20);
+        assert_eq!(d.state_entry().unwrap()["signalMaxBytes"], 4 << 20);
+        d.state_class(StateClass::Stateless);
+        assert_eq!(d.state_entry().unwrap_err().at, at);
     }
 
     #[test]
