@@ -1,0 +1,32 @@
+suite: timecode as a singleton
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/timecode/1.yaml]
+tests:
+  - it: renders one engine that starts in order and needs one ready pod
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.podManagementPolicy, value: OrderedReady}
+      - equal: {path: spec.minReadySeconds, value: 0}
+      - notExists: {path: spec.updateStrategy.rollingUpdate}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "1"}
+      - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/mode"]', value: "1"}
+      - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/mode"]', value: "1"}
+      - equal: {path: spec.serviceName, value: r}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 30}
+      - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {sizeLimit: 24Mi}}}
+      - notExists: {path: spec.template.spec.affinity}
+  - it: renders no lockstep object
+    asserts:
+      - hasDocuments: {count: 9}
+      - notContains:
+          path: spec.template.spec.containers[0].ports
+          content: {name: peer, containerPort: 9443}
+        documentSelector: *engine
+  - it: parks at replicaCount 0 and keeps its minimum
+    set: {replicaCount: 0}
+    documentSelector: *engine
+    asserts:
+      - equal: {path: spec.replicas, value: 0}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "1"}

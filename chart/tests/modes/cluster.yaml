@@ -1,0 +1,10 @@
+# Cluster values that turn on every optional object, for kubeconform.
+mxl: {domainName: d1, csi: {enabled: true}}
+ingress:
+  httproute:
+    enabled: true
+    parentRefs: [{name: gateway, namespace: gateways}]
+  hostnameSuffix: -fn
+  clusterDomain: example.com
+networkPolicy: {enabled: true, apiFrom: [gateways], opsFrom: [monitoring]}
+monitoring: {serviceMonitor: {enabled: true}}

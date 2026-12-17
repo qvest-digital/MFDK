@@ -8,6 +8,13 @@
     "config": {
       "additionalProperties": false,
       "properties": {
+        "channels": {
+          "default": 2,
+          "description": "Audio channels.",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
         "gain": {
           "default": 0,
           "description": "Gain in 1/256 dB.",
@@ -102,10 +109,26 @@
           "const": "0.0.0"
         },
         "component": {
-          "const": "gain"
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "const": "gain"
+            },
+            "replicas": {
+              "enum": [
+                3,
+                5
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "replicas"
+          ],
+          "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:e1cb38cc0a7f9b2ae7fb89ad199e370b40e40bece2aefa2a7335845d33430286"
+          "const": "sha256:ff2ae1e21fdfbb38f02249adb68b90abb10f14007be1224a6ab0031156c9c6e1"
         },
         "devices": {
           "const": []
@@ -157,7 +180,6 @@
         "memory": {
           "const": {
             "heapMiB": 10,
-            "ringsMiB": 1,
             "storeMiB": 24
           }
         },
@@ -168,7 +190,8 @@
           "const": [
             {
               "name": "out",
-              "preference": "Ordered"
+              "preference": "Ordered",
+              "ringBytes": 614464
             }
           ]
         },
@@ -179,12 +202,6 @@
             "singleton": false,
             "witness": false
           }
-        },
-        "replicas": {
-          "enum": [
-            3,
-            5
-          ]
         }
       },
       "required": [
@@ -198,8 +215,7 @@
         "memory",
         "nmos",
         "outputs",
-        "profile",
-        "replicas"
+        "profile"
       ],
       "type": "object"
     },

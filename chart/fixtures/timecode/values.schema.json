@@ -139,7 +139,24 @@
           "const": "0.0.0"
         },
         "component": {
-          "const": "tcgen"
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "const": "tcgen"
+            },
+            "replicas": {
+              "enum": [
+                3,
+                5,
+                7
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "replicas"
+          ],
+          "type": "object"
         },
         "descriptorDigest": {
           "const": "sha256:db75d4b4f3bc382e2d2ebcbcc2a34134b4102d4a62c1d4f7a8968c6b62129398"
@@ -194,7 +211,6 @@
         "memory": {
           "const": {
             "heapMiB": 10,
-            "ringsMiB": 1,
             "storeMiB": 24
           }
         },
@@ -205,7 +221,8 @@
           "const": [
             {
               "name": "timecode",
-              "preference": "FirstArrival"
+              "preference": "FirstArrival",
+              "ringBytes": 45056
             }
           ]
         },
@@ -216,13 +233,6 @@
             "singleton": true,
             "witness": true
           }
-        },
-        "replicas": {
-          "enum": [
-            3,
-            5,
-            7
-          ]
         }
       },
       "required": [
@@ -236,8 +246,7 @@
         "memory",
         "nmos",
         "outputs",
-        "profile",
-        "replicas"
+        "profile"
       ],
       "type": "object"
     },

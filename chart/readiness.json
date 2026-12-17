@@ -1,0 +1,5 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "StatefulSet",
+  "ready": "(has(status.readyReplicas) ? status.readyReplicas : 0) >= int(string(metadata.annotations['mfdk.qvest-digital.com/ready-min']))"
+}

@@ -7,7 +7,7 @@
 
 use crate::{CONTRACT, Error};
 use mfdk_describe::describe::{Mode, Profile};
-use mfdk_describe::vocab;
+use mfdk_describe::vocab::{self, Type};
 use serde_json::{Map, Value, json};
 
 const MIB: u64 = 1 << 20;
@@ -61,17 +61,30 @@ fn mib(bytes: u64) -> u64 {
     bytes.div_ceil(MIB)
 }
 
-/// A count of the descriptor: a literal, or a parameter at its default.
-fn count(expr: &Value, parameters: &Value) -> Result<u64, Error> {
-    match expr {
+/// The largest value of a count of the descriptor: the literal, or the
+/// top of the integer parameter's range, which a booking may set.
+fn count(expr: &Value, parameters: &Value, types: &Map<String, Value>) -> Result<u64, Error> {
+    let largest = match expr {
         Value::Number(n) => n.as_u64(),
-        Value::Object(o) => o
-            .get("param")
-            .and_then(Value::as_str)
-            .and_then(|p| parameters[p]["default"].as_u64()),
+        Value::Object(o) => match o.get("param").and_then(Value::as_str) {
+            // A parameter entry is a field, read as a struct of one.
+            Some(p) => {
+                match vocab::from_vocabulary(&json!({"struct": {p: parameters[p]}}), types) {
+                    Ok(Type::Struct { fields }) => match &fields[0].ty {
+                        Type::Int { kind, range } => {
+                            u64::try_from(*range.clone().unwrap_or_else(|| kind.bounds()).end())
+                                .ok()
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            None => None,
+        },
         _ => None,
-    }
-    .ok_or_else(|| err(format!("{expr} is not a count")))
+    };
+    largest.ok_or_else(|| err(format!("{expr} is not a count")))
 }
 
 /// The domain's rate as (numerator, denominator), a parameter at its
@@ -93,26 +106,38 @@ fn rate(domain: &Value, parameters: &Value) -> Result<(u64, u64), Error> {
 
 /// The bytes of an output's ring: the grains or samples of MXL's readable
 /// history plus the one being written.
-fn ring_bytes(out: &Value, component: &Value, parameters: &Value) -> Result<u64, Error> {
+fn ring_bytes(
+    out: &Value,
+    component: &Value,
+    parameters: &Value,
+    types: &Map<String, Value>,
+) -> Result<u64, Error> {
     let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
     let (n, d) = rate(domain, parameters)?;
     let units = (HISTORY_MS * n).div_ceil(1000 * d) + 1;
     let geometry = &out["geometry"];
     Ok(match out["kind"].as_str() {
-        Some("audio") => units * count(&geometry["channels"], parameters)? * 4,
+        Some("audio") => units * count(&geometry["channels"], parameters, types)? * 4,
         Some("video") => {
             let frame = match geometry["follow"].as_str() {
                 Some(input) => {
                     let inputs = component["inputs"].as_array().into_iter().flatten();
                     let found = inputs.into_iter().find(|i| i["name"] == input);
-                    found
-                        .map(|i| i["caps"]["frame"].clone())
-                        .unwrap_or_default()
+                    match found.map(|i| &i["caps"]["frame"]) {
+                        Some(frame) if frame.is_object() => frame.clone(),
+                        _ => {
+                            return Err(err(format!(
+                                "the output {} follows the input {input}, whose caps give no \
+                                 frame to size its ring by",
+                                out["name"]
+                            )));
+                        }
+                    }
                 }
                 None => geometry.clone(),
             };
-            let width = count(&frame["width"], parameters)?;
-            let height = count(&frame["height"], parameters)?;
+            let width = count(&frame["width"], parameters, types)?;
+            let height = count(&frame["height"], parameters, types)?;
             // A v210 line packs 48 pixels into 128 bytes.
             units * width.div_ceil(48) * 128 * height
         }
@@ -127,10 +152,11 @@ fn merge(
     component: &Value,
     parameters: &Value,
     guard_ms: f64,
+    ring_bytes: u64,
 ) -> Result<Value, Error> {
     let kind = out["kind"].as_str().unwrap_or_default();
     let l3 = out["identity"] == "L3";
-    let mut entry = json!({"name": out["name"]});
+    let mut entry = json!({"name": out["name"], "ringBytes": ring_bytes});
     if let Some(pattern) = out["namePattern"].as_str() {
         entry["pattern"] = pattern.into();
     }
@@ -186,23 +212,17 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         .as_u64()
         .ok_or_else(|| err("the component declares no state bound"))?;
     let store_bound = 2 * (max_bytes + MFDK_STATE) + LOG_SHARE;
-    let mut rings = 0;
+    let types = d["types"].as_object().cloned().unwrap_or_default();
     let mut outputs = Vec::new();
     for out in component["outputs"].as_array().into_iter().flatten() {
-        rings += ring_bytes(out, component, parameters)?;
-        outputs.push(merge(out, component, parameters, guard_ms)?);
+        let ring = ring_bytes(out, component, parameters, &types)?;
+        outputs.push(merge(out, component, parameters, guard_ms, ring)?);
     }
     let devices: Vec<Value> = component["devices"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|dev| {
-            let mut entry = json!({"resource": dev["resource"], "count": dev["count"]});
-            if let Some(arch) = dev["backend"]["accelerator"]["arch"].as_str() {
-                entry["arch"] = arch.into();
-            }
-            entry
-        })
+        .map(|dev| json!({"resource": dev["resource"], "count": dev["count"]}))
         .collect();
 
     // Pinned to the descriptor: the schema refuses another value.
@@ -210,7 +230,6 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         "chartContract": CONTRACT,
         "descriptorDigest": digest,
         "function": d["function"]["name"],
-        "component": component["name"],
         "profile": {
             "singleton": modes.contains(&Mode::Singleton),
             "lockstep": lockstep,
@@ -222,7 +241,6 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         "outputs": outputs,
         "devices": devices,
         "memory": {
-            "ringsMiB": mib(rings + rings / 10),
             "heapMiB": mib(LOG_SHARE + max_bytes + MFDK_STATE),
             "storeMiB": mib(2 * store_bound),
         },
@@ -240,6 +258,8 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         .map(|(k, v)| (k.clone(), json!({"const": v})))
         .collect();
     let mut mfdk = fixed;
+    let mut component_values = object(json!({"name": component["name"]}));
+    let mut component_schema = object(json!({"name": {"const": component["name"]}}));
 
     let io_item = closed(object(json!({
         "direction": {"enum": ["Input", "Output"]},
@@ -265,18 +285,17 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             .into_iter()
             .filter(|n| (lo..=hi).contains(n))
             .collect();
-        mfdk.insert("replicas".into(), r["default"].clone());
-        mfdk_schema.insert("replicas".into(), json!({"enum": n}));
+        component_values.insert("replicas".into(), r["default"].clone());
+        component_schema.insert("replicas".into(), json!({"enum": n}));
         if modes == [Mode::Lockstep] {
             replica_counts.extend(n.into_iter().map(Value::from));
         }
     }
+    mfdk.insert("component".into(), Value::Object(component_values));
+    mfdk_schema.insert("component".into(), closed(component_schema));
 
-    let params = vocab::from_vocabulary(
-        &json!({"struct": parameters}),
-        d["types"].as_object().unwrap_or(&Map::new()),
-    )
-    .map_err(|e| err(format!("parameters: {e}")))?;
+    let params = vocab::from_vocabulary(&json!({"struct": parameters}), &types)
+        .map_err(|e| err(format!("parameters: {e}")))?;
     let config_schema = params
         .json_schema()
         .map_err(|e| err(format!("parameters: {e}")))?;

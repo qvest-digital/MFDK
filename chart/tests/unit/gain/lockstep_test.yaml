@@ -1,0 +1,72 @@
+suite: gain, a lockstep-only hard-rt class
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/gain/n3.yaml]
+tests:
+  - it: renders replicaCount as the engine count
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-gain')].kind"}
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
+      - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/mode"]', value: n}
+  - it: renders one engine at replicaCount 1 and keeps the quorum
+    set: {replicaCount: 1}
+    documentSelector: *engine
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
+  - it: sizes the set, the quorum and the members from the class's count
+    set: {replicaCount: 5, mfdk: {component: {replicas: 5}}}
+    asserts:
+      - equal: {path: spec.replicas, value: 5}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "3"}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 3}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 5}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: refuses a replicaCount other than the class's count
+    set: {replicaCount: 5}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: replicaCount 5 is neither 0, 1 nor the class's 3 replicas"}
+  - it: refuses a count outside the declared bounds
+    set: {replicaCount: 7, mfdk: {component: {replicas: 7}}}
+    asserts:
+      - failedTemplate: {errorPattern: "replicas"}
+  - it: refuses a mode key the profile does not offer
+    set: {redundancy: {enabled: true}}
+    asserts:
+      - failedTemplate: {errorPattern: "additional properties 'redundancy' not allowed"}
+  - it: reserves a whole core per hard-rt domain and SMT sibling, plus two
+    documentSelector: *engine
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value: {requests: {cpu: "4", memory: 291Mi}, limits: {cpu: "4", memory: 291Mi}}
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value: {allowPrivilegeEscalation: true, readOnlyRootFilesystem: true, capabilities: {drop: [ALL], add: [SYS_NICE, IPC_LOCK]}}
+  - it: reserves one core per hard-rt domain without SMT
+    set: {rt: {smt: false}}
+    documentSelector: *engine
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits.cpu', value: "3"}
+  - it: refuses a CPU override of a hard-rt component
+    set: {resources: {cpu: "2"}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: the CPU of a hard-rt component is derived; resources.cpu must stay empty"}
+  - it: runs without capabilities and a CPU limit where real time is off
+    set: {rt: {mode: none}}
+    documentSelector: *engine
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value: {requests: {cpu: "1", memory: 291Mi}, limits: {memory: 291Mi}}
+      - equal: {path: 'spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation', value: false}
+      - notExists: {path: 'spec.template.spec.containers[0].securityContext.capabilities.add'}
+  - it: merges an L3 audio output in member order without a skew budget
+    documentSelector: {path: kind, value: MxlFlowRedundancySet}
+    asserts:
+      - equal: {path: spec.preference, value: Ordered}
+      - notExists: {path: spec.skewBudget}

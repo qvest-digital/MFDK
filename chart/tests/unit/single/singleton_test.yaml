@@ -1,0 +1,25 @@
+suite: single, a singleton-only class
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/single/1.yaml]
+tests:
+  - it: renders one engine and no lockstep object
+    asserts:
+      - hasDocuments: {count: 9}
+      - equal: {path: spec.replicas, value: 1}
+        documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-single')].kind"}
+  - it: refuses a mode key
+    set: {redundancy: {enabled: true}}
+    asserts:
+      - failedTemplate: {errorPattern: "additional properties 'redundancy' not allowed"}
+  - it: refuses a lockstep replica count
+    set: {replicaCount: 3}
+    asserts:
+      - failedTemplate: {errorPattern: "replicaCount"}
+  - it: reads its MXL domain from a volume the cluster names
+    set: {mxl: {csi: {enabled: false}, volume: {hostPath: {path: /run/mxl/d1, type: Directory}}}}
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-single')].kind"}
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: mxl, hostPath: {path: /run/mxl/d1, type: Directory}}

@@ -8,6 +8,13 @@
     "config": {
       "additionalProperties": false,
       "properties": {
+        "channels": {
+          "default": 2,
+          "description": "Audio channels.",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
         "gain": {
           "default": 0,
           "description": "Gain in 1/256 dB.",
@@ -102,10 +109,19 @@
           "const": "0.0.0"
         },
         "component": {
-          "const": "single"
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "const": "single"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:dc1382cc2b6b9191d210aca524805a467396cfeb727ae5c085f8e9748d6c6469"
+          "const": "sha256:93c3e2d8cca0f604de18c7f78ce3fccfcdd9c672338fb74328a0f937efd46ffa"
         },
         "devices": {
           "const": []
@@ -157,7 +173,6 @@
         "memory": {
           "const": {
             "heapMiB": 10,
-            "ringsMiB": 1,
             "storeMiB": 24
           }
         },
@@ -168,7 +183,8 @@
           "const": [
             {
               "name": "status",
-              "preference": "FirstArrival"
+              "preference": "FirstArrival",
+              "ringBytes": 45056
             }
           ]
         },

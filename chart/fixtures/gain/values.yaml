@@ -1,6 +1,7 @@
 # Generated from mfdk.descriptor.json; do not edit.
 affinity: {}
 config:
+  channels: 2
   gain: 0
 identity:
   gid: 65532
@@ -16,27 +17,28 @@ ingress:
     parentRefs: []
 mfdk:
   chartContract: "0.0.0"
-  component: "gain"
-  descriptorDigest: "sha256:e1cb38cc0a7f9b2ae7fb89ad199e370b40e40bece2aefa2a7335845d33430286"
+  component:
+    name: "gain"
+    replicas: 3
+  descriptorDigest: "sha256:ff2ae1e21fdfbb38f02249adb68b90abb10f14007be1224a6ab0031156c9c6e1"
   devices: []
   function: "gain"
   hardRtDomains: 1
   io: []
   memory:
     heapMiB: 10
-    ringsMiB: 1
     storeMiB: 24
   nmos: false
   outputs:
   -
     name: "out"
     preference: "Ordered"
+    ringBytes: 614464
   profile:
     lockstep: true
     persistent: false
     singleton: false
     witness: false
-  replicas: 3
 monitoring:
   serviceMonitor:
     enabled: false

@@ -1,0 +1,101 @@
+suite: timecode objects in every mode
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/timecode/n.yaml]
+tests:
+  - it: hands the parameters, the mode key and the io to the runtime
+    documentSelector: {path: kind, value: ConfigMap}
+    asserts:
+      - equal: {path: metadata.name, value: r-config}
+      - equal:
+          path: 'data["parameters.json"]'
+          value: '{"drop_frame":false,"grain_rate":{"denominator":1,"numerator":50},"redundancy":{"enabled":true,"witness":false},"tai_utc_s":37,"utc_offset_s":0}'
+      - matchRegex: {path: 'data["io.json"]', pattern: '"port":"timecode"'}
+  # The two tests below share one checksum: the configuration is part of
+  # the engine pod template, so a change to it rolls the engines.
+  - it: stamps the engine pod template with the configuration's checksum
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - equal: &staticConfig
+          path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/static-config"]'
+          value: 86318233b8b8dfb3a2baf95de50c3ea7bc264b53ccbf5baa98b99a7ceb1dc15c
+  - it: restarts the engines when the configuration changes
+    set: {config: {utc_offset_s: 3600}}
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - notEqual: *staticConfig
+  - it: runs the engine as a restricted pod with its identity and contract
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            supplementalGroupsPolicy: Strict
+            seccompProfile: {type: RuntimeDefault}
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_DESCRIPTOR_DIGEST, value: "sha256:db75d4b4f3bc382e2d2ebcbcc2a34134b4102d4a62c1d4f7a8968c6b62129398"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_CHART_CONTRACT, value: "0.0.0"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_NMOS_NODE_LABEL, value: "r ns1"}
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe
+          value: {httpGet: {path: /startupz, port: ops}, periodSeconds: 2, timeoutSeconds: 1, failureThreshold: 30}
+      - equal: {path: 'spec.template.spec.containers[0].readinessProbe.failureThreshold', value: 2}
+      - equal:
+          path: spec.template.spec.volumes[4]
+          value: {name: mxl, csi: {driver: mxl.qvest-digital.com, volumeAttributes: {domain: d1, access: write}}}
+  - it: gives a soft-rt engine Burstable resources with memory request equal to limit
+    documentSelector: *engine
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value: {requests: {cpu: "1", memory: 291Mi}, limits: {memory: 291Mi}}
+  - it: routes the client Service's api port under the release's host
+    documentSelector: {path: kind, value: HTTPRoute}
+    asserts:
+      - equal: {path: spec.hostnames, value: [r-ns1-fn.example.com]}
+      - equal: {path: spec.parentRefs, value: [{name: gateway, namespace: gateways}]}
+      - equal: {path: 'spec.rules[0].backendRefs', value: [{name: r, port: 8080}]}
+  - it: takes an explicit route host
+    set: {ingress: {hostname: tc.example.org}}
+    documentSelector: {path: kind, value: HTTPRoute}
+    asserts:
+      - equal: {path: spec.hostnames, value: [tc.example.org]}
+  - it: admits each listener only from its sources
+    documentSelector: {path: kind, value: NetworkPolicy}
+    asserts:
+      - equal: {path: spec.policyTypes, value: [Ingress]}
+      - equal: {path: 'spec.ingress[0].ports', value: [{port: peer}]}
+      - equal: {path: 'spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/instance"]', value: r}
+      - equal: {path: 'spec.ingress[1].ports', value: [{port: ops}]}
+      - equal: {path: 'spec.ingress[1].from[1].namespaceSelector.matchExpressions[0].values', value: [monitoring]}
+      - equal: {path: 'spec.ingress[2].from[0].namespaceSelector.matchExpressions[0].values', value: [gateways]}
+      - equal: {path: 'spec.ingress[3]', value: {ports: [{port: nmos}], from: [{namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [nmos]}]}}]}}
+  - it: renders no route, NetworkPolicy or ServiceMonitor unless asked
+    set:
+      ingress: {httproute: {enabled: false}}
+      networkPolicy: {enabled: false}
+      monitoring: {serviceMonitor: {enabled: false}}
+    asserts:
+      - hasDocuments: {count: 10}
+  - it: scrapes the client Service's ops port
+    documentSelector: {path: kind, value: ServiceMonitor}
+    asserts:
+      - equal: {path: metadata.name, value: r}
+      - equal: {path: 'spec.endpoints[0].port', value: ops}
+      - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/service"]', value: client}
+  - it: leaves a seam for the roll gate on every StatefulSet
+    documentSelector: *engine
+    asserts:
+      - matchRegex: {path: 'metadata.annotations["mfdk.qvest-digital.com/template"]', pattern: '^[0-9a-f]{64}$'}

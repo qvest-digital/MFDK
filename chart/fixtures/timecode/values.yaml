@@ -21,7 +21,9 @@ ingress:
     parentRefs: []
 mfdk:
   chartContract: "0.0.0"
-  component: "tcgen"
+  component:
+    name: "tcgen"
+    replicas: 3
   descriptorDigest: "sha256:db75d4b4f3bc382e2d2ebcbcc2a34134b4102d4a62c1d4f7a8968c6b62129398"
   devices: []
   function: "tcgen"
@@ -29,19 +31,18 @@ mfdk:
   io: []
   memory:
     heapMiB: 10
-    ringsMiB: 1
     storeMiB: 24
   nmos: true
   outputs:
   -
     name: "timecode"
     preference: "FirstArrival"
+    ringBytes: 45056
   profile:
     lockstep: true
     persistent: false
     singleton: true
     witness: true
-  replicas: 3
 monitoring:
   serviceMonitor:
     enabled: false

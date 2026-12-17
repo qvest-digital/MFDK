@@ -1,0 +1,159 @@
+{{/* The engine StatefulSet, and the stem of every other name: <release>-<component>. */}}
+{{- define "mfdk.name" -}}
+{{- printf "%s-%s" .Release.Name .Values.mfdk.component.name -}}
+{{- end -}}
+
+{{- define "mfdk.witnessName" -}}{{ include "mfdk.name" . }}-w{{- end -}}
+{{- define "mfdk.peersName" -}}{{ include "mfdk.name" . }}-peers{{- end -}}
+{{- define "mfdk.markerName" -}}{{ include "mfdk.name" . }}-bootstrap{{- end -}}
+{{- define "mfdk.configName" -}}{{ .Release.Name }}-config{{- end -}}
+{{- define "mfdk.caName" -}}{{ include "mfdk.name" . }}-peer-ca{{- end -}}
+
+{{/*
+The mode a booking runs in: 1 (singleton), n (lockstep N) or 2w (two
+engines and a witness). A mode key the profile does not render takes the
+one value its modes give it; enabled false is the singleton whatever
+witness says.
+*/}}
+{{- define "mfdk.mode" -}}
+{{- $p := .Values.mfdk.profile -}}
+{{- $r := .Values.redundancy | default dict -}}
+{{- $enabled := true -}}
+{{- if and $p.singleton (or $p.lockstep $p.witness) -}}
+{{- $enabled = $r.enabled -}}
+{{- else if $p.singleton -}}
+{{- $enabled = false -}}
+{{- end -}}
+{{- $witness := false -}}
+{{- if and $p.witness $p.lockstep -}}
+{{- $witness = $r.witness -}}
+{{- else if $p.witness -}}
+{{- $witness = true -}}
+{{- end -}}
+{{- if not $enabled -}}1{{- else if $witness -}}2w{{- else -}}n{{- end -}}
+{{- end -}}
+
+{{/* Engines of the mode, parked or not: 1, N or 2. */}}
+{{- define "mfdk.engines" -}}
+{{- $mode := include "mfdk.mode" . -}}
+{{- if eq $mode "1" -}}1{{- else if eq $mode "2w" -}}2{{- else -}}{{ .Values.mfdk.component.replicas }}{{- end -}}
+{{- end -}}
+
+{{/*
+spec.replicas of the engine set: 0 parked, else the mode's engines. A
+profile offering lockstep alone renders replicaCount itself, 1 or N.
+*/}}
+{{- define "mfdk.engineReplicas" -}}
+{{- $p := .Values.mfdk.profile -}}
+{{- if eq (int .Values.replicaCount) 0 -}}0
+{{- else if and $p.lockstep (not $p.singleton) (not $p.witness) -}}{{ .Values.replicaCount }}
+{{- else -}}{{ include "mfdk.engines" . }}
+{{- end -}}
+{{- end -}}
+
+{{/* Ready pods the set needs for the handle: q of N, 1 engine at 2 + W. */}}
+{{- define "mfdk.readyMin" -}}
+{{- $mode := include "mfdk.mode" . -}}
+{{- if eq $mode "n" -}}{{ add (div (int .Values.mfdk.component.replicas) 2) 1 }}{{- else -}}1{{- end -}}
+{{- end -}}
+
+{{- define "mfdk.selector" -}}
+app.kubernetes.io/name: {{ .Values.mfdk.function }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "mfdk.engineSelector" -}}
+{{ include "mfdk.selector" . }}
+mfdk.qvest-digital.com/role: engine
+mfdk.qvest-digital.com/mode: {{ include "mfdk.mode" . | quote }}
+{{- end -}}
+
+{{- define "mfdk.witnessSelector" -}}
+{{ include "mfdk.selector" . }}
+mfdk.qvest-digital.com/role: witness
+{{- end -}}
+
+{{- define "mfdk.voterSelector" -}}
+{{ include "mfdk.selector" . }}
+mfdk.qvest-digital.com/voter: "true"
+{{- end -}}
+
+{{/* Labels of every object; nothing derived from a chart version. */}}
+{{- define "mfdk.labels" -}}
+{{ include "mfdk.selector" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}
+
+{{/*
+The member flow slot .slot writes for the output flow .flow: the version 5
+UUID (RFC 9562) over <flow> NUL "replica-" <slot> in the namespace
+8ff3673d-e110-4192-97ee-847aa91e0b3c, whose 16 bytes are the base64 below.
+*/}}
+{{- define "mfdk.memberFlow" -}}
+{{- $h := sha1sum (printf "%s%s\x00replica-%d" (b64dec "j/NnPeEQQZKX7oR6qR4LPA==") .flow (int .slot)) -}}
+{{- $variant := dict "0" "8" "1" "9" "2" "a" "3" "b" "4" "8" "5" "9" "6" "a" "7" "b" "8" "8" "9" "9" "a" "a" "b" "b" "c" "8" "d" "9" "e" "a" "f" "b" -}}
+{{- printf "%s-%s-5%s-%s%s-%s" (substr 0 8 $h) (substr 8 12 $h) (substr 13 16 $h) (get $variant (substr 16 17 $h)) (substr 17 20 $h) (substr 20 32 $h) -}}
+{{- end -}}
+
+{{/* The route host: ingress.hostname, else <release>-<namespace><suffix>.<clusterDomain>. */}}
+{{- define "mfdk.routeHost" -}}
+{{- if .Values.ingress.hostname -}}{{ .Values.ingress.hostname }}
+{{- else -}}
+{{- $label := printf "%s-%s%s" .Release.Name .Release.Namespace .Values.ingress.hostnameSuffix -}}
+{{- if gt (len $label) 63 -}}{{ fail (printf "mfdk: the route host label %s is longer than 63 characters; set ingress.hostname" $label) }}{{- end -}}
+{{- if not .Values.ingress.clusterDomain -}}{{ fail "mfdk: the HTTPRoute needs ingress.hostname or ingress.clusterDomain" }}{{- end -}}
+{{- printf "%s.%s" $label .Values.ingress.clusterDomain -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Refusals before anything renders: a function chart generated for another
+library version, a name past what its objects allow, a replica count the
+profile does not take, and a change of mode in place.
+*/}}
+{{- define "mfdk.checks" -}}
+{{- $library := (index .Subcharts "mfdk-chart").Chart.Version -}}
+{{- if ne $library .Values.mfdk.chartContract -}}
+{{- fail (printf "mfdk: the function chart was generated for mfdk-chart %s, this is mfdk-chart %s" .Values.mfdk.chartContract $library) -}}
+{{- end -}}
+{{- $mode := include "mfdk.mode" . -}}
+{{- /* A StatefulSet's controller-revision-hash label is its name, a dash and up to 10 characters. */ -}}
+{{- $longest := ternary (include "mfdk.witnessName" .) (include "mfdk.name" .) (eq $mode "2w") -}}
+{{- if gt (len $longest) 52 -}}
+{{- fail (printf "mfdk: the StatefulSet name %s is longer than 52 characters; shorten the release name" $longest) -}}
+{{- end -}}
+{{- $n := int .Values.replicaCount -}}
+{{- if and (gt $n 1) (ne $n (int .Values.mfdk.component.replicas)) -}}
+{{- fail (printf "mfdk: replicaCount %d is neither 0, 1 nor the class's %d replicas" $n (int .Values.mfdk.component.replicas)) -}}
+{{- end -}}
+{{- with lookup "apps/v1" "StatefulSet" .Release.Namespace (include "mfdk.name" .) -}}
+{{- $live := dig "metadata" "labels" "mfdk.qvest-digital.com/mode" "" . -}}
+{{- if and $live (ne $live $mode) -}}
+{{- fail (printf "mfdk: the booking runs in mode %s and the values ask for %s; a mode change needs a fresh booking" $live $mode) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (gt (int .Values.mfdk.hardRtDomains) 0) (eq .Values.rt.mode "capabilities") .Values.resources.cpu -}}
+{{- fail "mfdk: the CPU of a hard-rt component is derived; resources.cpu must stay empty" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The output rings with a tenth on top, in MiB: one ring per output, and one
+per booked port of an output family.
+*/}}
+{{- define "mfdk.ringsMiB" -}}
+{{- $bytes := 0 -}}
+{{- range $out := .Values.mfdk.outputs -}}
+{{- $flows := 1 -}}
+{{- if $out.pattern -}}
+{{- $flows = 0 -}}
+{{- range $.Values.mfdk.io -}}
+{{- if and (eq .direction "Output") (regexMatch (printf "^(?:%s)$" $out.pattern) (.port | default "")) -}}
+{{- $flows = add1 $flows -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $bytes = add $bytes (mul $flows $out.ringBytes) -}}
+{{- end -}}
+{{- div (add (mul $bytes 11) 10485759) 10485760 -}}
+{{- end -}}

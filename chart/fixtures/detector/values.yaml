@@ -1,6 +1,7 @@
 # Generated from mfdk.descriptor.json; do not edit.
 affinity: {}
 config:
+  channels: 2
   gain: 0
 identity:
   gid: 65532
@@ -17,11 +18,11 @@ ingress:
 mfdk:
   arch: "amd64"
   chartContract: "0.0.0"
-  component: "detector"
-  descriptorDigest: "sha256:8d9d70f5a0a0bd919e0c0ade30f2242d01147d2e555643c565e5932449891424"
+  component:
+    name: "detector"
+  descriptorDigest: "sha256:a6d7f4c1284dfd9cfd7cebdad82658223cb55efd06450fbfbceb576dc7a6fad7"
   devices:
   -
-    arch: "gen9"
     count: 1
     resource: "example.com/accelerator"
   function: "detector"
@@ -29,13 +30,13 @@ mfdk:
   io: []
   memory:
     heapMiB: 10
-    ringsMiB: 64
     storeMiB: 24
   nmos: false
   outputs:
   -
     name: "boxes"
     preference: "Ordered"
+    ringBytes: 60825600
     skewBudget: "60.4ms"
   profile:
     lockstep: false

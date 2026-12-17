@@ -1,0 +1,4 @@
+mfdk:
+  io:
+    - {direction: Output, port: program, type: MxlFlow, id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}
+redundancy: {witness: false}
