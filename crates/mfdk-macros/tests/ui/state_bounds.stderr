@@ -1,0 +1,147 @@
+error[E0277]: `u8` cannot key a map in the MFDK vocabulary
+ --> tests/ui/state_bounds.rs:3:10
+  |
+3 | #[derive(mfdk::State)]
+  |          ^^^^^^^^^^^ not a map key
+  |
+  = help: the trait `mfdk::__private::mfdk_describe::declare::MapKey` is not implemented for `u8`
+  = note: map keys are strings, ids or enums deriving State, since JSON object keys are strings
+help: the following other types implement trait `mfdk::__private::mfdk_describe::declare::MapKey`
+ --> $WORKSPACE/crates/mfdk-describe/src/declare.rs
+  |
+  |           impl MapKey for $name {
+  |           ^^^^^^^^^^^^^^^^^^^^^
+  |           |
+  |           `FlowId`
+  |           `SourceId`
+...
+  | / id_type!(
+  | |     /// A flow id.
+  | |     FlowId,
+  | |     Type::FlowId
+  | | );
+  | |_- in this macro invocation
+  | / id_type!(
+  | |     /// A source id.
+  | |     SourceId,
+  | |     Type::SourceId
+  | | );
+  | |_- in this macro invocation
+...
+  |   impl MapKey for String {
+  |   ^^^^^^^^^^^^^^^^^^^^^^ `String`
+  = note: required for `BTreeMap<u8, u8>` to implement `AsValue`
+  = note: this error originates in the derive macro `mfdk::State` which comes from the expansion of the macro `id_type` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `u8` cannot key a map in the MFDK vocabulary
+ --> tests/ui/state_bounds.rs:3:10
+  |
+3 | #[derive(mfdk::State)]
+  |          ^^^^^^^^^^^ not a map key
+  |
+  = help: the trait `mfdk::__private::mfdk_describe::declare::MapKey` is not implemented for `u8`
+  = note: map keys are strings, ids or enums deriving State, since JSON object keys are strings
+help: the following other types implement trait `mfdk::__private::mfdk_describe::declare::MapKey`
+ --> $WORKSPACE/crates/mfdk-describe/src/declare.rs
+  |
+  |           impl MapKey for $name {
+  |           ^^^^^^^^^^^^^^^^^^^^^
+  |           |
+  |           `FlowId`
+  |           `SourceId`
+...
+  | / id_type!(
+  | |     /// A flow id.
+  | |     FlowId,
+  | |     Type::FlowId
+  | | );
+  | |_- in this macro invocation
+  | / id_type!(
+  | |     /// A source id.
+  | |     SourceId,
+  | |     Type::SourceId
+  | | );
+  | |_- in this macro invocation
+...
+  |   impl MapKey for String {
+  |   ^^^^^^^^^^^^^^^^^^^^^^ `String`
+  = note: required for `BTreeMap<u8, u8>` to implement `AsValue`
+note: required by a bound in `mfdk::__private::mfdk_describe::declare::field`
+ --> $WORKSPACE/crates/mfdk-describe/src/declare.rs
+  |
+  | pub fn field<T: AsValue>(members: &Map<String, Value>, name: &str) -> Result<T, Error> {
+  |                 ^^^^^^^ required by this bound in `field`
+  = note: this error originates in the derive macro `mfdk::State` which comes from the expansion of the macro `id_type` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `u8` cannot key a map in the MFDK vocabulary
+ --> tests/ui/state_bounds.rs:5:16
+  |
+5 |     pub names: BTreeMap<u8, u8>,
+  |                ^^^^^^^^^^^^^^^^ not a map key
+  |
+  = help: the trait `mfdk::__private::mfdk_describe::declare::MapKey` is not implemented for `u8`
+  = note: map keys are strings, ids or enums deriving State, since JSON object keys are strings
+help: the following other types implement trait `mfdk::__private::mfdk_describe::declare::MapKey`
+ --> $WORKSPACE/crates/mfdk-describe/src/declare.rs
+  |
+  |           impl MapKey for $name {
+  |           ^^^^^^^^^^^^^^^^^^^^^
+  |           |
+  |           `FlowId`
+  |           `SourceId`
+...
+  | / id_type!(
+  | |     /// A flow id.
+  | |     FlowId,
+  | |     Type::FlowId
+  | | );
+  | |_- in this macro invocation
+  | / id_type!(
+  | |     /// A source id.
+  | |     SourceId,
+  | |     Type::SourceId
+  | | );
+  | |_- in this macro invocation
+...
+  |   impl MapKey for String {
+  |   ^^^^^^^^^^^^^^^^^^^^^^ `String`
+  = note: required for `BTreeMap<u8, u8>` to implement `AsValue`
+note: required by a bound in `ty`
+ --> $WORKSPACE/crates/mfdk-describe/src/declare.rs
+  |
+  | pub trait Vocabulary: AsValue {
+  |                       ^^^^^^^ required by this bound in `Vocabulary::ty`
+  |     fn ty() -> Type;
+  = note: this error originates in the macro `id_type` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `max_len` does not bound a `u8`
+  --> tests/ui/state_bounds.rs:11:16
+   |
+11 |     pub level: u8,
+   |                ^^ the trait `mfdk::__private::mfdk_describe::declare::Bounded` is not implemented for `u8`
+   |
+   = note: `max_len` bounds a String, a Vec, the strings of a BTreeSet or the keys of a BTreeMap, through an Option
+   = help: the following other types implement trait `mfdk::__private::mfdk_describe::declare::Bounded`:
+             BTreeMap<String, V>
+             BTreeSet<String>
+             Option<T>
+             String
+             Vec<T>
+
+error[E0277]: `range` does not narrow a `bool`
+  --> tests/ui/state_bounds.rs:17:13
+   |
+17 |     pub on: bool,
+   |             ^^^^ the trait `mfdk::__private::mfdk_describe::declare::Ranged` is not implemented for `bool`
+   |
+   = note: `range` narrows an integer type, through an Option
+   = help: the following other types implement trait `mfdk::__private::mfdk_describe::declare::Ranged`:
+             Option<T>
+             i16
+             i32
+             i64
+             i8
+             u16
+             u32
+             u64
+             u8
