@@ -15,13 +15,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::join::{CoreHead, CoreRefused, CoreRequest};
 use crate::{Error, NodeId, TypeConfig};
 
-/// The largest frame either side writes or reads. A snapshot travels in
-/// chunks of [`SNAPSHOT_CHUNK`] bytes, well below it.
+/// The largest frame either side writes or reads. A snapshot or a core
+/// travels in chunks of [`SNAPSHOT_CHUNK`] bytes, well below it.
 pub const MAX_FRAME: usize = 4 << 20;
 
-/// The snapshot chunk size on the transfer channel.
+/// The snapshot and core chunk size on the transfer channel.
 pub const SNAPSHOT_CHUNK: usize = 1 << 20;
 
 /// The wire versions this build speaks. A build speaks its own version and
@@ -68,20 +69,25 @@ pub fn negotiate(ours: Wire, theirs: Wire) -> Result<u16, Error> {
 }
 
 /// A call on the control channel (`Vote`, `Append`) or the transfer channel
-/// (`Snapshot`).
+/// (`Snapshot`, `Core`).
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Call {
     Vote(VoteRequest<NodeId>),
     Append(AppendEntriesRequest<TypeConfig>),
     Snapshot(InstallSnapshotRequest<TypeConfig>),
+    Core(CoreRequest),
 }
 
-/// The answer to a [`Call`] of the same kind.
+/// The answer to a [`Call`] of the same kind. A `Core` call takes several:
+/// `Core`, then, unless refused, `CoreChunk`s of at most
+/// [`SNAPSHOT_CHUNK`] bytes that hold the core's bytes in order.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Answer {
     Vote(Result<VoteResponse<NodeId>, RaftError<NodeId>>),
     Append(Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>),
     Snapshot(Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>),
+    Core(Result<CoreHead, CoreRefused>),
+    CoreChunk(Vec<u8>),
 }
 
 /// A [`Call`] with the id its [`Response`] carries back.

@@ -13,11 +13,12 @@ use std::time::Duration;
 
 use mfdk_replica::contact::{Contact, Held, PERIOD, Timing};
 use mfdk_replica::exchange::Exchange;
-use mfdk_replica::net::{Endpoint, Network, Refusal, serve};
+use mfdk_replica::join::{CORE_MAX, Core, CoreRefused, CoreRequest, Failed};
+use mfdk_replica::net::{CoreCall, Endpoint, Network, Refusal, serve};
 use mfdk_replica::report::Role;
 use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
-use mfdk_replica::wire::{Hello, WIRE, Wire};
+use mfdk_replica::wire::{Hello, MAX_FRAME, WIRE, Wire};
 use mfdk_replica::{Error, NodeId, Raft};
 use openraft::error::RPCError;
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -358,6 +359,57 @@ fn stranger() -> Endpoint {
         digests: vec![],
     };
     Endpoint::new(hello, false).0
+}
+
+// A joiner takes a donor's core on the transfer channel, in chunks, so a
+// core of more than one frame arrives whole: one 1080-line v210 frame,
+// 5120 x 1080 bytes. A voter that donates nothing refuses, and a core
+// past CORE_MAX is refused for good, without a byte of it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joiner_takes_a_donors_core_over_mutual_tls() {
+    let ca = Ca::new();
+    let dir = TempDir::new().unwrap();
+    let donor = one(&ca, &dir).await;
+    let hello = Hello {
+        node: 2,
+        wire: WIRE,
+        digests: vec![],
+    };
+    let joiner = Network::new(ca.tls().1, Endpoint::new(hello, true).0);
+    let request = CoreRequest { horizon: 40 };
+    let none = joiner.core(1, &donor.addr, request).await.unwrap();
+    assert_eq!(none, Err(CoreRefused::NotBuilt));
+    let (cores, mut calls) = mpsc::channel(1);
+    donor.endpoint.donate(cores);
+    let frame: Vec<u8> = (0..5120 * 1080).map(|i| (i % 251) as u8).collect();
+    assert!(frame.len() > MAX_FRAME);
+    // Ticks of 20 start at 20 x k; the donor copies after the first tick
+    // whose successor starts at or after the horizon. The over-bound core
+    // is zeroed and never touched, so no page of it is written.
+    let sent = frame.clone();
+    let copier = tokio::spawn(async move {
+        for bytes in [sent, vec![0; CORE_MAX + 1]] {
+            let CoreCall { request, answer } = calls.recv().await.unwrap();
+            let next = (20..).step_by(20).find(|&n| request.admits(n)).unwrap();
+            let core = Core {
+                k0: next / 20 - 1,
+                next,
+                compute_version: 1,
+                bytes,
+            };
+            answer.send(Ok(core)).unwrap();
+        }
+    });
+    let core = joiner.core(1, &donor.addr, request).await.unwrap().unwrap();
+    assert_eq!((core.k0, core.next), (1, 40));
+    assert!(core.bytes == frame, "the core arrives whole and in order");
+    assert!(core.check(1).is_ok());
+    let large = joiner.core(1, &donor.addr, request).await.unwrap();
+    let bytes = CORE_MAX as u64 + 1;
+    assert_eq!(large, Err(CoreRefused::TooLarge { bytes }));
+    assert!(!Failed::from(large.unwrap_err()).retries());
+    copier.await.unwrap();
+    donor.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
