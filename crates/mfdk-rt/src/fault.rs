@@ -25,11 +25,13 @@
 //!          outside a call -> a fault of no call
 //!          a stack overflow also writes one line to stderr
 //!          then the process dies of the signal with its default action
-//! a signal, on any other thread: the record is left as it was
+//! a signal, on any other thread: the record is left as it was, and the
+//!          action the signal had before install takes it
 //! ```
 //!
 //! The write is one `pwritev` and one `ftruncate`, with no lock and no
-//! allocation, so the handler can make it. [`Recorded::halts`] gives the
+//! allocation, so the handler can make it; a call's write waits only for
+//! a write of no call under way. [`Recorded::halts`] gives the
 //! tick a replica restarting with the record halts at, so a fault that
 //! repeats on the same state does not crash-loop the replica.
 //!
@@ -48,14 +50,17 @@
 //! 1064 8         FNV-1a 64 over bytes 0 to 1064
 //! ```
 //!
-//! A fault of no call holds zeros in bytes 9 to 1062. A record that is
-//! empty, cut short or fails its checksum reads as none.
+//! A fault of no call holds zeros in bytes 9 to 1062, and is not written
+//! over a call's fault the record holds. A record that is empty, cut
+//! short or fails its checksum reads as none.
 
 use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
+use std::hint;
 use std::io;
 use std::marker::PhantomData;
 use std::mem;
+use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -200,6 +205,14 @@ impl Slot {
 pub struct Record {
     file: File,
     slots: [Slot; SLOTS],
+    /// The file holds a call's fault: one an earlier run left, or one this
+    /// run wrote, until [`Record::clear`].
+    holds_call: AtomicBool,
+    /// Writes of a call's fault under way.
+    calls: AtomicUsize,
+    /// Writes of a fault of no call, and clears, under way. A call's write
+    /// waits for them, so it lands after them.
+    others: AtomicUsize,
 }
 
 // SAFETY: a slot's buffer is written only through the `Armed` of the
@@ -211,7 +224,8 @@ unsafe impl Sync for Record {}
 impl Record {
     /// Opens the record at `path`, creating it empty, and reads the fault
     /// an earlier run recorded there. The record is kept until a fault
-    /// overwrites it or [`Record::clear`] empties it.
+    /// overwrites it, which a fault of no call does only while it holds no
+    /// call's fault, or [`Record::clear`] empties it.
     pub fn open(path: &Path) -> io::Result<(Record, Option<Recorded>)> {
         let file = OpenOptions::new()
             .read(true)
@@ -234,6 +248,9 @@ impl Record {
         };
         let record = Record {
             file,
+            holds_call: AtomicBool::new(fault.as_ref().is_some_and(|f| f.call.is_some())),
+            calls: AtomicUsize::new(0),
+            others: AtomicUsize::new(0),
             slots: [const {
                 Slot {
                     tid: AtomicI32::new(0),
@@ -293,14 +310,62 @@ impl Record {
         })
     }
 
-    /// Empties the record, so a later restart starts as usual.
+    /// Empties the record, so a later restart starts as usual. A call's
+    /// fault written while it runs lands before it or after it, whole.
+    ///
+    /// Not inside a call entered on the calling thread: a fault in that
+    /// call would wait for the clear it interrupted.
     pub fn clear(&self) -> io::Result<()> {
-        self.file.set_len(0)
+        loop {
+            while self.calls.load(Ordering::SeqCst) != 0 {
+                hint::spin_loop();
+            }
+            self.others.fetch_add(1, Ordering::SeqCst);
+            if self.calls.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            self.others.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.holds_call.store(false, Ordering::SeqCst);
+        let cleared = self.file.set_len(0);
+        self.others.fetch_sub(1, Ordering::SeqCst);
+        cleared
     }
 
     /// Writes a fault with `body` as its call, or [`NO_CALL`], to the
-    /// record. Async-signal-safe: one `pwritev` and one `ftruncate`.
+    /// record. Async-signal-safe: one `pwritev` and one `ftruncate`, and no
+    /// lock; a call's write waits only for writes of no call and clears
+    /// under way.
+    ///
+    /// A fault of no call leaves a call's fault in place, one the file
+    /// holds or one being written: a replica halted at a call's tick that
+    /// then faults in the runtime's own code still halts there on restart,
+    /// rather than running the tick again.
     fn write(&self, body: &[u8; BODY], cause: Cause) -> io::Result<()> {
+        if body[8] != 0 {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            while self.others.load(Ordering::SeqCst) != 0 {
+                hint::spin_loop();
+            }
+            let written = self.put(body, cause);
+            if written.is_ok() {
+                self.holds_call.store(true, Ordering::SeqCst);
+            }
+            self.calls.fetch_sub(1, Ordering::SeqCst);
+            return written;
+        }
+        self.others.fetch_add(1, Ordering::SeqCst);
+        // `calls` first: a call's write that ends between the two loads
+        // has set `holds_call` by then, and one that starts after the
+        // first waits for this write.
+        let kept = self.calls.load(Ordering::SeqCst) != 0 || self.holds_call.load(Ordering::SeqCst);
+        let written = if kept { Ok(()) } else { self.put(body, cause) };
+        self.others.fetch_sub(1, Ordering::SeqCst);
+        written
+    }
+
+    /// Writes one record. Async-signal-safe.
+    fn put(&self, body: &[u8; BODY], cause: Cause) -> io::Result<()> {
         let (signal, code) = match cause {
             Cause::Panic => (0, 1),
             Cause::Signal(signal) => (signal, 2),
@@ -605,6 +670,91 @@ fn decode(buf: &[u8]) -> Option<Recorded> {
 /// The record the signal handler writes to.
 static INSTALLED: AtomicPtr<Record> = AtomicPtr::new(ptr::null_mut());
 
+/// The actions each of [`SIGNALS`] has had for a thread that holds no
+/// slot: the one before [`install`], then each a handler set in its own
+/// place. The one set last counts. An action set again takes the entry
+/// that holds it, so a handler under SA_RESETHAND that sets itself again
+/// each time uses two, its own and the default action; an action new past
+/// [`ACTIONS`] entries is dropped.
+/// An entry is written once, before it is published, so the handler reads
+/// one without a lock.
+struct Before {
+    actions: [[UnsafeCell<libc::sigaction>; ACTIONS]; SIGNALS.len()],
+    /// The entries written whole.
+    written: [[AtomicBool; ACTIONS]; SIGNALS.len()],
+    /// The next entry to write.
+    taken: [AtomicUsize; SIGNALS.len()],
+    /// One past the entry that counts; 0 while none does.
+    latest: [AtomicUsize; SIGNALS.len()],
+    /// The action before install had SA_RESTART, which the handler takes
+    /// on, so a call it interrupts restarts as it would have.
+    restart: [AtomicBool; SIGNALS.len()],
+}
+
+/// The actions [`Before`] keeps per signal.
+const ACTIONS: usize = 4;
+
+// SAFETY: an entry is written only by the `set` that took it, before
+// `written` and `latest` publish it, and read only once published.
+unsafe impl Sync for Before {}
+
+static BEFORE: Before = Before {
+    // SAFETY: a zeroed sigaction is valid.
+    actions: [const { [const { UnsafeCell::new(unsafe { mem::zeroed() }) }; ACTIONS] };
+        SIGNALS.len()],
+    written: [const { [const { AtomicBool::new(false) }; ACTIONS] }; SIGNALS.len()],
+    taken: [const { AtomicUsize::new(0) }; SIGNALS.len()],
+    latest: [const { AtomicUsize::new(0) }; SIGNALS.len()],
+    restart: [const { AtomicBool::new(false) }; SIGNALS.len()],
+};
+
+impl Before {
+    /// The action of `SIGNALS[i]` that counts. Async-signal-safe.
+    fn get(&self, i: usize) -> Option<libc::sigaction> {
+        let latest = self.latest[i].load(Ordering::Acquire);
+        // SAFETY: `latest` names an entry written whole and never again.
+        latest
+            .checked_sub(1)
+            .map(|at| unsafe { *self.actions[i][at].get() })
+    }
+
+    /// Makes `to` the action of `SIGNALS[i]` that counts, in the entry
+    /// that holds it or a new one, unless [`ACTIONS`] are taken.
+    /// Async-signal-safe.
+    fn set(&self, i: usize, to: libc::sigaction) {
+        let held = (0..ACTIONS).find(|&at| {
+            // SAFETY: an entry marked written is written whole and never
+            // again.
+            self.written[i][at].load(Ordering::Acquire)
+                && same(unsafe { &*self.actions[i][at].get() }, &to)
+        });
+        let at = match held {
+            Some(at) => at,
+            None => {
+                let at = self.taken[i].fetch_add(1, Ordering::Relaxed);
+                if at >= ACTIONS {
+                    return;
+                }
+                // SAFETY: `at` is this call's alone, and unpublished.
+                unsafe { *self.actions[i][at].get() = to };
+                self.written[i][at].store(true, Ordering::Release);
+                at
+            }
+        };
+        self.latest[i].store(at + 1, Ordering::Release);
+    }
+}
+
+/// Whether `a` and `b` call the same handler with the same flags and mask.
+/// The mask counts for the kernel's 64 signals only: glibc fills the rest
+/// of a mask it reads back from memory it never set.
+fn same(a: &libc::sigaction, b: &libc::sigaction) -> bool {
+    // SAFETY: sigismember only reads the mask, and 1 to 64 are signals.
+    let has = |action: &libc::sigaction, sig| unsafe { libc::sigismember(&action.sa_mask, sig) };
+    (a.sa_sigaction, a.sa_flags) == (b.sa_sigaction, b.sa_flags)
+        && (1..=64).all(|sig| has(a, sig) == has(b, sig))
+}
+
 /// The signals a fault in the function's code raises on its thread.
 pub const SIGNALS: [libc::c_int; 5] = [
     libc::SIGSEGV,
@@ -614,80 +764,264 @@ pub const SIGNALS: [libc::c_int; 5] = [
     libc::SIGABRT,
 ];
 
+/// SIGABRT's place in [`SIGNALS`].
+const ABORT: usize = 4;
+
 /// Sets the handler of [`SIGNALS`]. On a thread holding a slot it writes
 /// the entered call's fault, or a fault of no call outside one, and a
-/// line to stderr for a stack overflow; on any other thread it writes
-/// nothing. The process then dies of the signal with its default action.
+/// line to stderr for a stack overflow; the process then dies of the
+/// signal with its default action.
+///
+/// On any other thread it writes nothing and passes the signal to the
+/// action it had before, such as the handler std sets in a Rust `main` to
+/// name a thread whose stack overflowed. A handler is called in its form,
+/// with its mask, SA_NODEFER and SA_RESETHAND, on the stack this one runs
+/// on; SA_RESTART is the one the action had at install. A signal ignored
+/// before is ignored, unless the kernel raised it for a fault, which
+/// kills; the default action kills. If the handler returns, this one is
+/// set again for the signal, so the record stays armed, and an action the
+/// handler set in its own place, as std's sets the default one, is what
+/// such a thread gets from then on. While it runs, SIGABRT has its action
+/// from before install, on every thread. A handler set after install
+/// stays: SIGABRT's, and one that takes the signal on to this one.
+///
 /// The handler runs on the thread's alternate signal stack, which
-/// [`Record::arm`] makes sure the thread has.
+/// [`Record::arm`] sizes for it on a thread holding a slot. A thread
+/// without one keeps the stack it has: std's is the larger of `SIGSTKSZ`
+/// and `AT_MINSIGSTKSZ`.
 pub fn install(record: &'static Record) -> io::Result<()> {
     INSTALLED.store(ptr::from_ref(record).cast_mut(), Ordering::Release);
-    for sig in SIGNALS {
-        // SAFETY: a zeroed sigaction is valid, and every field the call
-        // reads is set below.
-        let mut action: libc::sigaction = unsafe { mem::zeroed() };
-        action.sa_sigaction = on_fault
-            as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
-            as libc::sighandler_t;
-        // No SA_RESETHAND: a second thread faulting while the first one
-        // writes runs the handler too.
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        // SAFETY: `action` is valid, and its mask is set before it is used.
-        let set = unsafe {
-            libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(sig, &action, ptr::null_mut())
-        };
-        if set != 0 {
+    for (i, sig) in SIGNALS.into_iter().enumerate() {
+        // SAFETY: a zeroed sigaction is valid for the kernel to write.
+        let mut before: libc::sigaction = unsafe { mem::zeroed() };
+        // SAFETY: sigaction only writes the current action to `before`.
+        if unsafe { libc::sigaction(sig, ptr::null(), &mut before) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // A second install finds its own handler, which it leaves.
+        if before.sa_sigaction == ours(i).sa_sigaction {
+            continue;
+        }
+        let restart = before.sa_flags & libc::SA_RESTART != 0;
+        BEFORE.restart[i].store(restart, Ordering::Release);
+        BEFORE.set(i, before);
+        // SAFETY: the action is valid.
+        if unsafe { libc::sigaction(sig, &ours(i), ptr::null_mut()) } != 0 {
             return Err(io::Error::last_os_error());
         }
     }
     Ok(())
 }
 
-extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+/// The action [`install`] sets for `SIGNALS[i]`.
+fn ours(i: usize) -> libc::sigaction {
+    // SAFETY: a zeroed sigaction is valid, and its mask is emptied below.
+    let mut action: libc::sigaction = unsafe { mem::zeroed() };
+    action.sa_sigaction = on_fault
+        as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
+        as libc::sighandler_t;
+    // No SA_RESETHAND: a second thread faulting while the first one
+    // writes runs the handler too.
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    if BEFORE.restart[i].load(Ordering::Acquire) {
+        action.sa_flags |= libc::SA_RESTART;
+    }
+    // SAFETY: sigemptyset writes only the mask.
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    action
+}
+
+fn default_action() -> libc::sigaction {
+    // SAFETY: a zeroed sigaction is valid, and is SIG_DFL with no flags.
+    unsafe { mem::zeroed() }
+}
+
+/// Passes a signal on a thread that holds no slot to the action
+/// `SIGNALS[i]` has for such a thread, as the kernel would have. Returns
+/// false for the default action, which the caller takes.
+///
+/// The handler runs on the alternate stack below this frame and
+/// `on_fault`'s, so the two keep only what the call needs: `prepare` and
+/// `set_again` hold the actions, in frames gone while it runs.
+fn pass_on(i: usize, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) -> bool {
+    let pass = match prepare(i, info) {
+        ControlFlow::Continue(pass) => pass,
+        ControlFlow::Break(passed) => return passed,
+    };
+    let sig = SIGNALS[i];
+    // SAFETY: the handler is of the form its flags name, and gets what the
+    // kernel would have passed it.
+    unsafe {
+        if pass.siginfo {
+            let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                mem::transmute(pass.handler);
+            handler(sig, info, ctx);
+        } else {
+            let handler: extern "C" fn(libc::c_int) = mem::transmute(pass.handler);
+            handler(sig);
+        }
+    }
+    if pass.again {
+        set_again(i, |left| left.sa_sigaction != ours(i).sa_sigaction);
+    }
+    // Passes on two threads can both find this handler SIGABRT's action,
+    // and the first to end sets it back: kept as the earlier action, it
+    // would call itself until the stack overflowed.
+    if let Some(abort) = pass.abort {
+        set_again(ABORT, |left| {
+            left.sa_sigaction != ours(ABORT).sa_sigaction
+                && (left.sa_sigaction, left.sa_flags) != abort
+        });
+    }
+    true
+}
+
+/// The handler `pass_on` calls; whether this handler was the signal's
+/// action as it arrived, so it is set again; and SIGABRT's action while
+/// the handler runs, if this handler was SIGABRT's and gave way to it.
+struct Pass {
+    handler: libc::sighandler_t,
+    siginfo: bool,
+    again: bool,
+    abort: Option<(libc::sighandler_t, libc::c_int)>,
+}
+
+/// Whether this handler is the action of `SIGNALS[i]`. Async-signal-safe.
+fn is_ours(i: usize) -> bool {
+    // SAFETY: a zeroed sigaction is valid for the kernel to write.
+    let mut now: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: sigaction only writes the current action to `now`.
+    unsafe { libc::sigaction(SIGNALS[i], ptr::null(), &mut now) };
+    now.sa_sigaction == ours(i).sa_sigaction
+}
+
+/// Readies the call of the handler `SIGNALS[i]` has for a thread without a
+/// slot: SIGABRT's action and the mask as the kernel would have set them.
+/// Breaks with what `pass_on` returns for any other action: false for the
+/// default one, and for an ignored signal the kernel raised for a fault,
+/// which kills even so.
+///
+/// Where a handler set after install is the action, of the signal or of
+/// SIGABRT, it stays: one that took the signal on to this handler, kept as
+/// the earlier action, would call itself until the stack overflowed.
+#[inline(never)]
+fn prepare(i: usize, info: *mut libc::siginfo_t) -> ControlFlow<bool, Pass> {
+    let sig = SIGNALS[i];
+    let Some(action) = BEFORE.get(i) else {
+        return ControlFlow::Break(false);
+    };
+    match action.sa_sigaction {
+        libc::SIG_DFL => return ControlFlow::Break(false),
+        // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
+        libc::SIG_IGN => return ControlFlow::Break(unsafe { (*info).si_code } <= 0),
+        _ => {}
+    }
+    if action.sa_flags & libc::SA_RESETHAND != 0 {
+        BEFORE.set(i, default_action());
+    }
+    // A handler such as std's ends the process with abort(). Its SIGABRT
+    // would put a second signal frame on this alternate stack if this
+    // handler took it. std's stack does not hold two with AVX-512 state
+    // besides the handlers, and the kernel then kills with SIGSEGV.
+    let abort =
+        (i != ABORT && is_ours(ABORT)).then(|| BEFORE.get(ABORT).unwrap_or_else(default_action));
+    // SAFETY: zeroed sigset_t are valid; each call writes only what it is
+    // passed. The mask stays until the handler returns: the kernel sets
+    // the interrupted one again as this handler returns.
+    unsafe {
+        if let Some(abort) = &abort {
+            libc::sigaction(libc::SIGABRT, abort, ptr::null_mut());
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &action.sa_mask, ptr::null_mut());
+        if action.sa_flags & libc::SA_NODEFER != 0 && libc::sigismember(&action.sa_mask, sig) == 0 {
+            let mut this: libc::sigset_t = mem::zeroed();
+            libc::sigemptyset(&mut this);
+            libc::sigaddset(&mut this, sig);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &this, ptr::null_mut());
+        }
+    }
+    ControlFlow::Continue(Pass {
+        handler: action.sa_sigaction,
+        siginfo: action.sa_flags & libc::SA_SIGINFO != 0,
+        again: is_ours(i),
+        abort: abort.map(|abort| (abort.sa_sigaction, abort.sa_flags)),
+    })
+}
+
+/// Sets this handler for `SIGNALS[i]` again, and keeps the action it
+/// replaces for threads without a slot where `moved` says a handler set
+/// it.
+#[inline(never)]
+fn set_again(i: usize, moved: impl FnOnce(&libc::sigaction) -> bool) {
+    // SAFETY: a zeroed sigaction is valid for the kernel to write.
+    let mut left: libc::sigaction = unsafe { mem::zeroed() };
+    // SAFETY: the action is valid; sigaction is async-signal-safe.
+    unsafe { libc::sigaction(SIGNALS[i], &ours(i), &mut left) };
+    if moved(&left) {
+        BEFORE.set(i, left);
+    }
+}
+
+/// Writes the fault a signal on a thread holding `slot` raised, and a line
+/// to stderr for a stack overflow.
+#[inline(never)]
+fn record_fault(record: &Record, slot: &Slot, sig: libc::c_int, info: *mut libc::siginfo_t) {
+    // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
+    let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr().addr()) };
+    let [start, end] = slot.guard.each_ref().map(|at| at.load(Ordering::Relaxed));
+    // A positive code: the kernel raised the signal for an access
+    // at `addr`. A process can queue such a code only to itself.
+    let overflow = sig == libc::SIGSEGV && code > 0 && (start..end).contains(&addr);
+    let cause = if overflow {
+        Cause::StackOverflow
+    } else {
+        Cause::Signal(sig)
+    };
+    let body = slot.entered().unwrap_or(&NO_CALL);
+    let _ = record.write(body, cause);
+    if overflow {
+        let line: &[u8] = match body[8] {
+            1 => b"mfdk: stack overflow in reduce\n",
+            2 => b"mfdk: stack overflow in derive\n",
+            3 => b"mfdk: stack overflow in process\n",
+            _ => b"mfdk: stack overflow outside the function's code\n",
+        };
+        // SAFETY: write is async-signal-safe, and `line` is valid
+        // for its length.
+        unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
+    }
+}
+
+extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     let record = INSTALLED.load(Ordering::Acquire);
     // SAFETY: `install` stored a `&'static Record`.
-    if let Some(record) = unsafe { record.as_ref() } {
-        let tid = gettid();
-        if let Some(slot) = record
+    let record = unsafe { record.as_ref() };
+    let tid = gettid();
+    let held = record.and_then(|record| {
+        let slot = record
             .slots
             .iter()
-            .find(|s| s.tid.load(Ordering::Acquire) == tid)
-        {
-            // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
-            let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr().addr()) };
-            let [start, end] = slot.guard.each_ref().map(|at| at.load(Ordering::Relaxed));
-            // A positive code: the kernel raised the signal for an access
-            // at `addr`, not a process with kill or raise.
-            let overflow = sig == libc::SIGSEGV && code > 0 && (start..end).contains(&addr);
-            let cause = if overflow {
-                Cause::StackOverflow
-            } else {
-                Cause::Signal(sig)
-            };
-            let body = slot.entered().unwrap_or(&NO_CALL);
-            let _ = record.write(body, cause);
-            if overflow {
-                let line: &[u8] = match body[8] {
-                    1 => b"mfdk: stack overflow in reduce\n",
-                    2 => b"mfdk: stack overflow in derive\n",
-                    3 => b"mfdk: stack overflow in process\n",
-                    _ => b"mfdk: stack overflow outside the function's code\n",
-                };
-                // SAFETY: write is async-signal-safe, and `line` is valid
-                // for its length.
-                unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
+            .find(|s| s.tid.load(Ordering::Acquire) == tid);
+        slot.map(|slot| (record, slot))
+    });
+    match held {
+        // The action the signal had decides, as it would have without
+        // this handler: std's names a thread whose stack overflowed.
+        None => {
+            if let Some(i) = SIGNALS.iter().position(|s| *s == sig)
+                && pass_on(i, info, ctx)
+            {
+                return;
             }
         }
+        Some((record, slot)) => record_fault(record, slot, sig, info),
     }
     // The default action, then the signal again: it stays blocked while
     // the handler runs, and arrives as the handler returns.
-    // SAFETY: a zeroed sigaction with SIG_DFL is valid; sigaction and
-    // raise are async-signal-safe.
+    // SAFETY: the action is valid; sigaction and raise are
+    // async-signal-safe.
     unsafe {
-        let mut default: libc::sigaction = mem::zeroed();
-        default.sa_sigaction = libc::SIG_DFL;
-        libc::sigaction(sig, &default, ptr::null_mut());
+        libc::sigaction(sig, &default_action(), ptr::null_mut());
         libc::raise(sig);
     }
 }
@@ -754,6 +1088,57 @@ mod tests {
         assert_eq!(reopen(&path), None);
     }
 
+    // A replica halted at a call's tick that then faults in the runtime's
+    // own code must still halt there on restart, not run the tick again.
+    #[test]
+    fn a_fault_of_no_call_keeps_a_calls_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fault");
+        let abort = Cause::Signal(libc::SIGABRT);
+        let (record, _) = Record::open(&path).unwrap();
+        record.write(&NO_CALL, abort).unwrap();
+        assert_eq!(reopen(&path).unwrap().call, None, "an empty record");
+        let mut armed = record.arm().unwrap();
+        armed.enter(Stage::Process, 9, None, &[]).write().unwrap();
+        record.write(&NO_CALL, abort).unwrap();
+        assert_eq!(reopen(&path).unwrap().cause, Cause::Panic, "this run's");
+        drop(armed);
+
+        let (restarted, _) = Record::open(&path).unwrap();
+        restarted.write(&NO_CALL, abort).unwrap();
+        assert_eq!(reopen(&path).unwrap().cause, Cause::Panic, "a run before");
+        restarted.clear().unwrap();
+        restarted.write(&NO_CALL, abort).unwrap();
+        assert_eq!(reopen(&path).unwrap().call, None, "cleared");
+    }
+
+    // Two slot threads faulting at once, one in a call and one outside:
+    // the record keeps the call's fault whichever write starts first.
+    #[test]
+    fn a_fault_of_no_call_racing_a_calls_fault_keeps_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fault");
+        let (record, _) = Record::open(&path).unwrap();
+        for round in 0..200 {
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut armed = record.arm().unwrap();
+                    let call = armed.enter(Stage::Process, round, None, &[]);
+                    start.wait();
+                    call.write().unwrap();
+                });
+                start.wait();
+                record
+                    .write(&NO_CALL, Cause::Signal(libc::SIGABRT))
+                    .unwrap();
+            });
+            let fault = reopen(&path).unwrap();
+            assert_eq!(fault.cause, Cause::Panic, "round {round}");
+            record.clear().unwrap();
+        }
+    }
+
     #[test]
     fn a_tick_of_more_commands_names_the_first_and_counts_all() {
         let dir = tempfile::tempdir().unwrap();
@@ -815,6 +1200,55 @@ mod tests {
         let mut armed = record.arm().unwrap();
         armed.enter(Stage::Process, 2, None, &[]).write().unwrap();
         assert!(reopen(&path).is_some());
+    }
+
+    /// Fills the stack below the caller's frame with `fill`.
+    #[inline(never)]
+    fn dirty(fill: u8) {
+        hint::black_box([fill; 4096]);
+    }
+
+    /// The action of `sig`, read back from below a stack holding `fill`.
+    #[inline(never)]
+    fn read_back(sig: libc::c_int, fill: u8) -> libc::sigaction {
+        dirty(fill);
+        // SAFETY: a zeroed sigaction is valid for the kernel to write.
+        let mut now: libc::sigaction = unsafe { mem::zeroed() };
+        // SAFETY: sigaction only writes the current action to `now`.
+        assert_eq!(unsafe { libc::sigaction(sig, ptr::null(), &mut now) }, 0);
+        now
+    }
+
+    // install keeps an action it reads back, and the handler reads back an
+    // action set again on another stack. glibc fills a read-back's mask
+    // past the kernel's signals from whatever that stack held, so with the
+    // whole mask compared the same action could take a new entry each time.
+    #[test]
+    fn an_action_read_back_twice_is_the_same() {
+        // SAFETY: a zeroed sigaction is valid; the set calls write only
+        // the mask; the action ignores a signal nothing sends.
+        let before = unsafe {
+            let mut set: libc::sigaction = mem::zeroed();
+            set.sa_sigaction = libc::SIG_IGN;
+            set.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut set.sa_mask);
+            libc::sigaddset(&mut set.sa_mask, libc::SIGUSR1);
+            let mut before: libc::sigaction = mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &set, &mut before), 0);
+            before
+        };
+        let first = read_back(libc::SIGUSR2, 0x00);
+        let again = read_back(libc::SIGUSR2, 0xff);
+        assert!(same(&first, &again));
+        let mut other = again;
+        // SAFETY: sigaddset writes only the mask.
+        unsafe { libc::sigaddset(&mut other.sa_mask, libc::SIGUSR2) };
+        assert!(!same(&first, &other));
+        // SAFETY: `before` was read back from the kernel.
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR2, &before, ptr::null_mut()) },
+            0
+        );
     }
 
     #[test]
