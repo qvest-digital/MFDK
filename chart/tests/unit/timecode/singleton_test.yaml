@@ -30,3 +30,13 @@ tests:
     asserts:
       - equal: {path: spec.replicas, value: 0}
       - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "1"}
+  - it: renders the singleton whatever the witness key holds
+    set: {redundancy: {enabled: false, witness: true}}
+    asserts:
+      - hasDocuments: {count: 9}
+      - equal: {path: spec.replicas, value: 1}
+        documentSelector: *engine
+      - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/mode"]', value: "1"}
+        documentSelector: *engine
+      - notExists: {path: spec.template.spec.affinity}
+        documentSelector: *engine

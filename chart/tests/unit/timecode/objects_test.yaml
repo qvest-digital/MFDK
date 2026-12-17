@@ -61,6 +61,16 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].resources
           value: {requests: {cpu: "1", memory: 291Mi}, limits: {memory: 291Mi}}
+  - it: selects the engines with the client Service and offers api and ops
+    documentSelector: {path: 'metadata.labels["mfdk.qvest-digital.com/service"]', value: client}
+    asserts:
+      - equal: {path: metadata.name, value: r}
+      - equal:
+          path: spec.selector
+          value: {app.kubernetes.io/name: tcgen, app.kubernetes.io/instance: r, mfdk.qvest-digital.com/role: engine}
+      - equal:
+          path: spec.ports
+          value: [{name: api, port: 8080, targetPort: api}, {name: ops, port: 9090, targetPort: ops}]
   - it: routes the client Service's api port under the release's host
     documentSelector: {path: kind, value: HTTPRoute}
     asserts:

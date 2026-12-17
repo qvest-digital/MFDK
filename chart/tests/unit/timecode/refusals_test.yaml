@@ -72,3 +72,12 @@ tests:
     set: {mxl: {csi: {enabled: false}}}
     asserts:
       - failedTemplate: {errorMessage: "mfdk: the MXL domain needs mxl.csi.enabled or an mxl.volume"}
+  - it: refuses a route without a host or a cluster domain
+    set: {ingress: {clusterDomain: ""}}
+    asserts:
+      - failedTemplate:
+          errorMessage: "mfdk: the HTTPRoute needs ingress.hostname or ingress.clusterDomain"
+  - it: takes the route host without a cluster domain
+    set: {ingress: {clusterDomain: "", hostname: tc.example.org}}
+    asserts:
+      - notFailedTemplate: {}
