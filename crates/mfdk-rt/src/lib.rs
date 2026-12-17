@@ -3,6 +3,7 @@
 //! - [`schedule`]: when each tick runs, commits and is withheld, and the
 //!   write lateness an output publishes.
 //! - [`params`]: the params from the reducer to the RT thread.
+//! - [`accept`]: what a replica makes of an input's committed flow.
 //! - [`token`]: which thread writes an output's grain for a tick.
 //! - [`ring`]: the wait-free rings between control and RT threads.
 //! - [`host`]: the signal state a step runs on, and the tick threads'
@@ -30,6 +31,7 @@
     )
 )]
 
+pub mod accept;
 pub mod clock;
 pub mod fault;
 pub mod fpenv;

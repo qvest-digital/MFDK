@@ -9,20 +9,22 @@
 )]
 
 use std::ffi::CString;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, ptr, thread};
 
-use mfdk_describe::describe::Fill;
 use mfdk_describe::describe::{Audio, In, Out, Video};
+use mfdk_describe::describe::{Fill, Refuse};
 use mfdk_describe::tick::{InputState, Outcome, Read, Tick};
 use mfdk_mxl::domain::Domain;
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black, digest};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Failure;
 use mfdk_mxl::write::GrainWriter;
+use mfdk_rt::accept::{Refusal, judge};
 use mfdk_rt::clock::Clock;
 use mfdk_rt::lane::{
     Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
@@ -362,6 +364,7 @@ fn two_replicas_read_one_input_alike() {
                 from: first + at,
                 input: 0,
                 state,
+                flow: None,
             };
             assert!(feeder.change(change).is_ok());
         }
@@ -473,6 +476,306 @@ fn two_replicas_read_one_input_alike() {
     assert_eq!(fates, committed);
     let degraded: Vec<u64> = digests.iter().filter(|d| d.1).map(|d| d.0).collect();
     assert_eq!(degraded, [8], "only the failed read degrades: {digests:?}");
+}
+
+// Three replicas judge the flow the set committed for their input, whose
+// definition the entry carries, and `accept` refuses it from tick 3. One
+// replica reads that flow, one never opened any flow, and one reads a flow
+// of the same id with another geometry. From tick 3 all three read the
+// input Absent, its black fill rendered from the committed definition, not
+// from their own flow's, and handed over as content, not degraded, and
+// write the same grains. Before it, the replica without a flow has no
+// black to render, and its reads fail.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn replicas_refuse_one_flow_alike_and_read_it_absent() {
+    struct Commit;
+    impl Fence for Commit {
+        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+            Some(true)
+        }
+    }
+    let libmxl = libmxl();
+    let dirs = ["refuse-set", "refuse-none", "refuse-other"].map(|n| domain_dir(&libmxl, n));
+    let domains: Vec<Domain<'_>> = dirs
+        .iter()
+        .map(|d| Domain::open(&libmxl, &d.0).unwrap())
+        .collect();
+    let math = Mxl::new(&libmxl);
+    let replicated =
+        || Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = replicated().first_tick(start, 20 * MS).unwrap();
+    let other = video(INPUT.into(), 48, 4);
+    let mut writers = vec![];
+    for (domain, def, byte) in [
+        (&domains[0], video(INPUT.into(), 64, 4), None),
+        (&domains[2], other, Some(0x77)),
+    ] {
+        let mut w = domain.grain_writer(&def).unwrap();
+        // The ring's readable history is nine grains: ticks 0 to 8.
+        for i in first..first + 9 {
+            let mut g = w.open(i).unwrap();
+            g.payload().fill(byte.unwrap_or(i as u8));
+            g.commit().unwrap();
+        }
+        writers.push(w);
+    }
+    let committed = domains[0].flow_def(INPUT).unwrap();
+    let refuse = |def: &mfdk_describe::describe::FlowDef| match def.0["frame_width"].as_u64() {
+        Some(64) => Err(Refuse::new("width_64")),
+        _ => Ok(()),
+    };
+    let mut runs = vec![];
+    for (slot, domain) in (0..).zip(&domains) {
+        let schedule = replicated();
+        let (mut feeder, taker) = params(&schedule, first, first, start);
+        let spec = input(Fill::Black);
+        let own = domain.flow_def(INPUT).ok();
+        let judged = judge(
+            &spec,
+            digest(&committed),
+            Some(&committed),
+            own.as_deref(),
+            &[],
+            refuse,
+        );
+        assert_eq!(
+            judged.refused.as_ref().map(Refusal::reason),
+            Some("width_64")
+        );
+        let change = Change {
+            from: first + 3,
+            input: 0,
+            state: InputState::Absent,
+            flow: Some(judged.flow),
+        };
+        assert!(feeder.change(change).is_ok());
+        feeder.cover(u64::MAX);
+        let out = OutputSpec {
+            def: video(member_flow_id(OUTPUT, slot), 64, 4),
+            ..output(Fill::None)
+        };
+        let fence: Box<dyn Fence + Send> = Box::new(Commit);
+        let (mut lane, mut reports, _opener) = Lane::new(
+            domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![spec],
+            vec![out],
+            Some(fence),
+        )
+        .unwrap();
+        let end = schedule.times(first + 10).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let mut seen = vec![];
+        assert!(mfdk_rt::fpenv::set());
+        let stopped = hard::run(
+            &mut lane,
+            |t, _| {
+                let tick = t.index() - first;
+                let (ins, mut outs) = t.split();
+                let state = ins.input_state(IN);
+                let read = match ins.get(IN) {
+                    Read::Ready(bytes) => (true, bytes.to_vec()),
+                    Read::Filled(bytes) => (false, bytes.to_vec()),
+                    Read::Missing => panic!("a black fill always has a view"),
+                };
+                let n = read.1.len();
+                outs.get_mut(OUT)[..n].copy_from_slice(&read.1);
+                if tick <= 8 {
+                    seen.push((tick, state, read));
+                }
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(stopped, Stop::Stopped);
+        let mut degraded = vec![];
+        while let Some(report) = reports.pop() {
+            if let Report::Tick { tick, fate, digest } = report
+                && tick <= first + 8
+            {
+                assert_eq!(fate, Fate::Committed, "tick {}", tick - first);
+                degraded.push((tick - first, digest != 0));
+            }
+        }
+        let r = domain
+            .reader(&member_flow_id(OUTPUT, slot), Format::Video, rate())
+            .unwrap();
+        let written: Vec<_> = (first + 3..first + 9)
+            .map(|i| r.grain(i).unwrap().payload.to_vec())
+            .collect();
+        runs.push((seen, degraded, written));
+    }
+    let black = black(&committed).unwrap();
+    assert_eq!(black.len(), 1024);
+    for (slot, (seen, degraded, written)) in runs.iter().enumerate() {
+        assert_eq!(seen.len(), 9, "replica {slot}");
+        for (tick, state, (ready, bytes)) in seen {
+            let want: (InputState, bool, Vec<u8>) = match (slot, *tick) {
+                (_, 3..) => (InputState::Absent, true, black.clone()),
+                (0, t) => (InputState::Live, true, vec![(first + t) as u8; 1024]),
+                (1, _) => (InputState::Live, false, vec![]),
+                _ => (InputState::Live, true, vec![0x77; 512]),
+            };
+            assert_eq!(
+                (*state, *ready, bytes),
+                (want.0, want.1, &want.2),
+                "{slot} {tick}"
+            );
+        }
+        let failed: Vec<u64> = degraded.iter().filter(|d| d.1).map(|d| d.0).collect();
+        let want: &[u64] = if slot == 1 { &[0, 1, 2] } else { &[] };
+        assert_eq!(failed, want, "replica {slot}");
+        assert!(written.iter().all(|w| *w == black), "replica {slot}");
+    }
+    drop(writers);
+}
+
+// The input's flow is created again after the set committed it. One
+// replica still holds its reader of the old flow, whose head no longer
+// moves; the other holds none, as its domain has no flow of the input,
+// the state a detach leaves too. Their reads
+// fail alike: each hands the committed flow's black as its fill, and
+// their failed digests are equal, so the fence can commit those ticks
+// through rather than every replica withholding them.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn replicas_on_the_old_reader_and_on_none_fail_alike() {
+    struct Commit;
+    impl Fence for Commit {
+        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+            Some(true)
+        }
+    }
+    let libmxl = libmxl();
+    let dirs = ["recreate-old", "recreate-none"].map(|n| domain_dir(&libmxl, n));
+    let domains: Vec<Domain<'_>> = dirs
+        .iter()
+        .map(|d| Domain::open(&libmxl, &d.0).unwrap())
+        .collect();
+    let math = Mxl::new(&libmxl);
+    let replicated =
+        || Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = replicated().first_tick(start, 20 * MS).unwrap();
+    let def = video(INPUT.into(), 64, 4);
+    let write = |w: &mut GrainWriter<'_, '_>, ticks: Range<u64>, byte: Option<u8>| {
+        for i in ticks {
+            let mut g = w.open(i).unwrap();
+            g.payload().fill(byte.unwrap_or(i as u8));
+            g.commit().unwrap();
+        }
+    };
+    let mut old = domains[0].grain_writer(&def).unwrap();
+    write(&mut old, first..first + 3, None);
+    let committed = domains[0].flow_def(INPUT).unwrap();
+    let mut old = Some(old);
+    let mut again = None;
+    let mut runs = vec![];
+    for (slot, domain) in (0..).zip(&domains) {
+        let schedule = replicated();
+        let (mut feeder, taker) = params(&schedule, first, first, start);
+        let spec = input(Fill::Black);
+        let own = domain.flow_def(INPUT).ok();
+        let judged = judge(
+            &spec,
+            digest(&committed),
+            Some(&committed),
+            own.as_deref(),
+            &[],
+            |_| Ok(()),
+        );
+        let change = Change {
+            from: first,
+            input: 0,
+            state: InputState::Live,
+            flow: Some(judged.flow),
+        };
+        assert!(feeder.change(change).is_ok());
+        feeder.cover(u64::MAX);
+        let out = OutputSpec {
+            def: video(member_flow_id(OUTPUT, slot), 64, 4),
+            ..output(Fill::None)
+        };
+        let fence: Box<dyn Fence + Send> = Box::new(Commit);
+        let (mut lane, mut reports, _opener) = Lane::new(
+            domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![spec],
+            vec![out],
+            Some(fence),
+        )
+        .unwrap();
+        if let Some(w) = old.take() {
+            // Created again under the lane's reader, which no opener swaps.
+            drop(w);
+            let _ = fs::remove_dir_all(domain.flow_path(INPUT));
+            let mut w = domain.grain_writer(&def).unwrap();
+            write(&mut w, first + 3..first + 9, Some(0x55));
+            again = Some(w);
+        }
+        let end = schedule.times(first + 10).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let mut seen = vec![];
+        assert!(mfdk_rt::fpenv::set());
+        let stopped = hard::run(
+            &mut lane,
+            |t, _| {
+                let tick = t.index() - first;
+                let (ins, mut outs) = t.split();
+                let read = match ins.get(IN) {
+                    Read::Ready(bytes) => (true, bytes.to_vec()),
+                    Read::Filled(bytes) => (false, bytes.to_vec()),
+                    Read::Missing => panic!("a black fill always has a view"),
+                };
+                outs.get_mut(OUT).copy_from_slice(&read.1);
+                if tick <= 8 {
+                    seen.push((tick, read));
+                }
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(stopped, Stop::Stopped);
+        let mut digests = vec![];
+        while let Some(report) = reports.pop() {
+            if let Report::Tick { tick, fate, digest } = report
+                && tick <= first + 8
+            {
+                assert_eq!(fate, Fate::Committed, "tick {}", tick - first);
+                digests.push(digest);
+            }
+        }
+        runs.push((seen, digests));
+    }
+    let black = black(&committed).unwrap();
+    for (slot, (seen, digests)) in runs.iter().enumerate() {
+        assert_eq!((seen.len(), digests.len()), (9, 9), "replica {slot}");
+        for (tick, read) in seen {
+            let want = match (slot, *tick) {
+                (0, t @ ..3) => (true, vec![(first + t) as u8; 1024]),
+                _ => (false, black.clone()),
+            };
+            assert_eq!(read, &want, "{slot} {tick}");
+        }
+    }
+    let (old_reader, none) = (&runs[0].1, &runs[1].1);
+    assert_ne!(none[0], 0);
+    assert!(none.iter().all(|d| *d == none[0]), "{none:?}");
+    assert_eq!(old_reader[..3], [0; 3]);
+    assert_eq!(old_reader[3..], none[3..]);
+    drop(again);
 }
 
 // A fill the lane cannot render, and a frame cap on an input whose flows
@@ -956,6 +1259,7 @@ fn a_pull_singleton_takes_input_states_and_writes_its_constant() {
         from: first + 2,
         input: 0,
         state: down,
+        flow: None,
     };
     assert!(feeder.change(change).is_ok());
     feeder.cover(u64::MAX);

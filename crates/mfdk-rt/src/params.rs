@@ -33,12 +33,28 @@ pub struct Slot<P> {
 }
 
 /// Input `input`'s committed state from tick `from` on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub from: u64,
     /// The input's position in the lane's inputs.
     pub input: usize,
     pub state: InputState,
+    /// The input's committed flow from `from` on, as this replica judged
+    /// it ([`crate::accept::judge`]); `None` keeps the one before.
+    pub flow: Option<Flow>,
+}
+
+/// The flow the set committed for an input, as this replica holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flow {
+    /// This replica holds a definition of the committed digest: its own
+    /// flow's, or the one the entry carries. A read of a flow of another
+    /// digest is not the set's. `black` is the black grain a black fill
+    /// renders from that definition, empty for any other fill.
+    Judged { digest: u64, black: Vec<u8> },
+    /// This replica holds no definition of the committed digest, so it
+    /// cannot tell the input's state: no read of the input is the set's.
+    Unjudged,
 }
 
 /// Why a slot was not pushed; the slot comes back.
@@ -50,7 +66,7 @@ pub enum Refused<P> {
 }
 
 /// Why a change was not pushed; the change comes back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unpushed {
     /// The change ring is full.
     Busy(Change),
@@ -234,10 +250,11 @@ mod tests {
             from,
             input: 1,
             state,
+            flow: None,
         };
         let down = change(5, InputState::Filled(mfdk_describe::describe::Fill::Black));
         let refused = change(7, InputState::Absent);
-        assert!(tx.change(down).is_ok() && tx.change(refused).is_ok());
+        assert!(tx.change(down.clone()).is_ok() && tx.change(refused.clone()).is_ok());
         assert_eq!(rx.change(5), None, "not covered");
         tx.cover(6);
         assert_eq!(rx.change(4), None, "from 5 on");
@@ -247,14 +264,14 @@ mod tests {
         assert_eq!(rx.change(6), None);
         assert_eq!(rx.change(7), Some(refused));
         let behind = change(7, InputState::Live);
-        assert_eq!(tx.change(behind), Err(Unpushed::Covered(behind)));
+        assert_eq!(tx.change(behind.clone()), Err(Unpushed::Covered(behind)));
         let next = change(8, InputState::Live);
         assert!(tx.change(next).is_ok());
         for from in 9..PENDING as u64 + 8 {
             assert!(tx.change(change(from, InputState::Live)).is_ok());
         }
         let full = change(PENDING as u64 + 8, InputState::Live);
-        assert_eq!(tx.change(full), Err(Unpushed::Busy(full)));
+        assert_eq!(tx.change(full.clone()), Err(Unpushed::Busy(full)));
     }
 
     #[test]
@@ -363,16 +380,18 @@ mod loom_tests {
                 from: 1,
                 input: 0,
                 state: InputState::Absent,
+                flow: None,
             };
+            let pushed = absent.clone();
             let reducer = loom::thread::spawn(move || {
-                tx.change(absent).unwrap();
+                tx.change(pushed).unwrap();
                 tx.cover(2);
             });
             assert_eq!(rx.change(0), None);
             let covered = rx.take(1).is_some();
             let taken = rx.change(1);
             if covered {
-                assert_eq!(taken, Some(absent));
+                assert_eq!(taken, Some(absent.clone()));
             }
             reducer.join().unwrap();
             assert_eq!(taken.or_else(|| rx.change(1)), Some(absent));

@@ -18,18 +18,33 @@
 //! checked so before anything else runs. Any other failed read follows
 //! the tick thread's rule: an index not there yet is waited for until
 //! the tick is due, then the input's fill stands in.
+//!
+//! The copy also holds each input's committed state and flow, which it
+//! hands the history tick by tick as the reducer hands them the tick
+//! thread ([`crate::params::Change`]): the core's before the first tick,
+//! then each tick's once the copy advanced to it. An input the set took
+//! down or refused is not read, as on the tick thread, so its ring bounds
+//! nothing.
+//!
+//! The replay never runs a tick the tick thread would fail apart on, whose
+//! state the set's other replicas do not compute: one with an input whose
+//! committed flow this replica cannot judge, or whose history flow has
+//! another digest than the committed one while the input is live or
+//! repeats a grain of it ([`crate::lane`]). Such a tick ends the attempt
+//! as [`End::Apart`] before `process` runs it.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mfdk_describe::tick::{Inputs, Outcome, Outputs, Tick};
+use mfdk_describe::tick::{InputState, Inputs, Outcome, Outputs, Tick};
 use mfdk_mxl::read::{Failure, input_range, settle};
 use mfdk_time::IndexMath;
 
 use crate::clock::Clock;
 use crate::fpenv;
 use crate::handoff::{Answer, Giver, Offer};
-use crate::lane::{InputSpec, POLL_NS};
+use crate::lane::{InputSpec, POLL_NS, SetFlow};
+use crate::params::{Change, Flow};
 use crate::schedule::Schedule;
 
 /// The replay's copy of the command log: in a runtime, the replica
@@ -47,6 +62,12 @@ pub trait Log {
     fn advance(&mut self, k: u64, start: u64) -> Result<bool, Self::Failed>;
     /// The params of the tick the copy advanced to last.
     fn params(&self) -> &Self::Params;
+    /// The next change of an input's committed state in force at tick `k`
+    /// that the copy holds, in the order the reducer pushes them
+    /// ([`crate::params::Taker::change`]): before the first `advance`,
+    /// those of the core's state, and once `advance(k)` answered true,
+    /// those of tick `k`.
+    fn change(&mut self, k: u64) -> Option<Change>;
     /// Whether a replay that ran `ticks` ticks holding `input` ns of input
     /// in `wall` ns since it started keeps its budget: the replica crate's
     /// `Budget::judge`.
@@ -58,11 +79,21 @@ pub trait Log {
 /// history.
 pub trait History {
     /// Reads the indices `range` of input `input`, as numbered in
-    /// [`Attempt::inputs`], for the tick being replayed.
+    /// [`Attempt::inputs`], for the tick being replayed. While it reads no
+    /// flow of the input, the read fails, as a read without a reader does
+    /// on the tick thread.
     fn read(&mut self, input: usize, range: Range<u64>) -> Result<(), Failure>;
+    /// The digest of the definition of the flow it reads input `input`
+    /// from ([`mfdk_mxl::flow::digest`]), `None` while it reads none. The
+    /// attempt compares it with the committed flow's on every read.
+    fn digest(&self, input: usize) -> Option<u64>;
     /// The tick's inputs as `process` reads them, a failed read with the
     /// input's fill as on the tick thread, and outputs written nowhere.
     fn views(&mut self) -> (&dyn Inputs, &mut dyn Outputs);
+    /// Takes an input's committed state and flow from the next tick on, as
+    /// the tick thread takes them: `views` hands `process` the state, and
+    /// the input's fill or failed read as the lane does.
+    fn change(&mut self, change: Change);
 }
 
 /// What one replay attempt runs on.
@@ -85,6 +116,11 @@ pub enum End<F> {
     TooSlow,
     /// The copy ended the attempt.
     Failed(F),
+    /// Tick `tick` reads input `input` apart from the set's other
+    /// replicas, as the tick thread would: this replica cannot judge the
+    /// input's committed flow, or the history reads a flow of another
+    /// digest. `process` did not run the tick.
+    Apart { tick: u64, input: usize },
     /// Tick `tick` ran without the denormal mode, or `process` changed it.
     Fpenv { tick: u64 },
     /// Asked to. An offer out then stays with the tick thread, which may
@@ -119,7 +155,11 @@ where
     let Some(range) = a.schedule.range(first) else {
         return End::Timeline;
     };
-    if matches!(a.read(&range, true), Reads::Aged) {
+    let mut reads = vec![(InputState::Live, SetFlow::Open); a.inputs.len()];
+    a.take_changes(first, &mut reads);
+    // The core's flows may still change with the first tick's commands,
+    // so a read apart ends the attempt only at the tick.
+    if matches!(a.read(&range, true, &reads), Reads::Aged) {
         return End::TooSlow;
     }
     let (mut k, mut ticks, mut input) = (first, 0, 0);
@@ -143,14 +183,19 @@ where
             }
             if !advanced {
                 match a.log.advance(k, times.start) {
-                    Ok(done) => advanced = done,
+                    Ok(true) => {
+                        advanced = true;
+                        a.take_changes(k, &mut reads);
+                    }
+                    Ok(false) => {}
                     Err(failed) => return End::Failed(failed),
                 }
             }
             if advanced {
-                match a.read(&range, clock.now() >= times.due) {
+                match a.read(&range, clock.now() >= times.due, &reads) {
                     Reads::Settled => break,
                     Reads::Aged => return End::TooSlow,
+                    Reads::Apart(input) => return End::Apart { tick: k, input },
                     Reads::Waiting => {}
                 }
             }
@@ -181,14 +226,44 @@ enum Reads {
     Waiting,
     /// An index is gone from the history.
     Aged,
+    /// The input reads apart from the set's other replicas.
+    Apart(usize),
 }
 
-impl<M: IndexMath, L, H: History> Attempt<'_, M, L, H> {
-    /// Reads every input of the tick over `range` of the domain's rate,
-    /// the tick being `due` or not.
-    fn read(&mut self, range: &Range<u64>, due: bool) -> Reads {
-        let mut waiting = false;
+impl<M: IndexMath, L: Log, H: History> Attempt<'_, M, L, H> {
+    /// Hands the history the changes in force at tick `k` the copy holds,
+    /// and keeps in `reads`, per input, its state and committed flow.
+    fn take_changes(&mut self, k: u64, reads: &mut [(InputState, SetFlow)]) {
+        while let Some(change) = self.log.change(k) {
+            if let Some((state, flow)) = reads.get_mut(change.input) {
+                *state = change.state;
+                match change.flow {
+                    Some(Flow::Unjudged) => *flow = SetFlow::Unjudged,
+                    Some(Flow::Judged { digest, .. }) => *flow = SetFlow::Digest(digest),
+                    None => {}
+                }
+            }
+            self.history.change(change);
+        }
+    }
+
+    /// Reads every live input of the tick over `range` of the domain's
+    /// rate, the tick being `due` or not, but one that reads apart. An
+    /// index gone ends the reads at once; one apart only once every other
+    /// input is checked.
+    fn read(&mut self, range: &Range<u64>, due: bool, reads: &[(InputState, SetFlow)]) -> Reads {
+        let (mut waiting, mut apart) = (false, None);
         for (i, spec) in self.inputs.iter().enumerate() {
+            let Some(&(state, flow)) = reads.get(i) else {
+                continue;
+            };
+            if flow.apart(self.history.digest(i), state, spec.fill) {
+                apart = apart.or(Some(i));
+                continue;
+            }
+            if state != InputState::Live {
+                continue;
+            }
             let indices = input_range(
                 self.schedule.math(),
                 self.schedule.rate(),
@@ -202,7 +277,9 @@ impl<M: IndexMath, L, H: History> Attempt<'_, M, L, H> {
                 read => waiting |= settle(read, due, true).is_none(),
             }
         }
-        if waiting {
+        if let Some(input) = apart {
+            Reads::Apart(input)
+        } else if waiting {
             Reads::Waiting
         } else {
             Reads::Settled
@@ -339,6 +416,8 @@ mod tests {
         slow: Option<u64>,
         judged: RefCell<Vec<(u64, u64, u64)>>,
         params: u64,
+        /// Input changes, in the order pushed.
+        changes: Vec<Change>,
     }
 
     impl Log for Script {
@@ -362,6 +441,11 @@ mod tests {
             &self.params
         }
 
+        fn change(&mut self, k: u64) -> Option<Change> {
+            let due = self.changes.first().is_some_and(|c| c.from <= k);
+            due.then(|| self.changes.remove(0))
+        }
+
         fn keeps_pace(&self, ticks: u64, input: u64, wall: u64) -> bool {
             self.judged.borrow_mut().push((ticks, input, wall));
             self.slow.is_none_or(|n| ticks < n)
@@ -369,15 +453,18 @@ mod tests {
     }
 
     /// Histories of grains that hold indices `oldest..=head`, but for a
-    /// read of `fails.0`, which fails with `fails.1`. Input 0's grain is
-    /// its index.
+    /// read of `fails.0`, which fails with `fails.1`, in flows of digest
+    /// `digest`. Input 0's grain is its index.
     struct Ring {
         oldest: u64,
         head: Arc<AtomicU64>,
         fails: Option<(u64, Failure)>,
+        digest: Option<u64>,
         reads: Vec<(usize, Range<u64>)>,
         got: Got,
         scratch: Scratch,
+        /// The changes taken, each with the reads made before it.
+        changes: Vec<(usize, Change)>,
     }
 
     fn ring(oldest: u64, head: u64) -> Ring {
@@ -385,19 +472,22 @@ mod tests {
             oldest,
             head: Arc::new(AtomicU64::new(head)),
             fails: None,
+            digest: Some(1),
             reads: Vec::new(),
-            got: Got(None),
+            got: Got(None, InputState::Live),
             scratch: Scratch,
+            changes: Vec::new(),
         }
     }
 
-    struct Got(Option<[u8; 8]>);
+    /// Input 0's grain and state.
+    struct Got(Option<[u8; 8]>, InputState);
 
     impl Inputs for Got {
         fn grain(&self, _: &str) -> Read<&[u8]> {
             match &self.0 {
-                Some(bytes) => Read::Ready(bytes),
-                None => Read::Missing,
+                Some(bytes) if self.1 == InputState::Live => Read::Ready(bytes),
+                _ => Read::Missing,
             }
         }
 
@@ -410,7 +500,7 @@ mod tests {
         }
 
         fn state(&self, _: &str) -> InputState {
-            InputState::Live
+            self.1
         }
 
         fn source(&self, _: &str) -> Option<Source<'_>> {
@@ -445,13 +535,27 @@ mod tests {
                 _ => Ok(()),
             };
             if input == 0 {
-                self.got = Got(read.ok().map(|()| index.to_le_bytes()));
+                self.got.0 = read.ok().map(|()| index.to_le_bytes());
             }
             read
         }
 
+        fn digest(&self, _: usize) -> Option<u64> {
+            self.digest
+        }
+
         fn views(&mut self) -> (&dyn Inputs, &mut dyn Outputs) {
             (&self.got, &mut self.scratch)
+        }
+
+        fn change(&mut self, change: Change) {
+            if change.input == 0 {
+                self.got.1 = change.state;
+                if change.state != InputState::Live {
+                    self.got.0 = None;
+                }
+            }
+            self.changes.push((self.reads.len(), change));
         }
     }
 
@@ -713,6 +817,153 @@ mod tests {
         assert!(at > 21);
         let replayed: Vec<Seen> = (11..at).map(|t| (t, Some(t))).collect();
         assert_eq!(*live, replayed);
+    }
+
+    // The copy hands the history each input's committed state as the
+    // tick thread takes it: the core's before the first tick's reads, and
+    // each tick's before its reads. Input 1, which the set refused before
+    // the core, is never read, so its index 8, aged out of the ring, does
+    // not end the attempt; input 0 is not read while refused, and
+    // `process` sees its state.
+    #[test]
+    fn the_replay_hands_over_the_committed_input_states() {
+        let change = |from, input, state, flow| Change {
+            from,
+            input,
+            state,
+            flow,
+        };
+        let absent = InputState::Absent;
+        let live = InputState::Live;
+        let changes = vec![
+            change(11, 1, absent, None),
+            change(12, 0, absent, None),
+            change(13, 0, live, None),
+            change(
+                15,
+                0,
+                live,
+                Some(Flow::Judged {
+                    digest: 1,
+                    black: vec![],
+                }),
+            ),
+        ];
+        let log = Script {
+            changes,
+            ..fails(16)
+        };
+        fpenv::set();
+        let s = schedule();
+        let inputs = [input(0), input(3)];
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log,
+            history: ring(9, 100),
+        };
+        let clock = clocked(due(100), true);
+        let (mut giver, _taker) = slot();
+        let mut ran = Vec::new();
+        let process = |_: &mut (), t: &mut Tick<'_>, _: &u64| {
+            let state = t.split().0.input_state(IN);
+            ran.push((seen(t), state));
+            Outcome::Write
+        };
+        let core = Offer {
+            at: 11,
+            state: Box::new(()),
+        };
+        let stop = AtomicBool::new(false);
+        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Failed(16));
+        assert_eq!(
+            ran,
+            [
+                ((11, Some(11)), live),
+                ((12, None), absent),
+                ((13, Some(13)), live),
+                ((14, Some(14)), live),
+                ((15, Some(15)), live),
+            ]
+        );
+        let reads: Vec<_> = a.history.reads.iter().map(|(i, r)| (*i, r.start)).collect();
+        assert_eq!(reads, [(0, 11), (0, 11), (0, 13), (0, 14), (0, 15)]);
+        let taken: Vec<_> = a
+            .history
+            .changes
+            .iter()
+            .map(|(n, c)| (*n, c.from))
+            .collect();
+        assert_eq!(taken, [(0, 11), (2, 12), (2, 13), (4, 15)]);
+    }
+
+    // The tick thread fails apart on every read of an input whose
+    // committed flow this replica cannot judge, where the set's other
+    // replicas read the committed flow. The replay ends the attempt at the
+    // first tick under it, whatever the input's state, before `process`
+    // runs that tick on the input's fill.
+    #[test]
+    fn an_input_this_replica_cannot_judge_ends_the_attempt() {
+        for state in [InputState::Live, InputState::Absent] {
+            let unjudged = Change {
+                from: 13,
+                input: 1,
+                state,
+                flow: Some(Flow::Unjudged),
+            };
+            let log = Script {
+                changes: vec![unjudged],
+                ..fails(15)
+            };
+            let clock = clocked(due(100), true);
+            let (end, ran, log, _) = replay(&[input(0), input(0)], log, ring(0, 100), 11, &clock);
+            assert_eq!(end, End::Apart { tick: 13, input: 1 }, "{state:?}");
+            assert_eq!(ran, [(11, Some(11)), (12, Some(12))]);
+            assert_eq!(log.advanced, [11, 12, 13]);
+        }
+    }
+
+    // The tick thread fails apart on a read of a flow of another digest
+    // than the committed one, of a live input or a repeat of one in any
+    // state. The replay ends the attempt at the first tick under that
+    // flow, before `process` runs it and without reading the input. A
+    // flow of the committed digest, no flow read, and a flow of another
+    // digest whose input is not read and does not repeat run on.
+    #[test]
+    fn a_history_flow_of_another_digest_ends_the_attempt() {
+        let attempt = |digest, state, fill| {
+            let committed = Change {
+                from: 13,
+                input: 0,
+                state,
+                flow: Some(Flow::Judged {
+                    digest: 8,
+                    black: vec![],
+                }),
+            };
+            let log = Script {
+                changes: vec![committed],
+                ..fails(15)
+            };
+            let mut history = ring(0, 100);
+            history.digest = digest;
+            let inputs = [InputSpec { fill, ..input(0) }];
+            let clock = clocked(due(100), true);
+            let (end, ran, _, history) = replay(&inputs, log, history, 11, &clock);
+            (end, ran.len(), history.reads.len())
+        };
+        let (live, absent) = (InputState::Live, InputState::Absent);
+        let apart = End::Apart { tick: 13, input: 0 };
+        assert_eq!(attempt(Some(7), live, Fill::Empty), (apart, 2, 3));
+        let apart = End::Apart { tick: 13, input: 0 };
+        assert_eq!(attempt(Some(7), absent, Fill::Repeat), (apart, 2, 3));
+        assert_eq!(attempt(Some(8), live, Fill::Empty), (End::Failed(15), 4, 5));
+        assert_eq!(attempt(None, live, Fill::Empty), (End::Failed(15), 4, 5));
+        assert_eq!(
+            attempt(Some(7), absent, Fill::Empty),
+            (End::Failed(15), 4, 3)
+        );
     }
 
     #[test]

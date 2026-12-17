@@ -68,8 +68,11 @@ never runs and their memory stays allocated until the process exits,
 and adds one to a counter the reducer's end reads.
 
 The committed state of each input travels on a ring of its own beside
-the slots: a `Change` names the input, the state and the first tick it
-applies to, and the reducer pushes it before it covers that tick. A
+the slots: a `Change` names the input, the state, the committed flow
+when it changes, and the first tick it applies to, and the reducer
+pushes it before it covers that tick. A committed flow's black grain
+travels with it, rendered off RT, and the one it replaces goes back to
+the opener. A
 change from a tick already covered answers `Covered`, since a replica
 may have computed that tick without it, and a full ring `Busy`. Once
 tick k's params are taken, the lane takes every change from k or

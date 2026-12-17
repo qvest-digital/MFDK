@@ -51,9 +51,11 @@ pub trait Component: Function {
     }
 
     /// Whether the input named `input`, a literal input or a family
-    /// member, takes the committed flow `flow`. A refusal leaves the input
-    /// `Absent` with the reason, on every replica alike, so it reads
-    /// nothing but its arguments.
+    /// member, takes the committed flow `flow`, of which it gets the
+    /// media fields alone: format, media type, rate, geometry and a data
+    /// flow's `DID_SDID`, which every copy of the flow shares. A refusal leaves the input `Absent`
+    /// with the reason, on every replica alike, so it reads nothing but
+    /// its arguments.
     fn accept(input: &str, flow: &FlowDef, config: &Self::Config) -> Result<(), Refuse> {
         let _ = (input, flow, config);
         Ok(())
@@ -138,9 +140,10 @@ impl InputFlows {
     }
 }
 
-/// A committed input flow's definition: the JSON object libmxl holds for
-/// the flow, with members such as `media_type`, `grain_rate` and
-/// `frame_width`.
+/// A committed input flow's media: the members of the JSON object libmxl
+/// holds for the flow that every copy of it shares, such as `media_type`,
+/// `grain_rate`, `frame_width` and a data flow's `DID_SDID`. Members such
+/// as the label and the tags are left out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlowDef(pub Value);
 

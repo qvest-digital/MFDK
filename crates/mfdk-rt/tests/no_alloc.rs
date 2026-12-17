@@ -16,7 +16,7 @@ use mfdk_describe::tick::InputState;
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
-use mfdk_rt::params::{Change, Slot, feed};
+use mfdk_rt::params::{Change, Flow, Slot, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
 
@@ -53,12 +53,18 @@ fn taking_params_frees_nothing() {
         };
         assert!(feeder.push(slot, 0, 0).is_ok());
     }
+    // A refused flow, with the black grain its definition renders: the
+    // tick thread takes it without a copy.
     let absent = Change {
         from: 1,
         input: 0,
         state: InputState::Absent,
+        flow: Some(Flow::Judged {
+            digest: 1,
+            black: vec![0; 8],
+        }),
     };
-    assert!(feeder.change(absent).is_ok());
+    assert!(feeder.change(absent.clone()).is_ok());
     feeder.cover(3);
     let ((lens, changes), n) = rt(|| {
         let lens = [0, 1, 2].map(|k| taker.take(k).map(Vec::len));

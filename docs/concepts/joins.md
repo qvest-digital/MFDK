@@ -168,6 +168,21 @@ sequenceDiagram
   work. Any other failed read follows the tick thread's rule: an index
   not there yet is waited for until the tick is due, then the input's
   fill stands in.
+- **Input state.** The copy also holds each input's committed state and
+  flow. It hands them to the history as the reducer hands them to the
+  tick thread: the core's before the first tick's reads are checked,
+  then each tick's once the copy advanced to it. An input the set took
+  down or refused is not read, as on the tick thread, so its ring bounds
+  nothing, and `process` sees the state and the fill the lane would hand
+  it.
+- **Reads apart.** The replay never runs a tick the tick thread would
+  fail apart on, whose state would not be the one the set's other
+  replicas computed. A tick with an input whose committed flow the
+  replica cannot judge, or whose history flow has another digest than
+  the committed one (`History::digest`) while the input is live or has
+  a repeat fill, ends the attempt as `End::Apart` before `process` runs
+  it. A history that reads no flow of an input reads none apart: the
+  read fails as a read without a reader does on the tick thread.
 - **Pace.** After each tick the copy judges the ticks run, the input
   time they hold and the wall time since the replay started, with
   `Budget::judge`; too slow ends the attempt as `replay_too_slow`.

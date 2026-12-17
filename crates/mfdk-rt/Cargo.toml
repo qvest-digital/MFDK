@@ -14,6 +14,8 @@ mfdk-describe = { path = "../mfdk-describe" }
 mfdk-mxl = { path = "../mfdk-mxl" }
 mfdk-time = { path = "../mfdk-time" }
 mxl-sys = { path = "../mxl-sys" }
+# The committed flow definition `accept` reads.
+serde_json = "1"
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"

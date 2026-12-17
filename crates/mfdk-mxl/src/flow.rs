@@ -9,6 +9,7 @@ use mxl_sys::{
     mxlFlowConfigInfo,
 };
 use serde_json::{Value, json};
+use xxhash_rust::xxh3::xxh3_64;
 
 /// Video scan order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +169,83 @@ pub fn differing_fields(ours: &str, theirs: &str) -> Vec<String> {
     fields.sort();
     fields.dedup();
     fields
+}
+
+/// The fields of an IS-04 flow document that describe its media. Copies of
+/// one flow may differ in the others, such as the label or the lateness
+/// tags of the output that wrote each.
+const MEDIA_FIELDS: [&str; 13] = [
+    "format",
+    "media_type",
+    "grain_rate",
+    "sample_rate",
+    "frame_width",
+    "frame_height",
+    "interlace_mode",
+    "colorspace",
+    "transfer_characteristic",
+    "components",
+    "channel_count",
+    "bit_depth",
+    "DID_SDID",
+];
+
+/// The media of the flow definition `def`: its format, media type, rate,
+/// geometry and, for a data flow, the ancillary data it carries
+/// (`DID_SDID`) alone, with the keys of every object in name order and no
+/// whitespace. Two copies of one flow that differ only in other fields or
+/// in layout have one media. Text that is not a JSON object is returned
+/// as it is.
+///
+/// ```
+/// use mfdk_mxl::flow::media;
+///
+/// let def = r#"{"label": "a", "frame_width": 1920,
+///     "grain_rate": {"numerator": 50, "denominator": 1}}"#;
+/// let media = media(def);
+/// assert_eq!(media, r#"{"frame_width":1920,"grain_rate":{"denominator":1,"numerator":50}}"#);
+/// ```
+pub fn media(def: &str) -> String {
+    let Ok(Value::Object(mut doc)) = serde_json::from_str(def) else {
+        return def.to_owned();
+    };
+    let fields = MEDIA_FIELDS
+        .iter()
+        .filter_map(|&field| Some((field.to_owned(), doc.remove(field)?)))
+        .collect();
+    sorted(Value::Object(fields)).to_string()
+}
+
+/// `value` with the keys of every object in it in name order, also where
+/// serde_json's map keeps the order of the document.
+fn sorted(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.into_iter().map(|(k, v)| (k, sorted(v))).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(entries.into_iter().collect())
+        }
+        Value::Array(values) => Value::Array(values.into_iter().map(sorted).collect()),
+        value => value,
+    }
+}
+
+/// The digest of the flow definition `def` that every replica computes
+/// alike: XXH3-64 of its [`media`], so copies of one flow that differ only
+/// in other fields, such as their tags, or in layout have one digest.
+///
+/// ```
+/// use mfdk_mxl::flow::digest;
+///
+/// let def = r#"{"frame_width": 1920, "frame_height": 1080}"#;
+/// assert_eq!(digest(def), digest(r#"{"frame_height":1080,"frame_width":1920}"#));
+/// assert_ne!(digest(def), digest(r#"{"frame_width": 1280, "frame_height": 1080}"#));
+/// let tagged = r#"{"frame_width": 1920, "frame_height": 1080, "label": "b",
+///     "tags": {"urn:x-mfdk:write-lateness-ns": ["38000000"]}}"#;
+/// assert_eq!(digest(def), digest(tagged));
+/// ```
+pub fn digest(def: &str) -> u64 {
+    xxh3_64(media(def).as_bytes())
 }
 
 /// The payload bytes of each grain slot of a discrete flow, as libmxl sizes
@@ -599,6 +677,60 @@ mod tests {
         assert!(differing_fields(&ours, &measured).is_empty());
         assert!(differing_fields(&ours, &flow(None, "f:out")).is_empty());
         assert_eq!(differing_fields(&ours, &flow(None, "g:out")), ["tags"]);
+    }
+
+    // Copies of one flow carry the label, group hint and lateness tags of
+    // the output that wrote each: they have one media and one digest. A
+    // copy of another geometry does not.
+    #[test]
+    fn copies_of_one_flow_have_one_digest() {
+        let video = |width| Essence::Video {
+            media_type: "video/v210".into(),
+            width,
+            height: 1080,
+            scan: Scan::Progressive,
+            colorspace: "BT709".into(),
+            transfer: "SDR".into(),
+        };
+        let copy = |label: &str, lateness, width| {
+            FlowDef {
+                id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                label: label.into(),
+                group_hint: format!("{label}:out"),
+                lateness,
+                rate: rate(50, 1),
+                essence: video(width),
+            }
+            .to_json()
+        };
+        let a = copy("a", Some((48_000_000, 30_000_000)), 1920);
+        let b = copy("b", Some((49_000_000, 31_000_000)), 1920);
+        assert_eq!(differing_fields(&a, &b), ["description", "label", "tags"]);
+        assert_eq!(media(&a), media(&b));
+        assert_eq!(digest(&a), digest(&b));
+        assert_eq!(digest(&a), digest(&copy("a", None, 1920)));
+        assert_ne!(digest(&a), digest(&copy("a", None, 1280)));
+        let m: Value = serde_json::from_str(&media(&a)).unwrap();
+        assert_eq!(m["components"][0]["name"], "Y");
+        assert!(m.get("tags").is_none() && m.get("label").is_none());
+    }
+
+    // A data flow's DID_SDID names the ancillary data it carries, which
+    // `accept` may decide on: data flows that differ only there are two
+    // media with two digests.
+    #[test]
+    fn the_ancillary_data_a_flow_carries_is_media() {
+        let anc = |did: &str| {
+            format!(
+                r#"{{"format": "urn:x-nmos:format:data", "media_type": "video/smpte291",
+                "grain_rate": {{"numerator": 50, "denominator": 1}},
+                "DID_SDID": [{{"DID": "{did}", "SDID": "0x01"}}]}}"#
+            )
+        };
+        let (a, b) = (anc("0x41"), anc("0x45"));
+        assert_ne!(digest(&a), digest(&b));
+        let m: Value = serde_json::from_str(&media(&a)).unwrap();
+        assert_eq!(m["DID_SDID"][0]["DID"], "0x41");
     }
 
     fn config(format: u32, n: i64, d: i64) -> mxlFlowConfigInfo {

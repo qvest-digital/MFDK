@@ -169,7 +169,9 @@ flowchart LR
 No replica fetches a definition it lacks. A replica compares the
 committed digest with its own flow's: one that reads another flow does
 not read the input the set reads. The flow applies from the entry's
-apply point, so a tick reads the flow in force at its start.
+apply point, so a tick reads the flow in force at its start. What a
+replica makes of the committed flow, `accept` and a followed geometry
+among it, is in [MXL I/O](mxl-io.md#committed-flows).
 
 A joining voter's read window of an input is `(catchup + 2) tau + M +
 |d|`. Each input's history in force when the join starts must cover the

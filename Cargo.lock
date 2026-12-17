@@ -1082,6 +1082,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "sha1",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1112,6 +1113,7 @@ dependencies = [
  "mfdk-mxl",
  "mfdk-time",
  "mxl-sys",
+ "serde_json",
  "tempfile",
 ]
 
