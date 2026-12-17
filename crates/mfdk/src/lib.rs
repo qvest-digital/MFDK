@@ -6,8 +6,8 @@
 //! [`Component::describe`].
 
 pub use mfdk_describe::declare::{
-    AsValue, Commands, FlowId, Function, Idx, OutputName, Param, Parameters, Rational, Role, SourceId,
-    State, Vocabulary,
+    AsValue, Commands, FlowId, Function, Idx, OutputName, Param, Parameters, Rational, Role,
+    SourceId, State, Vocabulary,
 };
 pub use mfdk_describe::describe::{
     Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,

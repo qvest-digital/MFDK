@@ -955,6 +955,7 @@ version = "0.0.0"
 dependencies = [
  "mfdk-describe",
  "mfdk-macros",
+ "serde_json",
 ]
 
 [[package]]

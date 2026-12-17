@@ -35,9 +35,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     let mut types = Refs::new();
 
     let params = F::Config::ty();
-    params
-        .validate_parameters()
-        .map_err(vocab("/parameters"))?;
+    params.validate_parameters().map_err(vocab("/parameters"))?;
     let parameters = params
         .vocabulary_refs(Docs::Include, &mut types)
         .map_err(vocab("/parameters"))?["struct"]
@@ -84,7 +82,12 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         domains.insert(domain.name().to_owned(), domain.render(rate)?);
         hard_rt |= domain.exec_hard_rt(rate);
         if d.state_class == StateClass::Unbounded && d.profile_decl().redundant() {
-            half_tick(domain.compute_ms.unwrap_or(0), domain.block, rate, domain.name())?;
+            half_tick(
+                domain.compute_ms.unwrap_or(0),
+                domain.block,
+                rate,
+                domain.name(),
+            )?;
         }
     }
 
@@ -97,7 +100,10 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         let at = format!("/component/outputs/{i}");
         let entry = output.render(&at)?;
         if !domains.contains_key(entry["domain"].as_str().expect("a name")) {
-            return Err(DescribeError::new(at, "the output's domain is not declared"));
+            return Err(DescribeError::new(
+                at,
+                "the output's domain is not declared",
+            ));
         }
         outputs.push(entry);
     }
@@ -142,7 +148,10 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         json!({"name": F::NAME, "computeVersion": F::COMPUTE_VERSION}),
     );
     descriptor.insert("parameters".to_owned(), parameters);
-    descriptor.insert("types".to_owned(), Value::Object(types.into_iter().collect()));
+    descriptor.insert(
+        "types".to_owned(),
+        Value::Object(types.into_iter().collect()),
+    );
     descriptor.insert("components".to_owned(), json!([component]));
     Ok(Value::Object(descriptor))
 }
@@ -175,7 +184,12 @@ fn rate_of(rate: Option<&Rate>, params: &Type, domain: &str) -> Result<Rational,
 /// A joiner of an `unbounded` component replays at twice real time, so in
 /// a redundant mode its mean compute per tick is at most half the tick:
 /// `computeMs <= 1000 * block / rate / 2`.
-fn half_tick(compute_ms: u32, block: u32, rate: Rational, domain: &str) -> Result<(), DescribeError> {
+fn half_tick(
+    compute_ms: u32,
+    block: u32,
+    rate: Rational,
+    domain: &str,
+) -> Result<(), DescribeError> {
     let lhs = 2 * i128::from(compute_ms) * i128::from(rate.numerator);
     let rhs = 1000 * i128::from(block) * i128::from(rate.denominator);
     if lhs > rhs {
@@ -194,7 +208,10 @@ fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
     let at = "/component/state/type";
     let decoded = S::decode(b"{}").map_err(|e| DescribeError::new(at, e.to_string()))?;
     if decoded.to_value() != S::default().to_value() {
-        return Err(DescribeError::new(at, "decoding {} differs from Default::default()"));
+        return Err(DescribeError::new(
+            at,
+            "decoding {} differs from Default::default()",
+        ));
     }
     Ok(())
 }
@@ -294,8 +311,8 @@ pub fn check<F: Component>(dir: &Path, bless: bool) -> Result<(), String> {
             diff(&old, &first).join("\n")
         ));
     }
-    let committed = std::fs::read(&lock_path)
-        .map_err(|e| format!("{}: {e}; {hint}", lock_path.display()))?;
+    let committed =
+        std::fs::read(&lock_path).map_err(|e| format!("{}: {e}; {hint}", lock_path.display()))?;
     if committed != lock {
         return Err(format!("{} is stale; {hint}", lock_path.display()));
     }

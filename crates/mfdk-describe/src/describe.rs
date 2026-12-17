@@ -1925,3 +1925,690 @@ impl Describe {
         Ok(devices.into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(p: Profile) -> Option<Value> {
+        p.redundancy().map(|f| {
+            let defaults = f.default.clone().unwrap();
+            let Type::Struct { fields } = f.ty else {
+                unreachable!()
+            };
+            let names: Vec<_> = fields.iter().map(|f| f.name.clone()).collect();
+            json!({"keys": names, "defaults": defaults})
+        })
+    }
+
+    #[test]
+    fn a_profile_renders_a_mode_key_only_where_it_tells_modes_apart() {
+        assert_eq!(keys(Profile::singleton()), None);
+        assert_eq!(keys(Profile::lockstep()), None);
+        assert_eq!(
+            keys(Profile::per_booking(Mode::Lockstep)),
+            Some(json!({"keys": ["enabled"], "defaults": {"enabled": false}}))
+        );
+        assert_eq!(
+            keys(Profile::lockstep().witness()),
+            Some(json!({"keys": ["witness"], "defaults": {"witness": false}}))
+        );
+        assert_eq!(
+            keys(Profile::per_booking(Mode::TwoPlusWitness)),
+            Some(json!({"keys": ["enabled"], "defaults": {"enabled": false}}))
+        );
+        assert_eq!(
+            keys(Profile::per_booking(Mode::Lockstep).witness()),
+            Some(json!({
+                "keys": ["enabled", "witness"],
+                "defaults": {"enabled": false, "witness": false},
+            }))
+        );
+    }
+
+    #[test]
+    fn mode_key_defaults_follow_the_default_mode() {
+        let all = Profile::per_booking(Mode::Lockstep).witness();
+        assert_eq!(
+            keys(all.clone().default(Mode::TwoPlusWitness)).unwrap()["defaults"],
+            json!({"enabled": true, "witness": true})
+        );
+        assert_eq!(
+            keys(all.default(Mode::Lockstep)).unwrap()["defaults"],
+            json!({"enabled": true, "witness": false})
+        );
+        let pair = Profile::lockstep().witness().default(Mode::TwoPlusWitness);
+        assert_eq!(pair.default_mode(), Mode::TwoPlusWitness);
+        assert_eq!(keys(pair).unwrap()["defaults"], json!({"witness": true}));
+        let witnessed = Profile::per_booking(Mode::TwoPlusWitness).default(Mode::TwoPlusWitness);
+        assert!(witnessed.check().is_ok());
+        assert_eq!(
+            keys(witnessed).unwrap()["defaults"],
+            json!({"enabled": true})
+        );
+    }
+
+    #[test]
+    fn the_default_is_the_singleton_where_offered_else_the_first_mode() {
+        assert_eq!(
+            Profile::per_booking(Mode::Lockstep)
+                .witness()
+                .default_mode(),
+            Mode::Singleton
+        );
+        assert_eq!(Profile::lockstep().witness().default_mode(), Mode::Lockstep);
+        assert_eq!(
+            Profile::per_booking(Mode::Lockstep)
+                .witness()
+                .persistent()
+                .provisional()
+                .render(),
+            json!({
+                "values": ["singleton", "lockstep"], "witness": true,
+                "default": "singleton", "persistent": true, "provisional": true,
+            })
+        );
+        assert_eq!(
+            Profile::lockstep().render(),
+            json!({"values": ["lockstep"], "witness": false, "default": "lockstep", "persistent": false})
+        );
+        let witnessed = Profile::per_booking(Mode::TwoPlusWitness);
+        assert_eq!(witnessed.modes(), [Mode::Singleton, Mode::TwoPlusWitness]);
+        assert!(witnessed.redundant());
+        assert_eq!(
+            witnessed.render(),
+            json!({"values": ["singleton"], "witness": true, "default": "singleton", "persistent": false})
+        );
+    }
+
+    #[test]
+    fn a_profile_refuses_modes_it_cannot_offer() {
+        for p in [
+            Profile::singleton().witness(),
+            Profile::per_booking(Mode::TwoPlusWitness).witness(),
+            Profile::per_booking(Mode::TwoPlusWitness).default(Mode::Lockstep),
+            Profile::per_booking(Mode::Singleton),
+            Profile::per_booking(Mode::Lockstep).default(Mode::TwoPlusWitness),
+            Profile::lockstep().default(Mode::Singleton),
+            Profile::lockstep().witness().persistent(),
+        ] {
+            assert!(p.check().is_err(), "{p:?}");
+        }
+        assert!(Profile::singleton().persistent().check().is_ok());
+    }
+
+    fn replicas(d: &mut Describe) -> Result<Option<Value>, DescribeError> {
+        d.render_profile().map(|(_, r)| r)
+    }
+
+    #[test]
+    fn replicas_are_odd_within_three_to_seven_and_lockstep_only() {
+        let mut d = Describe::default();
+        d.profile(Profile::lockstep());
+        assert_eq!(
+            replicas(&mut d).unwrap(),
+            Some(json!({"default": 3, "min": 3, "max": 7}))
+        );
+        for (default, range) in [(4, 3..=7), (3, 3..=6), (9, 3..=9), (7, 3..=5)] {
+            d.replicas(default, range);
+            assert!(replicas(&mut d).is_err());
+        }
+        d.replicas(5, 5..=5);
+        assert_eq!(
+            replicas(&mut d).unwrap(),
+            Some(json!({"default": 5, "min": 5, "max": 5}))
+        );
+        let mut single = Describe::default();
+        assert_eq!(replicas(&mut single).unwrap(), None);
+        single.replicas(3, 3..=7);
+        assert!(replicas(&mut single).is_err());
+    }
+
+    #[test]
+    fn a_domain_defaults_its_execution_by_its_tick() {
+        let mut d = Describe::default();
+        let audio = d
+            .domain(Domain::new("a"))
+            .rate(Rate::lit(48_000, 1))
+            .block(48);
+        assert!(audio.render(Rational::new(48_000, 1)).is_err());
+        audio.compute_ms(1);
+        assert_eq!(
+            audio.render(Rational::new(48_000, 1)).unwrap(),
+            json!({
+                "rate": {"lit": [48000, 1]}, "block": 48, "execution": "hard-rt",
+                "depth": 1, "computeMs": 1, "paramsPool": {"maxBytes": 16777216},
+            })
+        );
+        audio.block(480);
+        assert_eq!(
+            audio.render(Rational::new(48_000, 1)).unwrap()["execution"],
+            "soft-rt-pull"
+        );
+        audio.depth(4);
+        assert!(audio.render(Rational::new(48_000, 1)).is_err());
+    }
+
+    const SRC: In<Video> = In::new("src");
+    const MICS: InFamily<Audio> = InFamily::new("mics", "^mic-[0-9]{2}$");
+    const CHANNELS: Param<u16> = Param::new("channels");
+
+    #[test]
+    fn inputs_render_their_defaults() {
+        let p = params();
+        let mut d = Describe::default();
+        let input = d.input(SRC).formats(["video/v210"]);
+        assert_eq!(
+            input.render("/i", &p).unwrap(),
+            json!({
+                "name": "src", "kind": "video", "formats": ["video/v210"],
+                "caps": {"formats": ["video/v210"]}, "offset": {"initial": 0}, "margin": "auto",
+            })
+        );
+        input
+            .caps(Caps::video(["video/v210"]).frame(1920, 1080))
+            .margin(Margin::FloorMs(5))
+            .offset(2)
+            .fill_options(&[Fill::Black, Fill::None], Fill::Black)
+            .nmos_receiver();
+        let entry = input.render("/i", &p).unwrap();
+        assert_eq!(
+            entry["caps"]["frame"],
+            json!({"width": 1920, "height": 1080})
+        );
+        assert_eq!(entry["margin"], json!({"floorMs": 5}));
+        assert_eq!(
+            entry["fill"],
+            json!({"options": ["black", "none"], "default": "black"})
+        );
+        assert_eq!(entry["nmos"], "receiver");
+        input.fill_options(&[Fill::Black, Fill::Black], Fill::Black);
+        assert_eq!(input.render("/i", &p).unwrap_err().at, "/i/fill/options/1");
+        input.fill(Fill::Black);
+        for (caps, at) in [
+            (Caps::audio(["video/v210"]), "/i/caps"),
+            (Caps::video([]), "/i/caps/formats"),
+            (Caps::video([""]), "/i/caps/formats/0"),
+            (Caps::video(["video/v210"]).channels(2), "/i/caps/channels"),
+        ] {
+            input.caps(caps);
+            assert_eq!(input.render("/i", &p).unwrap_err().at, at);
+        }
+        input.caps_from_plan().card(Card::range(1, 2));
+        assert!(input.render("/i", &p).is_err(), "a card on a single port");
+
+        let family = d.input(MICS).formats(["audio/float32"]);
+        let entry = family.render("/i", &p).unwrap();
+        assert_eq!(entry["namePattern"], "^mic-[0-9]{2}$");
+        assert_eq!(entry["cardinality"], json!({"min": 1, "max": 1}));
+        family.card(Card::param(CHANNELS));
+        assert_eq!(
+            family.render("/i", &p).unwrap()["cardinality"],
+            json!({"min": 1, "max": {"param": "channels"}})
+        );
+        for (card, at) in [
+            (
+                Card::param(Param::<u16>::new("missing")),
+                "/i/cardinality/max",
+            ),
+            (Card::param(Param::<i16>::new("gain")), "/i/cardinality/max"),
+            (Card::range(3, 2), "/i/cardinality"),
+            (Card::range(0, 0), "/i/cardinality/max"),
+        ] {
+            family.card(card);
+            assert_eq!(family.render("/i", &p).unwrap_err().at, at);
+        }
+        family
+            .card(Card::range(2, 8))
+            .fill_options(&[Fill::Silence], Fill::Repeat);
+        assert_eq!(family.render("/i", &p).unwrap_err().at, "/i/fill/default");
+        assert!(d.input(SRC).render("/i", &p).is_err(), "no formats");
+        assert_eq!(
+            d.input(SRC).formats([""]).render("/i", &p).unwrap_err().at,
+            "/i/formats/0"
+        );
+    }
+
+    const PGM: Out<Video> = Out::new("pgm");
+    const MIX: Out<Audio> = Out::new("mix");
+    const TALLY: Out<Event> = Out::new("tally");
+    const ANC: Out<Data> = Out::new("anc");
+    const AUX: OutFamily<Video> = OutFamily::new("aux", "^aux-[0-9]$");
+    const V: Domain = Domain::new("v");
+
+    #[test]
+    fn outputs_render_their_defaults_and_refuse_keys_of_other_kinds() {
+        let p = params();
+        let mut sources = Describe::default();
+        sources.input(SRC).formats(["video/v210"]);
+        sources
+            .input(In::<Audio>::new("line"))
+            .formats(["audio/float32"]);
+        let inputs = sources.inputs;
+        let mut d = Describe::default();
+        let pgm = d.output(PGM).domain(V).format("video/v210");
+        assert!(
+            pgm.render("/o", &p, &inputs).is_err(),
+            "video without geometry"
+        );
+        pgm.geometry(Geometry::video(Expr::lit(1920), Expr::lit(1080)).interlace(Interlace::Tff));
+        assert_eq!(
+            pgm.render("/o", &p, &inputs).unwrap(),
+            json!({
+                "name": "pgm", "kind": "video", "domain": "v", "format": "video/v210",
+                "geometry": {
+                    "width": 1920, "height": 1080, "interlace": "tff",
+                    "colorspace": "BT709", "transfer": "SDR",
+                },
+            })
+        );
+        pgm.verify(Verify::Full);
+        assert!(pgm.render("/o", &p, &inputs).is_err(), "verify without L3");
+        pgm.identity(Identity::L2);
+        assert!(pgm.render("/o", &p, &inputs).is_err(), "verify at L2");
+        pgm.identity(Identity::L3);
+        assert_eq!(pgm.render("/o", &p, &inputs).unwrap()["verify"], "full");
+        pgm.geometry(
+            Geometry::video(Expr::param(CHANNELS), Expr::lit(1080)).colorimetry("BT2020", "PQ"),
+        );
+        let entry = pgm.render("/o", &p, &inputs).unwrap();
+        assert_eq!(
+            (
+                entry["geometry"]["width"].clone(),
+                entry["geometry"]["colorspace"].clone()
+            ),
+            (json!({"param": "channels"}), json!("BT2020"))
+        );
+        pgm.geometry(Geometry::follow(SRC).provisional());
+        let entry = pgm.render("/o", &p, &inputs).unwrap();
+        assert_eq!(
+            entry["geometry"],
+            json!({"follow": "src", "provisional": true})
+        );
+        assert_eq!(
+            (entry["verify"].clone(), entry["identity"].clone()),
+            (json!("full"), json!("L3"))
+        );
+        for (geometry, at) in [
+            (Geometry::audio(Expr::lit(2)), "/o"),
+            (Geometry::follow(In::new("missing")), "/o/geometry/follow"),
+            (Geometry::follow(In::new("line")), "/o/geometry/follow"),
+            (
+                Geometry::follow(SRC).interlace(Interlace::Bff),
+                "/o/geometry",
+            ),
+            (
+                Geometry::video(Expr::lit(0), Expr::lit(1)),
+                "/o/geometry/width",
+            ),
+            (
+                Geometry::video(Expr::lit(1), Expr::param(Param::<i16>::new("gain"))),
+                "/o/geometry/height",
+            ),
+            (
+                Geometry::video(Expr::lit(1), Expr::lit(1)).colorimetry("", "SDR"),
+                "/o/geometry/colorspace",
+            ),
+        ] {
+            pgm.geometry(geometry);
+            assert_eq!(pgm.render("/o", &p, &inputs).unwrap_err().at, at);
+        }
+
+        let mix = d.output(MIX).domain(V).format("audio/float32");
+        mix.geometry(Geometry::audio(Expr::param(CHANNELS)));
+        assert_eq!(
+            mix.render("/o", &p, &inputs).unwrap()["geometry"],
+            json!({"channels": {"param": "channels"}})
+        );
+        mix.geometry(Geometry::audio(Expr::lit(2)).colorimetry("BT709", "SDR"));
+        assert_eq!(mix.render("/o", &p, &inputs).unwrap_err().at, "/o/geometry");
+        mix.geometry(Geometry::audio(Expr::lit(2)))
+            .verify(Verify::Full);
+        assert!(mix.render("/o", &p, &inputs).is_err(), "verify on audio");
+
+        let anc = d.output(ANC).domain(V).format("video/smpte291");
+        assert_eq!(anc.render("/o", &p, &inputs).unwrap()["maxBytes"], 4096);
+        anc.max_bytes(4097);
+        assert!(anc.render("/o", &p, &inputs).is_err());
+        anc.max_bytes(64).geometry(Geometry::audio(Expr::lit(1)));
+        assert!(anc.render("/o", &p, &inputs).is_err(), "geometry on data");
+
+        let tally = d.output(TALLY).domain(V).format("video/smpte291");
+        assert!(
+            tally.render("/o", &p, &inputs).is_err(),
+            "event without capacity"
+        );
+        tally.capacity(8, 64);
+        let entry = tally.render("/o", &p, &inputs).unwrap();
+        assert_eq!(
+            (entry["capacity"].clone(), entry["maxEventBytes"].clone()),
+            (json!(8), json!(64))
+        );
+        for capacity in [(0, 64), (8, 0)] {
+            tally.capacity(capacity.0, capacity.1);
+            assert!(tally.render("/o", &p, &inputs).is_err(), "{capacity:?}");
+        }
+
+        let aux = d
+            .output(AUX)
+            .domain(V)
+            .format("video/v210")
+            .geometry(Geometry::follow(SRC));
+        assert_eq!(
+            aux.render("/o", &p, &inputs).unwrap()["namePattern"],
+            "^aux-[0-9]$"
+        );
+        aux.format("");
+        assert_eq!(aux.render("/o", &p, &inputs).unwrap_err().at, "/o/format");
+        assert!(
+            d.output(MIX).render("/o", &p, &inputs).is_err(),
+            "no domain"
+        );
+    }
+
+    #[test]
+    fn a_port_name_is_declared_once_per_direction() {
+        let mut d = Describe::default();
+        d.input(SRC);
+        d.output(Out::<Video>::new("src"));
+        d.ports_once().unwrap();
+        d.input(InFamily::<Video>::new("src", "^src-[0-9]$"));
+        assert_eq!(
+            d.ports_once().unwrap_err().at,
+            "/components/0/inputs/1/name"
+        );
+        let mut d = Describe::default();
+        d.output(PGM);
+        d.output(PGM);
+        assert_eq!(
+            d.ports_once().unwrap_err().at,
+            "/components/0/outputs/1/name"
+        );
+    }
+
+    #[test]
+    fn function_keys_render_their_defaults() {
+        let d = Describe::default();
+        assert_eq!(
+            Value::Object(d.function_keys().unwrap()),
+            json!({
+                "nmos": {"is04": false, "is05": false, "is12": false},
+                "auth": {"roles": ["viewer", "operator", "admin"]},
+                "image": {"flavour": "base"},
+                "platforms": {"values": ["linux/amd64", "linux/arm64"]},
+                "secrets": [], "metrics": [], "logEvents": [], "telemetry": {}, "extensions": [],
+            })
+        );
+    }
+
+    #[test]
+    fn function_keys_render_what_is_declared() {
+        let mut d = Describe::default();
+        d.nmos(Nmos::on())
+            .roles(&[Role::Operator, Role::Admin])
+            .secret("license", &["key"])
+            .metric("frames_total", MetricKind::Counter)
+            .log_event("jam", &["frames"])
+            .targets(40, 200)
+            .ui(UiBundle::Dir("/srv/ui".into()), Some("default-src 'self'"))
+            .platforms(&[Platform::LinuxArm64, Platform::LinuxAmd64], "both")
+            .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
+            .extension(Extension::new("ext").content_affecting())
+            .clock_guard_ms(2)
+            .reference(PGM)
+            .image_flavour("accelerator")
+            .device(
+                Device::new("example.com/accelerator", 1)
+                    .memory_mib(512)
+                    .backend(Backend::Accelerator {
+                        kind: "gpu".into(),
+                        arch: "a1".into(),
+                    }),
+            )
+            .device(
+                Device::new("example.com/fpga", 1).backend(Backend::Bitstream {
+                    digest: "sha256:00".into(),
+                }),
+            );
+        d.telemetry("level", TelemetryType::Array(Scalar::F32, 2))
+            .max_hz(60);
+        d.telemetry("peak", TelemetryType::Scalar(Scalar::I16));
+        let keys = Value::Object(d.function_keys().unwrap());
+        assert_eq!(keys["auth"], json!({"roles": ["operator", "admin"]}));
+        assert_eq!(
+            keys["secrets"],
+            json!([{"name": "license", "keys": ["key"]}])
+        );
+        assert_eq!(
+            keys["metrics"],
+            json!([{"name": "frames_total", "kind": "counter"}])
+        );
+        assert_eq!(
+            keys["logEvents"],
+            json!([{"name": "jam", "fields": ["frames"]}])
+        );
+        assert_eq!(keys["targets"], json!({"mediaMs": 40, "commandMs": 200}));
+        assert_eq!(
+            keys["ui"],
+            json!({"bundle": "dir", "dir": "/srv/ui", "csp": "default-src 'self'"})
+        );
+        assert_eq!(
+            keys["telemetry"],
+            json!({
+                "level": {"type": "f32[2]", "maxHz": 60},
+                "peak": {"type": "i16", "maxHz": 25},
+            })
+        );
+        assert_eq!(
+            keys["platforms"],
+            json!({"values": ["linux/amd64", "linux/arm64"], "reason": "both"})
+        );
+        assert_eq!(
+            keys["cpuBaseline"],
+            json!({"amd64": {"baseline": "x86-64-v4", "reason": "wide vectors"}})
+        );
+        assert_eq!(
+            keys["extensions"],
+            json!([{"name": "ext", "contentAffecting": true}])
+        );
+        assert_eq!(keys["clock"], json!({"guardMs": 2}));
+        assert_eq!(
+            (keys["referenceEssence"].clone(), keys["image"].clone()),
+            (json!("pgm"), json!({"flavour": "accelerator"}))
+        );
+        assert_eq!(
+            d.devices().unwrap(),
+            json!([
+                {"resource": "example.com/accelerator", "count": 1, "memoryMib": 512,
+                 "backend": {"accelerator": {"kind": "gpu", "arch": "a1"}}},
+                {"resource": "example.com/fpga", "count": 1,
+                 "backend": {"bitstream": {"digest": "sha256:00"}}},
+            ])
+        );
+    }
+
+    /// Each declaration the schema refuses, refused by the builder at the
+    /// entry it would write.
+    #[test]
+    fn function_keys_refuse_what_the_schema_refuses() {
+        type Declare = fn(&mut Describe);
+        let cases: [(Declare, &str); 22] = [
+            (
+                |d| {
+                    d.roles(&[]);
+                },
+                "/auth/roles",
+            ),
+            (
+                |d| {
+                    d.roles(&[Role::Admin, Role::Admin]);
+                },
+                "/auth/roles/1",
+            ),
+            (
+                |d| {
+                    d.image_flavour("");
+                },
+                "/image/flavour",
+            ),
+            (
+                |d| {
+                    d.platforms(&[], "none");
+                },
+                "/platforms/values",
+            ),
+            (
+                |d| {
+                    d.platforms(&[Platform::LinuxArm64, Platform::LinuxArm64], "one");
+                },
+                "/platforms/values/1",
+            ),
+            (
+                |d| {
+                    d.cpu_baseline(Platform::LinuxArm64, "", "r");
+                },
+                "/cpuBaseline/arm64/baseline",
+            ),
+            (
+                |d| {
+                    d.cpu_baseline(Platform::LinuxArm64, "a", "r");
+                    d.cpu_baseline(Platform::LinuxArm64, "b", "r");
+                },
+                "/cpuBaseline/arm64",
+            ),
+            (
+                |d| {
+                    d.secret("", &["k"]);
+                },
+                "/secrets/0/name",
+            ),
+            (
+                |d| {
+                    d.secret("s", &[]);
+                },
+                "/secrets/0/keys",
+            ),
+            (
+                |d| {
+                    d.secret("s", &[""]);
+                },
+                "/secrets/0/keys/0",
+            ),
+            (
+                |d| {
+                    d.secret("s", &["k"]).secret("s", &["j"]);
+                },
+                "/secrets/1",
+            ),
+            (
+                |d| {
+                    d.metric("", MetricKind::Gauge);
+                },
+                "/metrics/0/name",
+            ),
+            (
+                |d| {
+                    d.metric("m", MetricKind::Gauge)
+                        .metric("m", MetricKind::Counter);
+                },
+                "/metrics/1",
+            ),
+            (
+                |d| {
+                    d.log_event("e", &[""]);
+                },
+                "/logEvents/0/fields/0",
+            ),
+            (
+                |d| {
+                    d.log_event("e", &[]).log_event("e", &[]);
+                },
+                "/logEvents/1",
+            ),
+            (
+                |d| {
+                    d.log_event("wide", &["a", "b", "c", "d", "e", "f"]);
+                },
+                "/logEvents/0/fields",
+            ),
+            (
+                |d| {
+                    d.telemetry("", TelemetryType::Scalar(Scalar::F32));
+                },
+                "/telemetry/",
+            ),
+            (
+                |d| {
+                    d.telemetry("t", TelemetryType::Scalar(Scalar::F32));
+                    d.telemetry("t", TelemetryType::Scalar(Scalar::F64));
+                },
+                "/telemetry/t",
+            ),
+            (
+                |d| {
+                    d.telemetry("t", TelemetryType::Array(Scalar::F32, 0));
+                },
+                "/telemetry/t/type",
+            ),
+            (
+                |d| {
+                    d.telemetry("t", TelemetryType::Scalar(Scalar::F32))
+                        .max_hz(61);
+                },
+                "/telemetry/t/maxHz",
+            ),
+            (
+                |d| {
+                    d.extension(Extension::new("x"))
+                        .extension(Extension::new("x"));
+                },
+                "/extensions/1",
+            ),
+            (
+                |d| {
+                    d.ui(UiBundle::Dir(String::new()), None);
+                },
+                "/ui/dir",
+            ),
+        ];
+        for (declare, at) in cases {
+            let mut d = Describe::default();
+            declare(&mut d);
+            assert_eq!(d.function_keys().unwrap_err().at, at);
+        }
+        let mut d = Describe::default();
+        d.telemetry("t", TelemetryType::Scalar(Scalar::F32))
+            .max_hz(0);
+        assert_eq!(d.function_keys().unwrap_err().at, "/telemetry/t/maxHz");
+        for (device, at) in [
+            (Device::new("", 1), "/components/0/devices/0/resource"),
+            (Device::new("r", 0), "/components/0/devices/0"),
+            (Device::new("r", 1).memory_mib(0), "/components/0/devices/0"),
+            (
+                Device::new("r", 1).backend(Backend::Bitstream {
+                    digest: String::new(),
+                }),
+                "/components/0/devices/0/backend/bitstream/digest",
+            ),
+            (
+                Device::new("r", 1).backend(Backend::Accelerator {
+                    kind: "gpu".into(),
+                    arch: String::new(),
+                }),
+                "/components/0/devices/0/backend/accelerator/arch",
+            ),
+        ] {
+            let mut d = Describe::default();
+            d.device(device);
+            assert_eq!(d.devices().unwrap_err().at, at);
+        }
+        let mut d = Describe::default();
+        d.device(Device::new("r", 1)).device(Device::new("r", 2));
+        assert_eq!(d.devices().unwrap_err().at, "/components/0/devices/1");
+        d.state_max_bytes(0);
+        assert_eq!(
+            d.state_entry().unwrap_err().at,
+            "/components/0/state/maxBytes"
+        );
+    }
+}

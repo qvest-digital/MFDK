@@ -7,9 +7,7 @@
 
 use mfdk_describe::codec;
 use mfdk_describe::describe::{Mode, Profile};
-use mfdk_describe::vocab::{
-    Change, Docs, Field, IntKind, MAX_SAFE_INTEGER, Type,
-};
+use mfdk_describe::vocab::{Change, Docs, Field, IntKind, MAX_SAFE_INTEGER, Type};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -300,7 +298,9 @@ fn mfdk_mode_keys_join_a_closed_parameter_set() {
     let Type::Struct { fields } = &mut parameters else {
         unreachable!()
     };
-    let profile = Profile::per_booking(Mode::Lockstep).witness().default(Mode::Lockstep);
+    let profile = Profile::per_booking(Mode::Lockstep)
+        .witness()
+        .default(Mode::Lockstep);
     fields.push(profile.redundancy().unwrap());
     parameters.validate().unwrap();
 

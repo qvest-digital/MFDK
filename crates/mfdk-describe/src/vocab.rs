@@ -540,7 +540,13 @@ impl Type {
 
     /// `{"ref": name}`, the definition added to `refs`; without `refs`, the
     /// form of `ty`.
-    fn render_named(&self, name: &str, ty: &Type, docs: Docs, refs: Option<&mut Collected>) -> Value {
+    fn render_named(
+        &self,
+        name: &str,
+        ty: &Type,
+        docs: Docs,
+        refs: Option<&mut Collected>,
+    ) -> Value {
         let Some(refs) = refs else {
             return ty.render_vocabulary(docs, None);
         };
@@ -820,8 +826,8 @@ mod tests {
                 .with_default(json!(false))
                 .with_change(Change::Breaking))
             .validate_parameters()
-                .unwrap_err()
-                .kind,
+            .unwrap_err()
+            .kind,
             VocabErrorKind::Reserved
         );
         assert_eq!(
