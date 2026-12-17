@@ -37,7 +37,7 @@ pub struct Config {
     pub mute: bool,
     #[mfdk(change = key, default = 1, range = 1..=8)]
     pub lanes: u8,
-    #[mfdk(change = key, default = "50/1")]
+    #[mfdk(change = key, default = "50/1", rates = ["25/1", "50/1"])]
     pub keyed_rate: Rational,
 }
 
@@ -303,18 +303,21 @@ component!(SingletonAtParameter, St, |d: &mut Describe| {
     d.domain(TICK).rate(Rate::param(Config::FREE_RATE));
 });
 
+/// The chart sizes the output rings and the skew budget at the allowed
+/// rates in every mode, so a singleton needs them too.
 #[test]
-fn a_rate_parameter_of_a_replicated_component_declares_its_rates() {
+fn a_rate_parameter_declares_its_rates_in_every_profile() {
     for e in [
         descriptor::descriptor::<ReplayAtParameter>(),
         descriptor::descriptor::<StatelessAtParameter>(),
+        descriptor::descriptor::<SingletonAtParameter>(),
     ] {
         let e = e.unwrap_err();
         assert_eq!(e.at, "/components/0/domains/tick/rate");
-        assert!(e.reason.contains("rates"), "{e}");
+        assert!(e.reason.contains("allowed rates with rates"), "{e}");
     }
     descriptor::descriptor::<StatelessAtRates>().unwrap();
-    descriptor::descriptor::<SingletonAtParameter>().unwrap();
+    descriptor::descriptor::<Plain>().unwrap();
     let d = descriptor::descriptor::<Profiled<4>>().unwrap();
     assert_eq!(
         d["parameters"]["rate"]["rational"]["rates"],

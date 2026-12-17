@@ -245,9 +245,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   output whose capacity times `maxEventBytes` exceeds a 4096-byte grain,
   a platform narrowing to both platforms or without a reason, or a CPU
   baseline without a reason;
-- a rate parameter without an allowed-rate set (`rates`) on a component
-  offering lockstep or 2 + W, so that its admission holds at every rate
-  a booking can choose;
+- a rate parameter without an allowed-rate set (`rates`): the
+  admission checks, the output rings and the skew budget are taken at
+  every rate a booking can choose;
 - a name pattern that does not compile, does not anchor every branch at
   `^` and `$`, or holds a nested class or a class set operation (`&&`,
   `--`, `~~`), which RE2 does not have and reads as literal characters;
@@ -260,11 +260,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 ### Admission
 
 `Admission::check` takes one domain at one rate and one block, in
-integers. The descriptor runs it at the literal rate, at each value of
-the rate parameter's allowed-rate set, or at the parameter's default
-for a rate parameter without a set, which only a component offering no
-redundant mode declares; each at the smallest and the largest accepted
-block. Each bound is linear in the
+integers. The descriptor runs it at the literal rate or at each value
+of the rate parameter's allowed-rate set, each at the smallest and the
+largest accepted block. Each bound is linear in the
 block or the minimum of linear terms, so those two blocks hold the
 extremes. `computeUs` is the compute at the largest accepted block; a
 smaller block takes it scaled linearly.

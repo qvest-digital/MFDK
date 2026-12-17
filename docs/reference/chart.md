@@ -160,10 +160,9 @@ storeMiB = ceil(2 x (2 x (state.maxBytes + 1 MiB) + 8 MiB))
 An output ring holds 200 ms of history plus one grain at the fastest
 rate a booking can run the domain at: its literal rate, or the fastest
 of the rate parameter's allowed rates. A rate parameter without allowed
-rates takes any rate, so the generator refuses the descriptor. A v210
-grain is ceil(width / 48)
-x 128 x height bytes, a data grain 4096 bytes, an audio sample 4 bytes
-per channel. A count given by a parameter takes the top of the
+rates takes any rate, so the generator refuses the descriptor, as
+`describe` does. A v210 grain is ceil(width / 48) x 128 x height bytes,
+a data grain 4096 bytes, an audio sample 4 bytes per channel. A count given by a parameter takes the top of the
 parameter's range. A geometry that follows an input takes the input's
 largest frame; without one the generator refuses the descriptor. An
 output family has one ring per output port of `mfdk.io` its pattern
