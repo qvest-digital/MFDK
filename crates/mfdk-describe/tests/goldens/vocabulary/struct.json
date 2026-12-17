@@ -1,0 +1,51 @@
+{
+  "jsonSchema": {
+    "additionalProperties": false,
+    "properties": {
+      "ch": {
+        "description": "Channel index.",
+        "maximum": 65535,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "gain": {
+        "default": 0,
+        "description": "Gain in 1/256 dB.",
+        "maximum": 2400,
+        "minimum": -9600,
+        "type": "integer"
+      },
+      "mute": {
+        "default": false,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "ch"
+    ],
+    "type": "object"
+  },
+  "vocabulary": {
+    "struct": {
+      "ch": {
+        "description": "Channel index.",
+        "u16": {}
+      },
+      "gain": {
+        "change": "key",
+        "default": 0,
+        "description": "Gain in 1/256 dB.",
+        "i32": {
+          "range": [
+            -9600,
+            2400
+          ]
+        }
+      },
+      "mute": {
+        "bool": {},
+        "default": false
+      }
+    }
+  }
+}

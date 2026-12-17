@@ -1,0 +1,25 @@
+{
+  "jsonSchema": {
+    "additionalProperties": false,
+    "properties": {
+      "denominator": {
+        "maximum": 9007199254740991,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "numerator": {
+        "maximum": 9007199254740991,
+        "minimum": -9007199254740991,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "numerator",
+      "denominator"
+    ],
+    "type": "object"
+  },
+  "vocabulary": {
+    "rational": {}
+  }
+}

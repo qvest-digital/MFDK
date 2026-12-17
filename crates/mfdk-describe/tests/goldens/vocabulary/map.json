@@ -1,0 +1,32 @@
+{
+  "jsonSchema": {
+    "additionalProperties": {
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "propertyNames": {
+      "enum": [
+        "left",
+        "right"
+      ],
+      "type": "string"
+    },
+    "type": "object"
+  },
+  "vocabulary": {
+    "map": {
+      "key": {
+        "enum": {
+          "values": [
+            "left",
+            "right"
+          ]
+        }
+      },
+      "value": {
+        "u8": {}
+      }
+    }
+  }
+}

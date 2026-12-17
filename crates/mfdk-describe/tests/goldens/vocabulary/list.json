@@ -1,0 +1,17 @@
+{
+  "jsonSchema": {
+    "items": {
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "maxItems": 3,
+    "type": "array"
+  },
+  "vocabulary": {
+    "list": {
+      "maxLen": 3,
+      "u8": {}
+    }
+  }
+}

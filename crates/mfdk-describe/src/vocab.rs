@@ -1,0 +1,817 @@
+//! The closed type vocabulary of commands, state and parameters, and its
+//! two renderings: the vocabulary form the descriptor carries, and a
+//! closed JSON Schema.
+//!
+//! A type outside this vocabulary has no rendering and no canonical
+//! encoding. Floats are not in it, so content stays exact.
+//!
+//! ```
+//! use mfdk_describe::vocab::{Docs, Field, IntKind, Type};
+//! use serde_json::json;
+//!
+//! let ramp = Type::Struct {
+//!     fields: vec![
+//!         Field::new("to_q8", Type::int(IntKind::I32)).with_default(json!(0)),
+//!         Field::new("len", Type::int_in(IntKind::U32, 0..=48_000)).with_default(json!(0)),
+//!     ],
+//! };
+//! ramp.validate_state().unwrap();
+//! assert_eq!(
+//!     ramp.vocabulary(Docs::Omit).unwrap(),
+//!     json!({"struct": {
+//!         "to_q8": {"i32": {}, "default": 0},
+//!         "len": {"u32": {"range": [0, 48000]}, "default": 0},
+//!     }}),
+//! );
+//! ```
+
+use crate::codec;
+use serde_json::{Map, Value, json};
+use std::fmt;
+use std::ops::RangeInclusive;
+
+/// The largest magnitude a value of the vocabulary's integers takes,
+/// `2^53 - 1`. Every integer up to it is an exact IEEE 754 double, so it
+/// has one canonical JSON form (RFC 8785) and reaches an ECMAScript client
+/// unchanged.
+pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
+/// The top-level parameter name the MFDK keeps for its own keys
+/// `redundancy.enabled` and `redundancy.witness`, which select the
+/// redundancy mode of a booking.
+pub const RESERVED_PARAMETER: &str = "redundancy";
+
+/// The lowercase hyphenated form flow and source ids take.
+pub const UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+/// A fixed-width integer type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntKind {
+    U8,
+    U16,
+    U32,
+    /// Values `0..=MAX_SAFE_INTEGER`.
+    U64,
+    I8,
+    I16,
+    I32,
+    /// Values `-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER`.
+    I64,
+}
+
+impl IntKind {
+    /// The name the vocabulary form uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            IntKind::U8 => "u8",
+            IntKind::U16 => "u16",
+            IntKind::U32 => "u32",
+            IntKind::U64 => "u64",
+            IntKind::I8 => "i8",
+            IntKind::I16 => "i16",
+            IntKind::I32 => "i32",
+            IntKind::I64 => "i64",
+        }
+    }
+
+    /// The values the kind holds.
+    pub fn bounds(self) -> RangeInclusive<i64> {
+        match self {
+            IntKind::U8 => 0..=u8::MAX.into(),
+            IntKind::U16 => 0..=u16::MAX.into(),
+            IntKind::U32 => 0..=u32::MAX.into(),
+            IntKind::U64 => 0..=MAX_SAFE_INTEGER,
+            IntKind::I8 => i8::MIN.into()..=i8::MAX.into(),
+            IntKind::I16 => i16::MIN.into()..=i16::MAX.into(),
+            IntKind::I32 => i32::MIN.into()..=i32::MAX.into(),
+            IntKind::I64 => -MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER,
+        }
+    }
+}
+
+/// A type of the vocabulary.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    /// An integer, within `range` if one is given, else within the kind's
+    /// bounds.
+    Int {
+        kind: IntKind,
+        range: Option<RangeInclusive<i64>>,
+    },
+    Bool,
+    /// A numerator and a denominator above zero, as written; `2/4` and
+    /// `1/2` are different values.
+    Rational,
+    /// A media index, `0..=MAX_SAFE_INTEGER`.
+    Idx,
+    /// At most `max_len` Unicode code points.
+    String {
+        max_len: u32,
+    },
+    /// A flow id, a lowercase hyphenated UUID.
+    FlowId,
+    /// A source id, a lowercase hyphenated UUID.
+    SourceId,
+    /// One of `values`; an enum with fieldless variants.
+    Enum {
+        values: Vec<String>,
+    },
+    /// At most `max_len` items, in order.
+    List {
+        item: Box<Type>,
+        max_len: u32,
+    },
+    /// Distinct items; integers, strings, ids or enum values.
+    Set {
+        item: Box<Type>,
+    },
+    /// Members named by a string, id or enum value.
+    Map {
+        key: Box<Type>,
+        value: Box<Type>,
+    },
+    /// A value or none; not itself an option.
+    Option {
+        item: Box<Type>,
+    },
+    /// Named fields.
+    Struct {
+        fields: Vec<Field>,
+    },
+}
+
+/// The change class of a parameter: what a booking needs to take a new
+/// value of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// A rolling restart, replicas keeping their compatibility key.
+    Roll,
+    /// A roll to a new compatibility key.
+    Key,
+    /// A fresh booking.
+    Breaking,
+}
+
+impl Change {
+    /// The name the vocabulary form uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Change::Roll => "roll",
+            Change::Key => "key",
+            Change::Breaking => "breaking",
+        }
+    }
+}
+
+/// A named field of a struct.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub ty: Type,
+    /// The value an absent field takes; a field without one is required.
+    pub default: Option<Value>,
+    /// The change class, on parameters.
+    pub change: Option<Change>,
+    /// The description; documentation only.
+    pub doc: Option<String>,
+}
+
+/// Whether a rendering carries descriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Docs {
+    Include,
+    Omit,
+}
+
+/// A type outside the vocabulary's rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VocabError {
+    /// Where in the type, as a JSON Pointer over field names and the
+    /// segments `item`, `key` and `value`.
+    pub at: String,
+    pub kind: VocabErrorKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VocabErrorKind {
+    /// A range not within the kind's bounds, or empty.
+    Range,
+    /// A `max_len` of zero.
+    ZeroMaxLen,
+    /// An enum without values, or with an empty or repeated one.
+    EnumValues,
+    /// A struct field with an empty or repeated name.
+    FieldName,
+    /// A map key that is not a string, an id or an enum.
+    MapKey,
+    /// A set item that is not an integer, a string, an id or an enum.
+    SetItem,
+    /// An option of an option.
+    NestedOption,
+    /// A default that is not a value of its field's type.
+    Default(codec::Error),
+    /// A state field without a default.
+    MissingDefault,
+    /// A parameter without a change class.
+    MissingChange,
+    /// A parameter set that is not a struct.
+    NotAStruct,
+    /// A parameter named [`RESERVED_PARAMETER`].
+    Reserved,
+}
+
+impl fmt::Display for VocabError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match &self.kind {
+            VocabErrorKind::Range => "range outside the integer kind or empty".to_owned(),
+            VocabErrorKind::ZeroMaxLen => "max_len of zero".to_owned(),
+            VocabErrorKind::EnumValues => "enum values empty or repeated".to_owned(),
+            VocabErrorKind::FieldName => "field name empty or repeated".to_owned(),
+            VocabErrorKind::MapKey => "map key not a string, id or enum".to_owned(),
+            VocabErrorKind::SetItem => "set item not an integer, string, id or enum".to_owned(),
+            VocabErrorKind::NestedOption => "option of an option".to_owned(),
+            VocabErrorKind::Default(e) => format!("default is not a value of the type: {e}"),
+            VocabErrorKind::MissingDefault => "state field without a default".to_owned(),
+            VocabErrorKind::MissingChange => "parameter without a change class".to_owned(),
+            VocabErrorKind::NotAStruct => "parameter set is not a struct".to_owned(),
+            VocabErrorKind::Reserved => {
+                format!("parameter name `{RESERVED_PARAMETER}` is the MFDK's")
+            }
+        };
+        write!(f, "{what} at `{}`", self.at)
+    }
+}
+
+impl std::error::Error for VocabError {}
+
+impl Field {
+    /// A required field without change class or description.
+    pub fn new(name: impl Into<String>, ty: Type) -> Self {
+        Field {
+            name: name.into(),
+            ty,
+            default: None,
+            change: None,
+            doc: None,
+        }
+    }
+
+    pub fn with_default(mut self, value: Value) -> Self {
+        self.default = Some(value);
+        self
+    }
+
+    pub fn with_change(mut self, change: Change) -> Self {
+        self.change = Some(change);
+        self
+    }
+
+    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
+        self.doc = Some(doc.into());
+        self
+    }
+
+    /// The field's entry in the vocabulary form: its type's object with
+    /// `default`, `change` and `description` beside the type name.
+    pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
+        self.validate().map_err(|e| e.within(&self.name))?;
+        Ok(self.entry(docs))
+    }
+
+    fn entry(&self, docs: Docs) -> Value {
+        let mut entry = object(self.ty.render_vocabulary(docs));
+        if let Some(default) = self.full_default() {
+            entry.insert("default".to_owned(), default);
+        }
+        if let Some(change) = self.change {
+            entry.insert("change".to_owned(), change.name().into());
+        }
+        if let (Docs::Include, Some(doc)) = (docs, &self.doc) {
+            entry.insert("description".to_owned(), doc.as_str().into());
+        }
+        Value::Object(entry)
+    }
+
+    /// The default with every field of it present, the form both
+    /// renderings write. Only called on a validated field.
+    fn full_default(&self) -> Option<Value> {
+        let default = self.default.as_ref()?;
+        Some(codec::complete(&self.ty, default).expect("a validated default is a value"))
+    }
+
+    fn validate(&self) -> Result<(), VocabError> {
+        self.ty.validate()?;
+        if let Some(default) = &self.default {
+            codec::complete(&self.ty, default)
+                .map_err(|e| VocabError::here(VocabErrorKind::Default(e)))?;
+        }
+        Ok(())
+    }
+}
+
+impl Type {
+    /// An integer of `kind` over the kind's bounds.
+    pub fn int(kind: IntKind) -> Self {
+        Type::Int { kind, range: None }
+    }
+
+    /// An integer of `kind` within `range`.
+    pub fn int_in(kind: IntKind, range: RangeInclusive<i64>) -> Self {
+        Type::Int {
+            kind,
+            range: Some(range),
+        }
+    }
+
+    /// The values an integer or index takes; `None` for other types.
+    pub(crate) fn int_bounds(&self) -> Option<RangeInclusive<i64>> {
+        match self {
+            Type::Int { kind, range } => Some(range.clone().unwrap_or_else(|| kind.bounds())),
+            Type::Idx => Some(0..=MAX_SAFE_INTEGER),
+            _ => None,
+        }
+    }
+
+    /// Checks the vocabulary's rules, the defaults included.
+    pub fn validate(&self) -> Result<(), VocabError> {
+        match self {
+            Type::Int { kind, range } => {
+                if let Some(r) = range {
+                    let b = kind.bounds();
+                    if r.is_empty() || r.start() < b.start() || r.end() > b.end() {
+                        return Err(VocabError::here(VocabErrorKind::Range));
+                    }
+                }
+            }
+            Type::Bool | Type::Rational | Type::Idx | Type::FlowId | Type::SourceId => {}
+            Type::String { max_len } => nonzero(*max_len)?,
+            Type::Enum { values } => {
+                let mut seen = std::collections::BTreeSet::new();
+                if values.is_empty() || values.iter().any(|v| v.is_empty() || !seen.insert(v)) {
+                    return Err(VocabError::here(VocabErrorKind::EnumValues));
+                }
+            }
+            Type::List { item, max_len } => {
+                nonzero(*max_len)?;
+                item.validate().map_err(|e| e.within("item"))?;
+            }
+            Type::Set { item } => {
+                if !(item.is_name() || matches!(**item, Type::Int { .. } | Type::Idx)) {
+                    return Err(VocabError::here(VocabErrorKind::SetItem));
+                }
+                item.validate().map_err(|e| e.within("item"))?;
+            }
+            Type::Map { key, value } => {
+                if !key.is_name() {
+                    return Err(VocabError::here(VocabErrorKind::MapKey));
+                }
+                key.validate().map_err(|e| e.within("key"))?;
+                value.validate().map_err(|e| e.within("value"))?;
+            }
+            Type::Option { item } => {
+                if matches!(**item, Type::Option { .. }) {
+                    return Err(VocabError::here(VocabErrorKind::NestedOption));
+                }
+                item.validate().map_err(|e| e.within("item"))?;
+            }
+            Type::Struct { fields } => {
+                let mut seen = std::collections::BTreeSet::new();
+                for field in fields {
+                    if field.name.is_empty() || !seen.insert(&field.name) {
+                        return Err(VocabError::here(VocabErrorKind::FieldName).within(&field.name));
+                    }
+                    field.validate().map_err(|e| e.within(&field.name))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the rules of a state type: the vocabulary's, and a default
+    /// on every struct field at any depth, so a state written before a
+    /// field existed decodes.
+    pub fn validate_state(&self) -> Result<(), VocabError> {
+        self.validate()?;
+        self.every_field_defaulted()
+    }
+
+    fn every_field_defaulted(&self) -> Result<(), VocabError> {
+        match self {
+            Type::List { item, .. } | Type::Set { item } | Type::Option { item } => {
+                item.every_field_defaulted().map_err(|e| e.within("item"))
+            }
+            Type::Map { value, .. } => value.every_field_defaulted().map_err(|e| e.within("value")),
+            Type::Struct { fields } => fields.iter().try_for_each(|f| {
+                if f.default.is_none() {
+                    return Err(VocabError::here(VocabErrorKind::MissingDefault).within(&f.name));
+                }
+                f.ty.every_field_defaulted().map_err(|e| e.within(&f.name))
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks the rules of a function's parameter set: the vocabulary's, a
+    /// struct whose fields each carry a default and a change class, and no
+    /// field named [`RESERVED_PARAMETER`].
+    pub fn validate_parameters(&self) -> Result<(), VocabError> {
+        self.validate()?;
+        let Type::Struct { fields } = self else {
+            return Err(VocabError::here(VocabErrorKind::NotAStruct));
+        };
+        for f in fields {
+            let kind = if f.name == RESERVED_PARAMETER {
+                VocabErrorKind::Reserved
+            } else if f.default.is_none() {
+                VocabErrorKind::MissingDefault
+            } else if f.change.is_none() {
+                VocabErrorKind::MissingChange
+            } else {
+                continue;
+            };
+            return Err(VocabError::here(kind).within(&f.name));
+        }
+        Ok(())
+    }
+
+    /// The vocabulary form: an object with the type's name as its one
+    /// member, holding the type's attributes. A list, set or option holds
+    /// its item type's form, a list `maxLen` beside it.
+    pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
+        self.validate()?;
+        Ok(self.render_vocabulary(docs))
+    }
+
+    fn render_vocabulary(&self, docs: Docs) -> Value {
+        let (name, attributes) = match self {
+            Type::Int { kind, range } => {
+                let range = range.as_ref().filter(|r| **r != kind.bounds());
+                let attributes = match range {
+                    Some(r) => json!({"range": [r.start(), r.end()]}),
+                    None => json!({}),
+                };
+                (kind.name(), attributes)
+            }
+            Type::Bool => ("bool", json!({})),
+            Type::Rational => ("rational", json!({})),
+            Type::Idx => ("idx", json!({})),
+            Type::String { max_len } => ("string", json!({"maxLen": max_len})),
+            Type::FlowId => ("flowId", json!({})),
+            Type::SourceId => ("sourceId", json!({})),
+            Type::Enum { values } => ("enum", json!({"values": values})),
+            Type::List { item, max_len } => {
+                let mut attributes = object(item.render_vocabulary(docs));
+                attributes.insert("maxLen".to_owned(), (*max_len).into());
+                ("list", Value::Object(attributes))
+            }
+            Type::Set { item } => ("set", item.render_vocabulary(docs)),
+            Type::Map { key, value } => (
+                "map",
+                json!({"key": key.render_vocabulary(docs), "value": value.render_vocabulary(docs)}),
+            ),
+            Type::Option { item } => ("option", item.render_vocabulary(docs)),
+            Type::Struct { fields } => (
+                "struct",
+                Value::Object(
+                    fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.entry(docs)))
+                        .collect(),
+                ),
+            ),
+        };
+        json!({ name: attributes })
+    }
+
+    /// A JSON Schema of the type's values, closed: a struct admits only its
+    /// fields. It uses only keywords JSON Schema draft-07 and 2020-12 share,
+    /// and describes the values in the form the canonical encoding reads
+    /// and writes.
+    pub fn json_schema(&self) -> Result<Value, VocabError> {
+        self.validate()?;
+        Ok(self.render_schema())
+    }
+
+    fn render_schema(&self) -> Value {
+        match self {
+            Type::Int { .. } | Type::Idx => {
+                let b = self.int_bounds().expect("an integer type");
+                json!({"type": "integer", "minimum": b.start(), "maximum": b.end()})
+            }
+            Type::Bool => json!({"type": "boolean"}),
+            Type::Rational => json!({
+                "type": "object",
+                "properties": {
+                    "numerator": {"type": "integer", "minimum": -MAX_SAFE_INTEGER, "maximum": MAX_SAFE_INTEGER},
+                    "denominator": {"type": "integer", "minimum": 1, "maximum": MAX_SAFE_INTEGER},
+                },
+                "required": ["numerator", "denominator"],
+                "additionalProperties": false,
+            }),
+            Type::String { max_len } => json!({"type": "string", "maxLength": max_len}),
+            Type::FlowId | Type::SourceId => json!({"type": "string", "pattern": UUID_PATTERN}),
+            Type::Enum { values } => json!({"type": "string", "enum": values}),
+            Type::List { item, max_len } => {
+                json!({"type": "array", "items": item.render_schema(), "maxItems": max_len})
+            }
+            Type::Set { item } => {
+                json!({"type": "array", "items": item.render_schema(), "uniqueItems": true})
+            }
+            Type::Map { key, value } => json!({
+                "type": "object",
+                "propertyNames": key.render_schema(),
+                "additionalProperties": value.render_schema(),
+            }),
+            Type::Option { item } => json!({"anyOf": [item.render_schema(), {"type": "null"}]}),
+            Type::Struct { fields } => {
+                let mut properties = Map::new();
+                let mut required = Vec::new();
+                for f in fields {
+                    let mut schema = object(f.ty.render_schema());
+                    match f.full_default() {
+                        Some(default) => {
+                            schema.insert("default".to_owned(), default);
+                        }
+                        None => required.push(Value::from(f.name.as_str())),
+                    }
+                    if let Some(doc) = &f.doc {
+                        schema.insert("description".to_owned(), doc.as_str().into());
+                    }
+                    properties.insert(f.name.clone(), Value::Object(schema));
+                }
+                let mut schema = json!({
+                    "type": "object",
+                    "properties": properties,
+                    "additionalProperties": false,
+                });
+                if !required.is_empty() {
+                    schema["required"] = Value::Array(required);
+                }
+                schema
+            }
+        }
+    }
+
+    /// A string, id or enum: a type whose values are JSON strings.
+    pub(crate) fn is_name(&self) -> bool {
+        matches!(
+            self,
+            Type::String { .. } | Type::FlowId | Type::SourceId | Type::Enum { .. }
+        )
+    }
+}
+
+/// The MFDK's own parameter group, added to the closed parameter set of a
+/// function that offers more than one redundancy mode: `enabled` selects
+/// lockstep over a singleton, and `witness`, read only when `enabled` is
+/// true, two engines and a witness over lockstep N. Both are `breaking`.
+pub fn redundancy_parameter(enabled: bool, witness: bool) -> Field {
+    let group = Type::Struct {
+        fields: vec![
+            Field::new("enabled", Type::Bool)
+                .with_default(enabled.into())
+                .with_change(Change::Breaking)
+                .with_doc("Run replicated: lockstep, or two engines and a witness."),
+            Field::new("witness", Type::Bool)
+                .with_default(witness.into())
+                .with_change(Change::Breaking)
+                .with_doc(
+                    "Two engines and a witness instead of lockstep N; read when enabled is true.",
+                ),
+        ],
+    };
+    Field::new(RESERVED_PARAMETER, group)
+        .with_default(json!({"enabled": enabled, "witness": witness}))
+        .with_change(Change::Breaking)
+        .with_doc("The redundancy mode of the booking.")
+}
+
+impl VocabError {
+    fn here(kind: VocabErrorKind) -> Self {
+        VocabError {
+            at: String::new(),
+            kind,
+        }
+    }
+
+    fn within(mut self, segment: &str) -> Self {
+        self.at = format!("/{}{}", codec::escape_pointer(segment), self.at);
+        self
+    }
+}
+
+fn nonzero(max_len: u32) -> Result<(), VocabError> {
+    if max_len == 0 {
+        return Err(VocabError::here(VocabErrorKind::ZeroMaxLen));
+    }
+    Ok(())
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => unreachable!("every rendering of a type is an object"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(ty: &Type) -> VocabErrorKind {
+        ty.validate().unwrap_err().kind
+    }
+
+    #[test]
+    fn refuses_ranges_outside_the_kind_or_empty() {
+        assert_eq!(
+            kind(&Type::int_in(IntKind::U8, 0..=256)),
+            VocabErrorKind::Range
+        );
+        assert_eq!(
+            kind(&Type::int_in(IntKind::U16, -1..=1)),
+            VocabErrorKind::Range
+        );
+        #[allow(clippy::reversed_empty_ranges)]
+        let empty = Type::int_in(IntKind::I32, 2..=1);
+        assert_eq!(kind(&empty), VocabErrorKind::Range);
+        let beyond = Type::int_in(IntKind::U64, 0..=MAX_SAFE_INTEGER + 1);
+        assert_eq!(kind(&beyond), VocabErrorKind::Range);
+        assert!(Type::int_in(IntKind::I8, -128..=127).validate().is_ok());
+    }
+
+    #[test]
+    fn refuses_zero_max_len() {
+        assert_eq!(
+            kind(&Type::String { max_len: 0 }),
+            VocabErrorKind::ZeroMaxLen
+        );
+        let list = Type::List {
+            item: Box::new(Type::Bool),
+            max_len: 0,
+        };
+        assert_eq!(kind(&list), VocabErrorKind::ZeroMaxLen);
+    }
+
+    #[test]
+    fn refuses_empty_or_repeated_enum_values() {
+        for values in [vec![], vec!["a", "a"], vec![""]] {
+            let ty = Type::Enum {
+                values: values.into_iter().map(String::from).collect(),
+            };
+            assert_eq!(kind(&ty), VocabErrorKind::EnumValues);
+        }
+    }
+
+    #[test]
+    fn refuses_repeated_field_names_with_their_path() {
+        let ty = Type::Struct {
+            fields: vec![Field::new(
+                "outer",
+                Type::Struct {
+                    fields: vec![Field::new("a", Type::Bool), Field::new("a", Type::Bool)],
+                },
+            )],
+        };
+        let err = ty.validate().unwrap_err();
+        assert_eq!(err.kind, VocabErrorKind::FieldName);
+        assert_eq!(err.at, "/outer/a");
+    }
+
+    #[test]
+    fn refuses_map_keys_and_set_items_without_an_order() {
+        let map = Type::Map {
+            key: Box::new(Type::int(IntKind::U8)),
+            value: Box::new(Type::Bool),
+        };
+        assert_eq!(kind(&map), VocabErrorKind::MapKey);
+        let set = Type::Set {
+            item: Box::new(Type::Rational),
+        };
+        assert_eq!(kind(&set), VocabErrorKind::SetItem);
+        let set = Type::Set {
+            item: Box::new(Type::int(IntKind::I64)),
+        };
+        assert!(set.validate().is_ok());
+    }
+
+    #[test]
+    fn refuses_an_option_of_an_option() {
+        let inner = Type::Option {
+            item: Box::new(Type::Bool),
+        };
+        assert_eq!(
+            kind(&Type::Option {
+                item: Box::new(inner)
+            }),
+            VocabErrorKind::NestedOption
+        );
+    }
+
+    #[test]
+    fn refuses_a_default_outside_the_type() {
+        let ty = Type::Struct {
+            fields: vec![Field::new("n", Type::int(IntKind::U8)).with_default(json!(300))],
+        };
+        let err = ty.validate().unwrap_err();
+        assert!(matches!(err.kind, VocabErrorKind::Default(_)));
+        assert_eq!(err.at, "/n");
+    }
+
+    #[test]
+    fn state_needs_a_default_on_every_field_at_any_depth() {
+        let inner = Type::Struct {
+            fields: vec![Field::new("x", Type::Bool)],
+        };
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new(
+                    "items",
+                    Type::List {
+                        item: Box::new(inner),
+                        max_len: 4,
+                    },
+                )
+                .with_default(json!([])),
+            ],
+        };
+        ty.validate().unwrap();
+        let err = ty.validate_state().unwrap_err();
+        assert_eq!(err.kind, VocabErrorKind::MissingDefault);
+        assert_eq!(err.at, "/items/item/x");
+    }
+
+    #[test]
+    fn parameters_need_default_and_change_and_leave_the_reserved_name() {
+        let field = || Field::new("gain", Type::int(IntKind::I32));
+        let set = |f: Field| Type::Struct { fields: vec![f] };
+        assert_eq!(
+            set(field()).validate_parameters().unwrap_err().kind,
+            VocabErrorKind::MissingDefault
+        );
+        assert_eq!(
+            set(field().with_default(json!(0)))
+                .validate_parameters()
+                .unwrap_err()
+                .kind,
+            VocabErrorKind::MissingChange
+        );
+        set(field().with_default(json!(0)).with_change(Change::Key))
+            .validate_parameters()
+            .unwrap();
+        assert_eq!(
+            set(redundancy_parameter(true, false))
+                .validate_parameters()
+                .unwrap_err()
+                .kind,
+            VocabErrorKind::Reserved
+        );
+        assert_eq!(
+            Type::Bool.validate_parameters().unwrap_err().kind,
+            VocabErrorKind::NotAStruct
+        );
+    }
+
+    #[test]
+    fn a_full_range_renders_as_no_range() {
+        let explicit = Type::int_in(IntKind::U16, 0..=65535);
+        assert_eq!(
+            explicit.vocabulary(Docs::Omit).unwrap(),
+            Type::int(IntKind::U16).vocabulary(Docs::Omit).unwrap()
+        );
+    }
+
+    #[test]
+    fn descriptions_render_only_when_included() {
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new("description", Type::Bool)
+                    .with_default(json!(false))
+                    .with_doc("A field named like the documentation key."),
+            ],
+        };
+        assert_eq!(
+            ty.vocabulary(Docs::Omit).unwrap(),
+            json!({"struct": {"description": {"bool": {}, "default": false}}})
+        );
+        assert_eq!(
+            ty.vocabulary(Docs::Include).unwrap()["struct"]["description"]["description"],
+            json!("A field named like the documentation key.")
+        );
+    }
+
+    #[test]
+    fn defaults_render_with_every_field_present() {
+        let inner = Type::Struct {
+            fields: vec![
+                Field::new("a", Type::Bool).with_default(json!(true)),
+                Field::new("b", Type::int(IntKind::U8)).with_default(json!(7)),
+            ],
+        };
+        let field = Field::new("inner", inner).with_default(json!({}));
+        assert_eq!(
+            field.vocabulary(Docs::Omit).unwrap()["default"],
+            json!({"a": true, "b": 7})
+        );
+    }
+}

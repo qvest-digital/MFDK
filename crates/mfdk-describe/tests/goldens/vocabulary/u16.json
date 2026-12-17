@@ -1,0 +1,15 @@
+{
+  "jsonSchema": {
+    "maximum": 64,
+    "minimum": 1,
+    "type": "integer"
+  },
+  "vocabulary": {
+    "u16": {
+      "range": [
+        1,
+        64
+      ]
+    }
+  }
+}

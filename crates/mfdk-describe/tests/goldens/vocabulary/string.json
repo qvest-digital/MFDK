@@ -1,0 +1,11 @@
+{
+  "jsonSchema": {
+    "maxLength": 4,
+    "type": "string"
+  },
+  "vocabulary": {
+    "string": {
+      "maxLen": 4
+    }
+  }
+}
