@@ -1,0 +1,416 @@
+//! The threads of the contact exchange. The contact thread wakes every
+//! period p on the TAI clock, folds the reports received since, sends this
+//! voter's report to every peer and applies the quorum gate; it does not
+//! allocate. The contact I/O thread carries the reports over TLS, on a
+//! listener of their own, so the log's traffic never queues ahead of them.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinSet;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::contact::{Contact, PERIOD, Stats};
+use crate::net::{Endpoint, accept, connect};
+use crate::quorum::{CheckQuorum, check};
+use crate::report::{Config, Ids, MAX_REPORT, Report, decode, encode};
+use crate::{NodeId, Raft};
+
+/// How long a failed connection to a peer's contact listener waits before
+/// it is dialed again, and a failed accept before the next.
+const REDIAL: Duration = Duration::from_millis(100);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clock(id: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write to, and every caller passes
+    // a clock id Linux defines.
+    let r = unsafe { libc::clock_gettime(id, &mut ts) };
+    assert_eq!(r, 0, "clock_gettime({id})");
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// The TAI clock, in ns.
+pub fn tai_now() -> u64 {
+    clock(libc::CLOCK_TAI)
+}
+
+fn sleep_until(tai: u64) {
+    let ts = libc::timespec {
+        tv_sec: (tai / 1_000_000_000) as libc::time_t,
+        tv_nsec: (tai % 1_000_000_000) as libc::c_long,
+    };
+    // SAFETY: `ts` is a valid timespec, and with TIMER_ABSTIME the
+    // remainder pointer is not used, so it may be null.
+    while unsafe {
+        libc::clock_nanosleep(
+            libc::CLOCK_TAI,
+            libc::TIMER_ABSTIME,
+            &ts,
+            std::ptr::null_mut(),
+        )
+    } == libc::EINTR
+    {}
+}
+
+/// One peer's latest report frame, in or out. A newer one replaces it.
+struct Slot {
+    peer: NodeId,
+    frame: Mutex<Frame>,
+    ready: Notify,
+}
+
+struct Frame {
+    buf: Box<[u8; MAX_REPORT]>,
+    len: usize,
+    /// When it arrived, on the TAI clock.
+    at: u64,
+    fresh: bool,
+}
+
+impl Slot {
+    fn new(peer: NodeId) -> Arc<Slot> {
+        Arc::new(Slot {
+            peer,
+            frame: Mutex::new(Frame {
+                buf: Box::new([0; MAX_REPORT]),
+                len: 0,
+                at: 0,
+                fresh: false,
+            }),
+            ready: Notify::new(),
+        })
+    }
+
+    fn put(&self, bytes: &[u8], at: u64) {
+        let mut f = lock(&self.frame);
+        f.buf[..bytes.len()].copy_from_slice(bytes);
+        (f.len, f.at, f.fresh) = (bytes.len(), at, true);
+        drop(f);
+        self.ready.notify_one();
+    }
+
+    fn encode(&self, report: &Report) {
+        let mut f = lock(&self.frame);
+        if let Ok(len) = encode(report, &mut f.buf) {
+            (f.len, f.fresh) = (len, true);
+            drop(f);
+            self.ready.notify_one();
+        }
+    }
+
+    /// Copies a frame not taken before into `into`; returns its length and
+    /// arrival.
+    fn take(&self, into: &mut [u8]) -> Option<(usize, u64)> {
+        let mut f = lock(&self.frame);
+        if !f.fresh {
+            return None;
+        }
+        f.fresh = false;
+        into[..f.len].copy_from_slice(&f.buf[..f.len]);
+        Some((f.len, f.at))
+    }
+}
+
+/// What the contact thread measured: the core's [`Stats`], the periods it
+/// ran and the CPU time it took.
+#[derive(Clone, Debug, Default)]
+pub struct Load {
+    pub stats: Stats,
+    pub periods: u64,
+    pub cpu_ns: u64,
+}
+
+struct Shared {
+    contact: Mutex<Contact>,
+    load: Mutex<Load>,
+    may_lead: AtomicBool,
+    /// The w in force, in ns.
+    w: AtomicU64,
+    stop: AtomicBool,
+}
+
+/// Aborts the process when the thread holding it ends before the exchange
+/// stops: without either thread the voter sends or folds no reports and
+/// withholds every tick, and `may_lead` keeps its last value.
+struct Watch<'a>(&'a AtomicBool);
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        if !self.0.load(Ordering::Relaxed) {
+            let name = std::thread::current().name().map(str::to_owned);
+            eprintln!("thread {name:?} of the contact exchange ended");
+            std::process::abort();
+        }
+    }
+}
+
+/// A running contact exchange. Dropping it stops both threads.
+pub struct Exchange {
+    shared: Arc<Shared>,
+    stop_io: Option<oneshot::Sender<()>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Exchange {
+    /// Starts the contact thread and the contact I/O thread. `peers` holds
+    /// the contact address of every other voter; reports from any other
+    /// node are dropped. `listener` is this voter's contact listener, and
+    /// `endpoint` the one the log's channels use, so a peer's refusal holds
+    /// back both.
+    pub fn start(
+        contact: Contact,
+        raft: Raft,
+        peers: Vec<(NodeId, String)>,
+        listener: std::net::TcpListener,
+        acceptor: TlsAcceptor,
+        connector: TlsConnector,
+        endpoint: Endpoint,
+    ) -> io::Result<Exchange> {
+        let w = contact.timing(tai_now()).w;
+        let inboxes: Arc<Vec<_>> = Arc::new(peers.iter().map(|p| Slot::new(p.0)).collect());
+        let outboxes: Vec<_> = peers.iter().map(|p| Slot::new(p.0)).collect();
+        let shared = Arc::new(Shared {
+            contact: Mutex::new(contact),
+            load: Mutex::default(),
+            may_lead: AtomicBool::new(false),
+            w: AtomicU64::new(w),
+            stop: AtomicBool::new(false),
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        listener.set_nonblocking(true)?;
+        let listener = {
+            let _entered = runtime.enter();
+            TcpListener::from_std(listener)?
+        };
+        let (stop_io, stopped) = oneshot::channel();
+        let senders: Vec<_> = peers.into_iter().zip(outboxes.iter().cloned()).collect();
+        let receivers = inboxes.clone();
+        let io_shared = shared.clone();
+        let io = std::thread::Builder::new()
+            .name("contact-io".into())
+            .spawn(move || {
+                let _watch = Watch(&io_shared.stop);
+                runtime.block_on(async {
+                    for ((_, addr), slot) in senders {
+                        let (tls, endpoint) = (connector.clone(), endpoint.clone());
+                        tokio::spawn(send(slot, addr, tls, endpoint, io_shared.clone()));
+                    }
+                    tokio::select! {
+                        _ = stopped => {}
+                        _ = receive(listener, acceptor, endpoint, receivers) => {}
+                    }
+                })
+            })?;
+
+        let thread = shared.clone();
+        let contact = std::thread::Builder::new()
+            .name("contact".into())
+            .spawn(move || run(&thread, &raft, &inboxes, &outboxes))?;
+        Ok(Exchange {
+            shared,
+            stop_io: Some(stop_io),
+            threads: vec![contact, io],
+        })
+    }
+
+    /// Runs `f` on the contact core with the TAI time now, between two
+    /// periods of the contact thread.
+    pub fn with<R>(&self, f: impl FnOnce(&mut Contact, u64) -> R) -> R {
+        let mut contact = lock(&self.shared.contact);
+        f(&mut contact, tai_now())
+    }
+
+    pub fn load(&self) -> Load {
+        lock(&self.shared.load).clone()
+    }
+
+    /// Whether this voter leads within its quorum, as the quorum gate last
+    /// found: only then may it stamp, append, answer forwarded writes and
+    /// hold the registrar role.
+    pub fn may_lead(&self) -> bool {
+        self.shared.may_lead.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop_io.take() {
+            let _ = stop.send(());
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The configuration `raft` holds newest, if it changed since `seen`.
+fn newest_config(raft: &Raft, seen: &mut Option<Config>, contact: &mut Contact) {
+    let metrics = raft.metrics();
+    let m = metrics.borrow();
+    let stored = &m.membership_config;
+    if seen.as_ref().is_some_and(|c| c.id == *stored.log_id()) {
+        return;
+    }
+    let mut config = Config {
+        id: *stored.log_id(),
+        ..Config::default()
+    };
+    for set in stored.membership().get_joint_config() {
+        let _ = config.sets.push(set.iter().copied().collect());
+    }
+    let learners: Ids = stored.membership().learner_ids().collect();
+    contact.set_config(config.clone(), &learners);
+    *seen = Some(config);
+}
+
+fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot>]) {
+    let _watch = Watch(&shared.stop);
+    let mut frame = Box::new([0; MAX_REPORT]);
+    let mut gate = CheckQuorum::new(raft.config().election_timeout_min);
+    let mut seen = None;
+    let started = std::time::Instant::now();
+    let mut periods = 0;
+    let mut next = tai_now().next_multiple_of(PERIOD);
+    while !shared.stop.load(Ordering::Relaxed) {
+        sleep_until(next);
+        let mut contact = lock(&shared.contact);
+        newest_config(raft, &mut seen, &mut contact);
+        // Read once the core and the metrics are held, so a wait for
+        // either does not date what this period learns and sends early.
+        let now = tai_now();
+        contact.record_jitter(now.saturating_sub(next));
+        shared.w.store(contact.timing(now).w, Ordering::Relaxed);
+        for slot in inboxes {
+            let Some((len, at)) = slot.take(&mut frame[..]) else {
+                continue;
+            };
+            if let Ok(report) = decode(&frame[..len])
+                && report.from == slot.peer
+            {
+                contact.fold(&report, at, now);
+            }
+        }
+        contact.period(now, |to, report| {
+            if let Some(slot) = outboxes.iter().find(|s| s.peer == to) {
+                slot.encode(report);
+            }
+        });
+        let majority_contact = contact.majority_contact(now);
+        periods += 1;
+        if let Ok(mut load) = shared.load.try_lock() {
+            contact.stats(&mut load.stats);
+            load.periods = periods;
+            load.cpu_ns = clock(libc::CLOCK_THREAD_CPUTIME_ID);
+        }
+        drop(contact);
+
+        let now_ms = started.elapsed().as_millis() as u64;
+        check(&mut gate, raft, majority_contact, now_ms);
+        shared.may_lead.store(gate.may_lead(), Ordering::Relaxed);
+        next += PERIOD;
+        let late = tai_now();
+        if next <= late {
+            next = late.next_multiple_of(PERIOD);
+        }
+    }
+}
+
+/// Writes each new frame of `slot` to its peer's contact listener at
+/// `addr`. A write that does not drain within the w in force drops the
+/// connection.
+async fn send(
+    slot: Arc<Slot>,
+    addr: String,
+    tls: TlsConnector,
+    endpoint: Endpoint,
+    shared: Arc<Shared>,
+) {
+    let mut buf = vec![0; MAX_REPORT];
+    let mut conn = None;
+    let mut dial_at = tokio::time::Instant::now();
+    loop {
+        slot.ready.notified().await;
+        let Some((len, _)) = slot.take(&mut buf) else {
+            continue;
+        };
+        if conn.is_none() && tokio::time::Instant::now() >= dial_at {
+            let dialed = tokio::time::timeout(REDIAL, connect(&tls, &endpoint, slot.peer, &addr));
+            conn = dialed.await.ok().and_then(Result::ok);
+            dial_at = tokio::time::Instant::now() + REDIAL;
+        }
+        let Some(stream) = conn.as_mut() else {
+            continue;
+        };
+        let write = async {
+            stream.write_all(&buf[..len]).await?;
+            stream.flush().await
+        };
+        let within = Duration::from_nanos(shared.w.load(Ordering::Relaxed));
+        if !matches!(tokio::time::timeout(within, write).await, Ok(Ok(()))) {
+            conn = None;
+        }
+    }
+}
+
+/// Accepts peers on the contact listener and puts each report they send
+/// into the sender's inbox. A failed accept, such as one out of file
+/// descriptors, is tried again after a pause.
+async fn receive(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    endpoint: Endpoint,
+    inboxes: Arc<Vec<Arc<Slot>>>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else {
+            tokio::time::sleep(REDIAL).await;
+            continue;
+        };
+        while connections.try_join_next().is_some() {}
+        let (tls, endpoint, inboxes) = (tls.clone(), endpoint.clone(), inboxes.clone());
+        connections.spawn(async move { read_reports(tcp, &tls, &endpoint, &inboxes).await });
+    }
+}
+
+async fn read_reports(
+    tcp: TcpStream,
+    tls: &TlsAcceptor,
+    endpoint: &Endpoint,
+    inboxes: &[Arc<Slot>],
+) -> io::Result<()> {
+    let (mut stream, from) = accept(tcp, tls, endpoint).await?;
+    let Some(slot) = inboxes.iter().find(|s| s.peer == from) else {
+        return Err(io::Error::other(format!("node {from} is no peer")));
+    };
+    let mut buf = vec![0; MAX_REPORT];
+    loop {
+        stream.read_exact(&mut buf[..4]).await?;
+        let len = 4 + u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        if len > MAX_REPORT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "report too long",
+            ));
+        }
+        stream.read_exact(&mut buf[4..len]).await?;
+        slot.put(&buf[..len], tai_now());
+    }
+}

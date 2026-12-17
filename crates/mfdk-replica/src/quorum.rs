@@ -7,6 +7,30 @@
 //! heartbeats come back at the start of every term it leads, and once the
 //! contact exchange shows majority contact again.
 
+use openraft::ServerState;
+
+use crate::Raft;
+
+/// Feeds `raft`'s metrics and the contact exchange's `majority_contact` to
+/// `gate`, and applies the heartbeat setting it returns. `now_ms` is a
+/// monotonic clock.
+pub fn check(gate: &mut CheckQuorum, raft: &Raft, majority_contact: bool, now_ms: u64) {
+    let observed = {
+        let metrics = raft.metrics();
+        let m = metrics.borrow();
+        Observed {
+            leader: m.state == ServerState::Leader,
+            term: m.current_term,
+            quorum_ack_ms: m.millis_since_quorum_ack,
+            majority_contact,
+            now_ms,
+        }
+    };
+    if let Some(on) = gate.observe(observed) {
+        raft.runtime_config().heartbeat(on);
+    }
+}
+
 /// What the gate reads each period.
 #[derive(Clone, Copy, Debug)]
 pub struct Observed {

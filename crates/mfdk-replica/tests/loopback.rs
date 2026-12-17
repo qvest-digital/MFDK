@@ -2,13 +2,19 @@
 //! on loopback, and certificates from one instance CA.
 
 mod common;
+#[path = "common/tls.rs"]
+mod tls;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use mfdk_replica::contact::{Contact, Held, PERIOD, Timing};
+use mfdk_replica::exchange::Exchange;
 use mfdk_replica::net::{Endpoint, Network, Refusal, serve};
+use mfdk_replica::report::Role;
 use mfdk_replica::state::StateMachine;
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
 use mfdk_replica::wire::{Hello, WIRE, Wire};
@@ -16,22 +22,16 @@ use mfdk_replica::{Error, NodeId, Raft};
 use openraft::error::RPCError;
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::VoteRequest;
-use openraft::{BasicNode, ServerState, Vote};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-};
+use openraft::{BasicNode, CommittedLeaderId, LogId, ServerState, Vote};
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_rustls::rustls::crypto::ring;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio_rustls::rustls::server::WebPkiClientVerifier;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use common::Log;
+use tls::Ca;
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(30));
 
@@ -42,69 +42,6 @@ fn config() -> openraft::Config {
         election_timeout_min: 3000,
         election_timeout_max: 6000,
         ..mfdk_replica::config()
-    }
-}
-
-struct Ca(CertifiedIssuer<'static, KeyPair>);
-
-impl Ca {
-    fn new() -> Ca {
-        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        Ca(CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap())
-    }
-
-    /// A TLS acceptor and connector that present a leaf of this CA and
-    /// accept only peers holding one.
-    fn tls(&self) -> (TlsAcceptor, TlsConnector) {
-        self.tls_with(true)
-    }
-
-    /// As [`Ca::tls`]; without `client_auth`, the acceptor asks for no
-    /// client certificate and the connector presents none.
-    fn tls_with(&self, client_auth: bool) -> (TlsAcceptor, TlsConnector) {
-        let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
-        let leaf = params.signed_by(&key, &self.0).unwrap();
-        let chain = vec![leaf.der().clone()];
-        let key = || PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-
-        let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::clone(self.0.der())).unwrap();
-        let roots = Arc::new(roots);
-        // ring needs no C build beyond a compiler; post-quantum key exchange
-        // is not what these tests check.
-        #[allow(deprecated)]
-        let provider = Arc::new(ring::default_provider());
-        let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-            .build()
-            .unwrap();
-        let server = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .unwrap();
-        let server = if client_auth {
-            server.with_client_cert_verifier(verifier)
-        } else {
-            server.with_no_client_auth()
-        };
-        let server = server.with_single_cert(chain.clone(), key()).unwrap();
-        let client = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots);
-        let client = if client_auth {
-            client.with_client_auth_cert(chain, key()).unwrap()
-        } else {
-            client.with_no_client_auth()
-        };
-        (
-            TlsAcceptor::from(Arc::new(server)),
-            TlsConnector::from(Arc::new(client)),
-        )
     }
 }
 
@@ -520,4 +457,256 @@ async fn a_follower_far_behind_on_large_entries_catches_up() {
     let bodies = lagging.log.bodies();
     assert_eq!(bodies.len(), 400);
     assert_eq!(bodies[399][..4], 399u32.to_le_bytes());
+}
+
+/// A forwarder from a loopback port to `to`. While cut, it closes every
+/// connection on its next bytes and drops new ones.
+struct Link {
+    addr: String,
+    cut: Arc<AtomicBool>,
+}
+
+async fn link(to: String) -> Link {
+    let near = listener().await;
+    let addr = near.local_addr().unwrap().to_string();
+    let cut = Arc::new(AtomicBool::new(false));
+    let is_cut = cut.clone();
+    tokio::spawn(async move {
+        while let Ok((a, _)) = near.accept().await {
+            if is_cut.load(Ordering::Relaxed) {
+                continue;
+            }
+            let (to, cut) = (to.clone(), is_cut.clone());
+            tokio::spawn(async move {
+                let Ok(b) = TcpStream::connect(&to).await else {
+                    return;
+                };
+                let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
+                tokio::select! {
+                    _ = pump(ar, bw, &cut) => {}
+                    _ = pump(br, aw, &cut) => {}
+                }
+            });
+        }
+    });
+    Link { addr, cut }
+}
+
+async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, cut: &AtomicBool) {
+    let mut buf = vec![0; 16 << 10];
+    while let Ok(n) = from.read(&mut buf).await {
+        if n == 0 || cut.load(Ordering::Relaxed) || to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+const MS: u64 = 1_000_000;
+
+/// The contact exchanges of `voters`, each report crossing a [`Link`] per
+/// direction.
+struct Contacts {
+    exchanges: Vec<Exchange>,
+    links: BTreeMap<(NodeId, NodeId), Link>,
+}
+
+impl Contacts {
+    async fn start(ca: &Ca, voters: &[Voter]) -> Contacts {
+        let listeners: Vec<_> = voters
+            .iter()
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut links = BTreeMap::new();
+        for (from, to) in voters
+            .iter()
+            .flat_map(|a| voters.iter().map(move |b| (a, b)))
+        {
+            if from.id != to.id {
+                let at = listeners[to.id as usize - 1].local_addr().unwrap();
+                links.insert((from.id, to.id), link(at.to_string()).await);
+            }
+        }
+        let mut exchanges = vec![];
+        for (voter, listener) in voters.iter().zip(listeners) {
+            let peers = voters
+                .iter()
+                .filter(|p| p.id != voter.id)
+                .map(|p| (p.id, links[&(voter.id, p.id)].addr.clone()))
+                .collect();
+            let timing = Timing {
+                w: 8 * MS,
+                g: 6 * MS,
+                d: 10 * MS,
+                cap: 80 * MS,
+            };
+            let (acceptor, connector) = ca.tls();
+            let contact = Contact::new(voter.id, Role::Engine, timing);
+            let raft = voter.raft.clone();
+            let endpoint = voter.endpoint.clone();
+            exchanges.push(
+                Exchange::start(
+                    contact, raft, peers, listener, acceptor, connector, endpoint,
+                )
+                .unwrap(),
+            );
+        }
+        Contacts { exchanges, links }
+    }
+
+    fn cut(&self, from: NodeId, to: NodeId, cut: bool) {
+        self.links[&(from, to)].cut.store(cut, Ordering::Relaxed);
+    }
+
+    fn of(&self, voter: NodeId) -> &Exchange {
+        &self.exchanges[voter as usize - 1]
+    }
+
+    /// Whether `voter` passed the fence for a tick that ends now.
+    fn passes(&self, voter: NodeId) -> bool {
+        self.of(voter)
+            .with(|c, now| c.passed(now - 20 * MS, now, now, now))
+    }
+
+    fn held(&self, voter: NodeId, log_id: LogId<NodeId>) -> Option<Held> {
+        self.of(voter).with(|c, _| {
+            let known = c.known().iter().find(|k| k.log_id == log_id);
+            known.map(|k| k.held)
+        })
+    }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("not within 5 s: {what}");
+}
+
+async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3]) -> (Vec<Voter>, Contacts) {
+    let v = three(ca, dirs).await;
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
+    let contacts = Contacts::start(ca, &v).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+    (v, contacts)
+}
+
+// The fence reads only the contact exchange: a voter cut off from both
+// others withholds every tick, while the two others keep passing and the
+// log keeps committing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voter_cut_off_withholds_while_the_majority_commits() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (v, contacts) = three_in_contact(&ca, &dirs).await;
+    for other in [1, 2] {
+        contacts.cut(3, other, true);
+        contacts.cut(other, 3, true);
+    }
+    until("3 withholds", || !contacts.passes(3)).await;
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"b").await;
+    for _ in 0..100 {
+        assert!(!contacts.passes(3), "a voter cut off never passes");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    until("1 and 2 pass", || contacts.passes(1) && contacts.passes(2)).await;
+}
+
+// The leader 1 never reaches follower 3. Follower 2 lists an entry to 3
+// with its commit: in time, 3 holds it; after the entry's apply deadline,
+// 3 leaves it unresolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (_v, contacts) = three_in_contact(&ca, &dirs).await;
+    contacts.cut(1, 3, true);
+    contacts.cut(3, 1, true);
+    let entry = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    let commit = |log_id, apply_ns| {
+        for voter in [1, 2] {
+            contacts
+                .of(voter)
+                .with(|c, now| c.committed(log_id, now + apply_ns, None, now));
+        }
+    };
+
+    commit(entry(100), 500 * MS);
+    until("3 learns it", || contacts.held(3, entry(100)).is_some()).await;
+    assert_eq!(contacts.held(3, entry(100)), Some(Held::InTime));
+
+    contacts.cut(2, 3, true);
+    commit(entry(101), 50 * MS);
+    // Its deadline is 30 ms away.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(contacts.held(3, entry(101)), None);
+    contacts.cut(2, 3, false);
+    until("3 learns it", || contacts.held(3, entry(101)).is_some()).await;
+    assert_eq!(contacts.held(3, entry(101)), Some(Held::Unresolved));
+}
+
+// Reports keep their period while the log carries a burst of large
+// entries: no voter holds another silent, and the contact thread runs
+// nearly every period. The bounds are loose, for a runner without
+// real-time scheduling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contact_holds_under_log_load() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (v, contacts) = three_in_contact(&ca, &dirs).await;
+    let leader = v[0].raft.clone();
+    let periods = |c: &Contacts| (1..=3).map(|i| c.of(i).load().periods).min().unwrap();
+    let (started, before) = (std::time::Instant::now(), periods(&contacts));
+    let load = tokio::spawn(async move {
+        // 9.6 MB, within the store's bound.
+        for _ in 0..150 {
+            leader.client_write(vec![7; 64 << 10]).await.unwrap();
+        }
+    });
+    let (mut samples, mut heard) = (0, 0);
+    while !load.is_finished() {
+        samples += 1;
+        let silent = |i: NodeId| {
+            let others = (1..=3).filter(move |&p| p != i);
+            contacts
+                .of(i)
+                .with(|c, now| others.clone().any(|p| c.silent(p, now)))
+        };
+        heard += u32::from(!(1..=3).any(silent));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    load.await.unwrap();
+    let due = started.elapsed().as_nanos() as u64 / PERIOD;
+    let ran = periods(&contacts) - before;
+    assert!(
+        samples > 0 && heard * 10 >= samples * 9,
+        "{heard} of {samples}"
+    );
+    assert!(ran * 10 >= due * 8, "{ran} of {due} periods");
+}
+
+// A report that arrives while the contact thread waits for its core is
+// judged at its arrival. 2 learns an entry's commit only after the
+// entry's apply deadline, while 3's core is held; 3 holds it unresolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (_v, contacts) = three_in_contact(&ca, &dirs).await;
+    let entry = LogId::new(CommittedLeaderId::new(1, 1), 100);
+    contacts.of(3).with(|_, held_at| {
+        // 3's contact thread wakes within a period and waits here. The
+        // deadline is 20 ms out: the apply point less w + 2g.
+        let deadline = held_at + 20 * MS;
+        std::thread::sleep(Duration::from_millis(30));
+        contacts.of(2).with(|c, now| {
+            assert!(now > deadline);
+            c.committed(entry, deadline + 20 * MS, None, now);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+    });
+    until("3 learns it", || contacts.held(3, entry).is_some()).await;
+    assert_eq!(contacts.held(3, entry), Some(Held::Unresolved));
 }

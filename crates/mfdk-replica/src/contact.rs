@@ -622,7 +622,7 @@ impl Contact {
         let cap = self.timing(now);
         let window = now.saturating_add(cap.cap + cap.w);
 
-        let mut out = std::mem::take(&mut self.out);
+        let out = &mut *self.out;
         out.from = self.me;
         out.seq = self.seq;
         out.sent_at = now;
@@ -649,8 +649,10 @@ impl Contact {
             }
         }
 
-        for to in self.addressees.clone() {
-            let Some(p) = self.peer(to) else { continue };
+        for &to in &self.addressees {
+            let Some(p) = self.peers.iter().find(|p| p.id == to) else {
+                continue;
+            };
             out.echo = p.last.as_ref().map(|r| Echo {
                 seq: r.seq,
                 received_at: p.rx_at,
@@ -676,9 +678,8 @@ impl Contact {
                     break;
                 }
             }
-            send(to, &out);
+            send(to, out);
         }
-        self.out = out;
         self.slack.clear();
     }
 }

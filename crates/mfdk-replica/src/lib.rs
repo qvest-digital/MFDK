@@ -10,6 +10,7 @@ use std::io::Cursor;
 
 pub mod contact;
 mod error;
+pub mod exchange;
 pub mod net;
 pub mod quorum;
 pub mod report;
