@@ -41,8 +41,10 @@ pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 /// redundancy mode of a booking.
 pub const RESERVED_PARAMETER: &str = "redundancy";
 
-/// The lowercase hyphenated form flow and source ids take.
-pub const UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+/// The form flow and source ids take: IS-04's resource id pattern, a
+/// lowercase hyphenated UUID of version 1 to 5 and the RFC 4122 variant.
+pub const UUID_PATTERN: &str =
+    "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 
 /// A fixed-width integer type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,9 +110,9 @@ pub enum Type {
     String {
         max_len: u32,
     },
-    /// A flow id, a lowercase hyphenated UUID.
+    /// A flow id, of the form [`UUID_PATTERN`] describes.
     FlowId,
-    /// A source id, a lowercase hyphenated UUID.
+    /// A source id, of the form [`UUID_PATTERN`] describes.
     SourceId,
     /// One of `values`; an enum with fieldless variants.
     Enum {

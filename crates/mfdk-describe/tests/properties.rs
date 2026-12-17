@@ -128,8 +128,10 @@ fn value(ty: &Type) -> BoxedStrategy<Value> {
             .prop_map(|(n, d)| json!({"numerator": n, "denominator": d}))
             .boxed(),
         Type::String { max_len } => text(*max_len as usize).prop_map(Value::from).boxed(),
-        Type::FlowId | Type::SourceId => any::<[u8; 16]>()
-            .prop_map(|b| {
+        Type::FlowId | Type::SourceId => (any::<[u8; 16]>(), 1..=5u8)
+            .prop_map(|(mut b, version)| {
+                b[6] = version << 4 | b[6] & 0x0f;
+                b[8] = 0x80 | b[8] & 0x3f;
                 let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
                 let id = format!(
                     "{}-{}-{}-{}-{}",

@@ -117,7 +117,12 @@ fn cases() -> Vec<Case> {
             name: "flow-id",
             ty: Type::FlowId,
             valid: vec![json!(ID)],
-            invalid: vec![json!(ID.to_uppercase()), json!("flow")],
+            invalid: vec![
+                json!(ID.to_uppercase()),
+                json!("flow"),
+                json!("01234567-89ab-0cde-8f01-23456789abcd"),
+                json!("01234567-89ab-4cde-cf01-23456789abcd"),
+            ],
         },
         Case {
             name: "source-id",

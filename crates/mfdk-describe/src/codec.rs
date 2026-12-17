@@ -59,7 +59,7 @@ pub enum ErrorKind {
     TooLong,
     /// A string that is not one of the enum's values.
     UnknownValue,
-    /// A string that is not a lowercase hyphenated UUID.
+    /// A string that does not match [`UUID_PATTERN`](crate::vocab::UUID_PATTERN).
     MalformedId,
     /// A member that the struct does not declare.
     UnknownField,
@@ -79,7 +79,7 @@ impl fmt::Display for Error {
             ErrorKind::OutOfRange => f.write_str("integer out of range")?,
             ErrorKind::TooLong => f.write_str("longer than max_len")?,
             ErrorKind::UnknownValue => f.write_str("not a value of the enum")?,
-            ErrorKind::MalformedId => f.write_str("not a lowercase hyphenated UUID")?,
+            ErrorKind::MalformedId => f.write_str("not an IS-04 resource id")?,
             ErrorKind::UnknownField => f.write_str("unknown field")?,
             ErrorKind::MissingField => f.write_str("missing field without a default")?,
             ErrorKind::Repeated => f.write_str("set item repeated")?,
@@ -277,10 +277,13 @@ fn expect_object(value: &Value) -> Result<&Map<String, Value>, Error> {
         .ok_or_else(|| Error::here(ErrorKind::Expected("object")))
 }
 
+/// Whether `s` matches [`UUID_PATTERN`](crate::vocab::UUID_PATTERN).
 fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
+            14 => matches!(b, b'1'..=b'5'),
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
             _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
         })
 }
@@ -387,6 +390,29 @@ mod tests {
         );
         let bare = id.replace('-', "");
         assert_eq!(err(&Type::FlowId, json!(bare)).kind, ErrorKind::MalformedId);
+    }
+
+    #[test]
+    fn ids_take_versions_1_to_5_and_the_rfc_4122_variant() {
+        for version in ['1', '5'] {
+            for variant in ['8', '9', 'a', 'b'] {
+                let id = format!("01234567-89ab-{version}cde-{variant}f01-23456789abcd");
+                assert!(encode(&Type::FlowId, &json!(id)).is_ok(), "{id}");
+            }
+        }
+        for id in [
+            "01234567-89ab-0cde-8f01-23456789abcd",
+            "01234567-89ab-6cde-8f01-23456789abcd",
+            "01234567-89ab-4cde-7f01-23456789abcd",
+            "01234567-89ab-4cde-cf01-23456789abcd",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            assert_eq!(
+                err(&Type::SourceId, json!(id)).kind,
+                ErrorKind::MalformedId,
+                "{id}"
+            );
+        }
     }
 
     #[test]
