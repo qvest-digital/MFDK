@@ -680,6 +680,40 @@ async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() 
     assert_eq!(contacts.held(3, entry(101)), Some(Held::Unresolved));
 }
 
+// Each exchange follows its voter's store: a command entry it stores is
+// known from then on, and its commit as the state machine applies it, so
+// every voter holds it in time well before its deadline. Once the tick
+// holding its apply point is decided, it leaves the contact core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_store_feeds_stored_and_committed_entries_to_the_contact_core() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
+    for voter in &v {
+        contacts.of(voter.id).follow(&voter.store);
+    }
+    let tai = mfdk_replica::exchange::tai_now();
+    let all: Vec<_> = v.iter().collect();
+    write(&v[0].raft, &all, &command(1, None, 7, 1, tai, 2_000 * MS)).await;
+    let known = |i| {
+        contacts.of(i).with(|c, _| {
+            let known = c.known().iter().map(|k| (k.apply_ns, k.held, k.stored));
+            known.collect::<Vec<_>>()
+        })
+    };
+    let held = [(tai + 2_000 * MS, Held::InTime, true)];
+    until("every voter holds it in time", || {
+        (1..=3).all(|i| known(i) == held)
+    })
+    .await;
+    for i in 1..=3 {
+        contacts
+            .of(i)
+            .with(|c, _| c.forget_through(tai + 2_000 * MS));
+        assert_eq!(known(i), [], "voter {i}");
+    }
+}
+
 // Reports keep their period while the log carries a burst of large
 // entries: every voter hears a majority within w, and the contact thread
 // runs nearly every period. The bounds leave room for a runner without
