@@ -1,0 +1,585 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/qvest-digital/MFDK/schemas/mfdk-descriptor-v1.schema.json",
+  "title": "mfdk-descriptor/v1",
+  "type": "object",
+  "required": [
+    "format", "function", "parameters", "types", "components", "nmos", "auth",
+    "image", "platforms", "secrets", "metrics", "logEvents", "telemetry", "extensions"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "format": {"const": "mfdk-descriptor/v1"},
+    "function": {
+      "type": "object",
+      "required": ["name", "computeVersion"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "computeVersion": {"$ref": "#/$defs/count"}
+      }
+    },
+    "parameters": {
+      "type": "object",
+      "propertyNames": {"not": {"const": "redundancy"}},
+      "additionalProperties": {"$ref": "#/$defs/field"}
+    },
+    "types": {"type": "object", "additionalProperties": {"$ref": "#/$defs/type"}},
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {"$ref": "#/$defs/component"}
+    },
+    "nmos": {
+      "type": "object",
+      "required": ["is04", "is05", "is12"],
+      "additionalProperties": false,
+      "properties": {
+        "is04": {"type": "boolean"},
+        "is05": {"type": "boolean"},
+        "is12": {"type": "boolean"}
+      }
+    },
+    "auth": {
+      "type": "object",
+      "required": ["roles"],
+      "additionalProperties": false,
+      "properties": {
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["viewer", "operator", "admin"]}
+        }
+      }
+    },
+    "image": {
+      "type": "object",
+      "required": ["flavour"],
+      "additionalProperties": false,
+      "properties": {"flavour": {"$ref": "#/$defs/name"}}
+    },
+    "platforms": {
+      "type": "object",
+      "required": ["values"],
+      "additionalProperties": false,
+      "properties": {
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"enum": ["linux/amd64", "linux/arm64"]}
+        },
+        "reason": {"$ref": "#/$defs/text"}
+      }
+    },
+    "cpuBaseline": {
+      "type": "object",
+      "propertyNames": {"enum": ["amd64", "arm64"]},
+      "additionalProperties": {
+        "type": "object",
+        "required": ["baseline", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "baseline": {"$ref": "#/$defs/name"},
+          "reason": {"$ref": "#/$defs/text"}
+        }
+      }
+    },
+    "secrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "keys"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "keys": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/name"}}
+        }
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "kind": {"enum": ["counter", "gauge", "histogram"]}
+        }
+      }
+    },
+    "logEvents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "fields"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "fields": {"type": "array", "maxItems": 5, "items": {"$ref": "#/$defs/name"}}
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "propertyNames": {"minLength": 1},
+      "additionalProperties": {
+        "type": "object",
+        "required": ["type", "maxHz"],
+        "additionalProperties": false,
+        "properties": {
+          "type": {"type": "string", "pattern": "^(bool|[ui](8|16|32|64)|f32|f64)(\\[[1-9][0-9]*\\])?$"},
+          "maxHz": {"type": "integer", "minimum": 1, "maximum": 60}
+        }
+      }
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "contentAffecting"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"$ref": "#/$defs/name"},
+          "contentAffecting": {"type": "boolean"}
+        }
+      }
+    },
+    "targets": {
+      "type": "object",
+      "required": ["mediaMs", "commandMs"],
+      "additionalProperties": false,
+      "properties": {
+        "mediaMs": {"$ref": "#/$defs/count"},
+        "commandMs": {"$ref": "#/$defs/count"}
+      }
+    },
+    "ui": {
+      "type": "object",
+      "required": ["bundle"],
+      "additionalProperties": false,
+      "properties": {
+        "bundle": {"enum": ["embedded", "dir"]},
+        "dir": {"$ref": "#/$defs/name"},
+        "csp": {"$ref": "#/$defs/text"}
+      },
+      "if": {"properties": {"bundle": {"const": "dir"}}},
+      "then": {"required": ["dir"]},
+      "else": {"properties": {"dir": false}}
+    },
+    "clock": {
+      "type": "object",
+      "required": ["guardMs"],
+      "additionalProperties": false,
+      "properties": {"guardMs": {"$ref": "#/$defs/count"}}
+    },
+    "referenceEssence": {"$ref": "#/$defs/name"}
+  },
+  "$defs": {
+    "name": {"type": "string", "minLength": 1},
+    "text": {"type": "string"},
+    "count": {"type": "integer", "minimum": 0},
+    "expr": {
+      "oneOf": [
+        {"type": "integer", "minimum": 1},
+        {
+          "type": "object",
+          "required": ["param"],
+          "additionalProperties": false,
+          "properties": {"param": {"$ref": "#/$defs/name"}}
+        }
+      ]
+    },
+    "range": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer"}},
+    "int": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"range": {"$ref": "#/$defs/range"}}
+    },
+    "unit": {"type": "object", "maxProperties": 0},
+    "typeName": {
+      "type": "object",
+      "oneOf": [
+        {"required": ["u8"]}, {"required": ["u16"]}, {"required": ["u32"]},
+        {"required": ["u64"]}, {"required": ["i8"]}, {"required": ["i16"]},
+        {"required": ["i32"]}, {"required": ["i64"]}, {"required": ["bool"]},
+        {"required": ["rational"]}, {"required": ["idx"]}, {"required": ["string"]},
+        {"required": ["flowId"]}, {"required": ["sourceId"]}, {"required": ["enum"]},
+        {"required": ["list"]}, {"required": ["set"]}, {"required": ["map"]},
+        {"required": ["option"]}, {"required": ["struct"]}, {"required": ["ref"]}
+      ],
+      "properties": {
+        "u8": {"$ref": "#/$defs/int"},
+        "u16": {"$ref": "#/$defs/int"},
+        "u32": {"$ref": "#/$defs/int"},
+        "u64": {"$ref": "#/$defs/int"},
+        "i8": {"$ref": "#/$defs/int"},
+        "i16": {"$ref": "#/$defs/int"},
+        "i32": {"$ref": "#/$defs/int"},
+        "i64": {"$ref": "#/$defs/int"},
+        "bool": {"$ref": "#/$defs/unit"},
+        "rational": {"$ref": "#/$defs/unit"},
+        "idx": {"$ref": "#/$defs/unit"},
+        "flowId": {"$ref": "#/$defs/unit"},
+        "sourceId": {"$ref": "#/$defs/unit"},
+        "string": {
+          "type": "object",
+          "required": ["maxLen"],
+          "additionalProperties": false,
+          "properties": {"maxLen": {"type": "integer", "minimum": 1}}
+        },
+        "enum": {
+          "type": "object",
+          "required": ["values"],
+          "additionalProperties": false,
+          "properties": {
+            "values": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"$ref": "#/$defs/name"}
+            }
+          }
+        },
+        "list": {
+          "$ref": "#/$defs/typeName",
+          "required": ["maxLen"],
+          "properties": {"maxLen": {"type": "integer", "minimum": 1}},
+          "unevaluatedProperties": false
+        },
+        "set": {"$ref": "#/$defs/type"},
+        "map": {
+          "type": "object",
+          "required": ["key", "value"],
+          "additionalProperties": false,
+          "properties": {"key": {"$ref": "#/$defs/type"}, "value": {"$ref": "#/$defs/type"}}
+        },
+        "option": {"$ref": "#/$defs/type"},
+        "struct": {"$ref": "#/$defs/fields"},
+        "ref": {"$ref": "#/$defs/name"}
+      }
+    },
+    "type": {"$ref": "#/$defs/typeName", "unevaluatedProperties": false},
+    "field": {
+      "$ref": "#/$defs/typeName",
+      "properties": {
+        "default": true,
+        "change": {"enum": ["roll", "key", "breaking"]},
+        "view": {"const": "skip"},
+        "description": {"$ref": "#/$defs/text"}
+      },
+      "unevaluatedProperties": false
+    },
+    "fields": {"type": "object", "additionalProperties": {"$ref": "#/$defs/field"}},
+    "component": {
+      "type": "object",
+      "required": [
+        "name", "profile", "rt", "state", "domains", "inputs", "outputs", "commands", "devices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "profile": {
+          "type": "object",
+          "required": ["values", "witness", "default", "persistent"],
+          "additionalProperties": false,
+          "properties": {
+            "values": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"enum": ["singleton", "lockstep"]}
+            },
+            "witness": {"type": "boolean"},
+            "default": {"enum": ["singleton", "lockstep", "2w"]},
+            "persistent": {"type": "boolean"},
+            "provisional": {"const": true}
+          }
+        },
+        "replicas": {
+          "type": "object",
+          "required": ["default", "min", "max"],
+          "additionalProperties": false,
+          "properties": {
+            "default": {"enum": [3, 5, 7]},
+            "min": {"enum": [3, 5, 7]},
+            "max": {"enum": [3, 5, 7]}
+          }
+        },
+        "rt": {
+          "type": "object",
+          "required": ["mode", "require", "strict"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {"enum": ["none", "capabilities"]},
+            "require": {"const": "none"},
+            "strict": {"type": "boolean"}
+          }
+        },
+        "state": {
+          "type": "object",
+          "required": ["class", "version", "maxBytes", "type"],
+          "additionalProperties": false,
+          "properties": {
+            "class": {"enum": ["stateless", "unbounded"]},
+            "version": {"$ref": "#/$defs/count"},
+            "maxBytes": {"type": "integer", "minimum": 1},
+            "type": {"$ref": "#/$defs/type"}
+          }
+        },
+        "domains": {
+          "type": "object",
+          "propertyNames": {"minLength": 1},
+          "minProperties": 1,
+          "maxProperties": 1,
+          "additionalProperties": {"$ref": "#/$defs/domain"}
+        },
+        "inputs": {"type": "array", "items": {"$ref": "#/$defs/input"}},
+        "outputs": {"type": "array", "items": {"$ref": "#/$defs/output"}},
+        "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/command"}},
+        "devices": {"type": "array", "items": {"$ref": "#/$defs/device"}}
+      }
+    },
+    "domain": {
+      "type": "object",
+      "required": ["rate", "block", "execution", "depth", "computeMs", "paramsPool"],
+      "additionalProperties": false,
+      "properties": {
+        "rate": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["lit"],
+              "additionalProperties": false,
+              "properties": {
+                "lit": {
+                  "type": "array",
+                  "prefixItems": [
+                    {"type": "integer", "minimum": 1},
+                    {"type": "integer", "minimum": 1}
+                  ],
+                  "minItems": 2,
+                  "maxItems": 2
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["param"],
+              "additionalProperties": false,
+              "properties": {"param": {"$ref": "#/$defs/name"}}
+            }
+          ]
+        },
+        "block": {"type": "integer", "minimum": 1},
+        "execution": {"enum": ["hard-rt", "soft-rt-pull", "control"]},
+        "depth": {"enum": [1, 2, 3]},
+        "computeMs": {"$ref": "#/$defs/count"},
+        "paramsPool": {
+          "type": "object",
+          "required": ["maxBytes"],
+          "additionalProperties": false,
+          "properties": {"maxBytes": {"type": "integer", "minimum": 1}}
+        }
+      }
+    },
+    "kind": {"enum": ["audio", "video", "data", "event"]},
+    "fill": {
+      "type": "object",
+      "required": ["options", "default"],
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/fillName"}
+        },
+        "default": {"$ref": "#/$defs/fillName"}
+      }
+    },
+    "fillName": {"enum": ["repeat", "black", "silence", "empty", "constant", "none"]},
+    "input": {
+      "type": "object",
+      "required": ["name", "kind", "formats", "caps", "offset", "margin"],
+      "additionalProperties": false,
+      "dependentRequired": {"namePattern": ["cardinality"], "cardinality": ["namePattern"]},
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "kind": {"$ref": "#/$defs/kind"},
+        "formats": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/name"}},
+        "caps": {
+          "oneOf": [
+            {"const": "plan"},
+            {
+              "type": "object",
+              "required": ["formats"],
+              "additionalProperties": false,
+              "properties": {
+                "formats": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/name"}},
+                "frame": {
+                  "type": "object",
+                  "required": ["width", "height"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "width": {"$ref": "#/$defs/count"},
+                    "height": {"$ref": "#/$defs/count"}
+                  }
+                },
+                "channels": {"$ref": "#/$defs/count"}
+              }
+            }
+          ]
+        },
+        "offset": {
+          "type": "object",
+          "required": ["initial"],
+          "additionalProperties": false,
+          "properties": {"initial": {"$ref": "#/$defs/count"}}
+        },
+        "margin": {
+          "oneOf": [
+            {"const": "auto"},
+            {
+              "type": "object",
+              "required": ["floorMs"],
+              "additionalProperties": false,
+              "properties": {"floorMs": {"$ref": "#/$defs/count"}}
+            }
+          ]
+        },
+        "namePattern": {"$ref": "#/$defs/name"},
+        "cardinality": {
+          "type": "object",
+          "required": ["min", "max"],
+          "additionalProperties": false,
+          "properties": {"min": {"$ref": "#/$defs/count"}, "max": {"$ref": "#/$defs/expr"}}
+        },
+        "fill": {"$ref": "#/$defs/fill"},
+        "nmos": {"const": "receiver"}
+      }
+    },
+    "output": {
+      "type": "object",
+      "required": ["name", "kind", "domain", "format"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/name"},
+        "kind": {"$ref": "#/$defs/kind"},
+        "domain": {"$ref": "#/$defs/name"},
+        "format": {"$ref": "#/$defs/name"},
+        "namePattern": {"$ref": "#/$defs/name"},
+        "identity": {"enum": ["L2", "L3"]},
+        "verify": {"enum": ["sampled", "full"]},
+        "geometry": {"$ref": "#/$defs/geometry"},
+        "maxBytes": {"type": "integer", "minimum": 1, "maximum": 4096},
+        "anc": {
+          "type": "object",
+          "required": ["packets"],
+          "additionalProperties": false,
+          "properties": {
+            "packets": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["did", "sdid"],
+                "additionalProperties": false,
+                "properties": {
+                  "did": {"type": "integer", "minimum": 0, "maximum": 255},
+                  "sdid": {"type": "integer", "minimum": 0, "maximum": 255}
+                }
+              }
+            }
+          }
+        },
+        "capacity": {"type": "integer", "minimum": 1},
+        "maxEventBytes": {"type": "integer", "minimum": 1},
+        "fill": {"$ref": "#/$defs/fill"},
+        "nmos": {"const": "sender"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"enum": ["audio", "video"]}}},
+          "then": {"required": ["geometry"], "properties": {"maxBytes": false, "anc": false}},
+          "else": {"required": ["maxBytes"], "properties": {"geometry": false}}
+        },
+        {
+          "if": {
+            "required": ["identity"],
+            "properties": {"kind": {"const": "video"}, "identity": {"const": "L3"}}
+          },
+          "then": {"required": ["verify"]},
+          "else": {"properties": {"verify": false}}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "event"}}},
+          "then": {"required": ["capacity", "maxEventBytes"]},
+          "else": {"properties": {"capacity": false, "maxEventBytes": false}}
+        }
+      ]
+    },
+    "geometry": {
+      "type": "object",
+      "oneOf": [
+        {"required": ["channels"]},
+        {"required": ["width", "height", "interlace", "colorspace", "transfer"]},
+        {"required": ["follow"]}
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "channels": {"$ref": "#/$defs/expr"},
+        "width": {"$ref": "#/$defs/expr"},
+        "height": {"$ref": "#/$defs/expr"},
+        "interlace": {"enum": ["progressive", "tff", "bff"]},
+        "colorspace": {"$ref": "#/$defs/name"},
+        "transfer": {"$ref": "#/$defs/name"},
+        "follow": {"$ref": "#/$defs/name"},
+        "provisional": {"const": true}
+      }
+    },
+    "command": {
+      "type": "object",
+      "required": ["args", "keys", "lock", "role", "timing"],
+      "properties": {
+        "args": {"$ref": "#/$defs/fields"},
+        "keys": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "role": {"enum": ["viewer", "operator", "admin"]},
+        "description": {"$ref": "#/$defs/text"}
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": ["resource", "count"],
+      "additionalProperties": false,
+      "properties": {
+        "resource": {"$ref": "#/$defs/name"},
+        "count": {"type": "integer", "minimum": 1},
+        "memoryMib": {"type": "integer", "minimum": 1},
+        "backend": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "accelerator": {
+              "type": "object",
+              "required": ["kind", "arch"],
+              "additionalProperties": false,
+              "properties": {"kind": {"$ref": "#/$defs/name"}, "arch": {"$ref": "#/$defs/name"}}
+            },
+            "bitstream": {
+              "type": "object",
+              "required": ["digest"],
+              "additionalProperties": false,
+              "properties": {"digest": {"$ref": "#/$defs/name"}}
+            }
+          }
+        }
+      }
+    }
+  }
+}

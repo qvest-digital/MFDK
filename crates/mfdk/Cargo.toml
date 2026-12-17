@@ -11,4 +11,5 @@ mfdk-describe = { path = "../mfdk-describe" }
 mfdk-macros = { path = "../mfdk-macros" }
 
 [dev-dependencies]
+jsonschema = { version = "0.66", default-features = false }
 serde_json = "1"

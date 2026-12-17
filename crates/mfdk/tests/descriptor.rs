@@ -5,8 +5,10 @@ use mfdk::__private::mfdk_describe::declare::{AsValue, Vocabulary};
 use mfdk::__private::mfdk_describe::descriptor::{self, check, check_lock};
 use mfdk::__private::mfdk_describe::vocab::{Field, IntKind, Type};
 use mfdk::{
-    Component, Data, Describe, Domain, Exec, Function, Identity, Mode, Nmos, Out, Profile, Rate,
-    Rational, State, StateClass,
+    Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
+    Extension, Fill, Function, Geometry, Identity, In, InFamily, Margin, MetricKind, Mode, Nmos,
+    Out, OutFamily, Platform, Profile, Rate, Rational, Role, Scalar, State, StateClass,
+    TelemetryType, UiBundle, Video,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -320,4 +322,285 @@ fn entries_differ_by_pointer() {
         descriptor::diff(&old, &new),
         ["~ /a/b: 1 -> 2", "+ /a/d~1e: 0", "- /gone: true"]
     );
+}
+
+component!(Full, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK)
+        .rate(Rate::lit(50, 1))
+        .params_pool_max_bytes(1 << 20);
+    d.profile(
+        Profile::per_booking(Mode::Lockstep)
+            .witness()
+            .persistent()
+            .provisional(),
+    )
+    .replicas(5, 3..=7)
+    .state_class(StateClass::Unbounded)
+    .state_max_bytes(4096);
+    d.input(In::<Video>::new("src"))
+        .formats(["video/v210"])
+        .caps(Caps::video(["video/v210"]).frame(1920, 1080))
+        .margin(Margin::FloorMs(4))
+        .fill(Fill::Repeat)
+        .nmos_receiver();
+    d.input(InFamily::<Audio>::new("mics", "^mic-[0-9]+$"))
+        .formats(["audio/float32"])
+        .caps_from_plan()
+        .card(Card::param(Config::CHANNELS));
+    d.output(Out::<Video>::new("pgm"))
+        .domain(TICK)
+        .format("video/v210")
+        .identity(Identity::L3)
+        .geometry(Geometry::follow(In::new("src")).provisional());
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .geometry(Geometry::audio(Expr::param(Config::CHANNELS)))
+        .fill_options(&[Fill::Silence, Fill::None], Fill::Silence);
+    d.output(Out::<Event>::new("tally"))
+        .domain(TICK)
+        .format("video/smpte291")
+        .capacity(8, 64);
+    d.output(OutFamily::<Video>::new("aux", "^aux-[0-9]$"))
+        .domain(TICK)
+        .format("video/v210")
+        .geometry(Geometry::video(Expr::lit(1920), Expr::lit(1080)).colorimetry("BT2020", "PQ"));
+    d.telemetry("level", TelemetryType::Array(Scalar::F32, 2));
+    d.nmos(Nmos::on())
+        .roles(&[Role::Operator])
+        .secret("license", &["key"])
+        .metric("frames", MetricKind::Counter)
+        .log_event("jam", &["frames"])
+        .targets(40, 200)
+        .ui(UiBundle::Embedded, Some("default-src 'self'"))
+        .platforms(&[Platform::LinuxAmd64], "one build")
+        .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
+        .device(
+            Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
+                kind: "gpu".into(),
+                arch: "a1".into(),
+            }),
+        )
+        .device(
+            Device::new("example.com/fpga", 1).backend(Backend::Bitstream {
+                digest: "sha256:00".into(),
+            }),
+        )
+        .extension(Extension::new("ext"))
+        .clock_guard_ms(2)
+        .reference(Out::<Video>::new("pgm"));
+});
+
+fn schema(name: &str) -> jsonschema::Validator {
+    let path = format!("{}/../../schemas/{name}", env!("CARGO_MANIFEST_DIR"));
+    let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(jsonschema::draft202012::meta::is_valid(&schema));
+    jsonschema::draft202012::new(&schema).unwrap()
+}
+
+fn examples() -> Vec<PathBuf> {
+    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples"));
+    let mut dirs: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.join(descriptor::DESCRIPTOR_FILE).exists())
+        .collect();
+    dirs.sort();
+    assert!(!dirs.is_empty(), "no example has a descriptor");
+    dirs
+}
+
+fn read(path: PathBuf) -> Value {
+    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+}
+
+/// Every profile a function can declare, each with the modes the
+/// descriptor writes for it.
+const PROFILES: [(Profile, &str); 9] = [
+    (Profile::singleton(), r#"[["singleton"], false]"#),
+    (Profile::lockstep(), r#"[["lockstep"], false]"#),
+    (Profile::lockstep().witness(), r#"[["lockstep"], true]"#),
+    (
+        Profile::lockstep().witness().default(Mode::TwoPlusWitness),
+        r#"[["lockstep"], true]"#,
+    ),
+    (LOCKSTEP, r#"[["singleton", "lockstep"], false]"#),
+    (
+        LOCKSTEP.default(Mode::Lockstep),
+        r#"[["singleton", "lockstep"], false]"#,
+    ),
+    (
+        Profile::per_booking(Mode::TwoPlusWitness),
+        r#"[["singleton"], true]"#,
+    ),
+    (
+        Profile::per_booking(Mode::TwoPlusWitness).default(Mode::TwoPlusWitness),
+        r#"[["singleton"], true]"#,
+    ),
+    (
+        LOCKSTEP.witness().persistent(),
+        r#"[["singleton", "lockstep"], true]"#,
+    ),
+];
+
+/// [`Plain`] with the profile `PROFILES[I]`.
+pub struct Profiled<const I: usize>;
+impl<const I: usize> Function for Profiled<I> {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl<const I: usize> Component for Profiled<I> {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    fn describe(d: &mut Describe) {
+        base(d);
+        d.profile(PROFILES[I].0.clone());
+    }
+}
+
+/// The descriptors of every fixture the builder accepts and of every
+/// profile.
+fn generated() -> Vec<Value> {
+    let profiled = [
+        descriptor::descriptor::<Profiled<0>>(),
+        descriptor::descriptor::<Profiled<1>>(),
+        descriptor::descriptor::<Profiled<2>>(),
+        descriptor::descriptor::<Profiled<3>>(),
+        descriptor::descriptor::<Profiled<4>>(),
+        descriptor::descriptor::<Profiled<5>>(),
+        descriptor::descriptor::<Profiled<6>>(),
+        descriptor::descriptor::<Profiled<7>>(),
+        descriptor::descriptor::<Profiled<8>>(),
+    ];
+    assert_eq!(profiled.len(), PROFILES.len());
+    let fixtures = [
+        descriptor::descriptor::<Full>(),
+        descriptor::descriptor::<Plain>(),
+        descriptor::descriptor::<HardRt>(),
+        descriptor::descriptor::<MixerWithin>(),
+        descriptor::descriptor::<ReplayWithin>(),
+        descriptor::descriptor::<Replay5994Within>(),
+        descriptor::descriptor::<ReplaySingleton>(),
+        descriptor::descriptor::<StatelessReplicated>(),
+    ];
+    profiled
+        .into_iter()
+        .chain(fixtures)
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn every_profile_writes_its_modes() {
+    for (i, d) in generated().iter().take(PROFILES.len()).enumerate() {
+        let profile = &d["components"][0]["profile"];
+        let modes = json!([profile["values"], profile["witness"]]);
+        let expected: Value = serde_json::from_str(PROFILES[i].1).unwrap();
+        assert_eq!(modes, expected, "{:?}", PROFILES[i].0);
+        let lockstep = profile["values"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("lockstep"));
+        assert_eq!(d["components"][0].get("replicas").is_some(), lockstep);
+    }
+}
+
+#[test]
+fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
+    let (descriptors, locks) = (
+        schema("mfdk-descriptor-v1.schema.json"),
+        schema("mfdk-lock-v1.schema.json"),
+    );
+    let full = descriptor::descriptor::<Full>().unwrap();
+    for d in [full, descriptor::descriptor::<Plain>().unwrap()] {
+        let errors: Vec<_> = descriptors.iter_errors(&d).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "{errors:#?}\n{d}");
+        let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&d).unwrap();
+        assert!(locks.is_valid(&descriptor::lock(&bytes)));
+    }
+    let full = descriptor::descriptor::<Full>().unwrap();
+    let component = &full["components"][0];
+    assert_eq!(
+        component["inputs"][1]["cardinality"],
+        json!({"min": 1, "max": {"param": "channels"}})
+    );
+    assert_eq!(
+        component["outputs"][4]["geometry"]["colorspace"],
+        json!("BT2020")
+    );
+    assert_eq!(component["outputs"][4]["namePattern"], "^aux-[0-9]$");
+    assert!(
+        component["outputs"][4].get("verify").is_none(),
+        "no identity"
+    );
+    assert_eq!(component["outputs"][1]["verify"], "sampled");
+    assert_eq!(
+        component["devices"][1]["backend"],
+        json!({"bitstream": {"digest": "sha256:00"}})
+    );
+    assert_eq!(
+        component["domains"]["tick"]["paramsPool"],
+        json!({"maxBytes": 1048576})
+    );
+    assert_eq!(
+        full["telemetry"],
+        json!({"level": {"type": "f32[2]", "maxHz": 25}})
+    );
+    for dir in examples() {
+        let d = read(dir.join(descriptor::DESCRIPTOR_FILE));
+        assert!(descriptors.is_valid(&d), "{}", dir.display());
+        assert!(
+            locks.is_valid(&read(dir.join(descriptor::LOCK_FILE))),
+            "{}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn the_descriptor_schema_refuses_what_the_builder_refuses() {
+    let descriptors = schema("mfdk-descriptor-v1.schema.json");
+    let full = descriptor::descriptor::<Full>().unwrap();
+    for (pointer, value) in [
+        ("/format", json!("mfdk-descriptor/v2")),
+        (
+            "/parameters/redundancy",
+            json!({"bool": {}, "default": true, "change": "breaking"}),
+        ),
+        ("/components/0/replicas/default", json!(4)),
+        ("/components/0/profile/default", json!("witness")),
+        ("/components/0/domains/other", json!({})),
+        ("/components/0/domains/tick/depth", json!(4)),
+        ("/components/0/outputs/0/maxBytes", json!(4097)),
+        ("/components/0/outputs/0/geometry", json!({"channels": 1})),
+        ("/components/0/outputs/1/verify", Value::Null),
+        ("/components/0/outputs/1/identity", json!("L2")),
+        ("/components/0/outputs/4/verify", json!("sampled")),
+        ("/components/0/outputs/4/geometry/width", json!(0)),
+        ("/telemetry/level/type", json!("f16")),
+        ("/telemetry/level/type", json!("f32[0]")),
+        ("/telemetry/level/maxHz", json!(61)),
+        ("/telemetry/", json!({"type": "f32", "maxHz": 25})),
+        ("/ui/dir", json!("/srv/ui")),
+        ("/components/0/outputs/2/geometry", Value::Null),
+        ("/components/0/outputs/3/capacity", Value::Null),
+        ("/components/0/inputs/1/cardinality", Value::Null),
+        ("/components/0/state/type/struct/at/u8", json!({})),
+        ("/logEvents/0/fields", json!(["a", "b", "c", "d", "e", "f"])),
+        ("/unknown", json!(true)),
+    ] {
+        let mut d = full.clone();
+        let (parent, name) = pointer.rsplit_once('/').unwrap();
+        let object = d.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+        if value.is_null() {
+            assert!(object.remove(name).is_some(), "{pointer}");
+        } else {
+            object.insert(name.to_owned(), value);
+        }
+        assert!(!descriptors.is_valid(&d), "{pointer}");
+    }
+    let lock = schema("mfdk-lock-v1.schema.json");
+    assert!(!lock.is_valid(&json!({"format": "mfdk-lock/v1", "descriptor": "sha256:00"})));
 }
