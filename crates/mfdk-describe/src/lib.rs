@@ -14,6 +14,7 @@
 //!   ports and family members.
 //! - [`key`]: the command digests, the compatibility key and the config
 //!   hash.
+//! - [`reduce`]: how a committed command changes a function's state.
 //!
 //! The crate links nothing native, so the declaration and its encodings are
 //! produced and checked on any build host.
@@ -25,4 +26,5 @@ pub mod descriptor;
 pub mod family;
 pub mod jcs;
 pub mod key;
+pub mod reduce;
 pub mod vocab;

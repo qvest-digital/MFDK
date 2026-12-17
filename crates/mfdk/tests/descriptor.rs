@@ -77,6 +77,15 @@ macro_rules! component {
             type Config = Config;
             type Command = Cmd;
             type State = $state;
+            type Params = ();
+            fn reduce(
+                _: &mut Self::State,
+                _: &Self::Command,
+                _: &mfdk::ApplyCtx<'_, Self::Config>,
+            ) -> Result<(), mfdk::Reject> {
+                Ok(())
+            }
+            fn derive(_: &Self::State, _: &Self::Config) {}
             fn describe(d: &mut Describe) {
                 ($describe)(d)
             }
@@ -380,6 +389,15 @@ impl Component for Nameless {
     type Config = Config;
     type Command = Cmd;
     type State = St;
+    type Params = ();
+    fn reduce(
+        _: &mut Self::State,
+        _: &Self::Command,
+        _: &mfdk::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), mfdk::Reject> {
+        Ok(())
+    }
+    fn derive(_: &Self::State, _: &Self::Config) {}
     fn describe(d: &mut Describe) {
         base(d);
     }
@@ -759,6 +777,15 @@ impl Component for EvenWidths {
     type Config = Config;
     type Command = Cmd;
     type State = St;
+    type Params = ();
+    fn reduce(
+        _: &mut Self::State,
+        _: &Self::Command,
+        _: &mfdk::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), mfdk::Reject> {
+        Ok(())
+    }
+    fn derive(_: &Self::State, _: &Self::Config) {}
     fn describe(d: &mut Describe) {
         base(d);
     }
@@ -1040,6 +1067,15 @@ impl<const I: usize> Component for Profiled<I> {
     type Config = Config;
     type Command = Cmd;
     type State = St;
+    type Params = ();
+    fn reduce(
+        _: &mut Self::State,
+        _: &Self::Command,
+        _: &mfdk::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), mfdk::Reject> {
+        Ok(())
+    }
+    fn derive(_: &Self::State, _: &Self::Config) {}
     fn describe(d: &mut Describe) {
         base(d);
         d.profile(PROFILES[I].0.clone());
@@ -1251,6 +1287,15 @@ impl<C: mfdk::Commands> Component for Commanded<C> {
     type Config = Config;
     type Command = C;
     type State = St;
+    type Params = ();
+    fn reduce(
+        _: &mut Self::State,
+        _: &Self::Command,
+        _: &mfdk::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), mfdk::Reject> {
+        Ok(())
+    }
+    fn derive(_: &Self::State, _: &Self::Config) {}
     fn describe(d: &mut Describe) {
         base(d);
     }

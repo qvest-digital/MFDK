@@ -136,6 +136,25 @@ apply point, then log index, then position in the entry. The replica
 takes out what its apply deadline has passed. A command scheduled an hour
 ahead holds back nothing stamped after it.
 
+## Applying
+
+At its turn a command goes to the function's `Component::reduce`, with an
+`ApplyCtx` as its only source of time: `apply_at()`, `requested_at()`,
+`config()`, and per clock domain `index(D)`, the first grain the command
+affects, and `samples(D, ms)`. `mfdk::apply` runs it on a copy of the
+state, so every replica records the same effect:
+
+| `reduce` returns | The copy | Effect | State |
+| --- | --- | --- | --- |
+| `Err(Reject)` | - | failed, with the reject's code | kept |
+| `Ok(())` | equals the state | unchanged | kept |
+| `Ok(())` | is not a value of the state type: an integer past its range, a string or list past its `max_len` | failed, `state_invalid` | kept |
+| `Ok(())` | encodes above the bound | failed, `state_too_large` | kept |
+| `Ok(())` | otherwise | applied | the copy |
+
+`Component::derive` turns the state and the configuration into the
+parameters each tick reads. What both do is the function's own.
+
 ## The store
 
 A snapshot comes due after 6 MiB or 4096 entries of log since the last

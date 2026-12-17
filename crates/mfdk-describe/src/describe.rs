@@ -31,6 +31,9 @@ pub trait Component: Function {
     type Command: Commands;
     type State: State + Default;
 
+    /// What each tick reads, derived from the state.
+    type Params;
+
     /// Declares the profile, the domain, the ports and the function-level
     /// keys. It reads no booking value and no environment, so two calls
     /// declare the same.
@@ -55,6 +58,19 @@ pub trait Component: Function {
         let _ = (input, flow, config);
         Ok(())
     }
+
+    /// Applies one committed command to the state at its apply point. It
+    /// reads nothing but its arguments: no clock, environment or
+    /// randomness, and no I/O. `ctx` is its only source of time.
+    fn reduce(
+        s: &mut Self::State,
+        cmd: &Self::Command,
+        ctx: &crate::reduce::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), crate::reduce::Reject>;
+
+    /// The parameters each tick reads, from the state and the
+    /// configuration alone.
+    fn derive(s: &Self::State, cfg: &Self::Config) -> Self::Params;
 }
 
 /// A booking [`Component::plan`] refuses, or a flow [`Component::accept`]

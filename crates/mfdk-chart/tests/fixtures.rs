@@ -60,8 +60,19 @@ macro_rules! fixture {
                 type Config = Config;
                 type Command = Cmd;
                 type State = State;
+                type Params = ();
 
                 fn describe($d: &mut Describe) $body
+
+                fn reduce(
+                    _: &mut Self::State,
+                    _: &Self::Command,
+                    _: &mfdk::ApplyCtx<'_, Self::Config>,
+                ) -> Result<(), mfdk::Reject> {
+                    Ok(())
+                }
+
+                fn derive(_: &Self::State, _: &Self::Config) {}
             }
         }
         use $m::$ty;

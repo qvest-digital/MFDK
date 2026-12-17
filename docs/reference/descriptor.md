@@ -135,6 +135,7 @@ impl Component for TcGen {
     type Config = Config;
     type Command = Cmd;
     type State = State;
+    type Params = Params;
 
     fn describe(d: &mut Describe) {
         d.profile(Profile::per_booking(Mode::Lockstep).witness())
@@ -151,6 +152,8 @@ impl Component for TcGen {
             .nmos_sender()
             .anc(&[(0x60, 0x60)]);
     }
+
+    // reduce and derive: examples/timecode/src/lib.rs
 }
 ```
 

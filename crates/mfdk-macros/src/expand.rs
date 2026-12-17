@@ -798,6 +798,31 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             const COMPUTE_VERSION: u32 = #version;
         }
 
+        /// The function's entry points: not generic and never inlined, so
+        /// every binary that runs the function calls the same compiled
+        /// code from this crate.
+        #[automatically_derived]
+        impl #ident {
+            #[doc(hidden)]
+            #[inline(never)]
+            pub fn mfdk_reduce(
+                s: &mut <#ident as #k::describe::Component>::State,
+                cmd: &<#ident as #k::describe::Component>::Command,
+                ctx: &#k::reduce::ApplyCtx<'_, <#ident as #k::describe::Component>::Config>,
+            ) -> ::core::result::Result<(), #k::reduce::Reject> {
+                <#ident as #k::describe::Component>::reduce(s, cmd, ctx)
+            }
+
+            #[doc(hidden)]
+            #[inline(never)]
+            pub fn mfdk_derive(
+                s: &<#ident as #k::describe::Component>::State,
+                cfg: &<#ident as #k::describe::Component>::Config,
+            ) -> <#ident as #k::describe::Component>::Params {
+                <#ident as #k::describe::Component>::derive(s, cfg)
+            }
+        }
+
         /// The committed descriptor and lock are the ones `describe`
         /// declares; `MFDK_BLESS=1` rewrites them.
         #[cfg(test)]

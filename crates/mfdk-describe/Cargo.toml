@@ -7,6 +7,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# libmxl's index math, for the reducer's apply context.
+mfdk-time = { path = "../mfdk-time" }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 ryu-js = "1"
