@@ -1215,3 +1215,149 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
         voter.stop().await;
     }
 }
+
+const JOINER_TIMING: Timing = Timing {
+    w: 8 * MS,
+    g: 6 * MS,
+    d: 10 * MS,
+    m: 0,
+    cap: 80 * MS,
+};
+
+/// Voters 1, 2 and 3 over the command log of a booking of config hash
+/// `[1; 32]`, which committed a rank order: snapshotted and purged on the
+/// leader, so a joiner can only catch up from the snapshot.
+async fn snapshotted(
+    ca: &Ca,
+    dirs: &[TempDir; 3],
+) -> Vec<Voter<Shared<mfdk_replica::timeline::Commands>>> {
+    let state = || {
+        Shared::new(mfdk_replica::timeline::Commands::new(
+            BTreeMap::new(),
+            [1; 32],
+        ))
+    };
+    let v = voters_with(ca, dirs, state).await;
+    let baseline = mfdk_replica::entry::Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: mfdk_replica::entry::Body::Baseline {
+            order: vec![2, 1, 3],
+            apply_ns: 0,
+        },
+    };
+    write(
+        &v[0].raft,
+        &v.iter().collect::<Vec<_>>(),
+        &baseline.encode().unwrap(),
+    )
+    .await;
+    let leader = &v[0].raft;
+    leader.trigger().snapshot().await.unwrap();
+    let applied = leader.metrics().borrow().last_applied;
+    leader
+        .wait(WAIT)
+        .metrics(|m| m.snapshot == applied, "snapshot")
+        .await
+        .unwrap();
+    leader
+        .trigger()
+        .purge_log(applied.unwrap().index)
+        .await
+        .unwrap();
+    leader
+        .wait(WAIT)
+        .metrics(|m| m.purged == applied, "purged")
+        .await
+        .unwrap();
+    v
+}
+
+// A joiner of another booking, another `breaking` value, refuses the
+// set's snapshot before writing it and exits 78; a joiner of the same
+// booking installs it, and its contact core learns the install and takes
+// the committed rank order from the installed state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = snapshotted(&ca, &dirs).await;
+    let leader = &v[0].raft;
+    let applied = leader.metrics().borrow().last_applied.unwrap();
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Shared::new(mfdk_replica::timeline::Commands::new(
+        BTreeMap::new(),
+        [2; 32],
+    ));
+    let other = Voter::start_with(
+        &ca,
+        4,
+        other_dir.path(),
+        WIRE,
+        Start::Joining,
+        listener().await,
+        other,
+    )
+    .await;
+    leader.add_learner(4, other.node(), false).await.unwrap();
+    until("the other booking's joiner refuses", || {
+        other.store.exit_code() == Some(78)
+    })
+    .await;
+    assert!(!other_dir.path().join("snapshot").exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Shared::new(mfdk_replica::timeline::Commands::new(
+        BTreeMap::new(),
+        [1; 32],
+    ));
+    let joiner = Voter::start_with(
+        &ca,
+        5,
+        dir.path(),
+        WIRE,
+        Start::Joining,
+        listener().await,
+        state,
+    )
+    .await;
+    let contact = Arc::new(std::sync::Mutex::new(Contact::new(
+        5,
+        Role::Engine,
+        JOINER_TIMING,
+    )));
+    let installed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    joiner.store.observe({
+        let (contact, installed) = (contact.clone(), installed.clone());
+        move |change| {
+            if let mfdk_replica::store::Change::Installed(last) = change {
+                installed.lock().unwrap().push(last);
+            }
+            let now = mfdk_replica::exchange::tai_now();
+            contact.lock().unwrap().follow(change, now);
+        }
+    });
+    leader.add_learner(5, joiner.node(), true).await.unwrap();
+    joiner
+        .raft
+        .wait(WAIT)
+        .metrics(|m| m.snapshot == Some(applied), "installed")
+        .await
+        .unwrap();
+    assert_eq!(joiner.store.exit_code(), None);
+    // The membership entries adding learners 4 and 5 lie above the
+    // snapshot and may have committed here already: the install, not the
+    // commit index, shows that the snapshot reached the core.
+    assert_eq!(*installed.lock().unwrap(), [applied]);
+    {
+        let mut contact = contact.lock().unwrap();
+        assert!(contact.last_committed() >= Some(applied));
+        assert_eq!(contact.rank(0), 0, "no order before the restore");
+        contact.restore(joiner.log.get().observed());
+        assert_eq!(contact.rank(0), 3, "not named: after the three named");
+    }
+    for voter in v.into_iter().chain([other, joiner]) {
+        voter.stop().await;
+    }
+}
