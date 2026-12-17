@@ -88,8 +88,10 @@ the fields.
 A withheld tick withdraws the replica from that tick's start on, on
 every output. So does a commit through that counted this replica's
 silence, which it also withholds. Withdrawn, a replica commits only
-through on evidence. It resumes at a unit boundary the caller chooses,
-or where a committed rank order names it.
+through on evidence. It resumes after a whole unit that started past
+its last withheld tick hashes equal to every peer that committed it
+([verification](verification.md)), or where a committed rank order
+names it.
 
 ## The rank order
 

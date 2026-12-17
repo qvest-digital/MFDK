@@ -1,5 +1,5 @@
-//! The kernel's TAI offset, and the check that libmxl's clock is the
-//! kernel's `CLOCK_TAI`.
+//! The kernel's TAI offset, the check that libmxl's clock is the kernel's
+//! `CLOCK_TAI`, and the detection of steps of that clock.
 
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,6 +54,109 @@ impl ClockStatus {
     }
 }
 
+/// libmxl's clock read once, between two reads of `CLOCK_MONOTONIC`, all
+/// in ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading {
+    pub monotonic_before: u64,
+    pub tai: u64,
+    pub monotonic_after: u64,
+}
+
+impl Reading {
+    pub fn read(mxl: &Mxl) -> io::Result<Reading> {
+        let monotonic_before = monotonic()?;
+        let tai = mxl.now();
+        let monotonic_after = monotonic()?;
+        Ok(Reading {
+            monotonic_before,
+            tai,
+            monotonic_after,
+        })
+    }
+
+    /// How long the bracket took: the reading's uncertainty.
+    pub fn width(&self) -> u64 {
+        self.monotonic_after.saturating_sub(self.monotonic_before)
+    }
+
+    fn midpoint(&self) -> i128 {
+        (i128::from(self.monotonic_before) + i128::from(self.monotonic_after)) / 2
+    }
+}
+
+fn monotonic() -> io::Result<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is valid and writable for the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let ns = i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec);
+    u64::try_from(ns).map_err(io::Error::other)
+}
+
+/// A step of the TAI clock against `CLOCK_MONOTONIC` between two wakes:
+/// how far it jumped ahead or back, in ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Forward(u64),
+    Backward(u64),
+}
+
+/// Compares the TAI clock's advance with the monotonic clock's from one
+/// wake to the next. A difference larger than the allowance plus the
+/// wider of the two brackets is a step, so a slow read is never one.
+#[derive(Clone, Debug, Default)]
+pub struct Steps {
+    last: Option<Reading>,
+    count: u64,
+}
+
+impl Steps {
+    /// Takes the reading of a wake. `allowance` is `min(tau, g/2)` for a
+    /// tick thread and `g/2` for a thread that runs no tick.
+    ///
+    /// ```
+    /// use mfdk_time::{Reading, Step, Steps};
+    /// let at = |mono: u64, tai: u64| Reading {
+    ///     monotonic_before: mono,
+    ///     tai,
+    ///     monotonic_after: mono + 2_000,
+    /// };
+    /// let mut steps = Steps::default();
+    /// assert_eq!(steps.wake(at(0, 5_000_000), 3_000_000), None);
+    /// // 20 ms later on CLOCK_MONOTONIC, 30 ms later on CLOCK_TAI.
+    /// let step = steps.wake(at(20_000_000, 35_000_000), 3_000_000);
+    /// assert_eq!(step, Some(Step::Forward(10_000_000)));
+    /// assert_eq!(steps.count(), 1);
+    /// ```
+    pub fn wake(&mut self, reading: Reading, allowance: u64) -> Option<Step> {
+        let last = self.last.replace(reading)?;
+        let tai = i128::from(reading.tai) - i128::from(last.tai);
+        let monotonic = reading.midpoint() - last.midpoint();
+        let jump = tai - monotonic;
+        let limit = i128::from(allowance) + i128::from(reading.width().max(last.width()));
+        if jump.abs() <= limit {
+            return None;
+        }
+        self.count = self.count.saturating_add(1);
+        let by = u64::try_from(jump.unsigned_abs()).unwrap_or(u64::MAX);
+        Some(if jump > 0 {
+            Step::Forward(by)
+        } else {
+            Step::Backward(by)
+        })
+    }
+
+    /// The steps detected so far.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+}
+
 /// `tai_ns - realtime_ns` rounded to the nearest whole second.
 fn whole_seconds(tai_ns: u64, realtime_ns: u128) -> i64 {
     let difference = i128::from(tai_ns) - realtime_ns as i128;
@@ -62,7 +165,7 @@ fn whole_seconds(tai_ns: u64, realtime_ns: u128) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClockStatus, whole_seconds};
+    use super::{ClockStatus, Reading, Step, Steps, whole_seconds};
 
     const S: u64 = 1_000_000_000;
     const NOW: u64 = 1_798_761_600 * S;
@@ -106,5 +209,58 @@ mod tests {
         };
         assert!(!utc.clock_is_tai());
         assert!(utc.offset_is_current());
+    }
+
+    const MS: u64 = 1_000_000;
+
+    fn at(monotonic: u64, width: u64, tai: u64) -> Reading {
+        Reading {
+            monotonic_before: monotonic,
+            tai,
+            monotonic_after: monotonic + width,
+        }
+    }
+
+    #[test]
+    fn a_jump_beyond_the_allowance_and_the_wider_bracket_is_a_step() {
+        let mut steps = Steps::default();
+        steps.wake(at(0, 0, 1_000 * MS), 3 * MS);
+        // The bracket is 1 ms wide: 4 ms ahead of the monotonic clock is no
+        // step yet.
+        let tai = 1_000 * MS + 20 * MS + MS / 2 + 4 * MS;
+        assert_eq!(steps.wake(at(20 * MS, MS, tai), 3 * MS), None);
+        // 2 ms wide: 5 ms back is none, a nanosecond more is one.
+        let mut after = steps.clone();
+        assert_eq!(
+            steps.wake(at(40 * MS, 2 * MS, tai + 20 * MS + MS / 2 - 5 * MS), 3 * MS),
+            None
+        );
+        assert_eq!(
+            after.wake(
+                at(40 * MS, 2 * MS, tai + 20 * MS + MS / 2 - 5 * MS - 1),
+                3 * MS
+            ),
+            Some(Step::Backward(5 * MS + 1))
+        );
+        assert_eq!((steps.count(), after.count()), (0, 1));
+    }
+
+    // A slow read is no step: its bracket widens the allowance by as much
+    // as it could have moved the reading.
+    #[test]
+    fn a_slow_read_is_not_a_step() {
+        let mut steps = Steps::default();
+        steps.wake(at(0, 1_000, 0), MS / 2);
+        assert_eq!(
+            steps.wake(at(20 * MS, 4 * MS, 20 * MS + 4 * MS), MS / 2),
+            None
+        );
+        let mut strict = Steps::default();
+        strict.wake(at(0, 1_000, 0), MS / 2);
+        assert!(
+            strict
+                .wake(at(20 * MS, 1_000, 20 * MS + 4 * MS), MS / 2)
+                .is_some()
+        );
     }
 }

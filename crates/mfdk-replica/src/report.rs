@@ -25,6 +25,10 @@ pub const HEARD: usize = 2 * MEMBERS - 1;
 pub const RUNS: usize = 16;
 /// The most entries one report names unresolved.
 pub const UNRESOLVED: usize = 64;
+/// The most unit records one report carries.
+pub const UNITS: usize = 16;
+/// The most input records one report carries.
+pub const INPUTS: usize = 16;
 /// The largest frame of a report, length included. A report with every
 /// field at capacity takes about 9.3 KiB, more than 8 KiB.
 pub const MAX_REPORT: usize = 12 << 10;
@@ -68,6 +72,35 @@ pub struct Report {
     /// The log indices of the entries the sender holds unresolved, lowest
     /// apply point first.
     pub unresolved: Vec<u64, UNRESOLVED>,
+    /// The sender's newest unit hashes, oldest first.
+    pub units: Vec<UnitRecord, UNITS>,
+    /// What the sender reads of each input.
+    pub inputs: Vec<InputRecord, INPUTS>,
+}
+
+/// One engine's view of one input.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputRecord {
+    pub input: u16,
+    /// The readable history of its flow, in ns.
+    pub history_ns: u64,
+    /// A digest of its flow definition.
+    pub flow: u64,
+}
+
+/// One replica's hash of one unit of an output.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitRecord {
+    pub output: u16,
+    /// The index of the tick that completes the unit: a grain's own tick,
+    /// or the tick that holds an audio page's last sample. A peer's status
+    /// of that tick says whether it committed the unit.
+    pub unit: u64,
+    pub hash: u64,
+    /// A digest of the log entries applied in the tick.
+    pub fingerprint: u64,
+    /// The hash covers the whole unit, not sampled lines.
+    pub whole: bool,
 }
 
 /// Where a tick of an output stands on one replica.
@@ -152,6 +185,21 @@ pub struct Own {
     /// The start of the first tick from which this engine is withdrawn:
     /// it commits only through on evidence.
     pub withdrawn: Option<u64>,
+    /// The kernel's TAI offset on the sender's node, in whole seconds.
+    pub tai_offset_s: i32,
+    /// When the sender's clock last stepped, on its clock after the step.
+    /// A peer drops its exchanges with the sender from before it.
+    pub stepped_at: Option<u64>,
+    /// The sender's clock lay within g of a majority when it built the
+    /// report.
+    pub clock_verified: bool,
+    /// The clock guard the sender's descriptor declares, in ns: the g it
+    /// requires of the set.
+    pub required_g: Option<u64>,
+    /// The margin the sender's input arrivals require, in ns.
+    pub required_m: Option<u64>,
+    /// Bit i: the sender reads input i.
+    pub readable: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +247,12 @@ pub(crate) fn full() -> Report {
         processed: Some(u64::MAX),
         build_ns: Some(u64::MAX),
         withdrawn: Some(u64::MAX),
+        tai_offset_s: i32::MIN,
+        stepped_at: Some(u64::MAX),
+        clock_verified: true,
+        required_g: Some(u64::MAX),
+        required_m: Some(u64::MAX),
+        readable: u64::MAX,
     };
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {
@@ -254,6 +308,26 @@ pub(crate) fn full() -> Report {
     }
     for _ in 0..UNRESOLVED {
         r.unresolved.push(u64::MAX).unwrap();
+    }
+    for _ in 0..INPUTS {
+        r.inputs
+            .push(InputRecord {
+                input: u16::MAX,
+                history_ns: u64::MAX,
+                flow: u64::MAX,
+            })
+            .unwrap();
+    }
+    for _ in 0..UNITS {
+        r.units
+            .push(UnitRecord {
+                output: u16::MAX,
+                unit: u64::MAX,
+                hash: u64::MAX,
+                fingerprint: u64::MAX,
+                whole: true,
+            })
+            .unwrap();
     }
     for i in 0..HEARD as u64 {
         r.heard

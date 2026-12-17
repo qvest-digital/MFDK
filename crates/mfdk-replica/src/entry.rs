@@ -259,6 +259,43 @@ pub enum Body {
     Decide { index: u64, verdicts: Vec<Verdict> },
     /// The engine replicas' rank order from `apply_ns` on, best first.
     Baseline { order: Vec<NodeId>, apply_ns: u64 },
+    /// The leader's verdict on unit `unit` of output `output`: the
+    /// replicas named computed other content, and withhold until a
+    /// resync.
+    UnitVerdict {
+        output: u16,
+        unit: u64,
+        diverged: Vec<NodeId>,
+    },
+    /// An observation: the set's timing from `apply_ns` on.
+    Timing {
+        timing: crate::contact::Timing,
+        apply_ns: u64,
+    },
+    /// An observation: input `input` is read (`live`) or filled from
+    /// `apply_ns` on.
+    InputLiveness {
+        input: u16,
+        live: bool,
+        apply_ns: u64,
+    },
+    /// An observation: the least readable history of input `input` over
+    /// the engine voters, in ns.
+    InputHistory {
+        input: u16,
+        history_ns: u64,
+        apply_ns: u64,
+    },
+    /// An observation: the flow definition of input `input` a majority of
+    /// the engine voters reads.
+    InputFlow {
+        input: u16,
+        definition: String,
+        apply_ns: u64,
+    },
+    /// The leader judged `voter`'s clock off the others' (`out`), or back
+    /// within g of them. A voter out counts towards no estimate.
+    ClockVerdict { voter: NodeId, out: bool },
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -296,7 +333,22 @@ impl Body {
                 })
                 .min(),
             Body::Baseline { apply_ns, .. } => Some(*apply_ns),
+            Body::UnitVerdict { .. } | Body::ClockVerdict { .. } => None,
+            Body::Timing { apply_ns, .. }
+            | Body::InputLiveness { apply_ns, .. }
+            | Body::InputHistory { apply_ns, .. }
+            | Body::InputFlow { apply_ns, .. } => Some(*apply_ns),
         }
+    }
+
+    /// The earliest apply point, with the timing it changes to for a
+    /// timing entry.
+    pub fn change_at(&self) -> Option<(u64, Option<crate::contact::Timing>)> {
+        let raise = match self {
+            Body::Timing { timing, .. } => Some(*timing),
+            _ => None,
+        };
+        Some((self.apply_min()?, raise))
     }
 }
 

@@ -115,6 +115,7 @@ async fn three(ca: &Ca) -> Vec<Voter> {
             w: 8 * MS,
             g: 6 * MS,
             d: 10 * MS,
+            m: 0,
             cap: 80 * MS,
         };
         let peers = (1..=3)

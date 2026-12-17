@@ -24,6 +24,8 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # The caller builds the TLS configurations and picks their crypto provider.
 tokio-rustls = { version = "0.26", default-features = false }
+# XXH3-64, the unit hash every replica of a set computes alike.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }

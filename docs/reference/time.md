@@ -100,6 +100,20 @@ refuses anything.
 | `clock_is_tai()` | `clock_offset_s` equals `kernel_tai_offset_s` | libmxl's clock is not the kernel's `CLOCK_TAI` |
 | `offset_is_current()` | `kernel_tai_offset_s` is 37 | the node places every index whole seconds away from a node at 37: 1850 frames at 50p |
 
+`Reading::read` brackets one read of libmxl's clock between two reads of
+`CLOCK_MONOTONIC`. `Steps::wake` reports a step when TAI moved against
+the monotonic clock between two readings by more than an allowance plus
+the wider bracket; a slow read widens the bracket and is no step.
+
+## Windows
+
+`window::Window` keeps a histogram per 30 s slot over the last 300 s, so
+a sample stops counting once it is older. `p9999` answers once the
+window holds 10 000 samples, with the upper bound of the bucket the
+p99.99 falls in. `Histogram::log` keeps its first 64 buckets of one
+width and splits each doubling past them into 32: it spans 4096 widths,
+and a bucket's bound lies at most 1/32 above the samples in it.
+
 ## Tests
 
 Unit tests run in every CI cell without libmxl: `Harness` against the

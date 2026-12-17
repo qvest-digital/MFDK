@@ -50,10 +50,9 @@ connections and the log's alike.
 
 `Exchange::load` exports the round trip to each peer, how late each
 period started, the periods run and the contact thread's CPU time. The
-histograms count in buckets of 50 us, from the start of the exchange;
-they are not windowed. Reports leave from the contact I/O thread, so the
-hop to it is part of the measured round trip and not of the period
-lateness.
+histograms count in buckets of 50 us over the last 300 s. Reports leave
+from the contact I/O thread, so the hop to it is part of the measured
+round trip and not of the period lateness.
 
 ## The report
 
@@ -134,8 +133,10 @@ The w a voter's measurements require is
 2p + p99.99 round trip to its engine peers + p99.99 period lateness + 2 ms
 ```
 
-once each has 10 000 samples. A witness's round trips never count, and
-a witness requires none.
+each over the last 300 s, in ten slots of 30 s, once it holds 10 000
+samples. A spike raises w at once and stops counting once it is older
+than the window. A witness's round trips never count, and a witness
+requires none.
 
 ## The quorum gate
 
@@ -170,7 +171,11 @@ bound.
 `crates/mfdk-sim` runs the real contact core of each voter on one seeded
 clock and network, so every schedule replays exactly. Voter 0 leads the
 log, stamping entries at or above a floor that only grows, until a case
-scripts a leader change. The cases cover clock offsets up to 2g, stalls
+scripts a leader change. By default a voter's clock counts as within g
+while its offset from true time is, so the cases cover clock offsets up
+to 2g between voters; a case can take the contact core's own clock
+verification instead, under which a voter off by more than g
+withholds. The cases also cover stalls
 of the contact, the log, the commit path or the whole process from below
 w to 2 s, a follower cut off from both the reports and the log while it
 still decides ticks, a new term that overwrites an entry on the old

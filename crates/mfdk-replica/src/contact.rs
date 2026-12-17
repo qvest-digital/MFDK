@@ -9,11 +9,15 @@
 //! stay within their capacities.
 
 use heapless::Vec as Fixed;
+use mfdk_time::window::{Histogram, Window};
 use openraft::{EntryPayload, LogId};
+use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
+use crate::observe::{Requirement, required_margin};
 use crate::report::{
-    Config, Echo, Heard, Ids, Kind, Listed, Own, RUNS, Report, Role, Run, SLACK, Slack,
+    Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Own, RUNS, Report, Role, Run,
+    SLACK, Slack, UNITS, UnitRecord,
 };
 use crate::store::Change;
 
@@ -34,19 +38,24 @@ const KNOWN: usize = 4096 + crate::report::LISTED;
 /// allocate; none is dropped before its `until`.
 const TICKS: usize = 256;
 
-/// Samples before a measurement counts.
-const MEASURED: u64 = 10_000;
+/// The bucket width of the contact measurements, in ns.
+const BUCKET: u64 = 50_000;
 
-/// p99.99, in parts per million.
-const P9999: u64 = 999_900;
+/// The width of the first buckets of the log-scale arrival windows, in ns:
+/// they span 4.096 s, and a requirement past that is alarmed.
+const ARRIVAL_BUCKET: u64 = 1_000_000;
+
+/// The clock exchanges kept per peer for its offset estimate.
+const EXCHANGES: usize = 64;
 
 /// The set's timing values, in ns: contact window w, clock guard g, hold
-/// D, and the lead cap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// D, margin M, and the lead cap.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
     pub w: u64,
     pub g: u64,
     pub d: u64,
+    pub m: u64,
     pub cap: u64,
 }
 
@@ -93,61 +102,30 @@ pub struct Known {
     pub restored: bool,
 }
 
-/// Counts of samples in buckets of 50 us, the last for 12.8 ms and above.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Histogram {
-    buckets: [u64; Self::BUCKETS + 1],
-    count: u64,
-}
-
-impl Default for Histogram {
-    fn default() -> Self {
-        Histogram {
-            buckets: [0; Self::BUCKETS + 1],
-            count: 0,
-        }
-    }
-}
-
-impl Histogram {
-    const BUCKET: u64 = 50_000;
-    const BUCKETS: usize = 256;
-
-    pub fn record(&mut self, ns: u64) {
-        let i = ((ns / Self::BUCKET) as usize).min(Self::BUCKETS);
-        self.buckets[i] += 1;
-        self.count += 1;
-    }
-
-    pub fn count(&self) -> u64 {
-        self.count
-    }
-
-    /// The upper bound of the bucket holding the `ppm` quantile, in ns, and
-    /// `u64::MAX` past the last bound.
-    pub fn quantile(&self, ppm: u64) -> Option<u64> {
-        let rank = (self.count * ppm).div_ceil(1_000_000).max(1);
-        let mut seen = 0;
-        for (i, n) in self.buckets.iter().enumerate() {
-            seen += n;
-            if seen >= rank {
-                return Some(if i == Self::BUCKETS {
-                    u64::MAX
-                } else {
-                    (i as u64 + 1) * Self::BUCKET
-                });
-            }
-        }
-        None
-    }
-}
-
-/// The contact measurements: the send jitter J_c, and the round trip to
-/// each peer by its role.
-#[derive(Clone, Debug, Default)]
+/// The contact measurements over their window: the send jitter J_c, and
+/// the round trip to each peer by its role.
+#[derive(Clone, Debug)]
 pub struct Stats {
     pub jitter: Histogram,
     pub rtt: Fixed<(NodeId, Role, Histogram), { crate::report::HEARD }>,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats {
+            jitter: Histogram::new(BUCKET),
+            rtt: Fixed::new(),
+        }
+    }
+}
+
+/// One four-timestamp exchange with a peer: the peer's clock less this
+/// voter's, and the round trip less the time the peer held the report,
+/// in ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Exchange {
+    offset: i64,
+    rtt: u64,
 }
 
 struct Peer {
@@ -160,7 +138,12 @@ struct Peer {
     silent_until: Option<u64>,
     /// The highest echo counted as a round trip.
     echoed: u64,
-    rtt: Histogram,
+    rtt: Window,
+    /// The latest exchanges, oldest first, since the last clock step on
+    /// either side.
+    exchanges: Fixed<Exchange, EXCHANGES>,
+    /// The peer's newest clock step it reported.
+    stepped_at: Option<u64>,
 }
 
 impl Peer {
@@ -214,6 +197,9 @@ pub struct Contact {
     config: Config,
     addressees: Ids,
     seq: u64,
+    /// The seq of the last report sent before this voter's clock last
+    /// stepped: an echo of it or of an earlier one spans the step.
+    stepped_seq: u64,
     /// The seq and send time of each report sent, by seq modulo the length.
     sent: Box<[(u64, u64); SENT]>,
     peers: Vec<Peer>,
@@ -224,7 +210,7 @@ pub struct Contact {
     estimate: Option<u64>,
     slack: Fixed<Slack, SLACK>,
     slack_dropped: u64,
-    jitter: Histogram,
+    jitter: Window,
     ticks: Vec<Status>,
     /// The function state differs from what the log decided: every tick
     /// is withheld until a resync.
@@ -234,6 +220,17 @@ pub struct Contact {
     baselines: Fixed<(u64, Ids, bool), 4>,
     /// Slack records the other voters reported, for the leader's lead.
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
+    /// This voter's newest unit hashes, oldest first.
+    units: Fixed<UnitRecord, UNITS>,
+    /// The end of the latest tick this voter withheld.
+    withheld_end: Option<u64>,
+    /// This voter's view of each input, for its reports.
+    inputs: Fixed<InputRecord, INPUTS>,
+    /// How late each of this voter's inputs became readable after its
+    /// tick, by input.
+    arrivals: Vec<(u16, Window)>,
+    /// The voters the log judged with a clock off the others'.
+    clock_out: Ids,
     out: Box<Report>,
 }
 
@@ -243,7 +240,7 @@ impl Contact {
     /// ```
     /// use mfdk_replica::contact::{Contact, Timing};
     /// use mfdk_replica::report::Role;
-    /// let timing = Timing { w: 8_000_000, g: 6_000_000, d: 10_000_000, cap: 80_000_000 };
+    /// let timing = Timing { w: 8_000_000, g: 6_000_000, d: 10_000_000, m: 0, cap: 80_000_000 };
     /// let contact = Contact::new(1, Role::Engine, timing);
     /// // With no configuration, no tick passes the fence.
     /// assert!(!contact.passed(0, 20_000_000, 30_000_000, 40_000_000));
@@ -261,6 +258,7 @@ impl Contact {
             config: Config::default(),
             addressees: Ids::new(),
             seq: 0,
+            stepped_seq: 0,
             sent: Box::new([(0, 0); SENT]),
             peers: Vec::with_capacity(crate::report::HEARD),
             known: Vec::with_capacity(KNOWN),
@@ -269,11 +267,16 @@ impl Contact {
             estimate: None,
             slack: Fixed::new(),
             slack_dropped: 0,
-            jitter: Histogram::default(),
+            jitter: Window::new(BUCKET, 0),
             ticks: Vec::with_capacity(TICKS),
             diverged: false,
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
+            units: Fixed::new(),
+            withheld_end: None,
+            inputs: Fixed::new(),
+            arrivals: Vec::with_capacity(INPUTS),
+            clock_out: Ids::new(),
             out: Box::default(),
         }
     }
@@ -315,22 +318,32 @@ impl Contact {
     }
 
     /// The engines counted at `now`: this voter and every engine it does
-    /// not hold silent, by the `own` of each, with the age of a peer's on
-    /// this voter's clock.
-    fn counted_own(&self, now: u64) -> impl Iterator<Item = (Own, u64)> + '_ {
+    /// not hold silent, by the `own` of each.
+    fn counted_own(&self, now: u64) -> impl Iterator<Item = (NodeId, Own)> + '_ {
         let peers = self.peers.iter().filter_map(move |p| {
             let r = p.last.as_ref()?;
             let engine = r.own.role == Role::Engine && !self.silent(p.id, now);
-            engine.then_some((r.own, now.saturating_sub(p.rx_at)))
+            engine.then_some((p.id, r.own))
         });
-        std::iter::once((self.own, 0)).chain(peers)
+        std::iter::once((self.me, self.own)).chain(peers)
     }
 
-    /// E: the most advanced processed end of a counted engine, each aged by
-    /// the time since its report arrived. Only this voter's clock enters
-    /// it, so the leader's clock offset does not move it.
+    /// E: the most advanced processed end of this voter and of each
+    /// counted engine whose clock is verified, each aged by the time since
+    /// its report arrived. A peer's processed end is a time on its own
+    /// clock, so one out of guard or fenced by a clock step does not count;
+    /// the leader's clock offset does not move E, since only this voter's
+    /// clock ages it.
     pub fn estimate(&self, now: u64) -> Option<u64> {
-        self.counted_own(now)
+        let peers = self
+            .peers
+            .iter()
+            .filter(|p| !self.clock_out.contains(&p.id))
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.last.as_ref()?.own, now.saturating_sub(p.rx_at))))
+            .filter(|(own, _)| own.role == Role::Engine && own.clock_verified);
+        std::iter::once((self.own, 0))
+            .chain(peers)
             .filter_map(|(own, age)| own.processed.map(|p| p.saturating_add(age)))
             .max()
     }
@@ -340,13 +353,13 @@ impl Contact {
     /// that processed no tick yet has not, and neither has a witness.
     pub fn processed_past(&self, t: u64, now: u64) -> bool {
         self.counted_own(now)
-            .all(|(own, _)| own.processed.is_some_and(|p| p >= t))
+            .all(|(_, own)| own.processed.is_some_and(|p| p >= t))
     }
 
     /// L_build: the slowest counted engine's p99.99 build time.
     pub fn build_lead(&self, now: u64) -> u64 {
         self.counted_own(now)
-            .filter_map(|(own, _)| own.build_ns)
+            .filter_map(|(_, own)| own.build_ns)
             .max()
             .unwrap_or(0)
     }
@@ -381,9 +394,294 @@ impl Contact {
         self.slack_dropped
     }
 
-    /// Records how late the period that builds the next reports started.
-    pub fn record_jitter(&mut self, ns: u64) {
-        self.jitter.record(ns);
+    /// Records how late the period that builds the next reports, starting
+    /// at `now`, started.
+    pub fn record_jitter(&mut self, ns: u64, now: u64) {
+        self.jitter.record(ns, now);
+    }
+
+    /// Records this voter's hash of a unit for its reports, dropping the
+    /// oldest once [`UNITS`] are held.
+    pub fn record_unit(&mut self, record: UnitRecord) {
+        if self.units.is_full() {
+            self.units.remove(0);
+        }
+        let _ = self.units.push(record);
+    }
+
+    /// The record of unit `unit` of `output` from each engine counted at
+    /// `now` that has not withdrawn, by voter; `None` while one of them
+    /// has not reported it. A withdrawn engine produces nothing, so its
+    /// hash takes no part in a verdict, and one diverged is not named
+    /// again.
+    pub fn unit_records(
+        &self,
+        output: u16,
+        unit: u64,
+        now: u64,
+    ) -> Option<std::vec::Vec<(NodeId, UnitRecord)>> {
+        let of = |r: &&UnitRecord| r.output == output && r.unit == unit;
+        let own = (self.own.role == Role::Engine).then_some((self.me, &self.own, &self.units[..]));
+        let peers = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.id, p.last.as_ref()?)))
+            .filter(|(_, r)| r.own.role == Role::Engine)
+            .map(|(id, r)| (id, &r.own, &r.units[..]));
+        own.into_iter()
+            .chain(peers)
+            .filter(|(_, own, _)| own.withdrawn.is_none())
+            .map(|(id, _, units)| Some((id, *units.iter().find(of)?)))
+            .collect()
+    }
+
+    /// The unit records `voter` holds: this voter's own, or those of its
+    /// newest report while it is not held silent.
+    pub fn units_by(&self, voter: NodeId, now: u64) -> std::vec::Vec<UnitRecord> {
+        if voter == self.me {
+            return self.units.to_vec();
+        }
+        self.peer(voter)
+            .filter(|p| !self.silent(p.id, now))
+            .and_then(|p| p.last.as_ref())
+            .map(|r| r.units.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The records of `unit` of `output` held by the peers whose status
+    /// shows they committed that tick: what a withdrawn voter compares its
+    /// own record with to resume.
+    pub fn committed_units(&self, output: u16, unit: u64) -> std::vec::Vec<UnitRecord> {
+        let tick = Tick {
+            output,
+            index: unit,
+            start: 0,
+            end: 0,
+            due: 0,
+        };
+        self.peers
+            .iter()
+            .filter_map(|p| p.last.as_ref())
+            .filter(|r| status_of(r, &tick).is_some_and(|s| s.kind == Kind::Committed))
+            .flat_map(|r| r.units.iter())
+            .filter(|u| u.output == output && u.unit == unit)
+            .copied()
+            .collect()
+    }
+
+    /// What this withdrawn voter does on the unit `tick` completes, which
+    /// started at `unit_start`: [`crate::verify::resume`] on its own
+    /// record and the records of the peers that committed the tick. A unit
+    /// that started before the end of this voter's last withheld tick
+    /// waits.
+    pub fn unit_resume(&self, tick: &Tick, unit_start: u64) -> crate::verify::Resume {
+        let own = self
+            .units
+            .iter()
+            .find(|u| u.output == tick.output && u.unit == tick.index);
+        match own {
+            Some(own) if self.withheld_end.is_none_or(|e| unit_start >= e) => {
+                crate::verify::resume(own, &self.committed_units(tick.output, tick.index))
+            }
+            _ => crate::verify::Resume::Wait,
+        }
+    }
+
+    /// The kernel's TAI offset on this voter's node, in whole seconds. A
+    /// peer counts towards this voter's clock majority only at the same
+    /// offset.
+    pub fn set_tai_offset(&mut self, seconds: i32) {
+        self.own.tai_offset_s = seconds;
+    }
+
+    /// This voter's TAI clock stepped against its monotonic clock at
+    /// `now`, on the clock after the step. Every exchange measured so far
+    /// is dropped, here and, once the reports carry the step, on every
+    /// peer: the voter is clock-unverified until fresh exchanges place it
+    /// within g of a majority again.
+    pub fn clock_step(&mut self, now: u64) {
+        self.own.stepped_at = Some(now);
+        self.stepped_seq = self.seq;
+        self.own.clock_verified = false;
+        for p in &mut self.peers {
+            p.exchanges.clear();
+        }
+    }
+
+    /// The offset of `peer`'s clock against this voter's, from the
+    /// exchange of lowest round trip among its last 64, and that
+    /// exchange's one-way delay, half its round trip.
+    pub fn clock_offset(&self, peer: NodeId) -> Option<(i64, u64)> {
+        let p = self.peer(peer)?;
+        let best = p.exchanges.iter().min_by_key(|x| x.rtt)?;
+        Some((best.offset, best.rtt / 2))
+    }
+
+    /// Whether `peer`'s clock lies within g of this voter's: the estimate
+    /// plus its one-way delay within g, so that two voters within g of a
+    /// third are within 2g of each other whatever the estimate's error.
+    fn within_guard(&self, peer: &Peer, now: u64) -> bool {
+        self.clock_bound(peer)
+            .is_some_and(|b| b <= self.timing(now).g)
+    }
+
+    /// The offset bound of `peer`'s clock: the lowest round trip
+    /// exchange's offset plus its one-way delay. `None` without an
+    /// exchange or at another kernel TAI offset.
+    fn clock_bound(&self, peer: &Peer) -> Option<u64> {
+        let same_offset = peer
+            .last
+            .as_ref()
+            .is_some_and(|r| r.own.tai_offset_s == self.own.tai_offset_s);
+        let best = peer.exchanges.iter().min_by_key(|x| x.rtt)?;
+        same_offset.then(|| best.offset.unsigned_abs().saturating_add(best.rtt / 2))
+    }
+
+    /// The clock guard this engine's descriptor declares, in ns: the g it
+    /// requires of the set. A clock farther from the others leaves this
+    /// voter unverified rather than raising g.
+    pub fn declare_guard(&mut self, g: u64) {
+        self.own.required_g = Some(g);
+    }
+
+    /// Records how late input `input` became readable after the end of the
+    /// tick that reads it, `readable_at - T(j+1)`, taken at `now`. Each
+    /// input has its own window; past [`INPUTS`] inputs, one allocates.
+    pub fn record_arrival(&mut self, input: u16, late_ns: u64, now: u64) {
+        let i = match self.arrivals.iter().position(|(n, _)| *n == input) {
+            Some(i) => i,
+            None => {
+                let empty = Histogram::log(ARRIVAL_BUCKET);
+                self.arrivals.push((input, Window::of(empty, now)));
+                self.arrivals.len() - 1
+            }
+        };
+        self.arrivals[i].1.record(late_ns, now);
+    }
+
+    /// Sets which inputs this voter reads: bit i for input i.
+    pub fn set_readable(&mut self, readable: u64) {
+        self.own.readable = readable;
+    }
+
+    /// Sets this voter's view of its inputs for its reports; past
+    /// [`INPUTS`] records are left out.
+    pub fn set_inputs(&mut self, inputs: &[InputRecord]) {
+        self.inputs = inputs.iter().take(INPUTS).copied().collect();
+    }
+
+    /// Sets the voters the log judged with a clock off the others', as a
+    /// state restored from a snapshot holds them.
+    pub fn set_clock_out(&mut self, out: impl IntoIterator<Item = NodeId>) {
+        self.clock_out = out.into_iter().take(self.clock_out.capacity()).collect();
+    }
+
+    /// The timing requirement of each engine counted at `now`, by voter;
+    /// a witness requires none.
+    pub fn requirements(&self, now: u64) -> std::vec::Vec<(NodeId, Requirement)> {
+        self.counted_own(now)
+            .filter(|(_, own)| own.role == Role::Engine)
+            .map(|(v, own)| {
+                let r = Requirement {
+                    w: own.required_w.unwrap_or(0),
+                    g: own.required_g.unwrap_or(0),
+                    m: own.required_m.unwrap_or(0),
+                };
+                (v, r)
+            })
+            .collect()
+    }
+
+    /// The newest `own` of `voter` in a report from a voter this one does
+    /// not hold silent: `voter`'s own, or one relayed in the `heard` list
+    /// of another, which holds only voters it did not hold silent. Whether
+    /// a report counts goes by its arrival on this voter's clock; which is
+    /// newest by `voter`'s send time, on `voter`'s clock alone.
+    fn fresh(&self, voter: NodeId, now: u64) -> Option<Own> {
+        let reports = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.id, p.last.as_ref()?)));
+        let mut newest = None;
+        for (from, r) in reports {
+            let direct = (from == voter).then_some((r.sent_at, r.own));
+            let relayed = r.heard.iter().filter(|h| h.voter == voter);
+            for (at, own) in direct
+                .into_iter()
+                .chain(relayed.map(|h| (h.generated_at, h.own)))
+            {
+                if newest.is_none_or(|(n, _)| at > n) {
+                    newest = Some((at, own));
+                }
+            }
+        }
+        newest.map(|(_, own)| own)
+    }
+
+    /// The liveness vote on input `input` (below 64) at `now`: `Some(false)`
+    /// once more than half of the engine voters of every set report it
+    /// unreadable, `Some(true)` once more than half report it readable,
+    /// each counted over the engines this voter holds a report of from a
+    /// voter it does not hold silent, directly or relayed one hop: whether
+    /// a report counts goes by its arrival on this voter's clock. An engine
+    /// not held counts neither way, so a survivor alone decides while the
+    /// other engine of two is gone.
+    pub fn readable_vote(&self, input: u16, now: u64) -> Option<bool> {
+        let bit = 1u64.checked_shl(u32::from(input))?;
+        let own = |v: NodeId| match v == self.me {
+            true => Some(self.own),
+            false => self.fresh(v, now),
+        };
+        let mut votes = [true, false].map(|_| !self.config.sets.is_empty());
+        for set in &self.config.sets {
+            let engines: Fixed<Own, { 2 * crate::report::MEMBERS }> = set
+                .iter()
+                .filter_map(|&v| own(v))
+                .filter(|o| o.role == Role::Engine)
+                .collect();
+            let readable = engines.iter().filter(|o| o.readable & bit != 0).count();
+            let counts = [readable, engines.len() - readable];
+            for (vote, n) in votes.iter_mut().zip(counts) {
+                *vote &= n > 0 && 2 * n > engines.len();
+            }
+        }
+        match votes {
+            [true, _] => Some(true),
+            [_, true] => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The input records of the engines counted at `now`, by voter.
+    pub fn input_records(&self, now: u64) -> std::vec::Vec<(NodeId, InputRecord)> {
+        let own = self.inputs.iter().map(|r| (self.me, *r));
+        let peers = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.id, p.last.as_ref()?)))
+            .filter(|(_, r)| r.own.role == Role::Engine)
+            .flat_map(|(id, r)| r.inputs.iter().map(move |i| (id, *i)));
+        own.chain(peers).collect()
+    }
+
+    /// Whether this voter's clock lies within g of a majority of every set
+    /// of its configuration, itself included: of voters it does not hold
+    /// silent, at its own kernel TAI offset, by [`Contact::clock_offset`].
+    /// A voter produces output only while it is.
+    pub fn clock_verified(&self, now: u64) -> bool {
+        let within = |v: NodeId| {
+            v == self.me
+                || !self.silent(v, now) && self.peer(v).is_some_and(|p| self.within_guard(p, now))
+        };
+        !self.config.sets.is_empty()
+            && self
+                .config
+                .sets
+                .iter()
+                .all(|set| 2 * set.iter().filter(|&&v| within(v)).count() > set.len())
     }
 
     fn timing_at(&self, key: (u64, u64)) -> Timing {
@@ -541,13 +839,13 @@ impl Contact {
                 self.decode(entry);
             }
             Change::Stored(entry) => {
-                if let Some(a) = self.decode(entry).and_then(|e| e.body.apply_min()) {
-                    self.stored(entry.log_id, a, None, now);
+                if let Some((a, raise)) = self.decode(entry).and_then(|e| e.body.change_at()) {
+                    self.stored(entry.log_id, a, raise, now);
                 }
             }
             Change::Restored(entry) => {
-                if let Some(a) = self.decode(entry).and_then(|e| e.body.apply_min()) {
-                    self.stored(entry.log_id, a, None, now);
+                if let Some((a, raise)) = self.decode(entry).and_then(|e| e.body.change_at()) {
+                    self.stored(entry.log_id, a, raise, now);
                     if a <= now {
                         let i = self.learn(entry.log_id, a, now);
                         self.known[i].held = Held::Awaited;
@@ -557,14 +855,26 @@ impl Contact {
             }
             Change::Committed(entry) => {
                 let decoded = self.decode(entry);
-                if let Some(crate::entry::Body::Decide { index, .. }) =
-                    decoded.as_ref().map(|e| &e.body)
-                {
-                    self.known.retain(|k| k.log_id.index != *index);
+                match decoded.as_ref().map(|e| &e.body) {
+                    Some(crate::entry::Body::Decide { index, .. }) => {
+                        self.known.retain(|k| k.log_id.index != *index);
+                    }
+                    Some(crate::entry::Body::UnitVerdict { diverged, .. })
+                        if diverged.contains(&self.me) =>
+                    {
+                        self.diverge();
+                    }
+                    Some(crate::entry::Body::ClockVerdict { voter, out }) => {
+                        self.clock_out.retain(|v| v != voter);
+                        if *out {
+                            let _ = self.clock_out.push(*voter);
+                        }
+                    }
+                    _ => {}
                 }
-                let apply = decoded.as_ref().and_then(|e| e.body.apply_min());
+                let apply = decoded.as_ref().and_then(|e| e.body.change_at());
                 match apply {
-                    Some(a) => self.committed(entry.log_id, a, None, now),
+                    Some((a, raise)) => self.committed(entry.log_id, a, raise, now),
                     None => self.note_commit(entry.log_id),
                 }
                 if let Some(crate::entry::Body::Baseline { order, apply_ns }) =
@@ -620,6 +930,7 @@ impl Contact {
         }
         let silence = self.timing(now).silence();
         let sent_at = self.sent_at(report.echo.map_or(0, |e| e.seq));
+        let stepped_seq = self.stepped_seq;
         let Some(peer) = self.peer_mut(report.from) else {
             return;
         };
@@ -637,6 +948,10 @@ impl Contact {
         if peer.silent(received_at, silence) {
             peer.silent_until = Some(received_at);
         }
+        if peer.stepped_at != report.own.stepped_at {
+            peer.stepped_at = report.own.stepped_at;
+            peer.exchanges.clear();
+        }
         if let (Some(echo), Some(t1)) = (report.echo, sent_at)
             && echo.seq > peer.echoed
         {
@@ -644,8 +959,28 @@ impl Contact {
             // received here.
             let away = received_at.saturating_sub(t1);
             let held = report.sent_at.saturating_sub(echo.received_at);
-            peer.rtt.record(away.saturating_sub(held));
+            peer.rtt.record(away.saturating_sub(held), received_at);
             peer.echoed = echo.seq;
+            // An exchange counts for the clock only when no step on either
+            // side falls inside it, and when its times are consistent: a
+            // step back on the peer between its receipt and its send shows
+            // as a send before the receipt.
+            let after_own = echo.seq > stepped_seq;
+            let after_peer = peer.stepped_at.is_none_or(|s| echo.received_at >= s);
+            let consistent = report.sent_at >= echo.received_at && held <= away;
+            if after_own && after_peer && consistent {
+                let offset = (i128::from(echo.received_at) - i128::from(t1)
+                    + i128::from(report.sent_at)
+                    - i128::from(received_at))
+                    / 2;
+                if peer.exchanges.is_full() {
+                    peer.exchanges.remove(0);
+                }
+                let _ = peer.exchanges.push(Exchange {
+                    offset: offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+                    rtt: away - held,
+                });
+            }
         }
         peer.rx_at = received_at;
         peer.last = Some(report.clone());
@@ -688,7 +1023,9 @@ impl Contact {
                     rx_at: 0,
                     silent_until: None,
                     echoed: 0,
-                    rtt: Histogram::default(),
+                    rtt: Window::new(BUCKET, 0),
+                    exchanges: Fixed::new(),
+                    stepped_at: None,
                 });
                 self.peers.len() - 1
             }
@@ -847,6 +1184,9 @@ impl Contact {
             silence,
             until,
         };
+        if kind == Kind::Withheld {
+            self.withheld_end = self.withheld_end.max(Some(tick.end));
+        }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
         match self.ticks.iter_mut().find(same) {
             Some(s) => *s = status,
@@ -860,8 +1200,7 @@ impl Contact {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal, at a unit boundary the caller chose; a diverged
-    /// voter stays withdrawn.
+    /// Ends a withdrawal; a diverged voter stays withdrawn.
     pub fn resume(&mut self) {
         if !self.diverged {
             self.own.withdrawn = None;
@@ -1082,20 +1421,20 @@ impl Contact {
 
     /// The w this voter's measurements require: two periods, the p99.99
     /// round trip to the engine peers in contact, the p99.99 send jitter
-    /// and 2 ms. A witness's round trips never count, and a witness
-    /// requires none.
+    /// and 2 ms, each over the last 300 s and from 10^4 samples. A
+    /// witness's round trips never count, and a witness requires none.
     pub fn required_w(&self, now: u64) -> Option<u64> {
-        if self.own.role == Role::Witness || self.jitter.count() < MEASURED {
+        if self.own.role == Role::Witness {
             return None;
         }
         let rtt = self
             .peers
             .iter()
-            .filter(|p| !self.silent(p.id, now) && p.rtt.count() >= MEASURED)
+            .filter(|p| !self.silent(p.id, now))
             .filter(|p| p.last.as_ref().is_some_and(|r| r.own.role == Role::Engine))
-            .filter_map(|p| p.rtt.quantile(P9999))
+            .filter_map(|p| p.rtt.p9999())
             .max()?;
-        let jitter = self.jitter.quantile(P9999)?;
+        let jitter = self.jitter.p9999()?;
         Some(
             (2 * PERIOD + 2_000_000)
                 .saturating_add(rtt)
@@ -1104,12 +1443,12 @@ impl Contact {
     }
 
     pub fn stats(&self, into: &mut Stats) {
-        into.jitter.clone_from(&self.jitter);
+        into.jitter.clone_from(self.jitter.total());
         into.rtt.clear();
         for p in &self.peers {
             let role = p.last.as_ref().map_or(Role::Engine, |r| r.own.role);
-            if into.rtt.push((p.id, role, Histogram::default())).is_ok() {
-                into.rtt.last_mut().unwrap().2.clone_from(&p.rtt);
+            if into.rtt.push((p.id, role, Histogram::new(BUCKET))).is_ok() {
+                into.rtt.last_mut().unwrap().2.clone_from(p.rtt.total());
             }
         }
     }
@@ -1122,7 +1461,21 @@ impl Contact {
         // numbers its reports above those of its earlier process.
         self.seq = (self.seq + 1).max(now / PERIOD + 1);
         self.sent[self.seq as usize % SENT] = (self.seq, now);
-        let required_w = self.required_w(now);
+        self.jitter.advance(now);
+        for p in &mut self.peers {
+            p.rtt.advance(now);
+        }
+        for (_, w) in &mut self.arrivals {
+            w.advance(now);
+        }
+        self.own.clock_verified = self.clock_verified(now);
+        self.own.required_m = self
+            .arrivals
+            .iter()
+            .filter_map(|(_, w)| w.p9999())
+            .max()
+            .map(required_margin);
+        self.own.required_w = self.required_w(now);
         let silence = self.timing(now).silence();
         let cap = self.timing(now);
         let window = now.saturating_add(cap.cap + cap.w);
@@ -1136,10 +1489,7 @@ impl Contact {
         out.estimate = self.estimate;
         out.floor = self.floor;
         out.slack.clone_from(&self.slack);
-        out.own = Own {
-            required_w,
-            ..self.own
-        };
+        out.own = self.own;
         out.unresolved.clear();
         for k in self.known.iter().filter(|k| k.held == Held::Unresolved) {
             if out.unresolved.push(k.log_id.index).is_err() {
@@ -1148,6 +1498,8 @@ impl Contact {
         }
         self.ticks.retain(|s| s.until >= now);
         runs(&mut self.ticks, &mut out.status);
+        out.units.clone_from(&self.units);
+        out.inputs.clone_from(&self.inputs);
         out.silent.clear();
         out.heard.clear();
         for p in &self.peers {
@@ -1285,6 +1637,7 @@ mod tests {
         w: 8 * MS,
         g: 6 * MS,
         d: 10 * MS,
+        m: 0,
         cap: 80 * MS,
     };
 
@@ -1760,7 +2113,10 @@ mod tests {
         cs[0].set_processed(Some(100 * MS), Some(MS));
         cs[1].set_processed(Some(104 * MS), Some(30 * MS));
         cs[2].set_processed(Some(90 * MS), None);
-        round(&mut cs, 0, &[]);
+        // Two rounds measure the clocks, the third reports them verified.
+        for _ in 0..3 {
+            round(&mut cs, 0, &[]);
+        }
         assert_eq!(cs[0].estimate(3 * MS), Some(107 * MS));
         assert_eq!(cs[0].build_lead(3 * MS), 30 * MS);
         // 2 silent: no longer counted.
@@ -1811,14 +2167,410 @@ mod tests {
         assert_eq!(relayed.unwrap(), [1, 3]);
     }
 
+    /// Rounds in which voter i's clock reads true time plus `offsets[i]`
+    /// and every report takes `delay`.
+    fn skewed(cs: &mut [Contact], offsets: &[i64], from: u64, to: u64, delay: u64) {
+        let local = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+        for t in (from..to).step_by(PERIOD as usize) {
+            let mut sent = std::vec::Vec::new();
+            for (i, c) in cs.iter_mut().enumerate() {
+                c.period(local(i, t), |to, r| sent.push((to as usize - 1, r.clone())));
+            }
+            for (to, r) in sent {
+                let at = local(to, t + delay);
+                cs[to].fold(&r, at, at);
+            }
+        }
+    }
+
+    const START: u64 = 1_000 * MS;
+
+    // g is 6 ms: 0 and 4 ms are within it, 0 and 8 ms are not, so the
+    // middle voter is within g of all and each outer one of a majority.
+    // At 7 ms and -7 ms, 0 is within g of nobody and 7 of nobody.
+    #[test]
+    fn a_clock_within_g_of_a_majority_is_verified() {
+        let mut cs = mesh(3);
+        let offsets = [0, 4 * MS as i64, 8 * MS as i64];
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+        let at = |i: usize| START + 10 * PERIOD + offsets[i] as u64;
+        assert!((0..3).all(|i| cs[i].clock_verified(at(i))));
+        let (offset, delay) = cs[0].clock_offset(3).unwrap();
+        assert_eq!((offset, delay), (8 * MS as i64, 100_000));
+
+        let mut cs = mesh(3);
+        let offsets = [0, 7 * MS as i64, -7 * MS as i64];
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+        let at = |i: usize| {
+            (START + 10 * PERIOD)
+                .checked_add_signed(offsets[i])
+                .unwrap()
+        };
+        assert!((0..3).all(|i| !cs[i].clock_verified(at(i))));
+    }
+
+    // Within g by its estimate, but not once the exchange's one-way delay
+    // is added: 5.5 ms plus 0.6 ms is past 6 ms.
+    #[test]
+    fn the_one_way_delay_counts_against_the_guard() {
+        let mut cs = mesh(2);
+        let offsets = [0, 5_500_000];
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 600_000);
+        assert!(!cs[0].clock_verified(START + 10 * PERIOD));
+        let mut cs = mesh(2);
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 400_000);
+        assert!(cs[0].clock_verified(START + 10 * PERIOD));
+    }
+
+    // A step drops every exchange on both sides: the stepped voter is
+    // unverified until fresh exchanges place it again, and so is a peer
+    // that needs it for its majority.
+    #[test]
+    fn a_clock_step_drops_the_exchanges_on_every_side() {
+        let mut cs = mesh(2);
+        let end = START + 10 * PERIOD;
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        assert!(cs[0].clock_verified(end) && cs[1].clock_verified(end));
+        cs[1].clock_step(end);
+        assert!(!cs[1].clock_verified(end));
+        assert!(cs[1].clock_offset(1).is_none());
+        skewed(&mut cs, &[0, 0], end, end + PERIOD, 100_000);
+        assert!(cs[0].clock_offset(2).is_none(), "the peer dropped them");
+        skewed(&mut cs, &[0, 0], end + PERIOD, end + 4 * PERIOD, 100_000);
+        assert!(cs[0].clock_verified(end + 4 * PERIOD));
+        assert!(cs[1].clock_verified(end + 4 * PERIOD));
+    }
+
+    // A clock steps back while a report is in flight: the stepped voter's
+    // report left before its step, or the peer received before its step.
+    // Either exchange would place the peer closer than it is.
+    #[test]
+    fn an_exchange_across_a_backward_step_counts_on_neither_side() {
+        let end = START + 10 * PERIOD;
+        let send = |c: &mut Contact, now| {
+            let mut out = None;
+            c.period(now, |_, r| out = Some(r.clone()));
+            out.unwrap()
+        };
+        // 1 steps back 2 ms; its report takes 1.5 ms each way.
+        let mut cs = mesh(2);
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        let r = send(&mut cs[0], end);
+        cs[1].fold(&r, end + 1_500_000, end + 1_500_000);
+        cs[0].clock_step(end + 500_000 - 2 * MS);
+        let r = send(&mut cs[1], end + 1_500_000);
+        cs[0].fold(&r, end + MS, end + MS);
+        assert_eq!(cs[0].clock_offset(2), None);
+        // 2 steps back 10 ms after receiving and sends 0.8 ms later.
+        let mut cs = mesh(2);
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        let r = send(&mut cs[0], end);
+        cs[1].fold(&r, end + 100_000, end + 100_000);
+        cs[1].clock_step(end + 200_000 - 10 * MS);
+        let r = send(&mut cs[1], end + MS - 10 * MS);
+        cs[0].fold(&r, end + 1_200_000, end + 1_200_000);
+        assert_eq!(cs[0].clock_offset(2), None);
+    }
+
+    // However close its clock reads, a peer at another kernel TAI offset
+    // is not within g.
+    #[test]
+    fn a_peer_at_another_tai_offset_is_not_within_g() {
+        let mut cs = mesh(2);
+        cs[1].set_tai_offset(37);
+        skewed(&mut cs, &[0, 0], START, START + 10 * PERIOD, 100_000);
+        assert!(!cs[0].clock_verified(START + 10 * PERIOD));
+        cs[0].set_tai_offset(37);
+        assert!(cs[0].clock_verified(START + 10 * PERIOD));
+    }
+
+    #[test]
+    fn e_counts_only_engines_whose_clock_is_verified() {
+        let mut cs = mesh(3);
+        cs[0].set_processed(Some(100 * MS), None);
+        cs[1].set_processed(Some(104 * MS), None);
+        cs[2].set_processed(Some(90 * MS), None);
+        let offsets = [0, 13 * MS as i64, 0];
+        skewed(&mut cs, &offsets, START, START + 5 * PERIOD, 100_000);
+        let now = START + 5 * PERIOD;
+        assert_eq!(cs[0].estimate(now), Some(100 * MS));
+        let mut cs = mesh(3);
+        cs[1].set_processed(Some(104 * MS), None);
+        skewed(&mut cs, &[0, 0, 0], START, START + 5 * PERIOD, 100_000);
+        assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+    }
+
+    fn unit(unit: u64, hash: u64) -> UnitRecord {
+        UnitRecord {
+            output: 0,
+            unit,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        }
+    }
+
+    // A unit is judged only once every engine producing reported it; one
+    // that withdrew is left out, so a diverged replica is not named again.
+    #[test]
+    fn a_unit_waits_for_every_engine_producing() {
+        let mut cs = mesh(3);
+        cs[0].record_unit(unit(40, 5));
+        cs[1].record_unit(unit(40, 5));
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].unit_records(0, 40, 0), None);
+        cs[2].withdraw(0);
+        round(&mut cs, PERIOD, &[]);
+        let records = cs[0].unit_records(0, 40, PERIOD).unwrap();
+        assert_eq!(records, [(1, unit(40, 5)), (2, unit(40, 5))]);
+        cs[2].record_unit(unit(40, 5));
+        round(&mut cs, 2 * PERIOD, &[]);
+        assert_eq!(cs[0].committed_units(0, 40), []);
+    }
+
+    #[test]
+    fn the_oldest_unit_record_leaves_first() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        for u in 0..=UNITS as u64 {
+            c.record_unit(unit(u, u));
+        }
+        assert_eq!(c.units_by(1, 0).len(), UNITS);
+        assert_eq!(c.units_by(1, 0)[0].unit, 1);
+    }
+
+    #[test]
+    fn a_committed_unit_verdict_naming_this_voter_diverges_it() {
+        let verdict = |diverged: std::vec::Vec<NodeId>| {
+            let entry = crate::entry::Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: crate::entry::Body::UnitVerdict {
+                    output: 0,
+                    unit: 40,
+                    diverged,
+                },
+            };
+            openraft::Entry {
+                log_id: id(1, 5),
+                payload: EntryPayload::Normal(entry.encode().unwrap()),
+            }
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Committed(&verdict(vec![2])), MS);
+        assert!(!c.diverged());
+        c.follow(Change::Committed(&verdict(vec![1, 3])), MS);
+        assert!(c.diverged() && c.withdrawn() == Some(0));
+    }
+
+    // Each engine declares g = 2 ms; 3's clock drifted 8 ms off the
+    // others'. It requires the g it declares, so it stays unverified
+    // instead of raising the set's g to its offset.
+    #[test]
+    fn an_engine_requires_the_g_it_declares_however_far_its_clock_is() {
+        let mut cs = mesh(3);
+        for c in &mut cs {
+            c.declare_guard(2 * MS);
+        }
+        let offsets = [0, 0, 8 * MS as i64];
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+        let now = START + 10 * PERIOD;
+        let g: std::vec::Vec<_> = cs[0]
+            .requirements(now)
+            .iter()
+            .map(|(v, r)| (*v, r.g))
+            .collect();
+        assert_eq!(g, [(1, 2 * MS), (2, 2 * MS), (3, 2 * MS)]);
+        assert!(!cs[2].clock_verified(now + 8 * MS));
+    }
+
+    fn margin_timings() -> crate::observe::Timings {
+        let floor = Requirement {
+            w: 8 * MS,
+            g: 2 * MS,
+            m: 4 * MS,
+        };
+        crate::observe::Timings::new(floor, 20 * MS, true)
+    }
+
+    // An input readable 29.5 ms after its tick, as one read from a
+    // replicated upstream is: the margin it requires is 32 ms, and the
+    // leader raises M to it. One later than the arrival windows span is
+    // alarmed.
+    #[test]
+    fn a_late_input_raises_the_margin() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_config(config(&[&[1]]), &[]);
+        for i in 0..mfdk_time::window::MEASURED {
+            c.record_arrival(0, 29_500_000, i * 10_000);
+        }
+        let now = mfdk_time::window::MEASURED * 10_000;
+        c.period(now, |_, _| {});
+        let required = c.requirements(now);
+        assert_eq!(required[0].1.m, 32 * MS);
+        let current = crate::observe::derive(Requirement::default(), 20 * MS, true);
+        let seen = margin_timings().observe(current, &required, |_| true, now);
+        assert_eq!(seen.to.map(|t| t.m), Some(32 * MS));
+
+        for i in 0..mfdk_time::window::MEASURED {
+            let late = if i < 2 { 5_000_000_000 } else { MS };
+            c.record_arrival(1, late, now + i);
+        }
+        c.period(now + MS, |_, _| {});
+        let required = c.requirements(now + MS);
+        let seen = margin_timings().observe(current, &required, |_| true, now);
+        assert_eq!(seen.exceeds, [1]);
+    }
+
+    // Input 1 is late on 2 of its own 10^4 arrivals, past its p99.99;
+    // pooled with input 0's 10^4 punctual ones, they would sit at 1 in 10^4
+    // and leave M alone.
+    #[test]
+    fn each_input_counts_its_own_arrivals() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        for i in 0..mfdk_time::window::MEASURED {
+            c.record_arrival(0, MS, i);
+            let late = if i < 2 { 29_500_000 } else { MS };
+            c.record_arrival(1, late, i);
+        }
+        c.period(mfdk_time::window::MEASURED, |_, _| {});
+        let own = c.requirements(mfdk_time::window::MEASURED);
+        assert_eq!(own[0].1.m, 32 * MS);
+    }
+
+    // 2's clock runs 30 ms behind, beyond the silence time of 18 ms, yet
+    // its reports arrive every period: it counts, and with 3 it takes the
+    // input down.
+    #[test]
+    fn an_engine_heard_counts_whatever_its_clock_reads() {
+        let mut cs = mesh(3);
+        cs[0].set_readable(1);
+        let offsets = [0, -30 * MS as i64, 0];
+        skewed(&mut cs, &offsets, START, START + 5 * PERIOD, 100_000);
+        assert_eq!(cs[0].readable_vote(0, START + 5 * PERIOD), Some(false));
+    }
+
+    // Three engines read input 2; two stop reading it, the vote is down,
+    // and the leader's liveness takes it down after the hold. Once two
+    // read it again it comes back up.
+    #[test]
+    fn an_input_unreadable_on_a_majority_goes_down_and_comes_back_up() {
+        let mut cs = mesh(3);
+        for c in &mut cs {
+            c.set_readable(0b100);
+        }
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].readable_vote(2, 0), Some(true));
+        assert_eq!(cs[0].readable_vote(64, 0), None);
+        let mut live = crate::observe::Liveness::new(20 * MS);
+        cs[1].set_readable(0);
+        round(&mut cs, PERIOD, &[]);
+        assert_eq!(cs[0].readable_vote(2, PERIOD), Some(true), "one of three");
+        cs[2].set_readable(0);
+        let mut down = None;
+        for t in (2 * PERIOD..100 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, t, &[]);
+            if let Some(to) = live.observe(2, cs[0].readable_vote(2, t), t) {
+                down = Some((to, t));
+                break;
+            }
+        }
+        assert_eq!(down, Some((false, 2 * PERIOD + 60 * MS)));
+        cs[1].set_readable(0b100);
+        let mut up = None;
+        for t in (100 * MS..200 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, t, &[]);
+            up = up.or(live
+                .observe(2, cs[0].readable_vote(2, t), t)
+                .map(|to| (to, t)));
+        }
+        assert_eq!(up, Some((true, 160 * MS)));
+    }
+
+    // Two engines and a witness: with the other engine gone, the survivor
+    // alone takes the input down.
+    #[test]
+    fn a_survivor_of_two_engines_decides_alone() {
+        let mut cs = mesh(3);
+        cs[2] = Contact::new(3, Role::Witness, T);
+        cs[2].set_config(config(&[&[1, 2, 3]]), &[]);
+        cs[0].set_readable(0);
+        cs[1].set_readable(1);
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].readable_vote(0, 0), None, "one of two each way");
+        let gone = T.silence() + PERIOD;
+        round(&mut cs, gone, &[(1, 2), (2, 1), (2, 3), (3, 2)]);
+        assert_eq!(cs[0].readable_vote(0, gone), Some(false));
+    }
+
+    // A clock verdict on 2 takes it out of E; one clearing it brings it
+    // back.
+    #[test]
+    fn a_voter_judged_off_the_clocks_leaves_e() {
+        let verdict = |out| {
+            let entry = crate::entry::Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: crate::entry::Body::ClockVerdict { voter: 2, out },
+            };
+            openraft::Entry {
+                log_id: id(1, 5),
+                payload: EntryPayload::Normal(entry.encode().unwrap()),
+            }
+        };
+        let mut cs = mesh(2);
+        cs[1].set_processed(Some(104 * MS), None);
+        skewed(&mut cs, &[0, 0], START, START + 5 * PERIOD, 100_000);
+        let now = START + 5 * PERIOD;
+        assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+        cs[0].follow(Change::Committed(&verdict(true)), now);
+        assert_eq!(cs[0].estimate(now), None);
+        cs[0].follow(Change::Committed(&verdict(false)), now);
+        assert!(cs[0].estimate(now).is_some());
+    }
+
+    // A timing entry held in time changes the timing from its apply point.
+    #[test]
+    fn a_timing_entry_changes_the_timing_from_its_apply_point() {
+        let raised = Timing { w: 12 * MS, ..T };
+        let entry = crate::entry::Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: crate::entry::Body::Timing {
+                timing: raised,
+                apply_ns: A,
+            },
+        };
+        let entry = openraft::Entry {
+            log_id: id(1, 7),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Stored(&entry), MS);
+        c.follow(Change::Committed(&entry), 2 * MS);
+        assert_eq!((c.timing(A - 1), c.timing(A)), (T, raised));
+    }
+
+    #[test]
+    fn input_records_travel_in_reports() {
+        let mut cs = mesh(2);
+        let record = InputRecord {
+            input: 1,
+            history_ns: 140 * MS,
+            flow: 9,
+        };
+        cs[1].set_inputs(&[record]);
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].input_records(0), [(2, record)]);
+    }
+
     /// `rtt` round trips from 1 to a peer of `role`, and as many periods of
     /// jitter.
     fn measured(role: Role, rtt: u64) -> Contact {
         let mut c = Contact::new(1, Role::Engine, T);
         c.set_config(config(&[&[1, 2, 3]]), &[]);
-        for i in 0..MEASURED {
+        for i in 0..mfdk_time::window::MEASURED {
             let now = i * PERIOD;
-            c.record_jitter(0);
+            c.record_jitter(0, now);
             c.period(now, |_, _| {});
             let mut r = report(2, i + 1, &[], None);
             r.own.role = role;
@@ -1835,12 +2587,24 @@ mod tests {
 
     #[test]
     fn a_slow_witness_leaves_the_required_w_alone() {
-        let now = MEASURED * PERIOD;
+        let now = mfdk_time::window::MEASURED * PERIOD;
         let fast = measured(Role::Engine, 100_000).required_w(now).unwrap();
         assert_eq!(fast, 2 * PERIOD + 2 * MS + 150_000 + 50_000);
         let slow = 5 * MS;
-        let raised = measured(Role::Engine, slow).required_w(now).unwrap();
+        let mut c = measured(Role::Engine, slow);
+        let raised = c.required_w(now).unwrap();
         assert_eq!(raised, 2 * PERIOD + 2 * MS + slow + 50_000 + 50_000);
+        c.period(now, |_, _| {});
+        assert_eq!(
+            c.requirements(now)[0],
+            (
+                1,
+                Requirement {
+                    w: raised,
+                    ..Requirement::default()
+                }
+            )
+        );
         assert_eq!(
             measured(Role::Witness, slow).required_w(now),
             None,
@@ -1991,19 +2755,6 @@ mod tests {
         b.committed(id(1, 6), A, None, DEADLINE);
         assert_ne!(d, b.unresolved_digest(A, DEADLINE));
         assert_eq!(b.unresolved_digest(A - 1, DEADLINE), 0);
-    }
-
-    #[test]
-    fn a_histogram_quantile_is_its_bucket_bound() {
-        let mut h = Histogram::default();
-        assert_eq!(h.quantile(P9999), None);
-        for _ in 0..9_999 {
-            h.record(10_000);
-        }
-        h.record(20 * MS);
-        assert_eq!(h.quantile(P9999), Some(50_000));
-        h.record(20 * MS);
-        assert_eq!(h.quantile(P9999), Some(u64::MAX));
     }
 
     // A 50p output beside a 1 ms one whose status changes every tick: more

@@ -10,6 +10,7 @@
 //! function's state and the commands still to apply to it, both at one
 //! boundary.
 
+use crate::observe::Observed;
 use std::collections::BTreeMap;
 
 use openraft::LogId;
@@ -40,6 +41,7 @@ pub struct Commands {
     restamps: BTreeMap<(u64, u32), u8>,
     /// A decision contradicted what this state already holds.
     diverged: bool,
+    observed: Observed,
     /// What admission did with each command since the last
     /// [`Commands::take_outcomes`], by log index. Not part of a snapshot.
     outcomes: Vec<(u64, CommandId, Admitted)>,
@@ -67,8 +69,14 @@ impl Commands {
             product: Vec::new(),
             restamps: BTreeMap::new(),
             diverged: false,
+            observed: Observed::default(),
             outcomes: Vec::new(),
         }
+    }
+
+    /// The observations and clock verdicts committed so far.
+    pub fn observed(&self) -> &Observed {
+        &self.observed
     }
 
     pub fn admission(&self) -> &Admission {
@@ -100,6 +108,7 @@ impl Commands {
         self.pending = later;
         self.product = reduce(&due);
         self.through = self.through.max(through);
+        self.observed.prune(self.through);
         due
     }
 
@@ -206,7 +215,7 @@ impl State for Commands {
                 index: of,
                 verdicts,
             } => self.decide(index, of, &verdicts),
-            Body::EnableCommands(_) | Body::Baseline { .. } => {}
+            body => self.observed.apply(&body),
         }
         Ok(())
     }
@@ -219,13 +228,21 @@ impl State for Commands {
             &self.product,
             &self.restamps,
             self.diverged,
+            &self.observed,
         );
         postcard::to_stdvec(&state).expect("the state encodes")
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let (admission, pending, through, product, restamps, diverged): (Admission, _, _, _, _, _) =
-            postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
+        let (admission, pending, through, product, restamps, diverged, observed): (
+            Admission,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) = postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
         }
@@ -235,6 +252,7 @@ impl State for Commands {
         self.product = product;
         self.restamps = restamps;
         self.diverged = diverged;
+        self.observed = observed;
         self.outcomes.clear();
         Ok(())
     }
@@ -362,6 +380,43 @@ mod tests {
             [(3, _, Admitted::Duplicate(_))]
         ));
         assert_eq!(restored.advance(9 * S, |_| false, |_| vec![]).len(), 1);
+    }
+
+    // A replica restored from a snapshot reads the inputs down that the
+    // log took down before it.
+    #[test]
+    fn a_snapshot_carries_the_observations() {
+        let mut c = enabled();
+        let down = body(Body::InputLiveness {
+            input: 1,
+            live: false,
+            apply_ns: 9 * S,
+        });
+        c.apply(at(2), Some(&down)).unwrap();
+        assert!(c.take_outcomes().is_empty());
+        let mut restored = known();
+        restored.decode(&c.encode()).unwrap();
+        assert!(!restored.observed().live_at(1, 9 * S));
+        assert_eq!(restored.observed(), c.observed());
+    }
+
+    // Once the state is through the later of two liveness changes, the
+    // earlier one is read by no tick still to compute and leaves it.
+    #[test]
+    fn advancing_drops_the_observations_no_tick_reads() {
+        let mut c = enabled();
+        for (i, (live, apply_ns)) in [(false, 9 * S), (true, 10 * S)].into_iter().enumerate() {
+            let change = body(Body::InputLiveness {
+                input: 1,
+                live,
+                apply_ns,
+            });
+            c.apply(at(2 + i as u64), Some(&change)).unwrap();
+        }
+        c.advance(9 * S, |_| false, |_| vec![]);
+        assert_eq!(c.observed().live[&1].len(), 2);
+        c.advance(10 * S, |_| false, |_| vec![]);
+        assert_eq!(c.observed().live[&1], [(10 * S, true)]);
     }
 
     // The function's state and the commands still to apply to it are

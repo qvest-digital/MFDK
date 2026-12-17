@@ -7,8 +7,10 @@
 //! hold, `due + K + D + w`. A tick not fenced by its commit bound
 //! `due + K + D` is withheld. Every withheld tick withdraws the replica on
 //! every output; withdrawn, it commits only through on evidence until it
-//! resumes: at a unit boundary the caller chose, or where a committed
-//! rank order names it.
+//! resumes: after a whole unit that started past its last withheld tick
+//! hashes equal to every peer that committed it
+//! ([`Contact::unit_resume`]), or where a committed rank order names it.
+//! A unit that hashes otherwise diverges it.
 //!
 //! ```text
 //! fenced --(passed, not degraded)--> committed
@@ -20,7 +22,9 @@
 //! ```
 //!
 //! A tick first looked at past its commit bound is withheld even if it
-//! passed the fence: the bound is what lets the others count on it. A held
+//! passed the fence: the bound is what lets the others count on it. A
+//! replica whose clock is not verified withholds every tick it decides
+//! meanwhile: clock accuracy decides when it writes, never what. A held
 //! tick keeps the digest it was held with. A tick computed from a state a
 //! committed decision contradicted ([`Commands::diverged`]) diverges the
 //! voter ([`Contact::diverge`]), which from then withholds every tick it
@@ -30,6 +34,7 @@
 
 use crate::contact::{Contact, Evidence, Tick};
 use crate::report::{Ids, Kind};
+use crate::verify::Resume;
 
 /// What the caller knows of a tick it computed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +56,15 @@ pub struct Computed {
     ///
     /// [`Commands::diverged`]: crate::timeline::Commands::diverged
     pub diverged: bool,
+    /// This replica's clock is verified, as [`Contact::clock_verified`]
+    /// reads at the call: within g of a majority, and not fenced by a
+    /// clock step since.
+    pub clock_verified: bool,
+    /// When the tick completes a unit of its output, the start of the
+    /// unit: the tick's own start for a grain, the start of the tick that
+    /// holds an audio page's first sample for a page. `None` when the tick
+    /// completes none.
+    pub unit_start: Option<u64>,
 }
 
 /// What became of a tick.
@@ -100,8 +114,20 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if contact.named_from(t.start) {
         contact.resume();
     }
+    // Withdrawn, the voter compares the unit this tick completes with the
+    // peers that committed it: equal, it resumes from the next unit's
+    // boundary; different, its content is not the set's.
+    let unit = match c.unit_start {
+        Some(s) if contact.withdrawn().is_some() && !contact.diverged() => {
+            contact.unit_resume(t, s)
+        }
+        _ => Resume::Wait,
+    };
+    if unit == Resume::Diverged {
+        contact.diverge();
+    }
     let held = held.is_some();
-    let decision = if contact.named_at(t) || contact.diverged() {
+    let decision = if contact.named_at(t) || contact.diverged() || !c.clock_verified {
         Decision::Withheld
     } else if !held && now >= bound {
         // First looked at past its commit bound: too late to commit,
@@ -140,6 +166,9 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         }
     };
     contact.set_status(t, kind, digest, c.rank, silence, until);
+    if unit == Resume::Resume && decision != Decision::Withheld {
+        contact.resume();
+    }
     contact.forget_through(t.start, now);
     Some(decision)
 }
@@ -158,6 +187,7 @@ mod tests {
         w: 8 * MS,
         g: 6 * MS,
         d: 10 * MS,
+        m: 0,
         cap: 80 * MS,
     };
     // Tick 0 of a 50p output with M = 10 ms: ends at 20 ms, due at 30 ms,
@@ -207,6 +237,8 @@ mod tests {
             may_commit_through: true,
             rank: 1,
             diverged: false,
+            clock_verified: true,
+            unit_start: None,
         }
     }
 
@@ -264,6 +296,26 @@ mod tests {
         let decided = step(&mut cs[0], &computed(7), TICK.due + PERIOD);
         assert_eq!(decided, Some(Decision::Withheld));
         assert_eq!(cs[0].withdrawn(), Some(TICK.start));
+    }
+
+    // Out of guard, a replica withholds a tick it would commit, and
+    // withdraws; the others keep committing.
+    #[test]
+    fn a_tick_decided_with_the_clock_unverified_is_withheld() {
+        let mut cs = in_contact();
+        let unverified = Computed {
+            clock_verified: false,
+            ..computed(0)
+        };
+        assert_eq!(
+            step(&mut cs[0], &unverified, TICK.due),
+            Some(Decision::Withheld)
+        );
+        assert_eq!(cs[0].withdrawn(), Some(TICK.start));
+        assert_eq!(
+            step(&mut cs[1], &computed(0), TICK.due),
+            Some(Decision::Committed)
+        );
     }
 
     #[test]
@@ -351,6 +403,63 @@ mod tests {
             round(&mut cs, now, &[]);
         }
         assert_eq!(step(&mut cs[0], &next, 50 * MS), Some(Decision::Committed));
+    }
+
+    // 1 withheld tick 0 with its clock unverified, so it withdrew. Tick 1
+    // completes a whole unit, which 2 and 3 commit with hash 5: 1 commits
+    // it through and resumes with hash 5, diverges with another, and stays
+    // withdrawn on a unit that started before tick 0 ended.
+    #[test]
+    fn a_withdrawn_replica_resumes_on_a_whole_unit_equal_to_the_committers() {
+        use crate::report::UnitRecord;
+        let through = Some(Decision::Through(Ids::new()));
+        let cases = [
+            (5, 20 * MS, through.clone(), Some(None)),
+            (6, 20 * MS, Some(Decision::Withheld), None),
+            (5, 10 * MS, through, Some(Some(0))),
+        ];
+        for (hash, unit_start, decided, withdrawn) in cases {
+            let mut cs = in_contact();
+            let unverified = Computed {
+                clock_verified: false,
+                ..computed(0)
+            };
+            step(&mut cs[0], &unverified, TICK.due);
+            let next = Computed {
+                tick: Tick {
+                    index: 1,
+                    start: 20 * MS,
+                    end: 40 * MS,
+                    due: 50 * MS,
+                    ..TICK
+                },
+                unit_start: Some(unit_start),
+                ..computed(0)
+            };
+            let record = |hash| UnitRecord {
+                output: 0,
+                unit: 1,
+                hash,
+                fingerprint: 1,
+                whole: true,
+            };
+            cs[0].record_unit(record(hash));
+            for c in &mut cs[1..] {
+                c.record_unit(record(5));
+            }
+            for now in (TICK.due..=50 * MS).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            for c in &mut cs[1..] {
+                assert_eq!(step(c, &next, 50 * MS), Some(Decision::Committed));
+            }
+            round(&mut cs, 50 * MS + PERIOD, &[]);
+            assert_eq!(step(&mut cs[0], &next, 50 * MS + PERIOD), decided);
+            assert_eq!(cs[0].diverged(), withdrawn.is_none());
+            if let Some(w) = withdrawn {
+                assert_eq!(cs[0].withdrawn(), w);
+            }
+        }
     }
 
     // 2 and 3 committed tick 0 through on 1's silence while 1, cut off

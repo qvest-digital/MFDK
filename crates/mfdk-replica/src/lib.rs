@@ -22,12 +22,14 @@ mod error;
 pub mod exchange;
 pub mod leader;
 pub mod net;
+pub mod observe;
 pub mod quorum;
 pub mod report;
 pub mod stamp;
 pub mod state;
 pub mod store;
 pub mod timeline;
+pub mod verify;
 pub mod wire;
 pub mod withhold;
 

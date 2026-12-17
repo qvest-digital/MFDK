@@ -293,9 +293,10 @@ pub struct Admission {
 
 impl Admission {
     /// Checks the domain at `rate` and the booked `block`; a refusal names
-    /// the domain key it is about and why. The wake jitter J and the
-    /// staging copy are measured where the function runs, so this check
-    /// takes them as zero. A discrete domain above depth 1 commits
+    /// the domain key it is about and why. The wake jitter J is measured
+    /// where the function runs, so this check takes it as zero, as it does
+    /// the staging copy; [`Admission::check_jitter`] takes a measured J.
+    /// A discrete domain above depth 1 commits
     /// blocking: the commit of tick k returns at the latest at its
     /// withhold instant `due(k) + K + D + w`, and tick k + 1 is fenced by
     /// `due(k + 1) + K + D`, so tick k + 1 computes within tau - w at
@@ -304,6 +305,17 @@ impl Admission {
     /// block is in the ring, so audio keeps K + D and C <= tau at every
     /// depth. A product too large for 128 bits is refused at `rate`.
     pub fn check(&self, rate: Rational, block: u64) -> Result<(), (&'static str, String)> {
+        self.check_jitter(rate, block, 0)
+    }
+
+    /// [`Admission::check`] with the wake jitter J measured where the
+    /// function runs, `jitter_ns`, in the latency bound `C + J`.
+    pub fn check_jitter(
+        &self,
+        rate: Rational,
+        block: u64,
+        jitter_ns: u64,
+    ) -> Result<(), (&'static str, String)> {
         let (num, den) = (i128::from(rate.numerator), i128::from(rate.denominator));
         let (b, b_max, c_us) = (
             i128::from(block),
@@ -354,7 +366,11 @@ impl Admission {
                 "K + D",
             ),
         };
-        if compute_ns > bound {
+        if compute_ns
+            .checked_add(i128::from(jitter_ns))
+            .ok_or_else(overflow)?
+            > bound
+        {
             return Err((
                 "computeUs",
                 format!("compute exceeds the latency bound C + J <= {latency} at {at}"),
@@ -649,6 +665,29 @@ mod tests {
                 _ => panic!("{admission:?} at {rate:?}: {got:?}, expected {expected:?}"),
             }
         }
+    }
+
+    // The measured wake jitter takes its share of the latency bound: 10 ms
+    // of audio hold, 9.8 ms of compute, 0.2 ms of jitter fit; 0.2 ms
+    // more does not.
+    #[test]
+    fn a_measured_wake_jitter_counts_against_the_latency_bound() {
+        let rate = Rational {
+            numerator: 50,
+            denominator: 1,
+        };
+        let audio = Admission {
+            compute_us: 9_800,
+            block_max: 1,
+            depth: 1,
+            discrete: false,
+            half_tick: false,
+        };
+        assert!(audio.check(rate, 1).is_ok());
+        assert!(audio.check_jitter(rate, 1, 200_000).is_ok());
+        let err = audio.check_jitter(rate, 1, 200_001).unwrap_err();
+        assert_eq!(err.0, "computeUs");
+        assert!(err.1.contains("C + J <= K + D"), "{}", err.1);
     }
 
     #[test]
