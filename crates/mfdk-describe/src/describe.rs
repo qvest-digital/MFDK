@@ -65,6 +65,13 @@ pub struct Refuse {
 }
 
 impl Refuse {
+    /// A refusal for `reason`, which status and the log report.
+    ///
+    /// ```
+    /// use mfdk_describe::describe::Refuse;
+    ///
+    /// assert_eq!(Refuse::new("odd_frame_width").reason, "odd_frame_width");
+    /// ```
     pub fn new(reason: impl Into<String>) -> Self {
         Refuse {
             reason: reason.into(),
@@ -122,7 +129,18 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Gives `input` the capabilities `caps`.
+    /// Gives `input` the capabilities `caps`, in place of any given it
+    /// before.
+    ///
+    /// ```
+    /// use mfdk_describe::describe::{Audio, Caps, In, Plan};
+    ///
+    /// const MICS: In<Audio> = In::new("mics");
+    /// let caps = |channels| Caps::audio(["audio/float32"]).channels(channels);
+    /// let stereo = Plan::default().caps(MICS, caps(2));
+    /// assert_ne!(stereo, Plan::default());
+    /// assert_eq!(stereo.caps(MICS, caps(1)), Plan::default().caps(MICS, caps(1)));
+    /// ```
     pub fn caps(mut self, input: impl InputPort, caps: Caps) -> Self {
         self.caps.insert(input.port().0, caps);
         self
@@ -1672,6 +1690,16 @@ pub enum Backend {
 /// An accelerator's architecture: a literal, or a top-level `key`
 /// parameter, since the architecture enters the compatibility key and a
 /// `key` value is the one a booking adds to it.
+///
+/// ```
+/// use mfdk_describe::declare::Param;
+/// use mfdk_describe::describe::Arch;
+///
+/// // The Parameters derive declares a `gpu_arch: String` field this way.
+/// const GPU_ARCH: Param<String> = Param::new("gpu_arch");
+/// assert_eq!(Arch::param(GPU_ARCH), Arch::Param("gpu_arch"));
+/// assert_eq!(Arch::lit("sm_90"), Arch::Lit("sm_90".into()));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Arch {
     Lit(String),

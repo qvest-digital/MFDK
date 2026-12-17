@@ -29,6 +29,34 @@ fn digest(value: &Value) -> String {
 /// The digest of a command: SHA-256 over the canonical JSON of its entry,
 /// every default resolved and the description and `ui` hints left out, so
 /// an omitted and an explicit default hash alike and a doc edit keeps it.
+///
+/// ```
+/// use mfdk_describe::declare::Command;
+/// use mfdk_describe::key::command_digest;
+/// use mfdk_describe::vocab::{Field, IntKind, Type};
+/// use serde_json::{Value, json};
+///
+/// let point = Type::Struct {
+///     fields: vec![Field::new("x", Type::int(IntKind::U8)).with_default(json!(0))],
+/// };
+/// let nudge = |default: Value| Command {
+///     name: "nudge".into(),
+///     args: vec![Field::new("to", point.clone()).with_default(default)],
+///     keys: vec!["/at".into()],
+///     affects: None,
+///     timing: Default::default(),
+///     lock: Default::default(),
+///     role: Default::default(),
+///     ui: None,
+///     doc: None,
+/// };
+/// let digest = command_digest(&nudge(json!({}))).unwrap();
+/// // The default written out in full is the same default.
+/// assert_eq!(command_digest(&nudge(json!({"x": 0}))).unwrap(), digest);
+/// let documented = Command { doc: Some("Move the point.".into()), ..nudge(json!({})) };
+/// assert_eq!(command_digest(&documented).unwrap(), digest);
+/// assert_ne!(command_digest(&nudge(json!({"x": 1}))).unwrap(), digest);
+/// ```
 pub fn command_digest(command: &Command) -> Result<String, VocabError> {
     Ok(digest(&command.entry(Docs::Omit)?))
 }
@@ -36,6 +64,30 @@ pub fn command_digest(command: &Command) -> Result<String, VocabError> {
 /// The components of the compatibility key a descriptor fixes: the
 /// compute and derivation versions, the state bound, each domain's depth,
 /// the extensions and the device backends.
+///
+/// ```
+/// use mfdk_describe::key::key_components;
+/// use serde_json::json;
+///
+/// let descriptor = json!({
+///     "function": {"name": "gain", "computeVersion": 2},
+///     "components": [{
+///         "state": {"version": 1, "maxBytes": 64},
+///         "domains": {"tick": {"depth": 1, "computeUs": 200}},
+///     }],
+/// });
+/// assert_eq!(
+///     key_components(&descriptor),
+///     json!({
+///         "computeVersion": 2,
+///         "derivationVersion": 1,
+///         "stateMaxBytes": 64,
+///         "depths": {"tick": 1},
+///         "extensions": null,
+///         "backends": [],
+///     })
+/// );
+/// ```
 pub fn key_components(descriptor: &Value) -> Value {
     let component = &descriptor["components"][0];
     let depths: Map<String, Value> = component["domains"]
@@ -99,6 +151,35 @@ fn of_class(descriptor: &Value, config: &Value, class: &str) -> Value {
 /// The compatibility key of a replica: the descriptor's key components,
 /// the booking's `key` values from `config`, and the core's and the
 /// binary's facts. Replicas of equal keys run side by side as peers.
+///
+/// ```
+/// use mfdk_describe::key::{Core, compatibility_key};
+/// use serde_json::json;
+///
+/// let descriptor = json!({
+///     "function": {"name": "gain", "computeVersion": 1},
+///     "parameters": {
+///         "gain": {"change": "key", "default": 0},
+///         "label": {"change": "roll", "default": ""},
+///     },
+///     "components": [{"state": {"version": 1, "maxBytes": 64}, "domains": {"tick": {"depth": 1}}}],
+/// });
+/// let core = Core {
+///     content_version: 1,
+///     nmos_projection_version: 1,
+///     admission_bounds: Default::default(),
+///     target_triple: "x86_64-unknown-linux-gnu".into(),
+///     cpu_baseline: "x86-64-v3".into(),
+/// };
+/// let key = compatibility_key(&descriptor, &json!({}), &core);
+/// // An explicit default and a roll value keep the key.
+/// let rolled = json!({"gain": 0, "label": "studio 2"});
+/// assert_eq!(compatibility_key(&descriptor, &rolled, &core), key);
+/// // A key value and the binary's target each move it.
+/// assert_ne!(compatibility_key(&descriptor, &json!({"gain": 1}), &core), key);
+/// let arm = Core { target_triple: "aarch64-unknown-linux-gnu".into(), ..core.clone() };
+/// assert_ne!(compatibility_key(&descriptor, &json!({}), &arm), key);
+/// ```
 pub fn compatibility_key(descriptor: &Value, config: &Value, core: &Core) -> String {
     digest(&json!({
         "components": key_components(descriptor),
