@@ -216,8 +216,10 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   `computeUs`, a depth outside 1 to 3, a rate parameter that is not a
   `Rational`, or a params pool or state bound of zero bytes;
 - a block, a geometry dimension, a channel count or a cardinality
-  maximum of zero, or one naming no integer parameter whose values are
-  all at least 1, or a cardinality whose minimum exceeds its maximum;
+  maximum of zero, or one naming no integer parameter with a declared
+  range whose values are all at least 1, since the admission checks and
+  the chart take a count at its largest value, or a cardinality whose
+  minimum exceeds its maximum;
 - an input without formats, caps of another kind or without formats, a
   frame on caps not a video input's or channels on caps not an audio
   input's, a cardinality on a single port, a repeated fill option, or a

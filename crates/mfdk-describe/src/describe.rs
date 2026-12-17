@@ -992,8 +992,8 @@ impl Expr {
     }
 
     /// The default and the values of a count at `at`: the literal, or
-    /// those of the integer parameter of `params` it names. A count is at
-    /// least 1.
+    /// those of the integer parameter of `params` it names, which declares
+    /// a range. A count is at least 1.
     pub(crate) fn bounds(
         &self,
         params: &Type,
@@ -1008,14 +1008,20 @@ impl Expr {
             unreachable!("validated parameters are a struct")
         };
         let field = fields.iter().find(|f| f.name == name);
-        let Some((Type::Int { kind, range }, Some(default))) = field.map(|f| (&f.ty, &f.default))
+        let Some((Type::Int { range, .. }, Some(default))) = field.map(|f| (&f.ty, &f.default))
         else {
             return Err(DescribeError::new(
                 at,
                 "the count names no integer parameter",
             ));
         };
-        let range = range.clone().unwrap_or_else(|| kind.bounds());
+        let Some(range) = range else {
+            return Err(DescribeError::new(
+                at,
+                "a count parameter declares a range: the admission checks and the chart \
+                 take a count at its largest value",
+            ));
+        };
         if *range.start() < 1 {
             return Err(DescribeError::new(
                 at,
