@@ -63,6 +63,9 @@ impl Component for Fixture {
     }
 
     fn derive(_: &St, _: &Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
 }
 
 // What `#[mfdk::function]` emits, written out: this fixture has no

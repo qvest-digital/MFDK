@@ -1,0 +1,18 @@
+//! The data plane's scheduler and hosts.
+//!
+//! - [`schedule`]: when each tick runs, commits and is withheld, and the
+//!   write lateness an output publishes.
+//! - [`params`]: the params from the reducer to the RT thread.
+//! - [`token`]: which thread writes an output's grain for a tick.
+//! - [`ring`]: the wait-free rings between control and RT threads.
+//! - [`host`]: the signal state a step runs on, and the tick threads'
+//!   scheduling class.
+//!
+//! `docs/concepts/scheduler.md` describes the threads and rings.
+
+pub mod host;
+pub mod params;
+pub mod ring;
+pub mod schedule;
+mod sync;
+pub mod token;

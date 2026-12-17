@@ -3,12 +3,14 @@
 //! runs as a singleton, lockstep N or two engines and a witness, chosen
 //! per booking, a singleton by default.
 //!
-//! This is its declaration; `mfdk.descriptor.json` beside this crate is
-//! what it declares.
+//! `mfdk.descriptor.json` beside this crate is what it declares. Each
+//! grain holds the label's count of frames since midnight and the user
+//! bits, both `u32` little-endian; the ST 12-2 packet framing around them
+//! is not written yet.
 
 use mfdk::{
-    ApplyCtx, Component, Data, Describe, Domain, Exec, Identity, Idx, Mode, Nmos, Out, Profile,
-    Rate, Rational, Reject,
+    ApplyCtx, Component, Data, Describe, Domain, Exec, Identity, Idx, Mode, Nmos, Out, Outcome,
+    Profile, Rate, Rational, Reject, Tick,
 };
 
 /// The timecode output.
@@ -61,14 +63,15 @@ pub struct State {
     pub user_bits: u32,
 }
 
-/// What each tick reads: the state, and whether labels drop frames.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// What each tick reads: the state and the configuration.
+#[derive(Clone, PartialEq, Debug)]
 pub struct Params {
     pub state: State,
-    pub drop_frame: bool,
+    pub config: Config,
 }
 
 #[mfdk::function(name = "tcgen", compute_version = 1)]
+#[derive(Default)]
 pub struct TcGen;
 
 impl Component for TcGen {
@@ -114,9 +117,37 @@ impl Component for TcGen {
     fn derive(s: &State, cfg: &Config) -> Params {
         Params {
             state: *s,
-            drop_frame: cfg.drop_frame,
+            config: cfg.clone(),
         }
     }
+
+    fn process(&mut self, t: &mut Tick<'_>, p: &Params) -> Outcome {
+        let frames = label(p, t.index(), t.time());
+        let (_, mut outs) = t.split();
+        let grain = outs.get_mut(TC);
+        grain[..4].copy_from_slice(&frames.to_le_bytes());
+        grain[4..8].copy_from_slice(&p.state.user_bits.to_le_bytes());
+        Outcome::Write
+    }
+}
+
+/// The label of grain `index` at TAI `time`, in frames since midnight:
+/// counted from the jam in free-run, else from the time of day.
+fn label(p: &Params, index: u64, time: u64) -> u32 {
+    let (cfg, s) = (&p.config, &p.state);
+    let (n, d) = (
+        i128::from(cfg.grain_rate.numerator),
+        i128::from(cfg.grain_rate.denominator.max(1)),
+    );
+    let per_day = 86_400 * n / d;
+    let frames = if s.mode == 1 {
+        i128::from(s.tc_frames) + i128::from(index) - i128::from(s.at.0)
+    } else {
+        let utc_ns =
+            i128::from(time) - 1_000_000_000 * i128::from(cfg.tai_utc_s - cfg.utc_offset_s);
+        utc_ns * n / (d * 1_000_000_000)
+    };
+    frames.rem_euclid(per_day.max(1)) as u32
 }
 
 #[cfg(test)]
@@ -217,8 +248,56 @@ mod tests {
         let mut cfg = config(50, 1);
         cfg.drop_frame = true;
         let p = TcGen::mfdk_derive(&State::default(), &cfg);
-        assert!(p.drop_frame);
+        assert!(p.config.drop_frame);
         assert_eq!(p.state, State::default());
+    }
+
+    struct NoInputs;
+    impl mfdk::Inputs for NoInputs {
+        fn grain(&self, _: &str) -> mfdk::Read<&[u8]> {
+            mfdk::Read::Missing
+        }
+    }
+    struct Grain([u8; 4096]);
+    impl mfdk::Outputs for Grain {
+        fn grain(&mut self, _: &str) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    fn tick(p: &super::Params, index: u64, time: u64) -> (u32, u32) {
+        let mut grain = Grain([0; 4096]);
+        let mut t = mfdk::Tick::new(index..index + 1, time, &NoInputs, &mut grain);
+        let mut signal = mfdk::Signal::<TcGen>::default();
+        assert_eq!(signal.process(&mut t, p), mfdk::Outcome::Write);
+        let word = |i: usize| u32::from_le_bytes(grain.0[i..i + 4].try_into().unwrap());
+        (word(0), word(4))
+    }
+
+    #[test]
+    fn a_free_run_label_counts_grains_from_the_jam() {
+        let cfg = config(50, 1);
+        let mut s = State::default();
+        let at = Harness.time_of(Rate::new(50, 1).unwrap(), 1_000);
+        run(&cfg, &mut s, Cmd::Jam { tc_frames: 10 }, at, 1024);
+        s.user_bits = 0xa5;
+        let p = TcGen::mfdk_derive(&s, &cfg);
+        assert_eq!(tick(&p, 1_000, 0), (10, 0xa5));
+        assert_eq!(tick(&p, 1_005, 0), (15, 0xa5));
+        // The label wraps at midnight.
+        assert_eq!(tick(&p, 1_000 + 86_400 * 50 - 10, 0), (0, 0xa5));
+    }
+
+    #[test]
+    fn a_time_of_day_label_follows_utc_and_the_local_offset() {
+        let mut cfg = config(25, 1);
+        let p = |cfg: &Config| TcGen::mfdk_derive(&State::default(), cfg);
+        // 37 s of TAI past a UTC midnight, plus 2 s and 3 frames.
+        let midnight = 86_400 * 20_000 * 1_000_000_000 + 37 * 1_000_000_000;
+        let time = midnight + 2_120_000_000;
+        assert_eq!(tick(&p(&cfg), 0, time).0, 2 * 25 + 3);
+        cfg.utc_offset_s = 3_600;
+        assert_eq!(tick(&p(&cfg), 0, time).0, (3_600 + 2) * 25 + 3);
     }
 
     #[test]

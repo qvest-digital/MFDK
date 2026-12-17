@@ -46,6 +46,9 @@
 //!     fn derive(s: &Tc, _: &Config) -> Tc {
 //!         *s
 //!     }
+//!     fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &Tc) -> mfdk::Outcome {
+//!         mfdk::Outcome::Write
+//!     }
 //! }
 //!
 //! assert_eq!(Config::GRAIN_RATE.name(), "grain_rate");
@@ -155,7 +158,9 @@ pub fn derive_state(input: TokenStream) -> TokenStream {
 
 /// Names the function, `#[mfdk::function(name = "..", compute_version =
 /// N)]`, on its component type, which implements `Component`. Emits the
-/// test `mfdk_descriptor_is_current`, which checks the descriptor and
+/// entry points `mfdk_reduce`, `mfdk_derive` and `mfdk_process`, which
+/// every binary that runs the function calls, and the test
+/// `mfdk_descriptor_is_current`, which checks the descriptor and
 /// lock committed in the crate's directory.
 #[proc_macro_attribute]
 pub fn function(args: TokenStream, item: TokenStream) -> TokenStream {

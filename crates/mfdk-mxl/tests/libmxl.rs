@@ -121,6 +121,7 @@ fn def(slot: u32, rate: Rate, essence: Essence) -> FlowDef {
         id: member_flow_id(OUTPUT, slot),
         label: "test out".into(),
         group_hint: "test:out".into(),
+        lateness: Some((48_000_000, 30_000_000)),
         rate,
         essence,
     }
@@ -222,6 +223,28 @@ impl Drop for Upstream<'_> {
             self.libmxl.mxlDestroyInstance(self.instance);
         }
     }
+}
+
+// A downstream function reads an output's write lateness from the flow's
+// definition as libmxl stores it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_write_lateness_is_in_the_stored_flow_definition() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "lateness");
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let d = def(0, rate(50, 1), video(64));
+    let _w = domain.grain_writer(&d).unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&domain.flow_def(&d.id).unwrap()).unwrap();
+    let tags = &stored["tags"];
+    assert_eq!(
+        tags["urn:x-mfdk:write-lateness-ns"],
+        serde_json::json!(["48000000"])
+    );
+    assert_eq!(
+        tags["urn:x-mfdk:earliest-commit-ns"],
+        serde_json::json!(["30000000"])
+    );
 }
 
 #[test]
@@ -806,6 +829,15 @@ fn a_second_writer_and_another_definition_are_refused() {
     let e = domain.grain_writer(&d).err().unwrap();
     assert_eq!(e, Error::ForeignWriter { flow: d.id.clone() });
     assert_eq!(e.exit_code(), 70);
+    // Another write lateness alone is the same flow.
+    let moved = FlowDef {
+        lateness: Some((60_000_000, 40_000_000)),
+        ..d.clone()
+    };
+    assert_eq!(
+        domain.grain_writer(&moved).err(),
+        Some(Error::ForeignWriter { flow: d.id.clone() })
+    );
 
     let own = def(1, rate(50, 1), video(64));
     let _w = domain.grain_writer(&own).unwrap();

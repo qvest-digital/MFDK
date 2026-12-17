@@ -37,8 +37,19 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # An RT priority limit of 49 lets the tick-thread test take
+      # SCHED_FIFO; without it the test sees only the refusal.
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          sudo prlimit --pid $$ --rtprio=49
+          cargo test --workspace --locked
+
+      # The lock-free structures, every interleaving loom finds.
+      - name: Loom
+        env:
+          RUSTFLAGS: --cfg loom
+          CARGO_TARGET_DIR: target/loom
+        run: cargo test -p mfdk-rt --lib --release --locked loom
 
   repository:
     runs-on: ubuntu-24.04

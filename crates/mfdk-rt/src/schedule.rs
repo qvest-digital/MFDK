@@ -1,0 +1,508 @@
+//! When each tick of a clock domain runs, commits and is withheld.
+//!
+//! Tick k of a domain with block B covers the indices `[kB, (k+1)B)` of
+//! its rate and ends at `T((k+1)B)`. Every instant of a tick is that end
+//! plus durations: the margin M, the compute allowance K, the hold D and
+//! the contact window w of a replicated profile, or the compute C and
+//! wake jitter J of a singleton.
+//!
+//! ```text
+//! end    due = end + M    earliest = due + K    bound              withhold
+//!  |----M----|------K--------|---------D or C + J--|------w or one tick--|
+//! ```
+
+use std::ops::Range;
+
+use mfdk_time::{IndexMath, Rate};
+
+/// The last instant of the timeline: libmxl computes times as `i64`.
+const LAST_NS: u64 = i64::MAX as u64;
+
+/// Whether the domain's ticks are fenced and held across replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Singleton,
+    Replicated,
+}
+
+/// The durations of a domain's ticks, in nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// M: how far behind a tick's end its inputs are read.
+    pub margin: u64,
+    /// D: how long a replicated tick may take to be fenced after its
+    /// earliest commit.
+    pub hold: u64,
+    /// w: the contact window, the commit-through hold after D.
+    pub window: u64,
+    /// C: the declared p99.99 compute per tick, at the booked block.
+    pub compute: u64,
+    /// J: the p99.99 wake jitter.
+    pub jitter: u64,
+}
+
+/// The instants of one tick, TAI nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Times {
+    /// The time of the tick's first index.
+    pub start: u64,
+    /// The time of the index after the tick's range.
+    pub end: u64,
+    /// When the tick's inputs are read.
+    pub due: u64,
+    /// The earliest the tick commits: `due + K`.
+    pub earliest: u64,
+    /// Computed (and, replicated, fenced) by this instant, the tick is on
+    /// time: `due + K + D`, or `due + K + C + J` for a singleton.
+    pub bound: u64,
+    /// The latest instant of the tick: a replica commits its withhold at
+    /// `bound + w`; a singleton still commits a tick late until one tick
+    /// past its bound, and fills it then.
+    pub withhold: u64,
+}
+
+/// What became of a tick computed at a given instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    OnTime,
+    /// A singleton past its bound but within one tick of it: committed,
+    /// and counted as a deadline miss.
+    Late,
+    /// Past its last instant: computed and withheld, `withheld(late)`.
+    Overrun,
+}
+
+/// The next tick to compute at a wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Tick k is not due yet; sleep until `due`.
+    Wait { tick: u64, due: u64 },
+    /// Tick k is due; `behind` later ticks are due too.
+    Run { tick: u64, behind: u64 },
+    /// More ticks are due than the catch-up budget allows: a replica
+    /// resyncs, a singleton resumes per its state class. `newest` is the
+    /// last tick due.
+    Beyond { tick: u64, newest: u64 },
+}
+
+/// The schedule of one clock domain.
+#[derive(Debug, Clone, Copy)]
+pub struct Schedule<M> {
+    math: M,
+    rate: Rate,
+    block: u64,
+    /// K, `(depth - 1)` ticks of the rounded-up tick period.
+    allowance: u64,
+    tick_ns: u64,
+    profile: Profile,
+    /// The declared durations, which the write lateness is built from.
+    floor: Timing,
+    /// The durations in force: the floor, or what [`Schedule::adapt`] set.
+    timing: Timing,
+    budget: u64,
+}
+
+/// Why a schedule cannot be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// The block is 0, or the depth outside 1 to 3.
+    Shape,
+    /// A duration does not fit the timeline's nanoseconds.
+    Overflow,
+}
+
+impl<M: IndexMath> Schedule<M> {
+    /// The schedule of a domain at `rate` with `block` indices per tick
+    /// and `depth` ticks in flight, at the declared `floor`: M at its
+    /// floor, the declared C, and the declared J or 0. A continuous
+    /// domain, audio, may run two ticks behind before it is beyond its
+    /// catch-up budget; a discrete one, video and data, one.
+    pub fn new(
+        math: M,
+        rate: Rate,
+        block: u64,
+        depth: u8,
+        continuous: bool,
+        profile: Profile,
+        floor: Timing,
+    ) -> Result<Self, Error> {
+        if block == 0 || !(1..=3).contains(&depth) {
+            return Err(Error::Shape);
+        }
+        let tick_ns = tick_ns(rate, block).ok_or(Error::Overflow)?;
+        let allowance = tick_ns
+            .checked_mul(u64::from(depth) - 1)
+            .ok_or(Error::Overflow)?;
+        let schedule = Schedule {
+            math,
+            rate,
+            block,
+            allowance,
+            tick_ns,
+            profile,
+            floor,
+            timing: floor,
+            budget: if continuous { 2 } else { 1 },
+        };
+        // Every tick's instants are the end plus these durations.
+        schedule.span(&floor).ok_or(Error::Overflow)?;
+        Ok(schedule)
+    }
+
+    /// This schedule with a measured or adapted `margin` and a measured
+    /// wake `jitter` in force, neither below the floor. The instants move
+    /// with them; the write lateness stays at the floor.
+    pub fn adapt(self, margin: u64, jitter: u64) -> Result<Self, Error> {
+        let timing = Timing {
+            margin: margin.max(self.floor.margin),
+            jitter: jitter.max(self.floor.jitter),
+            ..self.floor
+        };
+        self.span(&timing).ok_or(Error::Overflow)?;
+        Ok(Schedule { timing, ..self })
+    }
+
+    /// K, the compute allowance.
+    pub fn allowance(&self) -> u64 {
+        self.allowance
+    }
+
+    /// The ticks a wake may find due beyond the next one before the domain
+    /// is beyond its catch-up budget.
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// The indices tick `k` covers, or `None` past the timeline.
+    pub fn range(&self, k: u64) -> Option<Range<u64>> {
+        let start = k.checked_mul(self.block)?;
+        Some(start..start.checked_add(self.block)?)
+    }
+
+    /// The durations from a tick's end to its due time, earliest commit,
+    /// bound and last instant at timing `t`, or `None` past the timeline.
+    fn span(&self, t: &Timing) -> Option<[u64; 4]> {
+        let due = t.margin;
+        let earliest = due.checked_add(self.allowance)?;
+        let (bound, last) = match self.profile {
+            Profile::Replicated => {
+                let bound = earliest.checked_add(t.hold)?;
+                (bound, bound.checked_add(t.window)?)
+            }
+            Profile::Singleton => {
+                let bound = earliest.checked_add(t.compute)?.checked_add(t.jitter)?;
+                (bound, bound.checked_add(self.tick_ns)?)
+            }
+        };
+        (last <= LAST_NS).then_some([due, earliest, bound, last])
+    }
+
+    /// The instants of tick `k`, or `None` past the timeline.
+    pub fn times(&self, k: u64) -> Option<Times> {
+        let range = self.range(k)?;
+        if !on_timeline(self.rate, range.end) {
+            return None;
+        }
+        let start = self.math.time_of(self.rate, range.start);
+        let end = self.math.time_of(self.rate, range.end);
+        let [due, earliest, bound, withhold] = self
+            .span(&self.timing)?
+            .map(|d| end.checked_add(d).filter(|t| *t <= LAST_NS));
+        Some(Times {
+            start,
+            end,
+            due: due?,
+            earliest: earliest?,
+            bound: bound?,
+            withhold: withhold?,
+        })
+    }
+
+    /// The first tick of a fresh start at `now` that is due at least
+    /// `lead` later, so the readers and writers it needs are built by then.
+    pub fn first_tick(&self, now: u64, lead: u64) -> Option<u64> {
+        // Due at or after `now + lead`: ending at or after `from`.
+        let from = now
+            .checked_add(lead)
+            .filter(|t| *t <= LAST_NS)?
+            .saturating_sub(self.timing.margin);
+        let first = self.math.first_index_from(self.rate, from);
+        Some(first.div_ceil(self.block).saturating_sub(1))
+    }
+
+    /// The tick to compute at `now`, when `tick` is the next one no thread
+    /// has computed. Every tick is computed, in order; none is skipped.
+    pub fn next(&self, tick: u64, now: u64) -> Option<Next> {
+        let due = self.times(tick)?.due;
+        if now < due {
+            return Some(Next::Wait { tick, due });
+        }
+        // The last index at or before `now - M` ends the newest due tick.
+        let ends_by = now - self.timing.margin;
+        let last = self
+            .math
+            .first_index_from(self.rate, ends_by.checked_add(1).filter(|t| *t <= LAST_NS)?)
+            - 1;
+        let newest = (last / self.block).saturating_sub(1).max(tick);
+        let behind = newest - tick;
+        Some(if behind > self.budget {
+            Next::Beyond { tick, newest }
+        } else {
+            Next::Run { tick, behind }
+        })
+    }
+
+    /// The fate of a tick whose instants are `times`, done at `done`.
+    pub fn fate(&self, times: &Times, done: u64) -> Fate {
+        if done <= times.bound {
+            Fate::OnTime
+        } else if self.profile == Profile::Singleton && done <= times.withhold {
+            Fate::Late
+        } else {
+            Fate::Overrun
+        }
+    }
+
+    /// The write lateness each output of the domain publishes, built from
+    /// the floor alone, so no measured value enters it.
+    pub fn lateness(&self) -> Lateness {
+        let [_, earliest, bound, withhold] = self.span(&self.floor).expect("checked at new");
+        Lateness {
+            write: match self.profile {
+                Profile::Replicated => withhold,
+                Profile::Singleton => bound,
+            },
+            earliest,
+        }
+    }
+}
+
+/// How long after a tick's end its output becomes readable at the
+/// declared floor, in nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lateness {
+    /// W: `M + K + D + w` for a replica, the commit bound and the
+    /// commit-through hold; `M + K + C + J` for a singleton.
+    pub write: u64,
+    /// E: `M + K`, the earliest an on-time member commits.
+    pub earliest: u64,
+}
+
+/// The period of a tick of `block` indices at `rate`, rounded up to a whole
+/// nanosecond.
+fn tick_ns(rate: Rate, block: u64) -> Option<u64> {
+    let n = u128::from(rate.numerator().unsigned_abs());
+    let ns = u128::from(block)
+        .checked_mul(1_000_000_000)?
+        .checked_mul(u128::from(rate.denominator().unsigned_abs()))?;
+    u64::try_from(ns.div_ceil(n)).ok()
+}
+
+/// Whether the time of `index` at `rate` is on the timeline. The exact
+/// time is checked, so a rounded time past it is refused too.
+fn on_timeline(rate: Rate, index: u64) -> bool {
+    let n = u128::from(rate.numerator().unsigned_abs());
+    let d = u128::from(rate.denominator().unsigned_abs());
+    u128::from(index)
+        .checked_mul(d * 1_000_000_000)
+        .is_some_and(|t| t <= u128::from(LAST_NS) * n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mfdk_time::Harness;
+
+    const MS: u64 = 1_000_000;
+    /// An instant of the current epoch's magnitude.
+    const NOW: u64 = 1_798_761_600_000_000_000;
+
+    fn rate(n: i64, d: i64) -> Rate {
+        Rate::new(n, d).unwrap()
+    }
+
+    fn timing() -> Timing {
+        Timing {
+            margin: 10 * MS,
+            hold: 10 * MS,
+            window: 8 * MS,
+            compute: 2 * MS,
+            jitter: 0,
+        }
+    }
+
+    fn schedule(r: Rate, block: u64, depth: u8, profile: Profile) -> Schedule<Harness> {
+        let continuous = block > 1;
+        Schedule::new(Harness, r, block, depth, continuous, profile, timing()).unwrap()
+    }
+
+    // 25p, 50p, 59.94p and 48 kHz at depth 1 to 3: K is (depth - 1) ticks,
+    // and every instant follows from the tick's end.
+    #[test]
+    fn instants_per_rate_and_depth() {
+        let rows = [
+            // rate, block, depth, K
+            ((25, 1), 1, 1, 0),
+            ((25, 1), 1, 2, 40 * MS),
+            ((50, 1), 1, 3, 40 * MS),
+            ((60000, 1001), 1, 2, 16_683_334),
+            ((60000, 1001), 1, 3, 2 * 16_683_334),
+            ((48000, 1), 48, 1, 0),
+            ((48000, 1), 256, 2, 5_333_334),
+        ];
+        for ((n, d), block, depth, k) in rows {
+            let r = rate(n, d);
+            for profile in [Profile::Singleton, Profile::Replicated] {
+                let s = schedule(r, block, depth, profile);
+                assert_eq!(s.allowance(), k, "{n}/{d} depth {depth}");
+                let tick = s.first_tick(NOW, 0).unwrap();
+                let t = s.times(tick).unwrap();
+                let range = s.range(tick).unwrap();
+                assert_eq!(t.start, Harness.time_of(r, range.start));
+                assert_eq!(t.end, Harness.time_of(r, range.end));
+                assert_eq!(t.due, t.end + 10 * MS);
+                assert_eq!(t.earliest, t.due + k);
+                let (bound, last) = match profile {
+                    Profile::Replicated => (t.earliest + 10 * MS, t.earliest + 18 * MS),
+                    Profile::Singleton => {
+                        let bound = t.earliest + 2 * MS;
+                        (bound, bound + s.tick_ns)
+                    }
+                };
+                assert_eq!((t.bound, t.withhold), (bound, last), "{n}/{d} {profile:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn write_lateness_is_the_bound_or_the_hold_past_the_end() {
+        let r = rate(50, 1);
+        let replica = schedule(r, 1, 2, Profile::Replicated).lateness();
+        assert_eq!(replica.write, (10 + 20 + 10 + 8) * MS);
+        assert_eq!(replica.earliest, (10 + 20) * MS);
+        let single = schedule(r, 1, 1, Profile::Singleton).lateness();
+        assert_eq!((single.write, single.earliest), (12 * MS, 10 * MS));
+    }
+
+    // The flow tags carry the floor, and every replica writes the same
+    // document whatever it measured.
+    #[test]
+    fn measured_values_move_the_instants_never_the_write_lateness() {
+        for profile in [Profile::Singleton, Profile::Replicated] {
+            let s = schedule(rate(50, 1), 1, 2, profile);
+            let k = s.first_tick(NOW, 0).unwrap();
+            let t = s.times(k).unwrap();
+            let m = s.adapt(15 * MS, 3 * MS).unwrap();
+            assert_eq!(m.lateness(), s.lateness(), "{profile:?}");
+            let moved = m.times(k).unwrap();
+            assert_eq!(moved.due, t.due + 5 * MS);
+            let jitter = match profile {
+                Profile::Singleton => 3 * MS,
+                Profile::Replicated => 0,
+            };
+            assert_eq!(moved.bound, t.bound + 5 * MS + jitter);
+        }
+        let s = schedule(rate(50, 1), 1, 1, Profile::Singleton);
+        let k = s.first_tick(NOW, 0).unwrap();
+        assert_eq!(
+            s.adapt(0, 0).unwrap().times(k),
+            s.times(k),
+            "below the floor"
+        );
+        assert_eq!(s.adapt(u64::MAX, 0).unwrap_err(), Error::Overflow);
+    }
+
+    // libmxl's times are i64 nanoseconds: a tick with an instant past
+    // them has no times.
+    #[test]
+    fn an_instant_past_the_timeline_is_none() {
+        let s = schedule(rate(50, 1), 1, 1, Profile::Singleton);
+        // A tick ends 20 ms after its start; its last instant is 32 ms
+        // after its end.
+        let k = (LAST_NS - 32 * MS) / (20 * MS) - 1;
+        assert!(s.times(k).unwrap().withhold <= LAST_NS);
+        assert_eq!(s.times(k + 1), None);
+        assert_eq!(s.times(u64::MAX / 4), None);
+        assert_eq!(s.first_tick(LAST_NS, 1), None);
+    }
+
+    #[test]
+    fn the_first_tick_is_the_first_due_after_the_lead() {
+        for (n, d, block) in [(50, 1, 1), (60000, 1001, 1), (48000, 1, 256)] {
+            let s = schedule(rate(n, d), block, 1, Profile::Singleton);
+            let k = s.first_tick(NOW, 30 * MS).unwrap();
+            assert!(s.times(k).unwrap().due >= NOW + 30 * MS);
+            assert!(s.times(k - 1).unwrap().due < NOW + 30 * MS);
+        }
+    }
+
+    #[test]
+    fn a_wake_runs_every_due_tick_in_order_within_the_budget() {
+        let video = schedule(rate(50, 1), 1, 1, Profile::Replicated);
+        let k = video.first_tick(NOW, 0).unwrap();
+        let due = video.times(k).unwrap().due;
+        assert_eq!(video.next(k, due - 1), Some(Next::Wait { tick: k, due }));
+        assert_eq!(video.next(k, due), Some(Next::Run { tick: k, behind: 0 }));
+        let one = due + 20 * MS;
+        assert_eq!(video.next(k, one), Some(Next::Run { tick: k, behind: 1 }));
+        let two = due + 40 * MS;
+        let beyond = Next::Beyond {
+            tick: k,
+            newest: k + 2,
+        };
+        assert_eq!(video.next(k, two), Some(beyond));
+        // Audio may run two ticks behind.
+        let audio = schedule(rate(48000, 1), 256, 1, Profile::Replicated);
+        let k = audio.first_tick(NOW, 0).unwrap();
+        let due = audio.times(k).unwrap().due;
+        let two = audio.times(k + 2).unwrap().due;
+        assert_eq!(audio.next(k, two), Some(Next::Run { tick: k, behind: 2 }));
+        let three = audio.times(k + 3).unwrap().due;
+        let beyond = Next::Beyond {
+            tick: k,
+            newest: k + 3,
+        };
+        assert_eq!(audio.next(k, three), Some(beyond));
+        assert!(matches!(
+            audio.next(k, due),
+            Some(Next::Run { behind: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn a_tick_past_its_bound_is_late_for_a_singleton_and_withheld_for_a_replica() {
+        let r = rate(50, 1);
+        for (profile, late) in [
+            (Profile::Singleton, Fate::Late),
+            (Profile::Replicated, Fate::Overrun),
+        ] {
+            let s = schedule(r, 1, 1, profile);
+            let t = s.times(s.first_tick(NOW, 0).unwrap()).unwrap();
+            assert_eq!(s.fate(&t, t.bound), Fate::OnTime);
+            assert_eq!(s.fate(&t, t.bound + 1), late);
+            assert_eq!(s.fate(&t, t.withhold + 1), Fate::Overrun);
+        }
+    }
+
+    #[test]
+    fn a_shape_or_duration_off_the_timeline_is_refused() {
+        let r = rate(50, 1);
+        let new =
+            |block, depth, t| Schedule::new(Harness, r, block, depth, false, Profile::Singleton, t);
+        assert_eq!(new(0, 1, timing()).unwrap_err(), Error::Shape);
+        assert_eq!(new(1, 4, timing()).unwrap_err(), Error::Shape);
+        assert_eq!(new(1, 0, timing()).unwrap_err(), Error::Shape);
+        let huge = Timing {
+            margin: u64::MAX,
+            ..timing()
+        };
+        assert_eq!(new(1, 1, huge).unwrap_err(), Error::Overflow);
+        let past = Timing {
+            margin: LAST_NS,
+            ..timing()
+        };
+        assert_eq!(new(1, 1, past).unwrap_err(), Error::Overflow);
+        let s = new(1, 1, timing()).unwrap();
+        assert_eq!(s.range(u64::MAX), None);
+    }
+}

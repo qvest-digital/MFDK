@@ -821,6 +821,27 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             ) -> <#ident as #k::describe::Component>::Params {
                 <#ident as #k::describe::Component>::derive(s, cfg)
             }
+
+            #[doc(hidden)]
+            #[inline(never)]
+            pub fn mfdk_process(
+                &mut self,
+                t: &mut #k::tick::Tick<'_>,
+                p: &<#ident as #k::describe::Component>::Params,
+            ) -> #k::tick::Outcome {
+                <#ident as #k::describe::Component>::process(self, t, p)
+            }
+        }
+
+        #[automatically_derived]
+        impl #k::tick::Entry for #ident {
+            fn mfdk_process(
+                &mut self,
+                t: &mut #k::tick::Tick<'_>,
+                p: &<#ident as #k::describe::Component>::Params,
+            ) -> #k::tick::Outcome {
+                #ident::mfdk_process(self, t, p)
+            }
         }
 
         #[automatically_derived]

@@ -71,6 +71,13 @@ pub trait Component: Function {
     /// The parameters each tick reads, from the state and the
     /// configuration alone.
     fn derive(s: &Self::State, cfg: &Self::Config) -> Self::Params;
+
+    /// Computes one tick of the component's domain from the inputs and
+    /// the params derived for it. `self` is the signal state: values the
+    /// step carries from tick to tick, alike on every replica that
+    /// computed the same ticks. A host calls it through the entry point
+    /// `#[mfdk::function]` emits, never directly.
+    fn process(&mut self, t: &mut crate::tick::Tick<'_>, p: &Self::Params) -> crate::tick::Outcome;
 }
 
 /// A booking [`Component::plan`] refuses, or a flow [`Component::accept`]
