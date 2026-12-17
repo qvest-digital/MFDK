@@ -1,7 +1,9 @@
 import json
 import unittest
 
-from rt_lints import PROBE, entries, flagged
+from lint_probes import entries, flagged
+
+PROBE = "src/lib.rs"
 
 
 def message(text: str, file: str = PROBE, code: str = "clippy::disallowed_methods") -> str:
@@ -13,7 +15,7 @@ def message(text: str, file: str = PROBE, code: str = "clippy::disallowed_method
     )
 
 
-class RtLints(unittest.TestCase):
+class LintProbes(unittest.TestCase):
     def test_entries_take_every_kind(self):
         config = {
             "disallowed-methods": [{"path": "std::thread::sleep", "reason": "r"}],
@@ -22,9 +24,32 @@ class RtLints(unittest.TestCase):
             "msrv": "1.0",
         }
         self.assertEqual(
-            entries(config),
+            entries(config, "x86_64"),
             {("method", "std::thread::sleep"), ("macro", "std::format"), ("type", "std::sync::Mutex")},
         )
+
+    def test_an_arch_only_entry_counts_on_its_arch(self):
+        config = {
+            "disallowed-macros": [
+                {"path": "std::is_x86_feature_detected"},
+                {"path": "std::arch::is_aarch64_feature_detected"},
+            ]
+        }
+        self.assertEqual(entries(config, "x86_64"), {("macro", "std::is_x86_feature_detected")})
+        self.assertEqual(entries(config, "aarch64"), {("macro", "std::arch::is_aarch64_feature_detected")})
+
+    def test_an_arch_module_counts_on_its_arch(self):
+        config = {
+            "disallowed-methods": [
+                {"path": "std::arch::x86_64::_mm_rcp_ps"},
+                {"path": "f32::sin"},
+            ]
+        }
+        self.assertEqual(
+            entries(config, "x86_64"),
+            {("method", "std::arch::x86_64::_mm_rcp_ps"), ("method", "f32::sin")},
+        )
+        self.assertEqual(entries(config, "aarch64"), {("method", "f32::sin")})
 
     def test_only_disallowed_lints_in_the_probe_count(self):
         lines = [
@@ -34,7 +59,7 @@ class RtLints(unittest.TestCase):
             message("useless use of `format!`", code="clippy::useless_format"),
             json.dumps({"reason": "build-finished", "success": True}),
         ]
-        self.assertEqual(flagged(lines), {("method", "std::thread::sleep"), ("type", "std::sync::Mutex")})
+        self.assertEqual(flagged(lines, PROBE), {("method", "std::thread::sleep"), ("type", "std::sync::Mutex")})
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 //! One use of every entry of `clippy.toml`, built only with
-//! `--cfg mfdk_lint_probe`. `.github/scripts/rt_lints.py` checks that
+//! `--cfg mfdk_lint_probe`. `.github/scripts/lint_probes.py` checks that
 //! clippy flags each one here, so an entry whose path stops resolving
 //! fails CI instead of passing silently.
 
