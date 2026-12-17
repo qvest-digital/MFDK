@@ -95,9 +95,11 @@ pub enum Change<'a> {
     Held(&'a Entry<TypeConfig>),
     /// The log dropped every entry from this index on.
     Truncated(u64),
-    /// The store holds this entry above its snapshot: written now, or
-    /// held when observing began.
+    /// The store wrote this entry and holds it.
     Stored(&'a Entry<TypeConfig>),
+    /// An entry the store held when observing began above its snapshot's
+    /// last entry: it may still be uncommitted.
+    Restored(&'a Entry<TypeConfig>),
     /// The log committed this entry, and the state machine applies it now.
     Committed(&'a Entry<TypeConfig>),
 }
@@ -358,7 +360,7 @@ impl Store {
     }
 
     /// Calls `f` with every entry the store holds, as [`Change::Held`] up
-    /// to its snapshot's last entry and as [`Change::Stored`] above it,
+    /// to its snapshot's last entry and as [`Change::Restored`] above it,
     /// then with every later change to the log once it is written: a
     /// truncation before any entry that replaces what it dropped, and
     /// each commit as the state machine applies it.
@@ -369,7 +371,7 @@ impl Store {
             if applied.is_some_and(|a| entry.log_id.index <= a.index) {
                 f(Change::Held(entry));
             } else {
-                f(Change::Stored(entry));
+                f(Change::Restored(entry));
             }
         }
         g.observer = Some(Box::new(f));
@@ -888,7 +890,9 @@ mod tests {
                 seen.lock().unwrap().push(match c {
                     Change::Truncated(i) => (i, None),
                     Change::Held(e) => (e.log_id.index, Some(0)),
-                    Change::Stored(e) => (e.log_id.index, Some(e.log_id.leader_id.term)),
+                    Change::Stored(e) | Change::Restored(e) => {
+                        (e.log_id.index, Some(e.log_id.leader_id.term))
+                    }
                     Change::Committed(e) => (e.log_id.index, Some(u64::MAX)),
                 })
             }
@@ -908,7 +912,7 @@ mod tests {
     // uncommitted, so the contact core must list it as stored; one at or
     // below it is applied already.
     #[test]
-    fn entries_above_the_snapshot_are_observed_as_stored_at_start() {
+    fn entries_above_the_snapshot_are_observed_as_restored_at_start() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 1 << 20).unwrap();
         store.keep(vec![entry(1, b"a"), entry(2, b"b")]).unwrap();
@@ -919,14 +923,14 @@ mod tests {
             move |c| {
                 seen.lock().unwrap().push(match c {
                     Change::Held(e) => (e.log_id.index, "held"),
-                    Change::Stored(e) => (e.log_id.index, "stored"),
+                    Change::Restored(e) => (e.log_id.index, "restored"),
                     _ => (0, "other"),
                 })
             }
         });
         store.committed(&entry(2, b"b"));
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen, [(1, "held"), (2, "stored"), (0, "other")]);
+        assert_eq!(seen, [(1, "held"), (2, "restored"), (0, "other")]);
     }
 
     #[test]

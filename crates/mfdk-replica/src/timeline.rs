@@ -38,6 +38,8 @@ pub struct Commands {
     /// Restamp counts of the commands restamped, by (log index, position)
     /// of their slot.
     restamps: BTreeMap<(u64, u32), u8>,
+    /// A decision contradicted what this state already holds.
+    diverged: bool,
     /// What admission did with each command since the last
     /// [`Commands::take_outcomes`], by log index. Not part of a snapshot.
     outcomes: Vec<(u64, CommandId, Admitted)>,
@@ -64,6 +66,7 @@ impl Commands {
             through: 0,
             product: Vec::new(),
             restamps: BTreeMap::new(),
+            diverged: false,
             outcomes: Vec::new(),
         }
     }
@@ -105,24 +108,28 @@ impl Commands {
         self.pending.iter().filter(move |(s, _)| s.1 == index)
     }
 
-    /// The pending commands applying after `slot`.
-    pub fn after(&self, slot: &Slot) -> impl Iterator<Item = (&Slot, &Envelope)> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        self.pending.range((Excluded(*slot), Unbounded))
-    }
-
     /// Applies the decision the entry at `index` holds on the commands of
     /// the entry at `of`. A restamped command moves to its new apply point
     /// under `index`, so its slot follows the entry that placed it there;
     /// a voided one leaves the timeline with its outcome.
+    ///
+    /// The leader restamps or voids only commands it has not taken out
+    /// itself, and all replicas admit alike, so one no longer pending here
+    /// was taken out and applied: this state diverged. So did it when a
+    /// command stands that this replica held back past its apply point.
     fn decide(&mut self, index: u64, of: u64, verdicts: &[Verdict]) {
         let slots: Vec<Slot> = self.pending_of(of).map(|(s, _)| *s).collect();
+        let taken = verdicts.iter().enumerate().any(|(position, v)| {
+            *v != Verdict::Stands && !slots.iter().any(|s| s.2 as usize == position)
+        });
+        self.diverged |= taken;
         for slot in slots {
-            let Some(verdict) = verdicts.get(slot.2 as usize) else {
-                continue;
-            };
+            let verdict = verdicts.get(slot.2 as usize).unwrap_or(&Verdict::Stands);
             let to = match *verdict {
-                Verdict::Stands => continue,
+                Verdict::Stands => {
+                    self.diverged |= slot.0 <= self.through;
+                    continue;
+                }
                 Verdict::Restamp { apply_ns, count } => {
                     self.restamps.insert((index, slot.2), count);
                     Some((apply_ns, index, slot.2))
@@ -130,7 +137,7 @@ impl Commands {
                 Verdict::Void(why) => {
                     let code = match why {
                         Void::Late => "command_late",
-                        Void::Superseded => "command_superseded",
+                        Void::Superseded => "superseded",
                     };
                     let id = self.pending[&slot].id;
                     self.outcomes.push((of, id, Admitted::Refused(code)));
@@ -144,6 +151,14 @@ impl Commands {
                 self.pending.insert(to, envelope);
             }
         }
+    }
+
+    /// Whether a committed decision contradicted what this state already
+    /// holds: a command it applied was restamped or voided, or one it held
+    /// back past its apply point stands. The replica then withholds until a
+    /// resync replaces the state.
+    pub fn diverged(&self) -> bool {
+        self.diverged
     }
 
     /// How often the command at `slot` was restamped for lateness.
@@ -203,12 +218,13 @@ impl State for Commands {
             self.through,
             &self.product,
             &self.restamps,
+            self.diverged,
         );
         postcard::to_stdvec(&state).expect("the state encodes")
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let (admission, pending, through, product, restamps): (Admission, _, _, _, _) =
+        let (admission, pending, through, product, restamps, diverged): (Admission, _, _, _, _, _) =
             postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
@@ -218,6 +234,7 @@ impl State for Commands {
         self.through = through;
         self.product = product;
         self.restamps = restamps;
+        self.diverged = diverged;
         self.outcomes.clear();
         Ok(())
     }
@@ -394,6 +411,39 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0, (S, 3, 0));
         assert_eq!(c.advance(2 * S, |_| false, |_| vec![]).len(), 1);
+    }
+
+    // Entries 2 and 3 apply at S; this replica takes out 2 and holds 3
+    // back as unresolved. Restamping 3 or letting a not yet reached
+    // command stand agrees with this state; restamping 2, which it
+    // applied, or letting 3 stand, which it held back past S, does not.
+    #[test]
+    fn a_decision_contradicting_what_this_state_holds_diverges_it() {
+        let restamp = Verdict::Restamp {
+            apply_ns: 3 * S,
+            count: 1,
+        };
+        let decided = |of, verdict| {
+            let mut c = enabled();
+            for (index, id) in [(2, 1), (3, 2)] {
+                let one = body(Body::Commands(vec![command(id, None, S)]));
+                c.apply(at(index), Some(&one)).unwrap();
+            }
+            let far = body(Body::Commands(vec![command(3, None, 9 * S)]));
+            c.apply(at(4), Some(&far)).unwrap();
+            c.advance(2 * S, |index| index == 3, |_| vec![]);
+            let decide = body(Body::Decide {
+                index: of,
+                verdicts: vec![verdict],
+            });
+            c.apply(at(5), Some(&decide)).unwrap();
+            c.diverged()
+        };
+        assert!(!decided(3, restamp), "held back, restamped");
+        assert!(!decided(4, Verdict::Stands), "not reached yet");
+        assert!(decided(2, restamp), "applied, restamped");
+        assert!(decided(2, Verdict::Void(Void::Late)), "applied, voided");
+        assert!(decided(3, Verdict::Stands), "held back past its point");
     }
 
     #[test]

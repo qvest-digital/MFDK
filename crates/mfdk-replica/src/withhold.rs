@@ -20,7 +20,13 @@
 //! ```
 //!
 //! A tick first looked at past its commit bound is withheld even if it
-//! passed the fence: the bound is what lets the others count on it.
+//! passed the fence: the bound is what lets the others count on it. A held
+//! tick keeps the digest it was held with. A tick computed from a state a
+//! committed decision contradicted ([`Commands::diverged`]) diverges the
+//! voter ([`Contact::diverge`]), which from then withholds every tick it
+//! has not decided yet.
+//!
+//! [`Commands::diverged`]: crate::timeline::Commands::diverged
 
 use crate::contact::{Contact, Evidence, Tick};
 use crate::report::{Ids, Kind};
@@ -40,6 +46,11 @@ pub struct Computed {
     pub may_commit_through: bool,
     /// This replica's rank for the tick; 0 ranks first.
     pub rank: u8,
+    /// The state the tick was computed from diverged, as
+    /// [`Commands::diverged`] reads when the tick is stepped.
+    ///
+    /// [`Commands::diverged`]: crate::timeline::Commands::diverged
+    pub diverged: bool,
 }
 
 /// What became of a tick.
@@ -55,18 +66,31 @@ pub enum Decision {
 /// goes to the reports, and the entries held in time up to its start,
 /// applied by then, leave the contact core.
 pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
+    if c.diverged {
+        contact.diverge();
+    }
     let t = &c.tick;
     let timing = contact.timing(t.start);
     let bound = t.due + c.k + timing.d;
     let hold_end = bound + timing.w;
+    // Kept past the hold end by the clock offset 2g, so every other voter
+    // still sees it until it has decided the tick.
+    let until = hold_end + 2 * timing.g;
     if now < t.due + c.k {
         return None;
     }
-    let digest = match (c.digest, contact.unresolved_digest(t.start, now)) {
-        (d, 0) => d,
-        (0, u) => u,
-        (d, u) => crate::contact::mix(d, u),
-    };
+    // A held tick keeps the digest it was computed under: entries this
+    // voter learned since, or a decision committed since, change nothing in
+    // the content it holds.
+    let held = contact.held(t);
+    let digest =
+        held.unwrap_or_else(
+            || match (c.digest, contact.unresolved_digest(t.start, now)) {
+                (d, 0) => d,
+                (0, u) => u,
+                (d, u) => crate::contact::mix(d, u),
+            },
+        );
     // Another voter committed a tick through on this voter's silence:
     // committing since before it, this voter withdraws, and it withholds
     // that tick itself.
@@ -76,8 +100,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if contact.named_from(t.start) {
         contact.resume();
     }
-    let held = contact.holds(t);
-    let decision = if contact.named_at(t) {
+    let held = held.is_some();
+    let decision = if contact.named_at(t) || contact.diverged() {
         Decision::Withheld
     } else if !held && now >= bound {
         // First looked at past its commit bound: too late to commit,
@@ -102,7 +126,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             Evidence::Withhold => Decision::Withheld,
             Evidence::Wait if now >= hold_end => Decision::Withheld,
             Evidence::Wait => {
-                contact.set_status(t.output, t.index, Kind::Held, digest, c.rank, Ids::new());
+                contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
                 return None;
             }
         }
@@ -115,8 +139,8 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             (Kind::Withheld, Ids::new())
         }
     };
-    contact.set_status(t.output, t.index, kind, digest, c.rank, silence);
-    contact.forget_through(t.start);
+    contact.set_status(t, kind, digest, c.rank, silence, until);
+    contact.forget_through(t.start, now);
     Some(decision)
 }
 
@@ -182,6 +206,7 @@ mod tests {
             digest,
             may_commit_through: true,
             rank: 1,
+            diverged: false,
         }
     }
 
@@ -336,7 +361,7 @@ mod tests {
         let mut silent = Ids::new();
         silent.push(1).unwrap();
         for c in &mut cs[1..] {
-            c.set_status(0, 0, Kind::Committed, 7, 0, silent.clone());
+            c.set_status(&TICK, Kind::Committed, 7, 0, silent.clone(), u64::MAX);
         }
         round(&mut cs, TICK.due, &[]);
         let next = Computed {
@@ -351,9 +376,9 @@ mod tests {
         assert_ne!(step(&mut cs[0], &next, TICK.due), Some(Decision::Committed));
     }
 
-    // An order committed in time and naming a withdrawn replica resumes
-    // it where the order applies; one learned past its deadline ranks the
-    // replica last and resumes nothing.
+    // An order committed in time and naming a withdrawn replica its
+    // baseline resumes it where the order applies; one naming it second,
+    // or learned past its deadline, resumes nothing.
     #[test]
     fn a_rank_order_naming_a_withdrawn_replica_resumes_it_where_it_applies() {
         use openraft::{CommittedLeaderId, EntryPayload, LogId};
@@ -367,7 +392,7 @@ mod tests {
             e_ns: 0,
             floor_ns: 0,
             body: Body::Baseline {
-                order: vec![2, 1, 3],
+                order: vec![1, 2, 3],
                 apply_ns: AT,
             },
         };
@@ -375,12 +400,15 @@ mod tests {
             log_id: LogId::new(CommittedLeaderId::new(1, 1), 7),
             payload: EntryPayload::Normal(order.encode().unwrap()),
         };
-        for (c, now) in [(0, 0), (1, AT)] {
+        for (c, now) in [(0, 0), (1, 0), (2, AT)] {
             cs[c].withdraw(0);
             cs[c].follow(Change::Committed(&raft), now);
         }
-        assert_eq!([cs[0].rank(AT - 1), cs[0].rank(AT)], [0, 1]);
-        assert_eq!(cs[1].rank(AT), 3, "learned late");
+        assert_eq!(
+            [cs[0].rank(AT - 1), cs[0].rank(AT), cs[1].rank(AT)],
+            [0, 0, 1]
+        );
+        assert_eq!(cs[2].rank(AT), 3, "learned late");
         let tick = |index: u64| Computed {
             tick: Tick {
                 index,
@@ -400,9 +428,137 @@ mod tests {
             Some(Decision::Committed)
         );
         assert_eq!(cs[0].withdrawn(), None);
-        assert_ne!(
-            step(&mut cs[1], &tick(2), 70 * MS),
-            Some(Decision::Committed)
+        for (c, why) in [(1, "named second"), (2, "learned late")] {
+            assert_ne!(
+                step(&mut cs[c], &tick(2), 70 * MS),
+                Some(Decision::Committed),
+                "{why}"
+            );
+            assert_eq!(cs[c].withdrawn(), Some(0), "{why}");
+        }
+    }
+
+    // 1 holds tick 0 for an entry it learned committed past its deadline.
+    // The decision on that entry then commits, and the others commit the
+    // tick with it applied. The content 1 holds lacks the entry, so it
+    // keeps the digest it held the tick with and withholds.
+    #[test]
+    fn a_held_tick_keeps_its_digest_once_a_decision_settles_its_entry() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::entry::{Body, Entry};
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let mut cs = in_contact();
+        cs[0].committed(id(5), TICK.start, None, TICK.start);
+        assert_eq!(step(&mut cs[0], &computed(0), TICK.due), None, "held");
+        let decide = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Decide {
+                index: 5,
+                verdicts: vec![],
+            },
+        };
+        let raft = openraft::Entry::<crate::TypeConfig> {
+            log_id: id(6),
+            payload: EntryPayload::Normal(decide.encode().unwrap()),
+        };
+        cs[0].follow(Change::Committed(&raft), TICK.due);
+        assert_eq!(cs[0].unresolved_digest(TICK.start, TICK.due), 0);
+        for c in &mut cs[1..] {
+            assert_eq!(step(c, &computed(0), TICK.due), Some(Decision::Committed));
+        }
+        round(&mut cs, TICK.due + PERIOD, &[]);
+        assert_eq!(
+            step(&mut cs[0], &computed(0), TICK.due + PERIOD),
+            Some(Decision::Withheld)
         );
+    }
+
+    #[test]
+    fn a_diverged_replica_withholds_every_tick_until_a_resync() {
+        let mut cs = in_contact();
+        cs[0].diverge();
+        assert_eq!(
+            step(&mut cs[0], &computed(0), TICK.due),
+            Some(Decision::Withheld)
+        );
+        cs[0].resume();
+        assert_eq!(cs[0].withdrawn(), Some(0), "no resume");
+    }
+
+    // A committed decision restamps a command this replica already took
+    // out and applied. The next tick it computes from that state, clean and
+    // fenced, diverges it: it withholds that tick and every later one.
+    #[test]
+    fn a_tick_computed_from_a_diverged_state_diverges_the_replica() {
+        use std::collections::BTreeMap;
+
+        use openraft::{CommittedLeaderId, LogId};
+
+        use crate::entry::{
+            Body, CommandId, Entry, Envelope, Late, Principal, Receipt, Stamp, Verdict, When,
+        };
+        use crate::state::State;
+        use crate::timeline::Commands;
+
+        let body = |body| {
+            Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body,
+            }
+            .encode()
+            .unwrap()
+        };
+        let envelope = Envelope {
+            id: CommandId([1; 16]),
+            idem: None,
+            principal: Principal::default(),
+            name: "cut".into(),
+            digest: [1; 32],
+            args: vec![],
+            requested: When::Immediate,
+            late: Late::Earliest,
+            expires: None,
+            received: Receipt { replica: 1, tai: 0 },
+        };
+        let stamp = Stamp {
+            apply_at: TICK.start,
+            floor: 0,
+            lead: 0,
+            late_by: 0,
+            term: 1,
+        };
+        let decide = Body::Decide {
+            index: 2,
+            verdicts: vec![Verdict::Restamp {
+                apply_ns: TICK.end,
+                count: 1,
+            }],
+        };
+        let mut commands = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]));
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
+        commands.apply(id(1), Some(&body(enable))).unwrap();
+        let command = Body::Commands(vec![(envelope, stamp)]);
+        commands.apply(id(2), Some(&body(command))).unwrap();
+        assert_eq!(commands.advance(TICK.start, |_| false, |_| vec![]).len(), 1);
+        commands.apply(id(3), Some(&body(decide))).unwrap();
+
+        let mut cs = in_contact();
+        let c = Computed {
+            diverged: commands.diverged(),
+            ..computed(0)
+        };
+        assert_eq!(step(&mut cs[0], &c, TICK.due), Some(Decision::Withheld));
+        assert!(cs[0].diverged());
+        let next = Computed {
+            tick: Tick { index: 1, ..TICK },
+            ..computed(0)
+        };
+        assert_eq!(step(&mut cs[0], &next, TICK.due), Some(Decision::Withheld));
     }
 }

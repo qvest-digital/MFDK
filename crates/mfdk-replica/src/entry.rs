@@ -278,7 +278,7 @@ pub enum Void {
     /// `command_late`: it asked to be refused when late, or was restamped
     /// as often as allowed.
     Late,
-    /// `command_superseded`: a later command sets what it sets.
+    /// `superseded`: a later command sets a key overlapping one it sets.
     Superseded,
 }
 
@@ -353,6 +353,11 @@ impl Batch {
         self.bytes += bytes;
         self.commands.push(item);
         Ok(())
+    }
+
+    /// Whether `envelope` with `stamp` fits beside the commands taken.
+    pub fn fits(&self, envelope: &Envelope, stamp: &Stamp) -> bool {
+        self.bytes + size(&(envelope, stamp)) <= MAX_ENTRY
     }
 
     pub fn is_empty(&self) -> bool {

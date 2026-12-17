@@ -27,8 +27,12 @@ const SENT: usize = 1024;
 /// report's listing.
 const KNOWN: usize = 4096 + crate::report::LISTED;
 
-/// Tick statuses kept for the reports, over every output.
-const TICKS: usize = 64;
+/// Tick statuses held without allocating. A status stays until its
+/// `until`, `D + w + 2g` past its tick's `due + K`, so an output keeps
+/// `(D + w + 2g) / tau + 1` at most: 31 at the design's values (D 10 ms,
+/// w 8 ms, g 6 ms) and 1 ms ticks, so 256 hold eight such outputs. More
+/// allocate; none is dropped before its `until`.
+const TICKS: usize = 256;
 
 /// Samples before a measurement counts.
 const MEASURED: u64 = 10_000;
@@ -84,6 +88,9 @@ pub struct Known {
     pub raise: Option<Timing>,
     /// Whether its slack was queued for the reports.
     pub slack_sent: bool,
+    /// Whether it was restored at a restart with its apply point passed:
+    /// it is awaited until its commit is known, past its deadline too.
+    pub restored: bool,
 }
 
 /// Counts of samples in buckets of 50 us, the last for 12.8 ms and above.
@@ -171,6 +178,8 @@ struct Status {
     digest: u64,
     rank: u8,
     silence: Ids,
+    /// Past this instant every other voter has decided the tick.
+    until: u64,
 }
 
 /// A tick of one output: its index, its range and its due time, TAI ns.
@@ -216,7 +225,10 @@ pub struct Contact {
     slack: Fixed<Slack, SLACK>,
     slack_dropped: u64,
     jitter: Histogram,
-    ticks: Fixed<Status, TICKS>,
+    ticks: Vec<Status>,
+    /// The function state differs from what the log decided: every tick
+    /// is withheld until a resync.
+    diverged: bool,
     /// The committed rank orders, oldest first: from when each applies,
     /// the order, and whether this voter learned it past its deadline.
     baselines: Fixed<(u64, Ids, bool), 4>,
@@ -258,7 +270,8 @@ impl Contact {
             slack: Fixed::new(),
             slack_dropped: 0,
             jitter: Histogram::default(),
-            ticks: Fixed::new(),
+            ticks: Vec::with_capacity(TICKS),
+            diverged: false,
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
             out: Box::default(),
@@ -322,6 +335,14 @@ impl Contact {
             .max()
     }
 
+    /// Whether every counted engine, this voter included, processed past
+    /// `t`: each has fixed whether its state applies an entry at `t`. One
+    /// that processed no tick yet has not, and neither has a witness.
+    pub fn processed_past(&self, t: u64, now: u64) -> bool {
+        self.counted_own(now)
+            .all(|(own, _)| own.processed.is_some_and(|p| p >= t))
+    }
+
     /// L_build: the slowest counted engine's p99.99 build time.
     pub fn build_lead(&self, now: u64) -> u64 {
         self.counted_own(now)
@@ -381,12 +402,13 @@ impl Contact {
     }
 
     /// Every awaited entry whose apply deadline is not after `now` becomes
-    /// unresolved. Each note below calls it first, so knowledge taken at
-    /// `now` never counts as taken before a deadline at or before `now`.
+    /// unresolved, but for a restored one. Each note below calls it first,
+    /// so knowledge taken at `now` never counts as taken before a deadline
+    /// at or before `now`.
     fn expire(&mut self, now: u64) {
         for i in 0..self.known.len() {
             let k = self.known[i];
-            if k.held == Held::Awaited && now >= self.deadline(&k) {
+            if k.held == Held::Awaited && !k.restored && now >= self.deadline(&k) {
                 self.known[i].held = Held::Unresolved;
             }
         }
@@ -403,6 +425,7 @@ impl Contact {
             stored: false,
             raise: None,
             slack_sent: false,
+            restored: false,
         };
         if now >= self.deadline(&k) {
             k.held = Held::Unresolved;
@@ -416,10 +439,18 @@ impl Contact {
     }
 
     /// The commit of known entry `i` is known at `now`. The first time, its
-    /// slack, the apply deadline less `now`, is queued for the reports.
+    /// slack, the apply deadline less `now`, is queued for the reports. A
+    /// restored entry is held in time only while this voter has processed
+    /// no tick since the restart: a tick computed before its commit was
+    /// known lacks it.
     fn committed_at(&mut self, i: usize, now: u64) {
-        if self.known[i].held == Held::Awaited {
-            self.known[i].held = Held::InTime;
+        let k = &mut self.known[i];
+        if k.held == Held::Awaited {
+            k.held = if k.restored && self.own.processed.is_some() {
+                Held::Unresolved
+            } else {
+                Held::InTime
+            };
         }
         if !self.known[i].slack_sent {
             self.known[i].slack_sent = true;
@@ -498,7 +529,11 @@ impl Contact {
     /// the stamping floor to its own and is held from its earliest apply
     /// point; a commit is known from now on, and a committed decision
     /// settles the entry it decides. An entry held at start at or below
-    /// the snapshot only raises the floor: it is applied already.
+    /// the snapshot only raises the floor: it is applied already. One
+    /// above it is listed again, and may still be uncommitted. If its apply
+    /// point is not after the restart, it stays awaited until its commit is
+    /// known; it counts as held in time then only if this voter processed
+    /// no tick since the restart, and as unresolved otherwise.
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
         match change {
             Change::Truncated(from) => self.truncated(from),
@@ -508,6 +543,16 @@ impl Contact {
             Change::Stored(entry) => {
                 if let Some(a) = self.decode(entry).and_then(|e| e.body.apply_min()) {
                     self.stored(entry.log_id, a, None, now);
+                }
+            }
+            Change::Restored(entry) => {
+                if let Some(a) = self.decode(entry).and_then(|e| e.body.apply_min()) {
+                    self.stored(entry.log_id, a, None, now);
+                    if a <= now {
+                        let i = self.learn(entry.log_id, a, now);
+                        self.known[i].held = Held::Awaited;
+                        self.known[i].restored = true;
+                    }
                 }
             }
             Change::Committed(entry) => {
@@ -782,39 +827,31 @@ impl Contact {
         digest
     }
 
-    /// Records this voter's status of a tick for its reports, replacing an
-    /// earlier one of the same tick. The oldest goes first when the record
-    /// is full.
+    /// Records this voter's status of `tick` for its reports until
+    /// `until`, replacing an earlier one of the same tick.
     pub fn set_status(
         &mut self,
-        output: u16,
-        index: u64,
+        tick: &Tick,
         kind: Kind,
         digest: u64,
         rank: u8,
         silence: Ids,
+        until: u64,
     ) {
         let status = Status {
-            output,
-            index,
+            output: tick.output,
+            index: tick.index,
             kind,
             digest,
             rank,
             silence,
+            until,
         };
-        if let Some(s) = self
-            .ticks
-            .iter_mut()
-            .find(|s| s.output == output && s.index == index)
-        {
-            *s = status;
-            return;
+        let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
+        match self.ticks.iter_mut().find(same) {
+            Some(s) => *s = status,
+            None => self.ticks.push(status),
         }
-        if self.ticks.is_full() {
-            let oldest = (0..TICKS).min_by_key(|&i| self.ticks[i].index).unwrap_or(0);
-            self.ticks.swap_remove(oldest);
-        }
-        let _ = self.ticks.push(status);
     }
 
     /// Withdraws this voter from the tick starting at `from` on, every
@@ -823,9 +860,24 @@ impl Contact {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal, at a unit boundary the caller chose.
+    /// Ends a withdrawal, at a unit boundary the caller chose; a diverged
+    /// voter stays withdrawn.
     pub fn resume(&mut self) {
-        self.own.withdrawn = None;
+        if !self.diverged {
+            self.own.withdrawn = None;
+        }
+    }
+
+    /// The function state differs from what the log decided: the voter
+    /// withdraws, and withholds every tick it has not decided yet until a
+    /// resync replaces its state.
+    pub fn diverge(&mut self) {
+        self.withdraw(0);
+        self.diverged = true;
+    }
+
+    pub fn diverged(&self) -> bool {
+        self.diverged
     }
 
     pub fn withdrawn(&self) -> Option<u64> {
@@ -837,7 +889,6 @@ impl Contact {
     /// voter gives evidence when it:
     ///
     /// - withheld the tick;
-    /// - is withdrawn since at or before the tick and processed past it;
     /// - holds it at a lower rank;
     /// - holds or committed it with an equal digest;
     /// - is silent: a majority of every set of this voter's configuration,
@@ -846,6 +897,8 @@ impl Contact {
     ///
     /// A voter that committed the tick with another digest, or that
     /// committed it through on this voter's silence, makes it withhold.
+    /// Being withdrawn is no evidence: a withdrawn voter still commits
+    /// through, so only its status shows what it did with the tick.
     pub fn evidence(&self, tick: &Tick, digest: u64, rank: u8, now: u64) -> Evidence {
         let mut silence = Ids::new();
         let mut seen = Ids::new();
@@ -868,14 +921,6 @@ impl Contact {
                 Some(run) if run.kind == Kind::Withheld => continue,
                 Some(run) if run.digest == digest || run.rank > rank => continue,
                 _ => {}
-            }
-            let own = last.map(|r| r.own);
-            let idle = own.is_some_and(|o| {
-                o.withdrawn.is_some_and(|w| w <= tick.start)
-                    && o.processed.is_some_and(|p| p >= tick.end)
-            });
-            if idle {
-                continue;
             }
             if self.held_silent(v, tick.due, now) {
                 let _ = silence.push(v);
@@ -950,26 +995,31 @@ impl Contact {
         }
     }
 
-    /// Whether the order that applies at `t` names this voter, learned in
-    /// time, from or after the start of its withdrawal: it resumes there.
+    /// Whether the order that applies at `t` names this voter its
+    /// baseline, learned in time, from or after the start of its
+    /// withdrawal: it resumes there. A diverged voter never does.
     pub fn named_from(&self, t: u64) -> bool {
         let Some(w) = self.own.withdrawn else {
             return false;
         };
-        self.baseline_at(t)
-            .is_some_and(|(at, order, late)| *at >= w && !late && order.contains(&self.me))
+        !self.diverged
+            && self.baseline_at(t).is_some_and(|(at, order, late)| {
+                *at >= w && !late && order.first() == Some(&self.me)
+            })
     }
 
     fn baseline_at(&self, t: u64) -> Option<&(u64, Ids, bool)> {
         self.baselines.iter().rev().find(|(at, _, _)| *at <= t)
     }
 
-    /// Whether this voter holds `tick`: fenced and degraded, waiting for
-    /// evidence.
-    pub fn holds(&self, tick: &Tick) -> bool {
+    /// The digest this voter holds `tick` with, fenced and degraded and
+    /// waiting for evidence: the one it was computed under, whatever this
+    /// voter learned since.
+    pub fn held(&self, tick: &Tick) -> Option<u64> {
         self.ticks
             .iter()
-            .any(|s| s.output == tick.output && s.index == tick.index && s.kind == Kind::Held)
+            .find(|s| s.output == tick.output && s.index == tick.index && s.kind == Kind::Held)
+            .map(|s| s.digest)
     }
 
     /// Whether another voter committed `tick` through on this voter's
@@ -1002,11 +1052,32 @@ impl Contact {
         &self.known
     }
 
+    /// The newest entry this voter's log committed.
+    pub fn last_committed(&self) -> Option<LogId<NodeId>> {
+        self.committed
+    }
+
     /// Drops the entries held in time with an apply point up to `t`, once
-    /// they are applied.
-    pub fn forget_through(&mut self, t: u64) {
-        self.known
-            .retain(|k| !(k.held == Held::InTime && k.apply_ns <= t));
+    /// they are applied and every voter of the configurations counted at
+    /// `now`, this one included, reported a commit index at or above them.
+    /// Until then a voter that lags is listed each one: the fence's quorum
+    /// intersection needs the echoing voter's report to list what it
+    /// stores, whatever this voter has decided.
+    pub fn forget_through(&mut self, t: u64, now: u64) {
+        let mut all = self.committed.map(|c| c.index);
+        for &v in self
+            .counted(now)
+            .iter()
+            .flat_map(|c| c.sets.iter().flatten())
+        {
+            if v != self.me {
+                let theirs = self.peer(v).and_then(|p| p.last.as_ref()?.committed);
+                all = all.min(theirs.map(|c| c.index));
+            }
+        }
+        self.known.retain(|k| {
+            !(k.held == Held::InTime && k.apply_ns <= t && all.is_some_and(|c| k.log_id.index <= c))
+        });
     }
 
     /// The w this voter's measurements require: two periods, the p99.99
@@ -1075,6 +1146,7 @@ impl Contact {
                 break;
             }
         }
+        self.ticks.retain(|s| s.until >= now);
         runs(&mut self.ticks, &mut out.status);
         out.silent.clear();
         out.heard.clear();
@@ -1126,40 +1198,58 @@ impl Contact {
 }
 
 /// Sorts the tick statuses by output and index and joins consecutive equal
-/// ones into runs, the newest [`RUNS`] of them.
-fn runs(ticks: &mut Fixed<Status, TICKS>, out: &mut heapless::Vec<Run, RUNS>) {
+/// ones into runs. The report takes each output's newest run, then each
+/// one's next newest, and so on until [`RUNS`]: one output's runs never
+/// crowd out another's, whatever their rates.
+fn runs(ticks: &mut [Status], out: &mut heapless::Vec<Run, RUNS>) {
     ticks.sort_unstable_by_key(|s| (s.output, s.index));
     out.clear();
-    let mut from = ticks.len();
-    let mut i = ticks.len();
-    // From the newest down, so a full list keeps the newest runs.
-    while i > 0 {
-        i -= 1;
-        let s = &ticks[i];
-        let joins = i > 0 && {
-            let p = &ticks[i - 1];
-            p.output == s.output
-                && p.index + 1 == s.index
-                && (p.kind, p.digest, p.rank, &p.silence) == (s.kind, s.digest, s.rank, &s.silence)
-        };
-        if joins {
-            continue;
+    for depth in 0..RUNS {
+        let mut any = false;
+        for output in ticks.chunk_by(|a, b| a.output == b.output) {
+            if let Some(run) = nth_newest_run(output, depth) {
+                any = true;
+                if out.push(run).is_err() {
+                    return;
+                }
+            }
         }
-        let last = &ticks[from - 1];
-        let run = Run {
-            output: s.output,
-            from: s.index,
-            to: last.index + 1,
-            kind: s.kind,
-            digest: s.digest,
-            rank: s.rank,
-            silence: s.silence.clone(),
-        };
-        if out.push(run).is_err() {
+        if !any {
             return;
         }
-        from = i;
     }
+}
+
+/// The `n`-th newest run of one output's statuses, sorted by index.
+fn nth_newest_run(statuses: &[Status], n: usize) -> Option<Run> {
+    let joins = |p: &Status, s: &Status| {
+        p.index + 1 == s.index
+            && (p.kind, p.digest, p.rank, &p.silence) == (s.kind, s.digest, s.rank, &s.silence)
+    };
+    let mut to = statuses.len();
+    for k in 0.. {
+        if to == 0 {
+            return None;
+        }
+        let mut from = to - 1;
+        while from > 0 && joins(&statuses[from - 1], &statuses[from]) {
+            from -= 1;
+        }
+        if k == n {
+            let s = &statuses[from];
+            return Some(Run {
+                output: s.output,
+                from: s.index,
+                to: statuses[to - 1].index + 1,
+                kind: s.kind,
+                digest: s.digest,
+                rank: s.rank,
+                silence: s.silence.clone(),
+            });
+        }
+        to = from;
+    }
+    None
 }
 
 /// The run of `report` that covers `tick`, if it still carries one.
@@ -1579,7 +1669,7 @@ mod tests {
     fn an_entry_applied_and_forgotten_is_not_learned_again() {
         let mut c = Contact::new(1, Role::Engine, T);
         c.committed(id(1, 5), A, None, 10 * MS);
-        c.forget_through(A);
+        c.forget_through(A, 11 * MS);
         c.fold(&report(2, 1, &[(id(1, 5), A)], None), 11 * MS, 11 * MS);
         assert_eq!(held(&c, id(1, 5)), None);
         // Above the commit index a listed entry is learned.
@@ -1768,7 +1858,7 @@ mod tests {
 
     fn status(c: &mut Contact, kind: Kind, digest: u64, rank: u8, silence: &[NodeId]) {
         let silence = Fixed::from_slice(silence).unwrap();
-        c.set_status(0, TICK.index, kind, digest, rank, silence);
+        c.set_status(&TICK, kind, digest, rank, silence, u64::MAX);
     }
 
     // Voter 1 holds the tick with digest 7 at rank 1; 2 and 3 report.
@@ -1796,18 +1886,22 @@ mod tests {
         );
     }
 
+    // A withdrawn voter commits through on evidence too, so its
+    // withdrawal says nothing of the tick: only its status does.
     #[test]
-    fn a_withdrawn_voter_that_processed_past_the_tick_is_evidence() {
+    fn a_withdrawn_voter_without_a_status_is_no_evidence() {
         let mut cs = mesh(3);
         status(&mut cs[2], Kind::Withheld, 0, 0, &[]);
         cs[1].withdraw(0);
-        cs[1].set_processed(Some(END - 1), None);
+        cs[1].set_processed(Some(END), None);
         round(&mut cs, DUE, &[]);
         assert_eq!(cs[0].evidence(&TICK, 7, 1, DUE), Evidence::Wait);
-        cs[1].set_processed(Some(END), None);
+        status(&mut cs[1], Kind::Committed, 9, 2, &[]);
         round(&mut cs, DUE + PERIOD, &[]);
-        let through = Evidence::Through(Ids::new());
-        assert_eq!(cs[0].evidence(&TICK, 7, 1, DUE + PERIOD), through);
+        assert_eq!(
+            cs[0].evidence(&TICK, 7, 1, DUE + PERIOD),
+            Evidence::Withhold
+        );
     }
 
     // 3 is gone. Silence counts once a majority, 1 included, held it
@@ -1856,20 +1950,28 @@ mod tests {
     #[test]
     fn statuses_travel_as_runs_and_unresolved_entries_by_index() {
         let mut c = mesh(2).remove(0);
+        let tick = |output, index| Tick {
+            output,
+            index,
+            ..TICK
+        };
+        let mut set = |output, index, kind, digest| {
+            c.set_status(&tick(output, index), kind, digest, 0, Ids::new(), u64::MAX)
+        };
         for i in 0..4 {
-            c.set_status(0, i, Kind::Committed, 0, 0, Ids::new());
+            set(0, i, Kind::Committed, 0);
         }
-        c.set_status(0, 4, Kind::Held, 7, 0, Ids::new());
-        c.set_status(1, 2, Kind::Withheld, 0, 0, Ids::new());
+        set(0, 4, Kind::Held, 7);
+        set(1, 2, Kind::Withheld, 0);
         // A later status of a tick replaces the earlier one.
-        c.set_status(0, 4, Kind::Committed, 0, 0, Ids::new());
+        set(0, 4, Kind::Committed, 0);
         c.stored(id(1, 5), A, None, 10 * MS);
         c.committed(id(1, 5), A, None, DEADLINE);
         let mut sent = None;
         c.period(DEADLINE, |_, r| sent = Some(r.clone()));
         let r = sent.unwrap();
         let runs: std::vec::Vec<_> = r.status.iter().map(|s| (s.output, s.from, s.to)).collect();
-        assert_eq!(runs, [(1, 2, 3), (0, 0, 5)]);
+        assert_eq!(runs, [(0, 0, 5), (1, 2, 3)]);
         assert_eq!(r.unresolved[..], [5]);
     }
 
@@ -1902,5 +2004,111 @@ mod tests {
         assert_eq!(h.quantile(P9999), Some(50_000));
         h.record(20 * MS);
         assert_eq!(h.quantile(P9999), Some(u64::MAX));
+    }
+
+    // A 50p output beside a 1 ms one whose status changes every tick: more
+    // statuses than the record preallocates, more runs than a report
+    // carries. The slow output's status stays in every report until its
+    // `until`, then leaves.
+    #[test]
+    fn a_slow_outputs_status_stays_in_the_reports_until_its_until() {
+        let mut c = mesh(2).remove(0);
+        let video = Tick {
+            output: 0,
+            index: 100,
+            ..TICK
+        };
+        c.set_status(&video, Kind::Committed, 0, 0, Ids::new(), 40 * MS);
+        for i in 0..2 * TICKS as u64 {
+            let audio = Tick {
+                output: 1,
+                index: 2_000 + i,
+                ..TICK
+            };
+            c.set_status(&audio, Kind::Committed, i % 2, 0, Ids::new(), 40 * MS);
+        }
+        let mut sent = None;
+        c.period(40 * MS, |_, r| sent = Some(r.status.clone()));
+        let runs = sent.take().unwrap();
+        assert_eq!(runs.len(), RUNS);
+        assert!(
+            runs.iter().any(|r| (r.output, r.from) == (0, 100)),
+            "{runs:?}"
+        );
+        c.period(40 * MS + 1, |_, r| sent = Some(r.status.clone()));
+        assert!(sent.unwrap().is_empty());
+    }
+
+    // 1 applied entry 5 and decided the tick holding it; 2's commit index
+    // is below 5, so 1 keeps listing it to 2 until 2 reports it committed.
+    #[test]
+    fn an_applied_entry_stays_listed_to_a_voter_whose_commit_is_below_it() {
+        let mut cs = mesh(2);
+        cs[0].stored(id(1, 5), A, None, 10 * MS);
+        cs[0].committed(id(1, 5), A, None, 10 * MS);
+        cs[1].note_commit(id(1, 4));
+        round(&mut cs, 30 * MS, &[]);
+        cs[0].forget_through(A, 30 * MS);
+        let mut listed = None;
+        cs[0].period(32 * MS, |_, r| listed = Some(r.listed.clone()));
+        assert_eq!(listed.unwrap()[0].log_id, id(1, 5));
+        cs[1].note_commit(id(1, 5));
+        round(&mut cs, 34 * MS, &[]);
+        cs[0].forget_through(A, 34 * MS);
+        assert_eq!(held(&cs[0], id(1, 5)), None);
+    }
+
+    // Restarted at 100 ms on a store holding entry 5 above its snapshot,
+    // applied at 50 ms, its commit known before this voter processed a
+    // tick: replay applies it before the first, so it degrades none. One
+    // applying after the restart whose deadline passed is unresolved as
+    // ever.
+    #[test]
+    fn an_entry_restored_above_the_snapshot_and_applied_before_the_restart_degrades_nothing() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let now = 100 * MS;
+        c.follow(Change::Restored(&stored_entry(id(1, 5), 0, 50 * MS)), now);
+        c.follow(Change::Restored(&stored_entry(id(1, 6), 0, now + MS)), now);
+        c.follow(Change::Committed(&stored_entry(id(1, 5), 0, 50 * MS)), now);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
+        assert_eq!(c.unresolved_digest(now, now), 0);
+        assert_eq!(held(&c, id(1, 6)), Some(Held::Unresolved));
+        let mut listed = None;
+        c.set_config(config(&[&[1, 2]]), &[]);
+        c.period(now, |_, r| listed = Some(r.listed.clone()));
+        assert_eq!(listed.unwrap().len(), 2, "both listed");
+    }
+
+    // The same store, entry 5 not yet committed. Until its commit is known
+    // it is awaited, past its deadline too, and degrades every tick; once
+    // this voter processed a tick that lacks it, its commit leaves it
+    // unresolved.
+    #[test]
+    fn a_restored_entry_committed_after_a_tick_was_processed_is_unresolved() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let now = 100 * MS;
+        let e = stored_entry(id(1, 5), 0, 50 * MS);
+        c.follow(Change::Restored(&e), now);
+        c.period(now + 20 * MS, |_, _| {});
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+        assert_ne!(c.unresolved_digest(now, now + 20 * MS), 0);
+        c.set_processed(Some(now + 20 * MS), None);
+        c.follow(Change::Committed(&e), now + 30 * MS);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    }
+
+    // An engine that processed no tick yet can still apply an entry at any
+    // point, and a witness fixes none.
+    #[test]
+    fn an_engine_that_processed_no_tick_is_past_no_point() {
+        let mut cs = mesh(2);
+        cs[0].set_processed(Some(A), None);
+        round(&mut cs, 0, &[]);
+        assert!(!cs[0].processed_past(A, 0), "2 processed nothing");
+        cs[1].set_processed(Some(A), None);
+        round(&mut cs, PERIOD, &[]);
+        assert!(cs[0].processed_past(A, PERIOD));
+        let witness = Contact::new(3, Role::Witness, T);
+        assert!(!witness.processed_past(0, 0));
     }
 }

@@ -541,6 +541,7 @@ impl Sim<'_> {
                 digest: missing | u64::from(voter.starting),
                 may_commit_through: !voter.starting,
                 rank: 0,
+                diverged: false,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
                 return;

@@ -16,7 +16,7 @@
 //! written(index, entry) -> Lead::stamped
 //! ```
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mfdk_time::IndexMath;
 
@@ -37,6 +37,8 @@ pub enum Refused {
     NotEnabled,
     /// The pending set has no room for it.
     ScheduleFull,
+    /// Larger than an envelope may be, so no entry holds it.
+    TooLarge,
 }
 
 /// What one turn produced: the entries to append in order, and the
@@ -68,9 +70,14 @@ impl Leader {
         }
     }
 
-    /// Queues a command this replica received, or one forwarded to it.
-    pub fn receive(&mut self, envelope: Envelope) {
+    /// Queues a command this replica received, or one forwarded to it,
+    /// unless it is larger than an envelope may be.
+    pub fn receive(&mut self, envelope: Envelope) -> Result<(), Refused> {
+        if crate::entry::size(&envelope) > crate::entry::MAX_ENVELOPE {
+            return Err(Refused::TooLarge);
+        }
         self.queue.push_back(envelope);
+        Ok(())
     }
 
     /// One turn at `now`, in term `term`, the next entry going to log
@@ -132,19 +139,25 @@ impl Leader {
             let stamp = self
                 .lead
                 .stamp(math, floor, self.build, requested, false, term);
-            if !admission.has_room(e, &(stamp.apply_at, index, position), &envelope) {
+            // The slot it gets: in this entry, or first in the next.
+            let next = !batch.is_empty() && !batch.fits(&envelope, &stamp);
+            let slot = if next {
+                (stamp.apply_at, index + 1, 0)
+            } else {
+                (stamp.apply_at, index, position)
+            };
+            if !admission.has_room(e, &slot, &envelope) {
                 turn.refused.push((envelope.id, Refused::ScheduleFull));
                 continue;
             }
-            if let Err(full) = batch.push(envelope, stamp) {
-                turn.entries.push(batch.finish());
+            if next {
+                turn.entries
+                    .push(std::mem::replace(&mut batch, Batch::new(e, floor)).finish());
                 index += 1;
-                batch = Batch::new(e, floor);
-                let (envelope, stamp) = *full;
-                if batch.push(envelope, stamp).is_err() {
-                    unreachable!("one envelope fits an entry");
-                }
                 position = 0;
+            }
+            if batch.push(envelope, stamp).is_err() {
+                unreachable!("an envelope `receive` took fits an empty entry");
             }
             position += 1;
         }
@@ -156,20 +169,39 @@ impl Leader {
 
     /// Decides, at `now`, every entry an engine voter in contact reports
     /// unresolved that this leader has not decided yet: one
-    /// [`Body::Decide`] entry each, for the caller to append. `keys` names
-    /// the JSON Pointers a command sets. A restamp takes the earliest
-    /// apply point a decision can get.
+    /// [`Body::Decide`] entry each, for the caller to append. `log` holds
+    /// this leader's log in order, at least from the lowest index decided;
+    /// `keys` names the JSON Pointers a command sets.
+    ///
+    /// A command this leader has taken out applied here, and one some
+    /// voter applied stands; so does one applying at or after the point a
+    /// restamp would give it. Any other is decided only once every engine
+    /// voter in contact that processes has processed past its apply point,
+    /// so none can still apply it there, and an entry only once each of its
+    /// commands can be. A command later in this log counts against a
+    /// restamp whether or not it committed, or admission took it: that
+    /// voids more, never reverts a newer command. Nothing is decided before
+    /// an entry of this term committed, so a decision an earlier term
+    /// appended is applied to `commands` before this leader decides again.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide(
         &mut self,
         math: &impl IndexMath,
         contact: &mut Contact,
         commands: &Commands,
+        log: &[(u64, Entry)],
         keys: impl Fn(&Envelope) -> Vec<String>,
         term: u64,
         now: u64,
     ) -> Vec<Entry> {
         let unresolved = contact.unresolved_anywhere(now);
         self.decided.retain(|i| unresolved.contains(i));
+        if contact
+            .last_committed()
+            .is_none_or(|c| c.leader_id.term != term)
+        {
+            return Vec::new();
+        }
         let Some(e) = contact.estimate(now) else {
             return Vec::new();
         };
@@ -181,22 +213,28 @@ impl Leader {
             .stamp(math, floor, build, When::Immediate, true, term)
             .apply_at;
         let mut entries = Vec::new();
-        for &index in unresolved.difference(&self.decided) {
-            let pending: Vec<_> = commands.pending_of(index).collect();
-            let Some(last) = pending.iter().map(|(s, _)| s.2).max() else {
-                continue;
-            };
-            let mut verdicts = vec![Verdict::Stands; last as usize + 1];
-            for (slot, envelope) in pending {
+        'entries: for &index in unresolved.difference(&self.decided) {
+            let mut verdicts = Vec::new();
+            for (slot, envelope) in commands.pending_of(index) {
+                let position = slot.2 as usize;
+                if verdicts.len() <= position {
+                    verdicts.resize(position + 1, Verdict::Stands);
+                }
+                if contact.applied_by_some(index, slot.0, now) || slot.0 >= restamp_at {
+                    continue;
+                }
+                if !contact.processed_past(slot.0, now) {
+                    continue 'entries;
+                }
                 let own = keys(envelope);
-                let later: Vec<_> = commands.after(slot).map(|(_, e)| keys(e)).collect();
+                let later = reverted(log, index, slot.0, restamp_at, &keys);
                 let c = Unresolved {
                     late: envelope.late,
                     restamps: commands.restamps(slot),
-                    applied: contact.applied_by_some(index, slot.0, now),
+                    applied: false,
                     keys: &own,
                 };
-                verdicts[slot.2 as usize] = verdict(&c, later.iter().map(|k| &k[..]), restamp_at);
+                verdicts[position] = verdict(&c, later.iter().map(|k| &k[..]), restamp_at);
             }
             entries.push(Entry {
                 e_ns: e,
@@ -226,6 +264,55 @@ impl Leader {
     pub fn lead(&self) -> &Lead {
         &self.lead
     }
+}
+
+/// The keys of each command later in `log` than index `index` that applies
+/// after `a`, at or before `restamp_at`: a restamp of a command at `a` to
+/// `restamp_at` would revert it. A command a decision restamped counts at
+/// its new point and the decision's log position; one it voided does not.
+fn reverted(
+    log: &[(u64, Entry)],
+    index: u64,
+    a: u64,
+    restamp_at: u64,
+    keys: impl Fn(&Envelope) -> Vec<String>,
+) -> Vec<Vec<String>> {
+    // Each command by its log position and position in entry.
+    let mut placed: BTreeMap<(u64, u32), (u64, &Envelope)> = BTreeMap::new();
+    for (at, entry) in log {
+        match &entry.body {
+            Body::Commands(commands) => {
+                for (position, (envelope, stamp)) in commands.iter().enumerate() {
+                    placed.insert((*at, position as u32), (stamp.apply_at, envelope));
+                }
+            }
+            Body::Decide {
+                index: of,
+                verdicts,
+            } => {
+                for (position, v) in verdicts.iter().enumerate() {
+                    let from = (*of, position as u32);
+                    match v {
+                        Verdict::Stands => {}
+                        Verdict::Void(_) => {
+                            placed.remove(&from);
+                        }
+                        Verdict::Restamp { apply_ns, .. } => {
+                            if let Some((_, envelope)) = placed.remove(&from) {
+                                placed.insert((*at, position as u32), (*apply_ns, envelope));
+                            }
+                        }
+                    }
+                }
+            }
+            Body::EnableCommands(_) | Body::Baseline { .. } => {}
+        }
+    }
+    placed
+        .range((index + 1, 0)..)
+        .filter(|(_, (point, _))| a < *point && *point <= restamp_at)
+        .map(|(_, (_, envelope))| keys(envelope))
+        .collect()
 }
 
 #[cfg(test)]
@@ -293,7 +380,7 @@ mod tests {
         let mut l = leader();
         let mut c = contact();
         c.set_processed(None, None);
-        l.receive(envelope(1, None, NOW, 0));
+        l.receive(envelope(1, None, NOW, 0)).unwrap();
         let a = Admission::default();
         let all = cut();
         let turn = l.turn(&Harness, &mut c, &a, &[&all, &all], 1, 5, NOW);
@@ -311,12 +398,12 @@ mod tests {
         let mut l = leader();
         let mut c = contact();
         let a = Admission::default();
-        l.receive(envelope(1, None, NOW, 0));
+        l.receive(envelope(1, None, NOW, 0)).unwrap();
         let all = cut();
         let turn = l.turn(&Harness, &mut c, &a, &[&all, CUT], 1, 5, NOW);
         assert!(turn.entries.is_empty());
         assert_eq!(turn.refused, [(CommandId([1; 16]), Refused::NotEnabled)]);
-        l.receive(envelope(2, None, NOW, 0));
+        l.receive(envelope(2, None, NOW, 0)).unwrap();
         let turn = l.turn(&Harness, &mut c, &a, &[&all, &all], 1, 5, NOW);
         assert_eq!(turn.entries[0].body, Body::EnableCommands(cut()));
         let Body::Commands(commands) = &turn.entries[1].body else {
@@ -332,8 +419,9 @@ mod tests {
         let mut l = leader();
         let mut c = contact();
         let all = cut();
-        l.receive(envelope(1, Some("k"), NOW - RETENTION, 0));
-        l.receive(envelope(2, None, NOW - RETENTION, 0));
+        l.receive(envelope(1, Some("k"), NOW - RETENTION, 0))
+            .unwrap();
+        l.receive(envelope(2, None, NOW - RETENTION, 0)).unwrap();
         let turn = l.turn(&Harness, &mut c, &Admission::default(), &[&all], 1, 5, NOW);
         let refused = [(CommandId([1; 16]), Refused::IdempotencyExpired)];
         assert_eq!(turn.refused, refused);
@@ -341,9 +429,9 @@ mod tests {
     }
 
     // An entry this voter holds unresolved and nobody applied is decided
-    // once: its command is restamped with the extra lead, the decision
-    // moves it in the timeline, and its commit settles the entry in the
-    // contact core.
+    // once every engine processed past its apply point, not before: its
+    // command is restamped with the extra lead, the decision moves it in
+    // the timeline, and its commit settles the entry in the contact core.
     #[test]
     fn an_unresolved_entry_is_decided_once_and_settled_by_its_commit() {
         use openraft::{CommittedLeaderId, EntryPayload, LogId};
@@ -381,7 +469,12 @@ mod tests {
         }
         // Its commit is known only past its deadline.
         c.follow(Change::Committed(&raft(2, &command)), NOW + 20 * MS);
-        let decided = l.decide(&Harness, &mut c, &commands, |_| vec![], 1, NOW);
+        let log = [(1, enable.clone()), (2, command.clone())];
+        let mut decide =
+            |c: &mut Contact| l.decide(&Harness, c, &commands, &log, |_| vec![], 1, NOW);
+        assert!(decide(&mut c).is_empty(), "nobody processed past it yet");
+        c.set_processed(Some(NOW + 20 * MS), None);
+        let decided = decide(&mut c);
         let [decision] = &decided[..] else {
             panic!("{decided:?}");
         };
@@ -392,10 +485,7 @@ mod tests {
             panic!("{verdicts:?}");
         };
         assert!(apply_ns >= decision.floor_ns + crate::stamp::EXTRA_LEAD);
-        assert!(
-            l.decide(&Harness, &mut c, &commands, |_| vec![], 1, NOW)
-                .is_empty()
-        );
+        assert!(decide(&mut c).is_empty(), "decided once");
 
         commands
             .apply(id(3), Some(&decision.encode().unwrap()))
@@ -414,7 +504,7 @@ mod tests {
         let mut c = contact();
         let all = cut();
         for id in 0..3 {
-            l.receive(envelope(id, None, NOW, MAX_ENTRY / 3));
+            l.receive(envelope(id, None, NOW, MAX_ENTRY / 3)).unwrap();
         }
         let turn = l.turn(&Harness, &mut c, &Admission::default(), &[&all], 1, 5, NOW);
         let sizes: Vec<_> = turn.entries[1..]
@@ -425,5 +515,69 @@ mod tests {
             })
             .collect();
         assert_eq!(sizes, [2, 1]);
+    }
+
+    fn commands_entry(stamps: &[(u8, u64)]) -> Entry {
+        let mut batch = Batch::new(NOW, NOW);
+        for &(id, apply_at) in stamps {
+            let stamp = crate::entry::Stamp {
+                apply_at,
+                floor: NOW,
+                lead: 0,
+                late_by: 0,
+                term: 1,
+            };
+            batch.push(envelope(id, None, NOW, 0), stamp).unwrap();
+        }
+        batch.finish()
+    }
+
+    // A command later in the log counts against a restamp at its point
+    // there: one a decision restamped counts at its new point, one it
+    // voided does not, one applying at or before the late one's point, or
+    // after the restamp point, does not.
+    #[test]
+    fn a_restamp_reverts_the_commands_later_in_the_log_up_to_its_point() {
+        let a = NOW + 20 * MS;
+        let r = NOW + 100 * MS;
+        let log = [
+            (2, commands_entry(&[(1, a)])),
+            (
+                3,
+                commands_entry(&[(2, a), (3, a + MS), (4, r + MS), (5, a + MS)]),
+            ),
+            (
+                4,
+                Entry {
+                    e_ns: 0,
+                    floor_ns: 0,
+                    body: Body::Decide {
+                        index: 3,
+                        verdicts: vec![
+                            Verdict::Stands,
+                            Verdict::Restamp {
+                                apply_ns: r + MS,
+                                count: 1,
+                            },
+                            Verdict::Restamp {
+                                apply_ns: r,
+                                count: 1,
+                            },
+                            Verdict::Void(crate::entry::Void::Late),
+                        ],
+                    },
+                },
+            ),
+        ];
+        let ids = |e: &Envelope| vec![format!("/{}", e.id.0[0])];
+        let reverted = reverted(&log, 2, a, r, ids);
+        assert_eq!(reverted, [vec!["/4".to_string()]]);
+    }
+
+    #[test]
+    fn an_envelope_too_large_for_an_entry_is_refused_on_receipt() {
+        let mut l = leader();
+        let large = envelope(1, None, NOW, crate::entry::MAX_ENVELOPE);
+        assert_eq!(l.receive(large), Err(Refused::TooLarge));
     }
 }
