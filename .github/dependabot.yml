@@ -1,0 +1,19 @@
+# Dependabot opens security updates only; Renovate does version updates.
+# The prefixes make its pull request titles Conventional Commits, which
+# the conventional-title check requires.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: deps
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    commit-message:
+      prefix: chore

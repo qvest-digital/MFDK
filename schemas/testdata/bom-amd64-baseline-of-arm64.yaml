@@ -1,0 +1,8 @@
+# Refused: the amd64 baseline is an arm64 architecture.
+libmxl:
+  repository: https://example.com/mxl.git
+  tag: v1.1.0
+  commit: 8f3f1096e804bfb822eb959cdf2fc23199a7d15d
+baselines:
+  amd64: armv8.5-a
+  arm64: armv8.5-a

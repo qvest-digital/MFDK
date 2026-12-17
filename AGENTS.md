@@ -8,16 +8,19 @@ Rules for everyone who changes this repository, people and agents alike.
 Everything here is public: files, history, commit messages, pull request
 titles and bodies, issues and review comments. None of them names
 
-- a customer, a vendor or a commercial product;
+- a customer, or a vendor or commercial product other than the public
+  infrastructure named below;
 - a private repository, an internal tracker, or an issue or pull request
   that is not itself public;
 - a deployment, an environment, a cluster or a host;
 - a person, beyond git authorship;
 - a secret value, or an internal store that holds one.
 
-Open standards and open-source projects may be named. A finding from one
-deployment is written up as the general behaviour it shows and the
-conditions that produce it, not as the incident.
+Open standards, open-source projects and the public infrastructure the
+repository builds and publishes with, such as GitHub and the public package
+and image registries, may be named. A finding from one deployment is
+written up as the general behaviour it shows and the conditions that
+produce it, not as the incident.
 
 ## Worktrees
 
@@ -39,7 +42,8 @@ The main checkout is for reading only.
   abstraction with a single use, no configuration nobody asked for, no dead
   code, no duplicated logic, no comment that restates the code.
 - Every `unsafe` block carries a `// SAFETY:` comment saying why its
-  invariants hold.
+  invariants hold. Generated bindings are exempt: they are regenerated,
+  never edited.
 - CI runs the following on amd64 and arm64; run them before pushing:
 
   ```sh

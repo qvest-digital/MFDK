@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/qvest-digital/MFDK/schemas/bom.schema.json",
+  "title": "MFDK bill of materials",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["libmxl", "baselines"],
+  "properties": {
+    "libmxl": {
+      "description": "The libmxl revision the domain runtime is built from and mxl-sys binds.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag", "commit"],
+      "properties": {
+        "repository": {
+          "description": "The git repository to fetch libmxl from.",
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "tag": {
+          "description": "A release tag; libmxl must report this version.",
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "commit": {
+          "description": "The commit the tag resolves to, the source digest.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      }
+    },
+    "baselines": {
+      "description": "The CPU baseline per arch, libmxl's MXL_TARGET_ARCH.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["amd64", "arm64"],
+      "properties": {
+        "amd64": {
+          "description": "An x86-64 microarchitecture level.",
+          "type": "string",
+          "pattern": "^x86-64(-v[234])?$"
+        },
+        "arm64": {
+          "description": "An Armv8-A or Armv9-A architecture version.",
+          "type": "string",
+          "pattern": "^armv[89](\\.[1-9])?-a$"
+        }
+      }
+    }
+  }
+}
