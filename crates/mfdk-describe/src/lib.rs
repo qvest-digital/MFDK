@@ -15,6 +15,7 @@
 //! - [`key`]: the command digests, the compatibility key and the config
 //!   hash.
 //! - [`reduce`]: how a committed command changes a function's state.
+//! - [`tick`]: what `process` reads and returns for one tick.
 //!
 //! The crate links nothing native, so the declaration and its encodings are
 //! produced and checked on any build host.
@@ -27,4 +28,5 @@ pub mod family;
 pub mod jcs;
 pub mod key;
 pub mod reduce;
+pub mod tick;
 pub mod vocab;

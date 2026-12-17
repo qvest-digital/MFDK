@@ -73,6 +73,7 @@ macro_rules! fixture {
                 }
 
                 fn derive(_: &Self::State, _: &Self::Config) {}
+                fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome { mfdk::Outcome::Write }
             }
         }
         use $m::$ty;

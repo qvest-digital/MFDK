@@ -90,6 +90,9 @@ macro_rules! component {
                 Ok(())
             }
             fn derive(_: &Self::State, _: &Self::Config) {}
+            fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+                mfdk::Outcome::Write
+            }
             fn describe(d: &mut Describe) {
                 ($describe)(d)
             }
@@ -405,6 +408,9 @@ impl Component for Nameless {
         Ok(())
     }
     fn derive(_: &Self::State, _: &Self::Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
     fn describe(d: &mut Describe) {
         base(d);
     }
@@ -793,6 +799,9 @@ impl Component for EvenWidths {
         Ok(())
     }
     fn derive(_: &Self::State, _: &Self::Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
     fn describe(d: &mut Describe) {
         base(d);
     }
@@ -1083,6 +1092,9 @@ impl<const I: usize> Component for Profiled<I> {
         Ok(())
     }
     fn derive(_: &Self::State, _: &Self::Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
     fn describe(d: &mut Describe) {
         base(d);
         d.profile(PROFILES[I].0.clone());
@@ -1303,6 +1315,9 @@ impl<C: mfdk::Commands> Component for Commanded<C> {
         Ok(())
     }
     fn derive(_: &Self::State, _: &Self::Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
     fn describe(d: &mut Describe) {
         base(d);
     }
