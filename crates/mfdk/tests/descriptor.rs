@@ -504,10 +504,24 @@ fn a_lock_matches_only_its_descriptor() {
     let mut other = bytes.clone();
     other.push(b' ');
     assert!(check_lock(&lock, &other).is_err());
+    assert!(descriptor::lock(b"{").is_err());
+    assert!(check_lock(&lock, b"{").is_err());
     assert_eq!(
         descriptor::sha256(b""),
         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
+}
+
+#[test]
+fn the_lock_holds_each_command_digest_and_the_key_components() {
+    let d = descriptor::descriptor::<Plain>().unwrap();
+    let digest = &d["components"][0]["commands"]["nudge"]["digest"];
+    assert!(digest.as_str().unwrap().starts_with("sha256:"), "{digest}");
+    let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&d).unwrap();
+    let lock = descriptor::lock(&bytes).unwrap();
+    assert_eq!(lock["commands"], json!({"nudge": digest}));
+    assert_eq!(lock["key"]["computeVersion"], 1);
+    assert_eq!(lock["key"]["depths"], json!({"tick": 1}));
 }
 
 #[test]
@@ -721,7 +735,7 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
         let errors: Vec<_> = descriptors.iter_errors(&d).map(|e| e.to_string()).collect();
         assert!(errors.is_empty(), "{errors:#?}\n{d}");
         let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&d).unwrap();
-        assert!(locks.is_valid(&descriptor::lock(&bytes)));
+        assert!(locks.is_valid(&descriptor::lock(&bytes).unwrap()));
     }
     let full = descriptor::descriptor::<Full>().unwrap();
     let component = &full["components"][0];
@@ -806,6 +820,11 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
     }
     let lock = schema("mfdk-lock-v1.schema.json");
     assert!(!lock.is_valid(&json!({"format": "mfdk-lock/v1", "descriptor": "sha256:00"})));
+    let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&full).unwrap();
+    let mut valid = descriptor::lock(&bytes).unwrap();
+    assert!(lock.is_valid(&valid));
+    valid["commands"]["nudge"] = json!("sha256:00");
+    assert!(!lock.is_valid(&valid));
 }
 
 static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

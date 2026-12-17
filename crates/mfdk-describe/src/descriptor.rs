@@ -15,6 +15,7 @@ use crate::declare::{AsValue, Commands, Rational, State, Vocabulary};
 use crate::describe::Kind;
 use crate::describe::{self, Component, Describe, DescribeError, Rate, StateClass};
 use crate::jcs;
+use crate::key;
 use crate::vocab::{Docs, Refs, Type, VocabError};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -74,9 +75,12 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
                 "a command names at least one key it writes",
             ));
         }
-        let entry = command
+        let mut entry = command
             .entry(Docs::Include)
             .map_err(vocab(&format!("{at}/args")))?;
+        entry["digest"] = key::command_digest(&command)
+            .map_err(vocab(&format!("{at}/args")))?
+            .into();
         commands.insert(command.name, entry);
     }
 
@@ -393,9 +397,24 @@ pub fn sha256(bytes: &[u8]) -> String {
         })
 }
 
-/// The lock of the descriptor whose bytes are `descriptor`.
+/// The lock of the descriptor whose bytes are `descriptor`: their digest,
+/// each command's digest, and the key components the descriptor fixes.
 pub fn lock(descriptor: &[u8]) -> Value {
-    json!({"format": LOCK_FORMAT, "descriptor": sha256(descriptor)})
+    let parsed: Value = serde_json::from_slice(descriptor).unwrap_or(Value::Null);
+    let commands: Map<String, Value> = parsed["components"][0]["commands"]
+        .as_object()
+        .map(|c| {
+            c.iter()
+                .map(|(name, entry)| (name.clone(), entry["digest"].clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "format": LOCK_FORMAT,
+        "descriptor": sha256(descriptor),
+        "commands": commands,
+        "key": key::key_components(&parsed),
+    }))
 }
 
 /// A lock that is not the lock of the descriptor it ships with.
@@ -412,7 +431,8 @@ impl std::error::Error for LockMismatch {}
 
 /// Compares a lock's bytes with the lock of the descriptor's bytes.
 pub fn check_lock(lock_bytes: &[u8], descriptor: &[u8]) -> Result<(), LockMismatch> {
-    let expected = jcs::to_vec(&lock(descriptor)).expect("a lock holds no number");
+    let lock = lock(descriptor).map_err(|_| LockMismatch)?;
+    let expected = jcs::to_vec(&lock).expect("a lock holds no number");
     if lock_bytes == expected {
         Ok(())
     } else {
@@ -466,7 +486,8 @@ pub fn check<F: Component>(dir: &Path, bless: bool) -> Result<(), String> {
         ));
     }
     let bytes = jcs::to_vec(&first).map_err(|e| e.to_string())?;
-    let lock = jcs::to_vec(&lock(&bytes)).expect("a lock holds no number");
+    let lock = lock(&bytes).expect("the descriptor's own bytes");
+    let lock = jcs::to_vec(&lock).expect("a lock holds no number");
     let (descriptor_path, lock_path) = (dir.join(DESCRIPTOR_FILE), dir.join(LOCK_FILE));
     if bless {
         std::fs::write(&descriptor_path, &bytes).map_err(|e| e.to_string())?;
