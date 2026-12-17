@@ -27,8 +27,9 @@ use mxl_sys::{Libmxl, mxlRational};
 mod clock;
 #[cfg(any(test, feature = "harness"))]
 mod harness;
+pub mod window;
 
-pub use clock::{ClockStatus, TAI_UTC_OFFSET_S};
+pub use clock::{ClockStatus, Reading, Step, Steps, TAI_UTC_OFFSET_S};
 #[cfg(any(test, feature = "harness"))]
 pub use harness::Harness;
 
