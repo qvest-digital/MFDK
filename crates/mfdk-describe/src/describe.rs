@@ -1074,6 +1074,16 @@ impl Geometry {
                         "the geometry follows no declared video input",
                     ));
                 }
+                let capped = inputs.iter().any(|i| {
+                    i.name == *src && matches!(&i.caps, Some(Some(Caps { frame: Some(_), .. })))
+                });
+                if !capped {
+                    return Err(DescribeError::new(
+                        format!("{at}/follow"),
+                        "a followed input declares a static frame cap, which sizes the \
+                         output's ring",
+                    ));
+                }
                 json!({"follow": src})
             }
         };
@@ -1206,6 +1216,11 @@ impl OutputDecl {
         match (self.kind == Event::NAME, self.capacity) {
             (true, None) => return refuse("an event output needs a capacity"),
             (true, Some((0, _) | (_, 0))) => return refuse("a capacity of zero"),
+            (true, Some((events, bytes)))
+                if u64::from(events) * u64::from(bytes) > u64::from(DATA_GRAIN_BYTES) =>
+            {
+                return refuse("capacity x maxEventBytes exceeds a 4096-byte grain");
+            }
             (false, Some(_)) => return refuse("a capacity is an event output's"),
             _ => {}
         }
@@ -1784,6 +1799,18 @@ impl Describe {
                     return Err(DescribeError::new("/platforms/values", "no platform"));
                 }
                 once("/platforms/values", values.iter().map(|p| p.name()))?;
+                if values.len() == 2 {
+                    return Err(DescribeError::new(
+                        "/platforms/values",
+                        "both platforms are the default, not a narrowing",
+                    ));
+                }
+                if reason.trim().is_empty() {
+                    return Err(DescribeError::new(
+                        "/platforms/reason",
+                        "a narrowing needs a reason",
+                    ));
+                }
                 let mut values = values.clone();
                 values.sort();
                 let values: Vec<_> = values.into_iter().map(Platform::name).collect();
@@ -1799,6 +1826,12 @@ impl Describe {
                     return Err(DescribeError::new(at, "a second baseline for the platform"));
                 }
                 name(&format!("{at}/baseline"), baseline)?;
+                if reason.trim().is_empty() {
+                    return Err(DescribeError::new(
+                        format!("{at}/reason"),
+                        "a raised baseline needs a reason",
+                    ));
+                }
                 let entry = json!({"baseline": baseline, "reason": reason});
                 baselines.insert(platform.arch().to_owned(), entry);
             }
@@ -2249,10 +2282,17 @@ mod tests {
     fn outputs_render_their_defaults_and_refuse_keys_of_other_kinds() {
         let p = params();
         let mut sources = Describe::default();
-        sources.input(SRC).formats(["video/v210"]);
+        sources
+            .input(SRC)
+            .formats(["video/v210"])
+            .caps(Caps::video(["video/v210"]).frame(1920, 1080));
         sources
             .input(In::<Audio>::new("line"))
             .formats(["audio/float32"]);
+        sources
+            .input(In::<Video>::new("planned"))
+            .formats(["video/v210"])
+            .caps_from_plan();
         let inputs = sources.inputs;
         let mut d = Describe::default();
         let pgm = d.output(PGM).domain(V).format("video/v210");
@@ -2298,6 +2338,13 @@ mod tests {
             (entry["verify"].clone(), entry["identity"].clone()),
             (json!("full"), json!("L3"))
         );
+        let e = pgm
+            .clone()
+            .geometry(Geometry::follow(In::new("planned")))
+            .render("/o", &p, &inputs)
+            .unwrap_err();
+        assert_eq!(e.at, "/o/geometry/follow");
+        assert!(e.reason.contains("static frame cap"), "{e}");
         for (geometry, at) in [
             (Geometry::audio(Expr::lit(2)), "/o"),
             (Geometry::follow(In::new("missing")), "/o/geometry/follow"),
@@ -2357,6 +2404,13 @@ mod tests {
             (entry["capacity"].clone(), entry["maxEventBytes"].clone()),
             (json!(8), json!(64))
         );
+        tally.capacity(64, 64);
+        tally.render("/o", &p, &inputs).unwrap();
+        let e = tally
+            .capacity(64, 65)
+            .render("/o", &p, &inputs)
+            .unwrap_err();
+        assert!(e.reason.contains("4096-byte grain"), "{e}");
         for capacity in [(0, 64), (8, 0)] {
             tally.capacity(capacity.0, capacity.1);
             assert!(tally.render("/o", &p, &inputs).is_err(), "{capacity:?}");
@@ -2441,7 +2495,7 @@ mod tests {
             .log_event("jam", &["frames"])
             .targets(40, 200)
             .ui(UiBundle::Dir("/srv/ui".into()), Some("default-src 'self'"))
-            .platforms(&[Platform::LinuxArm64, Platform::LinuxAmd64], "both")
+            .platforms(&[Platform::LinuxArm64], "an arm64-only device stack")
             .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
             .extension(Extension::new("ext").content_affecting())
             .clock_guard_ms(2)
@@ -2491,7 +2545,7 @@ mod tests {
         );
         assert_eq!(
             keys["platforms"],
-            json!({"values": ["linux/amd64", "linux/arm64"], "reason": "both"})
+            json!({"values": ["linux/arm64"], "reason": "an arm64-only device stack"})
         );
         assert_eq!(
             keys["cpuBaseline"],
@@ -2522,7 +2576,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 24] = [
+        let cases: [(Declare, &str); 27] = [
             (
                 |d| {
                     d.roles(&[]);
@@ -2558,6 +2612,24 @@ mod tests {
                     d.cpu_baseline(Platform::LinuxArm64, "", "r");
                 },
                 "/cpuBaseline/arm64/baseline",
+            ),
+            (
+                |d| {
+                    d.cpu_baseline(Platform::LinuxArm64, "armv9-a", " ");
+                },
+                "/cpuBaseline/arm64/reason",
+            ),
+            (
+                |d| {
+                    d.platforms(&[Platform::LinuxAmd64], "");
+                },
+                "/platforms/reason",
+            ),
+            (
+                |d| {
+                    d.platforms(&[Platform::LinuxAmd64, Platform::LinuxArm64], "both");
+                },
+                "/platforms/values",
             ),
             (
                 |d| {

@@ -94,6 +94,13 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         let (block, largest) = domain.block.bounds(&params, &format!("{at}/block"))?;
         let entry = domain.render(rate, block)?;
         hard_rt |= entry["execution"] == "hard-rt";
+        if d.state_class == StateClass::Unbounded && entry["execution"] == "soft-rt-pull" {
+            return Err(DescribeError::new(
+                format!("{at}/execution"),
+                "an unbounded component has no pull domain: a pull loop holds its signal \
+                 state with no tick boundary to snapshot it at",
+            ));
+        }
         domains.insert(domain.name().to_owned(), entry);
         if d.state_class == StateClass::Unbounded && d.profile_decl().redundant() {
             let Some(Rate::Lit(rate)) = domain.rate else {
@@ -116,6 +123,13 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     for (i, output) in d.outputs.iter().enumerate() {
         let at = format!("/components/0/outputs/{i}");
         let entry = output.render(&at, &params, &d.inputs)?;
+        if entry["kind"] == "audio" && entry["identity"] != "L3" && d.profile_decl().redundant() {
+            return Err(DescribeError::new(
+                format!("{at}/identity"),
+                "an audio output of a profile offering lockstep or 2 + W is L3: its members \
+                 are merged page by page",
+            ));
+        }
         if !domains.contains_key(entry["domain"].as_str().expect("a name")) {
             return Err(DescribeError::new(
                 at,

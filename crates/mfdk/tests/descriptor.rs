@@ -317,6 +317,67 @@ impl Component for Nameless {
     }
 }
 
+component!(UnboundedPull, St, |d: &mut Describe| {
+    base(d);
+    d.state_class(StateClass::Unbounded);
+});
+component!(UnboundedPullBlock, St, |d: &mut Describe| {
+    base(d);
+    d.state_class(StateClass::Unbounded);
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(Expr::param(Config::BLOCK_SAMPLES))
+        .execution(Exec::SoftRtPull);
+});
+/// A redundant profile with an audio output at `identity`.
+fn mixing(d: &mut Describe, identity: Identity) {
+    base(d);
+    d.profile(LOCKSTEP);
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .identity(identity)
+        .geometry(Geometry::audio(Expr::lit(2)));
+}
+component!(RedundantAudioL2, St, |d: &mut Describe| mixing(
+    d,
+    Identity::L2
+));
+component!(RedundantAudioL3, St, |d: &mut Describe| mixing(
+    d,
+    Identity::L3
+));
+component!(SingletonAudioL2, St, |d: &mut Describe| {
+    base(d);
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .identity(Identity::L2)
+        .geometry(Geometry::audio(Expr::lit(2)));
+});
+
+#[test]
+fn an_unbounded_component_has_no_pull_domain() {
+    for e in [
+        descriptor::descriptor::<UnboundedPull>(),
+        descriptor::descriptor::<UnboundedPullBlock>(),
+    ] {
+        let e = e.unwrap_err();
+        assert_eq!(e.at, "/components/0/domains/tick/execution");
+        assert!(e.reason.contains("pull"), "{e}");
+    }
+    descriptor::descriptor::<Plain>().unwrap();
+}
+
+#[test]
+fn a_redundant_audio_output_is_l3() {
+    let e = descriptor::descriptor::<RedundantAudioL2>().unwrap_err();
+    assert_eq!(e.at, "/components/0/outputs/1/identity");
+    assert!(e.reason.contains("L3"), "{e}");
+    descriptor::descriptor::<RedundantAudioL3>().unwrap();
+    descriptor::descriptor::<SingletonAudioL2>().unwrap();
+}
+
 #[test]
 fn the_descriptor_refuses_what_no_booking_can_run() {
     for (e, at) in [
@@ -421,6 +482,7 @@ component!(Full, St, |d: &mut Describe| {
     base(d);
     d.domain(TICK)
         .rate(Rate::lit(50, 1))
+        .execution(Exec::HardRt)
         .params_pool_max_bytes(1 << 20);
     d.profile(
         Profile::per_booking(Mode::Lockstep)
@@ -449,6 +511,7 @@ component!(Full, St, |d: &mut Describe| {
     d.output(Out::<Audio>::new("mix"))
         .domain(TICK)
         .format("audio/float32")
+        .identity(Identity::L3)
         .geometry(Geometry::audio(Expr::param(Config::CHANNELS)))
         .fill_options(&[Fill::Silence, Fill::None], Fill::Silence);
     d.output(Out::<Event>::new("tally"))
