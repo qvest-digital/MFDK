@@ -57,6 +57,8 @@ pub struct Leader {
     /// Entries this leader decided that some voter still reports
     /// unresolved.
     decided: BTreeSet<u64>,
+    /// Units judged, while the baseline still reports them.
+    judged: BTreeSet<(u16, u64)>,
 }
 
 impl Leader {
@@ -67,6 +69,7 @@ impl Leader {
             term: 0,
             build: 0,
             decided: BTreeSet::new(),
+            judged: BTreeSet::new(),
         }
     }
 
@@ -250,6 +253,52 @@ impl Leader {
         entries
     }
 
+    /// Judges, at `now`, every unit the baseline `baseline` reports once
+    /// every engine producing reports it too
+    /// ([`Contact::unit_records`]), and returns a [`Body::UnitVerdict`]
+    /// for each that diverges a replica ([`crate::verify::verdict`]). The
+    /// second element names the units without a strict majority, which
+    /// are alarmed.
+    pub fn verify(
+        &mut self,
+        contact: &Contact,
+        baseline: crate::NodeId,
+        now: u64,
+    ) -> (Vec<Entry>, Vec<(u16, u64)>) {
+        let theirs: BTreeSet<(u16, u64)> = contact
+            .units_by(baseline, now)
+            .into_iter()
+            .map(|r| (r.output, r.unit))
+            .collect();
+        self.judged.retain(|u| theirs.contains(u));
+        let (mut entries, mut alarms) = (Vec::new(), Vec::new());
+        let pending: Vec<_> = theirs.difference(&self.judged).copied().collect();
+        for (output, unit) in pending {
+            let Some(records) = contact.unit_records(output, unit, now) else {
+                continue;
+            };
+            self.judged.insert((output, unit));
+            let Some(v) = crate::verify::verdict(&records, baseline) else {
+                continue;
+            };
+            if v.disagreement {
+                alarms.push((output, unit));
+            }
+            if !v.diverged.is_empty() {
+                entries.push(Entry {
+                    e_ns: contact.estimate(now).unwrap_or(0),
+                    floor_ns: contact.floor().unwrap_or(0),
+                    body: Body::UnitVerdict {
+                        output,
+                        unit,
+                        diverged: v.diverged,
+                    },
+                });
+            }
+        }
+        (entries, alarms)
+    }
+
     /// The caller appended `entry` at log index `index`: its commands'
     /// slack counts towards the lead from now on.
     pub fn written(&mut self, math: &impl IndexMath, index: u64, entry: &Entry, now: u64) {
@@ -305,7 +354,7 @@ fn reverted(
                     }
                 }
             }
-            Body::EnableCommands(_) | Body::Baseline { .. } => {}
+            Body::EnableCommands(_) | Body::Baseline { .. } | Body::UnitVerdict { .. } => {}
         }
     }
     placed
@@ -373,6 +422,63 @@ mod tests {
 
     fn cut() -> Vec<(String, CommandDigest)> {
         vec![("cut".into(), [1; 32])]
+    }
+
+    // Three engines report unit 40; 3's hash differs. The leader names it
+    // once every engine reported, and judges each unit once.
+    #[test]
+    fn a_unit_verdict_names_the_minority_once() {
+        use crate::report::{Config, UnitRecord};
+        let timing = contact().timing(0);
+        let mut config = Config::default();
+        config
+            .sets
+            .push(heapless::Vec::from_slice(&[1, 2, 3]).unwrap())
+            .unwrap();
+        let mut cs: Vec<Contact> = (1..=3)
+            .map(|me| {
+                let mut c = Contact::new(me, Role::Engine, timing);
+                c.set_config(config.clone(), &[]);
+                c
+            })
+            .collect();
+        let unit = |hash| UnitRecord {
+            output: 0,
+            unit: 40,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        };
+        let exchange = |cs: &mut Vec<Contact>, now| {
+            let mut sent = Vec::new();
+            for c in cs.iter_mut() {
+                c.period(now, |to, r| sent.push((to, r.clone())));
+            }
+            for (to, r) in sent {
+                cs[to as usize - 1].fold(&r, now, now);
+            }
+        };
+        cs[0].record_unit(unit(5));
+        cs[1].record_unit(unit(5));
+        exchange(&mut cs, NOW);
+        let mut l = leader();
+        assert_eq!(l.verify(&cs[0], 1, NOW), (vec![], vec![]), "3 to report");
+        cs[2].record_unit(unit(6));
+        exchange(&mut cs, NOW + MS);
+        let (entries, alarms) = l.verify(&cs[0], 1, NOW + MS);
+        let [entry] = &entries[..] else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(
+            entry.body,
+            Body::UnitVerdict {
+                output: 0,
+                unit: 40,
+                diverged: vec![3]
+            }
+        );
+        assert!(alarms.is_empty());
+        assert_eq!(l.verify(&cs[0], 1, NOW + MS), (vec![], vec![]));
     }
 
     #[test]

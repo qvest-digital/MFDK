@@ -28,6 +28,7 @@ pub mod stamp;
 pub mod state;
 pub mod store;
 pub mod timeline;
+pub mod verify;
 pub mod wire;
 pub mod withhold;
 

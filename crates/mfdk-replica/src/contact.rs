@@ -14,7 +14,8 @@ use openraft::{EntryPayload, LogId};
 
 use crate::NodeId;
 use crate::report::{
-    Config, Echo, Heard, Ids, Kind, Listed, Own, RUNS, Report, Role, Run, SLACK, Slack,
+    Config, Echo, Heard, Ids, Kind, Listed, Own, RUNS, Report, Role, Run, SLACK, Slack, UNITS,
+    UnitRecord,
 };
 use crate::store::Change;
 
@@ -212,6 +213,10 @@ pub struct Contact {
     baselines: Fixed<(u64, Ids, bool), 4>,
     /// Slack records the other voters reported, for the leader's lead.
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
+    /// This voter's newest unit hashes, oldest first.
+    units: Fixed<UnitRecord, UNITS>,
+    /// The end of the latest tick this voter withheld.
+    withheld_end: Option<u64>,
     out: Box<Report>,
 }
 
@@ -253,6 +258,8 @@ impl Contact {
             diverged: false,
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
+            units: Fixed::new(),
+            withheld_end: None,
             out: Box::default(),
         }
     }
@@ -369,6 +376,94 @@ impl Contact {
     /// at `now`, started.
     pub fn record_jitter(&mut self, ns: u64, now: u64) {
         self.jitter.record(ns, now);
+    }
+
+    /// Records this voter's hash of a unit for its reports, dropping the
+    /// oldest once [`UNITS`] are held.
+    pub fn record_unit(&mut self, record: UnitRecord) {
+        if self.units.is_full() {
+            self.units.remove(0);
+        }
+        let _ = self.units.push(record);
+    }
+
+    /// The record of unit `unit` of `output` from each engine counted at
+    /// `now` that has not withdrawn, by voter; `None` while one of them
+    /// has not reported it. A withdrawn engine produces nothing, so its
+    /// hash takes no part in a verdict, and one diverged is not named
+    /// again.
+    pub fn unit_records(
+        &self,
+        output: u16,
+        unit: u64,
+        now: u64,
+    ) -> Option<std::vec::Vec<(NodeId, UnitRecord)>> {
+        let of = |r: &&UnitRecord| r.output == output && r.unit == unit;
+        let own = (self.own.role == Role::Engine).then_some((self.me, &self.own, &self.units[..]));
+        let peers = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now))
+            .filter_map(|p| Some((p.id, p.last.as_ref()?)))
+            .filter(|(_, r)| r.own.role == Role::Engine)
+            .map(|(id, r)| (id, &r.own, &r.units[..]));
+        own.into_iter()
+            .chain(peers)
+            .filter(|(_, own, _)| own.withdrawn.is_none())
+            .map(|(id, _, units)| Some((id, *units.iter().find(of)?)))
+            .collect()
+    }
+
+    /// The unit records `voter` holds: this voter's own, or those of its
+    /// newest report while it is not held silent.
+    pub fn units_by(&self, voter: NodeId, now: u64) -> std::vec::Vec<UnitRecord> {
+        if voter == self.me {
+            return self.units.to_vec();
+        }
+        self.peer(voter)
+            .filter(|p| !self.silent(p.id, now))
+            .and_then(|p| p.last.as_ref())
+            .map(|r| r.units.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The records of `unit` of `output` held by the peers whose status
+    /// shows they committed that tick: what a withdrawn voter compares its
+    /// own record with to resume.
+    pub fn committed_units(&self, output: u16, unit: u64) -> std::vec::Vec<UnitRecord> {
+        let tick = Tick {
+            output,
+            index: unit,
+            start: 0,
+            end: 0,
+            due: 0,
+        };
+        self.peers
+            .iter()
+            .filter_map(|p| p.last.as_ref())
+            .filter(|r| status_of(r, &tick).is_some_and(|s| s.kind == Kind::Committed))
+            .flat_map(|r| r.units.iter())
+            .filter(|u| u.output == output && u.unit == unit)
+            .copied()
+            .collect()
+    }
+
+    /// What this withdrawn voter does on the unit `tick` completes, which
+    /// started at `unit_start`: [`crate::verify::resume`] on its own
+    /// record and the records of the peers that committed the tick. A unit
+    /// that started before the end of this voter's last withheld tick
+    /// waits.
+    pub fn unit_resume(&self, tick: &Tick, unit_start: u64) -> crate::verify::Resume {
+        let own = self
+            .units
+            .iter()
+            .find(|u| u.output == tick.output && u.unit == tick.index);
+        match own {
+            Some(own) if self.withheld_end.is_none_or(|e| unit_start >= e) => {
+                crate::verify::resume(own, &self.committed_units(tick.output, tick.index))
+            }
+            _ => crate::verify::Resume::Wait,
+        }
     }
 
     /// The kernel's TAI offset on this voter's node, in whole seconds. A
@@ -605,10 +700,16 @@ impl Contact {
             }
             Change::Committed(entry) => {
                 let decoded = self.decode(entry);
-                if let Some(crate::entry::Body::Decide { index, .. }) =
-                    decoded.as_ref().map(|e| &e.body)
-                {
-                    self.known.retain(|k| k.log_id.index != *index);
+                match decoded.as_ref().map(|e| &e.body) {
+                    Some(crate::entry::Body::Decide { index, .. }) => {
+                        self.known.retain(|k| k.log_id.index != *index);
+                    }
+                    Some(crate::entry::Body::UnitVerdict { diverged, .. })
+                        if diverged.contains(&self.me) =>
+                    {
+                        self.diverge();
+                    }
+                    _ => {}
                 }
                 let apply = decoded.as_ref().and_then(|e| e.body.apply_min());
                 match apply {
@@ -922,6 +1023,9 @@ impl Contact {
             silence,
             until,
         };
+        if kind == Kind::Withheld {
+            self.withheld_end = self.withheld_end.max(Some(tick.end));
+        }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
         match self.ticks.iter_mut().find(same) {
             Some(s) => *s = status,
@@ -935,8 +1039,7 @@ impl Contact {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal, at a unit boundary the caller chose; a diverged
-    /// voter stays withdrawn.
+    /// Ends a withdrawal; a diverged voter stays withdrawn.
     pub fn resume(&mut self) {
         if !self.diverged {
             self.own.withdrawn = None;
@@ -1228,6 +1331,7 @@ impl Contact {
         }
         self.ticks.retain(|s| s.until >= now);
         runs(&mut self.ticks, &mut out.status);
+        out.units.clone_from(&self.units);
         out.silent.clear();
         out.heard.clear();
         for p in &self.peers {
@@ -2025,6 +2129,68 @@ mod tests {
         cs[1].set_processed(Some(104 * MS), None);
         skewed(&mut cs, &[0, 0, 0], START, START + 5 * PERIOD, 100_000);
         assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+    }
+
+    fn unit(unit: u64, hash: u64) -> UnitRecord {
+        UnitRecord {
+            output: 0,
+            unit,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        }
+    }
+
+    // A unit is judged only once every engine producing reported it; one
+    // that withdrew is left out, so a diverged replica is not named again.
+    #[test]
+    fn a_unit_waits_for_every_engine_producing() {
+        let mut cs = mesh(3);
+        cs[0].record_unit(unit(40, 5));
+        cs[1].record_unit(unit(40, 5));
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].unit_records(0, 40, 0), None);
+        cs[2].withdraw(0);
+        round(&mut cs, PERIOD, &[]);
+        let records = cs[0].unit_records(0, 40, PERIOD).unwrap();
+        assert_eq!(records, [(1, unit(40, 5)), (2, unit(40, 5))]);
+        cs[2].record_unit(unit(40, 5));
+        round(&mut cs, 2 * PERIOD, &[]);
+        assert_eq!(cs[0].committed_units(0, 40), []);
+    }
+
+    #[test]
+    fn the_oldest_unit_record_leaves_first() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        for u in 0..=UNITS as u64 {
+            c.record_unit(unit(u, u));
+        }
+        assert_eq!(c.units_by(1, 0).len(), UNITS);
+        assert_eq!(c.units_by(1, 0)[0].unit, 1);
+    }
+
+    #[test]
+    fn a_committed_unit_verdict_naming_this_voter_diverges_it() {
+        let verdict = |diverged: std::vec::Vec<NodeId>| {
+            let entry = crate::entry::Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: crate::entry::Body::UnitVerdict {
+                    output: 0,
+                    unit: 40,
+                    diverged,
+                },
+            };
+            openraft::Entry {
+                log_id: id(1, 5),
+                payload: EntryPayload::Normal(entry.encode().unwrap()),
+            }
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Committed(&verdict(vec![2])), MS);
+        assert!(!c.diverged());
+        c.follow(Change::Committed(&verdict(vec![1, 3])), MS);
+        assert!(c.diverged() && c.withdrawn() == Some(0));
     }
 
     /// `rtt` round trips from 1 to a peer of `role`, and as many periods of

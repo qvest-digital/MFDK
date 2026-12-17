@@ -259,6 +259,14 @@ pub enum Body {
     Decide { index: u64, verdicts: Vec<Verdict> },
     /// The engine replicas' rank order from `apply_ns` on, best first.
     Baseline { order: Vec<NodeId>, apply_ns: u64 },
+    /// The leader's verdict on unit `unit` of output `output`: the
+    /// replicas named computed other content, and withhold until a
+    /// resync.
+    UnitVerdict {
+        output: u16,
+        unit: u64,
+        diverged: Vec<NodeId>,
+    },
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -296,6 +304,7 @@ impl Body {
                 })
                 .min(),
             Body::Baseline { apply_ns, .. } => Some(*apply_ns),
+            Body::UnitVerdict { .. } => None,
         }
     }
 }

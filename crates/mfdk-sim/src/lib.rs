@@ -555,6 +555,7 @@ impl Sim<'_> {
                 } else {
                     !voter.starting
                 },
+                unit_start: None,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
                 return;
