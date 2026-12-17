@@ -419,7 +419,15 @@ impl Contact {
         peer.last = Some(report.clone());
 
         self.floor = self.floor.max(report.floor);
+        let own = self.committed.map(|c| c.index);
         for l in &report.listed {
+            // At or below this voter's commit index its log settled what
+            // the index holds: an entry it does not know there was
+            // overwritten, or applied and forgotten.
+            let known = self.known.iter().any(|k| k.log_id == l.log_id);
+            if !known && own.is_some_and(|c| l.log_id.index <= c) {
+                continue;
+            }
             let i = self.learn(l.log_id, l.apply_ns, now);
             if report.committed.is_some_and(|c| c.index >= l.log_id.index) {
                 self.committed_at(i);
@@ -986,6 +994,21 @@ mod tests {
         cs[0].note_commit(id(2, 6));
         rounds(&mut cs, 12 * MS, 20 * MS, &[]);
         assert_eq!(held(&cs[1], x), Some(Held::Awaited), "not committed");
+        // 2 still lists x under its stale view of 1's commit index; 1
+        // does not learn it again.
+        assert_eq!(held(&cs[0], x), None);
+    }
+
+    #[test]
+    fn an_entry_applied_and_forgotten_is_not_learned_again() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.committed(id(1, 5), A, None, 10 * MS);
+        c.forget_through(A);
+        c.fold(&report(2, 1, &[(id(1, 5), A)], None), 11 * MS, 11 * MS);
+        assert_eq!(held(&c, id(1, 5)), None);
+        // Above the commit index a listed entry is learned.
+        c.fold(&report(2, 2, &[(id(1, 6), A)], None), 12 * MS, 12 * MS);
+        assert_eq!(held(&c, id(1, 6)), Some(Held::Awaited));
     }
 
     #[test]
