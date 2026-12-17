@@ -1,9 +1,10 @@
 //! The hard-rt host: one thread runs a lane's ticks, from `process` to
 //! the commit, and never blocks but in its sleep until the next instant.
 //!
-//! The thread takes its SCHED_FIFO priority with [`crate::host::run_fifo`]
-//! before it calls [`run`]. Everything the loop touches was allocated when
-//! the lane was built.
+//! The thread takes its scheduling class and the denormal mode with
+//! [`crate::setup::thread`] before it calls [`run`]. A replica's tick
+//! computed without the mode is withheld. Everything the loop touches was
+//! allocated when the lane was built.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,7 @@ use mfdk_describe::tick::{Outcome, Tick};
 use mfdk_time::IndexMath;
 
 use crate::clock::Clock;
+use crate::fpenv;
 use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs, TickOutputs};
 use crate::schedule::{Next, Profile};
 
@@ -145,19 +147,22 @@ fn compute<P, M: IndexMath>(
         place,
     };
     let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
+    let mode = fpenv::is_set();
     let outcome = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)))
         .map_err(|_| Stop::Fault { tick })?;
+    let mode = mode && fpenv::is_set();
     lane.next = tick + 1;
     if unprepared {
         lane.unprepared = None;
         return Ok(true);
     }
     let digest = lane.digest();
+    let replicated = lane.schedule.profile() == Profile::Replicated;
     lane.pending.push_back(Pending {
         tick,
         times,
         outcome,
-        withheld: None,
+        withheld: (replicated && !mode).then_some(Reason::Fpenv),
         digest,
         done: clock.now(),
     });

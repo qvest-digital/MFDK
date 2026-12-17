@@ -61,6 +61,9 @@ pub enum Reason {
     Fence,
     /// `process` panicked.
     Fault,
+    /// A replica's thread ran `process` without the denormal mode, or
+    /// `process` left it changed.
+    Fpenv,
 }
 
 /// What became of a tick.

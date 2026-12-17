@@ -318,6 +318,8 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
         stop.store(now >= end, Ordering::Release);
     });
     let mut computed = Vec::with_capacity(128);
+    // A replica's tick thread computes under the denormal mode.
+    assert!(mfdk_rt::fpenv::set());
     let stopped = hard::run(
         &mut lane,
         |t, _| {
@@ -347,6 +349,162 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
             Fate::Committed
         };
         assert_eq!(fate, want, "tick {tick}");
+    }
+}
+
+// A replica's tick computed with the denormal mode unset, or left unset
+// by process, is withheld as Fpenv; once the mode holds before and after
+// process the ticks commit again. A singleton has nothing to differ from
+// and commits through.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replica_withholds_a_tick_computed_without_the_denormal_mode() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    for profile in [Profile::Replicated, Profile::Singleton] {
+        let name = match profile {
+            Profile::Replicated => "fpenv-replicated",
+            Profile::Singleton => "fpenv-singleton",
+        };
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule = Schedule::new(math, rate(), 1, 1, false, profile, timing()).unwrap();
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+        let fence =
+            (profile == Profile::Replicated).then(|| Box::new(After(0)) as Box<dyn Fence + Send>);
+        let (mut lane, mut reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![],
+            vec![output(Fill::None)],
+            fence,
+        )
+        .unwrap();
+        let end = schedule.times(first + 12).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let fates = thread::scope(|s| {
+            s.spawn(|| {
+                assert!(mfdk_rt::fpenv::set());
+                let stopped = hard::run(
+                    &mut lane,
+                    |t, p| {
+                        // Unset by process at first + 4: that tick and the next,
+                        // which starts without it, are computed without the mode.
+                        if t.index() == first + 4 {
+                            mfdk_rt::fpenv::clear();
+                        } else if t.index() == first + 5 {
+                            mfdk_rt::fpenv::set();
+                        }
+                        copy(t, p)
+                    },
+                    &clock,
+                    &stop,
+                );
+                assert_eq!(stopped, Stop::Stopped);
+                fates(&mut reports)
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(fates.len() >= 8, "{fates:?}");
+        for &(tick, fate) in &fates {
+            let off = tick == first + 4 || tick == first + 5;
+            let want = match profile {
+                Profile::Replicated if off => Fate::Withheld(Reason::Fpenv),
+                _ => Fate::Committed,
+            };
+            assert_eq!(fate, want, "{name} tick {tick}");
+        }
+    }
+}
+
+// The pull host withholds a replica's tick computed without the denormal
+// mode, or left without it by process, as the hard-rt host does; a
+// singleton commits through.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_replica_withholds_a_tick_computed_without_the_denormal_mode() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    for profile in [Profile::Replicated, Profile::Singleton] {
+        let name = match profile {
+            Profile::Replicated => "pull-fpenv-replicated",
+            Profile::Singleton => "pull-fpenv-singleton",
+        };
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule = Schedule::new(math, rate(), 1, 1, false, profile, timing()).unwrap();
+        let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+        let fence =
+            (profile == Profile::Replicated).then(|| Box::new(After(0)) as Box<dyn Fence + Send>);
+        let (mut lane, _reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![],
+            vec![output(Fill::None)],
+            fence,
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let fates = thread::scope(|s| {
+            s.spawn(|| {
+                assert!(mfdk_rt::fpenv::set());
+                pull::run(
+                    &mut lane,
+                    &math,
+                    &stop,
+                    || {},
+                    |puller| {
+                        let mut fates = Vec::with_capacity(8);
+                        for n in 0..8 {
+                            let mut tick = puller.next_tick().unwrap();
+                            tick.run(|t, p| {
+                                // Unset by process at the fourth tick: that
+                                // tick and the next, which starts without
+                                // it, are computed without the mode.
+                                if n == 3 {
+                                    mfdk_rt::fpenv::clear();
+                                } else if n == 4 {
+                                    mfdk_rt::fpenv::set();
+                                }
+                                copy(t, p)
+                            })
+                            .unwrap();
+                            fates.push(tick.commit());
+                        }
+                        fates
+                    },
+                )
+                .unwrap()
+            })
+            .join()
+            .unwrap()
+        });
+        for (n, &fate) in fates.iter().enumerate() {
+            let fpenv = matches!(
+                fate,
+                Fate::Withheld(Reason::Fpenv) | Fate::Filled(Reason::Fpenv)
+            );
+            let off = n == 3 || n == 4;
+            assert_eq!(
+                fpenv,
+                off && profile == Profile::Replicated,
+                "{name} tick {n}: {fate:?}"
+            );
+            if fpenv {
+                assert_eq!(fate, Fate::Withheld(Reason::Fpenv));
+            }
+        }
     }
 }
 

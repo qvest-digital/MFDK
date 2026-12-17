@@ -34,6 +34,7 @@ use mfdk_describe::tick::{Outcome, Tick};
 use mfdk_time::IndexMath;
 
 use crate::clock::Clock;
+use crate::fpenv;
 use crate::lane::{
     Error, Fate, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs,
     TickOutputs,
@@ -262,7 +263,11 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             place,
         };
         let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
+        let mode = fpenv::is_set();
         let result = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)));
+        if !(mode && fpenv::is_set()) && lane.schedule.profile() == Profile::Replicated {
+            withheld = withheld.or(Some(Reason::Fpenv));
+        }
         let mut pending = Pending {
             tick,
             times,
