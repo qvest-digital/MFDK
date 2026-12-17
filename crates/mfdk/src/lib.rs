@@ -18,6 +18,7 @@ pub use mfdk_describe::describe::{
 pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Reject, apply};
 pub use mfdk_describe::tick::{Inputs, Ins, Outcome, Outputs, Outs, Read, Tick};
 pub use mfdk_macros::{Commands, Parameters, State, function};
+pub use mfdk_rt::host::Signal;
 
 #[doc(hidden)]
 pub mod __private {

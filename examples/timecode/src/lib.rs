@@ -71,6 +71,7 @@ pub struct Params {
 }
 
 #[mfdk::function(name = "tcgen", compute_version = 1)]
+#[derive(Default)]
 pub struct TcGen;
 
 impl Component for TcGen {
@@ -267,7 +268,8 @@ mod tests {
     fn tick(p: &super::Params, index: u64, time: u64) -> (u32, u32) {
         let mut grain = Grain([0; 4096]);
         let mut t = mfdk::Tick::new(index..index + 1, time, &NoInputs, &mut grain);
-        assert_eq!(TcGen.mfdk_process(&mut t, p), mfdk::Outcome::Write);
+        let mut signal = mfdk::Signal::<TcGen>::default();
+        assert_eq!(signal.process(&mut t, p), mfdk::Outcome::Write);
         let word = |i: usize| u32::from_le_bytes(grain.0[i..i + 4].try_into().unwrap());
         (word(0), word(4))
     }

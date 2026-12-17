@@ -1,0 +1,23 @@
+[package]
+name = "mfdk-rt"
+description = "The tick scheduler, the hard-rt and pull hosts, and the control-to-RT rings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# SCHED_FIFO for the tick threads.
+libc = "0.2.191"
+mfdk-describe = { path = "../mfdk-describe" }
+mfdk-time = { path = "../mfdk-time" }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[dev-dependencies]
+mfdk-time = { path = "../mfdk-time", features = ["harness"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

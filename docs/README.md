@@ -32,3 +32,6 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Commit and withhold](concepts/commit-and-withhold.md): one tick's
   commit, hold or withhold, the evidence for a commit through, the
   rank order, the leader's turn and decisions, and the answers.
+- [Scheduler](concepts/scheduler.md): a tick's instants, write lateness,
+  the params feed, the writer token, the rings and the tick threads'
+  priorities.
