@@ -77,15 +77,20 @@ The `domain-runtime` job runs on amd64 and arm64:
 1. tests `key.sh`;
 2. builds the `runtime` target and prints the key;
 3. builds the `bindings` target and fails if `bindings.rs` differs;
-4. runs `mxl-sys`'s tests in a Debian trixie container, the distribution
-   libmxl was built on, with `MFDK_DOMAIN_RUNTIME` naming the runtime. The
-   ignored test loads libmxl, checks that it reports the BOM's tag and
-   commit, and creates and destroys an instance.
+4. sets the runner kernel's TAI offset to 37 ([Time](time.md));
+5. runs the tests of `mxl-sys` and `mfdk-time` in a Debian trixie
+   container, the distribution libmxl was built on, with
+   `MFDK_DOMAIN_RUNTIME` naming the runtime. `mxl-sys`'s ignored test
+   loads libmxl, checks that it reports the BOM's tag and commit, and
+   creates and destroys an instance.
 
 ## Moving the pin
 
 1. Set `libmxl.tag` and `libmxl.commit` in `bom/bom.yaml`.
 2. Run `domain-runtime/build.sh bindings <dir>` and copy
    `<dir>/bindings.rs` to `crates/mxl-sys/src/`.
-3. Push; CI builds the runtime on both arches and runs the load test
+3. Run `domain-runtime/build.sh runtime <dir>` and regenerate
+   `crates/mfdk-time/tests/libmxl-table.txt` against `<dir>/opt/mxl`, as
+   [Time](time.md#the-harness-copy) describes.
+4. Push; CI builds the runtime on both arches and runs the load test
    against it.

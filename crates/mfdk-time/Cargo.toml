@@ -1,0 +1,20 @@
+[package]
+name = "mfdk-time"
+description = "Index and time math on the MXL timeline, and the TAI clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The offline copy of libmxl's conversions, for the test harness only.
+harness = []
+
+[dependencies]
+libc = "0.2.191"
+mxl-sys = { path = "../mxl-sys" }
+
+[dev-dependencies]
+# Turns on the harness feature for this crate's own integration tests.
+mfdk-time = { path = ".", features = ["harness"] }

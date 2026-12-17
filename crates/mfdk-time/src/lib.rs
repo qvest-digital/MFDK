@@ -1,0 +1,216 @@
+//! Index and time math on the MXL timeline, and the TAI clock.
+//!
+//! An index at a [`Rate`] counts periods of that rate from the SMPTE ST
+//! 2059 epoch; a time is TAI nanoseconds since that epoch. libmxl's two
+//! conversions between them are the only index math: [`IndexMath`]
+//! composes every other operation from them, and [`Mxl`] calls libmxl
+//! for them. The `harness` feature adds a copy of the two conversions for
+//! the offline test harness, which runs without libmxl.
+//!
+//! ```no_run
+//! use mfdk_time::{IndexMath, Mxl, Rate};
+//! use mxl_sys::Libmxl;
+//!
+//! // SAFETY: the path names libmxl, whose initialisers need nothing from
+//! // the caller.
+//! let libmxl = unsafe { Libmxl::new("/opt/mxl/lib/libmxl.so.1") }?;
+//! let mxl = Mxl::new(&libmxl);
+//! let rate = Rate::new(50, 1).unwrap();
+//! let next = mxl.first_index_from(rate, mxl.now());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+use std::ops::Range;
+
+use mxl_sys::{Libmxl, mxlRational};
+
+mod clock;
+#[cfg(any(test, feature = "harness"))]
+mod harness;
+
+pub use clock::{ClockStatus, TAI_UTC_OFFSET_S};
+#[cfg(any(test, feature = "harness"))]
+pub use harness::Harness;
+
+/// A rate of indices per second, as a fraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rate {
+    numerator: i64,
+    denominator: i64,
+}
+
+impl Rate {
+    /// The rate `numerator / denominator`, or `None` unless both are
+    /// positive and the period is at least one nanosecond. libmxl defines
+    /// both conversions for every such rate.
+    pub const fn new(numerator: i64, denominator: i64) -> Option<Rate> {
+        if numerator > 0
+            && denominator > 0
+            && numerator as i128 <= denominator as i128 * 1_000_000_000
+        {
+            Some(Rate {
+                numerator,
+                denominator,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn to_mxl(self) -> mxlRational {
+        mxlRational {
+            numerator: self.numerator,
+            denominator: self.denominator,
+        }
+    }
+}
+
+/// Index math: libmxl's two conversions, and the operations composed from
+/// them. An implementation provides the two conversions only.
+///
+/// libmxl computes times as `i64`: times, and the times of indices, are
+/// at most `i64::MAX` nanoseconds.
+pub trait IndexMath {
+    /// The time of `index`, rounded to the nearest nanosecond:
+    /// `mxlIndexToTimestamp`.
+    fn time_of(&self, rate: Rate, index: u64) -> u64;
+
+    /// The index nearest `time`: `mxlTimestampToIndex`. An index is
+    /// returned from half a period before its own time on.
+    fn index_at(&self, rate: Rate, time: u64) -> u64;
+
+    /// The first index whose time is at or after `time`.
+    fn first_index_from(&self, rate: Rate, time: u64) -> u64 {
+        let index = self.index_at(rate, time);
+        if self.time_of(rate, index) < time {
+            index + 1
+        } else {
+            index
+        }
+    }
+
+    /// The indices at rate `to` that start within the time of `indices`
+    /// at rate `from`: at or after the time of its first index and before
+    /// the time of its end.
+    fn range_of(&self, from: Rate, indices: Range<u64>, to: Rate) -> Range<u64> {
+        let start = self.first_index_from(to, self.time_of(from, indices.start));
+        let end = self.first_index_from(to, self.time_of(from, indices.end));
+        start..end
+    }
+}
+
+/// libmxl's index math and clock.
+pub struct Mxl<'a> {
+    libmxl: &'a Libmxl,
+}
+
+impl<'a> Mxl<'a> {
+    pub fn new(libmxl: &'a Libmxl) -> Self {
+        Mxl { libmxl }
+    }
+
+    /// The time now, from libmxl's clock: `mxlGetTime`, which reads the
+    /// kernel's `CLOCK_TAI`. [`ClockStatus`] checks that it does.
+    pub fn now(&self) -> u64 {
+        // SAFETY: mxlGetTime takes no arguments and only reads a clock.
+        unsafe { self.libmxl.mxlGetTime() }
+    }
+}
+
+impl IndexMath for Mxl<'_> {
+    fn time_of(&self, rate: Rate, index: u64) -> u64 {
+        let rate = rate.to_mxl();
+        // SAFETY: `rate` is a valid mxlRational that outlives the call,
+        // which only reads it.
+        unsafe { self.libmxl.mxlIndexToTimestamp(&rate, index) }
+    }
+
+    fn index_at(&self, rate: Rate, time: u64) -> u64 {
+        let rate = rate.to_mxl();
+        // SAFETY: as in time_of.
+        unsafe { self.libmxl.mxlTimestampToIndex(&rate, time) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Harness, IndexMath, Rate};
+
+    /// Rows of `tests/libmxl-table.txt`, generated from libmxl by
+    /// `tests/libmxl.rs`.
+    const TABLE: &str = include_str!("../tests/libmxl-table.txt");
+
+    fn rate(text: &str) -> Rate {
+        let (numerator, denominator) = text.split_once('/').unwrap();
+        Rate::new(numerator.parse().unwrap(), denominator.parse().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_harness_math_equals_the_table_generated_from_libmxl() {
+        let mut rows = std::collections::HashMap::new();
+        for line in TABLE.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let n = |i: usize| f[i].parse::<u64>().unwrap();
+            match f[0] {
+                "time_of" => assert_eq!(Harness.time_of(rate(f[1]), n(2)), n(3), "{line}"),
+                "index_at" => assert_eq!(Harness.index_at(rate(f[1]), n(2)), n(3), "{line}"),
+                "first_index_from" => {
+                    assert_eq!(Harness.first_index_from(rate(f[1]), n(2)), n(3), "{line}")
+                }
+                "range_of" => assert_eq!(
+                    Harness.range_of(rate(f[1]), n(2)..n(3), rate(f[4])),
+                    n(5)..n(6),
+                    "{line}"
+                ),
+                other => panic!("unknown operation {other} in {line}"),
+            }
+            *rows.entry(f[0]).or_insert(0) += 1;
+        }
+        for operation in ["time_of", "index_at", "first_index_from", "range_of"] {
+            assert!(rows.get(operation) >= Some(&30), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_rate_is_positive_with_a_period_of_at_least_one_nanosecond() {
+        assert!(Rate::new(50, 1).is_some());
+        assert!(Rate::new(1_000_000_000, 1).is_some());
+        assert!(Rate::new(1_000_000_001, 1).is_none());
+        assert!(Rate::new(0, 1).is_none());
+        assert!(Rate::new(25, 0).is_none());
+        assert!(Rate::new(-25, -1).is_none());
+    }
+
+    // 48 kHz audio at 59.94p video: 800.8 samples a frame, so ranges of
+    // five consecutive frames hold 801, 801, 801, 801 and 800 samples in
+    // some order, and they tile the sample timeline without a gap.
+    #[test]
+    fn ranges_at_another_rate_tile_and_follow_the_ratio() {
+        let video = Rate::new(60000, 1001).unwrap();
+        let audio = Rate::new(48000, 1).unwrap();
+        let first = Harness.index_at(video, 1_798_761_600_000_000_000);
+        let ranges: Vec<_> = (first..first + 5)
+            .map(|i| Harness.range_of(video, i..i + 1, audio))
+            .collect();
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        let mut lengths: Vec<u64> = ranges.iter().map(|r| r.end - r.start).collect();
+        lengths.sort();
+        assert_eq!(lengths, [800, 801, 801, 801, 801]);
+    }
+
+    // The nearest index is not the first index at or after a time: from
+    // half a period before its own time, libmxl already returns the next
+    // index.
+    #[test]
+    fn the_first_index_from_a_time_is_not_the_nearest() {
+        let rate = Rate::new(50, 1).unwrap();
+        let time = Harness.time_of(rate, 100) - 5_000_000;
+        assert_eq!(Harness.index_at(rate, time), 100);
+        assert_eq!(Harness.first_index_from(rate, time), 100);
+        let time = Harness.time_of(rate, 100) + 1;
+        assert_eq!(Harness.index_at(rate, time), 100);
+        assert_eq!(Harness.first_index_from(rate, time), 101);
+    }
+}
