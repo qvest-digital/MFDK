@@ -37,7 +37,7 @@ mfdk:
   -
     name: "timecode"
     preference: "FirstArrival"
-    ringBytes: 45056
+    ringBytes: 53248
   profile:
     lockstep: true
     persistent: false

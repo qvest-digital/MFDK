@@ -165,6 +165,33 @@ fn a_ring_past_64_bits_is_refused() {
     assert!(e.to_string().contains("overflows 64 bits"), "{e}");
 }
 
+#[test]
+fn rings_and_the_skew_budget_hold_at_every_allowed_rate() {
+    let rate = |n: u64| json!({"numerator": n, "denominator": 1});
+    let mut d = descriptor::<Detector>().unwrap();
+    d["parameters"]["frame_rate"] = json!({
+        "rational": {"rates": [rate(50), rate(60)]},
+        "default": rate(60),
+        "change": "breaking",
+    });
+    d["components"][0]["domains"]["tick"]["rate"] = json!({"param": "frame_rate"});
+    let image = options("detector").image;
+    let values = mfdk_chart::values(&jcs::to_vec(&d).unwrap(), &image).unwrap();
+    // 13 grains of 1080p v210 at 60/1. A grain held for 10 ms at 50/1,
+    // against 8.67 ms at 60/1, sets the budget.
+    assert_eq!(
+        values["mfdk"]["outputs"][0],
+        json!({"name": "boxes", "ringBytes": 71_884_800, "preference": "Ordered", "skewBudget": "60.4ms"})
+    );
+    d["parameters"]["frame_rate"]["rational"] = json!({});
+    let e = mfdk_chart::values(&jcs::to_vec(&d).unwrap(), &image).expect_err("refused");
+    assert_eq!(
+        e.to_string(),
+        "the rate parameter frame_rate declares no allowed rates, so the output rings and the \
+         skew budget have no rate to be sized at"
+    );
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -363,5 +390,8 @@ fn derived_figures_follow_the_descriptor() {
     assert_eq!(get("detector")["component"], json!({"name": "detector"}));
     assert_eq!(get("gain")["hardRtDomains"], json!(1));
     assert_eq!(get("choice")["outputs"][0]["skewBudget"], json!("60.4ms"));
+    // 13 data grains at 60/1, the fastest allowed rate, not 11 at the
+    // default of 50/1.
+    assert_eq!(get("timecode")["outputs"][0]["ringBytes"], json!(53_248));
     assert!(get("timecode").get("arch").is_none());
 }
