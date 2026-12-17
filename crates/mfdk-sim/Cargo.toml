@@ -1,0 +1,13 @@
+[package]
+name = "mfdk-sim"
+description = "Deterministic simulation of the replica core, for tests only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+heapless = "0.7"
+mfdk-replica = { path = "../mfdk-replica" }
+openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }

@@ -500,7 +500,7 @@ impl Contact {
             let echo = self.peer(v).and_then(|p| p.last.as_ref()?.echo);
             echo.is_some_and(|e| {
                 self.sent_at(e.seq).is_some_and(|s| s >= from)
-                    && !e.silent_at.is_some_and(|s| s >= void_from)
+                    && e.silent_at.is_none_or(|s| s < void_from)
             })
         };
         let counted = self.counted(now);

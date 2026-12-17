@@ -948,6 +948,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-sim"
+version = "0.0.0"
+dependencies = [
+ "heapless",
+ "mfdk-replica",
+ "openraft",
+]
+
+[[package]]
 name = "mfdk-time"
 version = "0.0.0"
 dependencies = [

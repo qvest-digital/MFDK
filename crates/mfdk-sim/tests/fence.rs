@@ -1,0 +1,241 @@
+//! The fence and the apply deadline under clock offsets, stalls and
+//! raises: no two engine voters commit one tick with different content.
+
+use mfdk_replica::contact::{Held, Timing};
+use mfdk_sim::{Case, Elect, MS, Outcome, Part, Raise, Stall, run};
+
+fn safe(case: &Case) -> Outcome {
+    let o = run(case);
+    assert!(o.conflicts.is_empty(), "{case:?}: {o:?}");
+    o
+}
+
+#[test]
+fn the_same_case_runs_the_same() {
+    let mut case = Case::new(7);
+    case.delay = (100_000, 12 * MS);
+    assert_eq!(run(&case), run(&case));
+}
+
+#[test]
+fn without_faults_every_tick_commits() {
+    for seed in 0..4 {
+        let o = safe(&Case::new(seed));
+        assert_eq!(
+            (o.withheld_late, o.unresolved),
+            (0, 0),
+            "seed {seed}: {o:?}"
+        );
+        assert!(o.committed_by.iter().all(|&n| n >= 95), "{o:?}");
+    }
+}
+
+#[test]
+fn clock_offsets_up_to_2g_never_commit_different_content() {
+    let g = Case::new(0).timing.g as i64;
+    let spreads = [[-g, g, 0], [g, -g, 0], [0, -g, g], [g, 0, -g]];
+    let (mut committed, mut unresolved) = (0, 0);
+    for seed in 0..12u64 {
+        let mut case = Case::new(seed);
+        case.offsets = spreads[seed as usize % 4].to_vec();
+        // Late entries: a lead of two ticks and slow links.
+        case.lead_ticks = 2;
+        case.delay = (100_000, 12 * MS);
+        let o = safe(&case);
+        committed += o.committed;
+        unresolved += o.unresolved;
+    }
+    assert!(
+        committed > 1_000 && unresolved > 0,
+        "{committed} {unresolved}"
+    );
+}
+
+#[test]
+fn stalls_from_below_w_to_2_s_never_commit_different_content() {
+    let w = Case::new(0).timing.w;
+    let lens = [w / 2, w, 3 * w, 100 * MS, 500 * MS, 2_000 * MS];
+    let parts = [Part::Contact, Part::Control, Part::Commit, Part::Process];
+    let (mut withheld, mut unresolved) = (0, 0);
+    let mut seed = 0;
+    for len in lens {
+        for part in parts {
+            for voter in [0, 1] {
+                seed += 1;
+                let mut case = Case::new(seed);
+                case.run_ms = 2_600;
+                case.stalls = vec![Stall {
+                    voter,
+                    part,
+                    at_ms: 300,
+                    len,
+                }];
+                let o = safe(&case);
+                withheld += o.withheld_late;
+                unresolved += o.unresolved;
+            }
+        }
+    }
+    assert!(withheld > 0 && unresolved > 0, "{withheld} {unresolved}");
+}
+
+// Offsets L 0, Q -5 ms, R +5 ms. The entry at 2000 ms has its apply
+// deadline at 1980 ms. Its append reaches Q and R only at 1980 ms, so the
+// leader learns the commit just past its deadline, Q learns it in time on
+// its slow clock and R late on its fast one. Only Q commits tick 100.
+#[test]
+fn a_commit_known_only_after_the_deadline_leaves_the_entry_unresolved() {
+    let mut case = Case::new(1);
+    case.offsets = vec![0, -5 * MS as i64, 5 * MS as i64];
+    case.every = 10_000 * MS;
+    case.stamps = vec![(1_940, 2_000)];
+    case.stalls = [1, 2]
+        .map(|voter| Stall {
+            voter,
+            part: Part::Control,
+            at_ms: 1_939,
+            len: 41 * MS,
+        })
+        .to_vec();
+    case.run_ms = 2_200;
+    let o = safe(&case);
+    let held: Vec<_> = o.explicit.iter().map(|v| v[0]).collect();
+    use Held::{InTime, Unresolved};
+    assert_eq!(held, [Some(Unresolved), Some(InTime), Some(Unresolved)]);
+    assert!(o.committed_by[1] > o.committed_by[0] + 2, "{o:?}");
+}
+
+// The leader stamped at 2000 ms but appends only at 2041 ms, after every
+// deadline. R folds no report and stores no entry until 2100 ms, so it
+// commits ticks 101 and 102 without the entry; the others learn it past
+// its deadline and withhold, never committing those ticks with it.
+#[test]
+fn an_entry_learned_after_its_deadline_is_never_applied() {
+    let mut case = Case::new(2);
+    case.offsets = vec![0, 0, 0];
+    case.every = 10_000 * MS;
+    case.stamps = vec![(2_041, 2_000)];
+    case.stalls = [Part::Contact, Part::Control]
+        .map(|part| Stall {
+            voter: 2,
+            part,
+            at_ms: 2_040,
+            len: 60 * MS,
+        })
+        .to_vec();
+    case.run_ms = 2_300;
+    let o = safe(&case);
+    assert_eq!(o.explicit[0][0], Some(Held::Unresolved));
+    assert_eq!(o.explicit[1][0], Some(Held::Unresolved));
+}
+
+// Offsets 0. Tick 14 is due at 310 ms and bound at 320 ms; voter 1's
+// process stalls from 305 to 321 ms, shorter than w + D, so it passed the
+// fence by then. It withholds the tick all the same.
+#[test]
+fn a_tick_decided_after_its_commit_bound_is_withheld() {
+    let mut case = Case::new(3);
+    case.offsets = vec![0, 0, 0];
+    case.stalls = vec![Stall {
+        voter: 1,
+        part: Part::Process,
+        at_ms: 305,
+        len: 16 * MS,
+    }];
+    let o = safe(&case);
+    assert_eq!(o.withheld_late, 1, "{o:?}");
+}
+
+// Five voters, offsets 0. Leader 0 stamps X at index 2 at 1000 ms, due
+// to apply at 1200 ms, while 2, 3 and 4 take no appends; only 1 stores
+// it. At 1030 ms 2, 3 and 4 elect 2. Its term opens with an entry at
+// index 2, which overwrites X on 0 and commits, so 2, 3 and 4 commit tick
+// 60 without X. 1 takes no appends from 1020 ms on and keeps X with a
+// commit index below 2. Were X still listed by 0, with 0's commit index
+// of 2, 1 would hold it in time and commit tick 60 with it.
+#[test]
+fn an_entry_a_new_term_overwrote_is_never_held_in_time() {
+    let mut case = Case::new(4);
+    case.voters = 5;
+    case.offsets = vec![0; 5];
+    case.every = 10_000 * MS;
+    case.stamps = vec![(1_000, 1_200)];
+    case.stalls = [(2, 990, 41), (3, 990, 41), (4, 990, 41), (1, 1_020, 2_000)]
+        .map(|(voter, at_ms, len)| Stall {
+            voter,
+            part: Part::Control,
+            at_ms,
+            len: len * MS,
+        })
+        .to_vec();
+    case.elect = Some(Elect {
+        at_ms: 1_030,
+        voters: vec![2, 3, 4],
+    });
+    case.run_ms = 1_400;
+    let o = safe(&case);
+    assert_eq!(o.explicit[1][0], Some(Held::Unresolved), "{o:?}");
+}
+
+#[test]
+fn a_raise_of_w_applies_at_its_floor() {
+    for seed in 0..4 {
+        let mut case = Case::new(seed);
+        case.extra_ticks = 0;
+        case.raises = vec![Raise {
+            at_ms: 500,
+            to: Timing {
+                w: 12 * MS,
+                ..case.timing
+            },
+        }];
+        let o = safe(&case);
+        assert_eq!((o.withheld_late, o.unresolved), (0, 0), "{o:?}");
+    }
+}
+
+// A voter whose clock is off by more than the set's g stays starting
+// until the raise to its g applies, then commits.
+#[test]
+fn a_raise_of_g_lets_the_voter_that_required_it_commit() {
+    for (seed, offset) in [(0, 6 * MS as i64), (1, -6 * MS as i64)] {
+        let mut case = Case::new(seed);
+        case.timing.g = MS;
+        case.offsets = vec![0, 0, offset];
+        case.extra_ticks = 0;
+        case.raises = vec![Raise {
+            at_ms: 500,
+            to: Timing {
+                g: 6 * MS,
+                ..case.timing
+            },
+        }];
+        let o = safe(&case);
+        assert!(
+            o.committed_by[2] > 50 && o.committed_by[2] < o.committed_by[0],
+            "{o:?}"
+        );
+    }
+}
+
+#[test]
+fn a_witness_counts_in_the_fence_of_two_engines() {
+    for seed in 0..4 {
+        let mut case = Case::new(seed);
+        case.witness = true;
+        let o = safe(&case);
+        assert_eq!(o.withheld_late, 0, "{o:?}");
+        // One engine cut off from the other and the witness withholds.
+        case.stalls = vec![Stall {
+            voter: 1,
+            part: Part::Contact,
+            at_ms: 300,
+            len: 500 * MS,
+        }];
+        let o = safe(&case);
+        assert!(
+            o.withheld_late > 0 && o.committed_by[0] > o.committed_by[1],
+            "{o:?}"
+        );
+    }
+}
