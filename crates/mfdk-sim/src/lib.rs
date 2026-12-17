@@ -19,6 +19,14 @@
 //! so offsets reach 2g between voters, the bound the fence must hold to;
 //! a case can take the contact core's own clock verification instead. A
 //! case can cut the reports of one link.
+//!
+//! A case can have one voter install the leader's snapshot: it takes the
+//! leader's state, the entries the leader applied and those still pending,
+//! and its contact core settles every entry the snapshot covers. It decides
+//! no tick while it installs, then resumes in shadow at the leader's next
+//! tick. Every engine then hashes its state at each tick as a whole unit,
+//! so the installed voter ends shadow on the first unit equal to the
+//! committers'.
 //! The content of a tick is the entries held in time up to it; an
 //! unresolved entry is left out. The run reports every tick two voters
 //! committed with different content.
@@ -27,7 +35,7 @@ use std::collections::BTreeMap;
 
 use mfdk_replica::NodeId;
 use mfdk_replica::contact::{Contact, Held, Known, PERIOD, Tick, Timing};
-use mfdk_replica::report::{Config, Report, Role};
+use mfdk_replica::report::{Config, Report, Role, UnitRecord};
 use mfdk_replica::withhold::{self, Computed, Decision};
 use openraft::{CommittedLeaderId, LogId};
 
@@ -101,6 +109,15 @@ pub struct Elect {
     pub voters: Vec<usize>,
 }
 
+/// From this true time, ms after the start, `voter` installs the leader's
+/// snapshot, and decides no tick for `len` ns.
+#[derive(Clone, Copy, Debug)]
+pub struct Install {
+    pub voter: usize,
+    pub at_ms: u64,
+    pub len: u64,
+}
+
 /// A change of timing the leader stamps at its floor.
 #[derive(Clone, Copy, Debug)]
 pub struct Raise {
@@ -121,6 +138,7 @@ pub struct Case {
     pub cuts: Vec<Cut>,
     pub raises: Vec<Raise>,
     pub elect: Option<Elect>,
+    pub install: Option<Install>,
     /// The output's tick and margin M.
     pub tau: u64,
     pub margin: u64,
@@ -164,6 +182,7 @@ impl Case {
             cuts: vec![],
             raises: vec![],
             elect: None,
+            install: None,
             tau: 20 * MS,
             margin: 10 * MS,
             timing,
@@ -240,6 +259,13 @@ struct Voter {
     /// the state lacks them for good, so every later tick is degraded.
     lacking: u64,
     starting: bool,
+    /// Entries a snapshot carried that apply later, with their apply
+    /// points.
+    pending: Vec<(LogId<NodeId>, u64)>,
+    /// Decides no tick before this true time.
+    installing: u64,
+    /// The next tick whose unit it records.
+    unit: u64,
 }
 
 impl Voter {
@@ -269,6 +295,7 @@ struct Sim<'a> {
     raises: Vec<Raise>,
     explicit: Vec<LogId<NodeId>>,
     contents: BTreeMap<u64, (usize, u64)>,
+    install: Option<Install>,
     out: Outcome,
 }
 
@@ -285,6 +312,58 @@ impl Sim<'_> {
             .map(|s| (ORIGIN + s.at_ms * MS, s.len))
             .find(|&(at, len)| self.t >= at && self.t < at + len)
             .map(|(at, len)| at + len)
+    }
+
+    /// The voter of the case's install takes the leader's snapshot once
+    /// its time comes: everything the leader's state holds, through the
+    /// newest entry it applied or knows committed.
+    fn install(&mut self) {
+        let Some(i) = self.install else { return };
+        if self.t < ORIGIN + i.at_ms * MS {
+            return;
+        }
+        self.install = None;
+        let leader = &self.voters[self.leader];
+        let newest = leader.folded.iter().map(|id| id.index).max().unwrap_or(0);
+        let Some(last) = leader.log.get(&leader.committed.max(newest)) else {
+            return;
+        };
+        let last = last.log_id;
+        let pending = leader
+            .contact
+            .known()
+            .iter()
+            .filter(|k| k.held == Held::InTime && k.log_id.index <= last.index)
+            .filter(|k| !leader.folded.contains(&k.log_id))
+            .map(|k| (k.log_id, k.apply_ns))
+            .chain(leader.pending.iter().copied())
+            .collect();
+        let log: Vec<_> = leader
+            .log
+            .range(..=last.index)
+            .map(|(&i, &e)| (i, e))
+            .collect();
+        let (state, folded, lacking, next_tick) = (
+            leader.state,
+            leader.folded.clone(),
+            leader.lacking,
+            leader.next_tick,
+        );
+        let voter = &mut self.voters[i.voter];
+        voter.log.retain(|&k, _| k > last.index);
+        voter.log.extend(log);
+        voter.committed = voter.committed.max(last.index);
+        voter.commits.retain(|e| e.log_id.index > last.index);
+        voter.state = state;
+        voter.folded = folded;
+        voter.lacking = lacking;
+        voter.pending = pending;
+        voter.next_tick = next_tick;
+        voter.unit = next_tick;
+        voter.starting = false;
+        voter.installing = self.t + i.len;
+        voter.contact.installed(last);
+        voter.contact.set_shadow(true);
     }
 
     fn send(&mut self, from: usize, to: usize, msg: Msg) {
@@ -507,7 +586,7 @@ impl Sim<'_> {
     }
 
     fn ticks(&mut self, v: usize) {
-        if self.stalled(v, Part::Process).is_some() {
+        if self.stalled(v, Part::Process).is_some() || self.t < self.voters[v].installing {
             return;
         }
         let case = self.case;
@@ -530,14 +609,37 @@ impl Sim<'_> {
                 k.apply_ns <= start && k.held == Held::InTime && !folded.contains(&k.log_id)
             };
             let known = voter.contact.known().iter().filter(up_to);
-            let taken: Vec<LogId<NodeId>> = known.clone().map(|k| k.log_id).collect();
+            let carried = voter
+                .pending
+                .iter()
+                .filter(|(id, at)| *at <= start && !folded.contains(id))
+                .map(|(id, _)| *id);
+            let mut taken: Vec<LogId<NodeId>> = known.clone().map(|k| k.log_id).collect();
+            taken.extend(carried.clone());
             let missing = known
                 .clone()
                 .filter(|k| !k.stored)
                 .fold(voter.lacking, |d, k| {
                     d.wrapping_mul(0x100_0000_01b3) ^ k.log_id.index
                 });
-            let applied: Vec<u64> = known.filter(|k| k.stored).map(|k| k.log_id.index).collect();
+            let mut applied: Vec<u64> =
+                known.filter(|k| k.stored).map(|k| k.log_id.index).collect();
+            applied.extend(carried.map(|id| id.index));
+            applied.sort_unstable();
+            let state = applied.iter().fold(voter.state, |s, &index| {
+                s.wrapping_mul(0x100_0000_01b3) ^ index
+            });
+            let units = case.install.is_some();
+            if units && voter.unit <= i {
+                voter.unit = i + 1;
+                voter.contact.record_unit(UnitRecord {
+                    output: 0,
+                    unit: i,
+                    hash: state,
+                    fingerprint: 0,
+                    whole: true,
+                });
+            }
             let computed = Computed {
                 tick: Tick {
                     output: 0,
@@ -556,19 +658,17 @@ impl Sim<'_> {
                 } else {
                     !voter.starting
                 },
-                unit_start: None,
+                unit_start: units.then_some(start),
+                boundary: start,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
                 return;
             };
             // The function's state advances at every tick, whatever became
             // of its output.
-            for index in applied {
-                voter.state = voter.state.wrapping_mul(0x100_0000_01b3) ^ index;
-            }
+            voter.state = state;
             voter.lacking = missing;
             voter.folded.extend(taken);
-            let state = voter.state;
             voter.next_tick += 1;
             if decision == Decision::Withheld {
                 self.out.withheld += 1;
@@ -634,6 +734,9 @@ pub fn run(case: &Case) -> Outcome {
                 folded: std::collections::BTreeSet::new(),
                 lacking: 0,
                 starting: false,
+                pending: vec![],
+                installing: 0,
+                unit: 0,
             }
         })
         .collect();
@@ -653,6 +756,7 @@ pub fn run(case: &Case) -> Outcome {
         raises: case.raises.clone(),
         explicit: vec![],
         contents: BTreeMap::new(),
+        install: case.install,
         out: Outcome {
             committed_by: vec![0; case.voters],
             ..Outcome::default()
@@ -664,6 +768,7 @@ pub fn run(case: &Case) -> Outcome {
     let end = ORIGIN + case.run_ms * MS;
     while sim.t < end {
         sim.elect();
+        sim.install();
         sim.deliver();
         sim.leader();
         for v in 0..case.voters {
