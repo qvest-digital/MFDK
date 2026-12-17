@@ -9,6 +9,7 @@
 //!
 //! ```text
 //! <dir>/format      the storage format, written once
+//! <dir>/config      the config hash the store is bound to, written once
 //! <dir>/log         frames: votes, entries, truncations, the purge point
 //! <dir>/snapshot    one frame of snapshot metadata, then the state bytes
 //! ```
@@ -37,6 +38,7 @@ use crate::{Error, NodeId, TypeConfig};
 const FORMAT: &str = "mfdk-replica-store 1\n";
 
 const FORMAT_FILE: &str = "format";
+const CONFIG_FILE: &str = "config";
 const LOG_FILE: &str = "log";
 const SNAPSHOT_FILE: &str = "snapshot";
 
@@ -223,7 +225,7 @@ impl Store {
                 .open(dir.join(LOG_FILE))?
                 .set_len(whole)?;
         }
-        for name in [LOG_FILE, SNAPSHOT_FILE] {
+        for name in [LOG_FILE, SNAPSHOT_FILE, CONFIG_FILE] {
             match fs::remove_file(dir.join(format!("{name}.tmp"))) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -233,6 +235,33 @@ impl Store {
             inner: Arc::new(Mutex::new(inner)),
             due: Arc::new(Notify::new()),
         })
+    }
+
+    /// Binds the store to the booking's config hash `hash`. A store bound
+    /// to another is refused, exit 78, and left as it is; an unbound one
+    /// is bound now. An in-place edit of a `breaking` value or a family
+    /// member therefore stops at the first pod restarted under it, its
+    /// store kept.
+    ///
+    /// ```
+    /// use mfdk_replica::store::Store;
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let store = Store::open(dir.path(), 1 << 20).unwrap();
+    /// store.bind_config(&[1; 32]).unwrap();
+    /// store.bind_config(&[1; 32]).unwrap();
+    /// let edited = store.bind_config(&[2; 32]).unwrap_err();
+    /// assert_eq!(edited.exit_code(), 78);
+    /// ```
+    pub fn bind_config(&self, hash: &[u8; 32]) -> Result<(), Error> {
+        let g = self.lock();
+        match fs::read(g.dir.join(CONFIG_FILE)) {
+            Ok(found) if found == hash => Ok(()),
+            Ok(_) => Err(Error::ConfigHash { of: "store" }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok(write_by_rename(&g.dir, CONFIG_FILE, hash)?)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Whether the store holds nothing: no vote, no entry, no snapshot.
@@ -702,6 +731,23 @@ mod tests {
         assert_eq!(g.vote, Some(vote));
         assert_eq!(g.entries.keys().copied().collect::<Vec<_>>(), [1, 2]);
         assert_eq!(g.snapshot, Some((meta, b"state".to_vec())));
+    }
+
+    #[test]
+    fn a_store_bound_to_another_config_hash_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.bind_config(&[1; 32]).unwrap();
+        put(&store, &[Record::Entry(entry(1, b"a"))]).unwrap();
+        drop(store);
+        let before = files(dir.path());
+
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        let err = store.bind_config(&[2; 32]).unwrap_err();
+        assert!(matches!(err, Error::ConfigHash { of: "store" }), "{err:?}");
+        assert_eq!(err.exit_code(), 78);
+        assert_eq!(files(dir.path()), before);
+        store.bind_config(&[1; 32]).unwrap();
     }
 
     #[test]

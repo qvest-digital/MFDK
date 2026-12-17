@@ -707,7 +707,7 @@ mod tests {
                 count: 1,
             }],
         };
-        let mut commands = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]));
+        let mut commands = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [0; 32]);
         let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
         let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
         commands.apply(id(1), Some(&body(enable))).unwrap();

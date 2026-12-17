@@ -903,7 +903,7 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
-    let commands = || Shared::new(Commands::new(known.clone()));
+    let commands = || Shared::new(Commands::new(known.clone(), [0; 32]));
     let mut v = voters_with(&ca, &dirs, commands).await;
     let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
     let enable = Entry {
@@ -991,7 +991,10 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
-    let v = voters_with(&ca, &dirs, || Shared::new(Commands::new(known.clone()))).await;
+    let v = voters_with(&ca, &dirs, || {
+        Shared::new(Commands::new(known.clone(), [0; 32]))
+    })
+    .await;
     let contacts = Contacts::start(&ca, &v, false).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     for voter in &v {
@@ -1116,7 +1119,7 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
     let ca = Ca::new();
     let dirs = [(); 5].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
-    let commands = || Shared::new(Commands::new(known.clone()));
+    let commands = || Shared::new(Commands::new(known.clone(), [0; 32]));
     let mut v = voters_with(&ca, &dirs, commands).await;
     let mut contacts = Contacts::start(&ca, &v[..2], false).await;
     contacts.of(1).follow(&v[0].store);

@@ -9,6 +9,14 @@
 //! that tick boundary in the same step. A snapshot therefore holds the
 //! function's state and the commands still to apply to it, both at one
 //! boundary.
+//!
+//! ```text
+//! snapshot: SNAPSHOT_FORMAT | config hash | admission | pending |
+//!           boundary | function state | restamps | diverged | observed
+//! ```
+//!
+//! A replica refuses a snapshot of another format or another config hash
+//! before it writes anything, exit 78.
 
 use crate::observe::Observed;
 use std::collections::BTreeMap;
@@ -21,6 +29,9 @@ use crate::state::State;
 use crate::store::Store;
 use crate::{Error, NodeId};
 
+/// The encoding of a [`Commands`] snapshot this build reads and writes.
+pub const SNAPSHOT_FORMAT: u16 = 1;
+
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
 
@@ -30,6 +41,8 @@ pub type Slot = (u64, u64, u32);
 pub struct Commands {
     /// The command digests of this build.
     known: BTreeMap<String, CommandDigest>,
+    /// The booking's config hash, which every snapshot carries.
+    config_hash: [u8; 32],
     admission: Admission,
     pending: BTreeMap<Slot, Envelope>,
     /// The tick boundary the last [`Commands::advance`] reached, and the
@@ -59,10 +72,12 @@ pub fn guard(store: &Store, known: BTreeMap<String, CommandDigest>) -> Result<()
 }
 
 impl Commands {
-    /// An empty command log for a build that knows the commands `known`.
-    pub fn new(known: BTreeMap<String, CommandDigest>) -> Commands {
+    /// An empty command log for a build that knows the commands `known`,
+    /// of a booking whose config hash is `config_hash`.
+    pub fn new(known: BTreeMap<String, CommandDigest>, config_hash: [u8; 32]) -> Commands {
         Commands {
             known,
+            config_hash,
             admission: Admission::default(),
             pending: BTreeMap::new(),
             through: 0,
@@ -222,6 +237,8 @@ impl State for Commands {
 
     fn encode(&self) -> Vec<u8> {
         let state = (
+            SNAPSHOT_FORMAT,
+            &self.config_hash,
             &self.admission,
             &self.pending,
             self.through,
@@ -234,6 +251,17 @@ impl State for Commands {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let undecodable = |e: postcard::Error| Error::StateUndecodable(e.to_string());
+        let ((format, config_hash), rest): ((u16, [u8; 32]), _) =
+            postcard::take_from_bytes(bytes).map_err(undecodable)?;
+        if format != SNAPSHOT_FORMAT {
+            return Err(Error::StateUndecodable(format!(
+                "snapshot format {format}, this build reads {SNAPSHOT_FORMAT}"
+            )));
+        }
+        if config_hash != self.config_hash {
+            return Err(Error::ConfigHash { of: "snapshot" });
+        }
         let (admission, pending, through, product, restamps, diverged, observed): (
             Admission,
             _,
@@ -242,7 +270,7 @@ impl State for Commands {
             _,
             _,
             _,
-        ) = postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
+        ) = postcard::from_bytes(rest).map_err(undecodable)?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
         }
@@ -309,7 +337,7 @@ mod tests {
     }
 
     fn known() -> Commands {
-        Commands::new(BTreeMap::from([("cut".into(), [1; 32])]))
+        Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [0; 32])
     }
 
     fn enabled() -> Commands {
@@ -503,9 +531,53 @@ mod tests {
 
     #[test]
     fn a_snapshot_enabling_a_digest_the_build_lacks_is_refused() {
-        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]));
+        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]), [0; 32]);
         let err = other.decode(&enabled().encode()).unwrap_err();
         assert_eq!(err.exit_code(), 78);
+    }
+
+    // A snapshot carries the booking's config hash and its own format: a
+    // joiner of another booking, or a build that reads another format,
+    // refuses it before writing anything.
+    #[test]
+    fn a_snapshot_of_another_config_hash_or_format_is_refused() {
+        let snapshot = enabled().encode();
+        let mut other = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [9; 32]);
+        let err = other.decode(&snapshot).unwrap_err();
+        assert!(
+            matches!(err, Error::ConfigHash { of: "snapshot" }),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), 78);
+
+        let mut later = snapshot.clone();
+        later[0] = SNAPSHOT_FORMAT as u8 + 1;
+        let err = known().decode(&later).unwrap_err();
+        assert!(matches!(err, Error::StateUndecodable(_)), "{err:?}");
+        assert!(known().decode(&snapshot).is_ok());
+    }
+
+    // The rank orders travel in the snapshot, the one in force at the
+    // boundary and every later one, so a joiner ranks as the set does.
+    #[test]
+    fn a_snapshot_keeps_the_rank_order_in_force_and_later_ones() {
+        let mut c = enabled();
+        let orders = [
+            (vec![1, 2, 3], S),
+            (vec![2, 1, 3], 2 * S),
+            (vec![3, 2, 1], 4 * S),
+        ];
+        for (index, (order, apply_ns)) in (2..).zip(orders) {
+            let b = body(Body::Baseline { order, apply_ns });
+            c.apply(at(index), Some(&b)).unwrap();
+        }
+        c.advance(3 * S, |_| false, |_| Vec::new());
+        let mut joiner = known();
+        joiner.decode(&c.encode()).unwrap();
+        assert_eq!(
+            joiner.observed().baselines,
+            [(2 * S, vec![2, 1, 3]), (4 * S, vec![3, 2, 1])]
+        );
     }
 
     fn entry(e_ns: u64, floor_ns: u64, commands: Vec<(Envelope, Stamp)>) -> Vec<u8> {
@@ -606,7 +678,7 @@ mod tests {
 
     #[test]
     fn an_entry_needing_a_digest_the_build_lacks_stops_the_log_at_apply() {
-        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]));
+        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]), [0; 32]);
         let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
         let err = other.apply(at(1), Some(&enable)).unwrap_err();
         assert_eq!(err.exit_code(), 78);
