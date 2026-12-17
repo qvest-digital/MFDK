@@ -1012,6 +1012,7 @@ dependencies = [
  "postcard",
  "rcgen",
  "serde",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-rustls",

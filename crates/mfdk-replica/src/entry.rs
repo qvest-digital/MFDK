@@ -1,0 +1,472 @@
+//! What the log carries: entries, and the envelope each client command
+//! travels in.
+//!
+//! A command reaches one replica, the receiving replica, which turns the
+//! request into an [`Envelope`]: a relative time becomes an absolute one
+//! there, once, and never again. The leader stamps each envelope with an
+//! apply point and appends envelopes in a [`Batch`] as one [`Entry`].
+//! An entry is the body of one openraft entry, in postcard.
+//!
+//! The command's name and digest are fields of their own, and its
+//! arguments are bytes, so a replica reads which command an envelope holds
+//! without decoding the arguments.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{Error, NodeId};
+
+/// The most bytes one envelope encodes to.
+pub const MAX_ENVELOPE: usize = 64 << 10;
+
+/// The most bytes one entry encodes to. One envelope at [`MAX_ENVELOPE`]
+/// with its stamp always fits, and an entry stays below the bytes one
+/// append carries, so every entry replicates. The bound is on the entry,
+/// the body of a log record; the record adds its log id and framing.
+pub const MAX_ENTRY: usize = 128 << 10;
+
+/// A command's digest: SHA-256 over its declaration.
+pub type CommandDigest = [u8; 32];
+
+/// The id of a command's record, which the receiving replica assigns.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommandId(pub [u8; 16]);
+
+/// Who sent a command, as the receiving replica authorised it. The roles
+/// are frozen into the entry, so a role change after receipt changes
+/// nothing.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Principal {
+    pub iss: String,
+    pub sub: String,
+    pub client_id: String,
+    pub roles: Vec<String>,
+    pub via: Via,
+}
+
+/// The path a command came in on.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Via {
+    #[default]
+    Http,
+    Ws,
+    NmosIs05,
+    Is12,
+    Surface,
+    Automation,
+    System,
+}
+
+/// When a request asks its command to apply.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requested {
+    /// At the earliest instant the set can apply it on every replica.
+    Immediate,
+    /// At this TAI instant, in ns.
+    Absolute(u64),
+    /// This many ns after the receiving replica received it.
+    Relative(u64),
+}
+
+/// When an envelope asks its command to apply. A relative request is
+/// absolute here: the receiving replica converted it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Immediate,
+    Absolute(u64),
+}
+
+/// What a request for an instant the set can no longer make gets.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Late {
+    /// The earliest instant the set can make, with how late it is.
+    #[default]
+    Earliest,
+    /// A refusal naming the earliest instant.
+    Reject,
+}
+
+/// A command as the receiving replica gets it from a client.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// The client's idempotency key; a request without one is not
+    /// deduplicated.
+    pub key: Option<String>,
+    pub principal: Principal,
+    pub name: String,
+    pub digest: CommandDigest,
+    /// The arguments, already checked against the command's schema.
+    pub args: Vec<u8>,
+    pub requested: Requested,
+    pub late: Late,
+    /// Not applied after this TAI instant, in ns.
+    pub expires: Option<u64>,
+}
+
+/// The replica that received a command, and its TAI clock then, in ns.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub replica: NodeId,
+    pub tai: u64,
+}
+
+/// The dedup key of a command: issuer, subject and the client's key, with
+/// the hash of the request as sent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Idem {
+    pub iss: String,
+    pub sub: String,
+    pub key: String,
+    /// SHA-256 over the request as sent, a relative time unconverted.
+    pub payload: [u8; 32],
+}
+
+/// A command as the log carries it. Everything a replica needs to apply
+/// it is here; nothing is computed again.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    pub id: CommandId,
+    pub idem: Option<Idem>,
+    pub principal: Principal,
+    pub name: String,
+    pub digest: CommandDigest,
+    pub args: Vec<u8>,
+    pub requested: When,
+    pub late: Late,
+    pub expires: Option<u64>,
+    pub received: Receipt,
+}
+
+/// A value larger than its bound, which the API answers with 413.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge {
+    pub bytes: usize,
+    pub max: usize,
+}
+
+fn size<T: Serialize>(value: &T) -> usize {
+    postcard::serialize_with_flavor::<_, _, usize>(value, postcard::ser_flavors::Size::default())
+        .expect("every log type encodes")
+}
+
+impl Envelope {
+    /// The envelope of `request`, received at `receipt` and recorded as
+    /// `id`. A relative time becomes `receipt.tai` plus the offset; this is
+    /// the only place it is converted. An envelope larger than
+    /// [`MAX_ENVELOPE`] is refused.
+    ///
+    /// ```
+    /// use mfdk_replica::entry::{
+    ///     CommandId, Envelope, Late, Principal, Receipt, Request, Requested, When,
+    /// };
+    /// let request = Request {
+    ///     key: None,
+    ///     principal: Principal::default(),
+    ///     name: "cut".into(),
+    ///     digest: [0; 32],
+    ///     args: vec![],
+    ///     requested: Requested::Relative(40_000_000),
+    ///     late: Late::Earliest,
+    ///     expires: None,
+    /// };
+    /// let receipt = Receipt { replica: 2, tai: 1_000_000_000 };
+    /// let envelope = Envelope::receive(request, CommandId([7; 16]), receipt).unwrap();
+    /// assert_eq!(envelope.requested, When::Absolute(1_040_000_000));
+    /// ```
+    pub fn receive(request: Request, id: CommandId, receipt: Receipt) -> Result<Self, TooLarge> {
+        let idem = request.key.clone().map(|key| Idem {
+            iss: request.principal.iss.clone(),
+            sub: request.principal.sub.clone(),
+            key,
+            payload: payload_hash(&request),
+        });
+        let requested = match request.requested {
+            Requested::Immediate => When::Immediate,
+            Requested::Absolute(t) => When::Absolute(t),
+            Requested::Relative(offset) => When::Absolute(receipt.tai.saturating_add(offset)),
+        };
+        let envelope = Envelope {
+            id,
+            idem,
+            principal: request.principal,
+            name: request.name,
+            digest: request.digest,
+            args: request.args,
+            requested,
+            late: request.late,
+            expires: request.expires,
+            received: receipt,
+        };
+        let bytes = size(&envelope);
+        if bytes > MAX_ENVELOPE {
+            return Err(TooLarge {
+                bytes,
+                max: MAX_ENVELOPE,
+            });
+        }
+        Ok(envelope)
+    }
+}
+
+/// The hash of what the client sent: command, arguments and timing, the
+/// time as requested.
+fn payload_hash(r: &Request) -> [u8; 32] {
+    let sent = (
+        &r.name,
+        &r.digest,
+        &r.args,
+        &r.requested,
+        &r.late,
+        &r.expires,
+    );
+    let bytes = postcard::to_stdvec(&sent).expect("a request encodes");
+    Sha256::digest(bytes).into()
+}
+
+/// The leader's stamp on one envelope, written once.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    /// The apply point A, TAI ns on the reference grid.
+    pub apply_at: u64,
+    /// The stamping floor P it was stamped against.
+    pub floor: u64,
+    /// The lead used, in ns.
+    pub lead: u64,
+    /// `apply_at` less the requested time, 0 when on time.
+    pub late_by: u64,
+    pub term: u64,
+}
+
+/// One entry of the log.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// The leader's estimate E when it stamped, TAI ns.
+    pub e_ns: u64,
+    /// The stamping floor P it stamped against.
+    pub floor_ns: u64,
+    pub body: Body,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// Client commands, each with its own apply point.
+    Commands(Vec<(Envelope, Stamp)>),
+    /// Commands client requests are admitted under from this entry on,
+    /// by name, sorted.
+    EnableCommands(Vec<(String, CommandDigest)>),
+}
+
+impl Entry {
+    /// The entry in postcard, refused above [`MAX_ENTRY`].
+    pub fn encode(&self) -> Result<Vec<u8>, TooLarge> {
+        let bytes = postcard::to_stdvec(self).expect("an entry encodes");
+        if bytes.len() > MAX_ENTRY {
+            return Err(TooLarge {
+                bytes: bytes.len(),
+                max: MAX_ENTRY,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// The entry an openraft entry's body holds.
+    pub fn decode(body: &[u8]) -> Result<Entry, Error> {
+        postcard::from_bytes(body).map_err(|e| Error::EntryUndecodable(e.to_string()))
+    }
+}
+
+/// The bytes an entry adds around its commands at most: two u64 varints,
+/// the body's tag and the list's length.
+const ENTRY_HEAD: usize = 10 + 10 + 1 + 5;
+
+/// Commands the leader collects into one entry. The batch closes before
+/// the next envelope would take the entry past [`MAX_ENTRY`].
+pub struct Batch {
+    e_ns: u64,
+    floor_ns: u64,
+    commands: Vec<(Envelope, Stamp)>,
+    bytes: usize,
+}
+
+impl Batch {
+    pub fn new(e_ns: u64, floor_ns: u64) -> Batch {
+        Batch {
+            e_ns,
+            floor_ns,
+            commands: Vec::new(),
+            bytes: ENTRY_HEAD,
+        }
+    }
+
+    /// Adds a command, or hands it back when it would not fit; an empty
+    /// batch takes any envelope [`Envelope::receive`] made.
+    pub fn push(&mut self, envelope: Envelope, stamp: Stamp) -> Result<(), Box<(Envelope, Stamp)>> {
+        let item = (envelope, stamp);
+        let bytes = size(&item);
+        if self.bytes + bytes > MAX_ENTRY {
+            return Err(Box::new(item));
+        }
+        self.bytes += bytes;
+        self.commands.push(item);
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    pub fn finish(self) -> Entry {
+        Entry {
+            e_ns: self.e_ns,
+            floor_ns: self.floor_ns,
+            body: Body::Commands(self.commands),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(args: usize, requested: Requested) -> Request {
+        Request {
+            key: Some("k1".into()),
+            principal: Principal {
+                iss: "https://idp.example.com".into(),
+                sub: "operator-1".into(),
+                ..Principal::default()
+            },
+            name: "cut".into(),
+            digest: [3; 32],
+            args: vec![0x55; args],
+            requested,
+            late: Late::Earliest,
+            expires: None,
+        }
+    }
+
+    const AT: Receipt = Receipt {
+        replica: 2,
+        tai: 5_000_000_000,
+    };
+
+    fn envelope(args: usize) -> Envelope {
+        Envelope::receive(request(args, Requested::Immediate), CommandId([1; 16]), AT).unwrap()
+    }
+
+    const STAMP: Stamp = Stamp {
+        apply_at: u64::MAX,
+        floor: u64::MAX,
+        lead: u64::MAX,
+        late_by: u64::MAX,
+        term: u64::MAX,
+    };
+
+    #[test]
+    fn a_relative_time_is_made_absolute_at_receipt_and_hashed_as_sent() {
+        let sent = request(4, Requested::Relative(30_000_000));
+        let e = Envelope::receive(sent.clone(), CommandId([1; 16]), AT).unwrap();
+        assert_eq!(e.requested, When::Absolute(5_030_000_000));
+        // The same request received later by another replica is the same
+        // payload; an absolute request for the converted instant is not.
+        let later = Receipt {
+            replica: 3,
+            tai: 9_000_000_000,
+        };
+        let resent = Envelope::receive(sent, CommandId([2; 16]), later).unwrap();
+        assert_eq!(resent.idem, e.idem);
+        let absolute = request(4, Requested::Absolute(5_030_000_000));
+        let other = Envelope::receive(absolute, CommandId([1; 16]), AT).unwrap();
+        assert_ne!(other.idem.unwrap().payload, e.idem.unwrap().payload);
+    }
+
+    #[test]
+    fn the_dedup_key_takes_issuer_subject_and_client_key_only() {
+        let mut r = request(4, Requested::Immediate);
+        r.principal.client_id = "panel".into();
+        r.principal.roles = vec!["operator".into()];
+        let e = Envelope::receive(r, CommandId([1; 16]), AT).unwrap();
+        let idem = e.idem.unwrap();
+        assert_eq!(
+            (idem.iss.as_str(), idem.sub.as_str(), idem.key.as_str()),
+            ("https://idp.example.com", "operator-1", "k1")
+        );
+        let mut unkeyed = request(4, Requested::Immediate);
+        unkeyed.key = None;
+        let e = Envelope::receive(unkeyed, CommandId([1; 16]), AT).unwrap();
+        assert_eq!(e.idem, None);
+    }
+
+    #[test]
+    fn an_envelope_past_64_kib_is_refused() {
+        let fits = (0..MAX_ENVELOPE)
+            .rev()
+            .find(|&n| size(&envelope_unchecked(n)) <= MAX_ENVELOPE)
+            .unwrap();
+        assert_eq!(size(&envelope(fits)), MAX_ENVELOPE);
+        let err = Envelope::receive(
+            request(fits + 1, Requested::Immediate),
+            CommandId([1; 16]),
+            AT,
+        )
+        .unwrap_err();
+        assert_eq!(err.max, MAX_ENVELOPE);
+        assert!(err.bytes > MAX_ENVELOPE);
+    }
+
+    fn envelope_unchecked(args: usize) -> Envelope {
+        let mut e = envelope(0);
+        e.args = vec![0x55; args];
+        e
+    }
+
+    #[test]
+    fn one_envelope_at_its_bound_with_a_stamp_always_fits_an_entry() {
+        let largest = (0..MAX_ENVELOPE)
+            .rev()
+            .map(envelope_unchecked)
+            .find(|e| size(e) <= MAX_ENVELOPE)
+            .unwrap();
+        let mut batch = Batch::new(u64::MAX, u64::MAX);
+        batch.push(largest.clone(), STAMP).unwrap();
+        // A second one does not fit beside it.
+        assert!(batch.push(largest, STAMP).is_err());
+        let entry = batch.finish();
+        let bytes = entry.encode().unwrap();
+        assert!(bytes.len() <= MAX_ENTRY);
+        assert_eq!(Entry::decode(&bytes).unwrap(), entry);
+    }
+
+    #[test]
+    fn a_batch_closes_before_the_entry_would_pass_its_bound() {
+        let mut batch = Batch::new(u64::MAX, u64::MAX);
+        let mut n = 0;
+        while batch.push(envelope(1000), STAMP).is_ok() {
+            n += 1;
+        }
+        let bytes = batch.finish().encode().unwrap();
+        let one = size(&(envelope(1000), STAMP));
+        assert!(bytes.len() <= MAX_ENTRY);
+        assert!(bytes.len() + one > MAX_ENTRY, "{n} commands left room");
+    }
+
+    #[test]
+    fn an_entry_past_its_bound_is_refused() {
+        let commands = (0..3)
+            .map(|_| (envelope_unchecked(50_000), STAMP))
+            .collect();
+        let entry = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Commands(commands),
+        };
+        assert_eq!(entry.encode().unwrap_err().max, MAX_ENTRY);
+    }
+
+    #[test]
+    fn a_body_that_does_not_decode_is_refused_with_exit_78() {
+        let err = Entry::decode(&[1, 2, 9, 9]).unwrap_err();
+        assert!(matches!(err, Error::EntryUndecodable(_)));
+        assert_eq!(err.exit_code(), 78);
+    }
+}

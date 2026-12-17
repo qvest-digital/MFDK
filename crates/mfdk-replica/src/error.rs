@@ -21,6 +21,8 @@ pub enum Error {
     NoCommonWire { ours: Wire, theirs: Wire },
     /// A state handed to the log does not decode.
     StateUndecodable(String),
+    /// A log entry's body does not decode: another build wrote it.
+    EntryUndecodable(String),
     /// A file or socket operation failed.
     Io(io::Error),
 }
@@ -39,7 +41,8 @@ impl Error {
             Error::StoreFormat { .. }
             | Error::StoreUnreadable { .. }
             | Error::NoCommonWire { .. }
-            | Error::StateUndecodable(_) => 78,
+            | Error::StateUndecodable(_)
+            | Error::EntryUndecodable(_) => 78,
             Error::StoreFull { .. } => 70,
             Error::Io(_) => 1,
         }
@@ -62,6 +65,7 @@ impl fmt::Display for Error {
                 ours.min, ours.max, theirs.min, theirs.max
             ),
             Error::StateUndecodable(why) => write!(f, "state does not decode: {why}"),
+            Error::EntryUndecodable(why) => write!(f, "log entry does not decode: {why}"),
             Error::Io(e) => write!(f, "{e}"),
         }
     }
