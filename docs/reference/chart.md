@@ -169,6 +169,12 @@ domains, CPU is a request equal to the limit of 2D + 2 cores, D + 2
 without SMT, and `resources.cpu` is refused. Otherwise the engine
 requests `resources.cpu` and has no CPU limit.
 
+Each declared device renders as one `resources.limits` entry of its
+resource name and count, and nothing else: no node selector, no
+architecture term. Equal hardware across the engines is selected by the
+`nodeSelector` value. The peer CA is an ECDSA P-256 key valid for
+five years, kept across upgrades.
+
 The witness runs `ghcr.io/qvest-digital/mfdk-witness:<chartContract>`
 with 50m CPU, 64Mi memory and a 32Mi Memory emptyDir. Its pod template
 reads neither `image` nor `config`, so a change to either leaves it
@@ -246,7 +252,8 @@ in `crates/mfdk-chart/tests/fixtures.rs` and from the timecode example;
 `chart/tests/check.sh` packages the library beside each fixture, runs its
 helm-unittest suites from `chart/tests/unit`, renders it in each mode in
 `chart/tests/modes` and validates the objects with kubeconform, custom
-resources included, and checks the contract refusal. It needs helm with
+resources included, and checks the contract refusal and the peer CA's
+key type and validity. It needs helm with
 the unittest plugin, kubeconform, go and curl; `KUBERNETES_VERSION`,
 `KUBERNETES_SCHEMA_REF`, `CRDS_CATALOG_REF` and `MXL_K8S_REF` pin the
 schemas. The readiness vectors
