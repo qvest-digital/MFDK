@@ -12,8 +12,9 @@ apart from what each engine voter reports, so neither becomes a
 divergence between replicas.
 
 This page describes the panic catch in `reduce` and `derive`, the fault
-record, and the leader's verdict as a rule. The replica core does not
-call them.
+record, how a replica halts on a fault, and the leader's verdict. The
+runtime does not yet connect the record and the catch to the replica
+core.
 
 ## Reduce and derive
 
@@ -130,9 +131,107 @@ slot; arming a second one fails. A record that is empty, cut short or
 fails its checksum reads as none.
 
 `Recorded::halts` gives the tick a replica restarting with a record
-halts at: the faulted call's tick, when the command its restored state
-applied last is the one the call names. A fault of no call halts
-nothing. `Record::clear` empties the record.
+halts at: the faulted call's tick, when the command its state applied
+last before that tick is the one the call names (see below). A fault of
+no call halts nothing. `Record::clear` empties the record.
+
+## Halting on a fault
+
+A fault halts the replica's processing at the tick it was raised for,
+not its reducing. `timeline::Commands` holds the halt:
+
+| fault | how it reaches the timeline | the commands it falls on |
+|---|---|---|
+| `reduce` | `advance`'s `reduce` returns the position it faulted at | that command, held back from the state |
+| `derive` or `process` | `Commands::halt(stage, tick, None)` | those the tick applied |
+| a restart with a record | `Commands::halt` with the record's stage, tick and first command, see below | as above |
+
+A replica restarting with a record halts only on the state the fault
+was raised on. The restored snapshot may be older than the faulted tick,
+so the replica compares on the state reduced up to the tick boundary
+before it:
+
+```text
+restore the snapshot, replay the log
+advance up to the tick boundary before the record's tick
+Recorded::halts(Commands::last()) names the tick
+  -> Commands::halt(stage, tick, the record's first command)
+     the tick is reduced to first, then halted on
+otherwise -> no halt: the state differs from the one that faulted
+```
+
+The reducer runs ahead of processing, so the snapshot can also sit past
+that boundary, and a state restored from it cannot be reduced back to
+it. Unless no command applied from the faulted tick up to the
+snapshot's boundary, `Commands::last()` is then not the record's, and
+the replica restarts unhalted with the commands the fault fell on
+applied. That is bounded and does not crash-loop: a Void of one of them
+diverges the replica.
+
+A record whose first command is no longer pending, because a verdict
+voiding it committed before the restart, halts nothing: the tick no
+longer applies what faulted.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Halted: a fault at tick t
+  Halted --> Retrying: a command applies at a later tick u
+  Retrying --> Halted: another fault
+  Halted --> Restored: a Void for each command it falls on
+  Retrying --> Restored: a Void for each command it falls on
+  Restored --> Resumed: the tick at A_v, each Void held in time
+  Restored --> Restored: a Void held unresolved is restamped, to a later A_v
+  Restored --> Diverged: a Void held unresolved stands
+  Retrying --> Resumed: it falls on no command, tick u processed
+  Halted --> Diverged: one of them stands
+  Retrying --> Diverged: one of them stands
+```
+
+`Commands::halts(t)` says whether processing halts at tick `t`; the
+replica withholds such a tick (`withhold::Computed::halted`) and
+withdraws. It keeps reducing, and retries processing from the first tick
+after the fault that applied a command, including one the reducer
+applied before the fault was raised, so a corrective command is a way
+out. A later fault halts again; the first stays the one reported until
+the leader decides it.
+
+The timeline keeps the state from before each tick that applied
+commands, off the tick thread, until `Commands::processed` reports the
+tick processed, and past that while a fault falls on the tick. While a
+`derive` or `process` fault awaits its verdict, later ticks keep only
+the commands they applied, not a state. Once every command the fault
+falls on is voided, the state from before the fault's tick returns and
+the commands applied since are pending again; a command `reduce`
+faulted on just leaves. Either way processing halts until the tick at
+A_v, the latest apply point of those Voids, also on a replica that a
+retry had resumed, so every replica that faulted alike resumes at that
+tick on equal state. A later fault, such as one in `reduce` on a command
+pending again, halts from its own tick. While that hold still halts
+processing, the later fault's Voids extend it: processing resumes only
+at the latest A_v of every Void in force, and past it while any of them
+is held unresolved. A fault that falls on no command ends once a later
+tick is processed.
+
+A Void takes effect once `Commands::advance` reaches A_v, unless the
+replica holds it unresolved: it learned the Void's commit past its apply
+deadline, as every voter does when the commit waits for a new leader
+longer than the lead. The replica then halts past A_v until the leader
+decides the Void, as it decides any entry held unresolved:
+
+| some engine voter took the Void in time, or A_v is at or past the restamp point | none can take it in time any more |
+|---|---|
+| it stands: where a voter took it in time, a replica that held it unresolved has reduced past A_v and is diverged; where A_v is at or past the restamp point, none has | `Decide` restamps it to a new A_v, at which every replica it halts resumes |
+
+None can take it in time once every engine voter processed past A_v or
+holds it unresolved; a voter its fault halted never processes past it.
+A Void is restamped however often it was late, never voided, so a
+common-mode fault diverges no replica across a change of leader. A
+replica that held the Void in time but processed the tick at A_v before
+it took effect cannot resume there, and is diverged.
+
+The replica reports its fault in the report's top-level `fault` field
+until then: the stage, the tick, and the first and last command it falls
+on by slot.
 
 ## The leader's verdict
 
@@ -161,3 +260,42 @@ whichever is the baseline.
 `decide::unattributed` gives the tick at which a majority of engine
 voters halted with no command applied in it, from the ticks the halted
 voters report. There is no command to void for it.
+
+`Leader::faults` asks `on_fault` about each command the engine voters'
+reported faults fall on, with what each voter reports of it
+(`Contact::seen`), and appends one `FaultVerdict` entry per command. A
+Void carries its apply point A_v, stamped as a restamp is, with the lead
+and the extra lead of a decision, one A_v for every Void of a call. It
+has an apply deadline like any entry with an apply point: a commit
+learned at or after it leaves the Void unresolved, and ticks from A_v
+hold it (see [Contact and the fence](contact.md)) until `Leader::decide`
+restamps it or lets it stand (see above). `Leader::faults`
+returns the tick of `unattributed` as the alarm
+`process_fault_unattributed`. `Leader::decide` leaves an entry with a
+command a fault falls on to this verdict, whether the leader holds the
+command pending or took it out. The entry carries the command's slot,
+apply point included. Each replica applies it in log order:
+
+| on this replica the command | voided | stands |
+|---|---|---|
+| is one its own fault falls on | once each of them is voided: restored, halted until A_v, past it while a Void is held unresolved, and resumed there | diverged: resyncs from a donor |
+| is pending | leaves the timeline | diverged if held back past its apply point |
+| lies between two commands of its own fault, or past its state | nothing | nothing |
+| was applied | diverged; an on-air reversal counted once a tick from its apply point was processed (`Commands::reversals`) | nothing |
+
+A fault falls on the slots from the first to the last command its tick
+applied. A slot in between that the tick did not take holds a command
+admission refused or took as a duplicate. A replica whose own fault
+spans it leaves it alone, so a fault on every engine voter diverges none
+of them and the set keeps its donors. A replica whose own fault does not
+span it cannot tell it from a command it applied: it counts a reversal
+for each such slot between two commands of another voter's fault, which
+it applied and is diverged by anyway.
+
+A voided command is refused with the reason `reduce_fault`,
+`derive_fault` or `process_fault` (`Stage::reason`), the same label as
+the voided-command count. A replica that already answered the command
+and processed past its apply point, as one that retried at a later tick
+before the verdict did, does not revise that answer: the client keeps
+it. The time a halted minority may sit before it is removed from the
+set is not bounded yet.
