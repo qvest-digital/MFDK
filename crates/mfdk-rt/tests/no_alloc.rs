@@ -1,7 +1,7 @@
-//! The RT halves of the rings, the params feed, the hand-off slot and the
-//! writer token make
-//! no allocation and no free. Under RealtimeSanitizer (`--cfg mfdk_rtsan`)
-//! the same code also makes no blocking call, and an allocation aborts.
+//! The RT halves of the rings, the params feed with its input changes, the
+//! hand-off slot and the writer token make no allocation and no free. Under
+//! RealtimeSanitizer (`--cfg mfdk_rtsan`) the same code also makes no
+//! blocking call, and an allocation aborts.
 
 // Tests run off RT; clippy.toml is for the library.
 #![allow(
@@ -12,10 +12,11 @@
 
 use std::hint::black_box;
 
+use mfdk_describe::tick::InputState;
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
-use mfdk_rt::params::{Slot, feed};
+use mfdk_rt::params::{Change, Slot, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
 
@@ -40,7 +41,8 @@ fn a_ring_pushes_and_pops_without_allocating() {
 }
 
 // Taking params that replace earlier ones hands the earlier ones back on
-// the return ring: the RT side frees nothing.
+// the return ring, and an input's change is copied out of its ring: the RT
+// side frees nothing.
 #[test]
 fn taking_params_frees_nothing() {
     let (mut feeder, mut taker) = feed::<Vec<u8>>();
@@ -51,10 +53,20 @@ fn taking_params_frees_nothing() {
         };
         assert!(feeder.push(slot, 0, 0).is_ok());
     }
+    let absent = Change {
+        from: 1,
+        input: 0,
+        state: InputState::Absent,
+    };
+    assert!(feeder.change(absent).is_ok());
     feeder.cover(3);
-    let (lens, n) = rt(|| [0, 1, 2].map(|k| taker.take(k).map(Vec::len)));
+    let ((lens, changes), n) = rt(|| {
+        let lens = [0, 1, 2].map(|k| taker.take(k).map(Vec::len));
+        (lens, [0, 1, 2].map(|k| taker.change(k)))
+    });
     assert_eq!(n, 0);
     assert_eq!(lens, [Some(8), Some(8), Some(16)]);
+    assert_eq!(changes, [None, Some(absent), None]);
     feeder.reclaim();
 }
 

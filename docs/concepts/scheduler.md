@@ -67,6 +67,14 @@ full the RT side leaks them: it forgets the params, so their destructor
 never runs and their memory stays allocated until the process exits,
 and adds one to a counter the reducer's end reads.
 
+The committed state of each input travels on a ring of its own beside
+the slots: a `Change` names the input, the state and the first tick it
+applies to, and the reducer pushes it before it covers that tick. A
+change from a tick already covered answers `Covered`, since a replica
+may have computed that tick without it, and a full ring `Busy`. Once
+tick k's params are taken, the lane takes every change from k or
+earlier, so `process` sees the state in force at the tick's index.
+
 The writer token of an output names a tick and its holder, the thread
 that runs `process` or the clock thread. Each claims the tick by
 compare-and-swap; the holder releases it to the next tick after its

@@ -263,6 +263,12 @@ mod tests {
         fn events(&self, _: &str) -> mfdk::Read<mfdk::Envelope<'_>> {
             mfdk::Read::Missing
         }
+        fn state(&self, _: &str) -> mfdk::InputState {
+            mfdk::InputState::Live
+        }
+        fn source(&self, _: &str) -> Option<mfdk::Source<'_>> {
+            None
+        }
     }
     struct Grain([u8; 4096]);
     impl mfdk::Outputs for Grain {

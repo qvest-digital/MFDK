@@ -167,8 +167,14 @@ fn ring_bytes(
             };
             let width = count(&frame["width"], parameters, types)?;
             let height = count(&frame["height"], parameters, types)?;
-            // A v210 line packs 48 pixels into 128 bytes.
-            let line = mul("a video line", width.div_ceil(48), 128)?;
+            // A v210 line packs 48 pixels into 128 bytes; v210a adds a key
+            // line of three 10-bit values a 32-bit word.
+            let mut line = mul("a video line", width.div_ceil(48), 128)?;
+            if out["format"] == "video/v210a" {
+                line = line
+                    .checked_add(mul("a key line", width.div_ceil(3), 4)?)
+                    .ok_or_else(|| err("a video line overflows 64 bits"))?;
+            }
             mul("the ring", mul("the ring", units, line)?, height)?
         }
         _ => mul("the ring", units, DATA_GRAIN)?,

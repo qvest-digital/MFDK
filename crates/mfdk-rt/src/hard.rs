@@ -126,7 +126,7 @@ fn compute<P, M: IndexMath>(
     } else {
         lane.place()
     };
-    let Some(params) = lane.params.take(tick) else {
+    if lane.params.take(tick).is_none() {
         if !unprepared {
             lane.unprepared = Some(tick);
             lane.pending.push_back(Pending {
@@ -139,7 +139,9 @@ fn compute<P, M: IndexMath>(
             });
         }
         return Ok(false);
-    };
+    }
+    lane.commit_inputs(tick);
+    let params = lane.params.take(tick).expect("params covering the tick");
     let inputs = TickInputs(&lane.inputs);
     let mut outputs = TickOutputs {
         outputs: &lane.outputs,
