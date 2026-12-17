@@ -20,7 +20,7 @@ pub use mfdk_describe::describe::{
     StateClass, TelemetryType, UiBundle, Verify, Video,
 };
 pub use mfdk_describe::envelope::{Envelope, EnvelopeError, EnvelopeWriter};
-pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Reject, apply};
+pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, Reject, apply, derive};
 pub use mfdk_describe::tick::{
     Inputs, Ins, Outcome, Outputs, Outs, Read, Samples, SamplesMut, Tick,
 };

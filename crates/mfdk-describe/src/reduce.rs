@@ -8,9 +8,25 @@
 //! ```text
 //! state --clone--> scratch --reduce--> Ok:  scratch == state ? unchanged : applied
 //!                                      Err: failed(code), state kept
+//!                                      panic: fault, state kept
 //! applied, not a value of the state type -> failed(state_invalid), state kept
 //! applied, encoded above the bound       -> failed(state_too_large), state kept
 //! ```
+//!
+//! A rejection is a result: every replica records it alike. A [`Fault`] is
+//! none: nothing is applied, and what becomes of the command is the
+//! leader's verdict on what every engine voter reports.
+//!
+//! A panic is caught only where it unwinds, so a build with
+//! `panic = "abort"` is refused.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+#[cfg(panic = "abort")]
+compile_error!(
+    "MFDK catches a panic in reduce and derive as a fault, which needs panic = \"unwind\"; \
+     remove panic = \"abort\" from the build profile"
+);
 
 use mfdk_time::{IndexMath, Rate};
 
@@ -126,23 +142,34 @@ pub enum Effect {
     Failed(&'static str),
 }
 
+/// A fault `reduce` or `derive` raised. Nothing is applied.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fault {
+    /// The function's code panicked.
+    Panicked,
+    /// The state did not encode for a reason the build is at fault for,
+    /// such as a state type outside the vocabulary's rules.
+    Build(Error),
+}
+
 /// Applies `cmd` to `state` with the function's `reduce` entry point, on a
-/// copy, and keeps the
-/// copy only when `reduce` succeeded and the copy encodes, to at most
-/// `max_bytes`. The result depends on the state, the command and `ctx`
-/// alone. An error is a fault of the build, such as a state type outside
-/// the vocabulary's rules.
+/// copy, and keeps the copy only when `reduce` succeeded and the copy
+/// encodes, to at most `max_bytes`. The result depends on the state, the
+/// command and `ctx` alone. A panic in `reduce` drops the copy and leaves
+/// `state` as it was.
 pub fn apply<F: EntryPoints>(
     state: &mut F::State,
     cmd: &F::Command,
     ctx: &ApplyCtx<'_, F::Config>,
     max_bytes: usize,
-) -> Result<Effect, Error>
+) -> Result<Effect, Fault>
 where
     F::State: Clone + PartialEq,
 {
     let mut scratch = state.clone();
-    if let Err(reject) = F::run_reduce(&mut scratch, cmd, ctx) {
+    // A panic leaves only the copy half-reduced, and the copy is dropped.
+    let reduced = catch_unwind(AssertUnwindSafe(|| F::run_reduce(&mut scratch, cmd, ctx)));
+    if let Err(reject) = reduced.map_err(|_| Fault::Panicked)? {
         return Ok(Effect::Failed(reject.code()));
     }
     if scratch == *state {
@@ -153,11 +180,17 @@ where
         Err(e) if matches!(e.kind, ErrorKind::OutOfRange | ErrorKind::TooLong) => {
             return Ok(Effect::Failed("state_invalid"));
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(Fault::Build(e)),
     };
     if bytes.len() > max_bytes {
         return Ok(Effect::Failed("state_too_large"));
     }
     *state = scratch;
     Ok(Effect::Applied)
+}
+
+/// Turns `state` into the parameters each tick reads, with the function's
+/// `derive` entry point. A panic in `derive` is a [`Fault::Panicked`].
+pub fn derive<F: EntryPoints>(state: &F::State, cfg: &F::Config) -> Result<F::Params, Fault> {
+    catch_unwind(AssertUnwindSafe(|| F::run_derive(state, cfg))).map_err(|_| Fault::Panicked)
 }
