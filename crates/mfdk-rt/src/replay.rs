@@ -32,8 +32,12 @@
 //! another digest than the committed one while the input is live or
 //! repeats a grain of it ([`crate::lane`]). Such a tick ends the attempt
 //! as [`End::Apart`] before `process` runs it.
+//!
+//! A panic in `process` is caught and ends the attempt as a fault at
+//! that tick; the replay's signal state is dropped with it.
 
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mfdk_describe::tick::{InputState, Inputs, Outcome, Outputs, Tick};
@@ -123,6 +127,8 @@ pub enum End<F> {
     Apart { tick: u64, input: usize },
     /// Tick `tick` ran without the denormal mode, or `process` changed it.
     Fpenv { tick: u64 },
+    /// `process` panicked in tick `tick`.
+    Fault { tick: u64 },
     /// Asked to. An offer out then stays with the tick thread, which may
     /// still take it.
     Stopped,
@@ -204,7 +210,14 @@ where
         let mode = fpenv::is_set();
         let (ins, outs) = a.history.views();
         let mut tick = Tick::new(range, times.start, ins, outs);
-        process(&mut *state, &mut tick, a.log.params());
+        let params = a.log.params();
+        // The state is dropped on a panic, so none of it is seen again.
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            process(&mut *state, &mut tick, params);
+        }));
+        if ran.is_err() {
+            return End::Fault { tick: k };
+        }
         if !(mode && fpenv::is_set()) {
             return End::Fpenv { tick: k };
         }
@@ -759,6 +772,35 @@ mod tests {
         let keeps = |_: &mut (), _: &mut Tick<'_>, _: &u64| Outcome::Write;
         let end = run(&mut a, core(13), keeps, &mut giver, &clock, &stop);
         assert_eq!(end, End::Fpenv { tick: 13 });
+    }
+
+    // A panic in `process` on the replay thread is a fault, as on the tick
+    // thread: it ends the attempt at that tick, on the replay thread.
+    #[test]
+    fn a_panic_in_process_ends_the_attempt_as_a_fault() {
+        fpenv::set();
+        let s = schedule();
+        let clock = clocked(due(100), true);
+        let inputs = [input(0)];
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log: fails(20),
+            history: ring(0, 100),
+        };
+        let (mut giver, _taker) = slot();
+        let core = Offer {
+            at: 11,
+            state: Box::new(()),
+        };
+        let panics = |_: &mut (), t: &mut Tick<'_>, _: &u64| {
+            assert_ne!(t.index(), 13, "process faults at 13");
+            Outcome::Write
+        };
+        let stop = AtomicBool::new(false);
+        let end = run(&mut a, core, panics, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Fault { tick: 13 });
+        assert_eq!(a.log.advanced, [11, 12, 13]);
     }
 
     // The replay runs off the tick thread, which takes the state after the

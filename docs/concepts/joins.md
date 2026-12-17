@@ -151,6 +151,9 @@ sequenceDiagram
         R->>R: advance the copy to k: reduce, derive
         R->>H: read tick k's inputs
         R->>R: process
+        alt process panicked
+            R-->>R: a fault at k
+        end
         R->>R: judge the pace
     end
 ```
@@ -189,6 +192,9 @@ sequenceDiagram
 - **Denormal mode.** A tick run without the mode, or one `process` left
   changed, ends the attempt: its state would differ from the other
   replicas'.
+- **Fault.** A panic in `process` is caught and ends the attempt as a
+  fault at that tick (`End::Fault`). The signal state is dropped on the
+  replay thread; no offer is out while `process` runs.
 
 The hand-off slot (`mfdk_rt::handoff`) holds one offer at a time and
 one answer. The tick thread asks for each tick's state from its first
