@@ -888,6 +888,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// opened where their flows exist and the member flows of its outputs
     /// created. A replicated profile needs a `fence`.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::disallowed_methods, reason = "a lane is built off RT")]
     pub fn new(
         domain: &'d Domain<'l>,
         schedule: Schedule<M>,
@@ -1297,6 +1298,7 @@ pub(crate) fn data_inode(domain: &Domain<'_>, id: &str) -> u64 {
 
 /// The output `spec` describes, with its member flow created, and its
 /// scratch slots.
+#[expect(clippy::disallowed_methods, reason = "an output is built off RT")]
 fn output<'d, 'l>(
     domain: &'d Domain<'l>,
     spec: OutputSpec,

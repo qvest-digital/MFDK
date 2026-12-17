@@ -12,6 +12,9 @@
 //! | contact | no | non-RT set | SCHED_FIFO at the band's highest |
 //! | pull function, reducer, replay | yes | non-RT set | SCHED_OTHER |
 
+// Set-up runs at start, before any RT thread, and formats its report.
+#![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
+
 use std::ffi::CStr;
 use std::path::Path;
 use std::{env, fmt, fs, io, mem, ptr};

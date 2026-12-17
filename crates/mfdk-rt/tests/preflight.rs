@@ -1,6 +1,13 @@
 //! The preflight against this host's CPU, which CI's runners give at the
 //! baseline or above.
 
+// Tests run off RT; clippy.toml is for the library.
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+
 use std::ffi::OsString;
 use std::process::Command;
 use std::{fs, io};

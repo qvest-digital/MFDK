@@ -2,6 +2,9 @@
 //! has every feature of the BOM's baseline, else exits 78
 //! (`mfdk_rt::preflight`).
 
+// The preflight runs before the engine, and formats its refusal.
+#![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
+
 use std::os::unix::process::CommandExt;
 use std::process::{Command, exit};
 use std::{env, fs};

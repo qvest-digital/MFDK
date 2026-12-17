@@ -16,6 +16,15 @@
 //! `docs/concepts/scheduler.md` describes the threads and rings.
 
 #![cfg_attr(mfdk_rtsan, feature(sanitize))]
+// Unit tests run off RT; clippy.toml is for the library.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types
+    )
+)]
 
 pub mod clock;
 pub mod fpenv;
@@ -23,6 +32,8 @@ pub mod gate;
 pub mod hard;
 pub mod host;
 pub mod lane;
+#[cfg(mfdk_lint_probe)]
+pub mod lint_probe;
 pub mod opener;
 pub mod params;
 pub mod preflight;

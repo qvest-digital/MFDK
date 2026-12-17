@@ -37,6 +37,10 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Every entry of the RT deny list still names something clippy flags.
+      - name: RT lints
+        run: python3 .github/scripts/rt_lints.py
+
       # An RT priority limit of 49, a nice limit of 40 and no memlock limit
       # let the RT set-up tests take SCHED_FIFO, nice -20 and lock memory;
       # without them they see only the refusals, which they also run with

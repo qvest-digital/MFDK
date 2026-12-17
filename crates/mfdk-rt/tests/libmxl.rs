@@ -1,6 +1,13 @@
 //! The tick loops against libmxl, on a tmpfs domain. Ignored unless
 //! MFDK_DOMAIN_RUNTIME names a domain runtime's prefix.
 
+// Tests run off RT; clippy.toml is for the library.
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

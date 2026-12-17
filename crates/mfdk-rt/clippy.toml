@@ -1,0 +1,53 @@
+# What RT code may not call: each blocks, sleeps, takes a lock or
+# formats. Allocation is the no-allocation gate's (src/gate.rs). Modules
+# that run off RT allow these lints with a reason. The methods are listed
+# beside their types: they catch a call on a value whose type the module
+# never names.
+disallowed-methods = [
+  { path = "std::sync::Mutex::lock", reason = "MFDK-LNT-002: blocks on a lock" },
+  { path = "std::sync::RwLock::read", reason = "MFDK-LNT-002: blocks on a lock" },
+  { path = "std::sync::RwLock::write", reason = "MFDK-LNT-002: blocks on a lock" },
+  { path = "std::sync::Condvar::wait", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::Condvar::wait_while", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::Condvar::wait_timeout", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::Condvar::wait_timeout_ms", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::Condvar::wait_timeout_while", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::Barrier::wait", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::Once::call_once", reason = "MFDK-LNT-002: lazy init blocks" },
+  { path = "std::sync::OnceLock::get_or_init", reason = "MFDK-LNT-002: lazy init blocks" },
+  { path = "std::sync::OnceLock::wait", reason = "MFDK-LNT-002: blocks until initialised" },
+  { path = "std::sync::LazyLock::force", reason = "MFDK-LNT-002: lazy init blocks" },
+  { path = "std::sync::mpsc::Receiver::recv", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::thread::sleep", reason = "MFDK-LNT-002: sleeps; RT waits on the clock" },
+  { path = "std::thread::park", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::thread::park_timeout", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::thread::yield_now", reason = "MFDK-LNT-002: yields the CPU" },
+  { path = "std::thread::JoinHandle::join", reason = "MFDK-LNT-002: blocks" },
+  { path = "libc::sleep", reason = "MFDK-LNT-002: sleeps" },
+  { path = "libc::usleep", reason = "MFDK-LNT-002: sleeps" },
+  { path = "libc::nanosleep", reason = "MFDK-LNT-002: sleeps" },
+  { path = "libc::clock_nanosleep", reason = "MFDK-LNT-002: sleeps; RealtimeSanitizer does not intercept it" },
+  { path = "libc::sched_yield", reason = "MFDK-LNT-002: yields the CPU" },
+  { path = "libc::stat", reason = "MFDK-LNT-002: a file system call" },
+  { path = "libc::fstat", reason = "MFDK-LNT-002: a file system call" },
+  { path = "libc::futimens", reason = "MFDK-LNT-002: a file system call" },
+  { path = "std::fs::metadata", reason = "MFDK-LNT-002: a file system call" },
+  { path = "mfdk_mxl::domain::Domain::reader", reason = "MFDK-LNT-002: opens a flow" },
+  { path = "mfdk_mxl::domain::Domain::grain_writer", reason = "MFDK-LNT-002: creates a flow" },
+  { path = "mfdk_mxl::domain::Domain::sample_writer", reason = "MFDK-LNT-002: creates a flow" },
+  { path = "mfdk_mxl::domain::Domain::flow_def", reason = "MFDK-LNT-002: reads a file" },
+  { path = "mfdk_mxl::domain::Domain::collect_stale", reason = "MFDK-LNT-002: walks the domain" },
+  { path = "std::string::ToString::to_string", reason = "MFDK-LNT-002: formats" },
+]
+disallowed-macros = [
+  { path = "std::format", reason = "MFDK-LNT-002: formats" },
+  { path = "std::println", reason = "MFDK-LNT-002: formats and writes" },
+  { path = "std::eprintln", reason = "MFDK-LNT-002: formats and writes" },
+]
+disallowed-types = [
+  { path = "std::sync::Mutex", reason = "MFDK-LNT-002: a lock" },
+  { path = "std::sync::RwLock", reason = "MFDK-LNT-002: a lock" },
+  { path = "std::sync::Condvar", reason = "MFDK-LNT-002: blocks" },
+  { path = "std::sync::Barrier", reason = "MFDK-LNT-002: blocks" },
+]

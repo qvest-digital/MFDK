@@ -2,6 +2,13 @@
 //! no allocation and no free. Under RealtimeSanitizer (`--cfg mfdk_rtsan`)
 //! the same code also makes no blocking call, and an allocation aborts.
 
+// Tests run off RT; clippy.toml is for the library.
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+
 use std::hint::black_box;
 
 use mfdk_rt::gate::{Counting, rt};

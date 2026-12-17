@@ -15,6 +15,9 @@
 //! purpose, so a kernel that withholds their HWCAPs does not fail the
 //! check.
 
+// The preflight runs before the engine, and formats its refusal.
+#![allow(clippy::disallowed_macros, clippy::disallowed_methods)]
+
 use std::ffi::OsString;
 use std::io;
 

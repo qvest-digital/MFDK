@@ -4,6 +4,13 @@
 //! limit lowered and the capability dropped, in a child process of this
 //! test binary, so it runs whatever this host grants.
 
+// Tests run off RT; clippy.toml is for the library.
+#![allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+
 use std::ffi::CString;
 use std::path::Path;
 use std::process::Command;
