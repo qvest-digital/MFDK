@@ -94,20 +94,30 @@ fn count(expr: &Value, parameters: &Value, types: &Map<String, Value>) -> Result
     largest.ok_or_else(|| err(format!("{expr} is not a count")))
 }
 
-/// The domain's rate as (numerator, denominator), a parameter at its
-/// default.
-fn rate(domain: &Value, parameters: &Value) -> Result<(u64, u64), Error> {
+/// Every rate a booking can run the domain at, as (numerator,
+/// denominator): the literal, or each of the rate parameter's allowed
+/// rates. A rate parameter without them takes any rate, which no ring is
+/// large enough for.
+fn rates(domain: &Value, parameters: &Value) -> Result<Vec<(u64, u64)>, Error> {
     let r = &domain["rate"];
-    let (n, d) = match r.get("param").and_then(Value::as_str) {
-        Some(p) => {
-            let v = &parameters[p]["default"];
-            (v["numerator"].as_u64(), v["denominator"].as_u64())
-        }
-        None => (r["lit"][0].as_u64(), r["lit"][1].as_u64()),
-    };
-    match (n, d) {
+    let rate = |n: &Value, d: &Value| match (n.as_u64(), d.as_u64()) {
         (Some(n), Some(d)) if n > 0 && d > 0 => Ok((n, d)),
         _ => Err(err(format!("{r} is not a rate"))),
+    };
+    match r.get("param").and_then(Value::as_str) {
+        None => Ok(vec![rate(&r["lit"][0], &r["lit"][1])?]),
+        Some(p) => parameters[p]["rational"]["rates"]
+            .as_array()
+            .filter(|rates| !rates.is_empty())
+            .ok_or_else(|| {
+                err(format!(
+                    "the rate parameter {p} declares no allowed rates, so the output rings \
+                     and the skew budget have no rate to be sized at"
+                ))
+            })?
+            .iter()
+            .map(|v| rate(&v["numerator"], &v["denominator"]))
+            .collect(),
     }
 }
 
@@ -120,8 +130,12 @@ fn ring_bytes(
     types: &Map<String, Value>,
 ) -> Result<u64, Error> {
     let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
-    let (n, d) = rate(domain, parameters)?;
-    let units = mul("the history", HISTORY_MS, n)?.div_ceil(mul("the rate", 1000, d)?) + 1;
+    // The fastest rate holds the most grains or samples.
+    let mut units = 0;
+    for (n, d) in rates(domain, parameters)? {
+        let history = mul("the history", HISTORY_MS, n)?.div_ceil(mul("the rate", 1000, d)?);
+        units = units.max(history + 1);
+    }
     let geometry = &out["geometry"];
     Ok(match out["kind"].as_str() {
         Some("audio") => mul(
@@ -183,13 +197,16 @@ fn merge(
     entry["preference"] = "Ordered".into();
     if !l3 {
         let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
-        let (n, d) = rate(domain, parameters)?;
-        let tau_ms = 1000.0 * d as f64 / n as f64;
-        let hold = if kind == "video" {
-            HOLD_MS.min(tau_ms - CONTACT_WINDOW_MS)
-        } else {
-            HOLD_MS
-        };
+        // The slowest rate holds a video grain longest.
+        let mut hold: f64 = 0.0;
+        for (n, d) in rates(domain, parameters)? {
+            let tau_ms = 1000.0 * d as f64 / n as f64;
+            hold = hold.max(if kind == "video" {
+                HOLD_MS.min(tau_ms - CONTACT_WINDOW_MS)
+            } else {
+                HOLD_MS
+            });
+        }
         let budget = 2.0 * (hold + CONTACT_WINDOW_MS + 2.0 * guard_ms + WRITER_JITTER_MS);
         entry["skewBudget"] = format!("{:.1}ms", (budget * 10.0).ceil() / 10.0).into();
     }

@@ -16,6 +16,8 @@ pub struct FieldAttrs {
     pub range: Option<(i64, i64)>,
     pub max_len: Option<u32>,
     pub view_skip: bool,
+    pub rates: Option<Vec<LitStr>>,
+    pub provisional: Option<Ident>,
 }
 
 /// Reads a field's attributes, refusing a key outside `allowed`.
@@ -42,6 +44,8 @@ pub fn field_attrs(attrs: &[Attribute], allowed: &[&str]) -> Result<FieldAttrs> 
                 one_of(meta, &["skip"])?;
                 out.view_skip = true;
             }
+            "rates" => out.rates = Some(strings(meta)?),
+            "provisional" => out.provisional = meta.path.get_ident().cloned(),
             _ => unreachable!("keys are checked against `allowed`"),
         }
         Ok(())
@@ -162,7 +166,46 @@ pub fn check_type(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
             format!("`range` reaches outside {min}..={max}"),
         ));
     }
-    check_default(ty, attrs)
+    check_default(ty, attrs)?;
+    check_rates(ty, attrs)
+}
+
+/// Refuses an allowed-rate set on a type other than `Rational`, an empty one, a
+/// value a `Rational` cannot read, a repeated value, and a literal default
+/// outside the set.
+fn check_rates(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
+    let Some(values) = &attrs.rates else {
+        return Ok(());
+    };
+    if last_name(ty).as_deref() != Some("Rational") {
+        return Err(Error::new(ty.span(), "`rates` is a Rational parameter's"));
+    }
+    let Some(first) = values.first() else {
+        return Err(Error::new(ty.span(), "`rates` names at least one rate"));
+    };
+    let mut seen = Vec::new();
+    for v in values {
+        let text = v.value();
+        if !rational(&text) {
+            return Err(Error::new(v.span(), "a rate is `\"n/d\"`, d at least 1"));
+        }
+        if seen.contains(&text) {
+            return Err(Error::new(v.span(), format!("`{text}` is given twice")));
+        }
+        seen.push(text);
+    }
+    if let Some(Expr::Lit(syn::ExprLit {
+        lit: Lit::Str(default),
+        ..
+    })) = attrs.default.as_ref().map(peel_expr)
+        && !seen.contains(&default.value())
+    {
+        return Err(Error::new(
+            first.span(),
+            format!("`rates` holds the default `{}`", default.value()),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a literal default outside the field's range or integer type, or

@@ -62,6 +62,8 @@ pub enum ErrorKind {
     TooLong,
     /// A string that is not one of the enum's values.
     UnknownValue,
+    /// A value outside the field's allowed set.
+    NotAllowed,
     /// A string that does not match [`UUID_PATTERN`](crate::vocab::UUID_PATTERN).
     MalformedId,
     /// A member that the struct does not declare.
@@ -83,6 +85,7 @@ impl fmt::Display for Error {
             ErrorKind::OutOfRange => f.write_str("integer out of range")?,
             ErrorKind::TooLong => f.write_str("longer than max_len")?,
             ErrorKind::UnknownValue => f.write_str("not a value of the enum")?,
+            ErrorKind::NotAllowed => f.write_str("not in the allowed set")?,
             ErrorKind::MalformedId => f.write_str("not an IS-04 resource id")?,
             ErrorKind::UnknownField => f.write_str("unknown field")?,
             ErrorKind::MissingField => f.write_str("missing field without a default")?,
@@ -246,6 +249,9 @@ fn normalize(ty: &Type, value: &Value) -> Result<(Value, Value), Error> {
                         return Err(Error::here(ErrorKind::MissingField).within(&field.name));
                     }
                 };
+                if field.rates.as_ref().is_some_and(|set| !set.contains(&f)) {
+                    return Err(Error::here(ErrorKind::NotAllowed).within(&field.name));
+                }
                 if default.as_ref() != Some(&f) {
                     canonical.insert(field.name.clone(), c);
                 }
@@ -344,6 +350,22 @@ mod tests {
             item: Box::new(item),
             max_len: 4,
         }
+    }
+
+    #[test]
+    fn a_field_takes_only_a_value_of_its_allowed_set() {
+        let rate = |n: i64| json!({"numerator": n, "denominator": 1});
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new("rate", Type::Rational)
+                    .with_default(rate(50))
+                    .with_rates(vec![rate(25), rate(50)]),
+            ],
+        };
+        encode(&ty, &json!({"rate": rate(25)})).unwrap();
+        encode(&ty, &json!({})).unwrap();
+        let e = err(&ty, json!({"rate": rate(30)}));
+        assert_eq!((e.kind, e.at.as_str()), (ErrorKind::NotAllowed, "/rate"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ mfdk:
   chartContract: "0.0.0"
   component:
     name: "single"
-  descriptorDigest: "sha256:93c3e2d8cca0f604de18c7f78ce3fccfcdd9c672338fb74328a0f937efd46ffa"
+  descriptorDigest: "sha256:528785c3c48131ad03d0bd74662e7970fc67ae590aa5b6fcc9e9a7ed8c740d51"
   devices: []
   function: "single"
   hardRtDomains: 0

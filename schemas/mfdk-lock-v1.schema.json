@@ -3,10 +3,27 @@
   "$id": "https://github.com/qvest-digital/MFDK/schemas/mfdk-lock-v1.schema.json",
   "title": "mfdk-lock/v1",
   "type": "object",
-  "required": ["format", "descriptor"],
+  "required": ["format", "descriptor", "commands", "key"],
   "additionalProperties": false,
+  "$defs": {"digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}},
   "properties": {
     "format": {"const": "mfdk-lock/v1"},
-    "descriptor": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    "descriptor": {"$ref": "#/$defs/digest"},
+    "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
+    "key": {
+      "type": "object",
+      "required": [
+        "computeVersion", "derivationVersion", "stateMaxBytes", "depths", "extensions", "backends"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "computeVersion": {"type": "integer", "minimum": 0},
+        "derivationVersion": {"type": "integer", "minimum": 0},
+        "stateMaxBytes": {"type": "integer", "minimum": 1},
+        "depths": {"type": "object", "additionalProperties": {"enum": [1, 2, 3]}},
+        "extensions": {"type": "array"},
+        "backends": {"type": "array"}
+      }
+    }
   }
 }

@@ -61,12 +61,15 @@ both drafts share excludes it.
 64-bit integers stop at `2^53 - 1` so that every integer has one exact
 canonical form and reaches an ECMAScript client unchanged.
 
-A struct field's entry is its type's object with up to three members
-beside the type name: `default`, the value an absent field takes, written
-with every field of it present; `change` on parameters, one of `roll`,
-`key` and `breaking`; and `description`. A field without a default is
-required. A rendering can leave the descriptions out, so documentation
-edits change nothing that is compared.
+A struct field's entry is its type's object with members beside the
+type name: `default`, the value an absent field takes, written with every
+field of it present; `change` on parameters, one of `roll`, `key` and
+`breaking`; `provisional` on a `breaking` parameter's undecided default;
+`view` on state fields; and `description`. A field without a default is
+required. A `Rational` parameter with an allowed-rate set carries it in
+its type object, `{"rational": {"rates": [..]}}`. A rendering can leave
+the descriptions out, so documentation edits change nothing that is
+compared.
 
 ```json
 {"struct": {
@@ -232,14 +235,67 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 - an NMOS sender or receiver while IS-04 is off, a log event of more
   than five fields, a telemetry array of no items or rate outside 1 to
   60, or a reference essence that names no output;
-- an `unbounded` component that offers lockstep or 2 + W and declares a
-  rate parameter, or a compute per tick above half a tick. A joiner
-  replays the log at twice real time. A rate parameter admits rates
-  without bound, so it has no fastest rate to hold the bound at.
-  `computeUs` is the compute at the largest accepted block, and a
-  smaller block takes it scaled linearly, as its tick is, so the bound
-  `2 * computeUs * rate <= 1000000 * largest block` holds at every
-  accepted block or at none.
+- an `unbounded` component on a `soft-rt-pull` domain, which has no
+  tick boundary to snapshot its signal state at;
+- an audio output of a profile offering lockstep or 2 + W that is not
+  at L3, a followed video input without a static frame cap, an event
+  output whose capacity times `maxEventBytes` exceeds a 4096-byte grain,
+  a platform narrowing to both platforms or without a reason, or a CPU
+  baseline without a reason;
+- a rate parameter without an allowed-rate set (`rates`) on a component
+  offering lockstep or 2 + W, so that its admission holds at every rate
+  a booking can choose;
+- a name pattern that does not compile, does not anchor every branch at
+  `^` and `$`, or holds a nested class or a class set operation (`&&`,
+  `--`, `~~`), which RE2 does not have and reads as literal characters;
+- an accelerator `arch` naming no string parameter of class `key`;
+- a parameter that sizes a domain's rate or block, an output geometry
+  or an input family's cardinality and is not `breaking`;
+- a domain the admission checks refuse, or a booking the change-class
+  sweep refuses: see [Change classes](../concepts/change-classes.md).
+
+### Admission
+
+`Admission::check` takes one domain at one rate and one block, in
+integers. The descriptor runs it at the literal rate, at each value of
+the rate parameter's allowed-rate set, or at the parameter's default
+for a rate parameter without a set, which only a component offering no
+redundant mode declares; each at the smallest and the largest accepted
+block. Each bound is linear in the
+block or the minimum of linear terms, so those two blocks hold the
+extremes. `computeUs` is the compute at the largest accepted block; a
+smaller block takes it scaled linearly.
+
+| Check | Holds when | Refused at |
+|---|---|---|
+| depth 1 in place | a domain with a video, data or event output has a tick of at least 2w | `depth` |
+| latency | C + J <= K + D, J taken as 0 | `computeUs` |
+| throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
+| half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
+
+w is the contact window, 8 ms, and tau the tick. A domain with a video,
+data or event output is discrete; any other is audio.
+
+| Domain | K + D at depth 1 | K + D at depth k > 1 | f |
+|---|---|---|---|
+| discrete | the smaller of 10 ms and tau - w | (k - 1) tau - w | 0 at depth 1, w above it |
+| audio | 10 ms | (k - 1) tau + 10 ms | 0 |
+
+Above depth 1 a discrete domain's commit of tick k blocks until the
+tick is committed or withheld, which can take the hold D + w. Tick
+k + 1 loses that hold from its latency bound, and the time f from the
+end of the compute to the fence is taken at its bound w. An audio
+commit returns once the block is in the ring, so audio keeps K + D and
+f = 0. J, the wake jitter, and the staging copy are measured where the
+function runs, so the build takes them as 0. Where the latency bound
+lies above the tick less f, the throughput bound is the one that
+refuses: at 25/1 and depth 3 a discrete domain is allowed 72 ms of
+latency and 32 ms of compute, and 48 kHz audio at block 256 and depth
+2 is allowed 15.33 ms of latency and 5.33 ms of compute. A joiner
+replays the log at twice real time, hence the half tick. The
+throughput and half-tick checks multiply both sides by the rate's
+numerator and the largest block, so nothing rounds; a product beyond
+128 bits is refused at `rate`.
 
 A refusal of a field of the state points at the field's entry under
 `/components/0/state/type/struct`, and one of a command argument under
@@ -273,12 +329,56 @@ for `Mode::Lockstep`, two engines and a witness for
 `Mode::TwoPlusWitness`. `enabled: false` runs a singleton, and `witness`
 is then ignored.
 
+### Digests and keys
+
+```mermaid
+flowchart LR
+  cmd["command entry<br/>(defaults resolved, docs out)"] -- "sha256 of RFC 8785" --> digest["digest"]
+  desc["descriptor"] --> comps["key components"]
+  comps --> key["compatibility key"]
+  kv["booking: key values"] --> key
+  core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline"] --> key
+  bv["booking: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
+```
+
+Each command entry carries `digest`: the SHA-256 of the RFC 8785 bytes
+of the entry with every default resolved and descriptions and `ui` left
+out. An omitted and an explicit default hash alike, and a doc edit keeps
+the digest.
+
+`key::key_components` reads the compute version, the state derivation
+version and `maxBytes`, each domain's depth, the extensions and the
+device backends from a descriptor. `key::compatibility_key` adds the
+booking's `key` values and the facts of the core and the binary, which
+the caller passes as `key::Core`; its CPU baseline is the one the binary
+is built at, the descriptor's raised `cpuBaseline` for that arch where
+one is declared. `key::config_hash` covers the booking's `breaking`
+values, the mode its mode keys select, and the member names of each
+input and output family. The mode is resolved against the profile, an
+omitted key taking the default mode's value, so `{"enabled": false}`
+and `{"enabled": false, "witness": true}` hash alike. All three are
+SHA-256 over RFC 8785 bytes.
+
+`family::resolve` maps a claim's port names to the descriptor's ports:
+a literal name first, then the first family of the direction, in
+declaration order, whose pattern matches. Members are ordered byte-wise.
+An unmatched port and an input family outside its cardinality are
+refused; a cardinality bounded by a parameter the booking omits takes
+the parameter's default. Patterns are matched with the `regex` crate,
+byte-wise with Unicode classes off. Its syntax is close to RE2's; the
+two constructs it adds inside a class, nesting and set operations, are
+refused at describe, and ASCII port names match alike under both.
+
+`descriptor::provisional` lists the JSON Pointer of every entry marked
+provisional: a profile, a geometry or a `breaking` parameter default.
+
 ### Lock and the descriptor test
 
-`mfdk.lock.json` is `{"descriptor": "sha256:<hex>", "format":
-"mfdk-lock/v1"}`: the digest of the descriptor's bytes, and no
-host-dependent field. `check_lock` compares a lock with the lock of the
-descriptor beside it.
+`mfdk.lock.json` holds `format` (`mfdk-lock/v1`), `descriptor` (the
+digest of the descriptor's bytes), `commands` (each command's digest)
+and `key` (the key components), and no host-dependent field. It is a
+function of the descriptor alone, and bytes that are no JSON have none. `check_lock` compares a lock with the
+lock of the descriptor beside it.
 
 `#[mfdk::function]` emits the test `mfdk_descriptor_is_current`. It runs
 `describe` twice and refuses a declaration that differs between the two

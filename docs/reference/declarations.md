@@ -50,7 +50,7 @@ vocabulary does; a larger value does not encode. Floats, `HashMap`,
 
 | Derive | On | Keys |
 |---|---|---|
-| `Parameters` | field | `default` and `change = roll \| key \| breaking` (both required), `range`, `max_len` |
+| `Parameters` | field | `default` and `change = roll \| key \| breaking` (both required), `range`, `max_len`, `rates`, `provisional` |
 | `Commands` | variant | `name`, `keys`, `affects`, `timing(modes, max_ahead_ms, late)`, `lock = none \| scheduled`, `role = viewer \| operator \| admin`, `ui(label, unit, group, order, continuous, max_rate_hz)` |
 | `Commands` | argument | `default`, `range`, `max_len` |
 | `State` | type | `version` |
@@ -85,6 +85,15 @@ vocabulary does; a larger value does not encode. Floats, `HashMap`,
   declaration: a default written as another expression, and text for a
   type named otherwise, such as an alias of `Rational`. A state's
   `Default::default()` panics on text its type cannot read.
+- `rates = ["25/1", "50/1"]` restricts a `Rational` parameter to an
+  allowed-rate set, written as `{"rational": {"rates": [..]}}` in the
+  descriptor and as an `enum` in its JSON Schema; the codec refuses a
+  value outside it. The derive refuses it on another type, empty, with
+  a value repeated or not of the form `"n/d"`, or with a literal
+  default outside the set.
+- `provisional` marks the default of a `breaking` parameter as one a
+  template or a tool chose, not yet decided; the derive refuses it on
+  any other class.
 - `view = skip` leaves a state field out of the view a client reads.
 - `version` is the derivation version of a component's state type,
   `State::VERSION`; a state type nested in another needs none.

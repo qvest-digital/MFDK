@@ -12,8 +12,10 @@
 
 use crate::codec::escape_pointer;
 use crate::declare::{AsValue, Commands, Rational, State, Vocabulary};
+use crate::describe::Kind;
 use crate::describe::{self, Component, Describe, DescribeError, Rate, StateClass};
 use crate::jcs;
+use crate::key;
 use crate::vocab::{Docs, Refs, Type, VocabError};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -73,13 +75,17 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
                 "a command names at least one key it writes",
             ));
         }
-        let entry = command
+        let mut entry = command
             .entry(Docs::Include)
             .map_err(vocab(&format!("{at}/args")))?;
+        entry["digest"] = key::command_digest(&command)
+            .map_err(vocab(&format!("{at}/args")))?
+            .into();
         commands.insert(command.name, entry);
     }
 
     let (profile, replicas) = d.render_profile()?;
+    let redundant = d.profile_decl().redundant();
     let mut domains = Map::new();
     let mut hard_rt = false;
     if d.domains.len() != 1 {
@@ -90,21 +96,36 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     }
     for domain in &d.domains {
         let at = domain.at();
-        let rate = rate_of(domain.rate.as_ref(), &params, &at)?;
-        let (block, largest) = domain.block.bounds(&params, &format!("{at}/block"))?;
+        let unbounded = d.state_class == StateClass::Unbounded;
+        let (rate, rates) = rates_of(domain.rate.as_ref(), &params, &at, redundant)?;
+        let (block, blocks) = domain.block.bounds(&params, &format!("{at}/block"))?;
         let entry = domain.render(rate, block)?;
         hard_rt |= entry["execution"] == "hard-rt";
-        domains.insert(domain.name().to_owned(), entry);
-        if d.state_class == StateClass::Unbounded && d.profile_decl().redundant() {
-            let Some(Rate::Lit(rate)) = domain.rate else {
-                return Err(DescribeError::new(
-                    format!("{at}/rate"),
-                    "a rate parameter has no fastest rate, so an unbounded component offering \
-                     lockstep or 2 + W takes a literal rate",
-                ));
-            };
-            half_tick(domain.compute_us.unwrap_or(0), largest, rate, &at)?;
+        if unbounded && entry["execution"] == "soft-rt-pull" {
+            return Err(DescribeError::new(
+                format!("{at}/execution"),
+                "an unbounded component has no pull domain: a pull loop holds its signal \
+                 state with no tick boundary to snapshot it at",
+            ));
         }
+        let admission = Admission {
+            compute_us: domain.compute_us.expect("a rendered domain"),
+            block_max: *blocks.end(),
+            depth: domain.depth,
+            discrete: d
+                .outputs
+                .iter()
+                .any(|o| o.domain == Some(domain.name()) && o.kind != describe::Audio::NAME),
+            half_tick: unbounded && redundant,
+        };
+        for rate in &rates {
+            for block in [*blocks.start(), *blocks.end()] {
+                admission
+                    .check(*rate, block)
+                    .map_err(|(key, reason)| DescribeError::new(format!("{at}/{key}"), reason))?;
+            }
+        }
+        domains.insert(domain.name().to_owned(), entry);
     }
 
     d.ports_once()?;
@@ -116,6 +137,13 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     for (i, output) in d.outputs.iter().enumerate() {
         let at = format!("/components/0/outputs/{i}");
         let entry = output.render(&at, &params, &d.inputs)?;
+        if entry["kind"] == "audio" && entry["identity"] != "L3" && d.profile_decl().redundant() {
+            return Err(DescribeError::new(
+                format!("{at}/identity"),
+                "an audio output of a profile offering lockstep or 2 + W is L3: its members \
+                 are merged page by page",
+            ));
+        }
         if !domains.contains_key(entry["domain"].as_str().expect("a name")) {
             return Err(DescribeError::new(
                 at,
@@ -141,11 +169,13 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         "inputs": inputs,
         "outputs": outputs,
         "commands": commands,
-        "devices": d.devices()?,
+        "devices": d.devices(&params)?,
     });
     if let Some(replicas) = replicas {
         component["replicas"] = replicas;
     }
+    describe::sizes_are_breaking(&component, &params)?;
+    describe::sweep::<F>(&d, &params)?;
     let mut descriptor = d.function_keys()?;
     if let Some(reference) = descriptor.get("referenceEssence")
         && !component["outputs"]
@@ -173,14 +203,24 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     Ok(Value::Object(descriptor))
 }
 
-/// The rate a domain's default execution class is taken at: the literal,
-/// or the default of the `Rational` parameter it names. `domain` is the
-/// domain's entry.
-fn rate_of(rate: Option<&Rate>, params: &Type, domain: &str) -> Result<Rational, DescribeError> {
+/// A domain's rates: the default its execution class is taken at, and
+/// every rate a booking can run it at. A literal is both. A `Rational`
+/// parameter gives its default and its allowed-rate set, or its default
+/// alone; `needs_set` refuses the latter, for a component offering
+/// lockstep or 2 + W, whose admission must hold at every rate a booking
+/// can choose. `domain` is the domain's entry.
+fn rates_of(
+    rate: Option<&Rate>,
+    params: &Type,
+    domain: &str,
+    needs_set: bool,
+) -> Result<(Rational, Vec<Rational>), DescribeError> {
     let at = format!("{domain}/rate");
-    let rate = match rate {
+    let read =
+        |v: &Value| Rational::from_value(v).map_err(|e| DescribeError::new(&at, e.to_string()));
+    let (default, rates) = match rate {
         None => return Err(DescribeError::new(at, "a domain needs a rate")),
-        Some(Rate::Lit(r)) => *r,
+        Some(Rate::Lit(r)) => (*r, vec![*r]),
         Some(Rate::Param(name)) => {
             let Type::Struct { fields } = params else {
                 unreachable!("validated parameters are a struct")
@@ -189,37 +229,159 @@ fn rate_of(rate: Option<&Rate>, params: &Type, domain: &str) -> Result<Rational,
                 .iter()
                 .find(|f| f.name == *name && f.ty == Type::Rational)
                 .ok_or_else(|| DescribeError::new(&at, "the rate names no Rational parameter"))?;
-            let default = field.default.as_ref().expect("a validated parameter");
-            Rational::from_value(default).map_err(|e| DescribeError::new(&at, e.to_string()))?
+            let default = read(field.default.as_ref().expect("a validated parameter"))?;
+            match &field.rates {
+                Some(values) => (default, values.iter().map(read).collect::<Result<_, _>>()?),
+                None if needs_set => {
+                    return Err(DescribeError::new(
+                        at,
+                        "a rate parameter of a component offering lockstep or 2 + W \
+                         declares its allowed rates with rates",
+                    ));
+                }
+                None => (default, vec![default]),
+            }
         }
     };
-    if rate.numerator <= 0 || rate.denominator <= 0 {
+    if rates.iter().any(|r| r.numerator <= 0 || r.denominator <= 0) {
         return Err(DescribeError::new(at, "a rate above zero"));
     }
-    Ok(rate)
+    Ok((default, rates))
 }
 
-/// A joiner of an `unbounded` component replays at twice real time, so in
-/// a redundant mode its mean compute per tick is at most half the tick.
-/// Compute is declared at the largest accepted block and scales linearly
-/// with the block, as the tick does, so `2 * computeUs * rate <= 1000000 *
-/// largest` is the bound at every accepted block. `domain` is the domain's
-/// entry.
-fn half_tick(
-    compute_us: u32,
-    block: u64,
-    rate: Rational,
-    domain: &str,
-) -> Result<(), DescribeError> {
-    let lhs = 2 * i128::from(compute_us) * i128::from(rate.numerator);
-    let rhs = 1_000_000 * i128::from(block) * i128::from(rate.denominator);
-    if lhs > rhs {
-        return Err(DescribeError::new(
-            format!("{domain}/computeUs"),
-            "an unbounded component offering lockstep or 2 + W computes within half a tick",
-        ));
+/// The contact window w the admission checks take, in nanoseconds.
+pub const CONTACT_WINDOW_NS: i128 = 8_000_000;
+/// The longest hold D, in nanoseconds.
+pub const MAX_HOLD_NS: i128 = 10_000_000;
+
+/// The admission checks of one clock domain. The build checks every rate a
+/// booking can choose at the smallest and the largest block; the bounds
+/// are linear in the block or the minimum of linear terms, so those two
+/// blocks hold the extremes.
+///
+/// ```
+/// use mfdk_describe::declare::Rational;
+/// use mfdk_describe::descriptor::Admission;
+///
+/// // 48 kHz audio in blocks of up to 1024 samples, a 21.3 ms tick at
+/// // 1024, replicated with a joiner replaying the log.
+/// let mixer = Admission {
+///     compute_us: 10_000,
+///     block_max: 1024,
+///     depth: 1,
+///     discrete: false,
+///     half_tick: true,
+/// };
+/// let rate = Rational::new(48_000, 1);
+/// assert!(mixer.check(rate, 48).is_ok());
+/// assert!(mixer.check(rate, 1024).is_ok());
+/// // Above the 10 ms hold of a depth-1 audio domain.
+/// let over = Admission { compute_us: 10_001, ..mixer };
+/// assert_eq!(over.check(rate, 1024).unwrap_err().0, "computeUs");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admission {
+    /// The p99.99 compute per tick at `block_max`; a smaller block takes
+    /// it scaled linearly.
+    pub compute_us: u32,
+    /// The largest block the function accepts.
+    pub block_max: u64,
+    pub depth: u8,
+    /// The domain has a video, data or event output, whose grain is held
+    /// whole rather than in an audio ring, and whose commit blocks at
+    /// depth above 1.
+    pub discrete: bool,
+    /// The component is `unbounded` and offers lockstep or 2 + W, so a
+    /// joiner replays at twice real time.
+    pub half_tick: bool,
+}
+
+impl Admission {
+    /// Checks the domain at `rate` and the booked `block`; a refusal names
+    /// the domain key it is about and why. The wake jitter J and the
+    /// staging copy are measured where the function runs, so this check
+    /// takes them as zero. A discrete domain above depth 1 commits
+    /// blocking: tick k + 1 loses the hold D + w that the commit of tick k
+    /// can take, and the time f from the end of the compute to the fence
+    /// is taken at its bound w. An audio commit returns once the block is
+    /// in the ring, so audio keeps K + D and C <= tau at every depth. A
+    /// product too large for 128 bits is refused at `rate`.
+    pub fn check(&self, rate: Rational, block: u64) -> Result<(), (&'static str, String)> {
+        let (num, den) = (i128::from(rate.numerator), i128::from(rate.denominator));
+        let (b, b_max, c_us) = (
+            i128::from(block),
+            i128::from(self.block_max),
+            i128::from(self.compute_us),
+        );
+        let at = format!(
+            "rate {}/{} and block {block}",
+            rate.numerator, rate.denominator
+        );
+        let overflow = || {
+            (
+                "rate",
+                format!("the admission arithmetic overflows at {at}"),
+            )
+        };
+        let product = |factors: &[i128]| {
+            factors
+                .iter()
+                .try_fold(1i128, |p, f| p.checked_mul(*f))
+                .ok_or_else(overflow)
+        };
+        if num <= 0 || den <= 0 {
+            return Err(("rate", format!("a rate above zero, at {at}")));
+        }
+        let tau_ns = product(&[b, 1_000_000_000, den])? / num;
+        let w = CONTACT_WINDOW_NS;
+        if self.depth == 1 && self.discrete && tau_ns < 2 * w {
+            return Err((
+                "depth",
+                format!(
+                    "depth 1 holds a grain in place, which needs a tick of 16 ms or more, at {at}"
+                ),
+            ));
+        }
+        let compute_ns = (c_us * 1000 * b + b_max - 1) / b_max;
+        let hold = if self.discrete {
+            MAX_HOLD_NS.min((tau_ns - w).max(0))
+        } else {
+            MAX_HOLD_NS
+        };
+        let blocking = self.discrete && self.depth > 1;
+        let bound = match self.depth {
+            1 => hold,
+            k if blocking => product(&[i128::from(k - 1), tau_ns])? - w,
+            k => product(&[i128::from(k - 1), tau_ns])? + MAX_HOLD_NS,
+        };
+        if compute_ns > bound {
+            return Err((
+                "computeUs",
+                format!("compute exceeds the latency bound C + J <= K + D at {at}"),
+            ));
+        }
+        // C(B) + f <= tau and 2 C(B) <= tau, both sides multiplied by n
+        // and B_max so that nothing rounds.
+        let compute = product(&[c_us, b, 1000, num])?;
+        let fence = product(&[if blocking { w } else { 0 }, b_max, num])?;
+        let tick = product(&[b, 1_000_000_000, den, b_max])?;
+        if compute.checked_add(fence).ok_or_else(overflow)? > tick {
+            return Err((
+                "computeUs",
+                format!("compute exceeds the throughput bound C + f <= tau at {at}"),
+            ));
+        }
+        if self.half_tick && product(&[2, compute])? > tick {
+            return Err((
+                "computeUs",
+                format!(
+                    "an unbounded component offering lockstep or 2 + W computes within half a \
+                     tick, at {at}"
+                ),
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Decoding `{}` gives `Default::default()`, so a default the type cannot
@@ -247,9 +409,65 @@ pub fn sha256(bytes: &[u8]) -> String {
         })
 }
 
-/// The lock of the descriptor whose bytes are `descriptor`.
-pub fn lock(descriptor: &[u8]) -> Value {
-    json!({"format": LOCK_FORMAT, "descriptor": sha256(descriptor)})
+/// The JSON pointers of every entry of `descriptor` marked provisional: a
+/// profile, a geometry or a parameter default a template or a tool chose
+/// and nobody has decided yet. Only those entries carry the mark, so a
+/// `provisional` member of a default value is none.
+///
+/// ```
+/// use mfdk_describe::descriptor::provisional;
+/// use serde_json::json;
+///
+/// let descriptor = json!({
+///     "parameters": {
+///         "channels": {"u16": {}, "default": 2, "change": "breaking", "provisional": true},
+///     },
+///     "components": [{"profile": {"default": "singleton"}, "outputs": []}],
+/// });
+/// assert_eq!(provisional(&descriptor), ["/parameters/channels"]);
+/// ```
+pub fn provisional(descriptor: &Value) -> Vec<String> {
+    let marked = |entry: &Value| entry.get("provisional") == Some(&Value::Bool(true));
+    let mut out = Vec::new();
+    for (name, parameter) in descriptor["parameters"].as_object().into_iter().flatten() {
+        if marked(parameter) {
+            out.push(format!("/parameters/{}", escape_pointer(name)));
+        }
+    }
+    let components = descriptor["components"].as_array().into_iter().flatten();
+    for (c, component) in components.enumerate() {
+        if marked(&component["profile"]) {
+            out.push(format!("/components/{c}/profile"));
+        }
+        let outputs = component["outputs"].as_array().into_iter().flatten();
+        for (o, output) in outputs.enumerate() {
+            if marked(&output["geometry"]) {
+                out.push(format!("/components/{c}/outputs/{o}/geometry"));
+            }
+        }
+    }
+    out
+}
+
+/// The lock of the descriptor whose bytes are `descriptor`: their digest,
+/// each command's digest, and the key components the descriptor fixes.
+/// Bytes that are no JSON have no lock.
+pub fn lock(descriptor: &[u8]) -> Result<Value, serde_json::Error> {
+    let parsed: Value = serde_json::from_slice(descriptor)?;
+    let commands: Map<String, Value> = parsed["components"][0]["commands"]
+        .as_object()
+        .map(|c| {
+            c.iter()
+                .map(|(name, entry)| (name.clone(), entry["digest"].clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "format": LOCK_FORMAT,
+        "descriptor": sha256(descriptor),
+        "commands": commands,
+        "key": key::key_components(&parsed),
+    }))
 }
 
 /// A lock that is not the lock of the descriptor it ships with.
@@ -266,7 +484,8 @@ impl std::error::Error for LockMismatch {}
 
 /// Compares a lock's bytes with the lock of the descriptor's bytes.
 pub fn check_lock(lock_bytes: &[u8], descriptor: &[u8]) -> Result<(), LockMismatch> {
-    let expected = jcs::to_vec(&lock(descriptor)).expect("a lock holds no number");
+    let lock = lock(descriptor).map_err(|_| LockMismatch)?;
+    let expected = jcs::to_vec(&lock).expect("a lock holds no number");
     if lock_bytes == expected {
         Ok(())
     } else {
@@ -320,7 +539,8 @@ pub fn check<F: Component>(dir: &Path, bless: bool) -> Result<(), String> {
         ));
     }
     let bytes = jcs::to_vec(&first).map_err(|e| e.to_string())?;
-    let lock = jcs::to_vec(&lock(&bytes)).expect("a lock holds no number");
+    let lock = lock(&bytes).expect("the descriptor's own bytes");
+    let lock = jcs::to_vec(&lock).expect("a lock holds no number");
     let (descriptor_path, lock_path) = (dir.join(DESCRIPTOR_FILE), dir.join(LOCK_FILE));
     if bless {
         std::fs::write(&descriptor_path, &bytes).map_err(|e| e.to_string())?;
@@ -351,5 +571,98 @@ pub fn assert_current<F: Component>(dir: &str) {
     let bless = std::env::var_os("MFDK_BLESS").is_some_and(|v| v == "1");
     if let Err(e) = check::<F>(Path::new(dir), bless) {
         panic!("{e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_holds_each_bound_at_its_edge() {
+        let r = |n, d| Rational {
+            numerator: n,
+            denominator: d,
+        };
+        let a = |compute_us, depth, discrete, half_tick| Admission {
+            compute_us,
+            block_max: 1,
+            depth,
+            discrete,
+            half_tick,
+        };
+        // 48 kHz audio at a literal block of 48 samples, a 1 ms tick.
+        let block_48 = |compute_us| Admission {
+            block_max: 48,
+            ..a(compute_us, 1, false, false)
+        };
+        // 48 kHz audio in blocks of 256 samples, a 5.33 ms tick.
+        let block_256 = |compute_us, depth| Admission {
+            block_max: 256,
+            ..a(compute_us, depth, false, false)
+        };
+        // Depth 2 at 25/1: K + D = 40 ms - 8 ms.
+        // A discrete hold at 60000/1001: 16.683 ms - 8 ms = 8.683 ms.
+        // Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick at 50/1
+        // is 10 ms, below the 30 ms audio at depth 2 allows there. Depth 3
+        // at 25/1 allows 72 ms of latency, but a blocking commit holds up
+        // to w of each 40 ms tick, so 32 ms of compute. Audio at depth 2
+        // and block 256 allows 5.33 ms + 10 ms of latency, but its tick
+        // bounds the compute at 5.33 ms.
+        let (latency, throughput, half, held) = (
+            Err(("computeUs", "latency")),
+            Err(("computeUs", "throughput")),
+            Err(("computeUs", "half a tick")),
+            Err(("depth", "holds a grain")),
+        );
+        for (admission, rate, expected) in [
+            (a(32_000, 2, true, false), r(25, 1), Ok(())),
+            (a(32_001, 2, true, false), r(25, 1), latency),
+            (a(8_683, 1, true, false), r(60000, 1001), Ok(())),
+            (a(8_684, 1, true, false), r(60000, 1001), latency),
+            (a(10_000, 1, false, false), r(50, 1), Ok(())),
+            (a(10_001, 1, false, false), r(50, 1), latency),
+            (a(1, 1, true, false), r(125, 2), Ok(())),
+            (a(1, 1, true, false), r(63, 1), held),
+            (a(1, 1, false, false), r(63, 1), Ok(())),
+            (a(1, 2, true, false), r(63, 1), Ok(())),
+            (a(10_000, 2, false, true), r(50, 1), Ok(())),
+            (a(10_001, 2, false, true), r(50, 1), half),
+            (a(20_000, 2, false, false), r(50, 1), Ok(())),
+            (a(20_001, 2, false, false), r(50, 1), throughput),
+            (block_48(1_000), r(48_000, 1), Ok(())),
+            (block_48(1_001), r(48_000, 1), throughput),
+            (a(32_000, 3, true, false), r(25, 1), Ok(())),
+            (a(32_001, 3, true, false), r(25, 1), throughput),
+            (a(40_000, 3, true, false), r(25, 1), throughput),
+            (block_256(5_333, 2), r(48_000, 1), Ok(())),
+            (block_256(5_334, 2), r(48_000, 1), throughput),
+            (block_256(15_333, 2), r(48_000, 1), throughput),
+            (block_256(15_334, 2), r(48_000, 1), latency),
+        ] {
+            let got = admission.check(rate, admission.block_max);
+            match (&got, expected) {
+                (Ok(()), Ok(())) => {}
+                (Err((at, reason)), Err((key, word))) if *at == key && reason.contains(word) => {}
+                _ => panic!("{admission:?} at {rate:?}: {got:?}, expected {expected:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn admission_refuses_a_product_beyond_128_bits() {
+        let large = (1 << 53) - 1;
+        let admission = Admission {
+            compute_us: 1,
+            block_max: large as u64,
+            depth: 2,
+            discrete: false,
+            half_tick: false,
+        };
+        let (at, reason) = admission
+            .check(Rational::new(1, large), large as u64)
+            .unwrap_err();
+        assert_eq!(at, "rate");
+        assert!(reason.contains("overflows"), "{reason}");
     }
 }

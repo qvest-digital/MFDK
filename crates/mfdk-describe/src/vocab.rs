@@ -190,6 +190,12 @@ pub struct Field {
     pub doc: Option<String>,
     /// Left out of the view a client reads, on state fields.
     pub view_skip: bool,
+    /// The allowed-rate set of a `Rational` parameter: the only values it
+    /// takes, written as `rates` in the `rational` type object.
+    pub rates: Option<Vec<Value>>,
+    /// The default is one a template or a tool chose, not yet decided; on
+    /// `breaking` parameters.
+    pub provisional: bool,
 }
 
 /// Whether a rendering carries descriptions.
@@ -234,6 +240,11 @@ pub enum VocabErrorKind {
     NotAStruct,
     /// A parameter named [`RESERVED_PARAMETER`].
     Reserved,
+    /// An allowed-rate set on a type other than `Rational`, empty, with a
+    /// repeated value or one outside the type, or without the default.
+    Rates,
+    /// A provisional mark on a field other than a `breaking` parameter.
+    Provisional,
     /// One name given to two different types.
     RefConflict(String),
 }
@@ -252,6 +263,13 @@ impl fmt::Display for VocabError {
             VocabErrorKind::MissingDefault => "state field without a default".to_owned(),
             VocabErrorKind::MissingChange => "parameter without a change class".to_owned(),
             VocabErrorKind::NotAStruct => "parameter set is not a struct".to_owned(),
+            VocabErrorKind::Provisional => {
+                "a provisional mark on a field other than a breaking parameter".to_owned()
+            }
+            VocabErrorKind::Rates => {
+                "rates on a type other than Rational, empty, repeated or without the default"
+                    .to_owned()
+            }
             VocabErrorKind::Reserved => {
                 format!("parameter name `{RESERVED_PARAMETER}` is the MFDK's")
             }
@@ -279,6 +297,8 @@ impl Field {
             change: None,
             doc: None,
             view_skip: false,
+            rates: None,
+            provisional: false,
         }
     }
 
@@ -302,6 +322,18 @@ impl Field {
         self
     }
 
+    /// Marks the default as provisional.
+    pub fn with_provisional(mut self) -> Self {
+        self.provisional = true;
+        self
+    }
+
+    /// Restricts a `Rational` field to `values`, which hold its default.
+    pub fn with_rates(mut self, values: Vec<Value>) -> Self {
+        self.rates = Some(values);
+        self
+    }
+
     /// The field's entry in the vocabulary form: its type's object with
     /// `default`, `change`, `view` and `description` beside the type name.
     pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
@@ -319,6 +351,14 @@ impl Field {
         }
         if self.view_skip {
             entry.insert("view".to_owned(), "skip".into());
+        }
+        if let (Some(values), Some(Value::Object(rational))) =
+            (&self.rates, entry.get_mut("rational"))
+        {
+            rational.insert("rates".to_owned(), values.clone().into());
+        }
+        if self.provisional {
+            entry.insert("provisional".to_owned(), true.into());
         }
         if let (Docs::Include, Some(doc)) = (docs, &self.doc) {
             entry.insert("description".to_owned(), doc.as_str().into());
@@ -338,6 +378,21 @@ impl Field {
         if let Some(default) = &self.default {
             codec::complete(&self.ty, default)
                 .map_err(|e| VocabError::here(VocabErrorKind::Default(e)))?;
+        }
+        if self.provisional && (self.change != Some(Change::Breaking) || self.default.is_none()) {
+            return Err(VocabError::here(VocabErrorKind::Provisional));
+        }
+        if let Some(values) = &self.rates {
+            let mut seen = std::collections::BTreeSet::new();
+            let valid = self.ty == Type::Rational
+                && !values.is_empty()
+                && values
+                    .iter()
+                    .all(|v| codec::complete(&self.ty, v).is_ok() && seen.insert(v.to_string()))
+                && self.default.as_ref().is_none_or(|d| values.contains(d));
+            if !valid {
+                return Err(VocabError::here(VocabErrorKind::Rates));
+            }
         }
         Ok(())
     }
@@ -617,6 +672,9 @@ impl Type {
                     if let Some(doc) = &f.doc {
                         schema.insert("description".to_owned(), doc.as_str().into());
                     }
+                    if let Some(values) = &f.rates {
+                        schema.insert("enum".to_owned(), values.clone().into());
+                    }
                     properties.insert(f.name.clone(), Value::Object(schema));
                 }
                 let mut schema = json!({
@@ -789,9 +847,18 @@ fn field_from_vocabulary(
         Some(other) => return Err(format!("{name}: {other} is not a change class")),
     };
     let view_skip = form.remove("view").is_some();
+    let provisional = form.remove("provisional") == Some(Value::Bool(true));
     let doc = form
         .remove("description")
         .and_then(|d| d.as_str().map(str::to_owned));
+    let rates = match form.get_mut("rational").and_then(Value::as_object_mut) {
+        Some(rational) => match rational.remove("rates") {
+            None => None,
+            Some(Value::Array(values)) => Some(values),
+            Some(_) => return Err(format!("{name}: rates is not a list")),
+        },
+        None => None,
+    };
     Ok(Field {
         name: name.to_owned(),
         ty: from_vocabulary(&Value::Object(form), types).map_err(|e| format!("{name}: {e}"))?,
@@ -799,6 +866,8 @@ fn field_from_vocabulary(
         change,
         doc,
         view_skip,
+        rates,
+        provisional,
     })
 }
 
@@ -1018,5 +1087,57 @@ mod tests {
             field.vocabulary(Docs::Omit).unwrap()["default"],
             json!({"a": true, "b": 7})
         );
+    }
+
+    #[test]
+    fn an_allowed_set_is_a_rational_parameters_and_holds_its_default() {
+        let rate = |v: &str| {
+            let (n, d) = v.split_once('/').unwrap();
+            json!({"numerator": n.parse::<i64>().unwrap(), "denominator": d.parse::<i64>().unwrap()})
+        };
+        let field = |default: &str, set: &[&str]| {
+            Field::new("rate", Type::Rational)
+                .with_default(rate(default))
+                .with_change(Change::Breaking)
+                .with_rates(set.iter().map(|v| rate(v)).collect())
+        };
+        let ok = field("50/1", &["25/1", "50/1"]);
+        assert_eq!(
+            ok.vocabulary(Docs::Omit).unwrap()["rational"]["rates"],
+            json!([rate("25/1"), rate("50/1")])
+        );
+        let schema = Type::Struct { fields: vec![ok] }.json_schema().unwrap();
+        assert_eq!(
+            schema["properties"]["rate"]["enum"],
+            json!([rate("25/1"), rate("50/1")])
+        );
+        for bad in [
+            field("50/1", &["25/1"]),
+            field("50/1", &[]),
+            field("50/1", &["50/1", "50/1"]),
+            field("50/1", &["50/1", "1/0"]),
+            Field::new("n", Type::int(IntKind::U8))
+                .with_default(json!(1))
+                .with_rates(vec![json!(1)]),
+        ] {
+            let e = bad.vocabulary(Docs::Omit).unwrap_err();
+            assert_eq!(e.kind, VocabErrorKind::Rates, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_provisional_mark_is_a_breaking_defaults() {
+        let field = |change| {
+            Field::new("n", Type::int(IntKind::U8))
+                .with_default(json!(1))
+                .with_change(change)
+                .with_provisional()
+        };
+        let entry = field(Change::Breaking).vocabulary(Docs::Omit).unwrap();
+        assert_eq!(entry["provisional"], true);
+        for change in [Change::Roll, Change::Key] {
+            let e = field(change).vocabulary(Docs::Omit).unwrap_err();
+            assert_eq!(e.kind, VocabErrorKind::Provisional, "{e}");
+        }
     }
 }

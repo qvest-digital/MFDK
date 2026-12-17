@@ -7,7 +7,7 @@
 //! `MFDK_BLESS=1 cargo test` rewrites them.
 
 use mfdk::{
-    Audio, Backend, Caps, Component, Data, Describe, Device, Domain, Exec, Expr, Geometry,
+    Arch, Audio, Backend, Caps, Component, Data, Describe, Device, Domain, Exec, Expr, Geometry,
     Identity, In, Mode, Nmos, Out, OutFamily, Platform, Profile, Rate, Video,
 };
 use mfdk_chart::{CONTRACT, Options, readiness, render};
@@ -117,7 +117,7 @@ fixture!(detector::Detector, "detector", |d| {
     d.device(
         Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
             kind: "gpu".into(),
-            arch: "gen9".into(),
+            arch: Arch::lit("gen9"),
         }),
     );
     d.platforms(&[Platform::LinuxAmd64], "the accelerator's driver");
@@ -141,25 +141,17 @@ fixture!(pair::Pair, "pair", |d| {
         .geometry(Geometry::follow(SOURCE));
 });
 
-fixture!(frameless::Frameless, "frameless", |d| {
-    d.profile(Profile::singleton());
-    d.domain(TICK).rate(Rate::lit(50, 1)).compute_us(1_000);
-    d.input(SOURCE)
-        .formats(["video/v210"])
-        .caps(Caps::video(["video/v210"]));
-    d.output(Out::<Video>::new("program"))
-        .domain(TICK)
-        .format("video/v210")
-        .geometry(Geometry::follow(SOURCE));
-});
-
 #[test]
 fn a_ring_without_a_size_bound_is_refused() {
-    let d = jcs::to_vec(&descriptor::<Frameless>().unwrap()).unwrap();
-    let e = render(&d, &options("frameless")).expect_err("refused");
+    // describe refuses a follow without a frame cap; a descriptor written
+    // by another tool can still hold one.
+    let mut d = descriptor::<Pair>().unwrap();
+    let caps = &mut d["components"][0]["inputs"][0]["caps"];
+    caps.as_object_mut().unwrap().remove("frame").unwrap();
+    let e = render(&jcs::to_vec(&d).unwrap(), &options("pair")).expect_err("refused");
     assert_eq!(
         e.to_string(),
-        "the output \"program\" follows the input source, whose caps give no frame to size its ring by"
+        "the output \"aux\" follows the input source, whose caps give no frame to size its ring by"
     );
 }
 
@@ -171,6 +163,33 @@ fn a_ring_past_64_bits_is_refused() {
     d["components"][0]["outputs"][0]["geometry"]["height"] = json!(4_000_000_000_u64);
     let e = render(&jcs::to_vec(&d).unwrap(), &options("detector")).expect_err("refused");
     assert!(e.to_string().contains("overflows 64 bits"), "{e}");
+}
+
+#[test]
+fn rings_and_the_skew_budget_hold_at_every_allowed_rate() {
+    let rate = |n: u64| json!({"numerator": n, "denominator": 1});
+    let mut d = descriptor::<Detector>().unwrap();
+    d["parameters"]["frame_rate"] = json!({
+        "rational": {"rates": [rate(50), rate(60)]},
+        "default": rate(60),
+        "change": "breaking",
+    });
+    d["components"][0]["domains"]["tick"]["rate"] = json!({"param": "frame_rate"});
+    let image = options("detector").image;
+    let values = mfdk_chart::values(&jcs::to_vec(&d).unwrap(), &image).unwrap();
+    // 13 grains of 1080p v210 at 60/1. A grain held for 10 ms at 50/1,
+    // against 8.67 ms at 60/1, sets the budget.
+    assert_eq!(
+        values["mfdk"]["outputs"][0],
+        json!({"name": "boxes", "ringBytes": 71_884_800, "preference": "Ordered", "skewBudget": "60.4ms"})
+    );
+    d["parameters"]["frame_rate"]["rational"] = json!({});
+    let e = mfdk_chart::values(&jcs::to_vec(&d).unwrap(), &image).expect_err("refused");
+    assert_eq!(
+        e.to_string(),
+        "the rate parameter frame_rate declares no allowed rates, so the output rings and the \
+         skew budget have no rate to be sized at"
+    );
 }
 
 fn root() -> PathBuf {
@@ -371,5 +390,8 @@ fn derived_figures_follow_the_descriptor() {
     assert_eq!(get("detector")["component"], json!({"name": "detector"}));
     assert_eq!(get("gain")["hardRtDomains"], json!(1));
     assert_eq!(get("choice")["outputs"][0]["skewBudget"], json!("60.4ms"));
+    // 13 data grains at 60/1, the fastest allowed rate, not 11 at the
+    // default of 50/1.
+    assert_eq!(get("timecode")["outputs"][0]["ringBytes"], json!(53_248));
     assert!(get("timecode").get("arch").is_none());
 }

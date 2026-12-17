@@ -41,7 +41,7 @@ tests:
           value: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
       - contains:
           path: spec.template.spec.containers[0].env
-          content: {name: MFDK_DESCRIPTOR_DIGEST, value: "sha256:db75d4b4f3bc382e2d2ebcbcc2a34134b4102d4a62c1d4f7a8968c6b62129398"}
+          content: {name: MFDK_DESCRIPTOR_DIGEST, value: "sha256:b654434f3febd5da33acb3a4da38d655f3558029c91198a2a1a31b6c73116946"}
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: MFDK_CHART_CONTRACT, value: "0.0.0"}

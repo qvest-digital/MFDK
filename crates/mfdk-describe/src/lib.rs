@@ -10,6 +10,10 @@
 //! - [`describe`]: the builder a function's `describe` fills.
 //! - [`descriptor`]: the descriptor and the lock, rendered from a
 //!   component, and the check of the committed files.
+//! - [`family`]: the resolution of a claim's port names into literal
+//!   ports and family members.
+//! - [`key`]: the command digests, the compatibility key and the config
+//!   hash.
 //!
 //! The crate links nothing native, so the declaration and its encodings are
 //! produced and checked on any build host.
@@ -18,5 +22,7 @@ pub mod codec;
 pub mod declare;
 pub mod describe;
 pub mod descriptor;
+pub mod family;
 pub mod jcs;
+pub mod key;
 pub mod vocab;

@@ -18,6 +18,7 @@
 
 use crate::codec::escape_pointer;
 use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, Role, State};
+use crate::family::Families;
 use crate::vocab::{Change, Field, RESERVED_PARAMETER, Type};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -34,6 +35,272 @@ pub trait Component: Function {
     /// keys. It reads no booking value and no environment, so two calls
     /// declare the same.
     fn describe(d: &mut Describe);
+
+    /// The capabilities a booking gives each input declared
+    /// `caps_from_plan`, or the refusal of a booking whose parameter
+    /// values and family members, each within its declared bounds, cannot
+    /// run together. A pure function of `config` and `flows`: the build
+    /// calls it twice per sampled booking and refuses two different
+    /// answers.
+    fn plan(config: &Self::Config, flows: &InputFlows) -> Result<Plan, Refuse> {
+        let _ = (config, flows);
+        Ok(Plan::default())
+    }
+
+    /// Whether the input named `input`, a literal input or a family
+    /// member, takes the committed flow `flow`. A refusal leaves the input
+    /// `Absent` with the reason, on every replica alike, so it reads
+    /// nothing but its arguments.
+    fn accept(input: &str, flow: &FlowDef, config: &Self::Config) -> Result<(), Refuse> {
+        let _ = (input, flow, config);
+        Ok(())
+    }
+}
+
+/// A booking [`Component::plan`] refuses, or a flow [`Component::accept`]
+/// refuses, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refuse {
+    pub reason: String,
+}
+
+impl Refuse {
+    /// A refusal for `reason`, which status and the log report.
+    ///
+    /// ```
+    /// use mfdk_describe::describe::Refuse;
+    ///
+    /// assert_eq!(Refuse::new("odd_frame_width").reason, "odd_frame_width");
+    /// ```
+    pub fn new(reason: impl Into<String>) -> Self {
+        Refuse {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// What [`Component::plan`] reads of a booking's claim: the member names
+/// of each family, both directions. The build's sweep has no claim, so it
+/// plans with none.
+///
+/// ```
+/// use mfdk_describe::describe::{Audio, InFamily, InputFlows, OutFamily};
+/// use mfdk_describe::family::Families;
+///
+/// const MICS: InFamily<Audio> = InFamily::new("mics", "^mic-[0-9]{2}$");
+/// const OUTS: OutFamily<Audio> = OutFamily::new("mics", "^mic-[0-9]{2}$");
+/// let mut families = Families::default();
+/// families.inputs.insert("mics".into(), vec!["mic-00".into(), "mic-01".into()]);
+/// let flows = InputFlows::new(families);
+/// assert_eq!(flows.members(MICS), ["mic-00", "mic-01"]);
+/// // A family of the other direction, though of the same name.
+/// assert!(flows.members(OUTS).is_empty());
+/// assert!(InputFlows::default().members(MICS).is_empty());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputFlows {
+    families: Families,
+}
+
+impl InputFlows {
+    /// The flows of a claim whose ports resolve into `families`.
+    pub fn new(families: Families) -> Self {
+        InputFlows { families }
+    }
+
+    /// The members of `family`, ordered byte-wise; none where the claim
+    /// has no port of it.
+    pub fn members(&self, family: impl FamilyRef) -> &[String] {
+        family.members(&self.families).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// A committed input flow's definition: the JSON object libmxl holds for
+/// the flow, with members such as `media_type`, `grain_rate` and
+/// `frame_width`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlowDef(pub Value);
+
+/// What [`Component::plan`] computes from a booking: the capabilities of
+/// each input declared `caps_from_plan`, by input name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    caps: std::collections::BTreeMap<&'static str, Caps>,
+}
+
+impl Plan {
+    /// Gives `input` the capabilities `caps`, in place of any given it
+    /// before.
+    ///
+    /// ```
+    /// use mfdk_describe::describe::{Audio, Caps, In, Plan};
+    ///
+    /// const MICS: In<Audio> = In::new("mics");
+    /// let caps = |channels| Caps::audio(["audio/float32"]).channels(channels);
+    /// let stereo = Plan::default().caps(MICS, caps(2));
+    /// assert_ne!(stereo, Plan::default());
+    /// assert_eq!(stereo.caps(MICS, caps(1)), Plan::default().caps(MICS, caps(1)));
+    /// ```
+    pub fn caps(mut self, input: impl InputPort, caps: Caps) -> Self {
+        self.caps.insert(input.port().0, caps);
+        self
+    }
+}
+
+/// The values the sweep gives a parameter besides its default: both ends
+/// of an integer range or kind, both booleans, every enum value and every allowed
+/// rate. A string or an id keeps its default.
+fn samples(field: &Field) -> Vec<Value> {
+    match &field.ty {
+        Type::Bool => vec![true.into(), false.into()],
+        Type::Int { kind, range } => {
+            let range = range.clone().unwrap_or_else(|| kind.bounds());
+            vec![(*range.start()).into(), (*range.end()).into()]
+        }
+        Type::Enum { values } => values.iter().map(|v| v.as_str().into()).collect(),
+        Type::Rational => field.rates.clone().unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// The change-class sweep: plans the default booking and, for each
+/// parameter, the bookings that differ from it in that parameter alone.
+/// A booking `plan` refuses is passed over. `plan` must answer the same
+/// twice and give every booking the capabilities of exactly the inputs
+/// declared `caps_from_plan`; a `roll` parameter must leave the plan
+/// unchanged, since a roll reaches running replicas without a new
+/// negotiation. The sweep has no claim, so a family has no members in it.
+pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), DescribeError> {
+    use crate::declare::AsValue;
+    let Type::Struct { fields } = params else {
+        unreachable!("validated parameters are a struct")
+    };
+    let defaults: Map<String, Value> = fields
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                f.default.clone().expect("a validated parameter"),
+            )
+        })
+        .collect();
+    let plan = |values: &Map<String, Value>, at: &str| -> Result<Option<Plan>, DescribeError> {
+        let config = F::Config::from_value(&Value::Object(values.clone())).map_err(|e| {
+            DescribeError::new(at, format!("a sampled booking does not decode: {e}"))
+        })?;
+        let flows = InputFlows::default();
+        let planned = F::plan(&config, &flows);
+        if F::plan(&config, &flows) != planned {
+            return Err(DescribeError::new(
+                at,
+                "plan answered one booking twice differently; it reads nothing but the booking",
+            ));
+        }
+        let Ok(planned) = planned else {
+            return Ok(None);
+        };
+        planned_caps(d, &planned)?;
+        Ok(Some(planned))
+    };
+    let base = plan(&defaults, "/parameters")?.ok_or_else(|| {
+        DescribeError::new("/parameters", "plan refuses the booking of every default")
+    })?;
+    for field in fields {
+        let at = format!("/parameters/{}", escape_pointer(&field.name));
+        for value in samples(field) {
+            let mut values = defaults.clone();
+            values.insert(field.name.clone(), value.clone());
+            let planned = plan(&values, &at).map_err(|e| {
+                DescribeError::new(e.at, format!("{}, at {} = {value}", e.reason, field.name))
+            })?;
+            if planned.is_some_and(|p| p != base) && field.change == Some(Change::Roll) {
+                return Err(DescribeError::new(
+                    format!("{at}/change"),
+                    "a roll parameter changes the planned caps; the caps need class key",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a plan unless it gives valid capabilities to exactly the inputs
+/// of `d` declared `caps_from_plan`.
+fn planned_caps(d: &Describe, plan: &Plan) -> Result<(), DescribeError> {
+    for (i, input) in d.inputs.iter().enumerate() {
+        let at = format!("/components/0/inputs/{i}/caps");
+        match (&input.caps, plan.caps.get(input.name)) {
+            (Some(None), Some(caps)) => {
+                caps.render(input.kind, &at)?;
+            }
+            (Some(None), None) => {
+                return Err(DescribeError::new(at, "plan gives this input no caps"));
+            }
+            (_, Some(_)) => {
+                return Err(DescribeError::new(
+                    at,
+                    "plan gives caps an input takes statically",
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = plan
+        .caps
+        .keys()
+        .find(|n| !d.inputs.iter().any(|i| i.name == **n))
+    {
+        return Err(DescribeError::new(
+            "/components/0/inputs",
+            format!("plan gives caps to {name:?}, which is no input"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a parameter that sizes a rate, a block, a geometry or a
+/// cardinality unless it is `breaking`: every replica allocates by it,
+/// so no running set can move it. `component` is the rendered entry.
+pub(crate) fn sizes_are_breaking(component: &Value, params: &Type) -> Result<(), DescribeError> {
+    fn names(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) if map.len() == 1 && map.contains_key("param") => {
+                out.extend(map["param"].as_str().map(str::to_owned));
+            }
+            Value::Object(map) => map.values().for_each(|v| names(v, out)),
+            Value::Array(items) => items.iter().for_each(|v| names(v, out)),
+            _ => {}
+        }
+    }
+    let mut sized = Vec::new();
+    for domain in component["domains"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+    {
+        names(&domain["rate"], &mut sized);
+        names(&domain["block"], &mut sized);
+    }
+    for output in component["outputs"].as_array().into_iter().flatten() {
+        names(&output["geometry"], &mut sized);
+    }
+    for input in component["inputs"].as_array().into_iter().flatten() {
+        names(&input["cardinality"], &mut sized);
+    }
+    let Type::Struct { fields } = params else {
+        unreachable!("validated parameters are a struct")
+    };
+    for name in sized {
+        if let Some(f) = fields.iter().find(|f| f.name == name)
+            && f.change != Some(Change::Breaking)
+        {
+            return Err(DescribeError::new(
+                format!("/parameters/{}/change", escape_pointer(&name)),
+                "a parameter that sizes a rate, block, geometry or cardinality is breaking",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A declaration the descriptor refuses.
@@ -65,6 +332,64 @@ impl std::error::Error for DescribeError {}
 pub(crate) fn name(at: &str, name: &str) -> Result<(), DescribeError> {
     if name.is_empty() {
         return Err(DescribeError::new(at, "an empty name"));
+    }
+    Ok(())
+}
+
+/// Refuses a family's name pattern at `at` unless it compiles, with
+/// Unicode classes off, every match of it starts at `^` and ends at `$`,
+/// and it holds no nested class and no class set operation (`&&`, `--`,
+/// `~~`). RE2 has neither and reads their characters as members of the
+/// class, so such a pattern would name other members in RE2.
+fn pattern(at: &str, pattern: &str) -> Result<(), DescribeError> {
+    use regex_syntax::ast::{self, Visitor};
+    use regex_syntax::hir::Look;
+    struct Re2Classes;
+    impl Visitor for Re2Classes {
+        type Output = ();
+        type Err = &'static str;
+        fn finish(self) -> Result<(), Self::Err> {
+            Ok(())
+        }
+        fn visit_class_set_item_pre(&mut self, item: &ast::ClassSetItem) -> Result<(), Self::Err> {
+            match item {
+                ast::ClassSetItem::Bracketed(_) => Err("a nested class"),
+                _ => Ok(()),
+            }
+        }
+        fn visit_class_set_binary_op_pre(
+            &mut self,
+            _: &ast::ClassSetBinaryOp,
+        ) -> Result<(), Self::Err> {
+            Err("a class set operation")
+        }
+    }
+    let compile = |e: &dyn fmt::Display| {
+        DescribeError::new(at, format!("a name pattern that does not compile: {e}"))
+    };
+    let tree = ast::parse::Parser::new()
+        .parse(pattern)
+        .map_err(|e| compile(&e))?;
+    ast::visit(&tree, Re2Classes).map_err(|what| {
+        DescribeError::new(
+            at,
+            format!("a name pattern holds {what}, which RE2 reads as literal characters"),
+        )
+    })?;
+    let hir = regex_syntax::ParserBuilder::new()
+        .unicode(false)
+        .utf8(false)
+        .build()
+        .parse(pattern)
+        .map_err(|e| compile(&e))?;
+    let props = hir.properties();
+    if !props.look_set_prefix().contains(Look::Start)
+        || !props.look_set_suffix().contains(Look::End)
+    {
+        return Err(DescribeError::new(
+            at,
+            "a name pattern is anchored at both ends, ^ to $, on every branch",
+        ));
     }
     Ok(())
 }
@@ -366,7 +691,7 @@ pub struct DomainDecl {
     pub(crate) rate: Option<Rate>,
     pub(crate) block: Expr,
     execution: Option<Exec>,
-    depth: u8,
+    pub(crate) depth: u8,
     pub(crate) compute_us: Option<u32>,
     params_pool_bytes: u64,
 }
@@ -547,6 +872,24 @@ impl<K: Kind> InputPort for InFamily<K> {}
 impl<K: Kind> OutputPort for Out<K> {}
 impl<K: Kind> OutputPort for OutFamily<K> {}
 
+/// A family handle, of inputs or of outputs.
+pub trait FamilyRef: PortRef {
+    /// The family's members among `families`.
+    fn members<'a>(&self, families: &'a Families) -> Option<&'a Vec<String>>;
+}
+
+impl<K: Kind> FamilyRef for InFamily<K> {
+    fn members<'a>(&self, families: &'a Families) -> Option<&'a Vec<String>> {
+        families.inputs.get(self.name)
+    }
+}
+
+impl<K: Kind> FamilyRef for OutFamily<K> {
+    fn members<'a>(&self, families: &'a Families) -> Option<&'a Vec<String>> {
+        families.outputs.get(self.name)
+    }
+}
+
 impl<K> In<K> {
     pub const fn new(name: &'static str) -> Self {
         In {
@@ -632,13 +975,17 @@ impl Expr {
         }
     }
 
-    /// The default and the largest value of a count at `at`: the literal
-    /// for both, or those of the integer parameter of `params` it names.
-    /// A count is at least 1.
-    pub(crate) fn bounds(&self, params: &Type, at: &str) -> Result<(u64, u64), DescribeError> {
+    /// The default and the values of a count at `at`: the literal, or
+    /// those of the integer parameter of `params` it names. A count is at
+    /// least 1.
+    pub(crate) fn bounds(
+        &self,
+        params: &Type,
+        at: &str,
+    ) -> Result<(u64, RangeInclusive<u64>), DescribeError> {
         let name = match self {
             Expr::Lit(0) => return Err(DescribeError::new(at, "a count of zero")),
-            Expr::Lit(n) => return Ok((u64::from(*n), u64::from(*n))),
+            Expr::Lit(n) => return Ok((u64::from(*n), u64::from(*n)..=u64::from(*n))),
             Expr::Param(name) => *name,
         };
         let Type::Struct { fields } = params else {
@@ -660,7 +1007,8 @@ impl Expr {
             ));
         }
         let default = default.as_u64().expect("a validated default");
-        Ok((default, u64::try_from(*range.end()).expect("at least 1")))
+        let bound = |n: i64| u64::try_from(n).expect("at least 1");
+        Ok((default, bound(*range.start())..=bound(*range.end())))
     }
 }
 
@@ -912,11 +1260,11 @@ impl InputDecl {
             },
         });
         if let Some(pattern) = self.pattern {
-            name(&format!("{at}/namePattern"), pattern)?;
+            self::pattern(&format!("{at}/namePattern"), pattern)?;
             input["namePattern"] = pattern.into();
             let card = self.card.clone().unwrap_or(Card::range(1, 1));
             let (_, max) = card.max.bounds(params, &format!("{at}/cardinality/max"))?;
-            if u64::from(card.min) > max {
+            if u64::from(card.min) > *max.end() {
                 return Err(DescribeError::new(
                     format!("{at}/cardinality"),
                     "a cardinality's min is above its max",
@@ -1074,6 +1422,16 @@ impl Geometry {
                         "the geometry follows no declared video input",
                     ));
                 }
+                let capped = inputs.iter().any(|i| {
+                    i.name == *src && matches!(&i.caps, Some(Some(Caps { frame: Some(_), .. })))
+                });
+                if !capped {
+                    return Err(DescribeError::new(
+                        format!("{at}/follow"),
+                        "a followed input declares a static frame cap, which sizes the \
+                         output's ring",
+                    ));
+                }
                 json!({"follow": src})
             }
         };
@@ -1091,7 +1449,7 @@ pub const DATA_GRAIN_BYTES: u32 = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputDecl {
     name: &'static str,
-    kind: &'static str,
+    pub(crate) kind: &'static str,
     pattern: Option<&'static str>,
     pub(crate) domain: Option<&'static str>,
     format: Option<String>,
@@ -1206,6 +1564,11 @@ impl OutputDecl {
         match (self.kind == Event::NAME, self.capacity) {
             (true, None) => return refuse("an event output needs a capacity"),
             (true, Some((0, _) | (_, 0))) => return refuse("a capacity of zero"),
+            (true, Some((events, bytes)))
+                if u64::from(events) * u64::from(bytes) > u64::from(DATA_GRAIN_BYTES) =>
+            {
+                return refuse("capacity x maxEventBytes exceeds a 4096-byte grain");
+            }
             (false, Some(_)) => return refuse("a capacity is an event output's"),
             _ => {}
         }
@@ -1216,7 +1579,7 @@ impl OutputDecl {
             "format": format,
         });
         if let Some(pattern) = self.pattern {
-            name(&format!("{at}/namePattern"), pattern)?;
+            self::pattern(&format!("{at}/namePattern"), pattern)?;
             output["namePattern"] = pattern.into();
         }
         if let Some(identity) = self.identity {
@@ -1319,9 +1682,62 @@ pub enum MetricKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
     /// An accelerator of a kind and an architecture.
-    Accelerator { kind: String, arch: String },
+    Accelerator { kind: String, arch: Arch },
     /// A programmable device loaded with a bitstream.
     Bitstream { digest: String },
+}
+
+/// An accelerator's architecture: a literal, or a top-level `key`
+/// parameter, since the architecture enters the compatibility key and a
+/// `key` value is the one a booking adds to it.
+///
+/// ```
+/// use mfdk_describe::declare::Param;
+/// use mfdk_describe::describe::Arch;
+///
+/// // The Parameters derive declares a `gpu_arch: String` field this way.
+/// const GPU_ARCH: Param<String> = Param::new("gpu_arch");
+/// assert_eq!(Arch::param(GPU_ARCH), Arch::Param("gpu_arch"));
+/// assert_eq!(Arch::lit("sm_90"), Arch::Lit("sm_90".into()));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Arch {
+    Lit(String),
+    Param(&'static str),
+}
+
+impl Arch {
+    pub fn lit(arch: &str) -> Self {
+        Arch::Lit(arch.to_owned())
+    }
+
+    pub const fn param(p: Param<String>) -> Self {
+        Arch::Param(p.name())
+    }
+
+    /// The entry at `at`; a parameter is one of `params`.
+    fn render(&self, at: &str, params: &Type) -> Result<Value, DescribeError> {
+        let name = match self {
+            Arch::Lit(arch) => {
+                self::name(at, arch)?;
+                return Ok(arch.as_str().into());
+            }
+            Arch::Param(name) => *name,
+        };
+        let Type::Struct { fields } = params else {
+            unreachable!("validated parameters are a struct")
+        };
+        let field = fields.iter().find(|f| f.name == name);
+        match field {
+            Some(f) if matches!(f.ty, Type::String { .. }) && f.change == Some(Change::Key) => {
+                Ok(json!({"param": name}))
+            }
+            _ => Err(DescribeError::new(
+                at,
+                "the architecture names no string parameter of class key",
+            )),
+        }
+    }
 }
 
 /// A device the function requests, as a Kubernetes extended resource.
@@ -1353,8 +1769,8 @@ impl Device {
         self
     }
 
-    /// The entry at `at`.
-    fn render(&self, at: &str) -> Result<Value, DescribeError> {
+    /// The entry at `at`; an architecture's parameter is one of `params`.
+    fn render(&self, at: &str, params: &Type) -> Result<Value, DescribeError> {
         name(&format!("{at}/resource"), &self.resource)?;
         if self.count == 0 || self.memory_mib == Some(0) {
             return Err(DescribeError::new(at, "a device count or memory of zero"));
@@ -1367,7 +1783,7 @@ impl Device {
         match &self.backend {
             Some(Backend::Accelerator { kind, arch }) => {
                 name(&format!("{backend}/accelerator/kind"), kind)?;
-                name(&format!("{backend}/accelerator/arch"), arch)?;
+                let arch = arch.render(&format!("{backend}/accelerator/arch"), params)?;
                 device["backend"] = json!({"accelerator": {"kind": kind, "arch": arch}});
             }
             Some(Backend::Bitstream { digest }) => {
@@ -1784,6 +2200,18 @@ impl Describe {
                     return Err(DescribeError::new("/platforms/values", "no platform"));
                 }
                 once("/platforms/values", values.iter().map(|p| p.name()))?;
+                if values.len() == 2 {
+                    return Err(DescribeError::new(
+                        "/platforms/values",
+                        "both platforms are the default, not a narrowing",
+                    ));
+                }
+                if reason.trim().is_empty() {
+                    return Err(DescribeError::new(
+                        "/platforms/reason",
+                        "a narrowing needs a reason",
+                    ));
+                }
                 let mut values = values.clone();
                 values.sort();
                 let values: Vec<_> = values.into_iter().map(Platform::name).collect();
@@ -1799,6 +2227,12 @@ impl Describe {
                     return Err(DescribeError::new(at, "a second baseline for the platform"));
                 }
                 name(&format!("{at}/baseline"), baseline)?;
+                if reason.trim().is_empty() {
+                    return Err(DescribeError::new(
+                        format!("{at}/reason"),
+                        "a raised baseline needs a reason",
+                    ));
+                }
                 let entry = json!({"baseline": baseline, "reason": reason});
                 baselines.insert(platform.arch().to_owned(), entry);
             }
@@ -1921,13 +2355,13 @@ impl Describe {
         Ok(())
     }
 
-    pub(crate) fn devices(&self) -> Result<Value, DescribeError> {
+    pub(crate) fn devices(&self, params: &Type) -> Result<Value, DescribeError> {
         let at = "/components/0/devices";
         let devices = self
             .devices
             .iter()
             .enumerate()
-            .map(|(i, d)| d.render(&format!("{at}/{i}")))
+            .map(|(i, d)| d.render(&format!("{at}/{i}"), params))
             .collect::<Result<Vec<_>, _>>()?;
         once(at, self.devices.iter().map(|d| d.resource.as_str()))?;
         Ok(devices.into())
@@ -1937,6 +2371,10 @@ impl Describe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_params() -> Type {
+        Type::Struct { fields: Vec::new() }
+    }
 
     fn keys(p: Profile) -> Option<Value> {
         p.redundancy().map(|f| {
@@ -2249,10 +2687,17 @@ mod tests {
     fn outputs_render_their_defaults_and_refuse_keys_of_other_kinds() {
         let p = params();
         let mut sources = Describe::default();
-        sources.input(SRC).formats(["video/v210"]);
+        sources
+            .input(SRC)
+            .formats(["video/v210"])
+            .caps(Caps::video(["video/v210"]).frame(1920, 1080));
         sources
             .input(In::<Audio>::new("line"))
             .formats(["audio/float32"]);
+        sources
+            .input(In::<Video>::new("planned"))
+            .formats(["video/v210"])
+            .caps_from_plan();
         let inputs = sources.inputs;
         let mut d = Describe::default();
         let pgm = d.output(PGM).domain(V).format("video/v210");
@@ -2298,6 +2743,13 @@ mod tests {
             (entry["verify"].clone(), entry["identity"].clone()),
             (json!("full"), json!("L3"))
         );
+        let e = pgm
+            .clone()
+            .geometry(Geometry::follow(In::new("planned")))
+            .render("/o", &p, &inputs)
+            .unwrap_err();
+        assert_eq!(e.at, "/o/geometry/follow");
+        assert!(e.reason.contains("static frame cap"), "{e}");
         for (geometry, at) in [
             (Geometry::audio(Expr::lit(2)), "/o"),
             (Geometry::follow(In::new("missing")), "/o/geometry/follow"),
@@ -2357,6 +2809,13 @@ mod tests {
             (entry["capacity"].clone(), entry["maxEventBytes"].clone()),
             (json!(8), json!(64))
         );
+        tally.capacity(64, 64);
+        tally.render("/o", &p, &inputs).unwrap();
+        let e = tally
+            .capacity(64, 65)
+            .render("/o", &p, &inputs)
+            .unwrap_err();
+        assert!(e.reason.contains("4096-byte grain"), "{e}");
         for capacity in [(0, 64), (8, 0)] {
             tally.capacity(capacity.0, capacity.1);
             assert!(tally.render("/o", &p, &inputs).is_err(), "{capacity:?}");
@@ -2441,7 +2900,7 @@ mod tests {
             .log_event("jam", &["frames"])
             .targets(40, 200)
             .ui(UiBundle::Dir("/srv/ui".into()), Some("default-src 'self'"))
-            .platforms(&[Platform::LinuxArm64, Platform::LinuxAmd64], "both")
+            .platforms(&[Platform::LinuxArm64], "an arm64-only device stack")
             .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
             .extension(Extension::new("ext").content_affecting())
             .clock_guard_ms(2)
@@ -2452,7 +2911,7 @@ mod tests {
                     .memory_mib(512)
                     .backend(Backend::Accelerator {
                         kind: "gpu".into(),
-                        arch: "a1".into(),
+                        arch: Arch::lit("a1"),
                     }),
             )
             .device(
@@ -2491,7 +2950,7 @@ mod tests {
         );
         assert_eq!(
             keys["platforms"],
-            json!({"values": ["linux/amd64", "linux/arm64"], "reason": "both"})
+            json!({"values": ["linux/arm64"], "reason": "an arm64-only device stack"})
         );
         assert_eq!(
             keys["cpuBaseline"],
@@ -2507,7 +2966,7 @@ mod tests {
             (json!("pgm"), json!({"flavour": "accelerator"}))
         );
         assert_eq!(
-            d.devices().unwrap(),
+            d.devices(&no_params()).unwrap(),
             json!([
                 {"resource": "example.com/accelerator", "count": 1, "memoryMib": 512,
                  "backend": {"accelerator": {"kind": "gpu", "arch": "a1"}}},
@@ -2522,7 +2981,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 24] = [
+        let cases: [(Declare, &str); 27] = [
             (
                 |d| {
                     d.roles(&[]);
@@ -2558,6 +3017,24 @@ mod tests {
                     d.cpu_baseline(Platform::LinuxArm64, "", "r");
                 },
                 "/cpuBaseline/arm64/baseline",
+            ),
+            (
+                |d| {
+                    d.cpu_baseline(Platform::LinuxArm64, "armv9-a", " ");
+                },
+                "/cpuBaseline/arm64/reason",
+            ),
+            (
+                |d| {
+                    d.platforms(&[Platform::LinuxAmd64], "");
+                },
+                "/platforms/reason",
+            ),
+            (
+                |d| {
+                    d.platforms(&[Platform::LinuxAmd64, Platform::LinuxArm64], "both");
+                },
+                "/platforms/values",
             ),
             (
                 |d| {
@@ -2695,29 +3172,69 @@ mod tests {
             (
                 Device::new("r", 1).backend(Backend::Accelerator {
                     kind: String::new(),
-                    arch: "a1".into(),
+                    arch: Arch::lit("a1"),
                 }),
                 "/components/0/devices/0/backend/accelerator/kind",
             ),
             (
                 Device::new("r", 1).backend(Backend::Accelerator {
                     kind: "gpu".into(),
-                    arch: String::new(),
+                    arch: Arch::lit(""),
                 }),
                 "/components/0/devices/0/backend/accelerator/arch",
             ),
         ] {
             let mut d = Describe::default();
             d.device(device);
-            assert_eq!(d.devices().unwrap_err().at, at);
+            assert_eq!(d.devices(&no_params()).unwrap_err().at, at);
+        }
+        for change in [Change::Roll, Change::Breaking, Change::Key] {
+            let params = Type::Struct {
+                fields: vec![
+                    Field::new("gpu_arch", Type::String { max_len: 16 })
+                        .with_default("a1".into())
+                        .with_change(change),
+                ],
+            };
+            let arch = Arch::param(Param::<String>::new("gpu_arch"));
+            let rendered = arch.render("/arch", &params);
+            assert_eq!(rendered.is_ok(), change == Change::Key, "{change:?}");
         }
         let mut d = Describe::default();
         d.device(Device::new("r", 1)).device(Device::new("r", 2));
-        assert_eq!(d.devices().unwrap_err().at, "/components/0/devices/1");
+        assert_eq!(
+            d.devices(&no_params()).unwrap_err().at,
+            "/components/0/devices/1"
+        );
         d.state_max_bytes(0);
         assert_eq!(
             d.state_entry().unwrap_err().at,
             "/components/0/state/maxBytes"
         );
+    }
+
+    #[test]
+    fn a_name_pattern_is_anchored_on_every_branch_and_compiles() {
+        for ok in [
+            "^mic-[0-9]{2}$",
+            "^(?:mic|line)-[0-9]+$",
+            "^(a|b)$",
+            "^[[:alpha:]_-]+$",
+        ] {
+            pattern("/p", ok).unwrap();
+        }
+        for (bad, reason) in [
+            ("mic-[0-9]+", "anchored"),
+            ("^mic-[0-9]+", "anchored"),
+            ("^a|b$", "anchored"),
+            ("^(a$", "compile"),
+            ("^[a-z&&[^x]]$", "class set operation"),
+            ("^[a-z--x]$", "class set operation"),
+            ("^[a-z~~x]$", "class set operation"),
+            ("^[a[0-9]]$", "nested class"),
+        ] {
+            let e = pattern("/p", bad).unwrap_err();
+            assert!(e.reason.contains(reason), "{bad}: {e}");
+        }
     }
 }

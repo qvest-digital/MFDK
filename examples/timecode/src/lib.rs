@@ -19,7 +19,11 @@ pub const TICK: Domain = Domain::new("tc");
 #[derive(mfdk::Parameters, Clone, PartialEq, Debug)]
 pub struct Config {
     /// Frame rate of the timecode grid.
-    #[mfdk(change = breaking, default = "50/1")]
+    #[mfdk(
+        change = breaking,
+        default = "50/1",
+        rates = ["25/1", "30000/1001", "30/1", "50/1", "60000/1001", "60/1"]
+    )]
     pub grain_rate: Rational,
     /// Drop-frame labels (29.97 and 59.94 only).
     #[mfdk(change = breaking, default = false)]

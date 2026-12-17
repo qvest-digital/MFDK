@@ -20,7 +20,7 @@ mfdk:
   component:
     name: "choice"
     replicas: 3
-  descriptorDigest: "sha256:2a1496c9b32f335ee5e7ef78b58c4679a9674eefc77601bf59fe70acb7684077"
+  descriptorDigest: "sha256:7c84c95db0dcb31c79ce178f1f84812b41d7bc7a3e7c054ae1e28ea9ddfbd837"
   devices: []
   function: "choice"
   hardRtDomains: 0
