@@ -1067,6 +1067,7 @@ impl Sim<'_> {
                 digest: missing,
                 may_commit_through: true,
                 rank: 0,
+                halted: false,
                 diverged: false,
                 clock_verified: if case.verify_clocks {
                     voter.contact.clock_verified(now)

@@ -1126,6 +1126,7 @@ async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
             digest: 0,
             may_commit_through: true,
             rank: 0,
+            halted: false,
             diverged: false,
             clock_verified: true,
             unit_start: Some(tick.start),

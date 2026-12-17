@@ -2715,6 +2715,38 @@ mod tests {
         }
     }
 
+    // A fault Void carries its apply point A_v, so it is held from there
+    // like any entry with one: a tick from A_v waits on its commit, and a
+    // commit known too late leaves it unresolved. A verdict that lets the
+    // command stand applies at commit.
+    #[test]
+    fn a_fault_void_is_held_from_its_apply_point() {
+        use crate::decide::Stage;
+        use crate::entry::{Body, Entry};
+        let verdict = |index, void| {
+            let entry = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::FaultVerdict {
+                    slot: (MS, 2, 0),
+                    void,
+                },
+            };
+            openraft::Entry::<crate::TypeConfig> {
+                log_id: id(1, index),
+                payload: EntryPayload::Normal(entry.encode().unwrap()),
+            }
+        };
+        let void = verdict(5, Some((Stage::Process, A)));
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Stored(&void), 10 * MS);
+        c.follow(Change::Stored(&verdict(6, None)), 10 * MS);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+        assert_eq!(held(&c, id(1, 6)), None);
+        c.follow(Change::Committed(&void), DEADLINE);
+        assert!(c.unresolved_through(A, DEADLINE));
+    }
+
     #[test]
     fn a_truncation_drops_the_overwritten_entry_before_its_replacement_is_held() {
         let mut c = Contact::new(1, Role::Engine, T);

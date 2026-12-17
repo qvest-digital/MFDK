@@ -309,6 +309,19 @@ pub enum Body {
     /// A voter departs: it writes until the apply point and withholds
     /// from there.
     Departure(crate::depart::Departure),
+    /// The leader's verdict on the command at `slot`, which an engine voter
+    /// faulted on in the function's code: voided for a fault in the stage
+    /// `void` names, at the apply point A_v it carries, or, with `None`, it
+    /// stands and a replica that faulted on it resyncs. The slot's apply
+    /// point lets a replica tell whether its own fault spans it. A Void is
+    /// an entry with an apply point: a replica its fault halted processes
+    /// again from the tick at A_v on, so every such replica resumes at one
+    /// tick. A `Decide` restamps or lets stand a Void a replica held
+    /// unresolved.
+    FaultVerdict {
+        slot: crate::timeline::Slot,
+        void: Option<(crate::decide::Stage, u64)>,
+    },
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -332,6 +345,17 @@ pub enum Void {
     Superseded,
 }
 
+impl Void {
+    /// The reason a refused command's answer and the voided-command count
+    /// name.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Void::Late => "command_late",
+            Void::Superseded => "superseded",
+        }
+    }
+}
+
 impl Body {
     /// The earliest apply point the body carries, if any.
     pub fn apply_min(&self) -> Option<u64> {
@@ -347,6 +371,7 @@ impl Body {
                 .min(),
             Body::Baseline { apply_ns, .. } => Some(*apply_ns),
             Body::UnitVerdict { .. } | Body::ClockVerdict { .. } => None,
+            Body::FaultVerdict { void, .. } => void.map(|(_, apply_ns)| apply_ns),
             Body::Departure(d) => Some(d.apply_ns),
             Body::Timing { apply_ns, .. }
             | Body::InputLiveness { apply_ns, .. }

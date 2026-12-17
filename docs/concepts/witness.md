@@ -34,9 +34,10 @@ snapshot carried. A snapshot it cannot read is refused, exit 78.
 
 ```text
 engine snapshot: format | config hash | admission | pending | boundary |
-                 function state (dropped) | restamps | diverged | observed
-                                                                  |
-witness store:   log id, membership, timing  <--------------------+
+                 function state (dropped) | last applied | restamps |
+                 fault Voids | diverged | observed
+                                              |
+witness store:   log id, membership, timing <-+
 ```
 
 ## Store bound, log cap and purge

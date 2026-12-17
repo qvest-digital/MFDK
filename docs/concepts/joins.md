@@ -250,7 +250,8 @@ snapshot:
 
 ```text
 SNAPSHOT_FORMAT | config hash | admission | pending commands |
-boundary | function state | restamps | diverged | observations
+boundary | function state | last applied | restamps | fault Voids |
+diverged | observations
 ```
 
 - **Format.** A build reads and writes one snapshot format. A snapshot
@@ -260,6 +261,13 @@ boundary | function state | restamps | diverged | observations
   the snapshot before it writes anything, exit 78. `Store::bind_config`
   binds a store to the config hash on its first call, and refuses
   another hash with exit 78, leaving the store as it is.
+- **Last applied.** The id of the last command applied to the function
+  state. A replica restarting with a fault record compares it with the
+  record's ([Common-mode faults](faults.md)).
+- **Fault Voids.** The fault Voids still to take effect, by log index,
+  each at its apply point A_v with its restamp count. A replica restored
+  from the snapshot takes each at its A_v, which a later restamp moves
+  ([Common-mode faults](faults.md)).
 - **Observations.** The timings from each apply point, input liveness,
   history and flow, the clock verdicts and the committed rank orders.
   The rank order in force at the snapshot's boundary and every later one

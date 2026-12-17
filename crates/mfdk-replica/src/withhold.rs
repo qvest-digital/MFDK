@@ -43,7 +43,9 @@
 //! A tick first looked at past its commit bound is withheld even if it
 //! passed the fence: the bound is what lets the others count on it. A
 //! replica whose clock is not verified withholds every tick it decides
-//! meanwhile: clock accuracy decides when it writes, never what. A held
+//! meanwhile: clock accuracy decides when it writes, never what. A tick
+//! halted for a fault in the function's code is withheld at once, and
+//! withdraws the replica as every other cause does. A held
 //! tick keeps the digest it was held with. A tick computed from a state a
 //! committed decision contradicted ([`Commands::diverged`]) diverges the
 //! voter ([`Contact::diverge`]), which from then withholds every tick it
@@ -70,6 +72,11 @@ pub struct Computed {
     pub may_commit_through: bool,
     /// This replica's rank for the tick; 0 ranks first.
     pub rank: u8,
+    /// Processing halts at the tick for a fault in the function's code,
+    /// as [`Commands::halts`] reads: it was not computed.
+    ///
+    /// [`Commands::halts`]: crate::timeline::Commands::halts
+    pub halted: bool,
     /// The state the tick was computed from diverged, as
     /// [`Commands::diverged`] reads when the tick is stepped.
     ///
@@ -155,37 +162,37 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     }
     let held = held.is_some();
     let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
-    let decision =
-        if departed || contact.named_at(t) || contact.diverged() || shadow || !c.clock_verified {
-            Decision::Withheld
-        } else if !held && now >= bound {
-            // First looked at past its commit bound: too late to commit,
-            // whether or not it passed the fence.
-            Decision::Withheld
-        } else if !held && !contact.passed(t.start, t.end, t.due, now) {
-            return None;
-        } else if !held
-            && digest == 0
-            && c.may_commit_through
-            && contact.withdrawn().is_none_or(|w| w > t.start)
-        {
-            Decision::Committed
+    let unproven = !c.clock_verified || c.halted;
+    let decision = if departed || contact.named_at(t) || contact.diverged() || shadow || unproven {
+        Decision::Withheld
+    } else if !held && now >= bound {
+        // First looked at past its commit bound: too late to commit,
+        // whether or not it passed the fence.
+        Decision::Withheld
+    } else if !held && !contact.passed(t.start, t.end, t.due, now) {
+        return None;
+    } else if !held
+        && digest == 0
+        && c.may_commit_through
+        && contact.withdrawn().is_none_or(|w| w > t.start)
+    {
+        Decision::Committed
+    } else {
+        let evidence = if c.may_commit_through {
+            contact.evidence(t, digest, c.rank, now)
         } else {
-            let evidence = if c.may_commit_through {
-                contact.evidence(t, digest, c.rank, now)
-            } else {
-                Evidence::Wait
-            };
-            match evidence {
-                Evidence::Through(silence) => Decision::Through(silence),
-                Evidence::Withhold => Decision::Withheld,
-                Evidence::Wait if now >= hold_end => Decision::Withheld,
-                Evidence::Wait => {
-                    contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
-                    return None;
-                }
-            }
+            Evidence::Wait
         };
+        match evidence {
+            Evidence::Through(silence) => Decision::Through(silence),
+            Evidence::Withhold => Decision::Withheld,
+            Evidence::Wait if now >= hold_end => Decision::Withheld,
+            Evidence::Wait => {
+                contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
+                return None;
+            }
+        }
+    };
     // Withheld for a cause, the voter withdraws; a tick it would commit
     // but for its key it withholds and stays.
     let decision = match decision {
@@ -279,6 +286,7 @@ mod tests {
             digest,
             may_commit_through: true,
             rank: 1,
+            halted: false,
             diverged: false,
             clock_verified: true,
             unit_start: None,
@@ -1123,6 +1131,23 @@ mod tests {
         );
         cs[0].resume();
         assert_eq!(cs[0].withdrawn(), Some(0), "no resume");
+    }
+
+    // A tick halted for a fault was not computed: withheld at once, clean
+    // and fenced as it is, and the replica withdraws.
+    #[test]
+    fn a_halted_tick_is_withheld_and_withdraws_the_replica() {
+        let mut cs = in_contact();
+        let halted = Computed {
+            halted: true,
+            ..computed(0)
+        };
+        let decided = step(&mut cs[0], &halted, TICK.due);
+        assert_eq!(decided, Some(Decision::Withheld));
+        assert_eq!(cs[0].withdrawn(), Some(TICK.start));
+        let mut cs = in_contact();
+        let decided = step(&mut cs[0], &computed(0), TICK.due);
+        assert_eq!(decided, Some(Decision::Committed));
     }
 
     // A committed decision restamps a command this replica already took
