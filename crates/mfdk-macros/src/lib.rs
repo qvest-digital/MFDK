@@ -1,7 +1,7 @@
 //! The derives that declare a function's parameters, commands and state,
-//! and the attribute that names the function. The `mfdk` crate re-exports
-//! them; the code they emit names it, so a function depends on `mfdk`
-//! alone.
+//! and the attribute that names the function and emits its entry points.
+//! The `mfdk` crate re-exports them; the code they emit names it, so a
+//! function depends on `mfdk` alone.
 //!
 //! ```
 //! use mfdk::{Commands, Idx, Parameters, Rational, State};
@@ -29,6 +29,24 @@
 //!
 //! #[mfdk::function(name = "tcgen", compute_version = 1)]
 //! pub struct TcGen;
+//!
+//! impl mfdk::Component for TcGen {
+//!     type Config = Config;
+//!     type Command = Cmd;
+//!     type State = Tc;
+//!     type Params = Tc;
+//!     fn describe(_: &mut mfdk::Describe) {}
+//!     fn reduce(s: &mut Tc, cmd: &Cmd, _: &mfdk::ApplyCtx<'_, Config>) -> Result<(), mfdk::Reject> {
+//!         match *cmd {
+//!             Cmd::Jam { tc_frames } => (s.mode, s.tc_frames) = (1, tc_frames),
+//!             Cmd::TimeOfDay {} => s.mode = 0,
+//!         }
+//!         Ok(())
+//!     }
+//!     fn derive(s: &Tc, _: &Config) -> Tc {
+//!         *s
+//!     }
+//! }
 //!
 //! assert_eq!(Config::GRAIN_RATE.name(), "grain_rate");
 //! assert_eq!(Cmd::commands()[1].name, "time_of_day");

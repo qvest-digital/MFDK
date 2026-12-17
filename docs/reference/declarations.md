@@ -132,6 +132,10 @@ pub struct TcGen;
 
 `name` is a DNS label (RFC 1123) of at most 63 characters. Both values are
 the `Function` trait's constants `NAME` and `COMPUTE_VERSION`.
-The type implements `Component`, whose `describe` declares the rest, and
-the attribute emits the test that checks the committed descriptor and
-lock: see [Document](descriptor.md#document).
+The type implements `Component`, whose `describe` declares the rest and
+whose `reduce` and `derive` apply commands: see
+[Commands in the log](../concepts/commands.md#applying). The attribute
+emits the test that checks the committed descriptor and lock, see
+[Document](descriptor.md#document), and the entry points `mfdk_reduce`
+and `mfdk_derive`: not generic and never inlined, so every binary that
+runs the function calls the same compiled code.

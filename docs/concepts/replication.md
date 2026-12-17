@@ -46,6 +46,13 @@ persistent volume.
 - The bound counts bytes, and tmpfs charges each file in whole pages.
   The `emptyDir`'s `sizeLimit` is twice the bound, so kubelet eviction
   never comes before `store_full`.
+- A snapshot comes due after 6 MiB or 4096 entries of log above the
+  last one's last entry, and `Store::snapshot_when_due` asks openraft
+  for it. openraft then purges the log below it and keeps 8 entries.
+  An entry's body is at most 128 KiB, so the kept entries' bodies take
+  at most 1 MiB, and the log's 8 MiB share of the bound holds them, the
+  6 MiB up to the next snapshot and 1 MiB that arrives while it is
+  built. That 1 MiB also covers each record's log id and framing.
 - A purge rewrites the log with what it still holds when that copy fits
   beside the log within the bound, which gives the bytes back. Otherwise
   the log stays as long as it was.

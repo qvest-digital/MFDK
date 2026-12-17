@@ -956,6 +956,7 @@ dependencies = [
  "jsonschema",
  "mfdk-describe",
  "mfdk-macros",
+ "mfdk-time",
  "serde_json",
 ]
 
@@ -974,6 +975,7 @@ name = "mfdk-describe"
 version = "0.0.0"
 dependencies = [
  "jsonschema",
+ "mfdk-time",
  "proptest",
  "regex",
  "regex-syntax",
@@ -987,6 +989,7 @@ name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [
  "mfdk",
+ "mfdk-time",
 ]
 
 [[package]]
@@ -1008,10 +1011,12 @@ version = "0.0.0"
 dependencies = [
  "heapless",
  "libc",
+ "mfdk-time",
  "openraft",
  "postcard",
  "rcgen",
  "serde",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-rustls",

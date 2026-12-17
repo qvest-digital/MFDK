@@ -21,13 +21,21 @@ pub enum Error {
     NoCommonWire { ours: Wire, theirs: Wire },
     /// A state handed to the log does not decode.
     StateUndecodable(String),
+    /// A log entry's body does not decode: another build wrote it.
+    EntryUndecodable(String),
+    /// The admission layer met an entry the leader never appends: a
+    /// command under a digest that is not enabled, or an enable that
+    /// changes an enabled digest.
+    Admission(String),
+    /// The build lacks a command digest the log enables or uses.
+    UnknownDigest { command: String },
     /// A file or socket operation failed.
     Io(io::Error),
 }
 
 impl Error {
     /// The process exit code: 78 for what this build refuses to read, 70 for
-    /// a full store, 1 for anything unexpected.
+    /// a full store and an internal error, 1 for anything unexpected.
     ///
     /// ```
     /// use mfdk_replica::Error;
@@ -39,7 +47,10 @@ impl Error {
             Error::StoreFormat { .. }
             | Error::StoreUnreadable { .. }
             | Error::NoCommonWire { .. }
-            | Error::StateUndecodable(_) => 78,
+            | Error::StateUndecodable(_)
+            | Error::EntryUndecodable(_)
+            | Error::UnknownDigest { .. } => 78,
+            Error::Admission(_) => 70,
             Error::StoreFull { .. } => 70,
             Error::Io(_) => 1,
         }
@@ -62,6 +73,14 @@ impl fmt::Display for Error {
                 ours.min, ours.max, theirs.min, theirs.max
             ),
             Error::StateUndecodable(why) => write!(f, "state does not decode: {why}"),
+            Error::EntryUndecodable(why) => write!(f, "log entry does not decode: {why}"),
+            Error::Admission(why) => write!(f, "admission: {why}"),
+            Error::UnknownDigest { command } => {
+                write!(
+                    f,
+                    "the log enables or uses {command} under a digest this build lacks"
+                )
+            }
             Error::Io(e) => write!(f, "{e}"),
         }
     }

@@ -15,7 +15,7 @@ use mfdk_replica::contact::{Contact, Held, PERIOD, Timing};
 use mfdk_replica::exchange::Exchange;
 use mfdk_replica::net::{Endpoint, Network, Refusal, serve};
 use mfdk_replica::report::Role;
-use mfdk_replica::state::StateMachine;
+use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
 use mfdk_replica::wire::{Hello, WIRE, Wire};
 use mfdk_replica::{Error, NodeId, Raft};
@@ -30,7 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use common::Log;
+use common::{Log, Shared};
 use tls::Ca;
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(30));
@@ -45,12 +45,12 @@ fn config() -> openraft::Config {
     }
 }
 
-struct Voter {
+struct Voter<S = Log> {
     id: NodeId,
     addr: String,
     raft: Raft,
     store: Store,
-    log: Log,
+    log: S,
     endpoint: Endpoint,
     refusals: mpsc::UnboundedReceiver<Refusal>,
     server: JoinHandle<std::io::Result<()>>,
@@ -72,9 +72,22 @@ impl Voter {
         start: Start,
         listener: TcpListener,
     ) -> Voter {
+        Voter::start_with(ca, id, dir, wire, start, listener, Log::default()).await
+    }
+}
+
+impl<S: State + Clone> Voter<S> {
+    async fn start_with(
+        ca: &Ca,
+        id: NodeId,
+        dir: &Path,
+        wire: Wire,
+        start: Start,
+        listener: TcpListener,
+        log: S,
+    ) -> Voter<S> {
         let addr = listener.local_addr().unwrap().to_string();
         let store = Store::open(dir, store_bound(DEFAULT_MAX_STATE)).unwrap();
-        let log = Log::default();
         let state = StateMachine::new(store.clone(), log.clone()).unwrap();
         let hello = Hello {
             node: id,
@@ -120,6 +133,15 @@ async fn listener() -> TcpListener {
 /// Voters 1, 2 and 3: 1 starts the set alone and promotes the others from
 /// learners, as the bootstrap slot does.
 async fn three(ca: &Ca, dirs: &[TempDir; 3]) -> Vec<Voter> {
+    three_with(ca, dirs, Log::default).await
+}
+
+/// [`three`] over the state `state` makes for each voter.
+async fn three_with<S: State + Clone>(
+    ca: &Ca,
+    dirs: &[TempDir; 3],
+    state: impl Fn() -> S,
+) -> Vec<Voter<S>> {
     let mut v = Vec::new();
     for (id, dir) in (1..=3).zip(dirs) {
         let start = if id == 1 {
@@ -127,7 +149,8 @@ async fn three(ca: &Ca, dirs: &[TempDir; 3]) -> Vec<Voter> {
         } else {
             Start::Joining
         };
-        v.push(Voter::start(ca, id, dir.path(), WIRE, start, listener().await).await);
+        let listener = listener().await;
+        v.push(Voter::start_with(ca, id, dir.path(), WIRE, start, listener, state()).await);
     }
     v[0].raft
         .initialize(std::collections::BTreeMap::from([(1, v[0].node())]))
@@ -151,7 +174,7 @@ async fn three(ca: &Ca, dirs: &[TempDir; 3]) -> Vec<Voter> {
     v
 }
 
-async fn write(leader: &Raft, voters: &[&Voter], body: &[u8]) {
+async fn write<S>(leader: &Raft, voters: &[&Voter<S>], body: &[u8]) {
     let index = leader
         .client_write(body.to_vec())
         .await
@@ -714,4 +737,164 @@ async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
     });
     until("3 learns it", || contacts.held(3, entry).is_some()).await;
     assert_eq!(contacts.held(3, entry), Some(Held::Unresolved));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voter_snapshots_once_due_and_keeps_8_entries_below() {
+    let ca = Ca::new();
+    let dir = TempDir::new().unwrap();
+    let v = Voter::start(&ca, 1, dir.path(), WIRE, Start::Member, listener().await).await;
+    v.raft
+        .initialize(BTreeMap::from([(1, v.node())]))
+        .await
+        .unwrap();
+    v.raft
+        .wait(WAIT)
+        .state(ServerState::Leader, "1 leads")
+        .await
+        .unwrap();
+    let due = tokio::spawn({
+        let (store, raft) = (v.store.clone(), v.raft.clone());
+        async move { store.snapshot_when_due(raft).await }
+    });
+    // Due by entries: the test state holds every body, so a log of 6 MiB
+    // would leave no room for its snapshot in the store bound.
+    let mut last = 0;
+    for i in 0..mfdk_replica::store::SNAPSHOT_ENTRIES {
+        last = v
+            .raft
+            .client_write(vec![i as u8])
+            .await
+            .unwrap()
+            .log_id
+            .index;
+    }
+    let snapshot = v
+        .raft
+        .wait(WAIT)
+        .metrics(
+            |m| m.snapshot.is_some_and(|s| s.index + 2 >= last),
+            "snapshot",
+        )
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let purged = v
+        .raft
+        .wait(WAIT)
+        .metrics(|m| m.purged.is_some(), "purge")
+        .await
+        .unwrap()
+        .purged
+        .unwrap();
+    assert_eq!(purged.index, snapshot.index - mfdk_replica::store::RETAINED);
+    assert!(!v.store.snapshot_due());
+    due.abort();
+    v.stop().await;
+}
+
+/// The body of an entry holding a command received at `tai` by `replica`
+/// that asks to apply `ahead` ns later.
+fn command(id: u8, key: Option<&str>, args: u8, replica: u64, tai: u64, ahead: u64) -> Vec<u8> {
+    use mfdk_replica::entry::*;
+    let request = Request {
+        key: key.map(Into::into),
+        principal: Principal::default(),
+        name: "cut".into(),
+        digest: [1; 32],
+        args: vec![args],
+        requested: Requested::Relative(ahead),
+        late: Late::Earliest,
+        expires: None,
+    };
+    let envelope =
+        Envelope::receive(request, CommandId([id; 16]), Receipt { replica, tai }).unwrap();
+    let stamp = Stamp {
+        apply_at: tai + ahead,
+        floor: tai,
+        lead: 0,
+        late_by: 0,
+        term: 1,
+    };
+    let body = Body::Commands(vec![(envelope, stamp)]);
+    Entry {
+        e_ns: tai,
+        floor_ns: tai,
+        body,
+    }
+    .encode()
+    .unwrap()
+}
+
+// Admission runs on each voter's own state, under real log ids with blank
+// and membership entries between the commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
+    use mfdk_replica::admission::Admitted;
+    use mfdk_replica::entry::{Body, CommandId, Entry};
+    use mfdk_replica::timeline::Commands;
+
+    const S: u64 = 1_000_000_000;
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| TempDir::new().unwrap());
+    let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+    let commands = || Shared::new(Commands::new(known.clone()));
+    let mut v = three_with(&ca, &dirs, commands).await;
+    let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
+    let enable = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: enable,
+    }
+    .encode()
+    .unwrap();
+    let all: Vec<_> = v.iter().collect();
+    write(&v[0].raft, &all, &enable).await;
+    write(&v[0].raft, &all, &command(1, Some("k"), 7, 1, 5, S)).await;
+
+    v.remove(0).stop().await;
+    let leader = v[0]
+        .raft
+        .wait(WAIT)
+        .metrics(|m| m.current_leader.is_some_and(|l| l != 1), "a new leader")
+        .await
+        .unwrap()
+        .current_leader
+        .unwrap();
+    let leader = &v.iter().find(|x| x.id == leader).unwrap().raft;
+    let both: Vec<_> = v.iter().collect();
+    // The client resends through another replica, later; then reuses the
+    // key for other arguments. A command an hour ahead holds back none
+    // committed after it.
+    write(leader, &both, &command(2, Some("k"), 7, 2, 9, S)).await;
+    write(leader, &both, &command(3, Some("k"), 8, 2, 9, S)).await;
+    write(leader, &both, &command(4, None, 0, 2, 10, 3600 * S)).await;
+    write(leader, &both, &command(5, None, 0, 2, 11, S)).await;
+
+    let expected = [
+        (CommandId([1; 16]), Admitted::Yes),
+        (CommandId([2; 16]), Admitted::Duplicate(CommandId([1; 16]))),
+        (
+            CommandId([3; 16]),
+            Admitted::Refused("idempotency_mismatch"),
+        ),
+        (CommandId([4; 16]), Admitted::Yes),
+        (CommandId([5; 16]), Admitted::Yes),
+    ];
+    let mut indices = Vec::new();
+    for voter in &v {
+        let mut state = voter.log.get();
+        let outcomes = state.take_outcomes();
+        let ids: Vec<_> = outcomes.iter().map(|&(_, id, a)| (id, a)).collect();
+        assert_eq!(ids, expected, "voter {}", voter.id);
+        indices.push(outcomes.iter().map(|o| o.0).collect::<Vec<_>>());
+        let due: Vec<_> = state.due(2 * S).into_iter().map(|(_, e)| e.id).collect();
+        assert_eq!(due, [CommandId([1; 16]), CommandId([5; 16])]);
+        assert_eq!(state.due(3600 * S + 10).len(), 1, "voter {}", voter.id);
+    }
+    assert_eq!(indices[0], indices[1]);
+    for voter in v {
+        voter.stop().await;
+    }
 }

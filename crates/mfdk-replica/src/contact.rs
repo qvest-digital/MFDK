@@ -9,10 +9,12 @@
 //! stay within their capacities.
 
 use heapless::Vec as Fixed;
-use openraft::LogId;
+use openraft::{EntryPayload, LogId};
 
 use crate::NodeId;
+use crate::entry::Body;
 use crate::report::{Config, Echo, Heard, Ids, Listed, Own, Report, Role, SLACK, Slack};
+use crate::store::Change;
 
 /// The report period p, in ns.
 pub const PERIOD: u64 = 2_000_000;
@@ -76,6 +78,8 @@ pub struct Known {
     pub stored: bool,
     /// The timing the entry changes to, from its apply point.
     pub raise: Option<Timing>,
+    /// Whether its slack was queued for the reports.
+    pub slack_sent: bool,
 }
 
 /// Counts of samples in buckets of 50 us, the last for 12.8 ms and above.
@@ -172,6 +176,7 @@ pub struct Contact {
     floor: Option<u64>,
     estimate: Option<u64>,
     slack: Fixed<Slack, SLACK>,
+    slack_dropped: u64,
     jitter: Histogram,
     out: Box<Report>,
 }
@@ -207,6 +212,7 @@ impl Contact {
             floor: None,
             estimate: None,
             slack: Fixed::new(),
+            slack_dropped: 0,
             jitter: Histogram::default(),
             out: Box::default(),
         }
@@ -241,6 +247,42 @@ impl Contact {
         self.estimate = estimate;
     }
 
+    /// The end of the last tick this engine processed, and its p99.99
+    /// build time.
+    pub fn set_processed(&mut self, processed: Option<u64>, build_ns: Option<u64>) {
+        self.own.processed = processed;
+        self.own.build_ns = build_ns;
+    }
+
+    /// The engines counted at `now`: this voter and every engine it does
+    /// not hold silent, by the `own` of each, with the age of a peer's on
+    /// this voter's clock.
+    fn counted_own(&self, now: u64) -> impl Iterator<Item = (Own, u64)> + '_ {
+        let peers = self.peers.iter().filter_map(move |p| {
+            let r = p.last.as_ref()?;
+            let engine = r.own.role == Role::Engine && !self.silent(p.id, now);
+            engine.then_some((r.own, now.saturating_sub(p.rx_at)))
+        });
+        std::iter::once((self.own, 0)).chain(peers)
+    }
+
+    /// E: the most advanced processed end of a counted engine, each aged by
+    /// the time since its report arrived. Only this voter's clock enters
+    /// it, so the leader's clock offset does not move it.
+    pub fn estimate(&self, now: u64) -> Option<u64> {
+        self.counted_own(now)
+            .filter_map(|(own, age)| own.processed.map(|p| p.saturating_add(age)))
+            .max()
+    }
+
+    /// L_build: the slowest counted engine's p99.99 build time.
+    pub fn build_lead(&self, now: u64) -> u64 {
+        self.counted_own(now)
+            .filter_map(|(own, _)| own.build_ns)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Raises the stamping floor this voter has seen; it never falls.
     pub fn raise_floor(&mut self, floor: u64) {
         self.floor = self.floor.max(Some(floor));
@@ -251,9 +293,16 @@ impl Contact {
     }
 
     /// Queues a slack record for the next period's reports. One that finds
-    /// the queue full is dropped.
+    /// the queue full is dropped and counted.
     pub fn slack(&mut self, slack: Slack) {
-        let _ = self.slack.push(slack);
+        if self.slack.push(slack).is_err() {
+            self.slack_dropped += 1;
+        }
+    }
+
+    /// The slack records dropped because the queue was full.
+    pub fn slack_dropped(&self) -> u64 {
+        self.slack_dropped
     }
 
     /// Records how late the period that builds the next reports started.
@@ -298,6 +347,7 @@ impl Contact {
             held: Held::Awaited,
             stored: false,
             raise: None,
+            slack_sent: false,
         };
         if now >= self.deadline(&k) {
             k.held = Held::Unresolved;
@@ -310,9 +360,21 @@ impl Contact {
         i
     }
 
-    fn committed_at(&mut self, i: usize) {
+    /// The commit of known entry `i` is known at `now`. The first time, its
+    /// slack, the apply deadline less `now`, is queued for the reports.
+    fn committed_at(&mut self, i: usize, now: u64) {
         if self.known[i].held == Held::Awaited {
             self.known[i].held = Held::InTime;
+        }
+        if !self.known[i].slack_sent {
+            self.known[i].slack_sent = true;
+            let k = self.known[i];
+            let slack = self.deadline(&k) as i128 - now as i128;
+            self.slack(Slack {
+                log_index: k.log_id.index,
+                slack_ns: slack.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+                stamp_ns: k.apply_ns,
+            });
         }
         let id = self.known[i].log_id;
         self.settle(id);
@@ -366,7 +428,7 @@ impl Contact {
     ) {
         self.stored(log_id, apply_ns, raise, now);
         let i = self.learn(log_id, apply_ns, now);
-        self.committed_at(i);
+        self.committed_at(i, now);
         self.note_commit(log_id);
     }
 
@@ -374,6 +436,35 @@ impl Contact {
     pub fn note_commit(&mut self, log_id: LogId<NodeId>) {
         self.settle(log_id);
         self.committed = self.committed.max(Some(log_id));
+    }
+
+    /// Takes in a change to this voter's stored log at `now`: a truncation
+    /// drops the stored entries it overwrote, and a stored command entry
+    /// raises the stamping floor to its own and is held from its earliest
+    /// apply point. An entry the store already held at start only raises
+    /// the floor: it may be applied already, and a peer's listing brings
+    /// back one that is still in time.
+    pub fn follow(&mut self, change: Change<'_>, now: u64) {
+        let (entry, held) = match change {
+            Change::Truncated(from) => return self.truncated(from),
+            Change::Held(entry) => (entry, true),
+            Change::Stored(entry) => (entry, false),
+        };
+        let EntryPayload::Normal(body) = &entry.payload else {
+            return;
+        };
+        let Ok(e) = crate::entry::Entry::decode(body) else {
+            return;
+        };
+        self.raise_floor(e.floor_ns);
+        if held {
+            return;
+        }
+        if let Body::Commands(commands) = &e.body
+            && let Some(apply_ns) = commands.iter().map(|(_, s)| s.apply_at).min()
+        {
+            self.stored(entry.log_id, apply_ns, None, now);
+        }
     }
 
     /// This voter's log dropped its entries from index `from` on, to take a
@@ -419,10 +510,18 @@ impl Contact {
         peer.last = Some(report.clone());
 
         self.floor = self.floor.max(report.floor);
+        let own = self.committed.map(|c| c.index);
         for l in &report.listed {
+            // At or below this voter's commit index its log settled what
+            // the index holds: an entry it does not know there was
+            // overwritten, or applied and forgotten.
+            let known = self.known.iter().any(|k| k.log_id == l.log_id);
+            if !known && own.is_some_and(|c| l.log_id.index <= c) {
+                continue;
+            }
             let i = self.learn(l.log_id, l.apply_ns, now);
             if report.committed.is_some_and(|c| c.index >= l.log_id.index) {
-                self.committed_at(i);
+                self.committed_at(i, now);
             }
         }
     }
@@ -986,6 +1085,81 @@ mod tests {
         cs[0].note_commit(id(2, 6));
         rounds(&mut cs, 12 * MS, 20 * MS, &[]);
         assert_eq!(held(&cs[1], x), Some(Held::Awaited), "not committed");
+        // 2 still lists x under its stale view of 1's commit index; 1
+        // does not learn it again.
+        assert_eq!(held(&cs[0], x), None);
+    }
+
+    fn stored_entry(
+        log_id: LogId<NodeId>,
+        floor_ns: u64,
+        apply_at: u64,
+    ) -> openraft::Entry<crate::TypeConfig> {
+        use crate::entry::{CommandId, Envelope, Late, Principal, Receipt, Stamp, When};
+        let envelope = Envelope {
+            id: CommandId([0; 16]),
+            idem: None,
+            principal: Principal::default(),
+            name: "cut".into(),
+            digest: [0; 32],
+            args: vec![],
+            requested: When::Immediate,
+            late: Late::Earliest,
+            expires: None,
+            received: Receipt { replica: 1, tai: 0 },
+        };
+        let stamp = Stamp {
+            apply_at,
+            floor: floor_ns,
+            lead: 0,
+            late_by: 0,
+            term: 1,
+        };
+        let body = Body::Commands(vec![(envelope, stamp)]);
+        let entry = crate::entry::Entry {
+            e_ns: floor_ns,
+            floor_ns,
+            body,
+        };
+        openraft::Entry {
+            log_id,
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_truncation_drops_the_overwritten_entry_before_its_replacement_is_held() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        // Stored, never committed: its floor already counts.
+        c.follow(Change::Stored(&stored_entry(id(1, 5), 7 * MS, A)), 10 * MS);
+        assert_eq!(
+            (held(&c, id(1, 5)), c.floor()),
+            (Some(Held::Awaited), Some(7 * MS))
+        );
+        c.follow(Change::Truncated(5), 11 * MS);
+        assert_eq!(held(&c, id(1, 5)), None);
+        c.follow(Change::Stored(&stored_entry(id(2, 5), 3 * MS, A)), 12 * MS);
+        assert_eq!(held(&c, id(2, 5)), Some(Held::Awaited));
+        assert_eq!(c.floor(), Some(7 * MS), "the floor never falls");
+    }
+
+    #[test]
+    fn an_entry_held_at_a_restart_raises_the_floor_and_awaits_nothing() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Held(&stored_entry(id(1, 5), 9 * MS, A)), 10 * MS);
+        assert_eq!((held(&c, id(1, 5)), c.floor()), (None, Some(9 * MS)));
+    }
+
+    #[test]
+    fn an_entry_applied_and_forgotten_is_not_learned_again() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.committed(id(1, 5), A, None, 10 * MS);
+        c.forget_through(A);
+        c.fold(&report(2, 1, &[(id(1, 5), A)], None), 11 * MS, 11 * MS);
+        assert_eq!(held(&c, id(1, 5)), None);
+        // Above the commit index a listed entry is learned.
+        c.fold(&report(2, 2, &[(id(1, 6), A)], None), 12 * MS, 12 * MS);
+        assert_eq!(held(&c, id(1, 6)), Some(Held::Awaited));
     }
 
     #[test]
@@ -1025,6 +1199,58 @@ mod tests {
         cs[1].raise_floor(30 * MS);
         round(&mut cs, PERIOD, &[]);
         assert_eq!(cs[0].floor(), Some(50 * MS));
+    }
+
+    #[test]
+    fn each_entry_reports_its_slack_once_when_its_commit_is_known() {
+        let mut c = mesh(2).remove(0);
+        c.stored(id(1, 5), A, None, 10 * MS);
+        c.committed(id(1, 5), A, None, DEADLINE - 3 * MS);
+        // Late: learned committed 2 ms past its deadline.
+        c.fold(
+            &report(2, 1, &[(id(1, 6), A)], Some(id(1, 6))),
+            DEADLINE + 2 * MS,
+            DEADLINE + 2 * MS,
+        );
+        c.fold(
+            &report(2, 2, &[(id(1, 6), A)], Some(id(1, 6))),
+            DEADLINE + 3 * MS,
+            DEADLINE + 3 * MS,
+        );
+        let mut sent = None;
+        c.period(DEADLINE + 4 * MS, |_, r| sent = Some(r.slack.clone()));
+        let slack: std::vec::Vec<_> = sent
+            .unwrap()
+            .iter()
+            .map(|s| (s.log_index, s.slack_ns))
+            .collect();
+        assert_eq!(slack, [(5, 3 * MS as i64), (6, -2 * MS as i64)]);
+    }
+
+    #[test]
+    fn a_slack_record_that_finds_the_queue_full_is_counted() {
+        let mut c = mesh(2).remove(0);
+        for i in 0..=SLACK as u64 {
+            c.committed(id(1, 5 + i), A, None, DEADLINE - 3 * MS);
+        }
+        assert_eq!(c.slack_dropped(), 1);
+        let mut sent = 0;
+        c.period(DEADLINE, |_, r| sent = r.slack.len());
+        assert_eq!(sent, SLACK);
+    }
+
+    #[test]
+    fn e_is_the_most_advanced_counted_processed_end_aged_on_the_own_clock() {
+        let mut cs = mesh(3);
+        cs[0].set_processed(Some(100 * MS), Some(MS));
+        cs[1].set_processed(Some(104 * MS), Some(30 * MS));
+        cs[2].set_processed(Some(90 * MS), None);
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].estimate(3 * MS), Some(107 * MS));
+        assert_eq!(cs[0].build_lead(3 * MS), 30 * MS);
+        // 2 silent: no longer counted.
+        assert_eq!(cs[0].estimate(T.silence()), Some(100 * MS));
+        assert_eq!(cs[0].build_lead(T.silence()), MS);
     }
 
     #[test]

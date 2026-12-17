@@ -23,3 +23,6 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Chart](reference/chart.md): the function chart generated from a
   descriptor, the `mfdk-chart` library it includes, the objects of each
   mode and the class readiness expression.
+- [Commands in the log](concepts/commands.md): the envelope, stamping
+  and the apply lead, admission and dedup, enabling commands, and the
+  timeline.

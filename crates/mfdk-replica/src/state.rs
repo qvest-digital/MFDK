@@ -14,8 +14,11 @@ use crate::{Error, NodeId, TypeConfig};
 
 /// The replicated state above the log.
 pub trait State: Send + Sync + 'static {
-    /// Applies the body of one committed entry. Entries come in log order.
-    fn apply(&mut self, body: &[u8]);
+    /// Applies one committed entry: its body, or `None` for an entry
+    /// openraft writes itself, a blank one or a membership change. Entries
+    /// come in log order. An error stops the log; the replica then exits
+    /// with the error's code, which [`Store::exit_code`] holds.
+    fn apply(&mut self, log_id: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error>;
     /// Encodes the state for a snapshot.
     fn encode(&self) -> Vec<u8>;
     /// Replaces the state with the one `bytes` encodes.
@@ -93,12 +96,20 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
     {
         let mut answers = Vec::new();
         for entry in entries {
-            match entry.payload {
-                EntryPayload::Blank => {}
-                EntryPayload::Normal(body) => self.state.apply(&body),
+            let applied = match entry.payload {
+                EntryPayload::Blank => self.state.apply(entry.log_id, None),
+                EntryPayload::Normal(body) => self.state.apply(entry.log_id, Some(&body)),
                 EntryPayload::Membership(m) => {
                     self.membership = StoredMembership::new(Some(entry.log_id), m);
+                    self.state.apply(entry.log_id, None)
                 }
+            };
+            if let Err(e) = applied {
+                self.store.stop(&e);
+                let subject = ErrorSubject::Apply(entry.log_id);
+                return Err(
+                    StorageIOError::new(subject, ErrorVerb::Write, AnyError::new(&e)).into(),
+                );
             }
             self.applied = Some(entry.log_id);
             answers.push(());
@@ -174,8 +185,15 @@ mod tests {
     struct Count(u64);
 
     impl State for Count {
-        fn apply(&mut self, _: &[u8]) {
-            self.0 += 1;
+        fn apply(&mut self, _: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
+            match body {
+                Some(b"stop") => Err(Error::Admission("stop".into())),
+                Some(_) => {
+                    self.0 += 1;
+                    Ok(())
+                }
+                None => Ok(()),
+            }
         }
 
         fn encode(&self) -> Vec<u8> {
@@ -242,6 +260,20 @@ mod tests {
         let mut sm = StateMachine::new(open(dir.path()), Count::default()).unwrap();
         assert_eq!(sm.applied_state().await.unwrap().0, Some(at(50)));
         assert_eq!(sm.state.0, 50);
+    }
+
+    #[tokio::test]
+    async fn an_entry_the_state_refuses_stops_the_log_with_its_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let mut sm = StateMachine::new(store.clone(), Count::default()).unwrap();
+        let entry = |i, body: &[u8]| Entry::<TypeConfig> {
+            log_id: at(i),
+            payload: EntryPayload::Normal(body.to_vec()),
+        };
+        assert!(sm.apply([entry(1, b"a"), entry(2, b"stop")]).await.is_err());
+        assert_eq!(store.exit_code(), Some(70));
+        assert_eq!(sm.applied_state().await.unwrap().0, Some(at(1)));
     }
 
     #[test]

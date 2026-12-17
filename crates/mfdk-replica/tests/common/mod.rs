@@ -6,8 +6,9 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use mfdk_replica::Error;
 use mfdk_replica::state::State;
+use mfdk_replica::{Error, NodeId};
+use openraft::LogId;
 
 #[derive(Clone, Default)]
 pub struct Log(Arc<Mutex<Applied>>);
@@ -29,8 +30,11 @@ impl Log {
 }
 
 impl State for Log {
-    fn apply(&mut self, body: &[u8]) {
-        self.get().bodies.push(body.to_vec());
+    fn apply(&mut self, _: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
+        if let Some(body) = body {
+            self.get().bodies.push(body.to_vec());
+        }
+        Ok(())
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -44,5 +48,38 @@ impl State for Log {
         applied.bodies = bodies;
         applied.decodes += 1;
         Ok(())
+    }
+}
+
+/// A state the test reads while a voter runs it.
+pub struct Shared<S>(pub Arc<Mutex<S>>);
+
+impl<S> Clone for Shared<S> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<S> Shared<S> {
+    pub fn new(state: S) -> Self {
+        Shared(Arc::new(Mutex::new(state)))
+    }
+
+    pub fn get(&self) -> MutexGuard<'_, S> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl<S: State> State for Shared<S> {
+    fn apply(&mut self, log_id: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
+        self.get().apply(log_id, body)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.get().encode()
+    }
+
+    fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.get().decode(bytes)
     }
 }

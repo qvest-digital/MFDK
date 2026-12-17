@@ -15,6 +15,7 @@ pub use mfdk_describe::describe::{
     Margin, MetricKind, Mode, Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Refuse, Scalar,
     StateClass, TelemetryType, UiBundle, Verify, Video,
 };
+pub use mfdk_describe::reduce::{ApplyCtx, Effect, Reject, apply};
 pub use mfdk_macros::{Commands, Parameters, State, function};
 
 #[doc(hidden)]
