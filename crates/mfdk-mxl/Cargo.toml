@@ -1,0 +1,22 @@
+[package]
+name = "mfdk-mxl"
+description = "MXL readers and writers by index, member flow ids and the event envelope"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mfdk-describe = { path = "../mfdk-describe" }
+mfdk-time = { path = "../mfdk-time" }
+mxl-sys = { path = "../mxl-sys" }
+serde_json = "1"
+sha1 = "0.10"
+
+[dev-dependencies]
+# _exit, so a test can leave a flow behind as a crashed writer does.
+libc = "0.2.191"
+# libmxl's index math without libmxl, for the unit tests.
+mfdk-time = { path = "../mfdk-time", features = ["harness"] }
+proptest = "1"

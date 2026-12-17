@@ -140,14 +140,15 @@ jobs:
       # The runtime's own distribution, so libmxl finds the glibc and
       # libstdc++ it was built against. Renovate updates an image named in
       # `uses:`, not one in `run:`. The container mounts the workspace at
-      # /github/workspace.
+      # /github/workspace; the mfdk-mxl tests put their domains on its
+      # /dev/shm, a tmpfs.
       - name: Load test
         uses: docker://rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
         env:
           MFDK_DOMAIN_RUNTIME: /github/workspace/target/domain-runtime/opt/mxl
           CARGO_TARGET_DIR: /github/workspace/target/trixie
         with:
-          args: cargo test -p mxl-sys -p mfdk-time --locked -- --include-ignored
+          args: cargo test -p mxl-sys -p mfdk-time -p mfdk-mxl --locked -- --include-ignored
 
   # The library chart, against the fixture charts mfdk-chart generates.
   chart:
