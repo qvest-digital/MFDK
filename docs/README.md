@@ -33,8 +33,8 @@ The documentation of the MFDK is indexed here, one entry per document.
   commit, hold or withhold, the evidence for a commit through, the
   rank order, the leader's turn and decisions, and the answers.
 - [Scheduler](concepts/scheduler.md): a tick's instants, write lateness,
-  the params feed, the writer token, the rings and the tick threads'
-  priorities.
+  the params feed, the writer token, the rings, the tick loop of the
+  hard-rt and pull hosts, and the tick threads' priorities.
 - [Verification and observations](concepts/verification.md): the clock
   guard and clock steps, unit hashes and verdicts, resume after a
   withdrawal, the timing values the leader observes, input liveness,

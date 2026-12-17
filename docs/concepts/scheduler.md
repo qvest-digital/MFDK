@@ -2,7 +2,8 @@
 
 `mfdk-rt` holds the schedule of a clock domain's ticks, the params feed
 from the reducer to the thread that runs `process`, the writer token of
-each output, and the wait-free rings both use.
+each output, the wait-free rings both use, and the two hosts that run a
+domain's ticks.
 
 ## A tick's instants
 
@@ -78,6 +79,95 @@ the params feed and the token under loom on amd64 and arm64:
 ```sh
 RUSTFLAGS="--cfg loom" cargo test -p mfdk-rt --lib --release loom
 ```
+
+## The tick loop
+
+A lane is one clock domain: its schedule, params, input readers,
+output writers, and the ticks computed but not yet committed. The
+hard-rt host runs it on one thread; the pull host on the function's
+own thread, beside a clock thread.
+
+```mermaid
+flowchart TD
+  W["sleep until due, or a pending tick's next instant"] --> S
+  S["settle pending ticks in order"] --> N{"next tick"}
+  N -- "not due" --> W
+  N -- "beyond the catch-up budget" --> B["singleton: skip to the newest, report a gap; replica: stop"]
+  N -- "due" --> D{"gate full?"}
+  D -- yes --> W
+  D -- no --> O["swap in reopened readers; read input heads"]
+  O --> Q{"params cover the tick?"}
+  Q -- no --> X["queued withheld: Preparation"]
+  X --> V["poll the params"]
+  V -- "they cover it" --> C["process into scratch"]
+  V -- "not yet" --> W
+  C --> S
+  Q -- yes --> R["process: inputs read on demand, outputs in place or staged"]
+  R --> G["read the inputs process did not; digest the failed ones"]
+  G --> P[(pending)]
+  X --> P
+  P --> S
+```
+
+Every tick is computed, in index order. The heads of a tick's inputs
+are read when its thread wakes for it, at or after its due time: an
+input whose head has not reached the tick's index then has failed for
+it, whatever arrives later, and the slices of a discrete grain are
+judged when `process` reads it. A failed read hands `process` the
+input's fill: the last good grain, held in a slot of the flow's grain
+size, for `repeat`, an empty grain before the first; zeros for
+`silence`; an empty grain or envelope for `empty`; nothing for `none`.
+`black` and `constant` need the port's geometry and are refused when
+the lane is built.
+
+A tick whose params do not cover it at its due time is queued
+withheld, and computed into scratch slots once they do, before any
+later tick. The gate on pending ticks is the depth while an output
+writes grains, whose grain in place stays open until its commit, and
+the hold ring's blocks when every output is audio, so an audio tick
+waiting for its fence or its params does not hold the next ones back.
+A replicated profile without a fence is refused when the lane is
+built.
+
+A pending tick is settled by its fate:
+
+| profile | condition | written |
+|---|---|---|
+| singleton | done by its bound | committed at its earliest commit |
+| singleton | done after its bound, by its last instant | committed, a deadline miss |
+| singleton | done after its last instant, or `Suspect` | each output's fill |
+| singleton | withheld by the runtime | each output's fill at its last instant |
+| replicated | the fence passes it, unless `Suspect` | committed |
+| replicated | the fence refuses it, or is silent until its last instant, or `Suspect` | INVALID, zeros for audio |
+| replicated | done after its bound | INVALID, zeros for audio, at its last instant |
+| replicated | withheld by the runtime | INVALID, zeros for audio, at its last instant |
+
+An output whose head moves by any commit but the lane's own has a
+second writer; it stops writing and the lane reports it. The head is
+checked before every write, and by the hard-rt host at every wake. An
+input whose head stands still for 2 s and 50 ticks, or that has no
+reader, goes to the opener thread, which reopens a flow created again
+and sizes the input's held slot from the flow. One request per input
+is unanswered at a time, and another follows no sooner than a stall
+time later unless the answer was to hand the reader back, so no flow
+is opened twice. A libmxl instance shares one reader per flow id, so
+the old reader is handed back and released before the new flow is
+opened: the tick thread hands it back before it asks again, and the
+opener takes that request before it releases what was handed back.
+The tick thread releases nothing: a reader or slot it replaces goes
+back to the opener.
+
+The pull host's step claims every output's token for a tick before it
+runs it and releases them at its commit. The clock thread claims the
+tick of any output whose last instant passed unclaimed and withholds
+it, so the heads keep moving while the function's thread is elsewhere.
+`next_tick` still hands that tick out, late, and `process` computes it
+into scratch. When the clock thread claimed one output first, the step
+withholds the tick on the outputs it claimed before it releases them.
+A panic in `process` withholds the tick and ends the run with a fault.
+A video or data commit sleeps until the tick is committed or withheld;
+the pull host refuses an audio output, whose commit would wait for the
+fence too.
 
 ## Priorities
 
