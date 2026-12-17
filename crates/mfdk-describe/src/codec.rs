@@ -28,7 +28,7 @@
 //! ```
 
 use crate::jcs;
-use crate::vocab::{MAX_SAFE_INTEGER, Type};
+use crate::vocab::{MAX_SAFE_INTEGER, Type, VocabError};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -50,6 +50,8 @@ pub struct Error {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ErrorKind {
+    /// A type that breaks the vocabulary's rules (`Type::validate`).
+    InvalidType(Box<VocabError>),
     /// Bytes that are not JSON.
     Syntax(String),
     /// A JSON value of another JSON type than the one named.
@@ -75,6 +77,7 @@ pub enum ErrorKind {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
+            ErrorKind::InvalidType(e) => write!(f, "invalid type: {e}")?,
             ErrorKind::Syntax(e) => write!(f, "not JSON: {e}")?,
             ErrorKind::Expected(json_type) => write!(f, "expected {json_type}")?,
             ErrorKind::OutOfRange => f.write_str("integer out of range")?,
@@ -86,6 +89,9 @@ impl fmt::Display for Error {
             ErrorKind::Repeated => f.write_str("set item repeated")?,
             ErrorKind::NonCanonical => f.write_str("not the canonical encoding")?,
         }
+        if self.at.is_empty() {
+            return Ok(());
+        }
         write!(f, " at `{}`", self.at)
     }
 }
@@ -94,6 +100,7 @@ impl std::error::Error for Error {}
 
 /// The canonical encoding of `value` as a value of `ty`.
 pub fn encode(ty: &Type, value: &Value) -> Result<Vec<u8>, Error> {
+    valid(ty)?;
     let (_, canonical) = normalize(ty, value)?;
     Ok(jcs::to_vec(&canonical).expect("the vocabulary holds only exact integers"))
 }
@@ -101,6 +108,7 @@ pub fn encode(ty: &Type, value: &Value) -> Result<Vec<u8>, Error> {
 /// The value whose canonical encoding as a value of `ty` is `bytes`, with
 /// every field present.
 pub fn decode(ty: &Type, bytes: &[u8]) -> Result<Value, Error> {
+    valid(ty)?;
     let parsed: Value =
         serde_json::from_slice(bytes).map_err(|e| Error::here(ErrorKind::Syntax(e.to_string())))?;
     let (full, canonical) = normalize(ty, &parsed)?;
@@ -110,7 +118,16 @@ pub fn decode(ty: &Type, bytes: &[u8]) -> Result<Value, Error> {
     Ok(full)
 }
 
-/// `value` with every field present and set items in order.
+/// Refuses a type outside the vocabulary's rules, whose values have no
+/// one encoding: an option of an option encodes `None` and `Some(None)`
+/// alike.
+fn valid(ty: &Type) -> Result<(), Error> {
+    ty.validate()
+        .map_err(|e| Error::here(ErrorKind::InvalidType(Box::new(e))))
+}
+
+/// `value` with every field present and set items in order. Only called
+/// on a validated type.
 pub(crate) fn complete(ty: &Type, value: &Value) -> Result<Value, Error> {
     normalize(ty, value).map(|(full, _)| full)
 }
@@ -551,6 +568,40 @@ mod tests {
             decode(&ty, b"{").unwrap_err().kind,
             ErrorKind::Syntax(_)
         ));
+    }
+
+    #[test]
+    fn refuses_a_type_outside_the_vocabulary() {
+        let set_of_bools = Type::Set {
+            item: Box::new(Type::Bool),
+        };
+        let beyond_safe = Type::int_in(IntKind::U64, 0..=i64::MAX);
+        let option_of_option = Type::Option {
+            item: Box::new(Type::Option {
+                item: Box::new(Type::Bool),
+            }),
+        };
+        for (ty, value) in [
+            (set_of_bools, json!([true, false])),
+            (beyond_safe, json!((1u64 << 60) + 1)),
+            (option_of_option, json!(null)),
+        ] {
+            let e = encode(&ty, &value).unwrap_err();
+            assert!(matches!(e.kind, ErrorKind::InvalidType(_)), "{e}");
+            let e = decode(&ty, b"null").unwrap_err();
+            assert!(matches!(e.kind, ErrorKind::InvalidType(_)), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_type_names_only_the_pointers_it_has() {
+        let ty = Type::Struct {
+            fields: vec![Field::new("x", Type::int_in(IntKind::U8, 0..=1)).with_default(json!(5))],
+        };
+        assert_eq!(
+            encode(&ty, &json!({})).unwrap_err().to_string(),
+            "invalid type: default is not a value of the type: integer out of range at `/x`"
+        );
     }
 
     #[test]

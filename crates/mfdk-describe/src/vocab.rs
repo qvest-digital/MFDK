@@ -240,7 +240,11 @@ impl fmt::Display for VocabError {
                 format!("parameter name `{RESERVED_PARAMETER}` is the MFDK's")
             }
         };
-        write!(f, "{what} at `{}`", self.at)
+        f.write_str(&what)?;
+        if self.at.is_empty() {
+            return Ok(());
+        }
+        write!(f, " at `{}`", self.at)
     }
 }
 
