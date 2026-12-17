@@ -1,0 +1,8 @@
+{
+  "range": [1000000, 1000060],
+  "config": {"grain_rate": {"numerator": 60000, "denominator": 1001}, "utc_offset_s": 3600},
+  "commands": [
+    {"at": 1000030, "jam": {"tc_frames": 0}},
+    {"at": 1000050, "time_of_day": {}}
+  ]
+}

@@ -1,0 +1,4 @@
+[
+{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"timecode":"46c0d81d6dbe69ac0833eb0aaf8addf1"},"scenario":"time-of-day-5994","state":"0732ccc34f1588aaf38e808214eb9f42","stateVersion":1,"triple":"aarch64-unknown-linux-gnu"},
+{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"timecode":"46c0d81d6dbe69ac0833eb0aaf8addf1"},"scenario":"time-of-day-5994","state":"0732ccc34f1588aaf38e808214eb9f42","stateVersion":1,"triple":"x86_64-unknown-linux-gnu"}
+]
