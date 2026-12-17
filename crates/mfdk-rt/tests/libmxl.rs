@@ -19,13 +19,13 @@ use mfdk_describe::describe::Fill;
 use mfdk_describe::describe::{Audio, In, Out, Video};
 use mfdk_describe::tick::{Outcome, Read, Tick};
 use mfdk_mxl::domain::Domain;
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Failure;
 use mfdk_mxl::write::GrainWriter;
 use mfdk_rt::clock::Clock;
 use mfdk_rt::lane::{
-    Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
+    Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
 };
 use mfdk_rt::params::{Feeder, Slot, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
@@ -162,6 +162,7 @@ fn input(fill: Fill) -> InputSpec {
         offset: 0,
         fill,
         channels: 0,
+        frame: None,
     }
 }
 
@@ -200,6 +201,177 @@ fn fates(reports: &mut Reports) -> Vec<(u64, Fate)> {
 /// The ticks from `first`, `n` of them.
 fn every(first: u64, n: usize) -> Vec<u64> {
     (first..first + n as u64).collect()
+}
+
+// A black fill is the black picture of the port's flow: a failed read of
+// a video input hands `process` its flow's black grain, and a singleton
+// writes its output's black grain for a tick it withholds. A flow larger
+// than the input's frame cap is never opened, so the input has no flow
+// and its black fill stays an empty grain. The input's v210 grain and
+// the output's v210a grain, with its key plane, differ in length, and
+// libmxl's slot of each is the length of its black grain.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_black_fill_is_the_black_picture_of_the_flow() {
+    let libmxl = libmxl();
+    let source = video(INPUT.into(), 96, 4);
+    let source_black = black(&source.to_json()).unwrap();
+    let keyed = FlowDef {
+        essence: Essence::Video {
+            media_type: "video/v210a".into(),
+            width: 64,
+            height: 2,
+            scan: Scan::Progressive,
+            colorspace: "BT709".into(),
+            transfer: "SDR".into(),
+        },
+        ..video(member_flow_id(OUTPUT, 0), 64, 2)
+    };
+    let out_black = black(&keyed.to_json()).unwrap();
+    // Two lines of two v210 groups, then two key lines of 22 words.
+    assert_eq!(out_black.len(), 2 * 256 + 2 * 88);
+    assert_eq!(source_black.len(), 4 * 256);
+    for (name, cap, want) in [
+        ("black", None, source_black.clone()),
+        ("black-cap", Some((48, 4)), vec![]),
+    ] {
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        // A flow nobody commits to: every read of it fails.
+        let _source = domain.grain_writer(&source).unwrap();
+        let math = Mxl::new(&libmxl);
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (mut feeder, taker) = params(&schedule, first, first + 3, start);
+        let spec = InputSpec {
+            frame: cap,
+            ..input(Fill::Black)
+        };
+        let out = OutputSpec {
+            def: keyed.clone(),
+            ..output(Fill::Black)
+        };
+        let (mut lane, mut reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![spec],
+            vec![out],
+            None,
+        )
+        .unwrap();
+        let arrive = schedule.times(first + 3).unwrap().due + MS;
+        let end = schedule.times(first + 6).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| {
+            if now >= arrive {
+                feeder.cover(u64::MAX);
+            }
+            stop.store(now >= end, Ordering::Release);
+        });
+        let mut seen = Vec::new();
+        let stopped = hard::run(
+            &mut lane,
+            |t, _| {
+                let (ins, mut outs) = t.split();
+                let Read::Filled(view) = ins.get(IN) else {
+                    panic!("the input is filled");
+                };
+                seen.push(view.to_vec());
+                outs.get_mut(OUT).fill(0x11);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(stopped, Stop::Stopped);
+        assert!(seen.len() >= 5, "{name}: {} ticks", seen.len());
+        assert!(seen.iter().all(|v| *v == want), "{name}");
+        let source_slot = domain.reader(INPUT, Format::Video, rate()).unwrap().slot();
+        assert_eq!(source_slot as usize, source_black.len());
+        let fates = fates(&mut reports);
+        let filled = fates.iter().find(|f| f.0 == first + 3);
+        assert_eq!(
+            filled,
+            Some(&(first + 3, Fate::Filled(Reason::Preparation))),
+            "{fates:?}"
+        );
+        let r = domain
+            .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
+            .unwrap();
+        assert_eq!(r.grain(first + 3).unwrap().payload, &out_black[..]);
+        assert!(
+            r.grain(first + 2)
+                .unwrap()
+                .payload
+                .iter()
+                .all(|&b| b == 0x11)
+        );
+    }
+}
+
+// A fill the lane cannot render, and a frame cap on an input whose flows
+// have no frame, refuse the lane when it is built.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_lane_refuses_fills_it_cannot_render_and_caps_without_frames() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "refused");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let of = |format, fill| InputSpec {
+        format,
+        ..input(fill)
+    };
+    let audio = OutputSpec {
+        def: FlowDef {
+            essence: Essence::Audio { channels: 2 },
+            ..video(member_flow_id(OUTPUT, 0), 64, 4)
+        },
+        ..output(Fill::Black)
+    };
+    let fill = |port: &str, fill| Error::Fill {
+        port: port.into(),
+        fill,
+    };
+    let capped = InputSpec {
+        frame: Some((64, 4)),
+        ..of(Format::Data, Fill::Empty)
+    };
+    for (inputs, outputs, want) in [
+        (
+            vec![of(Format::Audio, Fill::Black)],
+            vec![],
+            fill("in", Fill::Black),
+        ),
+        (
+            vec![of(Format::Data, Fill::Black)],
+            vec![],
+            fill("in", Fill::Black),
+        ),
+        (
+            vec![input(Fill::Constant)],
+            vec![],
+            fill("in", Fill::Constant),
+        ),
+        (vec![], vec![audio], fill("out", Fill::Black)),
+        (
+            vec![],
+            vec![output(Fill::Constant)],
+            fill("out", Fill::Constant),
+        ),
+        (vec![capped], vec![], Error::Frame { port: "in".into() }),
+    ] {
+        let schedule = schedule(math);
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, first + 1, start);
+        let built = Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None);
+        assert_eq!(built.err(), Some(want));
+    }
 }
 
 // Every tick is computed in order and commits by its bound. A tick whose

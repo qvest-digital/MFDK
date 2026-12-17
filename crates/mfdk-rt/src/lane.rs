@@ -29,8 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
 use mfdk_describe::tick::{Inputs, Outcome, Outputs, Read, Samples, SamplesMut};
-use mfdk_mxl::domain::{Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format};
+use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, black, check_frame};
 use mfdk_mxl::read::{Failure, Reader, SampleView, input_range};
 use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
@@ -151,10 +151,14 @@ pub struct InputSpec {
     /// The content offset, in input indices.
     pub offset: u64,
     /// What a failed read hands `process`. A repeat before the input's
-    /// first good grain is an empty grain.
+    /// first good grain, and black before its flow first opened, are an
+    /// empty grain.
     pub fill: Fill,
     /// The channels of an audio input's fill.
     pub channels: usize,
+    /// A video input's static frame cap, the largest width and height: a
+    /// flow with a larger frame is not opened, and the input stays absent.
+    pub frame: Option<(u32, u32)>,
 }
 
 /// An output of the domain.
@@ -175,9 +179,13 @@ pub struct OutputSpec {
 pub enum Error {
     /// An output's flow cannot be written.
     Output(DomainError),
-    /// A fill that needs the port's geometry, which this runtime does not
-    /// render yet: black and constant.
+    /// A fill this runtime cannot render for the port: black on a port
+    /// that is not video, or on an output whose black grain is not its
+    /// flow's grain, and constant, whose content no declaration gives.
     Fill { port: String, fill: Fill },
+    /// A frame cap on an input that is not video, whose flows have no
+    /// frame to check.
+    Frame { port: String },
     /// A replicated profile without a fence, which could commit nothing.
     NoFence,
     /// An audio output on the pull host, whose commit there would wait for
@@ -224,7 +232,8 @@ pub(crate) struct Input<'d, 'l> {
     /// The view of an audio read, valid for the tick.
     samples: UnsafeCell<Option<SampleView<'static>>>,
     /// The last good grain of a discrete input with a repeat fill, in a
-    /// slot of the flow's grain size; empty while no flow was opened.
+    /// slot of the flow's grain size, or the flow's black grain for a
+    /// black fill; empty while no flow was opened.
     held: UnsafeCell<Vec<u8>>,
     held_len: Cell<usize>,
     held_index: Cell<Option<u64>>,
@@ -245,11 +254,16 @@ pub(crate) struct Input<'d, 'l> {
 unsafe impl Send for Input<'_, '_> {}
 
 impl<'d, 'l> Input<'d, 'l> {
-    fn new(spec: InputSpec, reader: Option<Reader<'d, 'l>>, block: usize) -> Self {
+    /// An input over `reader`, with the held slot [`open`] gave it.
+    fn new(spec: InputSpec, reader: Option<Reader<'d, 'l>>, held: Vec<u8>, block: usize) -> Self {
         let channels = spec.channels;
         let mut empty = [0; ENVELOPE_HEADER_BYTES as usize];
         EnvelopeWriter::start(&mut empty, 0, 0);
-        let held = reader.as_ref().map_or_else(Vec::new, |r| slot(&spec, r));
+        let held_len = if spec.fill == Fill::Black {
+            held.len()
+        } else {
+            0
+        };
         let zeros = if spec.fill == Fill::Silence {
             vec![0; block.saturating_mul(SAMPLE_BYTES)]
         } else {
@@ -264,7 +278,7 @@ impl<'d, 'l> Input<'d, 'l> {
             got: Cell::new(Got::Unread),
             samples: UnsafeCell::new(None),
             held: UnsafeCell::new(held),
-            held_len: Cell::new(0),
+            held_len: Cell::new(held_len),
             held_index: Cell::new(None),
             last_good: Cell::new(None),
             silence: Silence {
@@ -369,7 +383,7 @@ impl<'d, 'l> Input<'d, 'l> {
         match self.read() {
             Got::Grain(bytes) => Read::Ready(bytes),
             Got::Failed => match self.spec.fill {
-                Fill::Repeat => Read::Filled(self.held()),
+                Fill::Repeat | Fill::Black => Read::Filled(self.held()),
                 Fill::Empty => Read::Filled(&[]),
                 _ => Read::Missing,
             },
@@ -409,14 +423,40 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 }
 
-/// The held slot a repeat fill of `spec` needs over `reader`'s flow: one
-/// grain's payload, or nothing for any other fill.
-pub(crate) fn slot(spec: &InputSpec, reader: &Reader<'_, '_>) -> Vec<u8> {
-    if spec.fill == Fill::Repeat && spec.format.discrete() {
-        vec![0; reader.slot() as usize]
+/// Opens a reader on `spec`'s flow for a domain at `rate`, refusing a
+/// video flow above the input's frame cap, with the held slot its fill
+/// needs: room for one grain for a repeat, the flow's black grain for
+/// black, nothing for any other fill.
+#[expect(clippy::disallowed_methods, reason = "a reader is opened off RT")]
+pub(crate) fn open<'d, 'l>(
+    domain: &'d Domain<'l>,
+    spec: &InputSpec,
+    rate: Rate,
+) -> Result<(Reader<'d, 'l>, Vec<u8>), Absent> {
+    let reader = domain.reader(&spec.flow, spec.format, rate)?;
+    let def = if spec.frame.is_some() || spec.fill == Fill::Black {
+        Some(domain.flow_def(&spec.flow).map_err(|e| match e {
+            DomainError::Mxl { call, status } => Absent::Mxl { call, status },
+            _ => Absent::NotFound,
+        })?)
     } else {
-        Vec::new()
+        None
+    };
+    if let (Some(cap), Some(def)) = (spec.frame, &def) {
+        check_frame(def, cap).map_err(Absent::Mismatch)?;
     }
+    let held = match spec.fill {
+        Fill::Repeat if spec.format.discrete() => vec![0; reader.slot() as usize],
+        Fill::Black => def.as_deref().and_then(black).ok_or_else(|| {
+            Absent::Mismatch(Mismatch {
+                field: "media_type",
+                expected: "video/v210 or video/v210a".into(),
+                found: "another".into(),
+            })
+        })?,
+        _ => Vec::new(),
+    };
+    Ok((reader, held))
 }
 
 /// An audio block rendered off the flow's ring, copied in at commit.
@@ -470,6 +510,9 @@ pub(crate) struct Writing<'d, 'l> {
     /// Where a write that cannot reach the flow lands, and where a repeat
     /// fill copies the last good grain out first.
     scratch: Vec<u8>,
+    /// The black grain a singleton's black fill writes; empty for any
+    /// other fill.
+    black: Vec<u8>,
     scratch_block: Block,
     last_valid: Option<u64>,
     /// The tick whose slot `process` opened.
@@ -623,6 +666,14 @@ impl Writing<'_, '_> {
                     }
                     Err(_) => invalid(w, k),
                 }
+            }
+            (Writer::Grains(w), Some((Fill::Black, _))) => {
+                valid = true;
+                open_held(w, k).and_then(|()| {
+                    // The black grain is the writer's size: `output` checked.
+                    w.payload().expect("held open").copy_from_slice(&self.black);
+                    w.finish(true)
+                })
             }
             (Writer::Grains(w), Some((Fill::Empty, events))) => {
                 valid = true;
@@ -889,7 +940,6 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// opened where their flows exist and the member flows of its outputs
     /// created. A replicated profile needs a `fence`.
     #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::disallowed_methods, reason = "a lane is built off RT")]
     pub fn new(
         domain: &'d Domain<'l>,
         schedule: Schedule<M>,
@@ -912,23 +962,35 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let capacity = usize::try_from(span)
             .unwrap_or(usize::MAX)
             .saturating_add(2);
-        for (port, fill) in inputs
+        let video = |o: &OutputSpec| matches!(o.def.essence, Essence::Video { .. });
+        for (port, fill, video) in inputs
             .iter()
-            .map(|i| (&i.name, i.fill))
-            .chain(outputs.iter().map(|o| (&o.name, o.fill)))
+            .map(|i| (&i.name, i.fill, i.format == Format::Video))
+            .chain(outputs.iter().map(|o| (&o.name, o.fill, video(o))))
         {
-            if matches!(fill, Fill::Black | Fill::Constant) {
+            if fill == Fill::Constant || (fill == Fill::Black && !video) {
                 return Err(Error::Fill {
                     port: port.clone(),
                     fill,
                 });
             }
         }
+        if let Some(i) = inputs
+            .iter()
+            .find(|i| i.frame.is_some() && i.format != Format::Video)
+        {
+            return Err(Error::Frame {
+                port: i.name.clone(),
+            });
+        }
         let tick = schedule.range(first).map_or(1, |r| r.end - r.start);
         let lanes_inputs = inputs
             .into_iter()
             .map(|spec| {
-                let reader = domain.reader(&spec.flow, spec.format, rate).ok();
+                let (reader, held) = match open(domain, &spec, rate) {
+                    Ok((reader, held)) => (Some(reader), held),
+                    Err(_) => (None, Vec::new()),
+                };
                 let inode = reader
                     .as_ref()
                     .map_or(0, |_| data_inode(domain, &spec.flow));
@@ -938,7 +1000,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                     .range_of(rate, 0..tick, spec.rate)
                     .end
                     .saturating_add(1) as usize;
-                let mut input = Input::new(spec, reader, block);
+                let mut input = Input::new(spec, reader, held, block);
                 input.inode = inode;
                 input
             })
@@ -1069,8 +1131,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                     input.inode = inode;
                     input.watch = (u64::MAX, now);
                     let held = input.held.get_mut();
-                    let spent = if slot.len() > held.len() {
-                        input.held_len.set(0);
+                    // A black slot is the new flow's black grain.
+                    let black = input.spec.fill == Fill::Black;
+                    let spent = if black || slot.len() > held.len() {
+                        input.held_len.set(if black { slot.len() } else { 0 });
                         input.held_index.set(None);
                         std::mem::replace(held, slot)
                     } else {
@@ -1370,6 +1434,15 @@ fn output<'d, 'l>(
         Writer::Grains(w) => (w.size() as usize, 0),
         Writer::Samples(_, blocks) => (0, blocks[0].channels),
     };
+    let black = match spec.fill {
+        Fill::Black => black(&spec.def.to_json())
+            .filter(|b| b.len() == grain)
+            .ok_or_else(|| Error::Fill {
+                port: spec.name.clone(),
+                fill: Fill::Black,
+            })?,
+        _ => Vec::new(),
+    };
     let output = Output {
         name: spec.name,
         fill: spec.fill,
@@ -1384,6 +1457,7 @@ fn output<'d, 'l>(
             foreign: false,
             reported: false,
             scratch: vec![0; grain],
+            black,
             scratch_block: block(channels),
             last_valid: None,
             opened: None,

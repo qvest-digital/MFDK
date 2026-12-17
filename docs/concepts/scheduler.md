@@ -118,9 +118,12 @@ it, whatever arrives later, and the slices of a discrete grain are
 judged when `process` reads it. A failed read hands `process` the
 input's fill: the last good grain, held in a slot of the flow's grain
 size, for `repeat`, an empty grain before the first; zeros for
-`silence`; an empty grain or envelope for `empty`; nothing for `none`.
-`black` and `constant` need the port's geometry and are refused when
-the lane is built.
+`silence`; an empty grain or envelope for `empty`; the black grain of
+the input's flow for `black`, an empty grain before its flow first
+opened; nothing for `none`. A singleton writes the same fills for a
+tick it withholds, `black` as the black grain of its output's flow.
+`black` on a port that is not video is refused when the lane is built,
+and so is `constant`, whose content no declaration gives.
 
 A tick whose params do not cover it at its due time is queued
 withheld, and computed into scratch slots once they do, before any

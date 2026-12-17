@@ -30,7 +30,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::lane::{Answer, OpenerEnd, Spent, data_inode, slot};
+use crate::lane::{Answer, OpenerEnd, Spent, data_inode, open};
 use crate::ring::Consumer;
 
 /// How long the opener sleeps when there is nothing to do.
@@ -51,11 +51,8 @@ pub fn run(mut end: OpenerEnd<'_, '_>, stop: &AtomicBool) {
         } else if held {
             Answer::Detach
         } else {
-            match end.domain.reader(&spec.flow, spec.format, end.rate) {
-                Ok(reader) => {
-                    let slot = slot(spec, &reader);
-                    Answer::Opened(reader, found, slot)
-                }
+            match open(end.domain, spec, end.rate) {
+                Ok((reader, slot)) => Answer::Opened(reader, found, slot),
                 Err(_) => Answer::Unchanged,
             }
         };
