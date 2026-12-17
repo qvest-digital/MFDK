@@ -10,6 +10,7 @@
 //! - [`setup`]: the process and thread steps for RT, each degrading
 //!   and reporting.
 //! - [`fpenv`]: the denormal mode of the threads that compute content.
+//! - [`preflight`]: the CPU baseline check before the engine starts.
 //!
 //! `docs/concepts/scheduler.md` describes the threads and rings.
 
@@ -20,6 +21,7 @@ pub mod host;
 pub mod lane;
 pub mod opener;
 pub mod params;
+pub mod preflight;
 pub mod pull;
 pub mod ring;
 pub mod schedule;
