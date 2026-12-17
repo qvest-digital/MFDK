@@ -158,6 +158,9 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
             .map_err(|e| snapshot_error(ErrorVerb::Write, e))?;
         self.applied = meta.last_log_id;
         self.membership = meta.last_membership.clone();
+        if let Some(last) = meta.last_log_id {
+            self.store.installed(last);
+        }
         Ok(())
     }
 
@@ -261,6 +264,36 @@ mod tests {
         let mut sm = StateMachine::new(open(dir.path()), Count::default()).unwrap();
         assert_eq!(sm.applied_state().await.unwrap().0, Some(at(50)));
         assert_eq!(sm.state.0, 50);
+    }
+
+    // The contact core learns of an install only from the store's
+    // observer: an install hands it the snapshot's last entry, a refused
+    // one nothing.
+    #[tokio::test]
+    async fn an_install_hands_the_observer_its_last_entry() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::store::Change;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let installed = Arc::new(Mutex::new(Vec::new()));
+        store.observe({
+            let installed = installed.clone();
+            move |change| {
+                if let Change::Installed(last) = change {
+                    installed.lock().unwrap().push(last);
+                }
+            }
+        });
+        let mut sm = StateMachine::new(store, Count::default()).unwrap();
+        let state = Box::new(Cursor::new(50u64.to_le_bytes().to_vec()));
+        sm.install_snapshot(&meta(50), state).await.unwrap();
+        assert_eq!(*installed.lock().unwrap(), [at(50)]);
+
+        let undecodable = Box::new(Cursor::new(b"short".to_vec()));
+        assert!(sm.install_snapshot(&meta(60), undecodable).await.is_err());
+        assert_eq!(*installed.lock().unwrap(), [at(50)]);
     }
 
     #[tokio::test]

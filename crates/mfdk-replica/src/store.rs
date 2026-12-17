@@ -9,6 +9,7 @@
 //!
 //! ```text
 //! <dir>/format      the storage format, written once
+//! <dir>/config      the config hash the store is bound to, written once
 //! <dir>/log         frames: votes, entries, truncations, the purge point
 //! <dir>/snapshot    one frame of snapshot metadata, then the state bytes
 //! ```
@@ -37,6 +38,7 @@ use crate::{Error, NodeId, TypeConfig};
 const FORMAT: &str = "mfdk-replica-store 1\n";
 
 const FORMAT_FILE: &str = "format";
+const CONFIG_FILE: &str = "config";
 const LOG_FILE: &str = "log";
 const SNAPSHOT_FILE: &str = "snapshot";
 
@@ -102,6 +104,10 @@ pub enum Change<'a> {
     Restored(&'a Entry<TypeConfig>),
     /// The log committed this entry, and the state machine applies it now.
     Committed(&'a Entry<TypeConfig>),
+    /// The state machine installed a leader's snapshot through this entry.
+    /// Every entry at or below it is applied in the snapshot's state or
+    /// was overwritten, and the store no longer needs it.
+    Installed(LogId<NodeId>),
 }
 
 type Observer = Box<dyn Fn(Change<'_>) + Send>;
@@ -223,7 +229,7 @@ impl Store {
                 .open(dir.join(LOG_FILE))?
                 .set_len(whole)?;
         }
-        for name in [LOG_FILE, SNAPSHOT_FILE] {
+        for name in [LOG_FILE, SNAPSHOT_FILE, CONFIG_FILE] {
             match fs::remove_file(dir.join(format!("{name}.tmp"))) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -233,6 +239,33 @@ impl Store {
             inner: Arc::new(Mutex::new(inner)),
             due: Arc::new(Notify::new()),
         })
+    }
+
+    /// Binds the store to the booking's config hash `hash`. A store bound
+    /// to another is refused, exit 78, and left as it is; an unbound one
+    /// is bound now. An in-place edit of a `breaking` value or a family
+    /// member therefore stops at the first pod restarted under it, its
+    /// store kept.
+    ///
+    /// ```
+    /// use mfdk_replica::store::Store;
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let store = Store::open(dir.path(), 1 << 20).unwrap();
+    /// store.bind_config(&[1; 32]).unwrap();
+    /// store.bind_config(&[1; 32]).unwrap();
+    /// let edited = store.bind_config(&[2; 32]).unwrap_err();
+    /// assert_eq!(edited.exit_code(), 78);
+    /// ```
+    pub fn bind_config(&self, hash: &[u8; 32]) -> Result<(), Error> {
+        let g = self.lock();
+        match fs::read(g.dir.join(CONFIG_FILE)) {
+            Ok(found) if found == hash => Ok(()),
+            Ok(_) => Err(Error::ConfigHash { of: "store" }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok(write_by_rename(&g.dir, CONFIG_FILE, hash)?)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Whether the store holds nothing: no vote, no entry, no snapshot.
@@ -362,8 +395,9 @@ impl Store {
     /// Calls `f` with every entry the store holds, as [`Change::Held`] up
     /// to its snapshot's last entry and as [`Change::Restored`] above it,
     /// then with every later change to the log once it is written: a
-    /// truncation before any entry that replaces what it dropped, and
-    /// each commit as the state machine applies it.
+    /// truncation before any entry that replaces what it dropped, each
+    /// commit as the state machine applies it, and each snapshot it
+    /// installs.
     pub fn observe(&self, f: impl Fn(Change<'_>) + Send + 'static) {
         let mut g = self.lock();
         let applied = g.snapshot.as_ref().and_then(|(m, _)| m.last_log_id);
@@ -381,6 +415,14 @@ impl Store {
     pub(crate) fn committed(&self, entry: &Entry<TypeConfig>) {
         if let Some(f) = &self.lock().observer {
             f(Change::Committed(entry));
+        }
+    }
+
+    /// Hands the observer the last entry of a snapshot the state machine
+    /// installed.
+    pub(crate) fn installed(&self, last: LogId<NodeId>) {
+        if let Some(f) = &self.lock().observer {
+            f(Change::Installed(last));
         }
     }
 
@@ -705,6 +747,23 @@ mod tests {
     }
 
     #[test]
+    fn a_store_bound_to_another_config_hash_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.bind_config(&[1; 32]).unwrap();
+        put(&store, &[Record::Entry(entry(1, b"a"))]).unwrap();
+        drop(store);
+        let before = files(dir.path());
+
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        let err = store.bind_config(&[2; 32]).unwrap_err();
+        assert!(matches!(err, Error::ConfigHash { of: "store" }), "{err:?}");
+        assert_eq!(err.exit_code(), 78);
+        assert_eq!(files(dir.path()), before);
+        store.bind_config(&[1; 32]).unwrap();
+    }
+
+    #[test]
     fn another_format_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("format"), "mfdk-replica-store 2\n").unwrap();
@@ -894,6 +953,7 @@ mod tests {
                         (e.log_id.index, Some(e.log_id.leader_id.term))
                     }
                     Change::Committed(e) => (e.log_id.index, Some(u64::MAX)),
+                    Change::Installed(l) => (l.index, Some(u64::MAX - 1)),
                 })
             }
         });

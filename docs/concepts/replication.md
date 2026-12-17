@@ -63,9 +63,11 @@ metadata. A voter builds one only when asked, off the state machine's
 task, so a snapshot can be installed while one is being built. The store
 never replaces a snapshot with an older one, by last log id.
 
-A snapshot whose state does not decode is refused: at start, with exit
-code 78; at install, the store is left as it was and marked refused,
-openraft stops, and the replica exits 78.
+A snapshot whose state does not decode, or that belongs to a booking of
+another config hash, is refused: at start, with exit code 78; at
+install, the store is left as it was and marked refused, openraft
+stops, and the replica exits 78. [Joins](joins.md) covers what a
+snapshot carries and what an install changes.
 
 ## Channels
 

@@ -553,7 +553,7 @@ mod tests {
         };
         let mut l = leader();
         let mut c = contact();
-        let mut commands = Commands::new(cut().into_iter().collect());
+        let mut commands = Commands::new(cut().into_iter().collect(), [0; 32]);
         let enable = Entry {
             e_ns: 0,
             floor_ns: 0,

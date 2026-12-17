@@ -222,8 +222,13 @@ pub struct Contact {
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     /// This voter's newest unit hashes, oldest first.
     units: Fixed<UnitRecord, UNITS>,
-    /// The end of the latest tick this voter withheld.
+    /// The end of the latest tick this voter withheld outside shadow,
+    /// or else the start of the first tick it reported in shadow: a unit
+    /// that started before it is not wholly this voter's.
     withheld_end: Option<u64>,
+    /// Computing and hashing, committing nothing, until a unit's hash
+    /// equals a committed one or a rank order names this voter first.
+    shadow: bool,
     /// This voter's view of each input, for its reports.
     inputs: Fixed<InputRecord, INPUTS>,
     /// How late each of this voter's inputs became readable after its
@@ -274,6 +279,7 @@ impl Contact {
             baselines: Fixed::new(),
             units: Fixed::new(),
             withheld_end: None,
+            shadow: false,
             inputs: Fixed::new(),
             arrivals: Vec::with_capacity(INPUTS),
             clock_out: Ids::new(),
@@ -283,7 +289,9 @@ impl Contact {
 
     /// The newest configuration in this voter's log, and its learners. The
     /// voter reports to every other member and learner; excluded from
-    /// both, it stops reporting.
+    /// both, it stops reporting. A peer that is neither leaves, with what
+    /// was heard of it, so a replaced member's slot goes to its
+    /// replacement.
     pub fn set_config(&mut self, config: Config, learners: &[NodeId]) {
         let mut to = Ids::new();
         let members = config.sets.iter().flatten().chain(learners);
@@ -295,6 +303,7 @@ impl Contact {
         if !config.contains(self.me) && !learners.contains(&self.me) {
             to.clear();
         }
+        self.peers.retain(|p| to.contains(&p.id));
         for &id in &to {
             self.peer_mut(id);
         }
@@ -474,14 +483,15 @@ impl Contact {
     /// started at `unit_start`: [`crate::verify::resume`] on its own
     /// record and the records of the peers that committed the tick. A unit
     /// that started before the end of this voter's last withheld tick
-    /// waits.
+    /// waits, and so does one in shadow that started before the first
+    /// tick reported there, or any before that tick is reported.
     pub fn unit_resume(&self, tick: &Tick, unit_start: u64) -> crate::verify::Resume {
         let own = self
             .units
             .iter()
             .find(|u| u.output == tick.output && u.unit == tick.index);
         match own {
-            Some(own) if self.withheld_end.is_none_or(|e| unit_start >= e) => {
+            Some(own) if self.withheld_end.map_or(!self.shadow, |e| unit_start >= e) => {
                 crate::verify::resume(own, &self.committed_units(tick.output, tick.index))
             }
             _ => crate::verify::Resume::Wait,
@@ -831,10 +841,13 @@ impl Contact {
     /// above it is listed again, and may still be uncommitted. If its apply
     /// point is not after the restart, it stays awaited until its commit is
     /// known; it counts as held in time then only if this voter processed
-    /// no tick since the restart, and as unresolved otherwise.
+    /// no tick since the restart, and as unresolved otherwise. An
+    /// installed snapshot settles every entry at or below its last one
+    /// ([`Contact::installed`]).
     pub fn follow(&mut self, change: Change<'_>, now: u64) {
         match change {
             Change::Truncated(from) => self.truncated(from),
+            Change::Installed(last) => self.installed(last),
             Change::Held(entry) => {
                 self.decode(entry);
             }
@@ -917,6 +930,57 @@ impl Contact {
     /// committed.
     pub fn truncated(&mut self, from: u64) {
         self.known.retain(|k| !(k.stored && k.log_id.index >= from));
+    }
+
+    /// Takes the timings and rank orders of `observed`, the state of a
+    /// snapshot this voter installed at a join or loaded at a restart.
+    /// The entries that committed them lie below the snapshot, so its log
+    /// never shows them again. A rank order taken so counts as learned in
+    /// time: the voter computed nothing under it before.
+    ///
+    /// It merges, so it may run at any point after the install or the
+    /// load: an order this voter already holds, the same order at the same
+    /// apply point from an entry it saw commit, keeps the flag that commit
+    /// gave it. Like the commit path, it keeps the newest four orders,
+    /// which can drop the one in force at the snapshot's boundary.
+    pub fn restore(&mut self, observed: &crate::observe::Observed) {
+        for &(at, timing) in &observed.timing {
+            let key = (at, 0);
+            match self.timings.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(i) => self.timings[i].1 = timing,
+                Err(i) => self.timings.insert(i, (key, timing)),
+            }
+        }
+        for (at, order) in &observed.baselines {
+            let order = &order[..order.len().min(crate::report::MEMBERS * 2)];
+            if self
+                .baselines
+                .iter()
+                .any(|(a, o, _)| a == at && o[..] == *order)
+            {
+                continue;
+            }
+            let mut i = self.baselines.partition_point(|(a, _, _)| a <= at);
+            if self.baselines.is_full() {
+                if i == 0 {
+                    continue;
+                }
+                self.baselines.remove(0);
+                i -= 1;
+            }
+            let order = Fixed::from_slice(order).unwrap_or_default();
+            let _ = self.baselines.insert(i, (*at, order, false));
+        }
+    }
+
+    /// This voter installed a leader's snapshot through `last`. Every
+    /// entry at or below it is settled: applied in the snapshot's state,
+    /// or overwritten. None stays awaited, listed or unresolved, so none
+    /// degrades a tick from then on; what still applies is the snapshot's
+    /// pending set.
+    pub fn installed(&mut self, last: LogId<NodeId>) {
+        self.known.retain(|k| k.log_id.index > last.index);
+        self.note_commit(last);
     }
 
     /// Folds a report that arrived at `received_at` into what this voter
@@ -1184,7 +1248,9 @@ impl Contact {
             silence,
             until,
         };
-        if kind == Kind::Withheld {
+        if self.shadow {
+            self.withheld_end.get_or_insert(tick.start);
+        } else if kind == Kind::Withheld {
             self.withheld_end = self.withheld_end.max(Some(tick.end));
         }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
@@ -1194,16 +1260,30 @@ impl Contact {
         }
     }
 
+    /// Puts this voter in shadow, or takes it out. In shadow
+    /// [`crate::withhold::step`] withholds every tick, and those ticks do
+    /// not count against resuming by hash: the first unit whose hash
+    /// equals a committed one, or a rank order naming this voter first,
+    /// resumes it and ends shadow.
+    pub fn set_shadow(&mut self, shadow: bool) {
+        self.shadow = shadow;
+    }
+
+    pub fn shadow(&self) -> bool {
+        self.shadow
+    }
+
     /// Withdraws this voter from the tick starting at `from` on, every
     /// output alike: from then it commits only through on evidence.
     pub fn withdraw(&mut self, from: u64) {
         self.own.withdrawn = Some(self.own.withdrawn.map_or(from, |w| w.min(from)));
     }
 
-    /// Ends a withdrawal; a diverged voter stays withdrawn.
+    /// Ends a withdrawal and shadow; a diverged voter stays withdrawn.
     pub fn resume(&mut self) {
         if !self.diverged {
             self.own.withdrawn = None;
+            self.shadow = false;
         }
     }
 
@@ -1774,6 +1854,23 @@ mod tests {
         c.set_config(config(&[&[1, 2, 3]]), &[4]);
         c.period(PERIOD, |_, _| sent += 1);
         assert_eq!(sent, 3);
+    }
+
+    // Every configuration change that replaces a member frees its slot:
+    // without that, the slots run out after as many replacements as a
+    // report relays and the newest member is never heard.
+    #[test]
+    fn a_replaced_member_leaves_its_slot_to_the_replacement() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        for round in 0..2 * crate::report::HEARD as u64 {
+            let (two, three) = (2 + 2 * round, 3 + 2 * round);
+            c.set_config(config(&[&[1, two, three]]), &[]);
+            for (seq, from) in [(1, two), (2, three)] {
+                c.fold(&report(from, seq, &[], None), MS, MS);
+                assert!(c.heard(from).is_some(), "member {from} heard");
+            }
+        }
+        assert_eq!(c.peers.len(), 2);
     }
 
     #[test]
@@ -2625,6 +2722,56 @@ mod tests {
         c.set_status(&TICK, kind, digest, rank, silence, u64::MAX);
     }
 
+    // A shadow voter reports its ticks withheld, so its peers commit
+    // through on that, but they do not hold back its own resume: the
+    // first unit whose hash equals a committed one resumes it.
+    #[test]
+    fn a_shadow_voter_resumes_on_its_first_matching_unit() {
+        let mut cs = mesh(2);
+        let own = unit(TICK.index, 5);
+        status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+        cs[1].record_unit(own);
+        cs[0].set_shadow(true);
+        status(&mut cs[0], Kind::Withheld, 0, 1, &[]);
+        cs[0].record_unit(own);
+        round(&mut cs, 0, &[]);
+        assert_eq!(
+            cs[0].unit_resume(&TICK, TICK.start),
+            crate::verify::Resume::Resume
+        );
+        // Outside shadow the same withheld tick waits.
+        cs[0].set_shadow(false);
+        status(&mut cs[0], Kind::Withheld, 0, 1, &[]);
+        assert_eq!(
+            cs[0].unit_resume(&TICK, TICK.start),
+            crate::verify::Resume::Wait
+        );
+    }
+
+    // A joiner in shadow starts mid-unit: an audio page spans many ticks,
+    // and one that began before the joiner's first tick holds samples it
+    // did not compute, so its hash differs from the committed one without
+    // the state differing. Such a unit waits; one that began at the first
+    // tick is compared.
+    #[test]
+    fn a_shadow_voter_waits_on_a_unit_begun_before_its_first_tick() {
+        use crate::verify::Resume;
+        let mut cs = mesh(2);
+        status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+        cs[1].record_unit(unit(TICK.index, 5));
+        cs[0].set_shadow(true);
+        cs[0].record_unit(unit(TICK.index, 6));
+        round(&mut cs, 0, &[]);
+        let first = Tick {
+            start: 5 * MS,
+            ..TICK
+        };
+        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Wait);
+        cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
+        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Diverged);
+    }
+
     // Voter 1 holds the tick with digest 7 at rank 1; 2 and 3 report.
     fn judged(two: (Kind, u64, u8), three: (Kind, u64, u8)) -> Evidence {
         let mut cs = mesh(3);
@@ -2846,6 +2993,75 @@ mod tests {
         c.set_processed(Some(now + 20 * MS), None);
         c.follow(Change::Committed(&e), now + 30 * MS);
         assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    }
+
+    // A restored entry a leader's snapshot covers never commits in this
+    // log: the snapshot replaces it. Without the install it stays awaited
+    // and degrades every later tick.
+    #[test]
+    fn an_installed_snapshot_settles_the_entries_it_covers() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let now = 100 * MS;
+        let covered = stored_entry(id(1, 5), 0, 50 * MS);
+        let above = stored_entry(id(1, 7), 0, 400 * MS);
+        c.follow(Change::Restored(&covered), now);
+        c.follow(Change::Stored(&above), now);
+        assert_ne!(c.unresolved_digest(now, now + 20 * MS), 0);
+        c.follow(Change::Installed(id(1, 6)), now + 10 * MS);
+        assert_eq!(held(&c, id(1, 5)), None);
+        assert_eq!(c.unresolved_digest(now, now + 20 * MS), 0);
+        assert_eq!(held(&c, id(1, 7)), Some(Held::Awaited));
+        assert_eq!(c.last_committed(), Some(id(1, 6)));
+    }
+
+    // A joiner learns the rank order and the timing from the snapshot it
+    // installs; without them it ranks first under every order and keeps
+    // the timing it started with.
+    #[test]
+    fn a_restored_snapshot_gives_the_rank_order_and_the_timing() {
+        let raised = Timing { w: 12 * MS, ..T };
+        let observed = crate::observe::Observed {
+            timing: vec![(50 * MS, raised)],
+            baselines: vec![(40 * MS, vec![3, 1, 2]), (90 * MS, vec![2, 3, 1])],
+            ..Default::default()
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        assert_eq!(c.rank(60 * MS), 0);
+        c.restore(&observed);
+        assert_eq!(
+            [c.rank(30 * MS), c.rank(60 * MS), c.rank(90 * MS)],
+            [0, 1, 2]
+        );
+        assert_eq!([c.timing(40 * MS), c.timing(50 * MS)], [T, raised]);
+    }
+
+    // An order committed above the snapshot reaches the core before the
+    // caller may get to restore. Learned past its deadline, it ranks this
+    // voter last, and a restore that holds the same order keeps that.
+    #[test]
+    fn a_restore_after_a_late_commit_keeps_the_order_late() {
+        use crate::entry::{Body, Entry};
+        const AT: u64 = 90 * MS;
+        let order = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Baseline {
+                order: vec![2, 1, 3],
+                apply_ns: AT,
+            },
+        };
+        let raft = openraft::Entry::<crate::TypeConfig> {
+            log_id: id(1, 7),
+            payload: EntryPayload::Normal(order.encode().unwrap()),
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.follow(Change::Committed(&raft), AT);
+        assert_eq!(c.rank(AT), 3, "learned late");
+        c.restore(&crate::observe::Observed {
+            baselines: vec![(40 * MS, vec![1, 2, 3]), (AT, vec![2, 1, 3])],
+            ..Default::default()
+        });
+        assert_eq!([c.rank(40 * MS), c.rank(AT)], [0, 3]);
     }
 
     // An engine that processed no tick yet can still apply an entry at any

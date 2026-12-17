@@ -29,6 +29,10 @@ pub enum Error {
     Admission(String),
     /// The build lacks a command digest the log enables or uses.
     UnknownDigest { command: String },
+    /// The store or a snapshot belongs to a booking of another config
+    /// hash: another `breaking` value or family member. Nothing is
+    /// written, and the store is left as it is.
+    ConfigHash { of: &'static str },
     /// A file or socket operation failed.
     Io(io::Error),
 }
@@ -49,7 +53,8 @@ impl Error {
             | Error::NoCommonWire { .. }
             | Error::StateUndecodable(_)
             | Error::EntryUndecodable(_)
-            | Error::UnknownDigest { .. } => 78,
+            | Error::UnknownDigest { .. }
+            | Error::ConfigHash { .. } => 78,
             Error::Admission(_) => 70,
             Error::StoreFull { .. } => 70,
             Error::Io(_) => 1,
@@ -80,6 +85,9 @@ impl fmt::Display for Error {
                     f,
                     "the log enables or uses {command} under a digest this build lacks"
                 )
+            }
+            Error::ConfigHash { of } => {
+                write!(f, "the {of} belongs to a booking of another config hash")
             }
             Error::Io(e) => write!(f, "{e}"),
         }
