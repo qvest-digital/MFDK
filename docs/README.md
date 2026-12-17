@@ -39,3 +39,6 @@ The documentation of the MFDK is indexed here, one entry per document.
   guard and clock steps, unit hashes and verdicts, resume after a
   withdrawal, the timing values the leader observes, input liveness,
   history and flow, and the margin floor.
+- [Joins, snapshots and restarts](concepts/joins.md): a join as a
+  learner, the snapshot's format and config hash, the contact core
+  after an install, peer slots and shadow.
