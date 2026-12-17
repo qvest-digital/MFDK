@@ -72,7 +72,7 @@ impl Component for TcGen {
         d.domain(TICK)
             .rate(Rate::param(Config::GRAIN_RATE))
             .execution(Exec::SoftRtPull)
-            .compute_ms(1);
+            .compute_us(1_000);
         d.output(TC)
             .domain(TICK)
             .format("video/smpte291")

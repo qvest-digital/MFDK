@@ -345,7 +345,7 @@
     },
     "domain": {
       "type": "object",
-      "required": ["rate", "block", "execution", "depth", "computeMs", "paramsPool"],
+      "required": ["rate", "block", "execution", "depth", "computeUs", "paramsPool"],
       "additionalProperties": false,
       "properties": {
         "rate": {
@@ -377,7 +377,7 @@
         "block": {"type": "integer", "minimum": 1},
         "execution": {"enum": ["hard-rt", "soft-rt-pull", "control"]},
         "depth": {"enum": [1, 2, 3]},
-        "computeMs": {"$ref": "#/$defs/count"},
+        "computeUs": {"$ref": "#/$defs/count"},
         "paramsPool": {
           "type": "object",
           "required": ["maxBytes"],

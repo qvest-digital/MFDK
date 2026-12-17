@@ -140,7 +140,7 @@ impl Component for TcGen {
         d.domain(TICK)
             .rate(Rate::param(Config::GRAIN_RATE))
             .execution(Exec::SoftRtPull)
-            .compute_ms(1);
+            .compute_us(1_000);
         d.output(TC)
             .domain(TICK)
             .format("video/smpte291")
@@ -200,7 +200,7 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   without lockstep;
 - a state type without `#[mfdk(version = N)]`, or whose `{}` decodes to
   something other than its `Default`;
-- more than one clock domain, a domain without rate or `computeMs`, a
+- more than one clock domain, a domain without rate or `computeUs`, a
   depth outside 1 to 3, or a rate parameter that is not a `Rational`;
 - an input without formats, a cardinality on a single port, or a fill
   default outside its options;
@@ -221,8 +221,8 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   than five fields, a telemetry array of no items or rate outside 1 to
   60, or a reference essence that names no output;
 - an `unbounded` component that offers lockstep or 2 + W and declares a
-  compute per tick above half a tick: `2 * computeMs * rate <= 1000 *
-  block`. A joiner replays the log at twice real time.
+  compute per tick above half a tick: `2 * computeUs * rate <= 1000000
+  * block`. A joiner replays the log at twice real time.
 
 ### Profile and mode keys
 
@@ -231,9 +231,11 @@ and, with `witness`, two engines and a witness (`2w`). Without
 `.default(..)` the default is the singleton where offered, else
 lockstep.
 
-The MFDK adds the group `redundancy` to the closed parameter set with a
-key only where it tells offered modes apart. Each key is `breaking` and
-defaults from the default mode.
+The descriptor's `parameters` holds the function's own fields. The mode
+keys are the MFDK's, derived from `profile` by `Profile::redundancy`
+into the group `redundancy` of the closed parameter set, with a key only
+where it tells offered modes apart. Each key is `breaking` and defaults
+from the default mode.
 
 | Profile | Modes | Keys |
 |---|---|---|

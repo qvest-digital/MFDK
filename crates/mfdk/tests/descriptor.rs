@@ -62,7 +62,9 @@ macro_rules! component {
 }
 
 fn base(d: &mut Describe) {
-    d.domain(TICK).rate(Rate::param(Config::RATE)).compute_ms(1);
+    d.domain(TICK)
+        .rate(Rate::param(Config::RATE))
+        .compute_us(1_000);
     d.output(OUT)
         .domain(TICK)
         .format("video/smpte291")
@@ -152,7 +154,7 @@ component!(Drifted, Drifting, base);
 #[test]
 fn a_state_whose_default_is_not_its_declared_default_is_refused() {
     let e = descriptor::descriptor::<Drifted>().unwrap_err();
-    assert_eq!(e.at, "/component/state/type");
+    assert_eq!(e.at, "/components/0/state/type");
     assert!(e.reason.contains("Default::default()"), "{e}");
 }
 
@@ -160,31 +162,77 @@ fn a_state_whose_default_is_not_its_declared_default_is_refused() {
 /// one grain per tick, computing `compute_us` per tick.
 fn replay(d: &mut Describe, profile: Profile, rate: Rate, compute_us: u32) {
     base(d);
-    d.state_class(StateClass::Unbounded)
-        .profile(Profile::per_booking(Mode::Lockstep));
-    d.domain(TICK).compute_ms(11);
-});
-component!(ReplaySingleton, St, |d: &mut Describe| {
-    base(d);
-    d.state_class(StateClass::Unbounded);
-    d.domain(TICK).compute_ms(11);
-});
+    d.state_class(StateClass::Unbounded).profile(profile);
+    d.domain(TICK)
+        .rate(rate)
+        .execution(Exec::HardRt)
+        .compute_us(compute_us);
+}
+
+const LOCKSTEP: Profile = Profile::per_booking(Mode::Lockstep);
+
+// At 50/1 half a tick is 10000 us.
+component!(Replay, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::lit(50, 1),
+    10_001
+));
+component!(ReplayWithin, St, |d: &mut Describe| replay(
+    d,
+    Profile::lockstep().witness(),
+    Rate::lit(50, 1),
+    10_000
+));
+component!(ReplayWitness, St, |d: &mut Describe| replay(
+    d,
+    Profile::per_booking(Mode::TwoPlusWitness),
+    Rate::lit(50, 1),
+    10_001
+));
+// At 60000/1001 half a tick is 8341.7 us.
+component!(Replay5994Within, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::lit(60_000, 1001),
+    8_341
+));
+component!(Replay5994Over, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::lit(60_000, 1001),
+    8_342
+));
+component!(ReplayAtParameter, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::param(Config::RATE),
+    1
+));
+component!(ReplaySingleton, St, |d: &mut Describe| replay(
+    d,
+    Profile::singleton(),
+    Rate::param(Config::RATE),
+    10_001
+));
 component!(StatelessReplicated, St, |d: &mut Describe| {
     base(d);
     d.profile(Profile::lockstep());
-    d.domain(TICK).compute_ms(11);
-});
-component!(ReplayWithin, St, |d: &mut Describe| {
-    base(d);
-    d.state_class(StateClass::Unbounded)
-        .profile(Profile::lockstep().witness());
-    d.domain(TICK).compute_ms(10);
+    d.domain(TICK).compute_us(10_001);
 });
 
 #[test]
 fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
-    let e = descriptor::descriptor::<Replay>().unwrap_err();
-    assert_eq!(e.at, "/component/domains/tick/computeMs");
+    let at = "/components/0/domains/tick/computeUs";
+    for e in [
+        descriptor::descriptor::<Replay>(),
+        descriptor::descriptor::<ReplayWitness>(),
+        descriptor::descriptor::<Replay5994Over>(),
+    ] {
+        assert_eq!(e.unwrap_err().at, at);
+    }
+    descriptor::descriptor::<ReplayWithin>().unwrap();
+    descriptor::descriptor::<Replay5994Within>().unwrap();
     descriptor::descriptor::<ReplaySingleton>().unwrap();
     descriptor::descriptor::<StatelessReplicated>().unwrap();
 }
@@ -206,7 +254,7 @@ component!(TwoDomains, St, |d: &mut Describe| {
     base(d);
     d.domain(Domain::new("other"))
         .rate(Rate::lit(25, 1))
-        .compute_ms(1);
+        .compute_us(1_000);
 });
 component!(Undeclared, St, |d: &mut Describe| {
     base(d);
@@ -242,10 +290,13 @@ component!(FollowsNothing, St, |d: &mut Describe| {
 fn the_descriptor_refuses_what_no_booking_can_run() {
     for (e, at) in [
         (descriptor::descriptor::<NmosOff>(), "/nmos"),
-        (descriptor::descriptor::<TwoDomains>(), "/component/domains"),
+        (
+            descriptor::descriptor::<TwoDomains>(),
+            "/components/0/domains",
+        ),
         (
             descriptor::descriptor::<Undeclared>(),
-            "/component/outputs/1",
+            "/components/0/outputs/1",
         ),
         (
             descriptor::descriptor::<BadReference>(),
@@ -316,11 +367,17 @@ fn a_lock_matches_only_its_descriptor() {
 
 #[test]
 fn entries_differ_by_pointer() {
-    let old = json!({"a": {"b": 1, "c": [1]}, "gone": true});
-    let new = json!({"a": {"b": 2, "c": [1], "d/e": 0}});
+    let old = json!({"a": {"b": 1, "c": [1, 2], "l": [1]}, "gone": true});
+    let new = json!({"a": {"b": 2, "c": [1, 3], "d/e": 0, "l": [1, 2]}});
     assert_eq!(
         descriptor::diff(&old, &new),
-        ["~ /a/b: 1 -> 2", "+ /a/d~1e: 0", "- /gone: true"]
+        [
+            "~ /a/b: 1 -> 2",
+            "~ /a/c/1: 2 -> 3",
+            "+ /a/d~1e: 0",
+            "~ /a/l: [1] -> [1,2]",
+            "- /gone: true"
+        ]
     );
 }
 
@@ -603,4 +660,81 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
     }
     let lock = schema("mfdk-lock-v1.schema.json");
     assert!(!lock.is_valid(&json!({"format": "mfdk-lock/v1", "descriptor": "sha256:00"})));
+}
+
+static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+component!(Impure, St, |d: &mut Describe| {
+    base(d);
+    let calls = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    d.domain(TICK).compute_us(1_000 + calls);
+});
+
+#[test]
+fn a_describe_that_declares_differently_on_a_second_call_is_refused() {
+    let dir = scratch("impure");
+    let e = check::<Impure>(&dir, true).unwrap_err();
+    assert!(e.contains("declared differently"), "{e}");
+    assert!(
+        e.ends_with("\n~ /components/0/domains/tick/computeUs: 1000 -> 1001"),
+        "{e}"
+    );
+    assert!(!dir.join(descriptor::DESCRIPTOR_FILE).exists());
+}
+
+const LEVEL: u8 = 16;
+
+#[derive(mfdk::State, Clone)]
+#[mfdk(version = 1)]
+pub struct Level {
+    #[mfdk(default = LEVEL, range = 0..=15)]
+    pub level: u8,
+}
+
+component!(OutOfRange, Level, base);
+
+#[derive(mfdk::Commands, Clone)]
+pub enum OutOfRangeCmd {
+    #[mfdk(name = "set_level", keys = ["/level"])]
+    SetLevel {
+        #[mfdk(default = LEVEL, range = 0..=15)]
+        level: u8,
+    },
+}
+
+#[derive(mfdk::Commands, Clone)]
+pub enum KeylessCmd {
+    #[mfdk(name = "poke", keys = [])]
+    Poke {},
+}
+
+/// [`Plain`] with the commands `C`.
+pub struct Commanded<C>(std::marker::PhantomData<C>);
+impl<C> Function for Commanded<C> {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl<C: mfdk::Commands> Component for Commanded<C> {
+    type Config = Config;
+    type Command = C;
+    type State = St;
+    fn describe(d: &mut Describe) {
+        base(d);
+    }
+}
+
+#[test]
+fn a_default_written_as_an_expression_outside_its_range_is_refused() {
+    let e = descriptor::descriptor::<OutOfRange>().unwrap_err();
+    assert_eq!(e.at, "/components/0/state/type/struct/level");
+    assert!(e.reason.contains("default"), "{e}");
+    let e = descriptor::descriptor::<Commanded<OutOfRangeCmd>>().unwrap_err();
+    assert_eq!(e.at, "/components/0/commands/set_level/args/level");
+    assert!(e.reason.contains("default"), "{e}");
+}
+
+#[test]
+fn a_command_names_a_key() {
+    let e = descriptor::descriptor::<Commanded<KeylessCmd>>().unwrap_err();
+    assert_eq!(e.at, "/components/0/commands/poke/keys");
 }

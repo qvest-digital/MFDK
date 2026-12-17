@@ -11,7 +11,7 @@
 //! let mut d = Describe::default();
 //! d.profile(Profile::per_booking(Mode::Lockstep).witness()).replicas(3, 3..=7);
 //! d.nmos(Nmos::on());
-//! d.domain(TICK).rate(Rate::lit(50, 1)).compute_ms(1);
+//! d.domain(TICK).rate(Rate::lit(50, 1)).compute_us(1_000);
 //! d.output(TC).domain(TICK).format("video/smpte291").identity(Identity::L3).nmos_sender();
 //! assert_eq!(d.profile_decl().default_mode(), Mode::Singleton);
 //! ```
@@ -367,7 +367,7 @@ pub struct DomainDecl {
     pub(crate) block: u32,
     execution: Option<Exec>,
     depth: u8,
-    pub(crate) compute_ms: Option<u32>,
+    pub(crate) compute_us: Option<u32>,
     params_pool_bytes: u64,
 }
 
@@ -395,9 +395,9 @@ impl DomainDecl {
         self
     }
 
-    /// The mean compute per tick at the largest block, in milliseconds.
-    pub fn compute_ms(&mut self, ms: u32) -> &mut Self {
-        self.compute_ms = Some(ms);
+    /// The mean compute per tick at the largest block, in microseconds.
+    pub fn compute_us(&mut self, us: u32) -> &mut Self {
+        self.compute_us = Some(us);
         self
     }
 
@@ -411,14 +411,15 @@ impl DomainDecl {
     /// The domain's entry; `rate` is the rate the default execution class
     /// is taken at.
     pub(crate) fn render(&self, rate: Rational) -> Result<Value, DescribeError> {
-        let at = format!("/domains/{}", self.name);
+        let at = self.at();
+        name(&at, self.name)?;
         let declared = self
             .rate
             .as_ref()
             .ok_or_else(|| DescribeError::new(&at, "a domain needs a rate"))?;
         let compute = self
-            .compute_ms
-            .ok_or_else(|| DescribeError::new(&at, "a domain needs compute_ms"))?;
+            .compute_us
+            .ok_or_else(|| DescribeError::new(&at, "a domain needs compute_us"))?;
         if self.block == 0 {
             return Err(DescribeError::new(&at, "a block of zero"));
         }
@@ -448,7 +449,7 @@ impl DomainDecl {
             "block": self.block,
             "execution": exec.name(),
             "depth": self.depth,
-            "computeMs": compute,
+            "computeUs": compute,
             "paramsPool": {"maxBytes": self.params_pool_bytes},
         }))
     }
@@ -1559,7 +1560,7 @@ impl Describe {
                     block: 1,
                     execution: None,
                     depth: 1,
-                    compute_ms: None,
+                    compute_us: None,
                     params_pool_bytes: DEFAULT_PARAMS_POOL_BYTES,
                 });
                 self.domains.len() - 1
@@ -1705,11 +1706,11 @@ impl Describe {
         let profile = self.profile_decl();
         profile
             .check()
-            .map_err(|reason| DescribeError::new("/component/profile", reason))?;
+            .map_err(|reason| DescribeError::new("/components/0/profile", reason))?;
         if !profile.lockstep {
             if self.replicas.is_some() {
                 return Err(DescribeError::new(
-                    "/component/replicas",
+                    "/components/0/replicas",
                     "replicas need a profile offering lockstep",
                 ));
             }
@@ -1721,7 +1722,7 @@ impl Describe {
             || !range.contains(&default)
         {
             return Err(DescribeError::new(
-                "/component/replicas",
+                "/components/0/replicas",
                 "N is 3, 5 or 7, its default within its range",
             ));
         }
@@ -1828,10 +1829,12 @@ impl Describe {
         once("/metrics", self.metrics.iter().map(|(n, _)| n.as_str()))?;
         put("metrics", metrics.into());
         let mut events = Vec::new();
-        for (name, fields) in &self.log_events {
+        for (i, (event, fields)) in self.log_events.iter().enumerate() {
+            let at = format!("/logEvents/{i}");
+            name(&format!("{at}/name"), event)?;
             if fields.len() > MAX_LOG_EVENT_FIELDS {
                 return Err(DescribeError::new(
-                    format!("/logEvents/{name}"),
+                    format!("{at}/fields"),
                     "a log event carries at most five fields",
                 ));
             }
@@ -2072,12 +2075,12 @@ mod tests {
             .rate(Rate::lit(48_000, 1))
             .block(48);
         assert!(audio.render(Rational::new(48_000, 1)).is_err());
-        audio.compute_ms(1);
+        audio.compute_us(1_000);
         assert_eq!(
             audio.render(Rational::new(48_000, 1)).unwrap(),
             json!({
                 "rate": {"lit": [48000, 1]}, "block": 48, "execution": "hard-rt",
-                "depth": 1, "computeMs": 1, "paramsPool": {"maxBytes": 16777216},
+                "depth": 1, "computeUs": 1000, "paramsPool": {"maxBytes": 16777216},
             })
         );
         audio.block(480);

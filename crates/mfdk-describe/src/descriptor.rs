@@ -10,6 +10,7 @@
 //!   lock --> files
 //! ```
 
+use crate::codec::escape_pointer;
 use crate::declare::{AsValue, Commands, Rational, State, Vocabulary};
 use crate::describe::{Component, Describe, DescribeError, Rate, StateClass};
 use crate::jcs;
@@ -32,6 +33,7 @@ fn vocab(at: &str) -> impl Fn(VocabError) -> DescribeError + '_ {
 pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     let mut d = Describe::default();
     F::describe(&mut d);
+    describe::name("/function/name", F::NAME)?;
     let mut types = Refs::new();
 
     let params = F::Config::ty();
@@ -41,19 +43,21 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         .map_err(vocab("/parameters"))?["struct"]
         .take();
 
+    // A field of the state is a member of `struct` in the state's type.
+    let state_fields = "/components/0/state/type/struct";
     let state = F::State::ty();
-    state.validate_state().map_err(vocab("/component/state"))?;
+    state.validate_state().map_err(vocab(state_fields))?;
     let state_struct = match &state {
         Type::Named { ty, .. } => ty,
         other => other,
     };
-    let mut state_entry = d.state_entry();
+    let mut state_entry = d.state_entry()?;
     state_entry["type"] = state_struct
         .vocabulary_refs(Docs::Include, &mut types)
-        .map_err(vocab("/component/state/type"))?;
+        .map_err(vocab(state_fields))?;
     let Some(version) = <F::State as State>::VERSION else {
         return Err(DescribeError::new(
-            "/component/state",
+            "/components/0/state",
             "the state type needs #[mfdk(version = N)]",
         ));
     };
@@ -62,18 +66,25 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
 
     let mut commands = Map::new();
     for command in F::Command::commands() {
+        let at = format!("/components/0/commands/{}", escape_pointer(&command.name));
+        if command.keys.is_empty() {
+            return Err(DescribeError::new(
+                format!("{at}/keys"),
+                "a command names at least one key it writes",
+            ));
+        }
         let entry = command
             .entry(Docs::Include)
-            .map_err(vocab(&format!("/component/commands/{}", command.name)))?;
+            .map_err(vocab(&format!("{at}/args")))?;
         commands.insert(command.name, entry);
     }
 
     let (profile, replicas) = d.render_profile()?;
     let mut domains = Map::new();
     let mut hard_rt = false;
-    if d.domains.len() > 1 {
+    if d.domains.len() != 1 {
         return Err(DescribeError::new(
-            "/component/domains",
+            "/components/0/domains",
             "a component has one clock domain",
         ));
     }
@@ -83,7 +94,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         hard_rt |= domain.exec_hard_rt(rate);
         if d.state_class == StateClass::Unbounded && d.profile_decl().redundant() {
             half_tick(
-                domain.compute_ms.unwrap_or(0),
+                domain.compute_us.unwrap_or(0),
                 domain.block,
                 rate,
                 domain.name(),
@@ -91,14 +102,15 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         }
     }
 
+    d.ports_once()?;
     let mut inputs = Vec::new();
     for (i, input) in d.inputs.iter().enumerate() {
-        inputs.push(input.render(&format!("/component/inputs/{i}"))?);
+        inputs.push(input.render(&format!("/components/0/inputs/{i}"), &params)?);
     }
     let mut outputs = Vec::new();
     for (i, output) in d.outputs.iter().enumerate() {
-        let at = format!("/component/outputs/{i}");
-        let entry = output.render(&at)?;
+        let at = format!("/components/0/outputs/{i}");
+        let entry = output.render(&at, &params, &d.inputs)?;
         if !domains.contains_key(entry["domain"].as_str().expect("a name")) {
             return Err(DescribeError::new(
                 at,
@@ -124,7 +136,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         "inputs": inputs,
         "outputs": outputs,
         "commands": commands,
-        "devices": d.devices(),
+        "devices": d.devices()?,
     });
     if let Some(replicas) = replicas {
         component["replicas"] = replicas;
@@ -156,10 +168,11 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     Ok(Value::Object(descriptor))
 }
 
-/// The rate a domain's default execution class and checks are taken at:
-/// the literal, or the default of the `Rational` parameter it names.
+/// The rate a domain's default execution class is taken at: the literal,
+/// or the default of the `Rational` parameter it names. `domain` is the
+/// domain's entry.
 fn rate_of(rate: Option<&Rate>, params: &Type, domain: &str) -> Result<Rational, DescribeError> {
-    let at = format!("/component/domains/{domain}/rate");
+    let at = format!("{domain}/rate");
     let rate = match rate {
         None => return Err(DescribeError::new(at, "a domain needs a rate")),
         Some(Rate::Lit(r)) => *r,
@@ -183,18 +196,18 @@ fn rate_of(rate: Option<&Rate>, params: &Type, domain: &str) -> Result<Rational,
 
 /// A joiner of an `unbounded` component replays at twice real time, so in
 /// a redundant mode its mean compute per tick is at most half the tick:
-/// `computeMs <= 1000 * block / rate / 2`.
+/// `computeUs <= 1_000_000 * block / rate / 2`.
 fn half_tick(
-    compute_ms: u32,
+    compute_us: u32,
     block: u32,
     rate: Rational,
     domain: &str,
 ) -> Result<(), DescribeError> {
-    let lhs = 2 * i128::from(compute_ms) * i128::from(rate.numerator);
-    let rhs = 1000 * i128::from(block) * i128::from(rate.denominator);
+    let lhs = 2 * i128::from(compute_us) * i128::from(rate.numerator);
+    let rhs = 1_000_000 * i128::from(block) * i128::from(rate.denominator);
     if lhs > rhs {
         return Err(DescribeError::new(
-            format!("/component/domains/{domain}/computeMs"),
+            format!("{domain}/computeUs"),
             "an unbounded component offering lockstep or 2 + W computes within half a tick",
         ));
     }
@@ -205,7 +218,7 @@ fn half_tick(
 /// hold, such as one written as an expression outside its range, fails
 /// here rather than when a replica starts.
 fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
-    let at = "/component/state/type";
+    let at = "/components/0/state/type";
     let decoded = S::decode(b"{}").map_err(|e| DescribeError::new(at, e.to_string()))?;
     if decoded.to_value() != S::default().to_value() {
         return Err(DescribeError::new(
@@ -243,8 +256,7 @@ impl std::fmt::Display for LockMismatch {
 
 impl std::error::Error for LockMismatch {}
 
-/// Compares a lock's bytes with the lock of the descriptor's bytes, as a
-/// process does at start.
+/// Compares a lock's bytes with the lock of the descriptor's bytes.
 pub fn check_lock(lock_bytes: &[u8], descriptor: &[u8]) -> Result<(), LockMismatch> {
     let expected = jcs::to_vec(&lock(descriptor)).expect("a lock holds no number");
     if lock_bytes == expected {
@@ -256,7 +268,8 @@ pub fn check_lock(lock_bytes: &[u8], descriptor: &[u8]) -> Result<(), LockMismat
 
 /// The entries that differ between two descriptors, one line each: `+` an
 /// entry only in `new`, `-` one only in `old`, `~` one in both that
-/// differs. Objects are compared member by member, everything else whole.
+/// differs. Objects are compared member by member, arrays of one length
+/// item by item, everything else whole.
 pub fn diff(old: &Value, new: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     diff_at(String::new(), old, new, &mut lines);
@@ -275,6 +288,11 @@ fn diff_at(at: String, old: &Value, new: &Value, lines: &mut Vec<String>) {
                     (None, Some(b)) => lines.push(format!("+ {here}: {b}")),
                     (None, None) => unreachable!("a name of either"),
                 }
+            }
+        }
+        (Value::Array(o), Value::Array(n)) if o.len() == n.len() => {
+            for (i, (a, b)) in o.iter().zip(n).enumerate() {
+                diff_at(format!("{at}/{i}"), a, b, lines);
             }
         }
         _ if old != new => lines.push(format!("~ {at}: {old} -> {new}")),
