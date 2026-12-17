@@ -1055,10 +1055,23 @@ impl Contact {
     /// entry at or below it is settled: applied in the snapshot's state,
     /// or overwritten. None stays awaited, listed or unresolved, so none
     /// degrades a tick from then on; what still applies is the snapshot's
-    /// pending set.
+    /// pending set. The snapshot replaces the function state, so a voter
+    /// that diverged no longer is; it stays withdrawn until it resumes.
+    ///
+    /// Two things this relies on the caller for:
+    /// - a snapshot carries no signal state, so a function that keeps one
+    ///   reports its state not built ([`Contact::set_built`]) until the
+    ///   signal state is handed over; reported built earlier, it may be
+    ///   named and resume with the signal state it diverged with;
+    /// - a unit that began before the install holds samples computed
+    ///   under the old state, and its hash would diverge the voter again;
+    ///   the shadow bound may still lie before the install, so the caller
+    ///   records no such unit ([`Contact::record_unit`]).
     pub fn installed(&mut self, last: LogId<NodeId>) {
         self.known.retain(|k| k.log_id.index > last.index);
         self.note_commit(last);
+        self.diverged = false;
+        self.own.diverged = false;
     }
 
     /// Folds a report that arrived at `received_at` into what this voter
@@ -3292,6 +3305,19 @@ mod tests {
             ..Default::default()
         });
         assert_eq!([c.rank(40 * MS), c.rank(AT)], [0, 3]);
+    }
+
+    // A snapshot replaces the function state: a diverged voter installing
+    // one is no longer diverged, and stays withdrawn until it resumes.
+    #[test]
+    fn installing_a_snapshot_ends_a_divergence() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.diverge();
+        c.installed(id(1, 9));
+        assert!(!c.diverged());
+        assert_eq!(c.withdrawn(), Some(0));
+        c.resume();
+        assert_eq!(c.withdrawn(), None);
     }
 
     // Six orders restored into four slots: the newest four stay, and an

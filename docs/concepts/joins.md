@@ -75,11 +75,17 @@ unresolved. Entries at or below a snapshot never commit in the joiner's
 log, since the snapshot replaces them. On `Change::Installed(n)` the core
 drops every entry at or below `n`: none is listed, awaited or unresolved
 any more, and none degrades a later tick. What still applies is the
-snapshot's pending set. The core then takes the snapshot's timings and
-rank orders with `Contact::restore`; the entries that committed them lie
-below the snapshot. A rank order taken so counts as learned in time. An
-order the core already took from a commit above the snapshot keeps the
-flag that commit gave it, in time or late.
+snapshot's pending set. The snapshot replaces the function state, so a
+replica that diverged no longer is; it stays withdrawn until it resumes.
+Two things are the caller's. A snapshot carries no signal state, so a
+function that keeps one reports its state not built until that state
+is handed over. And a unit that began before the install holds samples
+computed under the old state, so the caller records no such unit: its
+hash would diverge the replica again. The core then takes the
+snapshot's timings and rank orders with `Contact::restore`; the entries
+that committed them lie below the snapshot. A rank order taken so
+counts as learned in time. An order the core already took from a commit
+above the snapshot keeps the flag that commit gave it, in time or late.
 
 ## Peers
 
