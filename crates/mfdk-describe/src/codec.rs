@@ -34,9 +34,10 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
-/// The bound on a state's canonical encoding that applies when a function
-/// declares none: 1 MiB.
-pub const DEFAULT_MAX_STATE_BYTES: usize = 1 << 20;
+/// The bound on the length of a state's canonical encoding that a function
+/// declares when it names none: 1 MiB. [`encode`] and [`decode`] do not
+/// check it.
+pub const DEFAULT_MAX_STATE_BYTES: u64 = 1 << 20;
 
 /// A value that is not a value of its type, or bytes that are not its
 /// canonical encoding.
@@ -550,6 +551,11 @@ mod tests {
             decode(&ty, b"{").unwrap_err().kind,
             ErrorKind::Syntax(_)
         ));
+    }
+
+    #[test]
+    fn the_default_state_bound_is_one_mebibyte() {
+        assert_eq!(DEFAULT_MAX_STATE_BYTES, 1_048_576);
     }
 
     #[test]

@@ -98,5 +98,6 @@ the full value. It refuses a value of another type, a member the struct
 does not declare, a missing field without a default, and bytes that are
 not the canonical encoding of what they hold.
 
-A state's canonical encoding is bounded, by default at 1 MiB
-(1048576 bytes).
+A function declares a bound on the length of its state's canonical
+encoding, by default 1 MiB (1048576 bytes). The codec does not check
+it.
