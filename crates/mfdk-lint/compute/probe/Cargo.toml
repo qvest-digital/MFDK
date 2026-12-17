@@ -1,0 +1,9 @@
+# A crate of its own, outside the workspace, so the workspace's lints do
+# not run on it.
+[package]
+name = "mfdk-lint-compute-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]

@@ -47,6 +47,9 @@ tests:
           content: {name: MFDK_CHART_CONTRACT, value: "0.0.0"}
       - contains:
           path: spec.template.spec.containers[0].env
+          content: {name: MFDK_CPU_LIMIT, valueFrom: {resourceFieldRef: {resource: limits.cpu, divisor: 1m}}}
+      - contains:
+          path: spec.template.spec.containers[0].env
           content: {name: MFDK_NMOS_NODE_LABEL, value: "r ns1"}
       - equal:
           path: spec.template.spec.containers[0].startupProbe

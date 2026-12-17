@@ -25,6 +25,8 @@
 //!   swaps them in, hands back the old slot
 //! ```
 
+// The opener thread runs off RT: it opens flows and sleeps between polls.
+#![allow(clippy::disallowed_methods)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 

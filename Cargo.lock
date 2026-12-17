@@ -1023,7 +1023,17 @@ name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [
  "mfdk",
+ "mfdk-rt",
  "mfdk-time",
+]
+
+[[package]]
+name = "mfdk-lint"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

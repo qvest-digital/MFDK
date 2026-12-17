@@ -37,11 +37,17 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # An RT priority limit of 49 lets the tick-thread test take
-      # SCHED_FIFO; without it the test sees only the refusal.
+      # Every entry of each deny list still names something clippy flags.
+      - name: Lint probes
+        run: python3 .github/scripts/lint_probes.py
+
+      # An RT priority limit of 49, a nice limit of 40 and no memlock limit
+      # let the RT set-up tests take SCHED_FIFO, nice -20 and lock memory;
+      # without them they see only the refusals, which they also run with
+      # the limits lowered.
       - name: Test
         run: |
-          sudo prlimit --pid $$ --rtprio=49
+          sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
           cargo test --workspace --locked
 
       # The lock-free structures, every interleaving loom finds.
@@ -50,6 +56,38 @@ jobs:
           RUSTFLAGS: --cfg loom
           CARGO_TARGET_DIR: target/loom
         run: cargo test -p mfdk-rt --lib --release --locked loom
+
+  # RealtimeSanitizer over the RT entry points the no-allocation tests
+  # drive: it aborts on an allocation, a lock, a sleep or another blocking
+  # call inside them. It needs a nightly rustc, pinned here, and --target
+  # so the proc macros are built without it.
+  rtsan:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      NIGHTLY: nightly-2026-12-16
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rtsan
+
+      - name: RTSan
+        env:
+          RUSTFLAGS: -Zsanitizer=realtime --cfg mfdk_rtsan
+        run: >-
+          cargo "+$NIGHTLY" test --locked
+          --target "$(rustc "+$NIGHTLY" -vV | sed -n 's/^host: //p')"
+          -p mfdk-rt -p mfdk-example-timecode --test no_alloc
 
   repository:
     runs-on: ubuntu-24.04
@@ -235,7 +273,7 @@ jobs:
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, repository, domain-runtime, chart]
+    needs: [rust, rtsan, repository, domain-runtime, chart]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2

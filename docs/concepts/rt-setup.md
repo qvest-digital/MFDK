@@ -1,0 +1,145 @@
+# RT set-up, the denormal mode and the RT gates
+
+A media function starts on nodes and in pods that grant RT to different
+degrees. `mfdk_rt::setup` takes what is granted and reports the rest;
+`mfdk-preflight` refuses a CPU the build cannot run on; the gates keep
+blocking calls off the RT paths and keep content equal across nodes.
+
+## Order
+
+```mermaid
+flowchart LR
+  PF["mfdk-preflight: CPU baseline"] -- exec --> P["setup::process on the main thread"]
+  P --> S["threads spawned"]
+  S --> T["setup::thread on each"]
+  T --> R["tick, pull, reducer loops"]
+```
+
+## Preflight
+
+`mfdk-preflight <program> [args...]` is built for its arch's generic
+baseline. It reads the CPU's features from `/proc/cpuinfo` and execs the
+program when every feature of the BOM's baseline for the arch is there:
+`x86-64-v3` on amd64, `armv8.5-a` on arm64. A missing feature exits 78
+and names the features:
+
+```
+cpu_baseline: the CPU lacks avx2, fma of x86-64-v3
+```
+
+The set, `mfdk_rt::preflight::REQUIRED`, follows the architecture's
+definition of the baseline, the x86-64 psABI level or the features Arm
+makes mandatory up to the version, so it holds whatever a compiler emits
+for it; the check reads those user space can detect. A missing program, and a `/proc/cpuinfo` that cannot be
+read, also exit 78.
+
+## Steps
+
+Each step returns `Active`, `Degraded` or `Off` with the reason, and none
+stops the start. `Report::degraded` lists what fell short and
+`Report::fifo_held` whether every tick thread runs SCHED_FIFO; the caller
+decides what each costs.
+
+`setup::process` runs on the main thread before any other thread starts:
+
+| step | what | degraded when |
+|---|---|---|
+| `stack` | default thread stack 512 KiB | the attribute call fails |
+| `limits` | raises the binary's permitted CAP_SYS_NICE and CAP_IPC_LOCK to effective when `capabilities` is set; reports the RT priority and memlock limits, and whether the nice limit admits the nice -20 fallback | neither a capability nor the limit admits the priority or the lock |
+| `dumpable` | `PR_SET_DUMPABLE` 1, so `/proc/self` stays readable after a capability raise | prctl fails |
+| `numa` | `set_mempolicy(MPOL_LOCAL)` | the call fails |
+| `cpus` | the CPU plan below | an RT CPU shares its core, the non-RT threads share the RT cores' siblings or the RT CPUs, or there are fewer CPUs than domains |
+| `isolation` | the main thread, and every thread it spawns later, on the non-RT set | the plan pinned nothing (`Off`), or `sched_setaffinity` fails |
+| `swap` | swap off for the cgroup or the node | swap is on |
+| `domain` | the MXL domain on tmpfs, ramfs, hugetlbfs or a file system whose type `Process::memory_fs` lists | it is on another file system |
+| `mlock` | `mlockall(MCL_CURRENT)`, last, so it holds what was mapped before | neither CAP_IPC_LOCK nor the memlock limit admits it |
+
+`setup::thread` runs on each thread before its loop:
+
+| step | what | for |
+|---|---|---|
+| `denormal` | the denormal mode, read back | threads that run `process`, `reduce` or `derive` |
+| `slack` | timer slack 1 ns | every thread |
+| `pin` | the thread's CPU from the plan | hard-rt tick threads, when the plan pins |
+| `fifo` | SCHED_FIFO at the thread's priority (see the scheduler's priorities) | tick, clock and contact threads |
+| `signals` | every signal blocked | every thread |
+
+A refused SCHED_FIFO tells its cause apart: no CAP_SYS_NICE and an RT
+priority limit below the priority, or the permission held and the kernel
+refusing anyway, reported with the kernel release, the cgroup version and
+`cpu.rt_runtime_us`. The thread then runs SCHED_OTHER at nice -20, or
+plain SCHED_OTHER where that is refused too.
+
+`setup::counters(tid)` reads a thread's minor and major faults and
+voluntary and involuntary switches from `/proc/self/task/<tid>`.
+
+## CPU plan
+
+Pinning is right only on exclusive CPUs, which the static CPU manager
+gives a container whose request is a whole number of CPUs equal to its
+limit, as its allowed set. The plan pins when there is a hard-rt domain,
+`MFDK_CPU_REQUEST` and `MFDK_CPU_LIMIT` (millicores) are equal and a
+whole number of CPUs equal to the allowed set's size, and the cgroup's
+CPU quota is unlimited or the same; otherwise every thread runs on the
+whole allowed set and the step is `Off`. A request without a limit that
+matches the allowed set is the shared pool, not exclusive CPUs.
+
+```
+allowed 0..7, SMT pairs (c, c+4), two hard-rt domains
+
+domain rank 0 -> cpu 7   sibling 3 stays idle
+domain rank 1 -> cpu 6   sibling 2 stays idle
+non-RT set    -> 0 1 4 5
+```
+
+Each hard-rt domain, by rank, takes the highest CPU whose SMT siblings are
+all allowed and unused, and those siblings stay idle. Without such a core
+it takes the highest free CPU. Every other thread runs on what is left,
+else on the hard-rt CPUs' siblings, else on the whole allowed set. Each of
+these fallbacks degrades the step. The report names each RT CPU's NUMA
+node.
+
+## The denormal mode
+
+Replicas of one arch produce equal content only when every thread that
+computes it treats subnormal floats the same way. `mfdk_rt::fpenv` sets
+one mode per thread, chosen at compile time:
+
+| arch | register | bits |
+|---|---|---|
+| x86_64 | MXCSR | FTZ (15), DAZ (6) |
+| aarch64 | FPCR | FZ (24) |
+
+On both arches subnormal inputs read as zero and subnormal results flush
+to zero. Tokio worker threads keep the default mode.
+
+The hard-rt and pull hosts read the mode back before and after
+`process`. A replicated tick computed without it, or after `process`
+changed it, is withheld with reason `Fpenv`; a singleton commits.
+
+## RT gates
+
+- No allocation: `mfdk_rt::gate::Counting` as a test binary's global
+  allocator counts the allocations and frees a thread makes inside
+  `gate::rt`. The no-allocation tests drive the RT halves of the rings,
+  the params feed and the writer token, and a function's `process`.
+- RealtimeSanitizer: built on nightly with
+  `RUSTFLAGS="-Zsanitizer=realtime --cfg mfdk_rtsan"` and `--target`,
+  `gate::rt` is a nonblocking function, and a blocking call inside it
+  aborts with the call named. CI runs the no-allocation tests so on both
+  arches.
+- Deny lists: clippy configurations whose entries carry a lint id.
+
+| id | what fails | where |
+|---|---|---|
+| MFDK-LNT-001 | a clock, randomness, environment, file or network I/O, a thread, a hash container, a std transcendental, run-time CPU-feature detection, an x86 approximate reciprocal or reciprocal square root | `crates/mfdk-lint/compute/clippy.toml`, for a compute crate |
+| MFDK-LNT-002 | a lock, a wait, a sleep, a yield, a lazy initialisation, a flow open or a format call | `crates/mfdk-rt/clippy.toml` |
+| MFDK-LNT-003 | a `libm` without `force-soft-floats`, a `num-traits` with `std`, in the release binary's graph | `mfdk_lint::float_math` over `cargo tree -e normal,no-proc-macro --prefix none --format '{p}\|{f}'` |
+| MFDK-LNT-004 | `cfg!`, `#[cfg]`, `#[cfg_attr]`, `cfg_if!` or `cfg_select!` in or on a `describe` of `impl Component`, or a `cfg` on a module around it | `mfdk_lint::describe` over a source file |
+
+Code in `mfdk-rt` that runs off RT, at start or on the opener thread,
+allows the LNT-002 lints with the reason. clippy only warns about an
+entry whose path does not resolve, so each list has a probe that uses
+every entry once, and `.github/scripts/lint_probes.py` fails CI unless
+clippy flags each there. An entry that exists on one arch only is checked
+on that arch.

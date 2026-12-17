@@ -22,4 +22,4 @@ loom = "0.7"
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(mfdk_rtsan)", "cfg(mfdk_lint_probe)"] }

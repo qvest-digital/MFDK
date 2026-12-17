@@ -10,4 +10,5 @@ publish = false
 mfdk = { path = "../../crates/mfdk" }
 
 [dev-dependencies]
+mfdk-rt = { path = "../../crates/mfdk-rt" }
 mfdk-time = { path = "../../crates/mfdk-time", features = ["harness"] }

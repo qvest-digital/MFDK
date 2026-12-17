@@ -200,7 +200,7 @@ The engine's environment:
 | `MFDK_PEERS`, `MFDK_MARKER` | the peer Service and the bootstrap marker ConfigMap |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
-| `MFDK_CPU_REQUEST`, `MFDK_MEMORY_LIMIT` | the container's resources |
+| `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
 
 At n and 2w the engines require one node each by hostname anti-affinity

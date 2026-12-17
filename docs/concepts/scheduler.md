@@ -174,7 +174,8 @@ fence too.
 A hard-rt tick thread runs SCHED_FIFO in the band 41 to 49,
 rate-monotonic: the domain of rank r, 0 for the shortest period, at
 `49 - 2r`, never below 41. Where the kernel refuses SCHED_FIFO the
-thread stays SCHED_OTHER and the errno is reported.
+thread stays SCHED_OTHER and the errno is reported; `setup::thread` then
+names the cause and lowers its nice value to -20 ([RT set-up](rt-setup.md)).
 
 ## Signal state
 

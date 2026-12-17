@@ -7,17 +7,39 @@
 //! - [`ring`]: the wait-free rings between control and RT threads.
 //! - [`host`]: the signal state a step runs on, and the tick threads'
 //!   scheduling class.
+//! - [`setup`]: the process and thread steps for RT, each degrading
+//!   and reporting.
+//! - [`fpenv`]: the denormal mode of the threads that compute content.
+//! - [`preflight`]: the CPU baseline check before the engine starts.
+//! - [`gate`]: the no-allocation gate of RT code.
 //!
 //! `docs/concepts/scheduler.md` describes the threads and rings.
 
+#![cfg_attr(mfdk_rtsan, feature(sanitize))]
+// Unit tests run off RT; clippy.toml is for the library.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types
+    )
+)]
+
 pub mod clock;
+pub mod fpenv;
+pub mod gate;
 pub mod hard;
 pub mod host;
 pub mod lane;
+#[cfg(mfdk_lint_probe)]
+pub mod lint_probe;
 pub mod opener;
 pub mod params;
+pub mod preflight;
 pub mod pull;
 pub mod ring;
 pub mod schedule;
+pub mod setup;
 mod sync;
 pub mod token;
