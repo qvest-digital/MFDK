@@ -513,7 +513,8 @@ fn replicas_refuse_one_flow_alike_and_read_it_absent() {
         (&domains[2], other, Some(0x77)),
     ] {
         let mut w = domain.grain_writer(&def).unwrap();
-        for i in first..first + 10 {
+        // The ring's readable history is nine grains: ticks 0 to 8.
+        for i in first..first + 9 {
             let mut g = w.open(i).unwrap();
             g.payload().fill(byte.unwrap_or(i as u8));
             g.commit().unwrap();
