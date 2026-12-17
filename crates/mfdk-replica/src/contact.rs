@@ -850,6 +850,15 @@ impl Contact {
             })
     }
 
+    /// Whether another voter committed `tick` through on this voter's
+    /// silence.
+    pub fn named_at(&self, tick: &Tick) -> bool {
+        self.peers
+            .iter()
+            .filter_map(|p| status_of(p.last.as_ref()?, tick))
+            .any(|run| run.kind == Kind::Committed && run.silence.contains(&self.me))
+    }
+
     /// The lowest tick index of `output` another voter committed through
     /// on this voter's silence, as far as its reports still show.
     pub fn named(&self, output: u16) -> Option<u64> {
@@ -1041,7 +1050,7 @@ fn status_of<'a>(report: &'a Report, tick: &Tick) -> Option<&'a Run> {
 
 /// FNV-1a over the bytes of `value`, continuing from `digest`; never 0
 /// once anything is mixed in.
-fn mix(digest: u64, value: u64) -> u64 {
+pub(crate) fn mix(digest: u64, value: u64) -> u64 {
     let mut h = if digest == 0 {
         0xcbf2_9ce4_8422_2325
     } else {

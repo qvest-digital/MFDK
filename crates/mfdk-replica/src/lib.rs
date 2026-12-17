@@ -25,6 +25,7 @@ pub mod state;
 pub mod store;
 pub mod timeline;
 pub mod wire;
+pub mod withhold;
 
 pub use error::Error;
 

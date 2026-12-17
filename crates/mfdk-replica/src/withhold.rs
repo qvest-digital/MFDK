@@ -1,0 +1,327 @@
+//! Per output and tick: commit or withhold.
+//!
+//! A tick commits no earlier than `due + K`, once it passed the fence and
+//! nothing degraded it. A degraded tick is held: it commits through once
+//! every other engine voter gave evidence ([`Contact::evidence`]), and is
+//! withheld when another committed other content, or at the end of the
+//! hold, `due + K + D + w`. A tick not fenced by its commit bound
+//! `due + K + D` is withheld. Every withheld tick withdraws the replica on
+//! every output; withdrawn, it commits only through on evidence until the
+//! caller resumes it at a unit boundary.
+//!
+//! ```text
+//! fenced --(passed, not degraded)--> committed
+//! fenced --(passed, degraded)------> held --(evidence)--> committed through
+//!                                         --(other digest committed,
+//!                                            committed on its silence,
+//!                                            end of the hold)--> withheld
+//! fenced --(commit bound)----------> withheld
+//! ```
+
+use crate::contact::{Contact, Evidence, Tick};
+use crate::report::{Ids, Kind};
+
+/// What the caller knows of a tick it computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Computed {
+    pub tick: Tick,
+    /// The compute allowance K, in ns.
+    pub k: u64,
+    /// A digest of the inputs whose read failed and the entries applied
+    /// without their build; 0 when none.
+    pub digest: u64,
+    /// False for a `Suspect` result or an output missing its writer,
+    /// pipeline, encoder or model: such a tick never commits through,
+    /// since equal digests of nothing prove nothing.
+    pub may_commit_through: bool,
+    /// This replica's rank for the tick; 0 ranks first.
+    pub rank: u8,
+}
+
+/// What became of a tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Committed,
+    /// Committed through on evidence, counting these voters' silence.
+    Through(Ids),
+    Withheld,
+}
+
+/// Decides `c` at `now`, or `None` while it waits. A decided tick's status
+/// goes to the reports, and the entries held in time up to its start,
+/// applied by then, leave the contact core.
+pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
+    let t = &c.tick;
+    let timing = contact.timing(t.start);
+    let bound = t.due + c.k + timing.d;
+    let hold_end = bound + timing.w;
+    if now < t.due + c.k {
+        return None;
+    }
+    let digest = match (c.digest, contact.unresolved_digest(t.start, now)) {
+        (d, 0) => d,
+        (0, u) => u,
+        (d, u) => crate::contact::mix(d, u),
+    };
+    // Another voter committed a tick through on this voter's silence:
+    // committing since before it, this voter withdraws, and it withholds
+    // that tick itself.
+    if contact.named(t.output).is_some_and(|k| k <= t.index) && contact.withdrawn().is_none() {
+        contact.withdraw(t.start);
+    }
+    let decision = if contact.named_at(t) {
+        Decision::Withheld
+    } else if !contact.passed(t.start, t.end, t.due, now) {
+        if now < bound {
+            return None;
+        }
+        Decision::Withheld
+    } else if digest == 0 && c.may_commit_through && contact.withdrawn().is_none_or(|w| w > t.start)
+    {
+        Decision::Committed
+    } else {
+        let evidence = if c.may_commit_through {
+            contact.evidence(t, digest, c.rank, now)
+        } else {
+            Evidence::Wait
+        };
+        match evidence {
+            Evidence::Through(silence) => Decision::Through(silence),
+            Evidence::Withhold => Decision::Withheld,
+            Evidence::Wait if now >= hold_end => Decision::Withheld,
+            Evidence::Wait => {
+                contact.set_status(t.output, t.index, Kind::Held, digest, c.rank, Ids::new());
+                return None;
+            }
+        }
+    };
+    let (kind, silence) = match &decision {
+        Decision::Committed => (Kind::Committed, Ids::new()),
+        Decision::Through(s) => (Kind::Committed, s.clone()),
+        Decision::Withheld => {
+            contact.withdraw(t.start);
+            (Kind::Withheld, Ids::new())
+        }
+    };
+    contact.set_status(t.output, t.index, kind, digest, c.rank, silence);
+    contact.forget_through(t.start);
+    Some(decision)
+}
+
+#[cfg(test)]
+mod tests {
+    use heapless::Vec as Fixed;
+
+    use super::*;
+    use crate::NodeId;
+    use crate::contact::{PERIOD, Timing};
+    use crate::report::{Config, Role};
+
+    const MS: u64 = 1_000_000;
+    const T: Timing = Timing {
+        w: 8 * MS,
+        g: 6 * MS,
+        d: 10 * MS,
+        cap: 80 * MS,
+    };
+    // Tick 0 of a 50p output with M = 10 ms: ends at 20 ms, due at 30 ms,
+    // bound at 40 ms, hold end at 48 ms.
+    const TICK: Tick = Tick {
+        output: 0,
+        index: 0,
+        start: 0,
+        end: 20 * MS,
+        due: 30 * MS,
+    };
+    const BOUND: u64 = 40 * MS;
+    const HOLD_END: u64 = 48 * MS;
+
+    fn mesh() -> std::vec::Vec<Contact> {
+        let mut config = Config::default();
+        config
+            .sets
+            .push(Fixed::from_slice(&[1, 2, 3]).unwrap())
+            .unwrap();
+        (1..=3)
+            .map(|me| {
+                let mut c = Contact::new(me, Role::Engine, T);
+                c.set_config(config.clone(), &[]);
+                c
+            })
+            .collect()
+    }
+
+    fn round(cs: &mut [Contact], now: u64, cut: &[(NodeId, NodeId)]) {
+        let mut sent = std::vec::Vec::new();
+        for (i, c) in cs.iter_mut().enumerate() {
+            c.period(now, |to, r| sent.push((i as NodeId + 1, to, r.clone())));
+        }
+        for (from, to, r) in sent {
+            if !cut.contains(&(from, to)) {
+                cs[to as usize - 1].fold(&r, now, now);
+            }
+        }
+    }
+
+    fn computed(digest: u64) -> Computed {
+        Computed {
+            tick: TICK,
+            k: 0,
+            digest,
+            may_commit_through: true,
+            rank: 1,
+        }
+    }
+
+    fn in_contact() -> std::vec::Vec<Contact> {
+        let mut cs = mesh();
+        for now in (0..TICK.due).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        cs
+    }
+
+    #[test]
+    fn a_clean_fenced_tick_commits_no_earlier_than_due_plus_k() {
+        let mut cs = in_contact();
+        let c = Computed {
+            k: 20 * MS,
+            ..computed(0)
+        };
+        assert_eq!(step(&mut cs[0], &c, TICK.due), None);
+        let at = TICK.due + 20 * MS;
+        for now in (TICK.due..=at).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        assert_eq!(step(&mut cs[0], &c, at - 1), None);
+        assert_eq!(step(&mut cs[0], &c, at), Some(Decision::Committed));
+    }
+
+    // Every replica missed the same input: equal digests commit through,
+    // so the output continues.
+    #[test]
+    fn ticks_degraded_alike_commit_through() {
+        let mut cs = in_contact();
+        let mut now = TICK.due;
+        for c in cs.iter_mut() {
+            assert_eq!(step(c, &computed(7), now), None, "held first");
+        }
+        round(&mut cs, now, &[]);
+        now += PERIOD;
+        let through = Some(Decision::Through(Ids::new()));
+        for c in cs.iter_mut() {
+            assert_eq!(step(c, &computed(7), now), through);
+        }
+    }
+
+    // One replica degraded alone withholds while the others commit, so
+    // the tick has one content.
+    #[test]
+    fn a_tick_degraded_alone_withholds_where_the_others_committed() {
+        let mut cs = in_contact();
+        assert_eq!(step(&mut cs[0], &computed(7), TICK.due), None);
+        for c in &mut cs[1..] {
+            assert_eq!(step(c, &computed(0), TICK.due), Some(Decision::Committed));
+        }
+        round(&mut cs, TICK.due + PERIOD, &[]);
+        let decided = step(&mut cs[0], &computed(7), TICK.due + PERIOD);
+        assert_eq!(decided, Some(Decision::Withheld));
+        assert_eq!(cs[0].withdrawn(), Some(TICK.start));
+    }
+
+    #[test]
+    fn a_held_tick_without_evidence_is_withheld_at_the_end_of_the_hold() {
+        let mut cs = in_contact();
+        step(&mut cs[1], &computed(9), TICK.due);
+        round(&mut cs, TICK.due, &[]);
+        assert_eq!(step(&mut cs[0], &computed(7), HOLD_END - 1), None);
+        let decided = step(&mut cs[0], &computed(7), HOLD_END);
+        assert_eq!(decided, Some(Decision::Withheld));
+    }
+
+    #[test]
+    fn a_suspect_tick_never_commits_through() {
+        let mut cs = in_contact();
+        for c in &mut cs[1..] {
+            step(c, &computed(7), TICK.due);
+        }
+        round(&mut cs, TICK.due, &[]);
+        let suspect = Computed {
+            may_commit_through: false,
+            ..computed(7)
+        };
+        assert_eq!(step(&mut cs[0], &suspect, HOLD_END - 1), None);
+        assert_eq!(
+            step(&mut cs[0], &suspect, HOLD_END),
+            Some(Decision::Withheld)
+        );
+    }
+
+    #[test]
+    fn a_tick_not_fenced_by_its_commit_bound_is_withheld_and_withdraws() {
+        let mut cs = mesh();
+        let cut = [(2, 1), (3, 1)];
+        for now in (0..TICK.due).step_by(PERIOD as usize) {
+            round(&mut cs, now, &cut);
+        }
+        assert_eq!(step(&mut cs[0], &computed(0), BOUND - 1), None);
+        assert_eq!(
+            step(&mut cs[0], &computed(0), BOUND),
+            Some(Decision::Withheld)
+        );
+        assert_eq!(cs[0].withdrawn(), Some(0));
+    }
+
+    // Withdrawn, a clean tick waits for the others' statuses, and commits
+    // as a commit through; resumed, it commits at once again.
+    #[test]
+    fn a_withdrawn_replica_commits_only_through_until_resumed() {
+        let mut cs = in_contact();
+        cs[0].withdraw(0);
+        assert_eq!(step(&mut cs[0], &computed(0), TICK.due), None);
+        for c in &mut cs[1..] {
+            step(c, &computed(0), TICK.due);
+        }
+        round(&mut cs, TICK.due + PERIOD, &[]);
+        let through = Some(Decision::Through(Ids::new()));
+        assert_eq!(step(&mut cs[0], &computed(0), TICK.due + PERIOD), through);
+        cs[0].resume();
+        let next = Computed {
+            tick: Tick {
+                index: 1,
+                start: 20 * MS,
+                end: 40 * MS,
+                due: 50 * MS,
+                ..TICK
+            },
+            ..computed(0)
+        };
+        for now in (TICK.due + 2 * PERIOD..=50 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        assert_eq!(step(&mut cs[0], &next, 50 * MS), Some(Decision::Committed));
+    }
+
+    // 2 and 3 committed tick 0 through on 1's silence while 1, cut off
+    // from them, committed it too. Hearing of it, 1 withdraws.
+    #[test]
+    fn a_commit_through_on_this_replicas_silence_withdraws_it() {
+        let mut cs = in_contact();
+        let mut silent = Ids::new();
+        silent.push(1).unwrap();
+        for c in &mut cs[1..] {
+            c.set_status(0, 0, Kind::Committed, 7, 0, silent.clone());
+        }
+        round(&mut cs, TICK.due, &[]);
+        let next = Computed {
+            tick: Tick { index: 1, ..TICK },
+            ..computed(0)
+        };
+        assert_eq!(
+            step(&mut cs[0], &computed(0), TICK.due),
+            Some(Decision::Withheld)
+        );
+        assert_eq!(cs[0].withdrawn(), Some(0));
+        assert_ne!(step(&mut cs[0], &next, TICK.due), Some(Decision::Committed));
+    }
+}
