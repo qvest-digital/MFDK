@@ -488,7 +488,9 @@ impl Type {
     /// A JSON Schema of the type's values, closed: a struct admits only its
     /// fields. It uses only keywords JSON Schema draft-07 and 2020-12 share,
     /// and describes the values in the form the canonical encoding reads
-    /// and writes.
+    /// and writes, with one exception: `integer` admits a number with a
+    /// zero fractional part, such as `1.0` or `1e2`, which the codec
+    /// refuses. No keyword both drafts share excludes it.
     pub fn json_schema(&self) -> Result<Value, VocabError> {
         self.validate()?;
         Ok(self.render_schema())

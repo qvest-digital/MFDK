@@ -27,6 +27,10 @@ Commands, state and parameters are built from these types and no others.
 Each type has a vocabulary form, which the descriptor carries, and a JSON
 Schema. The schemas use only keywords JSON Schema draft-07 and 2020-12
 share, and every struct schema is closed (`additionalProperties: false`).
+A schema accepts what the codec accepts, with one exception: JSON
+Schema's `integer` admits a number with a zero fractional part, such as
+`1.0` or `1e2`, which the codec refuses as not an integer. No keyword
+both drafts share excludes it.
 
 | type | vocabulary form | value |
 |---|---|---|

@@ -1,6 +1,7 @@
 //! One golden file per vocabulary type, holding both renderings, and a
 //! check that each JSON Schema accepts and refuses what the codec accepts
-//! and refuses.
+//! and refuses, but for integral floats such as `1.0`, which the schema
+//! admits and the codec refuses.
 //!
 //! `MFDK_BLESS=1 cargo test` rewrites the golden files.
 
@@ -241,7 +242,7 @@ fn validators(schema: &Value) -> [jsonschema::Validator; 2] {
 }
 
 #[test]
-fn schemas_accept_and_refuse_what_the_codec_does() {
+fn schemas_accept_and_refuse_what_the_codec_does_but_integral_floats() {
     for case in cases() {
         let schema = case.ty.json_schema().unwrap();
         for validator in validators(&schema) {
@@ -261,6 +262,26 @@ fn schemas_accept_and_refuse_what_the_codec_does() {
                 );
                 assert!(!validator.is_valid(value), "{}: {value}", case.name);
             }
+        }
+    }
+}
+
+/// JSON Schema's `integer` matches any number with a zero fractional
+/// part, and no keyword draft-07 and 2020-12 share tells `1.0` from `1`.
+#[test]
+fn integer_schemas_admit_integral_floats_that_the_codec_refuses() {
+    for ty in [Type::int(IntKind::U8), Type::Idx, Type::Rational] {
+        let schema = ty.json_schema().unwrap();
+        for float in [json!(1.0), json!(1e2)] {
+            let value = match ty {
+                Type::Rational => json!({"numerator": float, "denominator": 1}),
+                _ => float,
+            };
+            for validator in validators(&schema) {
+                assert!(validator.is_valid(&value), "{value}");
+            }
+            let e = codec::encode(&ty, &value).unwrap_err();
+            assert_eq!(e.kind, codec::ErrorKind::Expected("integer"), "{value}");
         }
     }
 }
