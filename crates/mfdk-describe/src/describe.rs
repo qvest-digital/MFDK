@@ -1467,6 +1467,13 @@ impl Geometry {
 /// The size libmxl fixes data and event grains at.
 pub const DATA_GRAIN_BYTES: u32 = 4096;
 
+/// The bytes of an event envelope's header: a 4-byte magic, a version
+/// byte, a reserved byte and a 16-bit event count.
+pub const ENVELOPE_HEADER_BYTES: u32 = 8;
+
+/// The bytes in front of each event of an envelope: its 16-bit length.
+pub const EVENT_HEADER_BYTES: u32 = 2;
+
 /// An output as declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputDecl {
@@ -1583,13 +1590,18 @@ impl OutputDecl {
         if self.verify.is_some() && !verified {
             return refuse("verify is an L3 video output's");
         }
+        let max_bytes = self.max_bytes.unwrap_or(DATA_GRAIN_BYTES);
         match (self.kind == Event::NAME, self.capacity) {
             (true, None) => return refuse("an event output needs a capacity"),
             (true, Some((0, _) | (_, 0))) => return refuse("a capacity of zero"),
             (true, Some((events, bytes)))
-                if u64::from(events) * u64::from(bytes) > u64::from(DATA_GRAIN_BYTES) =>
+                if u64::from(ENVELOPE_HEADER_BYTES)
+                    + u64::from(events) * (u64::from(EVENT_HEADER_BYTES) + u64::from(bytes))
+                    > u64::from(max_bytes) =>
             {
-                return refuse("capacity x maxEventBytes exceeds a 4096-byte grain");
+                return refuse(
+                    "the envelope, 8 + capacity x (2 + maxEventBytes) bytes, exceeds maxBytes",
+                );
             }
             (false, Some(_)) => return refuse("a capacity is an event output's"),
             _ => {}
@@ -1622,11 +1634,10 @@ impl OutputDecl {
             .into();
         }
         if data {
-            let max = self.max_bytes.unwrap_or(DATA_GRAIN_BYTES);
-            if max == 0 || max > DATA_GRAIN_BYTES {
+            if max_bytes == 0 || max_bytes > DATA_GRAIN_BYTES {
                 return refuse("max_bytes is 1 to 4096");
             }
-            output["maxBytes"] = max.into();
+            output["maxBytes"] = max_bytes.into();
         }
         if !self.anc.is_empty() {
             let packets: Vec<_> = self
@@ -2834,13 +2845,20 @@ mod tests {
             (entry["capacity"].clone(), entry["maxEventBytes"].clone()),
             (json!(8), json!(64))
         );
-        tally.capacity(64, 64);
+        // 8 + 64 x (2 + 61) = 4040 fits a grain, 8 + 64 x (2 + 62) = 4104
+        // does not: the headers count.
+        tally.capacity(64, 61);
         tally.render("/o", &p, &inputs).unwrap();
         let e = tally
-            .capacity(64, 65)
+            .capacity(64, 62)
             .render("/o", &p, &inputs)
             .unwrap_err();
-        assert!(e.reason.contains("4096-byte grain"), "{e}");
+        assert!(e.reason.contains("exceeds maxBytes"), "{e}");
+        // 8 + 2 x (2 + 10) = 32 is the most a 32-byte grain holds.
+        tally.capacity(2, 10).max_bytes(32);
+        tally.render("/o", &p, &inputs).unwrap();
+        assert!(tally.capacity(2, 11).render("/o", &p, &inputs).is_err());
+        tally.max_bytes(DATA_GRAIN_BYTES);
         for capacity in [(0, 64), (8, 0)] {
             tally.capacity(capacity.0, capacity.1);
             assert!(tally.render("/o", &p, &inputs).is_err(), "{capacity:?}");

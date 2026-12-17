@@ -1,0 +1,171 @@
+# MXL I/O
+
+`mfdk-mxl` reads and writes a function's MXL flows by index. It loads
+libmxl through `mxl-sys` and never blocks in a libmxl call.
+
+## Reading by index
+
+A tick reads every input at the index its range gives, never the latest
+grain:
+
+- a discrete input, video or data, one grain per tick at the tick's index;
+- a continuous input, audio, the samples of its rate within the tick's
+  time, `range_of(domain rate -> input rate, tick)`;
+- both shifted back by the input's content offset, in input indices.
+
+A discrete input therefore runs at the domain's rate, libmxl's field rate
+for interlaced video. A reader opened on a flow of another rate or format
+is `Absent(Mismatch)`, naming the field.
+
+A read polls the flow's head, a copy of its shared runtime header, and
+calls libmxl for the payload only once the head has reached the index. A
+libmxl read that answers TOO_EARLY runs a validity probe that allocates
+and calls `stat()`; after a positive poll that answer means the head moved
+backwards, and the read fails at once, without a retry. libmxl moves the
+head on every commit, a partial one too, so a grain whose slices are not
+yet complete is read again until the tick is due.
+
+```mermaid
+stateDiagram-v2
+    state failed <<choice>>
+    [*] --> Polling
+    [*] --> failed: a sample range libmxl cannot place (BadRange)
+    Polling --> Polling: head below the index, tick not due
+    Polling --> Reading: head at or past the index
+    Reading --> Polling: too few valid slices, tick not due
+    Reading --> Ready: OK, own index, not INVALID, size fits, enough slices
+    Polling --> failed: head below the index at the due time (Late)
+    Reading --> failed: too few valid slices at the due time (Partial)
+    Reading --> failed: TOO_EARLY, TOO_LATE, FLOW_INVALID, another index, INVALID, size does not fit
+    failed --> Filled: the input declares a fill
+    failed --> Missing: the input declares fill none
+    Ready --> [*]
+    Filled --> [*]
+    Missing --> [*]
+```
+
+`Ready` hands the step the grain or samples in place. `Filled` degrades
+the tick and stands for the input's declared fill; `Missing` degrades it
+with no fill. The failure reason is telemetry, not the step's.
+
+A flow's files and the slot header a read takes `grainSize` from are
+written by another process. A reader takes each slot's size from the
+flow when it opens: 4096 bytes for data, and for video the line length of
+every plane, `sliceSizes`, times the lines of a frame, or of a field when
+interlaced. It checks the files libmxl maps, or the input is
+`Absent(Mismatch)`:
+
+- a discrete flow has a grain slot. libmxl gives it one per grain of the
+  domain's history, 200 ms by default, so a flow below 5 grains a second
+  has none, and takes an index's slot modulo their count;
+- every slot's file holds the slot's size after libmxl's header;
+- an audio flow's file is every channel's ring of 32-bit samples, at most
+  `u32::MAX` samples in all. libmxl multiplies the channel count by the
+  ring's length in 32 bits and takes the sample size of a flow it opens
+  as the file's length over that product.
+
+A grain whose `grainSize` does not fit is `Malformed` and its payload is
+not read.
+
+libmxl places `count` samples ending at index `end` in a ring of `L`
+samples at offset `(end + L - count) % L`, computed in `u64`, checks no
+count of zero, and defines `u64::MAX` as no index (`MXL_UNDEFINED_INDEX`).
+A sample range is refused as `BadRange` before libmxl is called when it is
+empty or reversed, or when it ends above `u64::MAX - L`, where that sum
+wraps. libmxl refuses a reversed range, whose wrapped count exceeds the ring;
+an empty range, or one ending above that bound, it answers with a fragment
+of a wrapped length, past the ring.
+
+```
+0                               u64::MAX - L              u64::MAX
+|------------ end allowed ------------|-------- BadRange --------|
+```
+
+| read | video | data | audio |
+|---|---|---|---|
+| ready when | every slice valid | at least one slice valid | the range is under the head |
+| malformed when | `grainSize` is not the slot's size | `grainSize` exceeds the slot | |
+| view | the slot's size | `grainSize`, capped by the valid slices of a partial grain | two fragments per channel |
+
+A view borrows the reader, but its bytes are its index's only until a
+writer opens the slot for a later index, `grainCount` grains on, or
+writes the same ring positions, a ring on, so a view is read within its
+tick.
+
+## Writing a member flow
+
+A replica writes only its own member flow of each output. Its id is
+
+```
+uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <slot>)
+```
+
+with the output flow id hashed as the booking spells it, as the library
+chart hashes it for the output's redundancy set. A booking may list the
+member flow ids of an output; the runtime recomputes each one at start and
+exits 78 on a list shorter than the engines or an id that is not its
+slot's. Extras serve a larger mode and are unused.
+
+| step | depth 1 | depth > 1 |
+|---|---|---|
+| step writes | the open grain, in place | a staging buffer per tick in flight |
+| commit | the open grain | the buffer copied into the grain, in index order |
+
+A data grain is zeroed before the step writes it, since libmxl resets only
+the header of a reused slot, and commits its declared length as its
+`grainSize`. A video grain is the flow's grain size, whatever `grainSize`
+the slot's last writer left in its header. An index at or below the last
+one committed is refused as an overlap, a sample range libmxl cannot place
+as `BadRange`. A writer checks the flow's files at open as a reader does,
+and a flow that fails is a `Layout` error, exit 78. A tick the replica
+cannot prove is written at its index, never left absent:
+
+- a video or data grain flagged INVALID with no valid slice;
+- an audio block of zeros, the bytes libmxl's own gap fill writes.
+
+libmxl treats an INVALID commit with no valid slice as partial and does
+not move its own guard, so the writer's last index is the guard against
+rewriting it.
+
+## Flows of the process
+
+| when | what |
+|---|---|
+| start | stale flows are collected: every flow no process writes that the pod's uid may open |
+| create | the flow is created; one that exists after collection has a live writer in another process, so it is refused, exit 70, or with another definition an error naming the differing fields, exit 78 |
+| a second writer for one flow id in the process, through any `Domain` on the directory | refused, exit 70 |
+| exit | releasing the last writer of a flow deletes it |
+
+libmxl opens each flow's data file with `O_NOATIME` to test whether a
+process holds it. That open fails on another uid's file without
+`CAP_FOWNER`, and libmxl counts such a flow as held, so collection never
+touches other uids' flows and needs no capability. A process holding
+`CAP_FOWNER`, such as root, collects every uid's stale flows. The
+integration test of this starts its children under two unprivileged uids,
+so it runs as root, as the CI container does.
+
+A flow definition is the NMOS IS-04 flow document libmxl creates the flow
+from: id, label, group hint, format, media type, rate, and the resolved
+geometry. Video carries width, height, interlace mode, colorspace,
+transfer characteristic and its components; audio is 32-bit float with a
+channel count.
+
+## Event envelope
+
+A replicated event output writes one data grain per tick, empty when the
+tick has no events, so the merge compares and selects it like any data
+grain. Little-endian:
+
+```
+0      4       5        6       8
++------+-------+--------+-------+--------+---------+--------+-----
+| MFEV | ver 1 | 0      | count | len 0  | event 0 | len 1  | ...  zeros
++------+-------+--------+-------+--------+---------+--------+-----
+  magic          reserved  u16     u16      len 0 bytes
+```
+
+The header is 8 bytes and each event adds 2, so an output of `capacity`
+events of at most `maxEventBytes` needs `8 + capacity x (2 +
+maxEventBytes)` bytes; the descriptor refuses one where that exceeds its
+`maxBytes`. The SDK reader checks the magic, the version and every length
+before it yields an event, and allocates nothing.

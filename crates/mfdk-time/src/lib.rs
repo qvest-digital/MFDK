@@ -57,6 +57,20 @@ impl Rate {
         }
     }
 
+    pub const fn numerator(self) -> i64 {
+        self.numerator
+    }
+
+    pub const fn denominator(self) -> i64 {
+        self.denominator
+    }
+
+    /// Whether the two fractions are the same rate, such as 50/1 and 100/2.
+    pub fn same_as(self, other: Rate) -> bool {
+        i128::from(self.numerator) * i128::from(other.denominator)
+            == i128::from(other.numerator) * i128::from(self.denominator)
+    }
+
     fn to_mxl(self) -> mxlRational {
         mxlRational {
             numerator: self.numerator,
@@ -169,6 +183,14 @@ mod tests {
         for operation in ["time_of", "index_at", "first_index_from", "range_of"] {
             assert!(rows.get(operation) >= Some(&30), "{rows:?}");
         }
+    }
+
+    #[test]
+    fn rates_compare_as_fractions() {
+        let r = |n, d| Rate::new(n, d).unwrap();
+        assert!(r(50, 1).same_as(r(100, 2)));
+        assert!(!r(50, 1).same_as(r(25, 1)));
+        assert!(!r(60000, 1001).same_as(r(60, 1)));
     }
 
     #[test]
