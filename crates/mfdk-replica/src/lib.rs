@@ -4,7 +4,11 @@
 //! at 0.9.26. Each voter keeps its log, vote and snapshot in a
 //! [`store::Store`] in its pod's memory, applies committed entries to a
 //! [`state::State`], and talks to the other voters over the channels of
-//! [`net`] in the messages of [`wire`].
+//! [`net`] in the messages of [`wire`]. Beside the log, each voter sends
+//! the others a [`report::Report`] every period over [`exchange`]; the
+//! [`contact`] core reads them to fence each tick and to judge each entry's
+//! apply deadline, and the [`quorum`] gate stops a leader no quorum
+//! acknowledges.
 
 use std::io::Cursor;
 

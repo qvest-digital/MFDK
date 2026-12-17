@@ -13,3 +13,6 @@ The documentation of the MFDK is indexed here, one entry per document.
   offline copy for the test harness, and the TAI clock check.
 - [Declarations](reference/declarations.md): the derives that declare a
   function's parameters, commands and state, and their attributes.
+- [Contact and the fence](concepts/contact.md): the contact reports
+  between voters, the fence on committing a tick, the apply deadline and
+  the quorum gate.

@@ -260,7 +260,8 @@ impl Drop for Exchange {
     }
 }
 
-/// The configuration `raft` holds newest, if it changed since `seen`.
+/// Hands `contact` the newest configuration in `raft`'s log, when it
+/// changed since `seen`.
 fn newest_config(raft: &Raft, seen: &mut Option<Config>, contact: &mut Contact) {
     let metrics = raft.metrics();
     let m = metrics.borrow();

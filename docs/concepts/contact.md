@@ -1,0 +1,165 @@
+# Contact and the fence
+
+Every voter sends every other member of its configuration a contact
+report each period p = 2 ms. The reports, not the log, decide whether a
+voter may commit a tick and whether it knew an entry in time. The code
+is in `mfdk-replica`: `report` (the codec), `contact` (the core),
+`exchange` (its threads) and `quorum` (the quorum gate).
+`crates/mfdk-sim` runs the core in a deterministic simulation.
+
+## Threads
+
+```mermaid
+flowchart LR
+  subgraph V[voter]
+    O[owner] -- "stored, committed, floor" --> C
+    C["contact thread, every p on CLOCK_TAI"] -- encode --> OUT[outbox per peer]
+    IN[inbox per peer] -- "decode, fold" --> C
+    R[openraft] -- "metrics: configuration, quorum ack" --> C
+    C -- "heartbeats on or off" --> R
+    IO[contact I/O thread] --- OUT
+    IO --- IN
+  end
+  IO -- "TLS, contact listener" --> P[peers]
+```
+
+The contact thread wakes at each multiple of p on the TAI clock. It folds
+the newest report from each peer, builds and encodes one report per
+addressee, and runs the quorum gate. A newer report replaces one not yet
+sent or folded. The thread does not allocate while the core stays within
+its capacities: a configuration that fits a report, 16 timings and 4160
+known entries. Only `forget_through` drops entries held in time.
+`tests/contact.rs` counts every allocation on it. If the contact thread or the contact I/O thread
+ends before the exchange is dropped, the process aborts.
+
+The contact I/O thread runs the reports over TLS with client
+certificates and the same `Hello` as the log's channels, on a listener
+of its own. A write that does not drain within w drops the connection,
+which is dialed again after 100 ms. A peer that refused this voter's
+wire version is not dialed until its backoff passed, on these
+connections and the log's alike.
+
+`Exchange::load` exports the round trip to each peer, how late each
+period started, the periods run and the contact thread's CPU time. The
+histograms count in buckets of 50 us, from the start of the exchange;
+they are not windowed. Reports leave from the contact I/O thread, so the
+hop to it is part of the measured round trip and not of the period
+lateness.
+
+## The report
+
+| field | content |
+|---|---|
+| `from`, `seq`, `sent_at` | the sender, its period on the TAI clock (above its last report's, across a restart too), its TAI send time |
+| `echo` | the addressee's newest report the sender has: its `seq`, when it arrived, and when the sender last held the addressee silent |
+| `silent` | the voters the sender holds silent: none heard for w + D |
+| `committed` | the sender's commit index |
+| `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
+| `listed` | entries the sender stores above the addressee's commit index with an apply point before now + cap + w: at most 64, lowest apply point first |
+| `unlisted_min` | the lowest apply point left out of a full listing |
+| `estimate`, `floor` | the sender's estimate, and the highest stamping floor it has seen |
+| `slack` | slack records since the sender's last period |
+| `own` | role (engine or witness), readiness, and the w its measurements require |
+| `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
+
+Every field has a fixed capacity. A report is at most 8 KiB: a 4-byte
+little-endian length, then postcard.
+
+## The fence
+
+A voter R commits tick i, from T(i) to T(i+1) and due at due(i), only if
+in every set of every configuration it counts, a majority, R included,
+echoed a report R sent at or after T(i+1) - w. An echo from a voter that
+held R silent at or after due(i) - g does not count.
+
+```mermaid
+sequenceDiagram
+  participant R as voter R
+  participant V as voter V
+  R->>V: report seq 41, sent at t
+  V->>R: report echoing seq 41, with when V last held R silent
+  Note over R: V counts for a tick ending at or before t + w,<br/>unless V held R silent at or after due - g
+```
+
+R counts its own newest configuration, and every configuration named in
+a report from a voter R does not hold silent and that is a member of a
+configuration R already counts. A voter outside its own newest
+configuration, and not a learner, sends no reports.
+
+## The apply deadline
+
+An entry with apply point A has its apply deadline at A - (w + 2g) on
+the replica's own TAI clock. Each update first turns every awaited entry
+whose deadline has passed unresolved, and only then takes the new
+knowledge, so a commit learned at the deadline never counts as in time.
+A report counts at its arrival, or at its fold if that is later.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Awaited: learned before its deadline
+  [*] --> Unresolved: learned at or after its deadline
+  Awaited --> InTime: commit known before the deadline
+  Awaited --> Unresolved: deadline passed
+```
+
+A commit learned from a report counts for the entries that report lists
+while its commit index covers them, so a follower the leader never
+reaches learns commits from the other followers. A report lists only
+what the sender's log holds: entries the log drops for a new leader's
+are no longer listed. Committing an entry, with an apply point or
+without, drops every other entry known at its index.
+`unresolved_through(t)` says whether ticks up to t hold an unresolved
+entry, or reach the `unlisted_min` of a voter not held silent.
+
+A change of w or g in the log applies from its apply point, once the
+voter stores it and holds it in time. Each entry is judged under the
+timing in force at its own apply point and index.
+
+## Measured w
+
+The w a voter's measurements require is
+
+```
+2p + p99.99 round trip to its engine peers + p99.99 period lateness + 2 ms
+```
+
+once each has 10 000 samples. A witness's round trips never count, and
+a witness requires none.
+
+## The quorum gate
+
+openraft 0.9.26 keeps a leader no quorum acknowledges, and a leader
+whose heartbeats still arrive keeps its followers from electing. The
+contact thread runs a gate on its voter's metrics each period:
+
+```mermaid
+stateDiagram-v2
+  Open --> Shut: no quorum ack for longer than the election timeout, heartbeats off
+  Shut --> Reopening: majority contact, heartbeats on
+  Reopening --> Shut: contact lost, heartbeats off
+  Reopening --> Open: quorum ack within the election timeout
+  Shut --> Open: leads a new term, heartbeats on
+  Reopening --> Open: leads a new term
+```
+
+The timeout is the minimum election timeout. A leader no quorum has
+acknowledged in its term yet is timed from when the gate first saw it
+lead. Majority contact means a majority of every set of the voter's
+configuration heard directly within w. `Exchange::may_lead` is true only
+while the gate is open. While a hand-over by silence runs, the gate
+leaves the heartbeats alone.
+
+With heartbeats off, the others elect within the leader lease, which is
+the maximum election timeout, plus one election timeout; a test in
+`tests/library_checks.rs` holds a leader whose answers are lost to that
+bound.
+
+## The simulation
+
+`crates/mfdk-sim` runs the real contact core of each voter on one seeded
+clock and network, so every schedule replays exactly. Voter 0 leads the
+log for the whole run, stamping entries at or above a floor that only
+grows; there is no election. The cases cover clock offsets up to 2g,
+stalls of the contact, the log, the commit path or the whole process
+from below w to 2 s, raises of w and g at the floor, and a witness. Each
+asserts that no two voters commit one tick with different content.
