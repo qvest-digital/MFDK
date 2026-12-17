@@ -124,7 +124,7 @@
           "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:a6d7f4c1284dfd9cfd7cebdad82658223cb55efd06450fbfbceb576dc7a6fad7"
+          "const": "sha256:b629223265e1dd1bc9d47ef76bd638e9643039369f5569504d0ccee71f46f19e"
         },
         "devices": {
           "const": [

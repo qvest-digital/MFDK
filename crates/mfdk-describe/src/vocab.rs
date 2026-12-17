@@ -847,9 +847,18 @@ fn field_from_vocabulary(
         Some(other) => return Err(format!("{name}: {other} is not a change class")),
     };
     let view_skip = form.remove("view").is_some();
+    let provisional = form.remove("provisional") == Some(Value::Bool(true));
     let doc = form
         .remove("description")
         .and_then(|d| d.as_str().map(str::to_owned));
+    let rates = match form.get_mut("rational").and_then(Value::as_object_mut) {
+        Some(rational) => match rational.remove("rates") {
+            None => None,
+            Some(Value::Array(values)) => Some(values),
+            Some(_) => return Err(format!("{name}: rates is not a list")),
+        },
+        None => None,
+    };
     Ok(Field {
         name: name.to_owned(),
         ty: from_vocabulary(&Value::Object(form), types).map_err(|e| format!("{name}: {e}"))?,
@@ -857,6 +866,8 @@ fn field_from_vocabulary(
         change,
         doc,
         view_skip,
+        rates,
+        provisional,
     })
 }
 

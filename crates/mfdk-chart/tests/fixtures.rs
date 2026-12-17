@@ -7,7 +7,7 @@
 //! `MFDK_BLESS=1 cargo test` rewrites them.
 
 use mfdk::{
-    Audio, Backend, Caps, Component, Data, Describe, Device, Domain, Exec, Expr, Geometry,
+    Arch, Audio, Backend, Caps, Component, Data, Describe, Device, Domain, Exec, Expr, Geometry,
     Identity, In, Mode, Nmos, Out, OutFamily, Platform, Profile, Rate, Video,
 };
 use mfdk_chart::{CONTRACT, Options, readiness, render};
@@ -117,7 +117,7 @@ fixture!(detector::Detector, "detector", |d| {
     d.device(
         Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
             kind: "gpu".into(),
-            arch: "gen9".into(),
+            arch: Arch::lit("gen9"),
         }),
     );
     d.platforms(&[Platform::LinuxAmd64], "the accelerator's driver");
@@ -141,25 +141,17 @@ fixture!(pair::Pair, "pair", |d| {
         .geometry(Geometry::follow(SOURCE));
 });
 
-fixture!(frameless::Frameless, "frameless", |d| {
-    d.profile(Profile::singleton());
-    d.domain(TICK).rate(Rate::lit(50, 1)).compute_us(1_000);
-    d.input(SOURCE)
-        .formats(["video/v210"])
-        .caps(Caps::video(["video/v210"]));
-    d.output(Out::<Video>::new("program"))
-        .domain(TICK)
-        .format("video/v210")
-        .geometry(Geometry::follow(SOURCE));
-});
-
 #[test]
 fn a_ring_without_a_size_bound_is_refused() {
-    let d = jcs::to_vec(&descriptor::<Frameless>().unwrap()).unwrap();
-    let e = render(&d, &options("frameless")).expect_err("refused");
+    // describe refuses a follow without a frame cap; a descriptor written
+    // by another tool can still hold one.
+    let mut d = descriptor::<Pair>().unwrap();
+    let caps = &mut d["components"][0]["inputs"][0]["caps"];
+    caps.as_object_mut().unwrap().remove("frame").unwrap();
+    let e = render(&jcs::to_vec(&d).unwrap(), &options("pair")).expect_err("refused");
     assert_eq!(
         e.to_string(),
-        "the output \"program\" follows the input source, whose caps give no frame to size its ring by"
+        "the output \"aux\" follows the input source, whose caps give no frame to size its ring by"
     );
 }
 

@@ -337,6 +337,28 @@ fn the_vocabulary_form_reads_back_into_its_type() {
     let named =
         vocab::from_vocabulary(&json!({"list": {"ref": "Pair", "maxLen": 2}}), types).unwrap();
     assert_eq!(named.json_schema().unwrap()["maxItems"], json!(2));
+    // A field's allowed rates and provisional mark read back too, so a
+    // tool's schema keeps the rates as its enum.
+    let rate = |n: i64| json!({"numerator": n, "denominator": 1});
+    let parameters = Type::Struct {
+        fields: vec![
+            Field::new("channels", Type::int(IntKind::U16))
+                .with_default(json!(2))
+                .with_change(Change::Breaking)
+                .with_provisional(),
+            Field::new("rate", Type::Rational)
+                .with_default(rate(50))
+                .with_change(Change::Breaking)
+                .with_rates(vec![rate(25), rate(50)]),
+        ],
+    };
+    let read =
+        vocab::from_vocabulary(&parameters.vocabulary(Docs::Include).unwrap(), &none).unwrap();
+    assert_eq!(read, parameters);
+    assert_eq!(
+        read.json_schema().unwrap()["properties"]["rate"]["enum"],
+        json!([rate(25), rate(50)])
+    );
     for bad in [
         json!({"u8": {}, "bool": {}}),
         json!({"float": {}}),
