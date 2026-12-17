@@ -10,7 +10,7 @@ pub use mfdk_describe::declare::{
     SourceId, State, Vocabulary,
 };
 pub use mfdk_describe::describe::{
-    Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
+    Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
     Extension, Fill, Geometry, Identity, In, InFamily, Interlace, Margin, MetricKind, Mode, Nmos,
     Out, OutFamily, Platform, Profile, Rate, Scalar, StateClass, TelemetryType, UiBundle, Verify,
     Video,

@@ -17,6 +17,7 @@ pub struct FieldAttrs {
     pub max_len: Option<u32>,
     pub view_skip: bool,
     pub one_of: Option<Vec<LitStr>>,
+    pub provisional: Option<Ident>,
 }
 
 /// Reads a field's attributes, refusing a key outside `allowed`.
@@ -44,6 +45,7 @@ pub fn field_attrs(attrs: &[Attribute], allowed: &[&str]) -> Result<FieldAttrs> 
                 out.view_skip = true;
             }
             "one_of" => out.one_of = Some(strings(meta)?),
+            "provisional" => out.provisional = meta.path.get_ident().cloned(),
             _ => unreachable!("keys are checked against `allowed`"),
         }
         Ok(())

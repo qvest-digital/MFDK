@@ -1,0 +1,5 @@
+error: `provisional` marks the default of a `breaking` parameter
+ --> tests/ui/parameter_provisional.rs:3:39
+  |
+3 |     #[mfdk(change = key, default = 0, provisional)]
+  |                                       ^^^^^^^^^^^

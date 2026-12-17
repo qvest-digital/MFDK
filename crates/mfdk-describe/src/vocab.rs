@@ -193,6 +193,9 @@ pub struct Field {
     /// The only values the field takes, on `Rational` parameters: an
     /// allowed-rate set.
     pub one_of: Option<Vec<Value>>,
+    /// The default is one a template or a tool chose, not yet decided; on
+    /// `breaking` parameters.
+    pub provisional: bool,
 }
 
 /// Whether a rendering carries descriptions.
@@ -240,6 +243,8 @@ pub enum VocabErrorKind {
     /// An allowed set on a type other than `Rational`, empty, with a
     /// repeated value or one outside the type, or without the default.
     OneOf,
+    /// A provisional mark on a field other than a `breaking` parameter.
+    Provisional,
     /// One name given to two different types.
     RefConflict(String),
 }
@@ -258,6 +263,9 @@ impl fmt::Display for VocabError {
             VocabErrorKind::MissingDefault => "state field without a default".to_owned(),
             VocabErrorKind::MissingChange => "parameter without a change class".to_owned(),
             VocabErrorKind::NotAStruct => "parameter set is not a struct".to_owned(),
+            VocabErrorKind::Provisional => {
+                "a provisional mark on a field other than a breaking parameter".to_owned()
+            }
             VocabErrorKind::OneOf => {
                 "one_of on a type other than Rational, empty, repeated or without the default"
                     .to_owned()
@@ -290,6 +298,7 @@ impl Field {
             doc: None,
             view_skip: false,
             one_of: None,
+            provisional: false,
         }
     }
 
@@ -310,6 +319,12 @@ impl Field {
 
     pub fn with_view_skip(mut self) -> Self {
         self.view_skip = true;
+        self
+    }
+
+    /// Marks the default as provisional.
+    pub fn with_provisional(mut self) -> Self {
+        self.provisional = true;
         self
     }
 
@@ -340,6 +355,9 @@ impl Field {
         if let Some(values) = &self.one_of {
             entry.insert("oneOf".to_owned(), values.clone().into());
         }
+        if self.provisional {
+            entry.insert("provisional".to_owned(), true.into());
+        }
         if let (Docs::Include, Some(doc)) = (docs, &self.doc) {
             entry.insert("description".to_owned(), doc.as_str().into());
         }
@@ -358,6 +376,9 @@ impl Field {
         if let Some(default) = &self.default {
             codec::complete(&self.ty, default)
                 .map_err(|e| VocabError::here(VocabErrorKind::Default(e)))?;
+        }
+        if self.provisional && (self.change != Some(Change::Breaking) || self.default.is_none()) {
+            return Err(VocabError::here(VocabErrorKind::Provisional));
         }
         if let Some(values) = &self.one_of {
             let mut seen = std::collections::BTreeSet::new();
@@ -1088,6 +1109,22 @@ mod tests {
         ] {
             let e = bad.vocabulary(Docs::Omit).unwrap_err();
             assert_eq!(e.kind, VocabErrorKind::OneOf, "{e}");
+        }
+    }
+
+    #[test]
+    fn a_provisional_mark_is_a_breaking_defaults() {
+        let field = |change| {
+            Field::new("n", Type::int(IntKind::U8))
+                .with_default(json!(1))
+                .with_change(change)
+                .with_provisional()
+        };
+        let entry = field(Change::Breaking).vocabulary(Docs::Omit).unwrap();
+        assert_eq!(entry["provisional"], true);
+        for change in [Change::Roll, Change::Key] {
+            let e = field(change).vocabulary(Docs::Omit).unwrap_err();
+            assert_eq!(e.kind, VocabErrorKind::Provisional, "{e}");
         }
     }
 }

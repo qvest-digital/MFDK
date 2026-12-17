@@ -93,11 +93,16 @@ fn field(f: &NamedField, default: Option<TokenStream>) -> Result<TokenStream> {
     });
     let doc = f.doc.as_ref().map(|d| quote!(.with_doc(#d)));
     let view = f.attrs.view_skip.then(|| quote!(.with_view_skip()));
+    let provisional = f
+        .attrs
+        .provisional
+        .as_ref()
+        .map(|_| quote!(.with_provisional()));
     let one_of = f.attrs.one_of.as_ref().map(|values| {
         let ty = f.ty;
         quote!(.with_one_of(::std::vec![#(#k::declare::default_value::<#ty, _>(#values)),*]))
     });
-    Ok(quote!(#k::vocab::Field::new(#name, #ty) #default #change #doc #view #one_of))
+    Ok(quote!(#k::vocab::Field::new(#name, #ty) #default #change #doc #view #one_of #provisional))
 }
 
 fn declared_default(f: &NamedField) -> Option<TokenStream> {
@@ -157,7 +162,14 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
     };
     let fields = named_fields(
         &data.fields,
-        &["default", "change", "range", "max_len", "one_of"],
+        &[
+            "default",
+            "change",
+            "range",
+            "max_len",
+            "one_of",
+            "provisional",
+        ],
         "a parameter set",
     )?;
     let (k, name) = (krate(), &input.ident);
@@ -181,6 +193,14 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
             return Err(Error::new(
                 f.ident.span(),
                 "a parameter needs `#[mfdk(change = roll | key | breaking)]`",
+            ));
+        }
+        if let Some(flag) = &f.attrs.provisional
+            && f.attrs.change.as_ref().is_none_or(|c| c != "breaking")
+        {
+            return Err(Error::new(
+                flag.span(),
+                "`provisional` marks the default of a `breaking` parameter",
             ));
         }
         entries.push(field(f, Some(default))?);

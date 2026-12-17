@@ -168,7 +168,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         "inputs": inputs,
         "outputs": outputs,
         "commands": commands,
-        "devices": d.devices()?,
+        "devices": d.devices(&params)?,
     });
     if let Some(replicas) = replicas {
         component["replicas"] = replicas;
@@ -397,10 +397,51 @@ pub fn sha256(bytes: &[u8]) -> String {
         })
 }
 
+/// The JSON pointers of every entry of `descriptor` marked provisional: a
+/// profile, a geometry or a parameter default a template or a tool chose
+/// and nobody has decided yet. Only those entries carry the mark, so a
+/// `provisional` member of a default value is none.
+///
+/// ```
+/// use mfdk_describe::descriptor::provisional;
+/// use serde_json::json;
+///
+/// let descriptor = json!({
+///     "parameters": {
+///         "channels": {"u16": {}, "default": 2, "change": "breaking", "provisional": true},
+///     },
+///     "components": [{"profile": {"default": "singleton"}, "outputs": []}],
+/// });
+/// assert_eq!(provisional(&descriptor), ["/parameters/channels"]);
+/// ```
+pub fn provisional(descriptor: &Value) -> Vec<String> {
+    let marked = |entry: &Value| entry.get("provisional") == Some(&Value::Bool(true));
+    let mut out = Vec::new();
+    for (name, parameter) in descriptor["parameters"].as_object().into_iter().flatten() {
+        if marked(parameter) {
+            out.push(format!("/parameters/{}", escape_pointer(name)));
+        }
+    }
+    let components = descriptor["components"].as_array().into_iter().flatten();
+    for (c, component) in components.enumerate() {
+        if marked(&component["profile"]) {
+            out.push(format!("/components/{c}/profile"));
+        }
+        let outputs = component["outputs"].as_array().into_iter().flatten();
+        for (o, output) in outputs.enumerate() {
+            if marked(&output["geometry"]) {
+                out.push(format!("/components/{c}/outputs/{o}/geometry"));
+            }
+        }
+    }
+    out
+}
+
 /// The lock of the descriptor whose bytes are `descriptor`: their digest,
 /// each command's digest, and the key components the descriptor fixes.
-pub fn lock(descriptor: &[u8]) -> Value {
-    let parsed: Value = serde_json::from_slice(descriptor).unwrap_or(Value::Null);
+/// Bytes that are no JSON have no lock.
+pub fn lock(descriptor: &[u8]) -> Result<Value, serde_json::Error> {
+    let parsed: Value = serde_json::from_slice(descriptor)?;
     let commands: Map<String, Value> = parsed["components"][0]["commands"]
         .as_object()
         .map(|c| {

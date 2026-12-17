@@ -270,6 +270,7 @@
         "change": {"enum": ["roll", "key", "breaking"]},
         "view": {"const": "skip"},
         "oneOf": {"type": "array", "minItems": 1, "uniqueItems": true},
+        "provisional": {"const": true},
         "description": {"$ref": "#/$defs/text"}
       },
       "unevaluatedProperties": false
@@ -581,7 +582,20 @@
               "type": "object",
               "required": ["kind", "arch"],
               "additionalProperties": false,
-              "properties": {"kind": {"$ref": "#/$defs/name"}, "arch": {"$ref": "#/$defs/name"}}
+              "properties": {
+                "kind": {"$ref": "#/$defs/name"},
+                "arch": {
+                  "oneOf": [
+                    {"$ref": "#/$defs/name"},
+                    {
+                      "type": "object",
+                      "required": ["param"],
+                      "additionalProperties": false,
+                      "properties": {"param": {"$ref": "#/$defs/name"}}
+                    }
+                  ]
+                }
+              }
             },
             "bitstream": {
               "type": "object",

@@ -1339,9 +1339,52 @@ pub enum MetricKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
     /// An accelerator of a kind and an architecture.
-    Accelerator { kind: String, arch: String },
+    Accelerator { kind: String, arch: Arch },
     /// A programmable device loaded with a bitstream.
     Bitstream { digest: String },
+}
+
+/// An accelerator's architecture: a literal, or a top-level `key`
+/// parameter, since the architecture enters the compatibility key and a
+/// `key` value is the one a booking adds to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Arch {
+    Lit(String),
+    Param(&'static str),
+}
+
+impl Arch {
+    pub fn lit(arch: &str) -> Self {
+        Arch::Lit(arch.to_owned())
+    }
+
+    pub const fn param(p: Param<String>) -> Self {
+        Arch::Param(p.name())
+    }
+
+    /// The entry at `at`; a parameter is one of `params`.
+    fn render(&self, at: &str, params: &Type) -> Result<Value, DescribeError> {
+        let name = match self {
+            Arch::Lit(arch) => {
+                self::name(at, arch)?;
+                return Ok(arch.as_str().into());
+            }
+            Arch::Param(name) => *name,
+        };
+        let Type::Struct { fields } = params else {
+            unreachable!("validated parameters are a struct")
+        };
+        let field = fields.iter().find(|f| f.name == name);
+        match field {
+            Some(f) if matches!(f.ty, Type::String { .. }) && f.change == Some(Change::Key) => {
+                Ok(json!({"param": name}))
+            }
+            _ => Err(DescribeError::new(
+                at,
+                "the architecture names no string parameter of class key",
+            )),
+        }
+    }
 }
 
 /// A device the function requests, as a Kubernetes extended resource.
@@ -1373,8 +1416,8 @@ impl Device {
         self
     }
 
-    /// The entry at `at`.
-    fn render(&self, at: &str) -> Result<Value, DescribeError> {
+    /// The entry at `at`; an architecture's parameter is one of `params`.
+    fn render(&self, at: &str, params: &Type) -> Result<Value, DescribeError> {
         name(&format!("{at}/resource"), &self.resource)?;
         if self.count == 0 || self.memory_mib == Some(0) {
             return Err(DescribeError::new(at, "a device count or memory of zero"));
@@ -1387,7 +1430,7 @@ impl Device {
         match &self.backend {
             Some(Backend::Accelerator { kind, arch }) => {
                 name(&format!("{backend}/accelerator/kind"), kind)?;
-                name(&format!("{backend}/accelerator/arch"), arch)?;
+                let arch = arch.render(&format!("{backend}/accelerator/arch"), params)?;
                 device["backend"] = json!({"accelerator": {"kind": kind, "arch": arch}});
             }
             Some(Backend::Bitstream { digest }) => {
@@ -1959,13 +2002,13 @@ impl Describe {
         Ok(())
     }
 
-    pub(crate) fn devices(&self) -> Result<Value, DescribeError> {
+    pub(crate) fn devices(&self, params: &Type) -> Result<Value, DescribeError> {
         let at = "/components/0/devices";
         let devices = self
             .devices
             .iter()
             .enumerate()
-            .map(|(i, d)| d.render(&format!("{at}/{i}")))
+            .map(|(i, d)| d.render(&format!("{at}/{i}"), params))
             .collect::<Result<Vec<_>, _>>()?;
         once(at, self.devices.iter().map(|d| d.resource.as_str()))?;
         Ok(devices.into())
@@ -1975,6 +2018,10 @@ impl Describe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_params() -> Type {
+        Type::Struct { fields: Vec::new() }
+    }
 
     fn keys(p: Profile) -> Option<Value> {
         p.redundancy().map(|f| {
@@ -2511,7 +2558,7 @@ mod tests {
                     .memory_mib(512)
                     .backend(Backend::Accelerator {
                         kind: "gpu".into(),
-                        arch: "a1".into(),
+                        arch: Arch::lit("a1"),
                     }),
             )
             .device(
@@ -2566,7 +2613,7 @@ mod tests {
             (json!("pgm"), json!({"flavour": "accelerator"}))
         );
         assert_eq!(
-            d.devices().unwrap(),
+            d.devices(&no_params()).unwrap(),
             json!([
                 {"resource": "example.com/accelerator", "count": 1, "memoryMib": 512,
                  "backend": {"accelerator": {"kind": "gpu", "arch": "a1"}}},
@@ -2772,25 +2819,40 @@ mod tests {
             (
                 Device::new("r", 1).backend(Backend::Accelerator {
                     kind: String::new(),
-                    arch: "a1".into(),
+                    arch: Arch::lit("a1"),
                 }),
                 "/components/0/devices/0/backend/accelerator/kind",
             ),
             (
                 Device::new("r", 1).backend(Backend::Accelerator {
                     kind: "gpu".into(),
-                    arch: String::new(),
+                    arch: Arch::lit(""),
                 }),
                 "/components/0/devices/0/backend/accelerator/arch",
             ),
         ] {
             let mut d = Describe::default();
             d.device(device);
-            assert_eq!(d.devices().unwrap_err().at, at);
+            assert_eq!(d.devices(&no_params()).unwrap_err().at, at);
+        }
+        for change in [Change::Roll, Change::Breaking, Change::Key] {
+            let params = Type::Struct {
+                fields: vec![
+                    Field::new("gpu_arch", Type::String { max_len: 16 })
+                        .with_default("a1".into())
+                        .with_change(change),
+                ],
+            };
+            let arch = Arch::param(Param::<String>::new("gpu_arch"));
+            let rendered = arch.render("/arch", &params);
+            assert_eq!(rendered.is_ok(), change == Change::Key, "{change:?}");
         }
         let mut d = Describe::default();
         d.device(Device::new("r", 1)).device(Device::new("r", 2));
-        assert_eq!(d.devices().unwrap_err().at, "/components/0/devices/1");
+        assert_eq!(
+            d.devices(&no_params()).unwrap_err().at,
+            "/components/0/devices/1"
+        );
         d.state_max_bytes(0);
         assert_eq!(
             d.state_entry().unwrap_err().at,

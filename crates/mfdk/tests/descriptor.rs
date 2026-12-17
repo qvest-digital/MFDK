@@ -5,7 +5,7 @@ use mfdk::__private::mfdk_describe::declare::{AsValue, Vocabulary};
 use mfdk::__private::mfdk_describe::descriptor::{self, check, check_lock};
 use mfdk::__private::mfdk_describe::vocab::{Field, IntKind, Type};
 use mfdk::{
-    Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
+    Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
     Extension, Fill, Function, Geometry, Identity, In, InFamily, Margin, MetricKind, Mode, Nmos,
     Out, OutFamily, Platform, Profile, Rate, Rational, Role, Scalar, State, StateClass,
     TelemetryType, UiBundle, Video,
@@ -23,11 +23,15 @@ pub struct Config {
     pub rate: Rational,
     #[mfdk(change = breaking, default = "50/1")]
     pub free_rate: Rational,
+    #[mfdk(change = key, default = "a1", max_len = 16)]
+    pub gpu_arch: String,
+    #[mfdk(change = roll, default = "a1", max_len = 16)]
+    pub label: String,
     #[mfdk(change = breaking, default = 48, range = 48..=1024)]
     pub block_samples: u16,
     #[mfdk(change = key, default = 0)]
     pub level: u8,
-    #[mfdk(change = breaking, default = 2, range = 1..=16)]
+    #[mfdk(change = breaking, default = 2, range = 1..=16, provisional)]
     pub channels: u16,
 }
 
@@ -426,6 +430,37 @@ fn a_redundant_audio_output_is_l3() {
     descriptor::descriptor::<SingletonAudioL2>().unwrap();
 }
 
+/// A device whose architecture is `arch`.
+fn accelerated(d: &mut Describe, arch: Arch) {
+    base(d);
+    d.device(
+        Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
+            kind: "gpu".into(),
+            arch,
+        }),
+    );
+}
+component!(ArchFromRoll, St, |d: &mut Describe| accelerated(
+    d,
+    Arch::param(Config::LABEL)
+));
+component!(ArchFromKey, St, |d: &mut Describe| accelerated(
+    d,
+    Arch::param(Config::GPU_ARCH)
+));
+
+#[test]
+fn an_architecture_comes_from_a_parameter_in_the_key() {
+    let e = descriptor::descriptor::<ArchFromRoll>().unwrap_err();
+    assert_eq!(e.at, "/components/0/devices/0/backend/accelerator/arch");
+    assert!(e.reason.contains("class key"), "{e}");
+    let d = descriptor::descriptor::<ArchFromKey>().unwrap();
+    assert_eq!(
+        d["components"][0]["devices"][0]["backend"],
+        json!({"accelerator": {"kind": "gpu", "arch": {"param": "gpu_arch"}}})
+    );
+}
+
 #[test]
 fn the_descriptor_refuses_what_no_booking_can_run() {
     for (e, at) in [
@@ -513,6 +548,25 @@ fn a_lock_matches_only_its_descriptor() {
 }
 
 #[test]
+fn every_provisional_mark_is_listed_by_pointer() {
+    let full = descriptor::descriptor::<Full>().unwrap();
+    let mut marks = descriptor::provisional(&full);
+    marks.sort();
+    assert_eq!(
+        marks,
+        [
+            "/components/0/outputs/1/geometry",
+            "/components/0/profile",
+            "/parameters/channels",
+        ]
+    );
+    assert_eq!(full["parameters"]["channels"]["provisional"], true);
+    assert!(descriptor::provisional(&json!({"a": {"provisional": false}})).is_empty());
+    let in_a_default = json!({"parameters": {"p": {"default": {"provisional": true}}}});
+    assert!(descriptor::provisional(&in_a_default).is_empty());
+}
+
+#[test]
 fn the_lock_holds_each_command_digest_and_the_key_components() {
     let d = descriptor::descriptor::<Plain>().unwrap();
     let digest = &d["components"][0]["commands"]["nudge"]["digest"];
@@ -597,7 +651,7 @@ component!(Full, St, |d: &mut Describe| {
         .device(
             Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
                 kind: "gpu".into(),
-                arch: "a1".into(),
+                arch: Arch::param(Config::GPU_ARCH),
             }),
         )
         .device(
