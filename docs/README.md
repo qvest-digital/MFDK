@@ -55,3 +55,7 @@ The documentation of the MFDK is indexed here, one entry per document.
   harness, scenarios, golden mode and its perturbation replay, the row
   table, the bless flow with emulation and CI's dry run, and the three
   classes of a difference.
+- [Departures](concepts/departures.md): the classes of a departure, the
+  steps from SIGTERM to leaving, the `Departure` entry and writing until
+  its apply point, the departure gate with `T_gate` and the 2 + W
+  bounds, and the hand-over by silence.
