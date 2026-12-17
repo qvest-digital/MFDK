@@ -29,7 +29,7 @@ use mfdk_describe::declare::{AsValue, Commands, Vocabulary};
 use mfdk_describe::describe::{Component, DATA_GRAIN_BYTES, Domain};
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
-use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, apply};
+use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
 use mfdk_describe::tick::{Entry, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Tick};
 use mfdk_rt::fpenv;
 use mfdk_rt::host::Signal;
@@ -381,8 +381,13 @@ where
         for (at, cmd) in due {
             let apply_at = math.time_of(setup.rate, *at);
             let ctx = ApplyCtx::new(&scenario.config, apply_at, None, &rates, math);
-            let effect = apply::<F>(&mut self.state, cmd, &ctx, setup.max_state)
-                .map_err(|e| Error::Codec(e.to_string()))?;
+            let effect = match apply::<F>(&mut self.state, cmd, &ctx, setup.max_state) {
+                Ok(effect) => effect,
+                Err(Fault::Build(e)) => return Err(Error::Codec(e.to_string())),
+                // A golden run fails on a panic in the function's code, in
+                // `reduce` as in `process`.
+                Err(Fault::Panicked) => panic!("reduce panicked on the command at {at}"),
+            };
             held("after reduce")?;
             hash_state(
                 &mut self.state_hash,

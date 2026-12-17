@@ -1,4 +1,5 @@
-//! The leader's decision on a command an engine voter held unresolved.
+//! The leader's decisions on a command: one an engine voter held
+//! unresolved, and one engine voters faulted on.
 //!
 //! An entry some voter holds unresolved applies nowhere until the leader
 //! decides each of its commands, in this order:
@@ -18,7 +19,24 @@
 //! prefix of it by whole JSON Pointer segments, so a coarse key voids more
 //! late commands but never reverts a newer one. Every command counts as
 //! setting the keys it names until commands declare their effect.
+//!
+//! A command an engine voter faulted on, in `reduce`, `derive` or
+//! `process`, is decided by [`on_fault`] once every live engine voter
+//! reported it applied or faulted, or its tick's hold cap passed:
+//!
+//! ```text
+//! no live engine voter faulted on it           -> Stands
+//! a majority of engine voters faulted on it,
+//!   or no live engine voter applied it         -> Void, by the stage
+//! one faulted, every other live one applied it -> Resync the one
+//! any other split                              -> Void, by the stage
+//! ```
+//!
+//! A fault is a replica's own report, not a hash verdict, so at two live
+//! engines a split of one and one resyncs the one that faulted, whichever
+//! of them is the baseline.
 
+use crate::NodeId;
 use crate::entry::{Late, Verdict, Void};
 
 /// The most restamps for lateness before a command is voided.
@@ -70,6 +88,77 @@ pub fn verdict<'a>(
 pub fn covers(later: &str, key: &str) -> bool {
     key.strip_prefix(later)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The function a fault was raised in, and the reason of the Void that
+/// drops the command for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    Reduce,
+    Derive,
+    Process,
+}
+
+/// What one live engine voter reports of a command some engine voter
+/// faulted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// It applied the command and processed past the tick it applies in.
+    Applied,
+    /// It faulted on the command, or on the tick the command applies in.
+    Faulted(Stage),
+    /// Neither yet.
+    Pending,
+}
+
+/// The leader's verdict on a command some engine voter faulted on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultVerdict {
+    /// Not yet decided.
+    Wait,
+    /// It stands, and no live engine voter halts on it.
+    Stands,
+    /// It stands; the one voter that faulted resyncs from a donor.
+    Resync(NodeId),
+    /// Voided for a fault in this stage; halted voters skip it.
+    Void(Stage),
+}
+
+/// The verdict on a command from what each live engine voter reports of
+/// it, `seen`, in a set of `engines` engine voters. A voter still pending
+/// holds the verdict back until `capped`: its tick's hold cap passed. The
+/// stage of a Void is the one most voters faulted in, the earlier stage
+/// on a tie.
+pub fn on_fault(engines: usize, seen: &[(NodeId, Seen)], capped: bool) -> FaultVerdict {
+    let count = |of: &dyn Fn(&Seen) -> bool| seen.iter().filter(|(_, s)| of(s)).count();
+    let pending = count(&|s| *s == Seen::Pending);
+    if pending > 0 && !capped {
+        return FaultVerdict::Wait;
+    }
+    let applied = count(&|s| *s == Seen::Applied);
+    let faulted = count(&|s| matches!(s, Seen::Faulted(_)));
+    // max_by_key keeps the last of equal counts: the stages go latest
+    // first, so a tie names the earlier.
+    let stage = [Stage::Process, Stage::Derive, Stage::Reduce]
+        .into_iter()
+        .max_by_key(|stage| count(&|s| *s == Seen::Faulted(*stage)))
+        .expect("three stages");
+    match seen.iter().find(|(_, s)| matches!(s, Seen::Faulted(_))) {
+        None => FaultVerdict::Stands,
+        Some(_) if faulted > engines / 2 || applied == 0 => FaultVerdict::Void(stage),
+        Some((one, _)) if faulted == 1 && pending == 0 => FaultVerdict::Resync(*one),
+        Some(_) => FaultVerdict::Void(stage),
+    }
+}
+
+/// The tick at which a majority of `engines` engine voters halted with no
+/// command applied in it, from the tick each halted voter reports: the
+/// alarm `process_fault_unattributed`, with no command to void.
+pub fn unattributed(engines: usize, halted: &[u64]) -> Option<u64> {
+    halted
+        .iter()
+        .copied()
+        .find(|t| halted.iter().filter(|h| *h == t).count() > engines / 2)
 }
 
 #[cfg(test)]
@@ -149,5 +238,96 @@ mod tests {
             matches!(of(&[], &["/a"]), Verdict::Restamp { .. }),
             "a command without keys"
         );
+    }
+
+    use FaultVerdict::{Resync, Stands, Void as Voided, Wait};
+    use Seen::{Applied, Faulted, Pending};
+    use Stage::{Derive, Process, Reduce};
+
+    // A fault every replica raises alike is the function's, not one
+    // replica's: no replica holds a state with the command applied.
+    #[test]
+    fn a_fault_on_every_engine_voids_the_command_by_its_stage() {
+        let all = [
+            (1, Faulted(Process)),
+            (2, Faulted(Process)),
+            (3, Faulted(Process)),
+        ];
+        assert_eq!(on_fault(3, &all, false), Voided(Process));
+        let alone = [(1, Faulted(Reduce))];
+        assert_eq!(
+            on_fault(3, &alone, true),
+            Voided(Reduce),
+            "no voter applied it"
+        );
+    }
+
+    #[test]
+    fn one_fault_beside_engines_that_applied_resyncs_the_one() {
+        let seen = [(1, Applied), (2, Faulted(Reduce)), (3, Applied)];
+        assert_eq!(on_fault(3, &seen, false), Resync(2));
+        // Two engines and a witness: the one that faulted resyncs, the
+        // baseline too.
+        let pair = [(1, Faulted(Derive)), (2, Applied)];
+        assert_eq!(on_fault(2, &pair, false), Resync(1));
+    }
+
+    #[test]
+    fn a_verdict_waits_for_every_live_engine_or_the_hold_cap() {
+        let seen = [(1, Faulted(Process)), (2, Pending), (3, Applied)];
+        assert_eq!(on_fault(3, &seen, false), Wait);
+        assert_eq!(
+            on_fault(3, &seen, true),
+            Voided(Process),
+            "not every other voter applied it"
+        );
+    }
+
+    #[test]
+    fn any_other_split_is_voided() {
+        let two = [
+            (1, Faulted(Process)),
+            (2, Faulted(Process)),
+            (3, Applied),
+            (4, Applied),
+            (5, Applied),
+        ];
+        assert_eq!(on_fault(5, &two, false), Voided(Process), "two of five");
+        let three = [
+            (1, Faulted(Derive)),
+            (2, Faulted(Derive)),
+            (3, Faulted(Derive)),
+            (4, Applied),
+            (5, Applied),
+        ];
+        assert_eq!(on_fault(5, &three, false), Voided(Derive), "a majority");
+    }
+
+    #[test]
+    fn a_command_no_live_engine_faulted_on_stands() {
+        let seen = [(1, Applied), (2, Applied)];
+        assert_eq!(on_fault(3, &seen, false), Stands);
+    }
+
+    #[test]
+    fn the_void_names_the_stage_most_voters_faulted_in() {
+        let most = [
+            (1, Faulted(Process)),
+            (2, Faulted(Reduce)),
+            (3, Faulted(Process)),
+        ];
+        assert_eq!(on_fault(3, &most, false), Voided(Process));
+        let tie = [(1, Faulted(Process)), (2, Faulted(Derive))];
+        assert_eq!(on_fault(2, &tie, false), Voided(Derive));
+    }
+
+    #[test]
+    fn a_majority_halted_at_one_tick_without_a_command_is_unattributed() {
+        assert_eq!(unattributed(3, &[7, 7]), Some(7));
+        assert_eq!(unattributed(3, &[7, 8]), None);
+        assert_eq!(unattributed(2, &[4]), None, "one of two engines");
+        assert_eq!(unattributed(2, &[4, 4]), Some(4));
+        assert_eq!(unattributed(5, &[3, 3]), None);
+        assert_eq!(unattributed(5, &[3, 9, 3, 3]), Some(3));
     }
 }

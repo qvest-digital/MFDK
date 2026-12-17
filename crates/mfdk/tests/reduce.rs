@@ -1,7 +1,8 @@
 //! What `apply` records for a reducer's result.
 
 use mfdk::{
-    ApplyCtx, Component, Data, Describe, Effect, EntryPoints, Function, Out, Reject, apply,
+    ApplyCtx, Component, Data, Describe, Effect, EntryPoints, Fault, Function, Out, Reject, apply,
+    derive,
 };
 use mfdk_time::Harness;
 
@@ -24,6 +25,8 @@ pub enum Cmd {
     Add { by: u32 },
     #[mfdk(name = "late", keys = ["/late_ns"], affects = [OUT])]
     Late {},
+    #[mfdk(name = "boom", keys = ["/count"], affects = [OUT])]
+    Boom {},
 }
 
 #[derive(mfdk::State, Clone, PartialEq, Debug)]
@@ -58,11 +61,17 @@ impl Component for Fixture {
                 let asked = ctx.requested_at().ok_or(Reject::new("immediate"))?;
                 s.late_ns = ctx.apply_at() - asked;
             }
+            Cmd::Boom {} => {
+                s.count += 1;
+                panic!("boom");
+            }
         }
         Ok(())
     }
 
-    fn derive(_: &St, _: &Config) {}
+    fn derive(s: &St, _: &Config) {
+        assert_ne!(s.count, 13, "derive faults on 13");
+    }
     fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
         mfdk::Outcome::Write
     }
@@ -83,10 +92,14 @@ impl EntryPoints for Fixture {
 
 const AT: u64 = 1_000;
 
-fn run(s: &mut St, cmd: Cmd, requested_at: Option<u64>) -> Effect {
+fn try_run(s: &mut St, cmd: Cmd, requested_at: Option<u64>) -> Result<Effect, Fault> {
     let cfg = Config { level: 0 };
     let ctx = ApplyCtx::new(&cfg, AT, requested_at, &[], &Harness);
-    apply::<Fixture>(s, &cmd, &ctx, 1 << 20).unwrap()
+    apply::<Fixture>(s, &cmd, &ctx, 1 << 20)
+}
+
+fn run(s: &mut St, cmd: Cmd, requested_at: Option<u64>) -> Effect {
+    try_run(s, cmd, requested_at).unwrap()
 }
 
 // A result the state type cannot hold comes from ordinary input, so it is
@@ -114,4 +127,25 @@ fn reduce_reads_the_apply_point_and_the_requested_instant() {
     assert_eq!(run(&mut s, Cmd::Late {}, Some(AT - 600)), Effect::Applied);
     assert_eq!(s.late_ns, 600);
     assert_eq!(run(&mut s, Cmd::Late {}, None), Effect::Failed("immediate"));
+}
+
+// A panic is no result to record: `reduce` ran on a copy, so the state the
+// replica halts with is the one before the command.
+#[test]
+fn a_panic_in_reduce_is_a_fault_with_the_state_kept() {
+    let mut s = St::default();
+    assert_eq!(run(&mut s, Cmd::Add { by: 2 }, None), Effect::Applied);
+    let before = s.clone();
+    assert_eq!(try_run(&mut s, Cmd::Boom {}, None), Err(Fault::Panicked));
+    assert_eq!(s, before);
+    assert_eq!(run(&mut s, Cmd::Add { by: 1 }, None), Effect::Applied);
+}
+
+#[test]
+fn a_panic_in_derive_is_a_fault() {
+    let cfg = Config { level: 0 };
+    let mut s = St::default();
+    assert_eq!(derive::<Fixture>(&s, &cfg), Ok(()));
+    s.count = 13;
+    assert_eq!(derive::<Fixture>(&s, &cfg), Err(Fault::Panicked));
 }

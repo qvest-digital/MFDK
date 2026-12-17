@@ -11,6 +11,7 @@
 
 use std::hint::black_box;
 
+use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::params::{Slot, feed};
 use mfdk_rt::ring::ring;
@@ -53,6 +54,18 @@ fn taking_params_frees_nothing() {
     assert_eq!(n, 0);
     assert_eq!(lens, [Some(8), Some(8), Some(16)]);
     feeder.reclaim();
+}
+
+// The tick thread enters each call of `process` on its slot of the fault
+// record, and leaves it when the call returns.
+#[test]
+fn entering_a_call_on_the_fault_record_does_not_allocate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
+    let mut armed = record.arm().unwrap();
+    let applied = [[7; 16]; 3];
+    let ((), n) = rt(|| drop(armed.enter(Stage::Process, 9, Some([1; 16]), &applied)));
+    assert_eq!(n, 0);
 }
 
 #[test]

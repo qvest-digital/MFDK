@@ -12,6 +12,8 @@
 //! - [`fpenv`]: the denormal mode of the threads that compute content.
 //! - [`preflight`]: the CPU baseline check before the engine starts.
 //! - [`gate`]: the no-allocation gate of RT code.
+//! - [`fault`]: the record of a fault in the function's code, written
+//!   before the process exits.
 //!
 //! `docs/concepts/scheduler.md` describes the threads and rings.
 
@@ -27,6 +29,7 @@
 )]
 
 pub mod clock;
+pub mod fault;
 pub mod fpenv;
 pub mod gate;
 pub mod hard;
