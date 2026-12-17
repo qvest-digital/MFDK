@@ -154,7 +154,13 @@ stateDiagram-v2
   mismatched --> shadow: a naming of its key names another first
   withdrawn --> shadow: a naming of its key names another first
   shadow --> committing: a whole unit equal to the committed one
+  shadow --> committing: a later naming of its key, learned in time, names it first
 ```
+
+A naming resumes a withdrawn replica only when it applies at or after
+the start of the withdrawal. One withdrawn later, which happens only on
+audio between the apply point and the first page boundary, stays
+withdrawn, and the leader renames the baseline once it stalls.
 
 The replica a naming of its key names first commits from each output's
 switch point unverified: no replica of its key commits before it. Every
