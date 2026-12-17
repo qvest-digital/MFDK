@@ -162,6 +162,14 @@ jobs:
           --cache-from type=gha,scope=domain-runtime-${{ runner.arch }}
           --cache-to type=gha,mode=max,ignore-error=true,scope=domain-runtime-${{ runner.arch }}
 
+      # The golden job loads this arch's libmxl from it.
+      - name: Runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: domain-runtime-${{ runner.arch }}
+          path: target/domain-runtime/opt/mxl/
+          if-no-files-found: error
+
       - name: Key
         run: |
           key=$(cat target/domain-runtime/opt/mxl/share/mfdk/domain-runtime-key)
@@ -269,11 +277,72 @@ jobs:
       - name: Charts
         run: chart/tests/check.sh
 
+  # Golden rows: each cell runs its own arch's scenarios natively in
+  # golden mode, the function's release binary loading that arch's libmxl
+  # from the domain-runtime job at the runtime path /opt/mxl, in the
+  # distribution libmxl was built on. It checks the rows against the
+  # committed ones and the merge base with main and uploads them for
+  # `mfdk bless --from-ci`.
+  golden:
+    needs: domain-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The dry run compares with the rows at the merge base.
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: domain-runtime-${{ runner.arch }}
+          path: /opt/mxl
+
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: golden
+
+      - name: Dry run
+        run: |
+          set -eu
+          # The checkout belongs to the runner's user, not the container's.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          status=0
+          for scenarios in examples/*/tests/golden; do
+            dir=${scenarios%/tests/golden}
+            echo "== $dir"
+            cargo run -q --locked -p mfdk-cli -- bless --dry-run --arch host \
+              --base origin/main --manifest-path "$dir/Cargo.toml" || status=1
+          done
+          exit $status
+
+      - name: Native rows
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-rows-${{ matrix.triple }}
+          path: target/mfdk/golden/${{ matrix.triple }}/
+          if-no-files-found: ignore
+
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2

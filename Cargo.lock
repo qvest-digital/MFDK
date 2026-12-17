@@ -987,11 +987,16 @@ name = "mfdk"
 version = "0.0.0"
 dependencies = [
  "jsonschema",
+ "mfdk",
  "mfdk-describe",
+ "mfdk-example-timecode",
+ "mfdk-golden",
  "mfdk-macros",
  "mfdk-rt",
  "mfdk-time",
+ "mxl-sys",
  "serde_json",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1002,6 +1007,15 @@ dependencies = [
  "mfdk",
  "mfdk-describe",
  "serde_json",
+]
+
+[[package]]
+name = "mfdk-cli"
+version = "0.0.0"
+dependencies = [
+ "mfdk-golden",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1025,6 +1039,14 @@ dependencies = [
  "mfdk",
  "mfdk-rt",
  "mfdk-time",
+]
+
+[[package]]
+name = "mfdk-golden"
+version = "0.0.0"
+dependencies = [
+ "mfdk-describe",
+ "serde_json",
 ]
 
 [[package]]

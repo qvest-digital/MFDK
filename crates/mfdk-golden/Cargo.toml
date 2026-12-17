@@ -1,0 +1,12 @@
+[package]
+name = "mfdk-golden"
+description = "Golden rows: their format, and how a bless compares and writes them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mfdk-describe = { path = "../mfdk-describe" }
+serde_json = "1"

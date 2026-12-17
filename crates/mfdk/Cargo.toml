@@ -6,12 +6,23 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# mfdk::test, the offline harness on the offline copy of libmxl's index
+# math: for tests, through a dev-dependency, never in a function's binary.
+harness = ["mfdk-time/harness"]
+
 [dependencies]
 mfdk-describe = { path = "../mfdk-describe" }
+mfdk-golden = { path = "../mfdk-golden" }
 mfdk-macros = { path = "../mfdk-macros" }
 mfdk-rt = { path = "../mfdk-rt" }
+mfdk-time = { path = "../mfdk-time" }
+mxl-sys = { path = "../mxl-sys" }
+serde_json = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 jsonschema = { version = "0.66", default-features = false }
-mfdk-time = { path = "../mfdk-time", features = ["harness"] }
-serde_json = "1"
+mfdk = { path = ".", features = ["harness"] }
+# The timecode example, for the harness's doc test.
+mfdk-example-timecode = { path = "../../examples/timecode" }

@@ -1,0 +1,571 @@
+//! `mfdk bless`: computes a function's golden rows and writes them, or
+//! with `--dry-run` compares them with the committed rows and names each
+//! difference's class.
+//!
+//! The golden runner is the function's binary in golden mode, the release
+//! build per target triple as it ships. The host's triple runs natively;
+//! with `--arch all`, every other declared triple runs through the
+//! kernel's binfmt_misc emulator for its arch, against the sysroot
+//! `QEMU_LD_PREFIX` names, and its rows carry the `emulated` tag.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Output};
+
+use mfdk_golden::check::{self, Matrix};
+use mfdk_golden::{Platform, Row, Table};
+use serde_json::Value;
+
+/// The parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// Every declared triple, the others under emulation; else the host's.
+    all: bool,
+    dry_run: bool,
+    prune: bool,
+    from_ci: Option<PathBuf>,
+    base: String,
+    manifest: PathBuf,
+}
+
+impl Options {
+    pub fn parse(args: &[String]) -> Result<Options, String> {
+        let mut options = Options {
+            all: true,
+            dry_run: false,
+            prune: false,
+            from_ci: None,
+            base: "origin/HEAD".into(),
+            manifest: "Cargo.toml".into(),
+        };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = || {
+                args.next()
+                    .cloned()
+                    .ok_or_else(|| format!("{arg} takes a value"))
+            };
+            match arg.as_str() {
+                "--arch" => match value()?.as_str() {
+                    "all" => options.all = true,
+                    "host" => options.all = false,
+                    other => return Err(format!("--arch is host or all, not {other}")),
+                },
+                "--dry-run" => options.dry_run = true,
+                "--prune" => options.prune = true,
+                "--from-ci" => options.from_ci = Some(value()?.into()),
+                "--base" => options.base = value()?,
+                "--manifest-path" => options.manifest = value()?.into(),
+                other => return Err(format!("unknown argument {other}")),
+            }
+        }
+        if options.dry_run && options.from_ci.is_some() {
+            return Err("--from-ci writes rows; it takes no --dry-run".into());
+        }
+        if options.dry_run && options.prune {
+            return Err("--prune removes rows; it takes no --dry-run".into());
+        }
+        Ok(options)
+    }
+}
+
+/// A failure that ends the run, with its exit code.
+struct Fail(u8, String);
+
+impl<E: std::fmt::Display> From<E> for Fail {
+    fn from(e: E) -> Fail {
+        Fail(2, e.to_string())
+    }
+}
+
+pub fn run(options: &Options) -> ExitCode {
+    match bless(options) {
+        Ok(code) => ExitCode::from(code),
+        Err(Fail(code, message)) => {
+            eprintln!("{message}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn bless(options: &Options) -> Result<u8, Fail> {
+    let function = Function::locate(&options.manifest)?;
+    let golden = function.dir.join("tests/golden");
+    let scenarios = function.scenarios()?;
+    let triples = function.triples()?;
+    let matrix = Matrix::new(scenarios.iter().map(String::as_str), &triples);
+    let base = function.base_rows(&options.base)?;
+    let committed = read_rows(&golden)?;
+    let host = Platform::host();
+
+    if let Some(dir) = &options.from_ci {
+        let ci = read_ci_rows(dir, &function.package)?;
+        let mut rows = committed.clone();
+        let written = check::adopt(&ci, host.triple, &matrix, &mut rows, &base)?;
+        let blessed = check::Blessed {
+            written,
+            removed: Vec::new(),
+        };
+        return finish(&golden, &committed, rows, blessed, options.prune, &matrix);
+    }
+    if options.all
+        && triples.iter().any(|t| *t != host.triple)
+        && std::env::var_os("QEMU_LD_PREFIX").is_none()
+    {
+        return Err(Fail(
+            2,
+            "--arch all runs the other arch's binary under emulation, which needs \
+             QEMU_LD_PREFIX naming a sysroot of that arch with its glibc and libstdc++ \
+             and the domain runtime's libmxl under opt/mxl/lib; or run --arch host"
+                .into(),
+        ));
+    }
+
+    let mut native = Vec::new();
+    let mut emulated = Vec::new();
+    let mut failed = false;
+    for triple in &triples {
+        let platform = Platform::of_triple(triple).expect("a declared platform's triple");
+        let emulate = platform != host;
+        if emulate && !options.all {
+            continue;
+        }
+        let runner = function.build_runner(triple)?;
+        for scenario in &scenarios {
+            match function.golden(&runner, platform, emulate, scenario)? {
+                Ok(mut row) if emulate => {
+                    row.emulated = true;
+                    emulated.push(row);
+                }
+                Ok(row) => native.push(row),
+                Err(message) => {
+                    eprintln!("MFDK-DET-002 fail: {scenario} on {triple}: {message}");
+                    failed = true;
+                }
+            }
+        }
+    }
+
+    for key in check::notes(&emulated, &committed, &base) {
+        println!(
+            "note: {key}: the result under emulation differs from the native row, which stays"
+        );
+    }
+    if options.dry_run {
+        let findings = check::check(&native, &emulated, &committed, &base, &matrix);
+        for finding in &findings {
+            eprintln!("MFDK-GLD-001 {finding}");
+        }
+        for key in check::pruned(&committed, &base, &matrix) {
+            println!("pruned: {key}: a merged row, removed by this branch");
+        }
+        let checked = native.len() + emulated.len();
+        println!("{checked} rows computed, {} differences", findings.len());
+        return Ok(u8::from(failed || !findings.is_empty()));
+    }
+    if failed {
+        return Err(Fail(1, "no row written".into()));
+    }
+    let fresh: Vec<Row> = native.into_iter().chain(emulated).collect();
+    let mut rows = committed.clone();
+    let blessed = check::bless(&fresh, &mut rows, &base).map_err(|r| Fail(3, r.to_string()))?;
+    finish(&golden, &committed, rows, blessed, options.prune, &matrix)
+}
+
+/// Prunes on request, writes each scenario's table that changed and lists
+/// what was written.
+fn finish(
+    golden: &Path,
+    committed: &Table,
+    mut rows: Table,
+    blessed: check::Blessed,
+    prune: bool,
+    matrix: &Matrix,
+) -> Result<u8, Fail> {
+    let removed = if prune {
+        check::prune(&mut rows, matrix)
+    } else {
+        Vec::new()
+    };
+    let scenarios: BTreeSet<&str> = committed
+        .rows()
+        .chain(rows.rows())
+        .map(|r| r.key.scenario.as_str())
+        .collect();
+    for scenario in scenarios {
+        let of = |t: &Table| {
+            let mut table = Table::default();
+            for row in t.rows().filter(|r| r.key.scenario == scenario) {
+                table.insert(row.clone());
+            }
+            table
+        };
+        let (before, after) = (of(committed), of(&rows));
+        let path = golden.join(format!("{scenario}.rows.json"));
+        if after.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+        } else if after != before {
+            fs::write(&path, after.to_text())?;
+        }
+    }
+    for key in blessed.written {
+        println!("wrote: {key}");
+    }
+    for key in blessed.removed {
+        println!("removed: {key}: at versions the build no longer computes");
+    }
+    for key in removed {
+        println!("pruned: {key}");
+    }
+    Ok(0)
+}
+
+/// Every row of the tables in `dir`, one table per scenario.
+fn read_rows(dir: &Path) -> Result<Table, Fail> {
+    let mut all = Table::default();
+    for path in files(dir, ".rows.json")? {
+        let table = Table::parse(&fs::read(&path)?)
+            .map_err(|e| Fail(2, format!("{}: {e}", path.display())))?;
+        let stem = name(&path, ".rows.json");
+        for row in table.rows() {
+            if row.key.scenario != stem {
+                return Err(Fail(2, format!("{}: a row of {}", path.display(), row.key)));
+            }
+            all.insert(row.clone());
+        }
+    }
+    Ok(all)
+}
+
+/// CI's rows of `package` in `dir/<package>/`, or in `dir/*/<package>/`
+/// as `gh run download` lays out one artifact per directory.
+fn read_ci_rows(dir: &Path, package: &str) -> Result<Vec<Row>, Fail> {
+    let mut rows: Vec<Row> = read_rows(&dir.join(package))?.rows().cloned().collect();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            rows.extend(read_rows(&path.join(package))?.rows().cloned());
+        }
+    }
+    Ok(rows)
+}
+
+/// The files in `dir` whose names end in `suffix`, in name order.
+fn files(dir: &Path, suffix: &str) -> Result<Vec<PathBuf>, Fail> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.to_string_lossy().ends_with(suffix) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn name(path: &Path, suffix: &str) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    file.strip_suffix(suffix).unwrap_or(&file).to_owned()
+}
+
+/// The function crate a bless works on.
+struct Function {
+    manifest: PathBuf,
+    dir: PathBuf,
+    package: String,
+    bin: String,
+    target: PathBuf,
+}
+
+impl Function {
+    fn locate(manifest: &Path) -> Result<Function, Fail> {
+        let manifest = manifest.canonicalize()?;
+        let out = run_ok(
+            Command::new("cargo")
+                .args([
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--no-deps",
+                    "--manifest-path",
+                ])
+                .arg(&manifest),
+        )?;
+        let metadata: Value = serde_json::from_slice(&out.stdout)?;
+        let package = metadata["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["manifest_path"].as_str() == manifest.to_str())
+            .ok_or_else(|| Fail(2, format!("{}: no package", manifest.display())))?;
+        let name = package["name"].as_str().unwrap_or_default().to_owned();
+        let bin = package["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| {
+                t["kind"]
+                    .as_array()
+                    .is_some_and(|k| k.iter().any(|k| k == "bin"))
+            })
+            .and_then(|t| t["name"].as_str())
+            .ok_or_else(|| {
+                Fail(
+                    2,
+                    format!("{}: no binary to run golden mode", manifest.display()),
+                )
+            })?
+            .to_owned();
+        let target = metadata["target_directory"]
+            .as_str()
+            .ok_or_else(|| Fail(2, "cargo metadata names no target directory".into()))?
+            .into();
+        let dir = manifest
+            .parent()
+            .expect("a manifest's directory")
+            .to_owned();
+        Ok(Function {
+            manifest,
+            dir,
+            package: name,
+            bin,
+            target,
+        })
+    }
+
+    /// The scenario names in `tests/golden/`.
+    fn scenarios(&self) -> Result<Vec<String>, Fail> {
+        Ok(files(&self.dir.join("tests/golden"), ".json")?
+            .iter()
+            .filter(|p| !p.to_string_lossy().ends_with(".rows.json"))
+            .map(|p| name(p, ".json"))
+            .collect())
+    }
+
+    /// The triples of the platforms the descriptor declares.
+    fn triples(&self) -> Result<Vec<&'static str>, Fail> {
+        let path = self.dir.join("mfdk.descriptor.json");
+        let descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let mut triples = Vec::new();
+        for name in descriptor["platforms"]["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let name = name.as_str().unwrap_or_default();
+            let platform = Platform::named(name)
+                .ok_or_else(|| Fail(2, format!("{}: no platform {name}", path.display())))?;
+            triples.push(platform.triple);
+        }
+        Ok(triples)
+    }
+
+    /// Every row at the merge base of HEAD and `base`, which a shallow or
+    /// unrelated history does not have: `no_baseline`.
+    fn base_rows(&self, base: &str) -> Result<Table, Fail> {
+        let git = |args: &[&str]| run_ok(Command::new("git").arg("-C").arg(&self.dir).args(args));
+        let merge_base = git(&["merge-base", "HEAD", base]).map_err(|Fail(_, e)| {
+            Fail(
+                2,
+                format!("error no_baseline: no merge base with {base}: {e}"),
+            )
+        })?;
+        let merge_base = String::from_utf8_lossy(&merge_base.stdout)
+            .trim()
+            .to_owned();
+        let listed = git(&[
+            "ls-tree",
+            "--name-only",
+            "--full-name",
+            &merge_base,
+            "tests/golden/",
+        ])?;
+        let mut all = Table::default();
+        for path in String::from_utf8_lossy(&listed.stdout).lines() {
+            if !path.ends_with(".rows.json") {
+                continue;
+            }
+            let text = git(&["show", &format!("{merge_base}:{path}")])?;
+            let table = Table::parse(&text.stdout)
+                .map_err(|e| Fail(2, format!("{path} at {base}: {e}")))?;
+            for row in table.rows() {
+                all.insert(row.clone());
+            }
+        }
+        Ok(all)
+    }
+
+    /// Builds the golden runner for `triple`: the function's binary as
+    /// its release build, with no flags of its own. A build that compiles
+    /// the offline index math, which only tests may enable, is refused.
+    fn build_runner(&self, triple: &str) -> Result<PathBuf, Fail> {
+        for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+            if std::env::var_os(var).is_some() {
+                return Err(Fail(
+                    2,
+                    format!("{var} makes the runner another build than the release; unset it"),
+                ));
+            }
+        }
+        let out = run_ok(
+            Command::new("cargo")
+                .args(["build", "--release", "--locked", "--manifest-path"])
+                .arg(&self.manifest)
+                .args(["--bin", &self.bin, "--target", triple])
+                .arg("--message-format=json-render-diagnostics"),
+        )
+        .map_err(|Fail(_, e)| {
+            Fail(
+                2,
+                format!("building the golden runner for {triple} failed: {e}"),
+            )
+        })?;
+        if let Some(unit) = offline_math(&out.stdout) {
+            return Err(Fail(
+                2,
+                format!(
+                    "the release build of {} compiles the offline index math ({unit} with the \
+                     feature harness), which only a test's dev-dependency may enable",
+                    self.bin
+                ),
+            ));
+        }
+        Ok(self.target.join(triple).join("release").join(&self.bin))
+    }
+
+    /// Runs `scenario` in golden mode: its row, or the runner's message
+    /// when it found content a replica would not reproduce.
+    fn golden(
+        &self,
+        runner: &Path,
+        platform: Platform,
+        emulate: bool,
+        scenario: &str,
+    ) -> Result<Result<Row, String>, Fail> {
+        let dir = if emulate { "golden-emulated" } else { "golden" };
+        let out_dir = self
+            .target
+            .join("mfdk")
+            .join(dir)
+            .join(platform.triple)
+            .join(&self.package);
+        fs::create_dir_all(&out_dir)?;
+        let out = out_dir.join(format!("{scenario}.rows.json"));
+        // binfmt_misc hands another arch's runner to its emulator with the
+        // arguments and the environment unchanged: QEMU_CPU selects a
+        // qemu-user's CPU model, QEMU_LD_PREFIX its sysroot.
+        let mut command = Command::new(runner);
+        if emulate {
+            command.env("QEMU_CPU", "max");
+        }
+        let scenario_path = self
+            .dir
+            .join("tests/golden")
+            .join(format!("{scenario}.json"));
+        let result = command
+            .arg("--mfdk-golden")
+            .arg(&scenario_path)
+            .arg(&out)
+            .output()
+            .map_err(|e| {
+                let hint = if emulate {
+                    format!("; {} needs a binfmt_misc emulator", platform.triple)
+                } else {
+                    String::new()
+                };
+                Fail(2, format!("{}: {e}{hint}", runner.display()))
+            })?;
+        let stderr = String::from_utf8_lossy(&result.stderr).trim().to_owned();
+        match result.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(Err(stderr)),
+            _ => return Err(Fail(2, format!("golden mode on {scenario}: {stderr}"))),
+        }
+        let table = Table::parse(&fs::read(&out)?)?;
+        match table.rows().next().cloned() {
+            Some(row) if row.key.triple == platform.triple => Ok(Ok(row)),
+            _ => Err(Fail(
+                2,
+                format!("{}: no row of {}", out.display(), platform.triple),
+            )),
+        }
+    }
+}
+
+/// The package of a unit that cargo's JSON messages `stdout` report built
+/// with `mfdk-time`'s feature `harness`, the offline index math.
+fn offline_math(stdout: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stdout).lines().find_map(|line| {
+        let message: Value = serde_json::from_str(line).ok()?;
+        let unit = message["reason"] == "compiler-artifact"
+            && message["target"]["name"] == "mfdk_time"
+            && message["features"]
+                .as_array()
+                .is_some_and(|f| f.iter().any(|f| f == "harness"));
+        unit.then(|| {
+            message["package_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    })
+}
+
+/// Runs `command` and returns its output, or its error output.
+fn run_ok(command: &mut Command) -> Result<Output, Fail> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let out = command
+        .output()
+        .map_err(|e| Fail(2, format!("{program}: {e}")))?;
+    if out.status.success() {
+        Ok(out)
+    } else {
+        Err(Fail(
+            2,
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        Options::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn options_default_to_every_arch_and_the_remote_default_branch() {
+        let o = parse(&[]).unwrap();
+        assert!(o.all && !o.dry_run && !o.prune && o.from_ci.is_none());
+        assert_eq!(
+            (o.base.as_str(), o.manifest.as_path()),
+            ("origin/HEAD", Path::new("Cargo.toml"))
+        );
+        let o = parse(&["--arch", "host", "--dry-run", "--base", "origin/main"]).unwrap();
+        assert!(!o.all && o.dry_run);
+        assert_eq!(o.base, "origin/main");
+    }
+
+    #[test]
+    fn options_refuse_what_they_do_not_know() {
+        assert_eq!(
+            parse(&["--arch", "arm"]).unwrap_err(),
+            "--arch is host or all, not arm"
+        );
+        assert_eq!(parse(&["--base"]).unwrap_err(), "--base takes a value");
+        assert_eq!(parse(&["--force"]).unwrap_err(), "unknown argument --force");
+        assert!(parse(&["--from-ci", "d", "--dry-run"]).is_err());
+        assert_eq!(
+            parse(&["--dry-run", "--prune"]).unwrap_err(),
+            "--prune removes rows; it takes no --dry-run"
+        );
+    }
+}

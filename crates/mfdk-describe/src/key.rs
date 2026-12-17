@@ -153,6 +153,11 @@ impl std::fmt::Display for UnpinnedExtension {
 
 impl std::error::Error for UnpinnedExtension {}
 
+/// The core content version of this MFDK: the version of the entry
+/// semantics and of the hashing and fingerprint rules, golden rows'
+/// included. A release that changes one of them raises it.
+pub const CONTENT_VERSION: u32 = 1;
+
 /// What the replica core and the binary add to the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Core {

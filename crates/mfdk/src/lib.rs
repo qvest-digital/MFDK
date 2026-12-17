@@ -4,6 +4,10 @@
 //! with the derives [`Parameters`], [`Commands`] and [`State`], names
 //! itself with [`function`], and declares the rest in
 //! [`Component::describe`].
+//!
+//! `mfdk::test::Harness`, with the `harness` feature that only tests turn
+//! on, runs a function offline for its tests; [`golden`] is the golden
+//! mode of a function's binary.
 
 pub use mfdk_describe::declare::{
     AsValue, Commands, FlowId, Function, Idx, OutputName, Param, Parameters, Rational, Role,
@@ -22,6 +26,11 @@ pub use mfdk_describe::tick::{
 };
 pub use mfdk_macros::{Commands, Parameters, State, function};
 pub use mfdk_rt::host::Signal;
+
+pub mod golden;
+mod offline;
+#[cfg(feature = "harness")]
+pub mod test;
 
 #[doc(hidden)]
 pub mod __private {

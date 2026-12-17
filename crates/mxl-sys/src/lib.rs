@@ -27,6 +27,10 @@
 
 include!("bindings.rs");
 
+/// Where a function's image holds the domain runtime's libmxl, the path
+/// a function's binary loads it from.
+pub const LIBMXL_PATH: &str = "/opt/mxl/lib/libmxl.so.1";
+
 #[cfg(test)]
 mod tests {
     use super::Libmxl;

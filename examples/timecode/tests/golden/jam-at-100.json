@@ -1,0 +1,7 @@
+{
+  "range": [0, 110],
+  "commands": [
+    {"at": 40, "set_user_bits": {"bits": 165}},
+    {"at": 100, "jam": {"tc_frames": 180000}}
+  ]
+}
