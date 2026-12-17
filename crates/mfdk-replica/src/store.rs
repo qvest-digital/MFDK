@@ -902,6 +902,35 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_using_a_digest_the_build_lacks_is_never_stored() {
+        use crate::entry::{Body, Entry as Log};
+        let enable = |digest| {
+            let body = Body::EnableCommands(vec![("cut".into(), [digest; 32])]);
+            let bytes = Log {
+                e_ns: 0,
+                floor_ns: 0,
+                body,
+            }
+            .encode()
+            .unwrap();
+            entry(1, &bytes)
+        };
+        let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        crate::timeline::guard(&store, known.clone()).unwrap();
+        store.keep(vec![enable(1)]).unwrap();
+        assert!(store.keep(vec![enable(2)]).is_err());
+        assert_eq!(store.exit_code(), Some(78));
+        // At start, over what the store holds.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.keep(vec![enable(2)]).unwrap();
+        let err = crate::timeline::guard(&store, known).unwrap_err();
+        assert_eq!(err.exit_code(), 78);
+    }
+
+    #[test]
     fn a_snapshot_comes_due_by_bytes_or_by_entries_and_a_save_resets_it() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 64 << 20).unwrap();

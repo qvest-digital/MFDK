@@ -50,3 +50,36 @@ impl State for Log {
         Ok(())
     }
 }
+
+/// A state the test reads while a voter runs it.
+pub struct Shared<S>(pub Arc<Mutex<S>>);
+
+impl<S> Clone for Shared<S> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<S> Shared<S> {
+    pub fn new(state: S) -> Self {
+        Shared(Arc::new(Mutex::new(state)))
+    }
+
+    pub fn get(&self) -> MutexGuard<'_, S> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl<S: State> State for Shared<S> {
+    fn apply(&mut self, log_id: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
+        self.get().apply(log_id, body)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.get().encode()
+    }
+
+    fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.get().decode(bytes)
+    }
+}

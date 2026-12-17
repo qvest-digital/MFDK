@@ -11,16 +11,20 @@ use std::collections::BTreeMap;
 
 use openraft::LogId;
 
-use crate::admission::{Admission, Admitted};
-use crate::entry::{Body, CommandId, Entry, Envelope};
+use crate::admission::{Admission, Admitted, entry_lacking};
+use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope};
 use crate::state::State;
+use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
 
-#[derive(Default)]
+/// The command log's state. A snapshot holds the admission state and the
+/// commands not yet taken out by [`Commands::due`].
 pub struct Commands {
+    /// The command digests of this build.
+    known: BTreeMap<String, CommandDigest>,
     admission: Admission,
     pending: BTreeMap<Slot, Envelope>,
     /// What admission did with each command since the last
@@ -28,7 +32,28 @@ pub struct Commands {
     outcomes: Vec<(u64, CommandId, Admitted)>,
 }
 
+/// Refuses, with exit 78, every entry `store` holds or later stores that
+/// enables or uses a command digest outside `known`.
+pub fn guard(store: &Store, known: BTreeMap<String, CommandDigest>) -> Result<(), Error> {
+    store.guard(
+        move |body| match entry_lacking(&Entry::decode(body)?, &known) {
+            Some((command, _)) => Err(Error::UnknownDigest { command }),
+            None => Ok(()),
+        },
+    )
+}
+
 impl Commands {
+    /// An empty command log for a build that knows the commands `known`.
+    pub fn new(known: BTreeMap<String, CommandDigest>) -> Commands {
+        Commands {
+            known,
+            admission: Admission::default(),
+            pending: BTreeMap::new(),
+            outcomes: Vec::new(),
+        }
+    }
+
     pub fn admission(&self) -> &Admission {
         &self.admission
     }
@@ -55,6 +80,9 @@ impl State for Commands {
             return Ok(());
         };
         let entry = Entry::decode(body)?;
+        if let Some((command, _)) = entry_lacking(&entry, &self.known) {
+            return Err(Error::UnknownDigest { command });
+        }
         let index = log_id.index;
         let outcomes = self.admission.admit(index, &entry)?;
         if let Body::Commands(commands) = entry.body {
@@ -76,13 +104,14 @@ impl State for Commands {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let (admission, pending) =
+        let (admission, pending): (Admission, _) =
             postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
-        *self = Commands {
-            admission,
-            pending,
-            outcomes: Vec::new(),
-        };
+        if let Some((command, _)) = admission.lacking(&self.known) {
+            return Err(Error::UnknownDigest { command });
+        }
+        self.admission = admission;
+        self.pending = pending;
+        self.outcomes.clear();
         Ok(())
     }
 }
@@ -137,8 +166,12 @@ mod tests {
         entry.encode().unwrap()
     }
 
+    fn known() -> Commands {
+        Commands::new(BTreeMap::from([("cut".into(), [1; 32])]))
+    }
+
     fn enabled() -> Commands {
-        let mut c = Commands::default();
+        let mut c = known();
         let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
         c.apply(at(1), Some(&enable)).unwrap();
         c
@@ -192,7 +225,7 @@ mod tests {
         let mut c = enabled();
         let first = body(Body::Commands(vec![command(1, Some("k"), 9 * S)]));
         c.apply(at(2), Some(&first)).unwrap();
-        let mut restored = Commands::default();
+        let mut restored = known();
         restored.decode(&c.encode()).unwrap();
         let resend = body(Body::Commands(vec![command(2, Some("k"), 9 * S)]));
         restored.apply(at(3), Some(&resend)).unwrap();
@@ -204,9 +237,25 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_enabling_a_digest_the_build_lacks_is_refused() {
+        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]));
+        let err = other.decode(&enabled().encode()).unwrap_err();
+        assert_eq!(err.exit_code(), 78);
+    }
+
+    #[test]
     fn an_entry_another_build_wrote_stops_the_log() {
         let mut c = enabled();
         let err = c.apply(at(2), Some(&[0xff, 0xff, 0xff])).unwrap_err();
         assert_eq!(err.exit_code(), 78);
+    }
+
+    #[test]
+    fn an_entry_needing_a_digest_the_build_lacks_stops_the_log_at_apply() {
+        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]));
+        let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
+        let err = other.apply(at(1), Some(&enable)).unwrap_err();
+        assert_eq!(err.exit_code(), 78);
+        assert!(other.admission().enabled().is_empty());
     }
 }
