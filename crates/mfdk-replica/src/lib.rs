@@ -12,6 +12,7 @@
 
 use std::io::Cursor;
 
+pub mod admission;
 pub mod contact;
 pub mod entry;
 mod error;
