@@ -889,9 +889,18 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
         let ids: Vec<_> = outcomes.iter().map(|&(_, id, a)| (id, a)).collect();
         assert_eq!(ids, expected, "voter {}", voter.id);
         indices.push(outcomes.iter().map(|o| o.0).collect::<Vec<_>>());
-        let due: Vec<_> = state.due(2 * S).into_iter().map(|(_, e)| e.id).collect();
+        let due: Vec<_> = state
+            .advance(2 * S, |_| false, |_| vec![])
+            .into_iter()
+            .map(|(_, e)| e.id)
+            .collect();
         assert_eq!(due, [CommandId([1; 16]), CommandId([5; 16])]);
-        assert_eq!(state.due(3600 * S + 10).len(), 1, "voter {}", voter.id);
+        assert_eq!(
+            state.advance(3600 * S + 10, |_| false, |_| vec![]).len(),
+            1,
+            "voter {}",
+            voter.id
+        );
     }
     assert_eq!(indices[0], indices[1]);
     for voter in v {

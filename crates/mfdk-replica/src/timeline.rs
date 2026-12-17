@@ -3,9 +3,12 @@
 //! [`Commands`] is the replicated [`State`] of a function's command log.
 //! At each commit it runs the admission layer and files every admitted
 //! command under (apply point, log index, position in entry). The
-//! replica takes commands out through [`Commands::due`] as its apply
+//! replica takes commands out through [`Commands::advance`] as its apply
 //! deadline passes their apply points, so a command scheduled far ahead
-//! holds back none stamped earlier.
+//! holds back none stamped earlier, and records the function's state at
+//! that tick boundary in the same step. A snapshot therefore holds the
+//! function's state and the commands still to apply to it, both at one
+//! boundary.
 
 use std::collections::BTreeMap;
 
@@ -20,13 +23,18 @@ use crate::{Error, NodeId};
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
 
-/// The command log's state. A snapshot holds the admission state and the
-/// commands not yet taken out by [`Commands::due`].
+/// The command log's state. A snapshot holds the admission state, the
+/// commands not yet taken out by [`Commands::advance`], and the function's
+/// state as that call left it.
 pub struct Commands {
     /// The command digests of this build.
     known: BTreeMap<String, CommandDigest>,
     admission: Admission,
     pending: BTreeMap<Slot, Envelope>,
+    /// The tick boundary the last [`Commands::advance`] reached, and the
+    /// function's state there, as the function encodes it.
+    through: u64,
+    product: Vec<u8>,
     /// What admission did with each command since the last
     /// [`Commands::take_outcomes`], by log index. Not part of a snapshot.
     outcomes: Vec<(u64, CommandId, Admitted)>,
@@ -50,6 +58,8 @@ impl Commands {
             known,
             admission: Admission::default(),
             pending: BTreeMap::new(),
+            through: 0,
+            product: Vec::new(),
             outcomes: Vec::new(),
         }
     }
@@ -58,13 +68,38 @@ impl Commands {
         &self.admission
     }
 
-    /// The admitted commands whose apply point is at or before `through`,
-    /// in apply order, taken out of the timeline.
-    pub fn due(&mut self, through: u64) -> Vec<(Slot, Envelope)> {
-        let later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
-        std::mem::replace(&mut self.pending, later)
-            .into_iter()
-            .collect()
+    /// Takes out the admitted commands whose apply point is at or before
+    /// `through`, in apply order, and hands them to `reduce`, which applies
+    /// them to the function's state and returns it encoded. Both happen in
+    /// one call, so a snapshot never holds a state without the commands
+    /// that led to it, or the commands twice. A command of an entry
+    /// `unresolved` names by log index stays until the leader decides it:
+    /// a tick from its apply point is computed without it.
+    pub fn advance(
+        &mut self,
+        through: u64,
+        unresolved: impl Fn(u64) -> bool,
+        reduce: impl FnOnce(&[(Slot, Envelope)]) -> Vec<u8>,
+    ) -> Vec<(Slot, Envelope)> {
+        let mut later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
+        let mut due = Vec::new();
+        for (slot, envelope) in std::mem::take(&mut self.pending) {
+            if unresolved(slot.1) {
+                later.insert(slot, envelope);
+            } else {
+                due.push((slot, envelope));
+            }
+        }
+        self.pending = later;
+        self.product = reduce(&due);
+        self.through = self.through.max(through);
+        due
+    }
+
+    /// The tick boundary the function's state was last recorded at, and
+    /// that state as the function encoded it; empty before the first.
+    pub fn product(&self) -> (u64, &[u8]) {
+        (self.through, &self.product)
     }
 
     /// What admission did with each command committed since the last
@@ -100,17 +135,20 @@ impl State for Commands {
     }
 
     fn encode(&self) -> Vec<u8> {
-        postcard::to_stdvec(&(&self.admission, &self.pending)).expect("the state encodes")
+        let state = (&self.admission, &self.pending, self.through, &self.product);
+        postcard::to_stdvec(&state).expect("the state encodes")
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let (admission, pending): (Admission, _) =
+        let (admission, pending, through, product): (Admission, _, _, _) =
             postcard::from_bytes(bytes).map_err(|e| Error::StateUndecodable(e.to_string()))?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
         }
         self.admission = admission;
         self.pending = pending;
+        self.through = through;
+        self.product = product;
         self.outcomes.clear();
         Ok(())
     }
@@ -187,7 +225,11 @@ mod tests {
         ]));
         c.apply(at(2), Some(&far)).unwrap();
         c.apply(at(3), Some(&near)).unwrap();
-        let due: Vec<_> = c.due(2 * S).into_iter().map(|(s, e)| (s, e.id)).collect();
+        let due: Vec<_> = c
+            .advance(2 * S, |_| false, |_| vec![])
+            .into_iter()
+            .map(|(s, e)| (s, e.id))
+            .collect();
         assert_eq!(
             due,
             [
@@ -195,8 +237,8 @@ mod tests {
                 ((2 * S, 3, 1), CommandId([3; 16]))
             ]
         );
-        assert!(c.due(3599 * S).is_empty());
-        assert_eq!(c.due(3600 * S).len(), 1);
+        assert!(c.advance(3599 * S, |_| false, |_| vec![]).is_empty());
+        assert_eq!(c.advance(3600 * S, |_| false, |_| vec![]).len(), 1);
     }
 
     #[test]
@@ -206,7 +248,7 @@ mod tests {
         let resend = body(Body::Commands(vec![command(2, Some("k"), 2 * S)]));
         c.apply(at(2), Some(&first)).unwrap();
         c.apply(at(3), Some(&resend)).unwrap();
-        assert_eq!(c.due(u64::MAX).len(), 1);
+        assert_eq!(c.advance(u64::MAX, |_| false, |_| vec![]).len(), 1);
         assert_eq!(
             c.take_outcomes(),
             [
@@ -233,7 +275,56 @@ mod tests {
             restored.take_outcomes()[..],
             [(3, _, Admitted::Duplicate(_))]
         ));
-        assert_eq!(restored.due(9 * S).len(), 1);
+        assert_eq!(restored.advance(9 * S, |_| false, |_| vec![]).len(), 1);
+    }
+
+    // The function's state and the commands still to apply to it are
+    // recorded at one boundary: a replica restored from the snapshot
+    // applies each command once.
+    #[test]
+    fn a_snapshot_holds_the_function_state_at_the_last_boundary() {
+        let mut c = enabled();
+        let two = body(Body::Commands(vec![
+            command(1, None, 2 * S),
+            command(2, None, 3 * S),
+        ]));
+        c.apply(at(2), Some(&two)).unwrap();
+        let applied = c.advance(
+            2 * S,
+            |_| false,
+            |due| {
+                assert_eq!(due.len(), 1);
+                b"one applied".to_vec()
+            },
+        );
+        assert_eq!(applied[0].1.id, CommandId([1; 16]));
+        let mut restored = known();
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(restored.product(), (2 * S, &b"one applied"[..]));
+        let rest = restored.advance(3 * S, |_| false, |_| b"two".to_vec());
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].1.id, CommandId([2; 16]));
+    }
+
+    // An entry this replica holds unresolved is not applied at its apply
+    // point; it waits for the leader's decision.
+    #[test]
+    fn an_unresolved_entry_stays_for_its_decision() {
+        let mut c = enabled();
+        c.apply(
+            at(2),
+            Some(&body(Body::Commands(vec![command(1, None, S)]))),
+        )
+        .unwrap();
+        c.apply(
+            at(3),
+            Some(&body(Body::Commands(vec![command(2, None, S)]))),
+        )
+        .unwrap();
+        let due = c.advance(2 * S, |index| index == 2, |_| vec![]);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, (S, 3, 0));
+        assert_eq!(c.advance(2 * S, |_| false, |_| vec![]).len(), 1);
     }
 
     #[test]
@@ -302,7 +393,7 @@ mod tests {
                 let one = entry(2 * S, 2 * S, vec![command(1, Some(&key), S)]);
                 c.apply(at(index.next().unwrap()), Some(&one)).unwrap();
             }
-            assert_eq!(c.due(S).len(), 600);
+            assert_eq!(c.advance(S, |_| false, |_| vec![]).len(), 600);
             c.take_outcomes();
             // A full set at the floor, then entries whose E passes it:
             // admission counts it no more, the engine has yet to take it.
