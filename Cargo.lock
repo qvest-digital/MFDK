@@ -1028,6 +1028,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-golden"
+version = "0.0.0"
+dependencies = [
+ "mfdk-describe",
+ "serde_json",
+]
+
+[[package]]
 name = "mfdk-lint"
 version = "0.0.0"
 dependencies = [
