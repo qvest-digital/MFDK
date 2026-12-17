@@ -23,6 +23,7 @@ pub mod report;
 pub mod stamp;
 pub mod state;
 pub mod store;
+pub mod timeline;
 pub mod wire;
 
 pub use error::Error;

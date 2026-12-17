@@ -770,3 +770,105 @@ async fn a_voter_snapshots_once_due_and_keeps_8_entries_below() {
     due.abort();
     v.stop().await;
 }
+
+/// The body of an entry holding `request` received at `tai` by `replica`.
+fn command(id: u8, args: u8, replica: u64, tai: u64) -> Vec<u8> {
+    use mfdk_replica::entry::*;
+    let request = Request {
+        key: Some("k".into()),
+        principal: Principal::default(),
+        name: "cut".into(),
+        digest: [1; 32],
+        args: vec![args],
+        requested: Requested::Relative(1_000_000_000),
+        late: Late::Earliest,
+        expires: None,
+    };
+    let envelope =
+        Envelope::receive(request, CommandId([id; 16]), Receipt { replica, tai }).unwrap();
+    let stamp = Stamp {
+        apply_at: tai + 1_000_000_000,
+        floor: tai,
+        lead: 0,
+        late_by: 0,
+        term: 1,
+    };
+    let body = Body::Commands(vec![(envelope, stamp)]);
+    Entry {
+        e_ns: tai,
+        floor_ns: tai,
+        body,
+    }
+    .encode()
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
+    use mfdk_replica::admission::Admitted;
+    use mfdk_replica::entry::{Body, CommandId, Entry};
+    use mfdk_replica::state::State;
+    use mfdk_replica::timeline::Commands;
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| TempDir::new().unwrap());
+    let mut v = three(&ca, &dirs).await;
+    let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
+    let enable = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: enable,
+    }
+    .encode()
+    .unwrap();
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), &enable).await;
+    write(
+        &v[0].raft,
+        &v.iter().collect::<Vec<_>>(),
+        &command(1, 7, 1, 5),
+    )
+    .await;
+
+    v.remove(0).stop().await;
+    let leader = v[0]
+        .raft
+        .wait(WAIT)
+        .metrics(|m| m.current_leader.is_some_and(|l| l != 1), "a new leader")
+        .await
+        .unwrap()
+        .current_leader
+        .unwrap();
+    let leader = &v.iter().find(|x| x.id == leader).unwrap().raft;
+    let both: Vec<_> = v.iter().collect();
+    // The client resends through another replica, later; then reuses the
+    // key for other arguments.
+    write(leader, &both, &command(2, 7, 2, 9)).await;
+    write(leader, &both, &command(3, 8, 2, 9)).await;
+
+    let admitted = |voter: &Voter| {
+        let mut commands = Commands::default();
+        for (i, body) in voter.log.bodies().iter().enumerate() {
+            let at = openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), i as u64);
+            commands.apply(at, Some(body)).unwrap();
+        }
+        let outcomes = commands.take_outcomes();
+        outcomes
+            .into_iter()
+            .map(|(_, id, a)| (id, a))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        (CommandId([1; 16]), Admitted::Yes),
+        (CommandId([2; 16]), Admitted::Duplicate(CommandId([1; 16]))),
+        (
+            CommandId([3; 16]),
+            Admitted::Refused("idempotency_mismatch"),
+        ),
+    ];
+    for voter in &v {
+        assert_eq!(admitted(voter), expected, "voter {}", voter.id);
+    }
+    for voter in v {
+        voter.stop().await;
+    }
+}
