@@ -1,0 +1,171 @@
+# Golden rows and `mfdk bless`
+
+A golden row pins what a function computes for one scenario: a hash per
+output and a hash of the state after each command. Rows are recorded per
+target triple, since identical results are claimed within one arch only.
+A content change that is not paired with a version bump fails CI.
+
+## The harness
+
+`mfdk::test::Harness::<F>` runs `reduce`, `derive` and `process` over a
+range of indices of the function's clock domain, for the function's own
+tests. It opens no MXL domain, reads no clock and starts no RT thread.
+It writes no row.
+
+- Commands apply at their index, before the tick whose range holds it;
+  commands at one index apply in the order given. A command at or after
+  the range's end is refused.
+- An input is fed from a synth, or reads `Missing` on every tick. A synth
+  never changes under its name; a changed generator gets a new name.
+  `index-stamp@1` fills a data grain with the tick's index as
+  little-endian `u64`s, and gives an event input one event holding the
+  index. A function that ignores its input or skips a tick changes its
+  hashes.
+- The content code runs on threads under the tick threads' denormal
+  mode, read back on each thread before its first call and after every
+  call to `reduce`, `derive` and `process`.
+- Data and event ports run; audio and video ports are refused.
+- Index math is the offline copy of libmxl's two conversions,
+  `mfdk_time::Harness`. The module exists only with the `mfdk` feature
+  `harness`, which a test's dev-dependency turns on:
+
+  ```toml
+  [dev-dependencies]
+  mfdk = { path = "...", features = ["harness"] }
+  ```
+
+  A release build does not unify dev-dependency features, so the
+  function's binary carries no copy of the index math.
+
+## Scenarios and rows
+
+A scenario is `tests/golden/<name>.json` in the function's crate:
+
+```json
+{
+  "range": [0, 110],
+  "config": {"grain_rate": {"numerator": 50, "denominator": 1}},
+  "inputs": {"src": "index-stamp@1"},
+  "commands": [{"at": 100, "jam": {"tc_frames": 180000}}]
+}
+```
+
+`config` holds parameters that differ from their defaults, `inputs` a
+synth per input and `commands` each command at an index within the
+range, with its arguments in the codec's encoding. Only `range` is
+required.
+
+Its rows are `tests/golden/<name>.rows.json`, written only by
+`mfdk bless`: one canonical JSON row per line, in key order. A row's key
+is
+
+| part | from |
+|---|---|
+| core content version | the MFDK's hashing and entry rules |
+| compute version | `#[mfdk::function(compute_version = N)]` |
+| state version | `#[mfdk(version = N)]` on the state |
+| scenario | the file name |
+| target triple | the binary that computed it |
+
+An output's hash covers, per tick, the index, the outcome and, where
+`process` took the grain, its bytes up to `maxBytes`. A row computed
+under emulation carries `"emulated": true`. A version bump adds a row; a
+merged row is never edited.
+
+## Golden mode
+
+The golden runner is the function's own binary, its release build, as
+`<binary> --mfdk-golden <scenario> <out>`. It loads libmxl from
+`/opt/mxl/lib/libmxl.so.1`, the path the function's image holds the
+domain runtime at, and takes its index math from it. It writes the
+scenario's row for its own triple to `<out>`, after three runs of the
+same calls the harness makes:
+
+| run | range | threads | placement and timing | must equal the plain run's |
+|---|---|---|---|---|
+| plain | the scenario's | one | as allocated | -- |
+| perturbed | the scenario's | one per tick, running its commands, `derive` and `process` | inputs, outputs, state, parameters and the function's own value placed anew after an allocation whose size varies with the index; every fourth tick starts 1 ms late | output and state hashes |
+| later start | its second half | one per tick | as perturbed | each shared tick's output digests, and the state hash |
+
+The later start is what a joiner of a function of state class
+`stateless` does: it starts from the state alone, so signal history in
+`process` fails it. A function of class `unbounded` gets no later-start
+run.
+
+A run that differs, or a denormal mode that does not hold, fails with
+exit 1. A debug build writes no row and exits 0 with `skip profile`.
+
+| id | fails when |
+|---|---|
+| MFDK-DET-002 | a perturbed or later-start run differs from the plain run, or the denormal mode does not hold |
+| MFDK-GLD-001 | a committed row is missing or differs from the result; the line names the class |
+
+## The bless flow
+
+```mermaid
+flowchart TD
+  subgraph local[mfdk bless on the author's host]
+    N[host triple: release binary, native] --> W[rows written to tests/golden]
+    E[other triples: release binary under qemu-user, tagged emulated] --> W
+  end
+  W --> PR[push]
+  subgraph ci[CI, each arch's cell]
+    DR[native dry run of the cell's own triple] --> C{same as the committed rows, judged against the merge base?}
+    C -- yes --> G[green]
+    C -- no --> F[fail, naming the class]
+    DR --> A[artifact golden-rows-triple]
+  end
+  PR --> ci
+  A -. mfdk bless --from-ci .-> W
+```
+
+`mfdk bless [--arch host|all] [--dry-run] [--prune] [--from-ci <dir>]
+[--base <ref>] [--manifest-path <Cargo.toml>]`:
+
+- builds the binary with `cargo build --release --target <triple>` for
+  each triple of the descriptor's `platforms`, with no flags of its own,
+  and refuses a build that compiles `mfdk-time` with the feature
+  `harness`. The host's triple runs natively. With `--arch all`, the
+  default, every other triple runs through the kernel's binfmt_misc
+  emulator for its arch, with `QEMU_CPU=max`; that needs the triple's
+  Rust target, a linker in `CARGO_TARGET_<TRIPLE>_LINKER`, a qemu-user
+  registered with binfmt_misc, and `QEMU_LD_PREFIX` naming a sysroot of
+  that arch with its glibc and libstdc++ and the domain runtime's libmxl
+  under `opt/mxl/lib`;
+- writes new rows and replaces this branch's own rows, and removes this
+  branch's rows of a computed scenario and triple at versions the build
+  no longer computes. A native result that differs from a row held at
+  the merge base of `HEAD` and `--base` (default `origin/HEAD`) is
+  refused with exit 3: fix the code, or raise the compute or state
+  version. An emulated result replaces only an emulated row of this
+  branch; one that differs from a native or merged row is printed as a
+  note and not written;
+- `--dry-run` writes nothing into the tree. It names each difference's
+  class, leaves the native rows under
+  `target/mfdk/golden/<triple>/<package>/` and exits 1 on any
+  difference. It takes no `--prune` or `--from-ci`;
+- `--from-ci <dir>` adopts the native rows of a CI run's artifacts, as
+  `gh run download <run> -p 'golden-rows-*' -D <dir>` lays them out, for
+  this package's scenarios on the triples the host cannot run natively.
+  It replaces a missing, emulated or stale row of this branch, never a
+  merged one or one with equal hashes, which keeps its tag;
+- `--prune` removes rows whose scenario or triple the build no longer
+  produces, merged ones too.
+
+A missing merge base, such as in a shallow clone, is an error with exit
+2, `no_baseline`.
+
+In CI each arch's cell runs `mfdk bless --dry-run --arch host` natively
+for every example, in the distribution libmxl was built on, with that
+arch's libmxl from the `domain-runtime` job at `/opt/mxl`.
+
+## The three classes
+
+| class | the row | cleared by |
+|---|---|---|
+| missed bless | is missing; is this branch's and differs from a result of its kind; is this branch's at versions the build no longer computes; or its scenario or triple is no longer built | `mfdk bless`; `mfdk bless --prune` |
+| emulation mismatch | is this branch's, tagged emulated, and differs from the native result | `mfdk bless --from-ci` |
+| unintended change | is held at the merge base and differs from the native result, or was changed or removed in the tree | fixing the code, or a version bump |
+
+A merged row passed a native dry run and is confirmed; its `emulated`
+tag stays as a record of where it was first computed.

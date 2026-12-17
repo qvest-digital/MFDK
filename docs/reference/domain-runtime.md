@@ -75,7 +75,9 @@ the tag as well, but a cached build skips that check.
 The `domain-runtime` job runs on amd64 and arm64:
 
 1. tests `key.sh`;
-2. builds the `runtime` target and prints the key;
+2. builds the `runtime` target, uploads it as the artifact
+   `domain-runtime-<arch>`, from which the golden job loads libmxl
+   ([Golden rows](../concepts/goldens.md)), and prints the key;
 3. builds the `bindings` target and fails if `bindings.rs` differs;
 4. sets the runner kernel's TAI offset to 37 ([Time](time.md));
 5. runs the tests of `mxl-sys` and `mfdk-time` in a Debian trixie
