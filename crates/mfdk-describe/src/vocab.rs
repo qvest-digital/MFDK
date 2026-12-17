@@ -190,6 +190,9 @@ pub struct Field {
     pub doc: Option<String>,
     /// Left out of the view a client reads, on state fields.
     pub view_skip: bool,
+    /// The only values the field takes, on `Rational` parameters: an
+    /// allowed-rate set.
+    pub one_of: Option<Vec<Value>>,
 }
 
 /// Whether a rendering carries descriptions.
@@ -234,6 +237,9 @@ pub enum VocabErrorKind {
     NotAStruct,
     /// A parameter named [`RESERVED_PARAMETER`].
     Reserved,
+    /// An allowed set on a type other than `Rational`, empty, with a
+    /// repeated value or one outside the type, or without the default.
+    OneOf,
     /// One name given to two different types.
     RefConflict(String),
 }
@@ -252,6 +258,10 @@ impl fmt::Display for VocabError {
             VocabErrorKind::MissingDefault => "state field without a default".to_owned(),
             VocabErrorKind::MissingChange => "parameter without a change class".to_owned(),
             VocabErrorKind::NotAStruct => "parameter set is not a struct".to_owned(),
+            VocabErrorKind::OneOf => {
+                "one_of on a type other than Rational, empty, repeated or without the default"
+                    .to_owned()
+            }
             VocabErrorKind::Reserved => {
                 format!("parameter name `{RESERVED_PARAMETER}` is the MFDK's")
             }
@@ -279,6 +289,7 @@ impl Field {
             change: None,
             doc: None,
             view_skip: false,
+            one_of: None,
         }
     }
 
@@ -302,6 +313,12 @@ impl Field {
         self
     }
 
+    /// Restricts a `Rational` field to `values`, which hold its default.
+    pub fn with_one_of(mut self, values: Vec<Value>) -> Self {
+        self.one_of = Some(values);
+        self
+    }
+
     /// The field's entry in the vocabulary form: its type's object with
     /// `default`, `change`, `view` and `description` beside the type name.
     pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
@@ -319,6 +336,9 @@ impl Field {
         }
         if self.view_skip {
             entry.insert("view".to_owned(), "skip".into());
+        }
+        if let Some(values) = &self.one_of {
+            entry.insert("oneOf".to_owned(), values.clone().into());
         }
         if let (Docs::Include, Some(doc)) = (docs, &self.doc) {
             entry.insert("description".to_owned(), doc.as_str().into());
@@ -338,6 +358,18 @@ impl Field {
         if let Some(default) = &self.default {
             codec::complete(&self.ty, default)
                 .map_err(|e| VocabError::here(VocabErrorKind::Default(e)))?;
+        }
+        if let Some(values) = &self.one_of {
+            let mut seen = std::collections::BTreeSet::new();
+            let valid = self.ty == Type::Rational
+                && !values.is_empty()
+                && values
+                    .iter()
+                    .all(|v| codec::complete(&self.ty, v).is_ok() && seen.insert(v.to_string()))
+                && self.default.as_ref().is_none_or(|d| values.contains(d));
+            if !valid {
+                return Err(VocabError::here(VocabErrorKind::OneOf));
+            }
         }
         Ok(())
     }
@@ -616,6 +648,9 @@ impl Type {
                     }
                     if let Some(doc) = &f.doc {
                         schema.insert("description".to_owned(), doc.as_str().into());
+                    }
+                    if let Some(values) = &f.one_of {
+                        schema.insert("enum".to_owned(), values.clone().into());
                     }
                     properties.insert(f.name.clone(), Value::Object(schema));
                 }
@@ -1018,5 +1053,41 @@ mod tests {
             field.vocabulary(Docs::Omit).unwrap()["default"],
             json!({"a": true, "b": 7})
         );
+    }
+
+    #[test]
+    fn an_allowed_set_is_a_rational_parameters_and_holds_its_default() {
+        let rate = |v: &str| {
+            let (n, d) = v.split_once('/').unwrap();
+            json!({"numerator": n.parse::<i64>().unwrap(), "denominator": d.parse::<i64>().unwrap()})
+        };
+        let field = |default: &str, set: &[&str]| {
+            Field::new("rate", Type::Rational)
+                .with_default(rate(default))
+                .with_change(Change::Breaking)
+                .with_one_of(set.iter().map(|v| rate(v)).collect())
+        };
+        let ok = field("50/1", &["25/1", "50/1"]);
+        assert_eq!(
+            ok.vocabulary(Docs::Omit).unwrap()["oneOf"],
+            json!([rate("25/1"), rate("50/1")])
+        );
+        let schema = Type::Struct { fields: vec![ok] }.json_schema().unwrap();
+        assert_eq!(
+            schema["properties"]["rate"]["enum"],
+            json!([rate("25/1"), rate("50/1")])
+        );
+        for bad in [
+            field("50/1", &["25/1"]),
+            field("50/1", &[]),
+            field("50/1", &["50/1", "50/1"]),
+            field("50/1", &["50/1", "1/0"]),
+            Field::new("n", Type::int(IntKind::U8))
+                .with_default(json!(1))
+                .with_one_of(vec![json!(1)]),
+        ] {
+            let e = bad.vocabulary(Docs::Omit).unwrap_err();
+            assert_eq!(e.kind, VocabErrorKind::OneOf, "{e}");
+        }
     }
 }

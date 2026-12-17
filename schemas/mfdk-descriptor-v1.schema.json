@@ -269,6 +269,7 @@
         "default": true,
         "change": {"enum": ["roll", "key", "breaking"]},
         "view": {"const": "skip"},
+        "oneOf": {"type": "array", "minItems": 1, "uniqueItems": true},
         "description": {"$ref": "#/$defs/text"}
       },
       "unevaluatedProperties": false

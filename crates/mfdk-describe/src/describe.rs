@@ -366,7 +366,7 @@ pub struct DomainDecl {
     pub(crate) rate: Option<Rate>,
     pub(crate) block: Expr,
     execution: Option<Exec>,
-    depth: u8,
+    pub(crate) depth: u8,
     pub(crate) compute_us: Option<u32>,
     params_pool_bytes: u64,
 }
@@ -632,13 +632,17 @@ impl Expr {
         }
     }
 
-    /// The default and the largest value of a count at `at`: the literal
-    /// for both, or those of the integer parameter of `params` it names.
-    /// A count is at least 1.
-    pub(crate) fn bounds(&self, params: &Type, at: &str) -> Result<(u64, u64), DescribeError> {
+    /// The default and the values of a count at `at`: the literal, or
+    /// those of the integer parameter of `params` it names. A count is at
+    /// least 1.
+    pub(crate) fn bounds(
+        &self,
+        params: &Type,
+        at: &str,
+    ) -> Result<(u64, RangeInclusive<u64>), DescribeError> {
         let name = match self {
             Expr::Lit(0) => return Err(DescribeError::new(at, "a count of zero")),
-            Expr::Lit(n) => return Ok((u64::from(*n), u64::from(*n))),
+            Expr::Lit(n) => return Ok((u64::from(*n), u64::from(*n)..=u64::from(*n))),
             Expr::Param(name) => *name,
         };
         let Type::Struct { fields } = params else {
@@ -660,7 +664,8 @@ impl Expr {
             ));
         }
         let default = default.as_u64().expect("a validated default");
-        Ok((default, u64::try_from(*range.end()).expect("at least 1")))
+        let bound = |n: i64| u64::try_from(n).expect("at least 1");
+        Ok((default, bound(*range.start())..=bound(*range.end())))
     }
 }
 
@@ -916,7 +921,7 @@ impl InputDecl {
             input["namePattern"] = pattern.into();
             let card = self.card.clone().unwrap_or(Card::range(1, 1));
             let (_, max) = card.max.bounds(params, &format!("{at}/cardinality/max"))?;
-            if u64::from(card.min) > max {
+            if u64::from(card.min) > *max.end() {
                 return Err(DescribeError::new(
                     format!("{at}/cardinality"),
                     "a cardinality's min is above its max",
@@ -1101,7 +1106,7 @@ pub const DATA_GRAIN_BYTES: u32 = 4096;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputDecl {
     name: &'static str,
-    kind: &'static str,
+    pub(crate) kind: &'static str,
     pattern: Option<&'static str>,
     pub(crate) domain: Option<&'static str>,
     format: Option<String>,

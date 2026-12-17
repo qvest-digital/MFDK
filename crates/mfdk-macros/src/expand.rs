@@ -93,7 +93,11 @@ fn field(f: &NamedField, default: Option<TokenStream>) -> Result<TokenStream> {
     });
     let doc = f.doc.as_ref().map(|d| quote!(.with_doc(#d)));
     let view = f.attrs.view_skip.then(|| quote!(.with_view_skip()));
-    Ok(quote!(#k::vocab::Field::new(#name, #ty) #default #change #doc #view))
+    let one_of = f.attrs.one_of.as_ref().map(|values| {
+        let ty = f.ty;
+        quote!(.with_one_of(::std::vec![#(#k::declare::default_value::<#ty, _>(#values)),*]))
+    });
+    Ok(quote!(#k::vocab::Field::new(#name, #ty) #default #change #doc #view #one_of))
 }
 
 fn declared_default(f: &NamedField) -> Option<TokenStream> {
@@ -153,7 +157,7 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
     };
     let fields = named_fields(
         &data.fields,
-        &["default", "change", "range", "max_len"],
+        &["default", "change", "range", "max_len", "one_of"],
         "a parameter set",
     )?;
     let (k, name) = (krate(), &input.ident);

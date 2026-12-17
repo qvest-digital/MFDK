@@ -19,8 +19,10 @@ const TICK: Domain = Domain::new("tick");
 
 #[derive(mfdk::Parameters, Clone)]
 pub struct Config {
-    #[mfdk(change = breaking, default = "50/1")]
+    #[mfdk(change = breaking, default = "50/1", one_of = ["25/1", "50/1", "60000/1001"])]
     pub rate: Rational,
+    #[mfdk(change = breaking, default = "50/1")]
+    pub free_rate: Rational,
     #[mfdk(change = breaking, default = 48, range = 48..=1024)]
     pub block_samples: u16,
     #[mfdk(change = key, default = 0)]
@@ -165,36 +167,39 @@ fn a_state_whose_default_is_not_its_declared_default_is_refused() {
 }
 
 /// An `unbounded` component of `profile` on a hard-rt domain at `rate`,
-/// one grain per tick, computing `compute_us` per tick.
+/// one grain per tick, computing `compute_us` per tick, two ticks in
+/// flight at 25/1 so the latency bound lies above half a tick.
 fn replay(d: &mut Describe, profile: Profile, rate: Rate, compute_us: u32) {
     base(d);
     d.state_class(StateClass::Unbounded).profile(profile);
+    let depth = if rate == Rate::lit(25, 1) { 2 } else { 1 };
     d.domain(TICK)
         .rate(rate)
         .execution(Exec::HardRt)
+        .depth(depth)
         .compute_us(compute_us);
 }
 
 const LOCKSTEP: Profile = Profile::per_booking(Mode::Lockstep);
 
-// At 50/1 half a tick is 10000 us.
+// At 25/1 half a tick is 20000 us; the latency bound at depth 2 is 32 ms.
 component!(Replay, St, |d: &mut Describe| replay(
     d,
     LOCKSTEP,
-    Rate::lit(50, 1),
-    10_001
+    Rate::lit(25, 1),
+    20_001
 ));
 component!(ReplayWithin, St, |d: &mut Describe| replay(
     d,
     Profile::lockstep().witness(),
-    Rate::lit(50, 1),
-    10_000
+    Rate::lit(25, 1),
+    20_000
 ));
 component!(ReplayWitness, St, |d: &mut Describe| replay(
     d,
     Profile::per_booking(Mode::TwoPlusWitness),
-    Rate::lit(50, 1),
-    10_001
+    Rate::lit(25, 1),
+    20_001
 ));
 // At 60000/1001 half a tick is 8341.7 us.
 component!(Replay5994Within, St, |d: &mut Describe| replay(
@@ -212,19 +217,30 @@ component!(Replay5994Over, St, |d: &mut Describe| replay(
 component!(ReplayAtParameter, St, |d: &mut Describe| replay(
     d,
     LOCKSTEP,
-    Rate::param(Config::RATE),
+    Rate::param(Config::FREE_RATE),
     1
 ));
+// At 60000/1001, the fastest rate of the set, half a tick is 8341.7 us.
+component!(ReplayAtRates, St, |d: &mut Describe| replay(
+    d,
+    LOCKSTEP,
+    Rate::param(Config::RATE),
+    8_342
+));
+// Above half a tick at 60000/1001, within the 8.68 ms hold there.
 component!(ReplaySingleton, St, |d: &mut Describe| replay(
     d,
     Profile::singleton(),
     Rate::param(Config::RATE),
-    10_001
+    8_500
 ));
 component!(StatelessReplicated, St, |d: &mut Describe| {
     base(d);
     d.profile(Profile::lockstep());
-    d.domain(TICK).compute_us(10_001);
+    d.domain(TICK)
+        .rate(Rate::lit(25, 1))
+        .depth(2)
+        .compute_us(20_001);
 });
 
 #[test]
@@ -234,8 +250,11 @@ fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
         descriptor::descriptor::<Replay>(),
         descriptor::descriptor::<ReplayWitness>(),
         descriptor::descriptor::<Replay5994Over>(),
+        descriptor::descriptor::<ReplayAtRates>(),
     ] {
-        assert_eq!(e.unwrap_err().at, at);
+        let e = e.unwrap_err();
+        assert_eq!(e.at, at);
+        assert!(e.reason.contains("half a tick"), "{e}");
     }
     descriptor::descriptor::<ReplayWithin>().unwrap();
     descriptor::descriptor::<Replay5994Within>().unwrap();
@@ -244,9 +263,19 @@ fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
 }
 
 #[test]
-fn an_unbounded_component_offering_redundancy_takes_a_literal_rate() {
+fn a_rate_parameter_of_a_redundant_profile_declares_its_allowed_rates() {
     let e = descriptor::descriptor::<ReplayAtParameter>().unwrap_err();
     assert_eq!(e.at, "/components/0/domains/tick/rate");
+    assert!(e.reason.contains("one_of"), "{e}");
+    let d = descriptor::descriptor::<Profiled<4>>().unwrap();
+    assert_eq!(
+        d["parameters"]["rate"]["oneOf"],
+        json!([
+            {"numerator": 25, "denominator": 1},
+            {"numerator": 50, "denominator": 1},
+            {"numerator": 60000, "denominator": 1001},
+        ])
+    );
 }
 
 component!(NmosOff, St, |d: &mut Describe| {
@@ -367,6 +396,25 @@ fn an_unbounded_component_has_no_pull_domain() {
         assert!(e.reason.contains("pull"), "{e}");
     }
     descriptor::descriptor::<Plain>().unwrap();
+}
+
+/// A data output at 100/1, a 10 ms tick, `depth` ticks in flight.
+fn fast(d: &mut Describe, depth: u8) {
+    base(d);
+    d.domain(TICK)
+        .rate(Rate::lit(100, 1))
+        .depth(depth)
+        .compute_us(1_000);
+}
+component!(FastInPlace, St, |d: &mut Describe| fast(d, 1));
+component!(FastStaged, St, |d: &mut Describe| fast(d, 2));
+
+#[test]
+fn a_grain_held_in_place_needs_a_tick_of_two_contact_windows() {
+    let e = descriptor::descriptor::<FastInPlace>().unwrap_err();
+    assert_eq!(e.at, "/components/0/domains/tick/depth");
+    assert!(e.reason.contains("16 ms"), "{e}");
+    descriptor::descriptor::<FastStaged>().unwrap();
 }
 
 #[test]
@@ -838,7 +886,7 @@ fn a_command_names_a_key() {
 }
 
 /// A mixer at 48 kHz accepting blocks of 48 to 1024 samples, whose
-/// compute is declared at 1024: a tick of 21.3 ms, half of it 10666.7 us.
+/// compute is declared at 1024: a tick of 21.3 ms.
 fn mixer(d: &mut Describe, compute_us: u32) {
     d.state_class(StateClass::Unbounded)
         .profile(Profile::per_booking(Mode::Lockstep).witness());
@@ -846,11 +894,17 @@ fn mixer(d: &mut Describe, compute_us: u32) {
         .rate(Rate::lit(48_000, 1))
         .block(Expr::param(Config::BLOCK_SAMPLES))
         .compute_us(compute_us);
-    d.output(OUT).domain(TICK).format("video/smpte291");
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .identity(Identity::L3)
+        .geometry(Geometry::audio(Expr::lit(2)));
 }
 
-component!(MixerWithin, St, |d: &mut Describe| mixer(d, 10_666));
-component!(MixerOver, St, |d: &mut Describe| mixer(d, 10_667));
+// The latency bound of a depth-1 audio domain is the 10 ms hold, below
+// half the 21.3 ms tick at 1024 samples.
+component!(MixerWithin, St, |d: &mut Describe| mixer(d, 10_000));
+component!(MixerOver, St, |d: &mut Describe| mixer(d, 10_001));
 
 #[test]
 fn compute_is_checked_at_the_largest_block_and_holds_scaled_at_every_smaller_one() {
@@ -863,6 +917,7 @@ fn compute_is_checked_at_the_largest_block_and_holds_scaled_at_every_smaller_one
     );
     let e = descriptor::descriptor::<MixerOver>().unwrap_err();
     assert_eq!(e.at, "/components/0/domains/tick/computeUs");
+    assert!(e.reason.contains("block 1024"), "{e}");
 }
 
 component!(BlockNotAnInteger, St, |d: &mut Describe| {

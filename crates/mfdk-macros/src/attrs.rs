@@ -16,6 +16,7 @@ pub struct FieldAttrs {
     pub range: Option<(i64, i64)>,
     pub max_len: Option<u32>,
     pub view_skip: bool,
+    pub one_of: Option<Vec<LitStr>>,
 }
 
 /// Reads a field's attributes, refusing a key outside `allowed`.
@@ -42,6 +43,7 @@ pub fn field_attrs(attrs: &[Attribute], allowed: &[&str]) -> Result<FieldAttrs> 
                 one_of(meta, &["skip"])?;
                 out.view_skip = true;
             }
+            "one_of" => out.one_of = Some(strings(meta)?),
             _ => unreachable!("keys are checked against `allowed`"),
         }
         Ok(())
@@ -162,7 +164,46 @@ pub fn check_type(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
             format!("`range` reaches outside {min}..={max}"),
         ));
     }
-    check_default(ty, attrs)
+    check_default(ty, attrs)?;
+    check_one_of(ty, attrs)
+}
+
+/// Refuses an allowed set on a type other than `Rational`, an empty one, a
+/// value a `Rational` cannot read, a repeated value, and a literal default
+/// outside the set.
+fn check_one_of(ty: &Type, attrs: &FieldAttrs) -> Result<()> {
+    let Some(values) = &attrs.one_of else {
+        return Ok(());
+    };
+    if last_name(ty).as_deref() != Some("Rational") {
+        return Err(Error::new(ty.span(), "`one_of` is a Rational parameter's"));
+    }
+    let Some(first) = values.first() else {
+        return Err(Error::new(ty.span(), "`one_of` names at least one rate"));
+    };
+    let mut seen = Vec::new();
+    for v in values {
+        let text = v.value();
+        if !rational(&text) {
+            return Err(Error::new(v.span(), "a rate is `\"n/d\"`, d at least 1"));
+        }
+        if seen.contains(&text) {
+            return Err(Error::new(v.span(), format!("`{text}` is given twice")));
+        }
+        seen.push(text);
+    }
+    if let Some(Expr::Lit(syn::ExprLit {
+        lit: Lit::Str(default),
+        ..
+    })) = attrs.default.as_ref().map(peel_expr)
+        && !seen.contains(&default.value())
+    {
+        return Err(Error::new(
+            first.span(),
+            format!("`one_of` holds the default `{}`", default.value()),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a literal default outside the field's range or integer type, or
