@@ -647,7 +647,67 @@ fn plan_is_pure_and_gives_caps_to_exactly_the_planned_inputs() {
     assert_eq!(e.at, "/components/0/inputs/0/caps");
     assert!(e.reason.contains("level = 255"), "{e}");
     let e = descriptor::descriptor::<PlanForStaticInput>().unwrap_err();
+    assert_eq!(e.at, "/components/0/inputs/0/caps");
+    assert!(e.reason.contains("statically"), "{e}");
+    let e = descriptor::descriptor::<PlanForUndeclaredInput>().unwrap_err();
     assert_eq!(e.at, "/components/0/inputs");
+}
+
+#[test]
+fn plan_refuses_a_booking_and_the_sweep_needs_the_default_one() {
+    let e = descriptor::descriptor::<PlanRefusingEveryDefault>().unwrap_err();
+    assert_eq!(e.at, "/parameters");
+    assert!(e.reason.contains("every default"), "{e}");
+}
+
+/// Takes a video flow of an even frame width only.
+pub struct EvenWidths;
+impl Function for EvenWidths {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl Component for EvenWidths {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    fn describe(d: &mut Describe) {
+        base(d);
+    }
+    fn accept(_: &str, flow: &FlowDef, _: &Config) -> Result<(), Refuse> {
+        match flow.0["frame_width"].as_u64() {
+            Some(w) if w % 2 == 0 => Ok(()),
+            _ => Err(Refuse::new("odd_frame_width")),
+        }
+    }
+}
+
+#[test]
+fn accept_judges_one_committed_flow_of_one_input() {
+    use mfdk::__private::mfdk_describe::declare::AsValue;
+    let d = descriptor::descriptor::<Plain>().unwrap();
+    let defaults = d["parameters"].as_object().unwrap().iter();
+    let defaults = defaults.map(|(name, p)| (name.clone(), p["default"].clone()));
+    let config = Config::from_value(&Value::Object(defaults.collect())).unwrap();
+    let flow = |width: u32| FlowDef(json!({"media_type": "video/v210", "frame_width": width}));
+    EvenWidths::accept("src", &flow(1920), &config).unwrap();
+    assert_eq!(
+        EvenWidths::accept("src", &flow(1919), &config),
+        Err(Refuse::new("odd_frame_width"))
+    );
+    Plain::accept("src", &flow(1919), &config).unwrap();
+}
+
+#[test]
+fn a_booking_takes_only_an_allowed_rate() {
+    use mfdk::__private::mfdk_describe::codec;
+    let ty = <Config as mfdk::Vocabulary>::ty();
+    let at = |n: i64, d: i64| format!(r#"{{"rate":{{"denominator":{d},"numerator":{n}}}}}"#);
+    codec::decode(&ty, at(60000, 1001).as_bytes()).unwrap();
+    let e = codec::decode(&ty, at(30, 1).as_bytes()).unwrap_err();
+    assert_eq!(
+        (e.kind, e.at.as_str()),
+        (codec::ErrorKind::NotAllowed, "/rate")
+    );
 }
 
 component!(BlockFromKey, St, |d: &mut Describe| {

@@ -563,3 +563,77 @@ pub fn assert_current<F: Component>(dir: &str) {
         panic!("{e}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_holds_each_bound_at_its_edge() {
+        let r = |n, d| Rational {
+            numerator: n,
+            denominator: d,
+        };
+        let a = |compute_us, depth, discrete, half_tick| Admission {
+            compute_us,
+            block_max: 1,
+            depth,
+            discrete,
+            half_tick,
+        };
+        // 48 kHz audio at a literal block of 48 samples, a 1 ms tick.
+        let block_48 = |compute_us| Admission {
+            block_max: 48,
+            ..a(compute_us, 1, false, false)
+        };
+        // Depth 2 at 25/1: K + D = 40 ms - 8 ms.
+        // A discrete hold at 60000/1001: 16.683 ms - 8 ms = 8.683 ms.
+        // Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick at 50/1
+        // is 10 ms, below the 12 ms depth 2 allows there. Depth 3 at 25/1
+        // allows 72 ms of latency, above the 40 ms tick.
+        for (admission, rate, within, key) in [
+            (a(32_000, 2, true, false), r(25, 1), true, ""),
+            (a(32_001, 2, true, false), r(25, 1), false, "computeUs"),
+            (a(8_683, 1, true, false), r(60000, 1001), true, ""),
+            (a(8_684, 1, true, false), r(60000, 1001), false, "computeUs"),
+            (a(10_000, 1, false, false), r(50, 1), true, ""),
+            (a(10_001, 1, false, false), r(50, 1), false, "computeUs"),
+            (a(1, 1, true, false), r(125, 2), true, ""),
+            (a(1, 1, true, false), r(63, 1), false, "depth"),
+            (a(1, 1, false, false), r(63, 1), true, ""),
+            (a(1, 2, true, false), r(63, 1), true, ""),
+            (a(10_000, 2, false, true), r(50, 1), true, ""),
+            (a(10_001, 2, false, true), r(50, 1), false, "computeUs"),
+            (a(10_001, 2, false, false), r(50, 1), true, ""),
+            (block_48(1_000), r(48_000, 1), true, ""),
+            (block_48(1_001), r(48_000, 1), false, "computeUs"),
+            (a(40_000, 3, true, false), r(25, 1), true, ""),
+            (a(40_001, 3, true, false), r(25, 1), false, "computeUs"),
+        ] {
+            match admission.check(rate, admission.block_max) {
+                Ok(()) => assert!(within, "{admission:?} at {rate:?}"),
+                Err((at, reason)) => {
+                    assert!(!within, "{admission:?} at {rate:?}: {reason}");
+                    assert_eq!(at, key, "{reason}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admission_refuses_a_product_beyond_128_bits() {
+        let large = (1 << 53) - 1;
+        let admission = Admission {
+            compute_us: 1,
+            block_max: large as u64,
+            depth: 2,
+            discrete: false,
+            half_tick: false,
+        };
+        let (at, reason) = admission
+            .check(Rational::new(1, large), large as u64)
+            .unwrap_err();
+        assert_eq!(at, "rate");
+        assert!(reason.contains("overflows"), "{reason}");
+    }
+}
