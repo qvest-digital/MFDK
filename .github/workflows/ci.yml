@@ -126,6 +126,17 @@ jobs:
             --cache-to type=gha,mode=max,ignore-error=true,scope=bindings-${{ runner.arch }}
           diff -u crates/mxl-sys/src/bindings.rs target/bindings/bindings.rs
 
+      # A kernel holds TAI - UTC only where a time daemon sets it; at 0
+      # CLOCK_TAI equals CLOCK_REALTIME and the clock tests cannot tell
+      # them apart, so they fail. The runner's kernel is the container's.
+      - name: Kernel TAI offset
+        run: |
+          printf '%s\n' '#include <sys/timex.h>' \
+            'int main(void) { struct timex t = {.modes = ADJ_TAI, .constant = 37}; return adjtimex(&t) == -1; }' \
+            > "$RUNNER_TEMP/tai.c"
+          cc -o "$RUNNER_TEMP/tai" "$RUNNER_TEMP/tai.c"
+          sudo "$RUNNER_TEMP/tai"
+
       # The runtime's own distribution, so libmxl finds the glibc and
       # libstdc++ it was built against. Renovate updates an image named in
       # `uses:`, not one in `run:`. The container mounts the workspace at
@@ -136,7 +147,7 @@ jobs:
           MFDK_DOMAIN_RUNTIME: /github/workspace/target/domain-runtime/opt/mxl
           CARGO_TARGET_DIR: /github/workspace/target/trixie
         with:
-          args: cargo test -p mxl-sys --locked -- --include-ignored
+          args: cargo test -p mxl-sys -p mfdk-time --locked -- --include-ignored
 
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
