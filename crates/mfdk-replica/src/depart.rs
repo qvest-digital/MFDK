@@ -1,0 +1,717 @@
+//! Departures: how a voter leaves its set on SIGTERM.
+//!
+//! The voter classifies the departure from the API, or from contact when
+//! the API does not answer within [`CLASSIFY_BUDGET`] ([`classify`]).
+//! Unless the class ends the instance, a voter that leads hands
+//! leadership over first, by silence ([`Silence`]), then asks for a
+//! [`Departure`] in its reports. Without a voter to hand over to it leads
+//! on, and the gate passes its own `Departure` last. The leader stamps
+//! one at its floor, the apply point A, for a gated class only through
+//! the departure gate ([`Contact::grant`]). The voter writes until A,
+//! withholds from A for the set's skew budget, and leaves ([`Drain`]).
+//!
+//! ```text
+//! SIGTERM -> classify (500 ms) --stop, all departing----------> leave
+//!   | leads, a successor in contact: hand over by silence
+//!   v
+//! unready, ask for a Departure --gated: the gate, T_gate--> Departure at A
+//!   v
+//! write until A, withhold from A for the skew budget -> leave, exit 0
+//! ```
+//!
+//! [`Contact::grant`]: crate::contact::Contact::grant
+
+use serde::{Deserialize, Serialize};
+
+use crate::NodeId;
+use crate::report::Role;
+
+const S: u64 = 1_000_000_000;
+
+/// How long the API read that classifies a departure may take, in ns;
+/// past it the departure is [`Class::Unknown`].
+pub const CLASSIFY_BUDGET: u64 = S / 2;
+
+/// How long a gated departure waits at the gate, in ns.
+pub const T_GATE: u64 = 120 * S;
+
+/// How long a departure takes after the gate, in ns: its writes until A
+/// and leaving.
+pub const T_DRAIN: u64 = 20 * S;
+
+/// What the grace period keeps past [`T_DRAIN`], in ns.
+const MARGIN: u64 = 10 * S;
+
+/// Why a voter leaves.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Its pod runs another revision than its StatefulSet's update
+    /// revision.
+    Roll,
+    /// An eviction, a drain or a node shutdown: its revision is current
+    /// and its slot stays.
+    Eviction,
+    /// Its StatefulSet shrinks below its slot.
+    ScaleIn,
+    /// Its StatefulSet is at zero replicas, or it or the booking is being
+    /// deleted.
+    Stop,
+    /// Every other engine voter reports departing, outside a roll.
+    AllDeparting,
+    /// The API did not answer within [`CLASSIFY_BUDGET`].
+    Unknown,
+}
+
+impl Class {
+    /// Whether the departure waits at the gate.
+    pub fn gated(self) -> bool {
+        matches!(self, Class::Roll | Class::Unknown)
+    }
+
+    /// Whether the voter asks for a [`Departure`]: a stop and all
+    /// departing end the instance, and nobody is left to hand over to.
+    pub fn requests(self) -> bool {
+        !matches!(self, Class::Stop | Class::AllDeparting)
+    }
+
+    /// Whether a voter that leads hands leadership over first. An unknown
+    /// departure does only while another engine produces.
+    pub fn hands_over(self, peer_produces: bool) -> bool {
+        match self {
+            Class::Roll | Class::Eviction | Class::ScaleIn => true,
+            Class::Unknown => peer_produces,
+            Class::Stop | Class::AllDeparting => false,
+        }
+    }
+}
+
+/// What the API says of the voter's StatefulSet and booking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Api {
+    /// The pod's revision is its StatefulSet's `status.updateRevision`.
+    pub current: bool,
+    /// The StatefulSet's `spec.replicas`.
+    pub replicas: u32,
+    /// The pod's ordinal.
+    pub ordinal: u32,
+    /// The StatefulSet or the booking is being deleted.
+    pub deleting: bool,
+}
+
+/// The class of a departure. `api` is `None` when the API did not answer
+/// within [`CLASSIFY_BUDGET`]; `all_departing` is
+/// [`Contact::all_departing`](crate::contact::Contact::all_departing).
+/// A witness classifies against its own StatefulSet, of one replica or
+/// none, so it never scales in.
+///
+/// | class | API, or contact |
+/// |---|---|
+/// | stop | `spec.replicas` 0, StatefulSet or booking deleting |
+/// | roll | revision not the update revision |
+/// | all departing | every other engine voter reports departing |
+/// | scale-in | ordinal at or above `spec.replicas` |
+/// | eviction | any other answer |
+/// | unknown | no answer |
+///
+/// ```
+/// use mfdk_replica::depart::{Api, Class, classify};
+/// let api = Api { current: false, replicas: 3, ordinal: 1, deleting: false };
+/// assert_eq!(classify(Some(&api), true), Class::Roll);
+/// assert_eq!(classify(None, true), Class::AllDeparting);
+/// assert_eq!(classify(None, false), Class::Unknown);
+/// ```
+pub fn classify(api: Option<&Api>, all_departing: bool) -> Class {
+    match api {
+        Some(a) if a.replicas == 0 || a.deleting => Class::Stop,
+        Some(a) if !a.current => Class::Roll,
+        _ if all_departing => Class::AllDeparting,
+        Some(a) if a.ordinal >= a.replicas => Class::ScaleIn,
+        Some(_) => Class::Eviction,
+        None => Class::Unknown,
+    }
+}
+
+/// What a departing voter reports.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Departing {
+    /// `None` while it classifies.
+    pub class: Option<Class>,
+    /// It waits at the gate; past its bound it no longer does, and the
+    /// leader commits its departure without.
+    pub gated: bool,
+    /// Its log committed its [`Departure`].
+    pub committed: bool,
+}
+
+/// A `Departure` entry: `voter` writes until `apply_ns`, A, and withholds
+/// from there.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Departure {
+    pub voter: NodeId,
+    pub class: Class,
+    pub apply_ns: u64,
+}
+
+/// The voter's place in its set.
+#[derive(Clone, Copy, Debug)]
+pub struct Set {
+    pub role: Role,
+    /// The set runs two engines and a witness.
+    pub two_plus_w: bool,
+    /// The pod's `terminationGracePeriodSeconds`, in ns. At 2 + W it bounds
+    /// a wait for the other StatefulSet's voter.
+    pub grace: u64,
+    /// The largest skew budget of the set's outputs, in ns.
+    pub skew: u64,
+}
+
+/// What the voter sees at one step of its departure.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen {
+    pub leads: bool,
+    /// Its own [`Departure`]: A, and whether it committed
+    /// ([`Contact::departure`](crate::contact::Contact::departure)).
+    pub departure: Option<(u64, bool)>,
+    /// At 2 + W: a voter of the other StatefulSet, the witness for an
+    /// engine, is in contact.
+    pub other_set: bool,
+    /// A voter may take the leadership over
+    /// ([`Contact::has_successor`](crate::contact::Contact::has_successor)).
+    pub successor: bool,
+}
+
+/// What the voter does now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Hand leadership over by silence
+    /// ([`Exchange::hand_over`](crate::exchange::Exchange::hand_over)) and
+    /// keep writing.
+    HandOver,
+    /// Unready, client connections closed with the retry answer; report
+    /// departing, `gated` as given, and keep writing.
+    Wait { gated: bool },
+    /// Write until A, `until`, and withhold from there.
+    Write { until: u64 },
+    /// Release the writers, leave contact and exit 0; past a deadline the
+    /// termination message names the step left unfinished.
+    Leave(Option<Unfinished>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfinished {
+    HandOver,
+    /// Its `Departure` never committed.
+    Departure,
+    /// It left before A and the skew budget past it.
+    Write,
+}
+
+/// The departure of one voter from SIGTERM on.
+///
+/// A voter that leads hands over while a successor is in contact, and
+/// asks for its own `Departure` otherwise. A gated departure waits at
+/// most [`T_GATE`], then asks to depart ungated and raises
+/// `departure_gate_timeout`; the sequence ends within [`T_DRAIN`] after
+/// the gate, or after SIGTERM without one. At 2 + W a roll's gated wait,
+/// the witness's and an engine's while the witness is out of contact at
+/// `T_gate`, gives up only at the grace less `T_drain` and 10 s instead.
+///
+/// ```
+/// use mfdk_replica::depart::{Class, Drain, Seen, Set, Step, T_GATE};
+/// use mfdk_replica::report::Role;
+/// let set = Set { role: Role::Engine, two_plus_w: false, grace: 0, skew: 40_000_000 };
+/// let mut d = Drain::new(Class::Roll, true, set, 0);
+/// let none = Seen { leads: false, departure: None, other_set: true, successor: true };
+/// assert_eq!(d.step(none, 1), Step::Wait { gated: true });
+/// assert_eq!(d.step(none, T_GATE), Step::Wait { gated: false });
+/// assert!(d.timed_out());
+/// ```
+#[derive(Clone, Debug)]
+pub struct Drain {
+    class: Class,
+    hands_over: bool,
+    set: Set,
+    sigterm: u64,
+    gated: bool,
+    /// At 2 + W a roll's wait gives up at the grace bound.
+    exempt: bool,
+    /// When the gate ended: SIGTERM without one, the commit of the
+    /// `Departure`, or the gate's bound.
+    gate_end: Option<u64>,
+    /// When it first saw its `Departure` committed.
+    committed_at: Option<u64>,
+    timed_out: bool,
+}
+
+impl Drain {
+    /// The departure of a voter of class `class` from SIGTERM at
+    /// `sigterm`; `hands_over` is [`Class::hands_over`].
+    pub fn new(class: Class, hands_over: bool, set: Set, sigterm: u64) -> Drain {
+        let gated = class.gated();
+        Drain {
+            class,
+            hands_over,
+            set,
+            sigterm,
+            gated,
+            exempt: class == Class::Roll && set.two_plus_w && set.role == Role::Witness,
+            gate_end: (!gated).then_some(sigterm),
+            committed_at: None,
+            timed_out: false,
+        }
+    }
+
+    pub fn class(&self) -> Class {
+        self.class
+    }
+
+    /// Whether it still waits at the gate.
+    pub fn gated(&self) -> bool {
+        self.gated
+    }
+
+    /// Whether the gate's bound passed before its `Departure` committed:
+    /// `departure_gate_timeout`.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
+    }
+
+    /// The step at `now`. Once its `Departure` committed it withholds from
+    /// A, or from when it learnt of the commit if that was later, for the
+    /// skew budget.
+    pub fn step(&mut self, seen: Seen, now: u64) -> Step {
+        if !self.class.requests() {
+            return Step::Leave(None);
+        }
+        if let Some((a, true)) = seen.departure {
+            let end = *self.gate_end.get_or_insert(now);
+            let from = a.max(*self.committed_at.get_or_insert(now));
+            return if now >= from.saturating_add(self.set.skew) {
+                Step::Leave(None)
+            } else if now >= end + T_DRAIN {
+                Step::Leave(Some(Unfinished::Write))
+            } else {
+                Step::Write { until: a }
+            };
+        }
+        if self.gated {
+            if !self.exempt
+                && self.class == Class::Roll
+                && self.set.two_plus_w
+                && !seen.other_set
+                && now >= self.sigterm + T_GATE
+            {
+                self.exempt = true;
+            }
+            if now >= self.gate_bound() {
+                self.gated = false;
+                self.timed_out = true;
+                self.gate_end = Some(now);
+            }
+        }
+        let bound = match self.gate_end {
+            Some(end) => end + T_DRAIN,
+            None => self.gate_bound(),
+        };
+        if seen.leads && seen.successor && self.hands_over {
+            return if now >= bound {
+                Step::Leave(Some(Unfinished::HandOver))
+            } else {
+                Step::HandOver
+            };
+        }
+        if now >= bound {
+            return Step::Leave(Some(Unfinished::Departure));
+        }
+        Step::Wait { gated: self.gated }
+    }
+
+    fn gate_bound(&self) -> u64 {
+        let exempt = self.set.grace.saturating_sub(T_DRAIN + MARGIN);
+        match (self.exempt, self.set.role) {
+            (true, Role::Witness) => self.sigterm + exempt,
+            (true, Role::Engine) => self.sigterm + exempt.max(T_GATE),
+            (false, _) => self.sigterm + T_GATE,
+        }
+    }
+}
+
+/// The hand-over by silence of one voter. openraft 0.9.26 has no leader
+/// transfer, so a leader hands over by going quiet: once a successor, an
+/// engine voter that does not depart
+/// ([`Contact::successor`](crate::contact::Contact::successor)), in
+/// contact matches its last log index, it turns its heartbeats off. An
+/// engine whose log is as new can then win the election; at 2 + W the
+/// witness may win first and hand over again. A departing engine
+/// appends nothing while a successor is there, so one catches up, and
+/// turns its election off with its heartbeats, so it cannot win the
+/// leadership back. Without a successor it leads on, and the gate passes
+/// its own `Departure` after the others'. A witness that leads hands over
+/// whenever a successor has caught up, appending nothing from then on.
+/// Heartbeats come back on once another leads, or once no successor is
+/// left, one held silent counting as gone, until one catches up again.
+///
+/// A departing voter that leads with no successor left turns its election
+/// back on. A successor that lost a campaign while the leader was silent
+/// holds a newer term. Once the leader holds it silent, the leader
+/// appends again, and the successor may miss those entries. Back in
+/// contact, it deposes the leader and cannot win on its older log, so
+/// the deposed leader campaigns again.
+///
+/// ```text
+/// leads, a successor caught up --> silent: heartbeats and election off,
+///                                  nothing appended
+/// silent, another leads        --> heartbeats on, election stays off
+/// leads, no successor left     --> heartbeats on, election on
+/// ```
+///
+/// ```
+/// use mfdk_replica::depart::Silence;
+/// let mut s = Silence::new(false);
+/// assert_eq!(s.observe(true, true, true), None, "an engine leader that stays");
+/// s.depart();
+/// assert!(s.handing_over());
+/// assert_eq!(s.observe(true, true, true), Some(false));
+/// assert_eq!(s.elect(), Some(false));
+/// assert_eq!(s.observe(true, false, false), Some(true), "no successor left");
+/// assert_eq!(s.elect(), Some(true));
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct Silence {
+    witness: bool,
+    departing: bool,
+    silent: bool,
+    leads: bool,
+    successor: bool,
+}
+
+impl Silence {
+    pub fn new(witness: bool) -> Silence {
+        Silence {
+            witness,
+            departing: false,
+            silent: false,
+            leads: false,
+            successor: false,
+        }
+    }
+
+    /// This voter departs: it hands over whenever it leads.
+    pub fn depart(&mut self) {
+        self.departing = true;
+    }
+
+    /// Takes whether this voter leads, whether a successor is there
+    /// ([`Contact::has_successor`](crate::contact::Contact::has_successor))
+    /// and whether one in contact caught up with it, and returns the
+    /// heartbeat setting to apply after the quorum gate's: off every
+    /// period while silent, on once when the silence ends.
+    pub fn observe(&mut self, leads: bool, successor: bool, caught_up: bool) -> Option<bool> {
+        self.leads = leads;
+        self.successor = successor;
+        if self.silent && !(leads && successor) {
+            self.silent = false;
+            return Some(true);
+        }
+        if leads && caught_up && (self.departing || self.witness) {
+            self.silent = true;
+        }
+        self.silent.then_some(false)
+    }
+
+    /// Whether a hand-over runs: the quorum gate then leaves the
+    /// heartbeats alone, and this voter appends nothing. A departing
+    /// leader without a successor leads on.
+    pub fn handing_over(&self) -> bool {
+        self.silent || (self.departing && self.leads && self.successor)
+    }
+
+    /// The election setting a departing voter applies after
+    /// [`Silence::observe`]: off while silent, on while it leads with no
+    /// successor left, and `None`, as it is, otherwise. A voter that does
+    /// not depart keeps its election.
+    pub fn elect(&self) -> Option<bool> {
+        let alone = self.leads && !self.successor;
+        (self.departing && (self.silent || alone)).then_some(!self.silent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    fn api(current: bool, replicas: u32, ordinal: u32, deleting: bool) -> Api {
+        Api {
+            current,
+            replicas,
+            ordinal,
+            deleting,
+        }
+    }
+
+    #[test]
+    fn the_api_classifies_before_contact_and_contact_before_unknown() {
+        let cases = [
+            (Some(api(false, 0, 1, false)), true, Class::Stop),
+            (Some(api(true, 3, 1, true)), false, Class::Stop),
+            (Some(api(false, 3, 1, false)), true, Class::Roll),
+            (Some(api(true, 3, 1, false)), true, Class::AllDeparting),
+            (Some(api(true, 1, 1, false)), false, Class::ScaleIn),
+            (Some(api(true, 3, 1, false)), false, Class::Eviction),
+            (None, true, Class::AllDeparting),
+            (None, false, Class::Unknown),
+        ];
+        for (api, all, class) in cases {
+            assert_eq!(classify(api.as_ref(), all), class, "{api:?} {all}");
+        }
+    }
+
+    #[test]
+    fn a_roll_or_unknown_is_gated_and_only_a_stop_or_all_departing_asks_for_nothing() {
+        use Class::*;
+        let all = [Roll, Eviction, ScaleIn, Stop, AllDeparting, Unknown];
+        let gated: Vec<_> = all.iter().filter(|c| c.gated()).collect();
+        assert_eq!(gated, [&Roll, &Unknown]);
+        let silent: Vec<_> = all.iter().filter(|c| !c.requests()).collect();
+        assert_eq!(silent, [&Stop, &AllDeparting]);
+        assert!(Unknown.hands_over(true) && !Unknown.hands_over(false));
+        assert!(Eviction.hands_over(false) && !Stop.hands_over(true));
+    }
+
+    fn set(role: Role, two_plus_w: bool) -> Set {
+        Set {
+            role,
+            two_plus_w,
+            grace: 690 * S,
+            skew: 40 * MS,
+        }
+    }
+
+    fn seen(leads: bool, departure: Option<(u64, bool)>) -> Seen {
+        Seen {
+            leads,
+            departure,
+            other_set: true,
+            successor: true,
+        }
+    }
+
+    // A leader hands over first, then waits ungated, writes until A and
+    // leaves once the skew budget past A passed.
+    #[test]
+    fn an_eviction_hands_over_waits_and_writes_until_a() {
+        let mut d = Drain::new(Class::Eviction, true, set(Role::Engine, false), 0);
+        assert_eq!(d.step(seen(true, None), MS), Step::HandOver);
+        assert_eq!(
+            d.step(seen(false, None), 2 * MS),
+            Step::Wait { gated: false }
+        );
+        let a = 100 * MS;
+        let at = Some((a, false));
+        assert_eq!(d.step(seen(false, at), 3 * MS), Step::Wait { gated: false });
+        let at = Some((a, true));
+        assert_eq!(d.step(seen(false, at), 4 * MS), Step::Write { until: a });
+        assert_eq!(
+            d.step(seen(false, at), a + 39 * MS),
+            Step::Write { until: a }
+        );
+        assert_eq!(d.step(seen(false, at), a + 40 * MS), Step::Leave(None));
+        assert!(!d.timed_out());
+    }
+
+    // A leader without a successor leads on and asks for its Departure;
+    // once a successor is in contact it hands over.
+    #[test]
+    fn a_leader_without_a_successor_asks_for_its_departure() {
+        let mut d = Drain::new(Class::Roll, true, set(Role::Engine, false), 0);
+        let alone = Seen {
+            successor: false,
+            ..seen(true, None)
+        };
+        assert_eq!(d.step(alone, MS), Step::Wait { gated: true });
+        assert_eq!(d.step(seen(true, None), 2 * MS), Step::HandOver);
+        let a = 100 * MS;
+        let at = Some((a, true));
+        let alone = Seen {
+            successor: false,
+            ..seen(true, at)
+        };
+        assert_eq!(d.step(alone, 3 * MS), Step::Write { until: a });
+        assert_eq!(d.step(alone, a + 40 * MS), Step::Leave(None));
+    }
+
+    // A voter that learns of its commit past A + skew withholds from then
+    // for the skew budget, so the merges read it skipped.
+    #[test]
+    fn a_commit_seen_late_withholds_for_the_skew_budget_from_then() {
+        let mut d = Drain::new(Class::Eviction, true, set(Role::Engine, false), 0);
+        let a = 100 * MS;
+        let at = seen(false, Some((a, true)));
+        let late = a + 100 * MS;
+        assert_eq!(d.step(at, late), Step::Write { until: a });
+        assert_eq!(d.step(at, late + 39 * MS), Step::Write { until: a });
+        assert_eq!(d.step(at, late + 40 * MS), Step::Leave(None));
+    }
+
+    #[test]
+    fn a_stop_or_all_departing_leaves_at_once() {
+        for class in [Class::Stop, Class::AllDeparting] {
+            let mut d = Drain::new(class, false, set(Role::Engine, false), 0);
+            assert_eq!(d.step(seen(true, None), 0), Step::Leave(None));
+        }
+    }
+
+    // Ungated, everything ends within T_drain of SIGTERM.
+    #[test]
+    fn an_ungated_departure_ends_within_t_drain_of_sigterm() {
+        let mut d = Drain::new(Class::Eviction, true, set(Role::Engine, false), S);
+        assert_eq!(d.step(seen(true, None), S + T_DRAIN - 1), Step::HandOver);
+        let left = Step::Leave(Some(Unfinished::HandOver));
+        assert_eq!(d.step(seen(true, None), S + T_DRAIN), left);
+        let mut d = Drain::new(Class::ScaleIn, true, set(Role::Engine, false), S);
+        let left = Step::Leave(Some(Unfinished::Departure));
+        assert_eq!(d.step(seen(false, None), S + T_DRAIN), left);
+    }
+
+    // Past T_gate it asks to depart ungated, then has T_drain for the
+    // commit and the writes.
+    #[test]
+    fn a_roll_gives_up_the_gate_at_t_gate_and_ends_t_drain_after() {
+        let mut d = Drain::new(Class::Roll, true, set(Role::Engine, false), 0);
+        let none = seen(false, None);
+        assert_eq!(d.step(none, T_GATE - 1), Step::Wait { gated: true });
+        assert_eq!(d.step(none, T_GATE), Step::Wait { gated: false });
+        assert!(d.timed_out());
+        let a = T_GATE + T_DRAIN - MS;
+        let at = Some((a, true));
+        let cut = Step::Leave(Some(Unfinished::Write));
+        assert_eq!(d.step(seen(false, at), T_GATE + T_DRAIN), cut);
+        // A commit in time is written until A.
+        let mut d = Drain::new(Class::Roll, true, set(Role::Engine, false), 0);
+        let at = Some((T_GATE + 10 * MS, true));
+        let write = Step::Write {
+            until: T_GATE + 10 * MS,
+        };
+        assert_eq!(d.step(seen(false, at), T_GATE - 1), write);
+        assert_eq!(d.step(seen(false, at), T_GATE + 20 * MS), write);
+        assert!(!d.timed_out());
+    }
+
+    // At 2 + W the witness has no T_gate, and an engine whose wait finds the
+    // witness out of contact at T_gate waits on to the grace bound: 690 s
+    // less T_drain and 10 s.
+    #[test]
+    fn at_2_plus_w_a_wait_for_the_other_set_gives_up_only_at_the_grace_bound() {
+        let grace_bound = (690 - 20 - 10) * S;
+        let mut w = Drain::new(Class::Roll, true, set(Role::Witness, true), 0);
+        let none = seen(false, None);
+        assert_eq!(w.step(none, T_GATE), Step::Wait { gated: true });
+        assert_eq!(w.step(none, grace_bound), Step::Wait { gated: false });
+
+        let mut e = Drain::new(Class::Roll, true, set(Role::Engine, true), 0);
+        let away = Seen {
+            other_set: false,
+            ..none
+        };
+        assert_eq!(e.step(away, T_GATE), Step::Wait { gated: true });
+        // Once exempt it stays so, the witness back or not.
+        assert_eq!(e.step(none, T_GATE + S), Step::Wait { gated: true });
+        assert_eq!(e.step(none, grace_bound), Step::Wait { gated: false });
+
+        // The witness in contact at T_gate: no exemption.
+        let mut e = Drain::new(Class::Roll, true, set(Role::Engine, true), 0);
+        assert_eq!(e.step(none, T_GATE), Step::Wait { gated: false });
+        // At N the witness's absence means nothing.
+        let mut e = Drain::new(Class::Roll, true, set(Role::Engine, false), 0);
+        assert_eq!(e.step(away, T_GATE), Step::Wait { gated: false });
+        // An unknown departure is gated but never exempt.
+        let mut w = Drain::new(Class::Unknown, false, set(Role::Witness, true), 0);
+        assert_eq!(w.step(away, T_GATE), Step::Wait { gated: false });
+        let mut e = Drain::new(Class::Unknown, false, set(Role::Engine, true), 0);
+        assert_eq!(e.step(away, T_GATE), Step::Wait { gated: false });
+    }
+
+    #[test]
+    fn a_departing_leader_appends_nothing_and_goes_silent_once_a_successor_caught_up() {
+        let mut s = Silence::new(false);
+        s.depart();
+        assert_eq!(s.observe(true, true, false), None);
+        assert!(
+            s.handing_over(),
+            "it appends nothing while a successor is there"
+        );
+        assert_eq!(s.observe(true, true, true), Some(false));
+        assert_eq!(
+            s.observe(true, true, true),
+            Some(false),
+            "asserted each period"
+        );
+        // Out of contact for a period but not held silent: it stays silent.
+        assert_eq!(s.observe(true, true, false), Some(false));
+        // No successor left: heartbeats on, and it leads on, appending.
+        assert_eq!(s.observe(true, false, false), Some(true));
+        assert!(!s.handing_over());
+        assert_eq!(s.observe(true, false, false), None);
+        assert_eq!(s.observe(true, true, true), Some(false));
+        assert_eq!(s.observe(false, false, false), Some(true), "another leads");
+        assert!(!s.handing_over());
+    }
+
+    // Its election goes off with the heartbeats and stays off once another
+    // leads. While it leads with no successor left it is on, and it stays
+    // on when a successor comes back behind its log: that successor may
+    // hold a newer term from a lost campaign, depose it and not win.
+    #[test]
+    fn a_departing_leader_elects_again_while_it_leads_without_a_successor() {
+        let mut s = Silence::new(false);
+        s.depart();
+        s.observe(true, true, false);
+        assert_eq!(s.elect(), None, "it leads and hands over");
+        s.observe(true, true, true);
+        assert_eq!(s.elect(), Some(false), "silent");
+        s.observe(true, false, false);
+        assert_eq!(s.elect(), Some(true), "no successor left");
+        s.observe(true, true, false);
+        assert_eq!(s.elect(), None, "a successor back, behind its log");
+        s.observe(false, true, false);
+        assert_eq!(s.elect(), None, "deposed");
+        s.observe(true, true, true);
+        assert_eq!(s.elect(), Some(false));
+        s.observe(false, true, false);
+        assert_eq!(s.elect(), None, "another leads");
+        // A voter that does not depart keeps its election, a witness
+        // that hands over included.
+        let mut w = Silence::new(true);
+        w.observe(true, true, true);
+        assert_eq!(w.elect(), None);
+        w.observe(true, false, false);
+        assert_eq!(w.elect(), None);
+    }
+
+    // Without a successor a departing leader keeps leading, so the gate
+    // still passes the others' departures and the quorum gate still runs.
+    #[test]
+    fn a_departing_leader_without_a_successor_leads_on() {
+        let mut s = Silence::new(false);
+        s.depart();
+        assert_eq!(s.observe(true, false, false), None);
+        assert!(!s.handing_over());
+    }
+
+    #[test]
+    fn a_witness_leader_hands_over_once_an_engine_caught_up_and_leads_on_until_then() {
+        let mut s = Silence::new(true);
+        assert_eq!(s.observe(true, true, false), None);
+        assert!(!s.handing_over(), "it appends until an engine caught up");
+        assert_eq!(s.observe(true, true, true), Some(false));
+        assert!(s.handing_over());
+        assert_eq!(s.observe(false, false, false), Some(true));
+        assert!(!s.handing_over());
+        // An engine leader that does not depart never goes silent.
+        let mut e = Silence::new(false);
+        assert_eq!(e.observe(true, true, true), None);
+        assert!(!e.handing_over());
+    }
+}

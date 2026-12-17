@@ -1,8 +1,9 @@
 //! The threads of the contact exchange. The contact thread wakes every
 //! period p on the TAI clock, folds the reports received since, sends this
-//! voter's report to every peer and applies the quorum gate; it does not
-//! allocate. The contact I/O thread carries the reports over TLS, on a
-//! listener of their own, so the log's traffic never queues ahead of them.
+//! voter's report to every peer and applies the quorum gate and the
+//! hand-over by silence ([`Silence`]); it does not allocate. The contact
+//! I/O thread carries the reports over TLS, on a listener of their own,
+//! so the log's traffic never queues ahead of them.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,9 +18,10 @@ use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::contact::{Contact, PERIOD, Stats};
+use crate::depart::Silence;
 use crate::net::{Endpoint, accept, connect};
 use crate::quorum::{CheckQuorum, check};
-use crate::report::{Config, Ids, MAX_REPORT, Report, decode, encode};
+use crate::report::{Config, Ids, MAX_REPORT, Report, Role, decode, encode};
 use crate::{NodeId, Raft};
 
 /// How long a failed connection to a peer's contact listener waits before
@@ -137,6 +139,8 @@ struct Shared {
     contact: Mutex<Contact>,
     load: Mutex<Load>,
     may_lead: AtomicBool,
+    /// This voter departs and hands leadership over whenever it leads.
+    departing: AtomicBool,
     /// The w in force, in ns.
     w: AtomicU64,
     stop: AtomicBool,
@@ -186,6 +190,7 @@ impl Exchange {
             contact: Mutex::new(contact),
             load: Mutex::default(),
             may_lead: AtomicBool::new(false),
+            departing: AtomicBool::new(false),
             w: AtomicU64::new(w),
             stop: AtomicBool::new(false),
         });
@@ -254,6 +259,15 @@ impl Exchange {
     pub fn may_lead(&self) -> bool {
         self.shared.may_lead.load(Ordering::Relaxed)
     }
+
+    /// This voter departs: from the next period, whenever it leads and a
+    /// successor is there, it appends nothing and hands leadership over by
+    /// silence ([`Silence`]), its election off from the silence on. The
+    /// runtime calls it on each
+    /// [`Step::HandOver`](crate::depart::Step::HandOver).
+    pub fn hand_over(&self) {
+        self.shared.departing.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Exchange {
@@ -266,6 +280,23 @@ impl Drop for Exchange {
             let _ = t.join();
         }
     }
+}
+
+/// Whether `raft` leads, whether a voter may take the leadership over
+/// ([`Contact::has_successor`]), and whether one in contact matches its
+/// last log index.
+fn led(raft: &Raft, contact: &Contact, now: u64) -> (bool, bool, bool) {
+    let metrics = raft.metrics();
+    let m = metrics.borrow();
+    let last = m.last_log_index;
+    let caught_up = last.is_some()
+        && m.replication.iter().flatten().any(|(&id, matched)| {
+            matched.map(|l| l.index) == last
+                && contact.successor(id, now)
+                && contact.in_contact(id, now)
+        });
+    let leads = m.state == openraft::ServerState::Leader;
+    (leads, contact.has_successor(now), caught_up)
 }
 
 /// Hands `contact` the newest configuration in `raft`'s log, when it
@@ -303,6 +334,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let _watch = Watch(&shared.stop);
     let mut frame = Box::new([0; MAX_REPORT]);
     let mut gate = CheckQuorum::new(raft.config().election_timeout_min);
+    let mut silence = Silence::new(lock(&shared.contact).role() == Role::Witness);
     let mut seen = None;
     let started = std::time::Instant::now();
     let mut periods = 0;
@@ -332,6 +364,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
             }
         });
         let majority_contact = contact.majority_contact(now);
+        let (leads, successor, caught_up) = led(raft, &contact, now);
         periods += 1;
         if let Ok(mut load) = shared.load.try_lock() {
             contact.stats(&mut load.stats);
@@ -340,8 +373,23 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         drop(contact);
 
+        if shared.departing.load(Ordering::Relaxed) {
+            silence.depart();
+        }
+        // The silence's heartbeat setting goes after the gate's, which may
+        // turn them on at a term's start; its election setting goes before
+        // both, so a leader whose successor went quiet campaigns again if
+        // its heartbeats bring back a newer term.
+        let heartbeat = silence.observe(leads, successor, caught_up);
+        if let Some(on) = silence.elect() {
+            raft.runtime_config().elect(on);
+        }
+        gate.hand_over(silence.handing_over());
         let now_ms = started.elapsed().as_millis() as u64;
         check(&mut gate, raft, majority_contact, now_ms);
+        if let Some(on) = heartbeat {
+            raft.runtime_config().heartbeat(on);
+        }
         shared.may_lead.store(gate.may_lead(), Ordering::Relaxed);
         next += PERIOD;
         let late = tai_now();

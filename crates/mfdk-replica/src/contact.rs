@@ -15,6 +15,7 @@ use openraft::{EntryPayload, LogId};
 use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
+use crate::depart::{Class, Departing, Departure};
 use crate::observe::{Requirement, required_margin};
 use crate::report::{
     Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Own, RUNS, Report, Role, Run,
@@ -48,6 +49,10 @@ const ARRIVAL_BUCKET: u64 = 1_000_000;
 
 /// The clock exchanges kept per peer for its offset estimate.
 const EXCHANGES: usize = 64;
+
+/// The `Departure` entries held at once: one per voter of a joint
+/// configuration.
+const DEPARTURES: usize = 2 * crate::report::MEMBERS;
 
 /// The set's timing values, in ns: contact window w, clock guard g, hold
 /// D, margin M, and the lead cap.
@@ -277,6 +282,11 @@ pub struct Contact {
     clock_out: Ids,
     /// A digest of the revision this voter's pod runs.
     revision: Option<u64>,
+    /// This voter departs, for its reports.
+    departing: Option<Departing>,
+    /// The `Departure` entries this voter's log holds for voters of its
+    /// newest configuration, and whether each committed.
+    departures: Fixed<(LogId<NodeId>, Departure, bool), DEPARTURES>,
     out: Box<Report>,
 }
 
@@ -326,6 +336,8 @@ impl Contact {
             arrivals: Vec::with_capacity(INPUTS),
             clock_out: Ids::new(),
             revision: None,
+            departing: None,
+            departures: Fixed::new(),
             out: Box::default(),
         }
     }
@@ -351,7 +363,208 @@ impl Contact {
             self.peer_mut(id);
         }
         self.addressees = to;
+        // A voter removed before its A keeps its own, so it still withholds
+        // from A and leaves once it committed.
+        self.departures
+            .retain(|(_, d, _)| d.voter == self.me || config.contains(d.voter));
         self.config = config;
+    }
+
+    /// This voter departs, of `class` once classified; `gated` while it
+    /// waits at the gate. Its reports say so from now on.
+    pub fn depart(&mut self, class: Option<Class>, gated: bool) {
+        let committed = matches!(self.departure(), Some((_, true)));
+        self.departing = Some(Departing {
+            class,
+            gated,
+            committed,
+        });
+    }
+
+    /// This voter's log holds `departure` at `log_id`, committed or not.
+    pub fn note_departure(&mut self, log_id: LogId<NodeId>, departure: Departure, committed: bool) {
+        match self.departures.iter_mut().find(|(id, ..)| *id == log_id) {
+            Some(held) => held.2 |= committed,
+            None => {
+                if self.departures.is_full() {
+                    self.departures.remove(0);
+                }
+                let _ = self.departures.push((log_id, departure, committed));
+            }
+        }
+        if let (true, true, Some(d)) = (
+            committed,
+            departure.voter == self.me,
+            self.departing.as_mut(),
+        ) {
+            d.committed = true;
+        }
+    }
+
+    /// This voter's own `Departure`: its apply point A, and whether it
+    /// committed.
+    pub fn departure(&self) -> Option<(u64, bool)> {
+        self.departures
+            .iter()
+            .filter(|(_, d, _)| d.voter == self.me)
+            .map(|&(_, d, committed)| (d.apply_ns, committed))
+            .max_by_key(|&(_, committed)| committed)
+    }
+
+    /// The voters whose scale-in `Departure` committed, for the leader's
+    /// [`crate::membership::next`].
+    pub fn leaving(&self) -> Vec<NodeId> {
+        self.departures
+            .iter()
+            .filter(|(_, d, committed)| *committed && d.class == Class::ScaleIn)
+            .map(|(_, d, _)| d.voter)
+            .collect()
+    }
+
+    /// Whether the newest configuration names `voter`.
+    pub fn member(&self, voter: NodeId) -> bool {
+        self.config.contains(voter)
+    }
+
+    /// The voters of the newest configuration, each once.
+    fn voters(&self) -> Ids {
+        let mut ids = Ids::new();
+        for &v in self.config.sets.iter().flatten() {
+            if !ids.contains(&v) {
+                let _ = ids.push(v);
+            }
+        }
+        ids
+    }
+
+    /// Whether every other engine voter of the newest configuration, one
+    /// at least, last reported departing.
+    pub fn all_departing(&self) -> bool {
+        let mut others = self
+            .voters()
+            .into_iter()
+            .filter(|&v| v != self.me)
+            .filter_map(|v| self.peer(v)?.last.as_ref())
+            .filter(|r| r.own.role == Role::Engine)
+            .peekable();
+        others.peek().is_some() && others.all(|r| r.departing.is_some())
+    }
+
+    /// Whether another engine voter not held silent commits and does not
+    /// depart.
+    pub fn peer_produces(&self, now: u64) -> bool {
+        self.peers.iter().any(|p| {
+            p.last.as_ref().is_some_and(|r| {
+                r.own.role == Role::Engine
+                    && r.departing.is_none()
+                    && !self.silent(p.id, now)
+                    && self.committing(&r.own, now)
+            })
+        })
+    }
+
+    /// Whether `voter` may take the leadership over by silence: an engine
+    /// voter of the newest configuration, not held silent, that does not
+    /// depart.
+    pub fn successor(&self, voter: NodeId, now: u64) -> bool {
+        voter != self.me
+            && self.config.contains(voter)
+            && !self.silent(voter, now)
+            && self.peer(voter).is_some_and(|p| {
+                p.last
+                    .as_ref()
+                    .is_some_and(|r| r.own.role == Role::Engine && r.departing.is_none())
+            })
+    }
+
+    /// Whether any voter may take the leadership over
+    /// ([`Contact::successor`]).
+    pub fn has_successor(&self, now: u64) -> bool {
+        self.voters().iter().any(|&v| self.successor(v, now))
+    }
+
+    /// The departure `voter` last reported directly, and its role; this
+    /// voter's own for itself.
+    fn departing_of(&self, voter: NodeId) -> Option<(Departing, Role)> {
+        if voter == self.me {
+            return Some((self.departing?, self.own.role));
+        }
+        let r = self.peer(voter)?.last.as_ref()?;
+        Some((r.departing?, r.own.role))
+    }
+
+    /// The departures the leader may stamp at `now`, besides the ones in
+    /// its log and `granted`, those it stamped that its log may not hold
+    /// yet. Every voter of the newest configuration that asks for one,
+    /// itself included, and is not held silent gets it at once when it
+    /// is not gated. A gated one waits at the departure gate: it passes
+    /// only while every voter of the newest configuration is in contact
+    /// and no gated `Departure` is outstanding, one the log holds or a
+    /// voter reports committed for a voter the configuration still names.
+    /// Of several waiting, the witness passes first, else the lowest id;
+    /// the others wait behind it. The leader's own request waits while
+    /// another voter's is pending, so it departs last: it keeps the log
+    /// going for the others' replacements, and the first of them to join
+    /// takes the leadership over.
+    ///
+    /// ```text
+    /// ungated ------------------------------------------> granted
+    /// gated --(all in contact, none outstanding)--> one: witness first,
+    ///                                                    then lowest id
+    /// its own, while another asks ----------------------> waits
+    /// ```
+    pub fn grant(&self, now: u64, granted: &[(NodeId, Class)]) -> Vec<(NodeId, Class)> {
+        let voters = self.voters();
+        let logged = |v: NodeId| {
+            self.departures.iter().any(|(_, d, _)| d.voter == v) || granted.iter().any(|g| g.0 == v)
+        };
+        let mut asking = Vec::new();
+        for &v in &voters {
+            if v != self.me && self.silent(v, now) {
+                continue;
+            }
+            if let Some((
+                Departing {
+                    class: Some(class),
+                    gated,
+                    ..
+                },
+                role,
+            )) = self.departing_of(v)
+                && class.requests()
+                && !logged(v)
+            {
+                asking.push((v, class, gated, role));
+            }
+        }
+        if asking.iter().any(|a| a.0 != self.me) {
+            asking.retain(|a| a.0 != self.me);
+        }
+        let mut out: Vec<_> = asking.iter().filter(|a| !a.2).map(|a| (a.0, a.1)).collect();
+        let reported = |v: NodeId| {
+            self.departing_of(v)
+                .is_some_and(|(d, _)| d.committed && d.class.is_some_and(Class::gated))
+        };
+        let outstanding = self
+            .departures
+            .iter()
+            .map(|(_, d, _)| (d.voter, d.class))
+            .chain(granted.iter().copied())
+            .any(|(v, c)| c.gated() && voters.contains(&v))
+            || voters.iter().any(|&v| reported(v));
+        let open = !outstanding && voters.iter().all(|&v| self.in_contact(v, now));
+        let next = asking
+            .iter()
+            .filter(|a| a.2)
+            .min_by_key(|a| (a.3 != Role::Witness, a.0));
+        if let (true, Some(a)) = (open, next) {
+            out.push((a.0, a.1));
+        }
+        out
+    }
+
+    pub fn role(&self) -> Role {
+        self.own.role
     }
 
     pub fn set_ready(&mut self, ready: bool) {
@@ -967,12 +1180,16 @@ impl Contact {
                 self.decode(entry);
             }
             Change::Stored(entry) => {
-                if let Some((a, raise)) = self.decode(entry).and_then(|e| e.body.change_at()) {
+                let decoded = self.decode(entry);
+                self.departure_in(entry.log_id, decoded.as_ref(), false);
+                if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
                 }
             }
             Change::Restored(entry) => {
-                if let Some((a, raise)) = self.decode(entry).and_then(|e| e.body.change_at()) {
+                let decoded = self.decode(entry);
+                self.departure_in(entry.log_id, decoded.as_ref(), false);
+                if let Some((a, raise)) = decoded.and_then(|e| e.body.change_at()) {
                     self.stored(entry.log_id, a, raise, now);
                     if a <= now {
                         let i = self.learn(entry.log_id, a, now);
@@ -983,6 +1200,7 @@ impl Contact {
             }
             Change::Committed(entry) => {
                 let decoded = self.decode(entry);
+                self.departure_in(entry.log_id, decoded.as_ref(), true);
                 match decoded.as_ref().map(|e| &e.body) {
                     Some(crate::entry::Body::Decide { index, .. }) => {
                         self.known.retain(|k| k.log_id.index != *index);
@@ -1039,6 +1257,17 @@ impl Contact {
         }
     }
 
+    fn departure_in(
+        &mut self,
+        log_id: LogId<NodeId>,
+        entry: Option<&crate::entry::Entry>,
+        committed: bool,
+    ) {
+        if let Some(crate::entry::Body::Departure(d)) = entry.map(|e| &e.body) {
+            self.note_departure(log_id, *d, committed);
+        }
+    }
+
     /// Decodes a command entry and raises the stamping floor to its own.
     fn decode(
         &mut self,
@@ -1059,6 +1288,7 @@ impl Contact {
     /// committed.
     pub fn truncated(&mut self, from: u64) {
         self.known.retain(|k| !(k.stored && k.log_id.index >= from));
+        self.departures.retain(|(id, ..)| id.index < from);
     }
 
     /// Takes the timings and rank orders of `observed`, the state of a
@@ -1123,6 +1353,8 @@ impl Contact {
     ///   [`Contact::restore`], which sets none.
     pub fn installed(&mut self, last: LogId<NodeId>) {
         self.known.retain(|k| k.log_id.index > last.index);
+        self.departures
+            .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.note_commit(last);
         self.diverged = false;
         self.own.diverged = false;
@@ -1304,19 +1536,22 @@ impl Contact {
     /// Whether every set of this voter's configuration has a majority, this
     /// voter included, heard directly within w of `now`.
     pub fn majority_contact(&self, now: u64) -> bool {
-        let w = self.timing(now).w;
-        let heard = |v: NodeId| {
-            v == self.me
-                || self
-                    .peer(v)
-                    .is_some_and(|p| p.last.is_some() && p.rx_at + w > now)
-        };
         !self.config.sets.is_empty()
             && self
                 .config
                 .sets
                 .iter()
-                .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
+                .all(|set| 2 * set.iter().filter(|&&v| self.in_contact(v, now)).count() > set.len())
+    }
+
+    /// Whether this voter heard `voter` directly within w of `now`; itself
+    /// always.
+    pub fn in_contact(&self, voter: NodeId, now: u64) -> bool {
+        let w = self.timing(now).w;
+        voter == self.me
+            || self
+                .peer(voter)
+                .is_some_and(|p| p.last.is_some() && p.rx_at + w > now)
     }
 
     /// The newest `own` of `voter` this voter holds, heard directly or
@@ -1888,6 +2123,7 @@ impl Contact {
         out.slack.clone_from(&self.slack);
         out.own = self.own;
         out.revision = self.revision;
+        out.departing = self.departing;
         out.unresolved.clear();
         for k in self.known.iter().filter(|k| k.held == Held::Unresolved) {
             if out.unresolved.push(k.log_id.index).is_err() {
@@ -3699,5 +3935,226 @@ mod tests {
         assert!(cs[0].processed_past(A, PERIOD));
         let witness = Contact::new(3, Role::Witness, T);
         assert!(!witness.processed_past(0, 0));
+    }
+}
+
+#[cfg(test)]
+mod departures {
+    use super::*;
+    use crate::depart::{Class, Departure};
+
+    const MS: u64 = 1_000_000;
+    const T: Timing = Timing {
+        w: 8 * MS,
+        g: 6 * MS,
+        d: 10 * MS,
+        m: 0,
+        cap: 80 * MS,
+    };
+
+    /// Voters 1 to 3, `witness` the witness if any, in contact up to
+    /// `until`, each report from a voter of `cut` lost.
+    fn mesh(witness: Option<NodeId>) -> std::vec::Vec<Contact> {
+        let mut config = Config::default();
+        config
+            .sets
+            .push(Fixed::from_slice(&[1, 2, 3]).unwrap())
+            .unwrap();
+        (1..=3)
+            .map(|me| {
+                let role = if Some(me) == witness {
+                    Role::Witness
+                } else {
+                    Role::Engine
+                };
+                let mut c = Contact::new(me, role, T);
+                c.set_config(config.clone(), &[]);
+                c
+            })
+            .collect()
+    }
+
+    fn rounds(cs: &mut [Contact], from: u64, until: u64, cut: &[NodeId]) {
+        for now in (from..=until).step_by(PERIOD as usize) {
+            let mut sent = std::vec::Vec::new();
+            for c in cs.iter_mut() {
+                c.period(now, |to, r| sent.push((to, r.clone())));
+            }
+            for (to, r) in sent {
+                if !cut.contains(&r.from) {
+                    cs[to as usize - 1].fold(&r, now, now);
+                }
+            }
+        }
+    }
+
+    fn id(index: u64) -> LogId<NodeId> {
+        LogId::new(openraft::CommittedLeaderId::new(1, 1), index)
+    }
+
+    fn departure(voter: NodeId, class: Class) -> Departure {
+        Departure {
+            voter,
+            class,
+            apply_ns: 0,
+        }
+    }
+
+    // Two roll departures at once: the lower id passes, the other waits
+    // behind it while the leader's grant, its log or the departing voter's
+    // report holds it outstanding. An eviction takes no gate.
+    #[test]
+    fn the_gate_passes_one_roll_at_a_time_and_an_eviction_at_once() {
+        let mut cs = mesh(None);
+        cs[1].depart(Some(Class::Roll), true);
+        cs[2].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        let now = 20 * MS;
+        assert_eq!(cs[0].grant(now, &[]), [(2, Class::Roll)]);
+        assert_eq!(cs[0].grant(now, &[(2, Class::Roll)]), []);
+        cs[0].note_departure(id(4), departure(2, Class::Roll), false);
+        assert_eq!(cs[0].grant(now, &[]), []);
+
+        let mut cs = mesh(None);
+        cs[1].depart(Some(Class::Roll), true);
+        cs[1].note_departure(id(4), departure(2, Class::Roll), true);
+        cs[2].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert_eq!(cs[0].grant(now, &[]), [], "2 reports its own committed");
+
+        cs[2].depart(Some(Class::Eviction), false);
+        rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+        assert_eq!(cs[0].grant(30 * MS, &[]), [(3, Class::Eviction)]);
+    }
+
+    // A voter out of contact closes the gate to a roll, which would leave
+    // the set without a majority; once it is heard again the roll passes.
+    #[test]
+    fn the_gate_holds_a_roll_while_a_voter_is_out_of_contact() {
+        let mut cs = mesh(None);
+        cs[1].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[3]);
+        assert_eq!(cs[0].grant(40 * MS, &[]), []);
+        rounds(&mut cs, 42 * MS, 50 * MS, &[]);
+        assert_eq!(cs[0].grant(50 * MS, &[]), [(2, Class::Roll)]);
+    }
+
+    // The leader's own roll waits while another voter's is pending, though
+    // its id is lower, and passes once it is the only one.
+    #[test]
+    fn the_leaders_own_departure_passes_last() {
+        let mut cs = mesh(None);
+        cs[0].depart(Some(Class::Roll), true);
+        cs[1].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert_eq!(cs[0].grant(20 * MS, &[]), [(2, Class::Roll)]);
+        let mut cs = mesh(None);
+        cs[0].depart(Some(Class::Eviction), false);
+        cs[1].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert_eq!(cs[0].grant(20 * MS, &[]), [(2, Class::Roll)]);
+        let mut cs = mesh(None);
+        cs[0].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert_eq!(cs[0].grant(20 * MS, &[]), [(1, Class::Roll)]);
+    }
+
+    // At 2 + W a witness's roll passes before an engine's pending with it.
+    #[test]
+    fn the_witness_passes_the_gate_first() {
+        let mut cs = mesh(Some(3));
+        cs[1].depart(Some(Class::Roll), true);
+        cs[2].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert_eq!(cs[0].grant(20 * MS, &[]), [(3, Class::Roll)]);
+    }
+
+    // A stop, all departing and a voter still classifying ask for nothing.
+    #[test]
+    fn only_a_classified_departure_that_requests_one_is_granted() {
+        for class in [None, Some(Class::Stop), Some(Class::AllDeparting)] {
+            let mut cs = mesh(None);
+            cs[1].depart(class, false);
+            rounds(&mut cs, 0, 20 * MS, &[]);
+            assert_eq!(cs[0].grant(20 * MS, &[]), [], "{class:?}");
+        }
+    }
+
+    #[test]
+    fn departures_follow_the_log_and_the_configuration() {
+        let mut c = mesh(None).remove(0);
+        c.depart(Some(Class::ScaleIn), false);
+        c.note_departure(id(4), departure(1, Class::ScaleIn), false);
+        c.note_departure(id(5), departure(3, Class::ScaleIn), true);
+        assert_eq!(c.departure(), Some((0, false)));
+        assert_eq!(c.leaving(), [3]);
+        c.note_departure(id(4), departure(1, Class::ScaleIn), true);
+        assert_eq!(c.departure(), Some((0, true)));
+        assert!(c.departing.unwrap().committed);
+        c.truncated(5);
+        assert_eq!(c.leaving(), [1]);
+        c.note_departure(id(6), departure(2, Class::Roll), false);
+        c.installed(id(6));
+        assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
+        // Removed from the configuration, it keeps its own Departure, so it
+        // withholds from A and leaves once it committed; another voter's
+        // goes.
+        c.note_departure(id(7), departure(3, Class::Roll), true);
+        let mut config = Config::default();
+        config
+            .sets
+            .push(Fixed::from_slice(&[2, 4, 5]).unwrap())
+            .unwrap();
+        c.set_config(config, &[]);
+        assert_eq!(c.departure(), Some((0, true)));
+        assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
+    }
+
+    #[test]
+    fn all_departing_successor_and_a_producing_peer_read_the_reports() {
+        let mut cs = mesh(None);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(!cs[0].all_departing());
+        assert!(cs[0].successor(2, 20 * MS) && !cs[0].successor(1, 20 * MS));
+        // Unheard for longer than w but not yet held silent, 2 stays a
+        // successor; held silent, it is none.
+        let gap = 20 * MS + T.w + 2 * PERIOD;
+        assert!(!cs[0].in_contact(2, gap) && cs[0].successor(2, gap));
+        assert!(!cs[0].successor(2, 20 * MS + T.silence()));
+        assert!(cs[0].has_successor(20 * MS));
+        cs[1].depart(None, false);
+        rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+        assert!(
+            !cs[0].successor(2, 30 * MS),
+            "a departing engine takes nothing over"
+        );
+        assert!(!cs[0].all_departing());
+        cs[2].depart(None, false);
+        rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+        assert!(cs[0].all_departing());
+        assert!(!cs[0].has_successor(40 * MS));
+        assert!(!cs[0].peer_produces(40 * MS));
+        // A single voter has nobody departing beside it.
+        let mut one = Contact::new(1, Role::Engine, T);
+        let mut config = Config::default();
+        config.sets.push(Fixed::from_slice(&[1]).unwrap()).unwrap();
+        one.set_config(config, &[]);
+        assert!(!one.all_departing());
+    }
+
+    #[test]
+    fn a_producing_peer_commits_and_does_not_depart() {
+        let mut cs = mesh(None);
+        for c in &mut cs {
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].peer_produces(20 * MS));
+        cs[1].depart(Some(Class::Unknown), true);
+        cs[2].depart(Some(Class::Unknown), true);
+        rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+        assert!(!cs[0].peer_produces(30 * MS));
     }
 }

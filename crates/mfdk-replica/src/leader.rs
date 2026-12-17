@@ -14,6 +14,7 @@
 //!        per command: too_old? enabled? stamp, has_room? -> Batch
 //!        -> entries
 //! written(index, entry) -> Lead::stamped
+//! depart: Contact::grant -> Departure entries at the floor
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -61,6 +62,9 @@ pub struct Leader {
     /// Units judged, while the baseline still reports them.
     judged: BTreeSet<(u16, u64)>,
     naming: Naming,
+    /// The departures stamped in this term, of voters the configuration
+    /// still names.
+    granted: Vec<(crate::NodeId, crate::depart::Class)>,
 }
 
 impl Leader {
@@ -73,6 +77,15 @@ impl Leader {
             decided: BTreeSet::new(),
             judged: BTreeSet::new(),
             naming: Naming::default(),
+            granted: Vec::new(),
+        }
+    }
+
+    fn enter(&mut self, term: u64) {
+        if term != self.term {
+            self.lead.new_term();
+            self.term = term;
+            self.granted.clear();
         }
     }
 
@@ -102,10 +115,7 @@ impl Leader {
         next_index: u64,
         now: u64,
     ) -> Turn {
-        if term != self.term {
-            self.lead.new_term();
-            self.term = term;
-        }
+        self.enter(term);
         for (from, s) in contact.take_slack() {
             self.lead.record(math, from, s.log_index, s.slack_ns, now);
         }
@@ -341,6 +351,40 @@ impl Leader {
                 apply_ns: floor,
             },
         })
+    }
+
+    /// The `Departure` entries to append at `now` in term `term`: one for
+    /// each departure the gate grants ([`Contact::grant`]), stamped at the
+    /// floor, which is its apply point A. Without an estimate E nothing is
+    /// stamped.
+    pub fn depart(
+        &mut self,
+        math: &impl IndexMath,
+        contact: &mut Contact,
+        term: u64,
+        now: u64,
+    ) -> Vec<Entry> {
+        self.enter(term);
+        self.granted.retain(|&(v, _)| contact.member(v));
+        let grants = contact.grant(now, &self.granted);
+        let Some(e) = contact.estimate(now).filter(|_| !grants.is_empty()) else {
+            return Vec::new();
+        };
+        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        contact.raise_floor(floor);
+        self.granted.extend(&grants);
+        grants
+            .into_iter()
+            .map(|(voter, class)| Entry {
+                e_ns: e,
+                floor_ns: floor,
+                body: Body::Departure(crate::depart::Departure {
+                    voter,
+                    class,
+                    apply_ns: floor,
+                }),
+            })
+            .collect()
     }
 
     /// The caller appended `entry` at log index `index`: its commands'
@@ -804,6 +848,40 @@ mod tests {
         let ids = |e: &Envelope| vec![format!("/{}", e.id.0[0])];
         let reverted = reverted(&log, 2, a, r, ids);
         assert_eq!(reverted, [vec!["/4".to_string()]]);
+    }
+
+    // Two voters ask to roll: the leader stamps the one the gate passes at
+    // its floor, its apply point, and not the other while it stamped one
+    // its log does not hold yet.
+    #[test]
+    fn a_granted_departure_is_stamped_at_the_floor_one_roll_at_a_time() {
+        use crate::depart::{Class, Departure};
+        let mut cs = three_hashes([7; 32]);
+        cs[1].depart(Some(Class::Roll), true);
+        cs[2].depart(Some(Class::Roll), true);
+        let at = NOW + 20 * MS;
+        for now in (NOW + 12 * MS..=at).step_by(crate::contact::PERIOD as usize) {
+            let mut sent = Vec::new();
+            for c in cs.iter_mut() {
+                c.period(now, |to, r| sent.push((to, r.clone())));
+            }
+            for (to, r) in sent {
+                cs[to as usize - 1].fold(&r, now, now);
+            }
+        }
+        let mut l = leader();
+        let entries = l.depart(&Harness, &mut cs[0], 1, at);
+        let [entry] = &entries[..] else {
+            panic!("{entries:?}");
+        };
+        let departure = Departure {
+            voter: 2,
+            class: Class::Roll,
+            apply_ns: entry.floor_ns,
+        };
+        assert_eq!(entry.body, Body::Departure(departure));
+        assert!(entry.floor_ns > entry.e_ns);
+        assert!(l.depart(&Harness, &mut cs[0], 1, at).is_empty());
     }
 
     #[test]

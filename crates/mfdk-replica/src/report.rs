@@ -69,6 +69,9 @@ pub struct Report {
     /// relayed in `heard`, since the leader names from direct reports
     /// alone.
     pub revision: Option<u64>,
+    /// The sender departs. Not relayed in `heard`: its readers read it
+    /// from direct reports alone.
+    pub departing: Option<crate::depart::Departing>,
     /// The `own` of each other voter the sender heard directly: one relay
     /// hop.
     pub heard: Vec<Heard, HEARD>,
@@ -318,6 +321,11 @@ pub(crate) fn full() -> Report {
         floor: Some(u64::MAX),
         own,
         revision: Some(u64::MAX),
+        departing: Some(crate::depart::Departing {
+            class: Some(crate::depart::Class::Unknown),
+            gated: true,
+            committed: true,
+        }),
         ..Report::default()
     };
     for i in 0..LISTED as u64 {
@@ -396,7 +404,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_091, 197));
+        assert_eq!((len, MAX_REPORT - len), (12_096, 192));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 
