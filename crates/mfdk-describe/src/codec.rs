@@ -296,7 +296,7 @@ fn expect_object(value: &Value) -> Result<&Map<String, Value>, Error> {
 }
 
 /// Whether `s` matches [`UUID_PATTERN`](crate::vocab::UUID_PATTERN).
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -316,14 +316,14 @@ pub(crate) fn escape_pointer(segment: &str) -> Cow<'_, str> {
 }
 
 impl Error {
-    fn here(kind: ErrorKind) -> Self {
+    pub(crate) fn here(kind: ErrorKind) -> Self {
         Error {
             at: String::new(),
             kind,
         }
     }
 
-    fn within(mut self, segment: &str) -> Self {
+    pub(crate) fn within(mut self, segment: &str) -> Self {
         self.at = format!("/{}{}", escape_pointer(segment), self.at);
         self
     }

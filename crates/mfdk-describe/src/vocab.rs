@@ -176,6 +176,8 @@ pub struct Field {
     pub change: Option<Change>,
     /// The description; documentation only.
     pub doc: Option<String>,
+    /// Left out of the view a client reads, on state fields.
+    pub view_skip: bool,
 }
 
 /// Whether a rendering carries descriptions.
@@ -259,6 +261,7 @@ impl Field {
             default: None,
             change: None,
             doc: None,
+            view_skip: false,
         }
     }
 
@@ -277,8 +280,13 @@ impl Field {
         self
     }
 
+    pub fn with_view_skip(mut self) -> Self {
+        self.view_skip = true;
+        self
+    }
+
     /// The field's entry in the vocabulary form: its type's object with
-    /// `default`, `change` and `description` beside the type name.
+    /// `default`, `change`, `view` and `description` beside the type name.
     pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
         self.validate().map_err(|e| e.within(&self.name))?;
         Ok(self.entry(docs))
@@ -291,6 +299,9 @@ impl Field {
         }
         if let Some(change) = self.change {
             entry.insert("change".to_owned(), change.name().into());
+        }
+        if self.view_skip {
+            entry.insert("view".to_owned(), "skip".into());
         }
         if let (Docs::Include, Some(doc)) = (docs, &self.doc) {
             entry.insert("description".to_owned(), doc.as_str().into());
@@ -805,6 +816,21 @@ mod tests {
         assert_eq!(
             ty.vocabulary(Docs::Include).unwrap()["struct"]["description"]["description"],
             json!("A field named like the documentation key.")
+        );
+    }
+
+    #[test]
+    fn a_field_left_out_of_the_view_says_so() {
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new("cache", Type::Bool)
+                    .with_default(json!(false))
+                    .with_view_skip(),
+            ],
+        };
+        assert_eq!(
+            ty.vocabulary(Docs::Omit).unwrap(),
+            json!({"struct": {"cache": {"bool": {}, "default": false, "view": "skip"}}})
         );
     }
 
