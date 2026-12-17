@@ -57,6 +57,13 @@ pub(crate) fn profile(entry: &Value) -> Result<Profile, Error> {
     Ok(base.default(default))
 }
 
+/// `a * b`, refused where it overflows: a descriptor's counts come from
+/// the top of a declared range.
+fn mul(what: &str, a: u64, b: u64) -> Result<u64, Error> {
+    a.checked_mul(b)
+        .ok_or_else(|| err(format!("{what} overflows 64 bits: {a} x {b}")))
+}
+
 fn mib(bytes: u64) -> u64 {
     bytes.div_ceil(MIB)
 }
@@ -114,10 +121,18 @@ fn ring_bytes(
 ) -> Result<u64, Error> {
     let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
     let (n, d) = rate(domain, parameters)?;
-    let units = (HISTORY_MS * n).div_ceil(1000 * d) + 1;
+    let units = mul("the history", HISTORY_MS, n)?.div_ceil(mul("the rate", 1000, d)?) + 1;
     let geometry = &out["geometry"];
     Ok(match out["kind"].as_str() {
-        Some("audio") => units * count(&geometry["channels"], parameters, types)? * 4,
+        Some("audio") => mul(
+            "the ring",
+            mul(
+                "the ring",
+                units,
+                count(&geometry["channels"], parameters, types)?,
+            )?,
+            4,
+        )?,
         Some("video") => {
             let frame = match geometry["follow"].as_str() {
                 Some(input) => {
@@ -139,9 +154,10 @@ fn ring_bytes(
             let width = count(&frame["width"], parameters, types)?;
             let height = count(&frame["height"], parameters, types)?;
             // A v210 line packs 48 pixels into 128 bytes.
-            units * width.div_ceil(48) * 128 * height
+            let line = mul("a video line", width.div_ceil(48), 128)?;
+            mul("the ring", mul("the ring", units, line)?, height)?
         }
-        _ => units * DATA_GRAIN,
+        _ => mul("the ring", units, DATA_GRAIN)?,
     })
 }
 
@@ -211,7 +227,15 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     let max_bytes = component["state"]["maxBytes"]
         .as_u64()
         .ok_or_else(|| err("the component declares no state bound"))?;
-    let store_bound = 2 * (max_bytes + MFDK_STATE) + LOG_SHARE;
+    let store_bound = max_bytes
+        .checked_add(MFDK_STATE)
+        .and_then(|b| b.checked_mul(2))
+        .and_then(|b| b.checked_add(LOG_SHARE))
+        .ok_or_else(|| {
+            err(format!(
+                "the state bound {max_bytes} overflows the store bound"
+            ))
+        })?;
     let types = d["types"].as_object().cloned().unwrap_or_default();
     let mut outputs = Vec::new();
     for out in component["outputs"].as_array().into_iter().flatten() {
@@ -242,7 +266,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         "devices": devices,
         "memory": {
             "heapMiB": mib(LOG_SHARE + max_bytes + MFDK_STATE),
-            "storeMiB": mib(2 * store_bound),
+            "storeMiB": mib(mul("the store", 2, store_bound)?),
         },
     }));
     if let [only] = d["platforms"]["values"]

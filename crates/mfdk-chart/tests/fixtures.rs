@@ -163,6 +163,16 @@ fn a_ring_without_a_size_bound_is_refused() {
     );
 }
 
+#[test]
+fn a_ring_past_64_bits_is_refused() {
+    let mut d = descriptor::<Detector>().unwrap();
+    // 4e9 x 4e9 pixels, the range of a u32 side, is 4.3e19 bytes.
+    d["components"][0]["outputs"][0]["geometry"]["width"] = json!(4_000_000_000_u64);
+    d["components"][0]["outputs"][0]["geometry"]["height"] = json!(4_000_000_000_u64);
+    let e = render(&jcs::to_vec(&d).unwrap(), &options("detector")).expect_err("refused");
+    assert!(e.to_string().contains("overflows 64 bits"), "{e}");
+}
+
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
