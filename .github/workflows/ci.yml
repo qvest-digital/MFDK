@@ -40,11 +40,22 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  repository:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Crates take the workspace version
+        run: |
+          python3 -m unittest discover -s .github/scripts
+          python3 .github/scripts/crate_versions.py
+
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust]
+    needs: [rust, repository]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
