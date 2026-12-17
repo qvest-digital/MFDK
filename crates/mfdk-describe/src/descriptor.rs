@@ -288,7 +288,8 @@ pub struct Admission {
     pub block_max: u64,
     pub depth: u8,
     /// The domain has a video, data or event output, whose grain is held
-    /// whole rather than in an audio ring.
+    /// whole rather than in an audio ring, and whose commit blocks at
+    /// depth above 1.
     pub discrete: bool,
     /// The component is `unbounded` and offers lockstep or 2 + W, so a
     /// joiner replays at twice real time.
@@ -297,10 +298,14 @@ pub struct Admission {
 
 impl Admission {
     /// Checks the domain at `rate` and the booked `block`; a refusal names
-    /// the domain key it is about and why. The wake jitter J, the
-    /// compute-end-to-fence time f and the staging copy are measured where
-    /// the function runs, so this check takes them as zero. A product too
-    /// large for 128 bits is refused at `rate`.
+    /// the domain key it is about and why. The wake jitter J and the
+    /// staging copy are measured where the function runs, so this check
+    /// takes them as zero. A discrete domain above depth 1 commits
+    /// blocking: tick k + 1 loses the hold D + w that the commit of tick k
+    /// can take, and the time f from the end of the compute to the fence
+    /// is taken at its bound w. An audio commit returns once the block is
+    /// in the ring, so audio keeps K + D and C <= tau at every depth. A
+    /// product too large for 128 bits is refused at `rate`.
     pub fn check(&self, rate: Rational, block: u64) -> Result<(), (&'static str, String)> {
         let (num, den) = (i128::from(rate.numerator), i128::from(rate.denominator));
         let (b, b_max, c_us) = (
@@ -312,16 +317,17 @@ impl Admission {
             "rate {}/{} and block {block}",
             rate.numerator, rate.denominator
         );
+        let overflow = || {
+            (
+                "rate",
+                format!("the admission arithmetic overflows at {at}"),
+            )
+        };
         let product = |factors: &[i128]| {
             factors
                 .iter()
                 .try_fold(1i128, |p, f| p.checked_mul(*f))
-                .ok_or_else(|| {
-                    (
-                        "rate",
-                        format!("the admission arithmetic overflows at {at}"),
-                    )
-                })
+                .ok_or_else(overflow)
         };
         if num <= 0 || den <= 0 {
             return Err(("rate", format!("a rate above zero, at {at}")));
@@ -342,9 +348,11 @@ impl Admission {
         } else {
             MAX_HOLD_NS
         };
+        let blocking = self.discrete && self.depth > 1;
         let bound = match self.depth {
             1 => hold,
-            k => product(&[i128::from(k - 1), tau_ns])? - w,
+            k if blocking => product(&[i128::from(k - 1), tau_ns])? - w,
+            k => product(&[i128::from(k - 1), tau_ns])? + MAX_HOLD_NS,
         };
         if compute_ns > bound {
             return Err((
@@ -352,14 +360,15 @@ impl Admission {
                 format!("compute exceeds the latency bound C + J <= K + D at {at}"),
             ));
         }
-        // C(B) <= tau and 2 C(B) <= tau, both sides multiplied by n and
-        // B_max so that nothing rounds.
+        // C(B) + f <= tau and 2 C(B) <= tau, both sides multiplied by n
+        // and B_max so that nothing rounds.
         let compute = product(&[c_us, b, 1000, num])?;
+        let fence = product(&[if blocking { w } else { 0 }, b_max, num])?;
         let tick = product(&[b, 1_000_000_000, den, b_max])?;
-        if compute > tick {
+        if compute.checked_add(fence).ok_or_else(overflow)? > tick {
             return Err((
                 "computeUs",
-                format!("compute exceeds the throughput bound C <= tau at {at}"),
+                format!("compute exceeds the throughput bound C + f <= tau at {at}"),
             ));
         }
         if self.half_tick && product(&[2, compute])? > tick {
@@ -587,36 +596,55 @@ mod tests {
             block_max: 48,
             ..a(compute_us, 1, false, false)
         };
+        // 48 kHz audio in blocks of 256 samples, a 5.33 ms tick.
+        let block_256 = |compute_us, depth| Admission {
+            block_max: 256,
+            ..a(compute_us, depth, false, false)
+        };
         // Depth 2 at 25/1: K + D = 40 ms - 8 ms.
         // A discrete hold at 60000/1001: 16.683 ms - 8 ms = 8.683 ms.
         // Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick at 50/1
-        // is 10 ms, below the 12 ms depth 2 allows there. Depth 3 at 25/1
-        // allows 72 ms of latency, above the 40 ms tick.
-        for (admission, rate, within, key) in [
-            (a(32_000, 2, true, false), r(25, 1), true, ""),
-            (a(32_001, 2, true, false), r(25, 1), false, "computeUs"),
-            (a(8_683, 1, true, false), r(60000, 1001), true, ""),
-            (a(8_684, 1, true, false), r(60000, 1001), false, "computeUs"),
-            (a(10_000, 1, false, false), r(50, 1), true, ""),
-            (a(10_001, 1, false, false), r(50, 1), false, "computeUs"),
-            (a(1, 1, true, false), r(125, 2), true, ""),
-            (a(1, 1, true, false), r(63, 1), false, "depth"),
-            (a(1, 1, false, false), r(63, 1), true, ""),
-            (a(1, 2, true, false), r(63, 1), true, ""),
-            (a(10_000, 2, false, true), r(50, 1), true, ""),
-            (a(10_001, 2, false, true), r(50, 1), false, "computeUs"),
-            (a(10_001, 2, false, false), r(50, 1), true, ""),
-            (block_48(1_000), r(48_000, 1), true, ""),
-            (block_48(1_001), r(48_000, 1), false, "computeUs"),
-            (a(40_000, 3, true, false), r(25, 1), true, ""),
-            (a(40_001, 3, true, false), r(25, 1), false, "computeUs"),
+        // is 10 ms, below the 30 ms audio at depth 2 allows there. Depth 3
+        // at 25/1 allows 72 ms of latency, but a blocking commit holds up
+        // to w of each 40 ms tick, so 32 ms of compute. Audio at depth 2
+        // and block 256 allows 5.33 ms + 10 ms of latency, but its tick
+        // bounds the compute at 5.33 ms.
+        let (latency, throughput, half, held) = (
+            Err(("computeUs", "latency")),
+            Err(("computeUs", "throughput")),
+            Err(("computeUs", "half a tick")),
+            Err(("depth", "holds a grain")),
+        );
+        for (admission, rate, expected) in [
+            (a(32_000, 2, true, false), r(25, 1), Ok(())),
+            (a(32_001, 2, true, false), r(25, 1), latency),
+            (a(8_683, 1, true, false), r(60000, 1001), Ok(())),
+            (a(8_684, 1, true, false), r(60000, 1001), latency),
+            (a(10_000, 1, false, false), r(50, 1), Ok(())),
+            (a(10_001, 1, false, false), r(50, 1), latency),
+            (a(1, 1, true, false), r(125, 2), Ok(())),
+            (a(1, 1, true, false), r(63, 1), held),
+            (a(1, 1, false, false), r(63, 1), Ok(())),
+            (a(1, 2, true, false), r(63, 1), Ok(())),
+            (a(10_000, 2, false, true), r(50, 1), Ok(())),
+            (a(10_001, 2, false, true), r(50, 1), half),
+            (a(20_000, 2, false, false), r(50, 1), Ok(())),
+            (a(20_001, 2, false, false), r(50, 1), throughput),
+            (block_48(1_000), r(48_000, 1), Ok(())),
+            (block_48(1_001), r(48_000, 1), throughput),
+            (a(32_000, 3, true, false), r(25, 1), Ok(())),
+            (a(32_001, 3, true, false), r(25, 1), throughput),
+            (a(40_000, 3, true, false), r(25, 1), throughput),
+            (block_256(5_333, 2), r(48_000, 1), Ok(())),
+            (block_256(5_334, 2), r(48_000, 1), throughput),
+            (block_256(15_333, 2), r(48_000, 1), throughput),
+            (block_256(15_334, 2), r(48_000, 1), latency),
         ] {
-            match admission.check(rate, admission.block_max) {
-                Ok(()) => assert!(within, "{admission:?} at {rate:?}"),
-                Err((at, reason)) => {
-                    assert!(!within, "{admission:?} at {rate:?}: {reason}");
-                    assert_eq!(at, key, "{reason}");
-                }
+            let got = admission.check(rate, admission.block_max);
+            match (&got, expected) {
+                (Ok(()), Ok(())) => {}
+                (Err((at, reason)), Err((key, word))) if *at == key && reason.contains(word) => {}
+                _ => panic!("{admission:?} at {rate:?}: {got:?}, expected {expected:?}"),
             }
         }
     }
