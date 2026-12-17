@@ -11,14 +11,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mfdk_replica::contact::{Contact, Held, PERIOD, Timing};
+use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
 use mfdk_replica::exchange::Exchange;
 use mfdk_replica::join::{CORE_MAX, Core, CoreRefused, CoreRequest, Failed};
 use mfdk_replica::net::{CoreCall, Endpoint, Network, Refusal, serve};
-use mfdk_replica::report::Role;
+use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
 use mfdk_replica::wire::{Hello, MAX_FRAME, WIRE, Wire};
+use mfdk_replica::withhold::{self, Computed, Decision};
 use mfdk_replica::{Error, NodeId, Raft};
 use openraft::error::RPCError;
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -908,6 +909,77 @@ async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
     });
     until("3 learns it", || contacts.held(3, entry).is_some()).await;
     assert_eq!(contacts.held(3, entry), Some(Held::Unresolved));
+}
+
+// A voter in shadow decides each tick at once. 3 decides every tick here
+// before 1 and 2 commit it, so no committer's unit is there to compare
+// when it does. Their reports, folded on 3's contact thread, resume it on
+// its first unit equal to theirs, and it commits again. A step that would
+// commit returns None until the fence passes, which a stalled exchange
+// thread delays past a tick, so only the decisions taken are checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (_v, contacts) = three_in_contact(&ca, &dirs, false).await;
+    contacts.of(3).with(|c, _| c.set_shadow(true));
+    let mut resumed = None;
+    for index in 0..250 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Ended 10 ms ago, so the fence passes on a report sent within the
+        // last 18 ms and echoed.
+        let end = mfdk_replica::exchange::tai_now() - 10 * MS;
+        let tick = Tick {
+            output: 0,
+            index,
+            start: end - 20 * MS,
+            end,
+            due: end,
+        };
+        let computed = Computed {
+            tick,
+            k: 0,
+            digest: 0,
+            may_commit_through: true,
+            rank: 0,
+            diverged: false,
+            clock_verified: true,
+            unit_start: Some(tick.start),
+            boundary: tick.start,
+        };
+        let [three, one, two] = [3, 1, 2].map(|voter| {
+            contacts.of(voter).with(|c, _| {
+                c.record_unit(UnitRecord {
+                    output: 0,
+                    unit: index,
+                    hash: index,
+                    fingerprint: 0,
+                    whole: true,
+                });
+                (c.shadow(), withhold::step(c, &computed, tick.due))
+            })
+        });
+        for decided in [one.1, two.1] {
+            assert!(
+                matches!(decided, None | Some(Decision::Committed)),
+                "{decided:?}"
+            );
+        }
+        match three {
+            (true, decided) => assert_eq!(decided, Some(Decision::Withheld)),
+            (false, None) => {}
+            (false, decided) => {
+                assert_eq!(decided, Some(Decision::Committed));
+                resumed = Some(index);
+                break;
+            }
+        }
+    }
+    assert!(resumed.is_some_and(|i| i > 0), "3 never resumed");
+    contacts.of(3).with(|c, _| {
+        assert!(!c.shadow() && !c.diverged());
+        assert_eq!(c.withdrawn(), None);
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

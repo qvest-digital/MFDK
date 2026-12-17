@@ -261,4 +261,22 @@ started at or after the first tick it reported in shadow, and whose hash
 equals a committed one, resumes it and ends shadow, and so does a rank
 order learned in time that names it first (`Contact::set_shadow`). A
 unit that started earlier, such as an audio page the joiner entered
-midway, holds samples it did not compute, so it waits.
+midway, holds samples it did not compute, so it waits. The replica
+decides each tick in shadow as it comes due, before the peers that
+commit it have reported it, so the contact thread compares the unit
+again as each of their reports arrives (`Contact::await_unit`); it
+commits from the next tick it decides. A report that arrives late can
+carry several such units at once: one whose hash differs from the
+committed one diverges the replica, even beside an older one that is
+equal.
+
+```mermaid
+sequenceDiagram
+  participant S as replica in shadow
+  participant P as committing peer
+  S->>S: tick k due: withheld, unit k awaited
+  P->>P: tick k due: committed
+  P->>S: report: tick k committed, unit k
+  S->>S: unit k equal: resumes, shadow ends
+  S->>S: tick k + 1 due: committed
+```

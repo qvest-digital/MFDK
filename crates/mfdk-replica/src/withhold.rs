@@ -10,7 +10,9 @@
 //! resumes: after a whole unit that started past its last withheld tick
 //! hashes equal to every peer that committed it
 //! ([`Contact::unit_resume`]), or where a committed rank order names it.
-//! A unit that hashes otherwise diverges it.
+//! A unit that hashes otherwise diverges it. A unit decided before any
+//! peer that committed it reported it is compared again as their reports
+//! arrive ([`Contact::await_unit`]): a tick in shadow is decided at once.
 //!
 //! ```text
 //! fenced --(passed, not degraded)--> committed
@@ -131,21 +133,23 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if contact.named_from(t.start) {
         contact.resume();
     }
-    // Withdrawn, the voter compares the unit this tick completes with the
-    // peers that committed it: equal, it resumes from the next unit's
-    // boundary; different, its content is not the set's.
+    // Withdrawn or in shadow, the voter compares the unit this tick
+    // completes with the peers that committed it: equal, it resumes from
+    // the next unit's boundary; different, its content is not the set's.
+    let shadow = contact.shadow();
     let mismatch = contact.version_mismatch(c.boundary);
     let unit = match c.unit_start {
-        Some(s) if contact.withdrawn().is_some() && !contact.diverged() && !mismatch => {
-            contact.unit_resume(t, s)
+        Some(s)
+            if (contact.withdrawn().is_some() || shadow) && !contact.diverged() && !mismatch =>
+        {
+            Some((s, contact.unit_resume(t, s)))
         }
-        _ => Resume::Wait,
+        _ => None,
     };
-    if unit == Resume::Diverged {
+    if unit.is_some_and(|(_, r)| r == Resume::Diverged) {
         contact.diverge();
     }
     let held = held.is_some();
-    let shadow = contact.shadow();
     let decision = if contact.named_at(t) || contact.diverged() || shadow || !c.clock_verified {
         Decision::Withheld
     } else if !held && now >= bound {
@@ -193,9 +197,14 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     };
     contact.set_status(t, kind, digest, c.rank, silence, until);
     // In shadow every tick is withheld; a matching unit resumes the voter
-    // all the same, and it commits from the next tick.
-    if unit == Resume::Resume && (shadow || decision != Decision::Withheld) {
-        contact.resume();
+    // all the same, and it commits from the next tick. A unit no peer that
+    // committed it has reported yet is compared again as reports arrive.
+    if shadow || decision != Decision::Withheld {
+        match unit {
+            Some((_, Resume::Resume)) => contact.resume(),
+            Some((s, Resume::Wait)) => contact.await_unit(t, s),
+            _ => {}
+        }
     }
     contact.forget_through(t.start, now);
     Some(decision)
@@ -547,6 +556,107 @@ mod tests {
         assert_eq!(step(&mut cs[0], &last, 70 * MS), Some(Decision::Committed));
     }
 
+    // As in a live run, 1 decides tick 1 in shadow before 2 and 3 commit
+    // it, so no committer's unit is there to compare. Their reports,
+    // arriving after, resume 1 when its unit equals theirs, and tick 2
+    // commits. A unit that differs diverges 1; one begun before its first
+    // tick in shadow leaves it there.
+    #[test]
+    fn a_shadow_replica_resumes_when_the_committers_reports_arrive() {
+        use crate::report::UnitRecord;
+        let cases = [
+            (5, 20 * MS, Decision::Committed, false, false),
+            (6, 20 * MS, Decision::Withheld, true, true),
+            (5, 10 * MS, Decision::Withheld, true, false),
+        ];
+        for (hash, unit_start, decided, shadow, diverged) in cases {
+            let mut cs = in_contact();
+            cs[0].set_shadow(true);
+            let record = |hash| UnitRecord {
+                output: 0,
+                unit: 1,
+                hash,
+                fingerprint: 1,
+                whole: true,
+            };
+            cs[0].record_unit(record(hash));
+            for c in &mut cs[1..] {
+                c.record_unit(record(5));
+            }
+            for now in (TICK.due..=50 * MS).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            let next = Computed {
+                unit_start: Some(unit_start),
+                ..at_tick(1)
+            };
+            assert_eq!(step(&mut cs[0], &next, 50 * MS), Some(Decision::Withheld));
+            for c in &mut cs[1..] {
+                assert_eq!(step(c, &next, 50 * MS), Some(Decision::Committed));
+            }
+            assert!(cs[0].shadow(), "no committer reported the unit yet");
+            for now in (50 * MS + PERIOD..=70 * MS).step_by(PERIOD as usize) {
+                round(&mut cs, now, &[]);
+            }
+            let unit = (hash, unit_start);
+            assert_eq!(
+                step(&mut cs[0], &at_tick(2), 70 * MS),
+                Some(decided),
+                "{unit:?}"
+            );
+            assert_eq!(cs[0].shadow(), shadow, "{unit:?}");
+            assert_eq!(cs[0].diverged(), diverged, "{unit:?}");
+        }
+    }
+
+    // The reports of 2 and 3 to 1 are held up across ticks 1 and 2, so the
+    // first to arrive carries both ticks committed and both units. 1's
+    // unit 1 equals theirs and its unit 2 does not, as at the onset of a
+    // divergence: the equal older unit does not resume it, it diverges and
+    // withholds tick 3.
+    #[test]
+    fn a_shadow_replica_diverges_on_a_newer_unit_reported_with_an_equal_one() {
+        use crate::report::UnitRecord;
+        let record = |unit, hash| UnitRecord {
+            output: 0,
+            unit,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        };
+        let mut cs = in_contact();
+        cs[0].set_shadow(true);
+        for (unit, hash) in [(1, 5), (2, 6)] {
+            cs[0].record_unit(record(unit, hash));
+            for c in &mut cs[1..] {
+                c.record_unit(record(unit, 5));
+            }
+        }
+        for now in (TICK.due..=50 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        let cut: [(NodeId, NodeId); 2] = [(2, 1), (3, 1)];
+        for (index, cut) in [(1, &cut[..]), (2, &[][..])] {
+            let tick = Computed {
+                unit_start: Some(index * 20 * MS),
+                ..at_tick(index)
+            };
+            let due = tick.tick.due;
+            assert_eq!(step(&mut cs[0], &tick, due), Some(Decision::Withheld));
+            for c in &mut cs[1..] {
+                assert_eq!(step(c, &tick, due), Some(Decision::Committed));
+            }
+            for now in (due + PERIOD..=due + 20 * MS).step_by(PERIOD as usize) {
+                round(&mut cs, now, cut);
+            }
+        }
+        assert!(cs[0].diverged());
+        assert_eq!(
+            step(&mut cs[0], &at_tick(3), at_tick(3).tick.due),
+            Some(Decision::Withheld)
+        );
+    }
+
     // 2 and 3 committed tick 0 through on 1's silence while 1, cut off
     // from them, committed it too. Hearing of it, 1 withdraws.
     #[test]
@@ -705,7 +815,9 @@ mod tests {
 
     // A naming of its own key that names another first puts a voter of
     // another key in shadow: it withholds from where that naming applies
-    // and commits again only after a unit equal to the baseline's.
+    // and commits again only after a unit equal to the baseline's. Its
+    // first, the unit of tick 5, started where it entered shadow, so it
+    // counts once the baseline's report of it arrives.
     #[test]
     fn a_voter_named_second_for_its_key_resumes_through_shadow() {
         use crate::report::UnitRecord;
@@ -741,7 +853,7 @@ mod tests {
             decided.push(step(&mut cs[0], &k, done));
         }
         let (w, c) = (Some(Decision::Withheld), Some(Decision::Committed));
-        assert_eq!(decided, [w.clone(), w, c]);
+        assert_eq!(decided, [w, c.clone(), c]);
     }
 
     /// Three voters under a naming of key 1, the third of key 2 and at the

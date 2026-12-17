@@ -257,6 +257,8 @@ pub struct Outcome {
     pub too_slow: u64,
     pub cut: u64,
     pub handoffs: u64,
+    /// When the last hand-off was, true ms after the start.
+    pub handoff_ms: Option<u64>,
 }
 
 /// A class-3 join in flight: its attempt seeded and asked at `at`, true
@@ -496,6 +498,7 @@ impl Sim<'_> {
             voter.join = None;
             voter.contact.set_built(true, false);
             self.out.handoffs += 1;
+            self.out.handoff_ms = Some((self.t - ORIGIN) / MS);
             return;
         }
         // The replay is judged as each tick completes.

@@ -3,7 +3,7 @@
 //! slowly for its inputs' history, or with its own snapshots coming due
 //! more often than one attempt lasts, it never does.
 
-use mfdk_sim::{Case, Class3, Install, MS, run};
+use mfdk_sim::{Case, Class3, Install, MS, Outcome, run};
 
 const JOIN: Class3 = Class3 {
     core: true,
@@ -24,6 +24,15 @@ fn case(seed: u64, class3: Class3) -> Case {
     case
 }
 
+/// The joiner commits every tick from the hand-off to the end of the run
+/// but the few its first unit compared takes.
+fn commits_from_the_handoff(out: &Outcome, case: &Case) {
+    let at = out.handoff_ms.expect("handed off");
+    let left = (case.run_ms - at) * MS / case.tau;
+    assert!(left > 3, "handed off {left} ticks before the end: {out:?}");
+    assert!(out.after_install + 3 >= left, "{left} ticks left: {out:?}");
+}
+
 // The snapshot holds no signal state. Restarted from none, the voter's
 // units never equal the committers', so it stays in shadow. With the
 // core it replays at three times real time, hands off and commits again.
@@ -38,12 +47,11 @@ fn a_class3_voter_commits_again_after_its_core_and_replay() {
             },
         ));
         assert_eq!(without.after_install, 0, "seed {seed}: {without:?}");
-        let with = run(&case(seed, JOIN));
+        let joins = case(seed, JOIN);
+        let with = run(&joins);
         assert!(with.conflicts.is_empty(), "seed {seed}: {with:?}");
         assert_eq!((with.too_slow, with.handoffs), (0, 1), "seed {seed}");
-        // 70 ticks from 600 ms; the install, the core and the replay take
-        // a few.
-        assert!(with.after_install >= 55, "seed {seed}: {with:?}");
+        commits_from_the_handoff(&with, &joins);
     }
 }
 
@@ -51,7 +59,9 @@ fn a_class3_voter_commits_again_after_its_core_and_replay() {
 // the replay starts 70 to 90 ms behind. At 1.25 times real time it
 // catches that up in four times as long, past a history of 100 ms:
 // judged too slow, the voter retries after 1 s and does not commit again
-// within the run. With a history of 600 ms the same replay hands off.
+// within the run. With a history of 600 ms the same replay hands off
+// while the voter decides each tick as it comes due, and it commits again
+// once the committers' reports of its first unit arrive.
 #[test]
 fn a_replay_too_slow_for_its_history_retries_and_does_not_commit() {
     let slow = Class3 {
@@ -63,28 +73,32 @@ fn a_replay_too_slow_for_its_history_retries_and_does_not_commit() {
     let out = run(&case(0, slow));
     assert!(out.too_slow >= 1, "{out:?}");
     assert_eq!((out.handoffs, out.after_install), (0, 0), "{out:?}");
-    let out = run(&case(
+    let joins = case(
         0,
         Class3 {
             history: 600 * MS,
             ..slow
         },
-    ));
+    );
+    let out = run(&joins);
     assert_eq!((out.too_slow, out.handoffs), (0, 1), "{out:?}");
     assert!(out.conflicts.is_empty(), "{out:?}");
+    commits_from_the_handoff(&out, &joins);
 }
 
 // The joiner's own snapshots come due every 400 ms, shorter than the 1 s
 // backoff, and the first cuts the attempt from 600 ms short at 800 ms.
 // The next attempt seeds as soon as that snapshot is saved, so it has the
-// whole period to catch up in, and hands off at about 1 s. Waiting out
-// the backoff instead, it would seed again at 1.8 s and not hand off
-// within the run.
+// whole period to catch up in, and hands off at about 1 s, then commits
+// again. Waiting out the backoff instead, it would seed again at 1.8 s
+// and not hand off within the run.
 #[test]
 fn a_snapshot_period_shorter_than_the_backoff_still_lets_the_join_complete() {
-    let out = run(&case(0, CUT));
+    let joins = case(0, CUT);
+    let out = run(&joins);
     assert_eq!((out.cut, out.too_slow, out.handoffs), (1, 0, 1), "{out:?}");
     assert!(out.conflicts.is_empty(), "{out:?}");
+    commits_from_the_handoff(&out, &joins);
 }
 
 // Every 200 ms, shorter than one attempt, each attempt is cut short and
