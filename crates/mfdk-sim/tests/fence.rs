@@ -2,7 +2,7 @@
 //! raises: no two engine voters commit one tick with different content.
 
 use mfdk_replica::contact::{Held, Timing};
-use mfdk_sim::{Case, Elect, MS, Outcome, Part, Raise, Stall, run};
+use mfdk_sim::{Case, Cut, Elect, MS, Outcome, Part, Raise, Stall, run};
 
 fn safe(case: &Case) -> Outcome {
     let o = run(case);
@@ -127,6 +127,92 @@ fn a_commit_known_only_after_the_deadline_leaves_the_entry_unresolved() {
     use Held::{InTime, Unresolved};
     assert_eq!(held, [Some(Unresolved), Some(InTime), Some(Unresolved)]);
     assert!(o.committed_by[1] > o.committed_by[0] + 2, "{o:?}");
+}
+
+// The case above, with Q also stalled whole from 1985 ms for 100 ms: it
+// sends no report and hands no commit to its contact core, so every voter
+// leaves the entry unresolved. L and R hold tick 100 with equal digests
+// and both held Q silent at its due time, so they commit it through on
+// Q's silence, and Q, named, withholds it.
+fn unresolved_on_l_and_r() -> Case {
+    let mut case = Case::new(1);
+    case.offsets = vec![0, -5 * MS as i64, 5 * MS as i64];
+    case.every = 10_000 * MS;
+    case.stamps = vec![(1_940, 2_000)];
+    case.stalls = [1, 2]
+        .map(|voter| Stall {
+            voter,
+            part: Part::Control,
+            at_ms: 1_939,
+            len: 41 * MS,
+        })
+        .to_vec();
+    case.run_ms = 2_200;
+    case
+}
+
+#[test]
+fn ticks_degraded_alike_commit_through_on_a_silent_voters_silence() {
+    let mut case = unresolved_on_l_and_r();
+    case.stalls.push(Stall {
+        voter: 1,
+        part: Part::Process,
+        at_ms: 1_985,
+        len: 100 * MS,
+    });
+    let o = safe(&case);
+    assert!(o.through >= 2, "{o:?}");
+}
+
+// Q holds the entry in time and commits tick 100 with it; L and R hold
+// it unresolved with equal digests. Q's reports to R are lost from
+// 1900 ms on, so R alone holds Q silent. L hears Q and withholds, so R
+// has no majority for Q's silence and withholds too. Counting its own
+// view of Q's silence, R would commit tick 100 through without the entry.
+#[test]
+fn a_voter_cut_from_one_peers_reports_never_commits_through_on_its_own_view() {
+    let mut case = unresolved_on_l_and_r();
+    case.cuts = vec![Cut {
+        from: 1,
+        to: 2,
+        at_ms: 1_900,
+        len: 300 * MS,
+    }];
+    let o = safe(&case);
+    assert_eq!(o.through, 0, "{o:?}");
+    assert!(o.committed_by[1] > o.committed_by[2] + 2, "{o:?}");
+}
+
+// L 0, R 1, S 2, offsets 0. S's appends stall from 1939 ms, before e
+// (A 2000 ms) is stored, and L's and R's reports to S are lost from then
+// until 2032 ms, just after L and R committed tick 100 with e at 2030 ms.
+// S keeps reporting, so neither holds it silent, and their first reports
+// after the cut echo S's newest one. S passes the fence before its bound
+// at 2040 ms. Only a listing of e, kept until S reports it committed,
+// keeps S from committing tick 100 without it.
+#[test]
+fn an_entry_stays_listed_to_a_lagging_voter_past_the_tick_holding_it() {
+    let mut case = Case::new(5);
+    case.offsets = vec![0, 0, 0];
+    case.every = 10_000 * MS;
+    case.stamps = vec![(1_940, 2_000)];
+    case.stalls = vec![Stall {
+        voter: 2,
+        part: Part::Control,
+        at_ms: 1_939,
+        len: 200 * MS,
+    }];
+    case.cuts = [0, 1]
+        .map(|from| Cut {
+            from,
+            to: 2,
+            at_ms: 1_939,
+            len: 93 * MS,
+        })
+        .to_vec();
+    case.run_ms = 2_300;
+    let o = safe(&case);
+    assert_eq!(o.explicit[2][0], Some(Held::Unresolved), "{o:?}");
 }
 
 // The leader stamped at 2000 ms but appends only at 2041 ms, after every

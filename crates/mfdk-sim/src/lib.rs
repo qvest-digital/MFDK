@@ -10,18 +10,21 @@
 //! new leader's term opens with an entry without an apply point, and a
 //! follower whose log differs drops its entries from there.
 //!
-//! Each engine voter decides every tick of one output: it commits the
-//! tick once it passed the fence and no entry with an apply point up to
-//! the tick is unresolved, missing its body or still awaited, and
-//! withholds it at the commit bound otherwise. The content of a tick is the
-//! entries held in time up to it. The run reports every tick two voters
+//! Each engine voter decides every tick of one output with the real
+//! [`withhold::step`]: it commits a fenced tick that nothing degraded,
+//! holds one that an unresolved entry, an entry missing its body or a
+//! clock not yet within g degrades, and commits that one through only on
+//! the other voters' statuses. A case can cut the reports of one link.
+//! The content of a tick is the entries held in time up to it; an
+//! unresolved entry is left out. The run reports every tick two voters
 //! committed with different content.
 
 use std::collections::BTreeMap;
 
 use mfdk_replica::NodeId;
-use mfdk_replica::contact::{Contact, Held, PERIOD, Timing};
+use mfdk_replica::contact::{Contact, Held, Known, PERIOD, Tick, Timing};
 use mfdk_replica::report::{Config, Report, Role};
+use mfdk_replica::withhold::{self, Computed, Decision};
 use openraft::{CommittedLeaderId, LogId};
 
 pub const MS: u64 = 1_000_000;
@@ -74,6 +77,16 @@ pub struct Stall {
     pub len: u64,
 }
 
+/// The reports `from` sends `to` are lost from this true time, ms after
+/// the start, for `len` ns.
+#[derive(Clone, Copy, Debug)]
+pub struct Cut {
+    pub from: usize,
+    pub to: usize,
+    pub at_ms: u64,
+    pub len: u64,
+}
+
 /// A leader change: from this true time, ms after the start, `voters`
 /// take a new term, which the first of them leads. The case keeps the
 /// election legal: they are a majority, and none has a log ahead of the
@@ -101,6 +114,7 @@ pub struct Case {
     /// Each voter's clock offset, in ns; drawn within g when empty.
     pub offsets: Vec<i64>,
     pub stalls: Vec<Stall>,
+    pub cuts: Vec<Cut>,
     pub raises: Vec<Raise>,
     pub elect: Option<Elect>,
     /// The output's tick and margin M.
@@ -139,6 +153,7 @@ impl Case {
             witness: false,
             offsets: vec![],
             stalls: vec![],
+            cuts: vec![],
             raises: vec![],
             elect: None,
             tau: 20 * MS,
@@ -160,6 +175,8 @@ pub struct Outcome {
     pub committed: u64,
     /// Ticks each voter committed.
     pub committed_by: Vec<u64>,
+    /// Ticks committed through on another voter's silence.
+    pub through: u64,
     pub withheld: u64,
     /// Ticks withheld from the run's second 100 ms on.
     pub withheld_late: u64,
@@ -209,6 +226,10 @@ struct Voter {
     next_tick: u64,
     /// Entries folded into the state so far, and its hash.
     state: u64,
+    folded: std::collections::BTreeSet<LogId<NodeId>>,
+    /// The entries a decided tick left out for want of their body, hashed:
+    /// the state lacks them for good, so every later tick is degraded.
+    lacking: u64,
     starting: bool,
 }
 
@@ -258,6 +279,13 @@ impl Sim<'_> {
     }
 
     fn send(&mut self, from: usize, to: usize, msg: Msg) {
+        let cut = self.case.cuts.iter().any(|c| {
+            let at = ORIGIN + c.at_ms * MS;
+            (c.from, c.to) == (from, to) && self.t >= at && self.t < at + c.len
+        });
+        if cut && matches!(msg, Msg::Report(_)) {
+            return;
+        }
         let (lo, hi) = self.case.delay;
         let at = self.t + self.rng.range(lo, hi);
         self.sent += 1;
@@ -480,45 +508,71 @@ impl Sim<'_> {
             let i = voter.next_tick;
             let start = ORIGIN + i * case.tau;
             let end = start + case.tau;
-            let due = end + case.margin;
-            let bound = due + voter.contact.timing(start).d;
-            if now < due {
+            if now < end + case.margin {
                 return;
             }
             if voter.starting && voter.contact.timing(start) != case.timing {
                 voter.starting = false;
             }
-            let c = &voter.contact;
-            let degraded = voter.starting
-                || c.unresolved_through(start, now)
-                || c.known()
-                    .iter()
-                    .any(|k| k.apply_ns <= start && (k.held != Held::InTime || !k.stored));
-            if now < bound && !degraded && c.passed(start, end, due, now) {
-                let applied: Vec<_> = c.known().iter().filter(|k| k.apply_ns <= start).collect();
-                for k in applied {
-                    voter.state = voter.state.wrapping_mul(0x100_0000_01b3) ^ k.log_id.index;
-                }
-                voter.contact.forget_through(start);
-                let state = voter.state;
-                self.out.committed += 1;
-                self.out.committed_by[v] += 1;
-                match self.contents.get(&i) {
-                    Some(&(other, s)) if s != state => self.out.conflicts.push((i, other, v)),
-                    Some(_) => {}
-                    None => {
-                        self.contents.insert(i, (v, state));
-                    }
-                }
-            } else if now >= bound {
+            // The core keeps an applied entry until every voter reports it
+            // committed: each folds into the state once.
+            let folded = &voter.folded;
+            let up_to = |k: &&Known| {
+                k.apply_ns <= start && k.held == Held::InTime && !folded.contains(&k.log_id)
+            };
+            let known = voter.contact.known().iter().filter(up_to);
+            let taken: Vec<LogId<NodeId>> = known.clone().map(|k| k.log_id).collect();
+            let missing = known
+                .clone()
+                .filter(|k| !k.stored)
+                .fold(voter.lacking, |d, k| {
+                    d.wrapping_mul(0x100_0000_01b3) ^ k.log_id.index
+                });
+            let applied: Vec<u64> = known.filter(|k| k.stored).map(|k| k.log_id.index).collect();
+            let computed = Computed {
+                tick: Tick {
+                    output: 0,
+                    index: i,
+                    start,
+                    end,
+                    due: end + case.margin,
+                },
+                k: 0,
+                digest: missing | u64::from(voter.starting),
+                may_commit_through: !voter.starting,
+                rank: 0,
+            };
+            let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
+                return;
+            };
+            // The function's state advances at every tick, whatever became
+            // of its output.
+            for index in applied {
+                voter.state = voter.state.wrapping_mul(0x100_0000_01b3) ^ index;
+            }
+            voter.lacking = missing;
+            voter.folded.extend(taken);
+            let state = voter.state;
+            voter.next_tick += 1;
+            if decision == Decision::Withheld {
                 self.out.withheld += 1;
                 if start >= ORIGIN + 100 * MS {
                     self.out.withheld_late += 1;
                 }
-            } else {
-                return;
+                continue;
             }
-            self.voters[v].next_tick += 1;
+            if matches!(&decision, Decision::Through(s) if !s.is_empty()) {
+                self.out.through += 1;
+            }
+            self.out.committed += 1;
+            self.out.committed_by[v] += 1;
+            match self.contents.get(&i) {
+                Some(&(other, s)) if s != state => self.out.conflicts.push((i, other, v)),
+                Some(_) => {}
+                None => {
+                    self.contents.insert(i, (v, state));
+                }
+            }
         }
     }
 }
@@ -561,6 +615,8 @@ pub fn run(case: &Case) -> Outcome {
                 committed: 0,
                 next_tick: 0,
                 state: 0,
+                folded: std::collections::BTreeSet::new(),
+                lacking: 0,
                 starting: false,
             }
         })
