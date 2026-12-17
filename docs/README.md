@@ -17,3 +17,6 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Contact and the fence](concepts/contact.md): the contact reports
   between voters, the fence on committing a tick, the apply deadline and
   the quorum gate.
+- [Chart](reference/chart.md): the function chart generated from a
+  descriptor, the `mfdk-chart` library it includes, the objects of each
+  mode and the class readiness expression.

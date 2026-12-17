@@ -1,0 +1,83 @@
+suite: timecode refusals
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/timecode/n.yaml]
+tests:
+  - it: refuses a key the chart does not read
+    set: {replicas: 3}
+    asserts:
+      - failedTemplate: {errorPattern: "additional properties 'replicas' not allowed"}
+  - it: refuses another descriptor digest
+    set: {mfdk: {descriptorDigest: "sha256:00"}}
+    asserts:
+      - failedTemplate: {errorPattern: "descriptorDigest"}
+  - it: refuses a replica count the profile does not take
+    set: {replicaCount: 3}
+    asserts:
+      - failedTemplate: {errorPattern: "replicaCount"}
+  - it: refuses a StatefulSet name past 52 characters
+    release: {name: a-release-name-long-enough-to-overflow-the-limit}
+    asserts:
+      - failedTemplate:
+          errorMessage: "mfdk: the StatefulSet name a-release-name-long-enough-to-overflow-the-limit-tcgen is longer than 52 characters; shorten the release name"
+  - it: counts the witness suffix against the limit at 2 + W
+    release: {name: a-release-name-long-enough-to-overflow-the-cap}
+    set: {redundancy: {witness: true}}
+    asserts:
+      - failedTemplate:
+          errorMessage: "mfdk: the StatefulSet name a-release-name-long-enough-to-overflow-the-cap-tcgen-w is longer than 52 characters; shorten the release name"
+  - it: renders the longest name lockstep allows
+    release: {name: a-release-name-long-enough-to-overflow-the-cap}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses to change the mode of a running booking
+    kubernetesProvider:
+      scheme:
+        "apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, labels: {mfdk.qvest-digital.com/mode: "1"}}
+    asserts:
+      - failedTemplate:
+          errorMessage: "mfdk: the booking runs in mode 1 and the values ask for n; a mode change needs a fresh booking"
+  - it: renders over a running booking in the same mode
+    kubernetesProvider:
+      scheme:
+        "apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata: {name: r-tcgen, namespace: ns1, labels: {mfdk.qvest-digital.com/mode: n}}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses an output port no output declares
+    set: {mfdk: {io: [{direction: Output, port: other, type: MxlFlow, id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}]}}
+    asserts:
+      - failedTemplate: {errorMessage: 'mfdk: the output port "other" matches no declared output'}
+  - it: refuses an output on another MXL domain
+    set: {mfdk: {io: [{direction: Output, port: timecode, type: MxlFlow, domain: d2, id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}]}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: the output timecode is on domain d2, not the primary domain d1"}
+  - it: refuses an NMOS NetworkPolicy that admits nobody
+    set: {networkPolicy: {nmosFrom: []}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: networkPolicy.nmosFrom is empty while NMOS is on"}
+  - it: refuses a route host label past 63 characters
+    release: {name: a-release-name-long-enough-to-overflow}
+    set: {ingress: {hostnameSuffix: -a-suffix-long-enough-to-overflow-the-dns-label}}
+    asserts:
+      - failedTemplate: {errorPattern: "the route host label .* is longer than 63 characters; set ingress.hostname"}
+  - it: refuses an MXL domain without a volume
+    set: {mxl: {csi: {enabled: false}}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: the MXL domain needs mxl.csi.enabled or an mxl.volume"}
+  - it: refuses a route without a host or a cluster domain
+    set: {ingress: {clusterDomain: ""}}
+    asserts:
+      - failedTemplate:
+          errorMessage: "mfdk: the HTTPRoute needs ingress.hostname or ingress.clusterDomain"
+  - it: takes the route host without a cluster domain
+    set: {ingress: {clusterDomain: "", hostname: tc.example.org}}
+    asserts:
+      - notFailedTemplate: {}

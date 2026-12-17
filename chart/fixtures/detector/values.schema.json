@@ -1,0 +1,426 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "affinity": {
+      "type": "object"
+    },
+    "config": {
+      "additionalProperties": false,
+      "properties": {
+        "channels": {
+          "default": 2,
+          "description": "Audio channels.",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "gain": {
+          "default": 0,
+          "description": "Gain in 1/256 dB.",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "global": {
+      "type": "object"
+    },
+    "identity": {
+      "additionalProperties": false,
+      "properties": {
+        "gid": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "uid": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "gid",
+        "uid"
+      ],
+      "type": "object"
+    },
+    "image": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "imagePullSecrets": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "ingress": {
+      "additionalProperties": false,
+      "properties": {
+        "clusterDomain": {
+          "type": "string"
+        },
+        "hostname": {
+          "type": "string"
+        },
+        "hostnameSuffix": {
+          "type": "string"
+        },
+        "httproute": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "parentRefs": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "enabled",
+            "parentRefs"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "clusterDomain",
+        "hostname",
+        "hostnameSuffix",
+        "httproute"
+      ],
+      "type": "object"
+    },
+    "mfdk": {
+      "additionalProperties": false,
+      "properties": {
+        "arch": {
+          "const": "amd64"
+        },
+        "chartContract": {
+          "const": "0.0.0"
+        },
+        "component": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "const": "detector"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "descriptorDigest": {
+          "const": "sha256:a6d7f4c1284dfd9cfd7cebdad82658223cb55efd06450fbfbceb576dc7a6fad7"
+        },
+        "devices": {
+          "const": [
+            {
+              "count": 1,
+              "resource": "example.com/accelerator"
+            }
+          ]
+        },
+        "function": {
+          "const": "detector"
+        },
+        "hardRtDomains": {
+          "const": 0
+        },
+        "io": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "direction": {
+                "enum": [
+                  "Input",
+                  "Output"
+                ]
+              },
+              "domain": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "mediaType": {
+                "type": "string"
+              },
+              "port": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "MxlFlow",
+                  "Stream"
+                ]
+              }
+            },
+            "required": [
+              "direction",
+              "type",
+              "id"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "memory": {
+          "const": {
+            "heapMiB": 10,
+            "storeMiB": 24
+          }
+        },
+        "nmos": {
+          "const": false
+        },
+        "outputs": {
+          "const": [
+            {
+              "name": "boxes",
+              "preference": "Ordered",
+              "ringBytes": 60825600,
+              "skewBudget": "60.4ms"
+            }
+          ]
+        },
+        "profile": {
+          "const": {
+            "lockstep": false,
+            "persistent": true,
+            "singleton": true,
+            "witness": true
+          }
+        }
+      },
+      "required": [
+        "arch",
+        "chartContract",
+        "component",
+        "descriptorDigest",
+        "devices",
+        "function",
+        "hardRtDomains",
+        "io",
+        "memory",
+        "nmos",
+        "outputs",
+        "profile"
+      ],
+      "type": "object"
+    },
+    "mfdk-chart": {
+      "type": "object"
+    },
+    "monitoring": {
+      "additionalProperties": false,
+      "properties": {
+        "serviceMonitor": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "enabled",
+            "labels"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "serviceMonitor"
+      ],
+      "type": "object"
+    },
+    "mxl": {
+      "additionalProperties": false,
+      "properties": {
+        "csi": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "type": "object"
+        },
+        "domainName": {
+          "type": "string"
+        },
+        "volume": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "csi",
+        "domainName",
+        "volume"
+      ],
+      "type": "object"
+    },
+    "networkPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "apiFrom": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "opsFrom": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "apiFrom",
+        "enabled",
+        "opsFrom"
+      ],
+      "type": "object"
+    },
+    "nodeSelector": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "redundancy": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Run two engines and a witness; false runs a singleton.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "replicaCount": {
+      "enum": [
+        0,
+        1
+      ]
+    },
+    "resources": {
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "type": "string"
+        },
+        "memoryBaseMiB": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cpu",
+        "memoryBaseMiB"
+      ],
+      "type": "object"
+    },
+    "rt": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "none"
+          ]
+        },
+        "smt": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "smt"
+      ],
+      "type": "object"
+    },
+    "startup": {
+      "additionalProperties": false,
+      "properties": {
+        "maxSeconds": {
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxSeconds"
+      ],
+      "type": "object"
+    },
+    "tolerations": {
+      "type": "array"
+    },
+    "witness": {
+      "additionalProperties": false,
+      "properties": {
+        "nodeSelector": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "tolerations": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "nodeSelector",
+        "tolerations"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "affinity",
+    "config",
+    "identity",
+    "image",
+    "imagePullSecrets",
+    "ingress",
+    "mfdk",
+    "monitoring",
+    "mxl",
+    "networkPolicy",
+    "nodeSelector",
+    "redundancy",
+    "replicaCount",
+    "resources",
+    "rt",
+    "startup",
+    "tolerations",
+    "witness"
+  ],
+  "type": "object"
+}

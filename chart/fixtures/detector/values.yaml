@@ -1,0 +1,74 @@
+# Generated from mfdk.descriptor.json; do not edit.
+affinity: {}
+config:
+  channels: 2
+  gain: 0
+identity:
+  gid: 65532
+  uid: 65532
+image: "ghcr.io/qvest-digital/mfdk-example-detector:1.0.0"
+imagePullSecrets: []
+ingress:
+  clusterDomain: ""
+  hostname: ""
+  hostnameSuffix: ""
+  httproute:
+    enabled: false
+    parentRefs: []
+mfdk:
+  arch: "amd64"
+  chartContract: "0.0.0"
+  component:
+    name: "detector"
+  descriptorDigest: "sha256:a6d7f4c1284dfd9cfd7cebdad82658223cb55efd06450fbfbceb576dc7a6fad7"
+  devices:
+  -
+    count: 1
+    resource: "example.com/accelerator"
+  function: "detector"
+  hardRtDomains: 0
+  io: []
+  memory:
+    heapMiB: 10
+    storeMiB: 24
+  nmos: false
+  outputs:
+  -
+    name: "boxes"
+    preference: "Ordered"
+    ringBytes: 60825600
+    skewBudget: "60.4ms"
+  profile:
+    lockstep: false
+    persistent: true
+    singleton: true
+    witness: true
+monitoring:
+  serviceMonitor:
+    enabled: false
+    labels: {}
+mxl:
+  csi:
+    enabled: false
+  domainName: ""
+  volume: {}
+networkPolicy:
+  apiFrom: []
+  enabled: false
+  opsFrom: []
+nodeSelector: {}
+redundancy:
+  enabled: false
+replicaCount: 1
+resources:
+  cpu: ""
+  memoryBaseMiB: 256
+rt:
+  mode: "none"
+  smt: true
+startup:
+  maxSeconds: 60
+tolerations: []
+witness:
+  nodeSelector: {}
+  tolerations: []

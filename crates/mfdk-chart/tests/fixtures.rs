@@ -1,0 +1,375 @@
+//! The function charts under `chart/fixtures/`, generated from the
+//! declarations below and from the timecode example's descriptor. The
+//! chart tests (helm-unittest, kubeconform) run on them, so each profile
+//! shape, a hard-rt domain, a device and audio, video and L2 outputs have
+//! a rendered chart.
+//!
+//! `MFDK_BLESS=1 cargo test` rewrites them.
+
+use mfdk::{
+    Audio, Backend, Caps, Component, Data, Describe, Device, Domain, Exec, Expr, Geometry,
+    Identity, In, Mode, Nmos, Out, OutFamily, Platform, Profile, Rate, Video,
+};
+use mfdk_chart::{CONTRACT, Options, readiness, render};
+use mfdk_describe::descriptor::descriptor;
+use mfdk_describe::jcs;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+#[derive(mfdk::Parameters, Clone, PartialEq, Debug)]
+pub struct Config {
+    /// Gain in 1/256 dB.
+    #[mfdk(change = key, default = 0)]
+    pub gain: i32,
+    /// Audio channels.
+    #[mfdk(change = breaking, default = 2, range = 1..=16)]
+    pub channels: u16,
+}
+
+#[derive(mfdk::Commands, Clone, PartialEq, Debug)]
+pub enum Cmd {
+    /// Set the gain.
+    #[mfdk(name = "set_gain", keys = ["/gain"])]
+    SetGain { gain: i32 },
+}
+
+#[derive(mfdk::State, Clone, Copy, PartialEq, Debug)]
+#[mfdk(version = 1)]
+pub struct State {
+    pub gain: i32,
+}
+
+const TICK: Domain = Domain::new("tick");
+const SOURCE: In<Video> = In::new("source");
+
+// `Function` by hand: `#[mfdk::function]` adds a descriptor test that
+// compares with files beside the crate, which these fixtures have none of.
+macro_rules! fixture {
+    ($m:ident::$ty:ident, $name:literal, |$d:ident| $body:block) => {
+        mod $m {
+            use super::*;
+
+            pub struct $ty;
+
+            impl mfdk::Function for $ty {
+                const NAME: &'static str = $name;
+                const COMPUTE_VERSION: u32 = 1;
+            }
+
+            impl Component for $ty {
+                type Config = Config;
+                type Command = Cmd;
+                type State = State;
+
+                fn describe($d: &mut Describe) $body
+            }
+        }
+        use $m::$ty;
+    };
+}
+
+fixture!(single::Single, "single", |d| {
+    d.profile(Profile::singleton());
+    d.domain(TICK).rate(Rate::lit(50, 1)).compute_us(1_000);
+    d.output(Out::<Data>::new("status"))
+        .domain(TICK)
+        .format("video/smpte291")
+        .identity(Identity::L3);
+});
+
+fixture!(gain::Gain, "gain", |d| {
+    d.profile(Profile::lockstep()).replicas(3, 3..=5);
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(48)
+        .execution(Exec::HardRt)
+        .compute_us(200);
+    d.input(In::<Audio>::new("in")).formats(["audio/float32"]);
+    d.output(Out::<Audio>::new("out"))
+        .domain(TICK)
+        .format("audio/float32")
+        .identity(Identity::L3)
+        .geometry(Geometry::audio(Expr::param(Config::CHANNELS)));
+});
+
+fixture!(choice::Choice, "choice", |d| {
+    d.profile(Profile::per_booking(Mode::Lockstep));
+    d.nmos(Nmos::on());
+    d.domain(TICK).rate(Rate::lit(25, 1)).compute_us(1_000);
+    d.output(Out::<Data>::new("score"))
+        .domain(TICK)
+        .format("video/smpte291")
+        .identity(Identity::L2)
+        .nmos_sender();
+});
+
+fixture!(detector::Detector, "detector", |d| {
+    d.profile(Profile::per_booking(Mode::TwoPlusWitness).persistent());
+    d.domain(TICK)
+        .rate(Rate::lit(50, 1))
+        .depth(2)
+        .compute_us(1_000);
+    d.output(Out::<Video>::new("boxes"))
+        .domain(TICK)
+        .format("video/v210")
+        .identity(Identity::L2)
+        .geometry(Geometry::video(1920.into(), 1080.into()));
+    d.device(
+        Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
+            kind: "gpu".into(),
+            arch: "gen9".into(),
+        }),
+    );
+    d.platforms(&[Platform::LinuxAmd64], "the accelerator's driver");
+});
+
+fixture!(pair::Pair, "pair", |d| {
+    d.profile(Profile::lockstep().witness().default(Mode::TwoPlusWitness));
+    d.domain(TICK).rate(Rate::lit(50, 1)).compute_us(1_000);
+    d.output(Out::<Video>::new("program"))
+        .domain(TICK)
+        .format("video/v210")
+        .identity(Identity::L3)
+        .geometry(Geometry::video(1280.into(), 720.into()));
+    d.input(SOURCE)
+        .formats(["video/v210"])
+        .caps(Caps::video(["video/v210"]).frame(1920, 1080));
+    d.output(OutFamily::<Video>::new("aux", "^aux-[0-9]$"))
+        .domain(TICK)
+        .format("video/v210")
+        .identity(Identity::L3)
+        .geometry(Geometry::follow(SOURCE));
+});
+
+fixture!(frameless::Frameless, "frameless", |d| {
+    d.profile(Profile::singleton());
+    d.domain(TICK).rate(Rate::lit(50, 1)).compute_us(1_000);
+    d.input(SOURCE)
+        .formats(["video/v210"])
+        .caps(Caps::video(["video/v210"]));
+    d.output(Out::<Video>::new("program"))
+        .domain(TICK)
+        .format("video/v210")
+        .geometry(Geometry::follow(SOURCE));
+});
+
+#[test]
+fn a_ring_without_a_size_bound_is_refused() {
+    let d = jcs::to_vec(&descriptor::<Frameless>().unwrap()).unwrap();
+    let e = render(&d, &options("frameless")).expect_err("refused");
+    assert_eq!(
+        e.to_string(),
+        "the output \"program\" follows the input source, whose caps give no frame to size its ring by"
+    );
+}
+
+#[test]
+fn a_ring_past_64_bits_is_refused() {
+    let mut d = descriptor::<Detector>().unwrap();
+    // 4e9 x 4e9 pixels, the range of a u32 side, is 4.3e19 bytes.
+    d["components"][0]["outputs"][0]["geometry"]["width"] = json!(4_000_000_000_u64);
+    d["components"][0]["outputs"][0]["geometry"]["height"] = json!(4_000_000_000_u64);
+    let e = render(&jcs::to_vec(&d).unwrap(), &options("detector")).expect_err("refused");
+    assert!(e.to_string().contains("overflows 64 bits"), "{e}");
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn descriptors() -> Vec<(&'static str, Vec<u8>)> {
+    let bytes = |v: Value| jcs::to_vec(&v).unwrap();
+    let timecode = std::fs::read(root().join("examples/timecode/mfdk.descriptor.json")).unwrap();
+    vec![
+        ("single", bytes(descriptor::<Single>().unwrap())),
+        ("gain", bytes(descriptor::<Gain>().unwrap())),
+        ("choice", bytes(descriptor::<Choice>().unwrap())),
+        ("detector", bytes(descriptor::<Detector>().unwrap())),
+        ("pair", bytes(descriptor::<Pair>().unwrap())),
+        ("timecode", timecode),
+    ]
+}
+
+/// The library chart in this repository is version 0.0.0 between
+/// releases, so the fixtures are generated against that contract whatever
+/// the crate's version.
+fn pinned(text: String) -> String {
+    text.replace(&format!("\"{CONTRACT}\""), "\"0.0.0\"")
+}
+
+fn options(name: &str) -> Options {
+    Options {
+        version: "1.0.0".into(),
+        image: format!("ghcr.io/qvest-digital/mfdk-example-{name}:1.0.0"),
+    }
+}
+
+#[test]
+fn fixture_charts_are_current() {
+    let bless = std::env::var_os("MFDK_BLESS").is_some_and(|v| v == "1");
+    let mut stale = Vec::new();
+    let mut files = vec![(
+        root().join("chart/readiness.json"),
+        serde_json::to_string_pretty(&readiness()).unwrap() + "\n",
+    )];
+    for (name, d) in descriptors() {
+        let dir = root().join("chart/fixtures").join(name);
+        for (path, text) in render(&d, &options(name)).unwrap().files {
+            files.push((dir.join(path), pinned(text)));
+        }
+    }
+    for (file, text) in files {
+        {
+            if bless {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, &text).unwrap();
+            } else if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+                stale.push(file.display().to_string());
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "stale, rewrite with MFDK_BLESS=1: {stale:?}"
+    );
+}
+
+/// The schema of each chart's values, and the values it validates.
+fn charts() -> Vec<(&'static str, Value, Value)> {
+    descriptors()
+        .into_iter()
+        .map(|(name, d)| {
+            let chart = render(&d, &options(name)).unwrap();
+            let schema: Value = serde_json::from_str(&chart.files["values.schema.json"]).unwrap();
+            let values = mfdk_chart::values(&d, &options(name).image).unwrap();
+            (name, schema, values)
+        })
+        .collect()
+}
+
+#[test]
+fn only_the_keys_that_tell_offered_modes_apart_are_rendered() {
+    let keys = |schema: &Value| -> Vec<String> {
+        schema["properties"]["redundancy"]["properties"]
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let expected = [
+        ("single", vec![]),
+        ("gain", vec![]),
+        ("choice", vec!["enabled"]),
+        ("detector", vec!["enabled"]),
+        ("pair", vec!["witness"]),
+        ("timecode", vec!["enabled", "witness"]),
+    ];
+    for ((name, schema, values), (want_name, want)) in charts().iter().zip(expected) {
+        assert_eq!(*name, want_name);
+        assert_eq!(keys(schema), want, "{name}");
+        assert_eq!(
+            values.get("redundancy").is_some(),
+            !want.is_empty(),
+            "{name}"
+        );
+    }
+    let defaults: Vec<Value> = charts()
+        .into_iter()
+        .map(|(_, _, v)| v["redundancy"].clone())
+        .collect();
+    assert_eq!(defaults[3], json!({"enabled": false}));
+    assert_eq!(defaults[4], json!({"witness": true}));
+    assert_eq!(defaults[5], json!({"enabled": false, "witness": false}));
+}
+
+#[test]
+fn the_schema_is_closed_and_pins_the_descriptor() {
+    for (name, schema, values) in charts() {
+        let v = jsonschema::draft7::new(&schema).unwrap();
+        assert!(
+            v.is_valid(&values),
+            "{name}: {:?}",
+            v.iter_errors(&values).next()
+        );
+        let refused = |path: &str, value: Value| {
+            let mut bad = values.clone();
+            *bad.pointer_mut(path)
+                .unwrap_or_else(|| panic!("{name}: {path}")) = value;
+            assert!(!v.is_valid(&bad), "{name}: {path} accepted");
+        };
+        let mut unknown = values.clone();
+        unknown["replicas"] = json!(3);
+        assert!(!v.is_valid(&unknown), "{name}: an unknown key accepted");
+        refused("/mfdk/descriptorDigest", json!("sha256:00"));
+        refused("/mfdk/chartContract", json!("0.0.1"));
+        refused("/replicaCount", json!(2));
+        let mut config = values["config"].clone();
+        config["unknown"] = json!(1);
+        refused("/config", config);
+    }
+}
+
+#[test]
+fn replica_counts_follow_the_profile() {
+    for (name, schema, _) in charts() {
+        let counts = &schema["properties"]["replicaCount"]["enum"];
+        let n = &schema["properties"]["mfdk"]["properties"]["component"]["properties"]["replicas"];
+        match name {
+            "gain" => {
+                assert_eq!(*counts, json!([0, 1, 3, 5]));
+                assert_eq!(n["enum"], json!([3, 5]));
+            }
+            "single" | "detector" => {
+                assert_eq!(*counts, json!([0, 1]));
+                assert!(n.is_null(), "{name}");
+            }
+            _ => {
+                assert_eq!(*counts, json!([0, 1]), "{name}");
+                assert_eq!(n["enum"], json!([3, 5, 7]), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn derived_figures_follow_the_descriptor() {
+    let all = charts();
+    let get = |name: &str| all.iter().find(|c| c.0 == name).unwrap().2["mfdk"].clone();
+    // 1 MiB of state: a 12 MiB store bound, twice that as the volume.
+    assert_eq!(
+        get("single")["memory"],
+        json!({"heapMiB": 10, "storeMiB": 24})
+    );
+    // 11 grains of 1080p v210, 5120 bytes a line.
+    assert_eq!(
+        get("detector")["outputs"],
+        json!([{"name": "boxes", "ringBytes": 60_825_600, "preference": "Ordered", "skewBudget": "60.4ms"}])
+    );
+    // A family following a 1080p input takes the input's largest frame.
+    assert_eq!(
+        get("pair")["outputs"][1],
+        json!({"name": "aux", "ringBytes": 60_825_600, "pattern": "^aux-[0-9]$", "preference": "FirstArrival"})
+    );
+    assert_eq!(get("detector")["arch"], json!("amd64"));
+    assert_eq!(
+        get("detector")["devices"],
+        json!([{"resource": "example.com/accelerator", "count": 1}])
+    );
+    assert_eq!(
+        get("pair")["outputs"][0]["preference"],
+        json!("FirstArrival")
+    );
+    // 9601 samples of 16 channels, the top of the channel parameter's
+    // range rather than its default of 2.
+    assert_eq!(
+        get("gain")["outputs"][0],
+        json!({"name": "out", "ringBytes": 614_464, "preference": "Ordered"})
+    );
+    assert_eq!(
+        get("gain")["component"],
+        json!({"name": "gain", "replicas": 3})
+    );
+    assert_eq!(get("detector")["component"], json!({"name": "detector"}));
+    assert_eq!(get("gain")["hardRtDomains"], json!(1));
+    assert_eq!(get("choice")["outputs"][0]["skewBudget"], json!("60.4ms"));
+    assert!(get("timecode").get("arch").is_none());
+}

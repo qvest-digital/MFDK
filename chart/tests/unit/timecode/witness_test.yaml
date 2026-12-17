@@ -1,0 +1,115 @@
+suite: timecode as two engines and a witness
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/timecode/2w.yaml]
+tests:
+  - it: renders two engines, one of which is enough for the handle
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - equal: {path: spec.replicas, value: 2}
+      - equal: {path: spec.podManagementPolicy, value: Parallel}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "1"}
+      - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/mode"]', value: 2w}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 690}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_WITNESS_STATEFULSET, value: r-tcgen-w}
+  - it: renders a witness that never counts towards readiness
+    documentSelector: &witness {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen-w')].kind"}
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: spec.podManagementPolicy, value: Parallel}
+      - equal: {path: spec.minReadySeconds, value: 0}
+      - equal: {path: spec.serviceName, value: r-tcgen-peers}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "0"}
+      - equal: {path: 'spec.template.metadata.labels["mfdk.qvest-digital.com/voter"]', value: "true"}
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/qvest-digital/mfdk-witness:0.0.0"}
+      - equal: {path: 'spec.template.spec.containers[0].resources', value: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 64Mi}}}
+      - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {medium: Memory, sizeLimit: 32Mi}}}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 690}
+      - contains:
+          path: spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution
+          content:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: tcgen
+                app.kubernetes.io/instance: r
+                mfdk.qvest-digital.com/role: engine
+                mfdk.qvest-digital.com/mode: 2w
+      - notExists: {path: spec.template.spec.nodeSelector}
+  - it: places the witness by its own selector and tolerations
+    set:
+      witness:
+        nodeSelector: {node-role: witness}
+        tolerations: [{key: witness, operator: Exists, effect: NoSchedule}]
+    documentSelector: *witness
+    asserts:
+      - equal: {path: spec.template.spec.nodeSelector, value: {node-role: witness}}
+      - equal: {path: 'spec.template.spec.tolerations[0].key', value: witness}
+  # Both tests carry the same checksum: the witness pod template does not
+  # follow the function's image or configuration.
+  - it: keeps the witness pod template when the function changes
+    documentSelector: *witness
+    asserts:
+      - equal: &witnessTemplate
+          path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
+          value: 7334daf9ff4c473fd173d6a72bea05dfc612749b7100ed542e23dfb67c5b7f34
+  - it: keeps the witness pod template across an image and a config change
+    set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
+    documentSelector: *witness
+    asserts:
+      - equal: *witnessTemplate
+  - it: parks both sets at replicaCount 0 and keeps their minimums
+    set: {replicaCount: 0}
+    asserts:
+      - equal: {path: spec.replicas, value: 0}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "1"}
+        documentSelector: *engine
+      - equal: {path: spec.replicas, value: 0}
+        documentSelector: *witness
+  - it: needs both engines and the witness to vote, two of three
+    documentSelector: {path: kind, value: PodDisruptionBudget}
+    asserts:
+      - equal: {path: spec.minAvailable, value: 2}
+      - equal: {path: spec.unhealthyPodEvictionPolicy, value: IfHealthyBudget}
+  - it: merges the two engines' member flows
+    documentSelector: {path: kind, value: MxlFlowRedundancySet}
+    asserts:
+      - equal:
+          path: spec.members
+          value:
+            - flowID: 62f5ff9a-ea32-52b7-a860-675db9301c2d
+            - flowID: 0c78667a-25d1-509b-8b2f-b2d096569238
+  - it: lets an engine replace a stuck peer and read the marker
+    documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - contains:
+          path: rules
+          content: {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen, r-tcgen-w]}
+      - contains:
+          path: rules
+          content: {apiGroups: [""], resources: [pods], verbs: [get, delete], resourceNames: [r-tcgen-0, r-tcgen-1, r-tcgen-w-0]}
+      - contains:
+          path: rules
+          content: {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+  - it: lets the witness read its own set and the marker only
+    documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen-w')].kind"}
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen-w]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+  - it: monitors the witness beside the engines
+    documentSelector: {path: "$[?(@.kind == 'ServiceMonitor' && @.metadata.name == 'r-tcgen-w')].kind"}
+    asserts:
+      - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/service"]', value: witness}
+  - it: gives the witness a headless Service that lists not-ready pods
+    documentSelector: {path: 'metadata.labels["mfdk.qvest-digital.com/service"]', value: witness}
+    asserts:
+      - equal: {path: metadata.name, value: r-tcgen-w}
+      - equal: {path: spec.clusterIP, value: None}
+      - equal: {path: spec.publishNotReadyAddresses, value: true}
+      - equal: {path: spec.ports, value: [{name: ops, port: 9090, targetPort: ops}]}

@@ -1,0 +1,33 @@
+suite: choice, a per-booking class of singleton or lockstep
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml]
+tests:
+  - it: renders lockstep N when redundancy is enabled
+    values: [modes/choice/n.yaml]
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-choice')].kind"}
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+      - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/mode"]', value: n}
+  - it: renders the singleton when redundancy is off
+    values: [modes/choice/1.yaml]
+    documentSelector: *engine
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+      - equal: {path: 'metadata.labels["mfdk.qvest-digital.com/mode"]', value: "1"}
+  - it: renders the singleton at the default values
+    set: {networkPolicy: {nmosFrom: [nmos]}}
+    documentSelector: *engine
+    asserts:
+      - equal: {path: spec.replicas, value: 1}
+  - it: refuses a witness key where no witness is offered
+    values: [modes/choice/n.yaml]
+    set: {redundancy: {witness: true}}
+    asserts:
+      - failedTemplate: {errorPattern: "witness"}
+  - it: bounds the skew of an L2 output by its contact window
+    values: [modes/choice/n.yaml]
+    documentSelector: {path: kind, value: MxlFlowRedundancySet}
+    asserts:
+      - equal: {path: spec.preference, value: Ordered}
+      - equal: {path: spec.skewBudget, value: 60.4ms}

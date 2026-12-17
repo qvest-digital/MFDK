@@ -1,0 +1,75 @@
+# Generated from mfdk.descriptor.json; do not edit.
+affinity: {}
+config:
+  channels: 2
+  gain: 0
+identity:
+  gid: 65532
+  uid: 65532
+image: "ghcr.io/qvest-digital/mfdk-example-pair:1.0.0"
+imagePullSecrets: []
+ingress:
+  clusterDomain: ""
+  hostname: ""
+  hostnameSuffix: ""
+  httproute:
+    enabled: false
+    parentRefs: []
+mfdk:
+  chartContract: "0.0.0"
+  component:
+    name: "pair"
+    replicas: 3
+  descriptorDigest: "sha256:f8bd3e589b8d96ec00fd6f2d22d8ada471bac51f7ee58000b521a50fb57ac558"
+  devices: []
+  function: "pair"
+  hardRtDomains: 0
+  io: []
+  memory:
+    heapMiB: 10
+    storeMiB: 24
+  nmos: false
+  outputs:
+  -
+    name: "program"
+    preference: "FirstArrival"
+    ringBytes: 27371520
+  -
+    name: "aux"
+    pattern: "^aux-[0-9]$"
+    preference: "FirstArrival"
+    ringBytes: 60825600
+  profile:
+    lockstep: true
+    persistent: false
+    singleton: false
+    witness: true
+monitoring:
+  serviceMonitor:
+    enabled: false
+    labels: {}
+mxl:
+  csi:
+    enabled: false
+  domainName: ""
+  volume: {}
+networkPolicy:
+  apiFrom: []
+  enabled: false
+  opsFrom: []
+nodeSelector: {}
+redundancy:
+  witness: true
+replicaCount: 1
+resources:
+  cpu: ""
+  memoryBaseMiB: 256
+rt:
+  mode: "none"
+  smt: true
+startup:
+  maxSeconds: 60
+tolerations: []
+witness:
+  nodeSelector: {}
+  tolerations: []

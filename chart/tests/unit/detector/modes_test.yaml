@@ -1,0 +1,51 @@
+suite: detector, a persistent per-booking class of singleton or 2 + W
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/detector/1.yaml]
+tests:
+  - it: keeps a singleton's store on a claim sized like the replicated volume
+    asserts:
+      - equal: {path: spec.resources.requests.storage, value: 24Mi}
+        documentSelector: {path: kind, value: PersistentVolumeClaim}
+      - equal: {path: metadata.name, value: r-detector-store}
+        documentSelector: {path: kind, value: PersistentVolumeClaim}
+      - equal:
+          path: 'spec.template.spec.volumes[0]'
+          value: {name: store, persistentVolumeClaim: {claimName: r-detector-store}}
+        documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-detector')].kind"}
+  - it: renders two engines and a witness when redundancy is enabled
+    values: [modes/detector/2w.yaml]
+    asserts:
+      - equal: {path: spec.replicas, value: 2}
+        documentSelector: *engine
+      - equal: {path: spec.replicas, value: 1}
+        documentSelector: &witness {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-detector-w')].kind"}
+      - equal:
+          path: 'spec.template.spec.volumes[0]'
+          value: {name: store, emptyDir: {medium: Memory, sizeLimit: 24Mi}}
+        documentSelector: *engine
+  - it: keeps no claim beside a replicated store
+    values: [modes/detector/2w.yaml]
+    asserts:
+      - hasDocuments: {count: 0, filterAware: true}
+        documentSelector: {path: kind, value: PersistentVolumeClaim, skipEmptyTemplates: true}
+  - it: requests the device and pins the narrowed architecture on engines
+    values: [modes/detector/2w.yaml]
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits["example.com/accelerator"]', value: 1}
+        documentSelector: *engine
+      - equal: {path: spec.template.spec.nodeSelector, value: {kubernetes.io/arch: amd64}}
+        documentSelector: *engine
+      - notExists: {path: spec.template.spec.nodeSelector}
+        documentSelector: *witness
+  - it: sizes engine memory from the video rings
+    values: [modes/detector/2w.yaml]
+    documentSelector: *engine
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits.memory', value: 354Mi}
+  - it: bounds the skew of an L2 video output by its contact window
+    values: [modes/detector/2w.yaml]
+    documentSelector: {path: kind, value: MxlFlowRedundancySet}
+    asserts:
+      - equal: {path: spec.skewBudget, value: 60.4ms}
+      - lengthEqual: {path: spec.members, count: 2}

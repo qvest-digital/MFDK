@@ -1,0 +1,49 @@
+suite: pair, a class of lockstep or 2 + W that defaults to 2 + W
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml]
+tests:
+  - it: renders 2 + W at the default values
+    asserts:
+      - equal: {path: spec.replicas, value: 2}
+        documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-pair')].kind"}
+      - equal: {path: spec.replicas, value: 1}
+        documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-pair-w')].kind"}
+  - it: renders lockstep N without the witness
+    values: [modes/pair/n.yaml]
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+        documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-pair')].kind"}
+      - hasDocuments: {count: 0, filterAware: true}
+        documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-pair-w')].kind", skipEmptyTemplates: true}
+  - it: offers no singleton
+    values: [modes/pair/2w.yaml]
+    set: {redundancy: {enabled: false}}
+    asserts:
+      - failedTemplate: {errorPattern: "enabled"}
+  - it: merges an L3 video output by first arrival
+    values: [modes/pair/2w.yaml]
+    documentSelector: {path: kind, value: MxlFlowRedundancySet}
+    asserts:
+      - equal: {path: spec.preference, value: FirstArrival}
+      - notExists: {path: spec.skewBudget}
+  - it: sizes rings for the named output alone without family ports
+    values: [modes/pair/2w.yaml]
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-pair')].kind"}
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits.memory', value: 319Mi}
+  - it: adds a ring and a merged output per booked port of an output family
+    values: [modes/pair/2w.yaml]
+    set:
+      mfdk:
+        io:
+          - {direction: Output, port: program, type: MxlFlow, id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}
+          - {direction: Output, port: aux-1, type: MxlFlow, id: 4a1e2b3c-5d6f-4a7b-8c9d-0e1f2a3b4c5d}
+          - {direction: Output, port: aux-2, type: MxlFlow, id: 5b2f3c4d-6e7a-4b8c-9d0e-1f2a3b4c5d6e}
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits.memory', value: 447Mi}
+        documentSelector: *engine
+      - equal: {path: spec.preference, value: FirstArrival}
+        documentSelector: {path: metadata.name, value: ns1.r.aux-2}
+      - hasDocuments: {count: 3, filterAware: true}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet, matchMany: true}

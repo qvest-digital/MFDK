@@ -960,6 +960,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-chart"
+version = "0.0.0"
+dependencies = [
+ "jsonschema",
+ "mfdk",
+ "mfdk-describe",
+ "serde_json",
+]
+
+[[package]]
 name = "mfdk-describe"
 version = "0.0.0"
 dependencies = [

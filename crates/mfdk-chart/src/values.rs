@@ -1,0 +1,455 @@
+//! `values.yaml` and its closed schema, from the descriptor.
+//!
+//! The values under `mfdk` come from the descriptor and the schema pins
+//! each to its generated value, but for the class's replica count and the
+//! booking's io. Every other key is a booking or cluster value with its
+//! default.
+
+use crate::{CONTRACT, Error};
+use mfdk_describe::describe::{Mode, Profile};
+use mfdk_describe::vocab::{self, Type};
+use serde_json::{Map, Value, json};
+
+const MIB: u64 = 1 << 20;
+/// The MFDK's own part of a snapshot, beside the function's state.
+const MFDK_STATE: u64 = MIB;
+/// The log's share of an engine's store.
+const LOG_SHARE: u64 = 8 * MIB;
+/// The history MXL keeps readable behind a flow's head, in ms.
+const HISTORY_MS: u64 = 200;
+/// The size of a data or event grain.
+const DATA_GRAIN: u64 = 4096;
+/// The contact window w, the default clock guard g and the writer jitter
+/// `J_w`, in ms, of an L2 output's skew budget `2 (D + w + 2g + J_w)`.
+const CONTACT_WINDOW_MS: f64 = 8.0;
+const CLOCK_GUARD_MS: f64 = 6.0;
+const WRITER_JITTER_MS: f64 = 0.2;
+/// The hold D, in ms, for audio and at most for video.
+const HOLD_MS: f64 = 10.0;
+
+fn err(msg: impl Into<String>) -> Error {
+    Error(msg.into())
+}
+
+/// The profile a descriptor's `profile` entry was declared with.
+pub(crate) fn profile(entry: &Value) -> Result<Profile, Error> {
+    let offered = |m: &str| {
+        entry["values"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|x| x == m))
+    };
+    let witness = entry["witness"] == true;
+    let base = match (offered("singleton"), offered("lockstep"), witness) {
+        (true, false, false) => Profile::singleton(),
+        (false, true, false) => Profile::lockstep(),
+        (false, true, true) => Profile::lockstep().witness(),
+        (true, true, false) => Profile::per_booking(Mode::Lockstep),
+        (true, false, true) => Profile::per_booking(Mode::TwoPlusWitness),
+        (true, true, true) => Profile::per_booking(Mode::Lockstep).witness(),
+        _ => return Err(err(format!("profile {entry} offers no mode"))),
+    };
+    let default = match entry["default"].as_str() {
+        Some("singleton") => Mode::Singleton,
+        Some("lockstep") => Mode::Lockstep,
+        Some("2w") => Mode::TwoPlusWitness,
+        _ => return Err(err(format!("profile {entry} has no default mode"))),
+    };
+    Ok(base.default(default))
+}
+
+/// `a * b`, refused where it overflows: a descriptor's counts come from
+/// the top of a declared range.
+fn mul(what: &str, a: u64, b: u64) -> Result<u64, Error> {
+    a.checked_mul(b)
+        .ok_or_else(|| err(format!("{what} overflows 64 bits: {a} x {b}")))
+}
+
+fn mib(bytes: u64) -> u64 {
+    bytes.div_ceil(MIB)
+}
+
+/// The largest value of a count of the descriptor: the literal, or the
+/// top of the integer parameter's range, which a booking may set.
+fn count(expr: &Value, parameters: &Value, types: &Map<String, Value>) -> Result<u64, Error> {
+    let largest = match expr {
+        Value::Number(n) => n.as_u64(),
+        Value::Object(o) => match o.get("param").and_then(Value::as_str) {
+            // A parameter entry is a field, read as a struct of one.
+            Some(p) => {
+                match vocab::from_vocabulary(&json!({"struct": {p: parameters[p]}}), types) {
+                    Ok(Type::Struct { fields }) => match &fields[0].ty {
+                        Type::Int { kind, range } => {
+                            u64::try_from(*range.clone().unwrap_or_else(|| kind.bounds()).end())
+                                .ok()
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            None => None,
+        },
+        _ => None,
+    };
+    largest.ok_or_else(|| err(format!("{expr} is not a count")))
+}
+
+/// The domain's rate as (numerator, denominator), a parameter at its
+/// default.
+fn rate(domain: &Value, parameters: &Value) -> Result<(u64, u64), Error> {
+    let r = &domain["rate"];
+    let (n, d) = match r.get("param").and_then(Value::as_str) {
+        Some(p) => {
+            let v = &parameters[p]["default"];
+            (v["numerator"].as_u64(), v["denominator"].as_u64())
+        }
+        None => (r["lit"][0].as_u64(), r["lit"][1].as_u64()),
+    };
+    match (n, d) {
+        (Some(n), Some(d)) if n > 0 && d > 0 => Ok((n, d)),
+        _ => Err(err(format!("{r} is not a rate"))),
+    }
+}
+
+/// The bytes of an output's ring: the grains or samples of MXL's readable
+/// history plus the one being written.
+fn ring_bytes(
+    out: &Value,
+    component: &Value,
+    parameters: &Value,
+    types: &Map<String, Value>,
+) -> Result<u64, Error> {
+    let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
+    let (n, d) = rate(domain, parameters)?;
+    let units = mul("the history", HISTORY_MS, n)?.div_ceil(mul("the rate", 1000, d)?) + 1;
+    let geometry = &out["geometry"];
+    Ok(match out["kind"].as_str() {
+        Some("audio") => mul(
+            "the ring",
+            mul(
+                "the ring",
+                units,
+                count(&geometry["channels"], parameters, types)?,
+            )?,
+            4,
+        )?,
+        Some("video") => {
+            let frame = match geometry["follow"].as_str() {
+                Some(input) => {
+                    let inputs = component["inputs"].as_array().into_iter().flatten();
+                    let found = inputs.into_iter().find(|i| i["name"] == input);
+                    match found.map(|i| &i["caps"]["frame"]) {
+                        Some(frame) if frame.is_object() => frame.clone(),
+                        _ => {
+                            return Err(err(format!(
+                                "the output {} follows the input {input}, whose caps give no \
+                                 frame to size its ring by",
+                                out["name"]
+                            )));
+                        }
+                    }
+                }
+                None => geometry.clone(),
+            };
+            let width = count(&frame["width"], parameters, types)?;
+            let height = count(&frame["height"], parameters, types)?;
+            // A v210 line packs 48 pixels into 128 bytes.
+            let line = mul("a video line", width.div_ceil(48), 128)?;
+            mul("the ring", mul("the ring", units, line)?, height)?
+        }
+        _ => mul("the ring", units, DATA_GRAIN)?,
+    })
+}
+
+/// How the merged output of `out` chooses among members, and the skew
+/// budget an L2 output needs beyond the default.
+fn merge(
+    out: &Value,
+    component: &Value,
+    parameters: &Value,
+    guard_ms: f64,
+    ring_bytes: u64,
+) -> Result<Value, Error> {
+    let kind = out["kind"].as_str().unwrap_or_default();
+    let l3 = out["identity"] == "L3";
+    let mut entry = json!({"name": out["name"], "ringBytes": ring_bytes});
+    if let Some(pattern) = out["namePattern"].as_str() {
+        entry["pattern"] = pattern.into();
+    }
+    if l3 && kind != "audio" {
+        entry["preference"] = "FirstArrival".into();
+        return Ok(entry);
+    }
+    entry["preference"] = "Ordered".into();
+    if !l3 {
+        let domain = &component["domains"][out["domain"].as_str().unwrap_or_default()];
+        let (n, d) = rate(domain, parameters)?;
+        let tau_ms = 1000.0 * d as f64 / n as f64;
+        let hold = if kind == "video" {
+            HOLD_MS.min(tau_ms - CONTACT_WINDOW_MS)
+        } else {
+            HOLD_MS
+        };
+        let budget = 2.0 * (hold + CONTACT_WINDOW_MS + 2.0 * guard_ms + WRITER_JITTER_MS);
+        entry["skewBudget"] = format!("{:.1}ms", (budget * 10.0).ceil() / 10.0).into();
+    }
+    Ok(entry)
+}
+
+fn closed(properties: Map<String, Value>) -> Value {
+    let required: Vec<&String> = properties.keys().collect();
+    json!({"type": "object", "additionalProperties": false, "required": required, "properties": properties})
+}
+
+fn object(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(o) => o,
+        _ => unreachable!("an object literal"),
+    }
+}
+
+/// The values and their schema.
+pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Value), Error> {
+    let component = &d["components"][0];
+    let parameters = &d["parameters"];
+    let p = profile(&component["profile"])?;
+    let modes = p.modes();
+    let lockstep = modes.contains(&Mode::Lockstep);
+    let witness = modes.contains(&Mode::TwoPlusWitness);
+    let nmos = d["nmos"]["is04"] == true;
+    let domains = component["domains"].as_object().into_iter().flatten();
+    let hard_rt = domains
+        .into_iter()
+        .filter(|(_, v)| v["execution"] == "hard-rt")
+        .count();
+    let guard_ms = d["clock"]["guardMs"].as_f64().unwrap_or(CLOCK_GUARD_MS);
+
+    let max_bytes = component["state"]["maxBytes"]
+        .as_u64()
+        .ok_or_else(|| err("the component declares no state bound"))?;
+    let store_bound = max_bytes
+        .checked_add(MFDK_STATE)
+        .and_then(|b| b.checked_mul(2))
+        .and_then(|b| b.checked_add(LOG_SHARE))
+        .ok_or_else(|| {
+            err(format!(
+                "the state bound {max_bytes} overflows the store bound"
+            ))
+        })?;
+    let types = d["types"].as_object().cloned().unwrap_or_default();
+    let mut outputs = Vec::new();
+    for out in component["outputs"].as_array().into_iter().flatten() {
+        let ring = ring_bytes(out, component, parameters, &types)?;
+        outputs.push(merge(out, component, parameters, guard_ms, ring)?);
+    }
+    let devices: Vec<Value> = component["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|dev| json!({"resource": dev["resource"], "count": dev["count"]}))
+        .collect();
+
+    // Pinned to the descriptor: the schema refuses another value.
+    let mut fixed = object(json!({
+        "chartContract": CONTRACT,
+        "descriptorDigest": digest,
+        "function": d["function"]["name"],
+        "profile": {
+            "singleton": modes.contains(&Mode::Singleton),
+            "lockstep": lockstep,
+            "witness": witness,
+            "persistent": component["profile"]["persistent"],
+        },
+        "hardRtDomains": hard_rt,
+        "nmos": nmos,
+        "outputs": outputs,
+        "devices": devices,
+        "memory": {
+            "heapMiB": mib(LOG_SHARE + max_bytes + MFDK_STATE),
+            "storeMiB": mib(mul("the store", 2, store_bound)?),
+        },
+    }));
+    if let [only] = d["platforms"]["values"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let arch = only.as_str().and_then(|p| p.strip_prefix("linux/"));
+        fixed.insert("arch".into(), arch.into());
+    }
+    let mut mfdk_schema: Map<String, Value> = fixed
+        .iter()
+        .map(|(k, v)| (k.clone(), json!({"const": v})))
+        .collect();
+    let mut mfdk = fixed;
+    let mut component_values = object(json!({"name": component["name"]}));
+    let mut component_schema = object(json!({"name": {"const": component["name"]}}));
+
+    let io_item = closed(object(json!({
+        "direction": {"enum": ["Input", "Output"]},
+        "port": {"type": "string"},
+        "type": {"enum": ["MxlFlow", "Stream"]},
+        "id": {"type": "string"},
+    })));
+    let mut io_item = io_item;
+    io_item["required"] = json!(["direction", "type", "id"]);
+    io_item["properties"]["domain"] = json!({"type": "string"});
+    io_item["properties"]["mediaType"] = json!({"type": "string"});
+    mfdk.insert("io".into(), json!([]));
+    mfdk_schema.insert("io".into(), json!({"type": "array", "items": io_item}));
+
+    let mut replica_counts = vec![json!(0), json!(1)];
+    if lockstep {
+        let r = &component["replicas"];
+        let (lo, hi) = (
+            r["min"].as_u64().unwrap_or(3),
+            r["max"].as_u64().unwrap_or(7),
+        );
+        let n: Vec<u64> = [3, 5, 7]
+            .into_iter()
+            .filter(|n| (lo..=hi).contains(n))
+            .collect();
+        component_values.insert("replicas".into(), r["default"].clone());
+        component_schema.insert("replicas".into(), json!({"enum": n}));
+        if modes == [Mode::Lockstep] {
+            replica_counts.extend(n.into_iter().map(Value::from));
+        }
+    }
+    mfdk.insert("component".into(), Value::Object(component_values));
+    mfdk_schema.insert("component".into(), closed(component_schema));
+
+    let params = vocab::from_vocabulary(&json!({"struct": parameters}), &types)
+        .map_err(|e| err(format!("parameters: {e}")))?;
+    let config_schema = params
+        .json_schema()
+        .map_err(|e| err(format!("parameters: {e}")))?;
+    let config: Map<String, Value> = parameters
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v["default"].clone()))
+        .collect();
+
+    let rt_mode = component["rt"]["mode"].clone();
+    let mut values = object(json!({
+        "mfdk": mfdk,
+        "config": config,
+        "replicaCount": 1,
+        "image": image,
+        "imagePullSecrets": [],
+        "nodeSelector": {},
+        "tolerations": [],
+        "affinity": {},
+        "rt": {"mode": rt_mode, "smt": true},
+        "resources": {"cpu": "", "memoryBaseMiB": 256},
+        "startup": {"maxSeconds": 60},
+        "identity": {"uid": 65532, "gid": 65532},
+        "mxl": {"domainName": "", "csi": {"enabled": false}, "volume": {}},
+        "ingress": {
+            "httproute": {"enabled": false, "parentRefs": []},
+            "hostname": "",
+            "hostnameSuffix": "",
+            "clusterDomain": "",
+        },
+        "networkPolicy": {"enabled": false, "apiFrom": [], "opsFrom": []},
+        "monitoring": {"serviceMonitor": {"enabled": false, "labels": {}}},
+    }));
+    let string_map = json!({"type": "object", "additionalProperties": {"type": "string"}});
+    let list = json!({"type": "array"});
+    let names = json!({"type": "array", "items": {"type": "string"}});
+    let mut schema = object(json!({
+        "global": {"type": "object"},
+        "mfdk-chart": {"type": "object"},
+        "mfdk": closed(mfdk_schema),
+        "config": config_schema,
+        "replicaCount": {"enum": replica_counts},
+        "image": {"type": "string", "minLength": 1},
+        "imagePullSecrets": {"type": "array", "items": closed(object(json!({"name": {"type": "string"}})))},
+        "nodeSelector": string_map,
+        "tolerations": list,
+        "affinity": {"type": "object"},
+        "rt": closed(object(json!({
+            "mode": {"enum": if hard_rt > 0 { json!(["capabilities", "none"]) } else { json!(["none"]) }},
+            "smt": {"type": "boolean"},
+        }))),
+        "resources": closed(object(json!({
+            "cpu": {"type": "string"},
+            "memoryBaseMiB": {"type": "integer", "minimum": 1},
+        }))),
+        "startup": closed(object(json!({"maxSeconds": {"type": "integer", "minimum": 2}}))),
+        "identity": closed(object(json!({
+            "uid": {"type": "integer", "minimum": 1},
+            "gid": {"type": "integer", "minimum": 1},
+        }))),
+        "mxl": closed(object(json!({
+            "domainName": {"type": "string"},
+            "csi": closed(object(json!({"enabled": {"type": "boolean"}}))),
+            "volume": {"type": "object"},
+        }))),
+        "ingress": closed(object(json!({
+            "httproute": closed(object(json!({"enabled": {"type": "boolean"}, "parentRefs": list}))),
+            "hostname": {"type": "string"},
+            "hostnameSuffix": {"type": "string"},
+            "clusterDomain": {"type": "string"},
+        }))),
+        "networkPolicy": closed(object(json!({
+            "enabled": {"type": "boolean"},
+            "apiFrom": names,
+            "opsFrom": names,
+        }))),
+        "monitoring": closed(object(json!({
+            "serviceMonitor": closed(object(json!({"enabled": {"type": "boolean"}, "labels": string_map}))),
+        }))),
+    }));
+    // Helm adds `global` only when it is set.
+    let mut required: Vec<String> = schema.keys().cloned().collect();
+    required.retain(|k| k != "global" && k != crate::LIBRARY);
+
+    if let Some(group) = p.redundancy() {
+        values.insert(
+            vocab::RESERVED_PARAMETER.into(),
+            group.default.clone().expect("a default"),
+        );
+        let s = group.ty.json_schema().map_err(|e| err(e.to_string()))?;
+        schema.insert(vocab::RESERVED_PARAMETER.into(), s);
+        required.push(vocab::RESERVED_PARAMETER.into());
+    }
+    if witness {
+        values.insert(
+            "witness".into(),
+            json!({"nodeSelector": {}, "tolerations": []}),
+        );
+        schema.insert(
+            "witness".into(),
+            closed(object(
+                json!({"nodeSelector": string_map, "tolerations": list}),
+            )),
+        );
+        required.push("witness".into());
+    }
+    if nmos {
+        values.insert("nmos".into(), json!({"registry": "", "clusterSeed": ""}));
+        schema.insert(
+            "nmos".into(),
+            closed(object(
+                json!({"registry": {"type": "string"}, "clusterSeed": {"type": "string"}}),
+            )),
+        );
+        required.push("nmos".into());
+        values["networkPolicy"]["nmosFrom"] = json!([]);
+        schema["networkPolicy"]["properties"]["nmosFrom"] = names;
+        schema["networkPolicy"]["required"]
+            .as_array_mut()
+            .expect("required")
+            .push("nmosFrom".into());
+    }
+    required.sort();
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "additionalProperties": false,
+        "required": required,
+        "properties": schema,
+    });
+    Ok((Value::Object(values), schema))
+}

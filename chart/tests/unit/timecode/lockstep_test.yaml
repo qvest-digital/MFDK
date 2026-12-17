@@ -1,0 +1,92 @@
+suite: timecode in lockstep
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/timecode/n.yaml]
+tests:
+  - it: renders N engines in parallel that need a quorum ready
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - equal: {path: spec.replicas, value: 3}
+      - equal: {path: spec.podManagementPolicy, value: Parallel}
+      - equal: {path: spec.minReadySeconds, value: 10}
+      - equal: {path: spec.updateStrategy, value: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 1}}}
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "2"}
+      - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/mode"]', value: n}
+      - equal: {path: spec.serviceName, value: r-tcgen-peers}
+      - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 150}
+      - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {medium: Memory, sizeLimit: 24Mi}}}
+      - contains:
+          path: spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution
+          content:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: tcgen
+                app.kubernetes.io/instance: r
+                mfdk.qvest-digital.com/role: engine
+                mfdk.qvest-digital.com/mode: n
+      - equal:
+          path: spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey
+          value: kubernetes.io/arch
+      - equal: {path: 'spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable', value: ScheduleAnyway}
+  - it: renders seven engines and a quorum of four for a class of seven
+    set: {mfdk: {component: {replicas: 7}}}
+    asserts:
+      - equal: {path: spec.replicas, value: 7}
+        documentSelector: *engine
+      - equal: {path: 'metadata.annotations["mfdk.qvest-digital.com/ready-min"]', value: "4"}
+        documentSelector: *engine
+      - equal: {path: spec.minAvailable, value: 4}
+        documentSelector: {path: kind, value: PodDisruptionBudget}
+      - lengthEqual: {path: spec.members, count: 7}
+        documentSelector: {path: kind, value: MxlFlowRedundancySet}
+  - it: keeps a quorum of voters through disruptions, unhealthy pods included
+    documentSelector: {path: kind, value: PodDisruptionBudget}
+    asserts:
+      - equal: {path: spec.minAvailable, value: 2}
+      - equal: {path: spec.unhealthyPodEvictionPolicy, value: IfHealthyBudget}
+      - equal:
+          path: spec.selector.matchLabels
+          value: {app.kubernetes.io/name: tcgen, app.kubernetes.io/instance: r, mfdk.qvest-digital.com/voter: "true"}
+  - it: lists not-ready peers on the headless peer Service
+    documentSelector: {path: 'metadata.labels["mfdk.qvest-digital.com/service"]', value: peers}
+    asserts:
+      - equal: {path: metadata.name, value: r-tcgen-peers}
+      - equal: {path: spec.clusterIP, value: None}
+      - equal: {path: spec.publishNotReadyAddresses, value: true}
+      - equal: {path: 'spec.selector["mfdk.qvest-digital.com/voter"]', value: "true"}
+  - it: merges one member flow per engine slot into the output flow
+    documentSelector: {path: kind, value: MxlFlowRedundancySet}
+    asserts:
+      - equal: {path: metadata.name, value: ns1.r.timecode}
+      - notExists: {path: metadata.namespace}
+      - equal:
+          path: spec
+          value:
+            output: {flowID: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}
+            members:
+              - flowID: 62f5ff9a-ea32-52b7-a860-675db9301c2d
+              - flowID: 0c78667a-25d1-509b-8b2f-b2d096569238
+              - flowID: d0a05e12-23a0-5fce-a95c-38887ffee1fd
+            preference: FirstArrival
+  - it: keeps the peer CA a previous render created
+    kubernetesProvider:
+      scheme:
+        "v1/Secret": {gvr: {version: v1, resource: secrets}, namespaced: true}
+      objects:
+        - apiVersion: v1
+          kind: Secret
+          metadata: {name: r-tcgen-peer-ca, namespace: ns1}
+          data: {ca.crt: Y2VydA==, ca.key: a2V5}
+    documentSelector: {path: kind, value: Secret}
+    asserts:
+      - equal: {path: data, value: {ca.crt: Y2VydA==, ca.key: a2V5}}
+      - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
+  - it: creates a peer CA on the first render
+    documentSelector: {path: kind, value: Secret}
+    asserts:
+      - matchRegex: {path: 'data["ca.crt"]', pattern: '^[A-Za-z0-9+/]+=*$'}
+      - notEqual: {path: 'data["ca.crt"]', value: Y2VydA==}
+      - exists: {path: 'data["ca.key"]'}
+      # The key is a PEM "EC PRIVATE KEY"; an RSA key reads "RSA PRIVATE KEY".
+      - matchRegex: {path: 'data["ca.key"]', pattern: '^LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t'}

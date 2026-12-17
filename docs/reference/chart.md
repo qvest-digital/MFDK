@@ -1,0 +1,261 @@
+# Chart
+
+A function's Helm chart is generated from its descriptor. The chart holds
+no templates of its own: it includes `mfdk.function` from the library
+chart `mfdk-chart` in `chart/mfdk-chart`, which renders every object.
+
+## Generating a chart
+
+`mfdk_chart::render(descriptor, options)` takes the descriptor's bytes and
+returns four files:
+
+| file | content |
+|---|---|
+| `Chart.yaml` | the function's name, `options.version`, and a dependency on `mfdk-chart` at the MFDK version from `oci://ghcr.io/qvest-digital/charts` |
+| `values.yaml` | the values below, with their defaults |
+| `values.schema.json` | a closed JSON Schema (draft 7) of those values |
+| `templates/function.yaml` | `{{- include "mfdk.function" . }}` |
+
+The schema refuses a key the chart does not read. The values under `mfdk`
+come from the descriptor and the schema pins each to its generated value,
+but for `mfdk.component.replicas` and `mfdk.io`. `config` takes the schema of the
+descriptor's parameters.
+
+| key | default | meaning |
+|---|---|---|
+| `mfdk.chartContract` | the MFDK version | the library version the chart was generated for |
+| `mfdk.descriptorDigest` | the descriptor's sha256 | passed to the engine |
+| `mfdk.component.replicas` | the class's replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
+| `mfdk.io` | `[]` | the booking's ports and flows |
+| `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
+| `config` | the parameters' defaults | the function's parameters |
+| `replicaCount` | `1` | 0 parks the booking, 1 runs it; a lockstep-only profile also takes N |
+| `image` | `options.image` | the engine image |
+| `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity` | empty | engine placement |
+| `witness.nodeSelector`, `witness.tolerations` | empty | witness placement, only where 2 + W is offered |
+| `rt.mode` | the descriptor's | `capabilities` or `none`; `capabilities` only with a hard-rt domain |
+| `rt.smt` | `true` | whether hard-rt cores have an SMT sibling |
+| `resources.cpu` | `""` | the CPU request without hard-rt capabilities, `1` when empty |
+| `resources.memoryBaseMiB` | `256` | the engine's memory beside rings, log and store |
+| `startup.maxSeconds` | `60` | how long the startup probe waits |
+| `identity.uid`, `identity.gid` | `65532` | the pods' user and group |
+| `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source |
+| `ingress.httproute.enabled`, `ingress.httproute.parentRefs` | `false`, `[]` | an HTTPRoute to the api port |
+| `ingress.hostname`, `ingress.hostnameSuffix`, `ingress.clusterDomain` | `""` | the route host |
+| `networkPolicy.enabled`, `apiFrom`, `opsFrom`, `nmosFrom` | `false`, `[]` | a NetworkPolicy and the namespaces each port admits; `nmosFrom` only with NMOS |
+| `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
+| `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
+
+## Modes
+
+The mode is `1` (singleton), `n` (lockstep N) or `2w` (two engines and a
+witness). The keys under `redundancy` are rendered only where they tell
+offered modes apart: `enabled` where the singleton and another mode are
+offered, `witness` where lockstep and 2 + W are. A key that is not
+rendered takes the one value the offered modes leave it.
+
+```mermaid
+flowchart LR
+  enabled{"redundancy.enabled"} -- false --> one["1"]
+  enabled -- true --> witness{"redundancy.witness"}
+  witness -- true --> twow["2w"]
+  witness -- false --> n["n"]
+```
+
+The objects of each mode, for release `r` and component `c`:
+
+```mermaid
+flowchart TB
+  subgraph all["every mode"]
+    cm["ConfigMap r-config"]
+    sts["StatefulSet r-c: 1, N or 2 engines"]
+    svc["Service r: api, ops"]
+    rbac["ServiceAccount, Role, RoleBinding r-c"]
+  end
+  subgraph one["1, persistent"]
+    pvc["PersistentVolumeClaim r-c-store"]
+  end
+  subgraph rep["n and 2w"]
+    peers["Service r-c-peers, headless, voters"]
+    pdb["PodDisruptionBudget r-c, voters"]
+    ca["Secret r-c-peer-ca"]
+    set["MxlFlowRedundancySet ns.r.output, one per output flow"]
+  end
+  subgraph tw["2w"]
+    w["StatefulSet r-c-w: witness"]
+    wsvc["Service r-c-w, headless"]
+    wrbac["ServiceAccount, Role, RoleBinding r-c-w"]
+  end
+  subgraph opt["by value"]
+    route["HTTPRoute r"]
+    np["NetworkPolicy r-c"]
+    sm["ServiceMonitor r, and r-c-w at 2w"]
+  end
+```
+
+| | 1 | n | 2w |
+|---|---|---|---|
+| engine `spec.replicas` | 1 | `mfdk.component.replicas`, or `replicaCount` for a lockstep-only profile | 2 |
+| `podManagementPolicy` | OrderedReady | Parallel | Parallel |
+| `maxUnavailable`, `minReadySeconds` | -, 0 | 1, 10 | 1, 10 |
+| engine `ready-min` | 1 | floor(N/2) + 1 | 1 |
+| witness `spec.replicas`, `ready-min` | - | - | 1, 0 |
+| PDB `minAvailable` | - | floor(N/2) + 1 | 2 |
+| `terminationGracePeriodSeconds` | 30 | 150 | 690 |
+| engine store | emptyDir, or the claim when persistent | Memory emptyDir | Memory emptyDir |
+
+`replicaCount: 0` renders 0 replicas in every set and keeps each set's
+`ready-min`. The engine selector carries the mode label
+`mfdk.qvest-digital.com/mode`, so a render that would change the mode of
+a running booking fails. Voters, engines and the witness alike, carry
+`mfdk.qvest-digital.com/voter: "true"`; the peer Service and the PDB
+select them, and the PDB sets `unhealthyPodEvictionPolicy:
+IfHealthyBudget`.
+
+## Readiness
+
+`chart/readiness.json` holds the class readiness expression over a
+StatefulSet:
+
+```
+(has(status.readyReplicas) ? status.readyReplicas : 0) >= int(string(metadata.annotations['mfdk.qvest-digital.com/ready-min']))
+```
+
+The vectors in `chart/tests/readiness/vectors.json` cover each mode, a
+parked set, a missing and a non-numeric annotation; the last two fail
+the evaluation. They run on cel-go v0.20.1 with the object bound as
+dynamic values, where `int()` of the annotation alone has no overload at
+run time and `int(string(...))` evaluates.
+
+## Pods
+
+| port | number | |
+|---|---|---|
+| `api` | 8080 | engines |
+| `ops` | 9090 | probes and metrics, engines and witness |
+| `peer` | 9443 | n and 2w, engines and witness |
+| `nmos` | 8081 | engines, with IS-04 on |
+
+| probe | path | period | timeout | failures |
+|---|---|---|---|---|
+| startup | `/startupz` | 2 s | 1 s | ceil(`startup.maxSeconds` / 2) |
+| readiness | `/readyz` | 1 s | 1 s | 2 |
+| liveness | `/livez` | 10 s | 2 s | 3 |
+
+Pods run as non-root with `identity.uid` and `identity.gid`, a
+RuntimeDefault seccomp profile, `supplementalGroupsPolicy: Strict`, a
+read-only root filesystem and every capability dropped. With
+`rt.mode: capabilities` and a hard-rt domain the engine adds `SYS_NICE`
+and `IPC_LOCK` and may escalate privileges.
+
+Engine memory is a request equal to the limit:
+
+```
+memoryBaseMiB + ringsMiB + heapMiB (+ storeMiB at n and 2w)
+ringsMiB = ceil(1.1 x the sum of the output rings in MiB)
+heapMiB  = ceil(8 MiB + state.maxBytes + 1 MiB)
+storeMiB = ceil(2 x (2 x (state.maxBytes + 1 MiB) + 8 MiB))
+```
+
+An output ring holds 200 ms of history plus one grain at the domain's
+rate, a rate parameter at its default: a v210 grain is ceil(width / 48)
+x 128 x height bytes, a data grain 4096 bytes, an audio sample 4 bytes
+per channel. A count given by a parameter takes the top of the
+parameter's range. A geometry that follows an input takes the input's
+largest frame; without one the generator refuses the descriptor. An
+output family has one ring per output port of `mfdk.io` its pattern
+matches. With `rt.mode: capabilities` and D hard-rt
+domains, CPU is a request equal to the limit of 2D + 2 cores, D + 2
+without SMT, and `resources.cpu` is refused. Otherwise the engine
+requests `resources.cpu` and has no CPU limit.
+
+Each declared device renders as one `resources.limits` entry of its
+resource name and count, and nothing else: no node selector, no
+architecture term. Equal hardware across the engines is selected by the
+`nodeSelector` value. The peer CA is an ECDSA P-256 key valid for
+five years, kept across upgrades.
+
+The witness runs `ghcr.io/qvest-digital/mfdk-witness:<chartContract>`
+with 50m CPU, 64Mi memory and a 32Mi Memory emptyDir. Its pod template
+reads neither `image` nor `config`, so a change to either leaves it
+unchanged.
+
+Every StatefulSet carries `mfdk.qvest-digital.com/template`, the sha256 of
+its pod template. The engine pod template carries
+`mfdk.qvest-digital.com/static-config`, the sha256 of the ConfigMap's
+data, which holds `parameters.json` (`config` with the mode keys) and
+`io.json` (`mfdk.io`). The include point `mfdk.rollGate` renders no
+object in this version.
+
+The engine's environment:
+
+| variable | value |
+|---|---|
+| `MFDK_POD_NAME`, `MFDK_NAMESPACE`, `MFDK_NODE_NAME`, `MFDK_POD_IP` | the pod's identity |
+| `MFDK_REVISION` | the pod's `controller-revision-hash` |
+| `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
+| `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
+| `MFDK_PEERS`, `MFDK_MARKER` | the peer Service and the bootstrap marker ConfigMap |
+| `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
+| `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
+| `MFDK_CPU_REQUEST`, `MFDK_MEMORY_LIMIT` | the container's resources |
+| `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
+
+At n and 2w the engines require one node each by hostname anti-affinity
+and one architecture by `kubernetes.io/arch` affinity, and spread over
+zones where they can. The witness avoids every engine's node. A function
+built for one platform pins `kubernetes.io/arch` on the engines.
+
+## Merged outputs
+
+At n and 2w each `mfdk.io` entry with direction `Output` and type
+`MxlFlow` gets a cluster-scoped `MxlFlowRedundancySet` named
+`<namespace>.<release>.<port>`. The port matches an output by name, else
+a family by its name pattern. Its members are the flows engine slot k
+writes:
+
+```
+uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <k>)
+```
+
+An L3 output other than audio takes `FirstArrival`, every other output
+`Ordered`. An output that is not L3 sets `skewBudget` to
+2 (D + w + 2g + J) ms rounded up to 0.1 ms: D is 10, or for video at
+most the grain period less 8; w is 8; g is the descriptor's clock guard,
+6 by default; J is 0.2. An output on a domain other than
+`mxl.domainName` is refused.
+
+## Refusals
+
+A render fails, naming the cause, when
+
+- the library version differs from `mfdk.chartContract`;
+- the engine set's name, or at 2w the witness set's, is longer than 52
+  characters, since the controller-revision-hash label adds 11;
+- `replicaCount` is above 1 and differs from `mfdk.component.replicas`;
+- a StatefulSet of the release runs another mode;
+- `resources.cpu` is set beside hard-rt capabilities;
+- neither `mxl.csi.enabled` nor `mxl.volume` names the MXL domain;
+- an output port matches no output, or names another MXL domain;
+- the route host label is longer than 63 characters, or the route has
+  neither `ingress.hostname` nor `ingress.clusterDomain`;
+- `networkPolicy.nmosFrom` is empty while NMOS is on.
+
+## Versions and tests
+
+`chart/mfdk-chart/Chart.yaml` carries version 0.0.0. The fixture charts in
+`chart/fixtures` are generated against that version from the declarations
+in `crates/mfdk-chart/tests/fixtures.rs` and from the timecode example;
+`MFDK_BLESS=1 cargo test -p mfdk-chart` rewrites them and
+`chart/readiness.json`.
+
+`chart/tests/check.sh` packages the library beside each fixture, runs its
+helm-unittest suites from `chart/tests/unit`, renders it in each mode in
+`chart/tests/modes` and validates the objects with kubeconform, custom
+resources included, and checks the contract refusal and the peer CA's
+key type and validity. It needs helm with
+the unittest plugin, kubeconform, go and curl; `KUBERNETES_VERSION`,
+`KUBERNETES_SCHEMA_REF`, `CRDS_CATALOG_REF` and `MXL_K8S_REF` pin the
+schemas. The readiness vectors
+run with `go test -count=1 ./...` in `chart/tests`; the count keeps go
+from reusing a cached result when only `chart/readiness.json` changed.

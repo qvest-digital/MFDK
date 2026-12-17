@@ -10,3 +10,6 @@
 
 # Locally built knowledge graph
 graphify-out/
+
+# The library chart packaged beside a fixture chart for helm template.
+/chart/fixtures/*/charts/

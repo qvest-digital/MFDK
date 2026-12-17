@@ -7,7 +7,7 @@
 
 use mfdk_describe::codec;
 use mfdk_describe::describe::{Mode, Profile};
-use mfdk_describe::vocab::{Change, Docs, Field, IntKind, MAX_SAFE_INTEGER, Type};
+use mfdk_describe::vocab::{self, Change, Docs, Field, IntKind, MAX_SAFE_INTEGER, Type};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -322,4 +322,28 @@ fn mfdk_mode_keys_join_a_closed_parameter_set() {
         codec::encode(&parameters, &witness).unwrap(),
         br#"{"redundancy":{"witness":true}}"#
     );
+}
+
+#[test]
+fn the_vocabulary_form_reads_back_into_its_type() {
+    let none = serde_json::Map::new();
+    for case in cases() {
+        let form = case.ty.vocabulary(Docs::Include).unwrap();
+        let read = vocab::from_vocabulary(&form, &none).unwrap();
+        assert_eq!(read, case.ty, "{}", case.name);
+    }
+    let types = json!({"Pair": {"struct": {"a": {"u8": {}, "default": 1}}}});
+    let types = types.as_object().unwrap();
+    let named =
+        vocab::from_vocabulary(&json!({"list": {"ref": "Pair", "maxLen": 2}}), types).unwrap();
+    assert_eq!(named.json_schema().unwrap()["maxItems"], json!(2));
+    for bad in [
+        json!({"u8": {}, "bool": {}}),
+        json!({"float": {}}),
+        json!({"ref": "Missing"}),
+        json!({"string": {}}),
+        json!({"struct": {"a": {"bool": {}, "change": "often"}}}),
+    ] {
+        assert!(vocab::from_vocabulary(&bad, types).is_err(), "{bad}");
+    }
 }
