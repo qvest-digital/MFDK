@@ -676,6 +676,132 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
+/// Reads a vocabulary form back into a [`Type`], the way a tool reads the
+/// descriptor. `types` holds the definitions `{"ref": name}` refers to: the
+/// descriptor's `types`. A referenced type reads as [`Type::Named`], and
+/// a field entry's `default`, `change`, `view` and `description` are kept.
+pub fn from_vocabulary(form: &Value, types: &Map<String, Value>) -> Result<Type, String> {
+    let Some((name, attributes)) = form
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.iter().next())
+    else {
+        return Err(format!("{form} is not a type form"));
+    };
+    let item = |v: &Value| from_vocabulary(v, types).map(Box::new);
+    let max_len = |a: &Value| -> Result<u32, String> {
+        a["maxLen"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("{form} has no maxLen"))
+    };
+    let kinds = [
+        IntKind::U8,
+        IntKind::U16,
+        IntKind::U32,
+        IntKind::U64,
+        IntKind::I8,
+        IntKind::I16,
+        IntKind::I32,
+        IntKind::I64,
+    ];
+    if let Some(kind) = kinds.into_iter().find(|k| k.name() == name) {
+        let range = match attributes.get("range") {
+            None => None,
+            Some(r) => match (r[0].as_i64(), r[1].as_i64()) {
+                (Some(lo), Some(hi)) => Some(lo..=hi),
+                _ => return Err(format!("{form} has a malformed range")),
+            },
+        };
+        return Ok(Type::Int { kind, range });
+    }
+    Ok(match name.as_str() {
+        "bool" => Type::Bool,
+        "rational" => Type::Rational,
+        "idx" => Type::Idx,
+        "flowId" => Type::FlowId,
+        "sourceId" => Type::SourceId,
+        "string" => Type::String {
+            max_len: max_len(attributes)?,
+        },
+        "enum" => Type::Enum {
+            values: attributes["values"]
+                .as_array()
+                .and_then(|v| v.iter().map(|s| s.as_str().map(str::to_owned)).collect())
+                .ok_or_else(|| format!("{form} has no values"))?,
+        },
+        "list" => {
+            let mut inner = attributes.as_object().cloned().unwrap_or_default();
+            inner.remove("maxLen");
+            Type::List {
+                item: item(&Value::Object(inner))?,
+                max_len: max_len(attributes)?,
+            }
+        }
+        "set" => Type::Set {
+            item: item(attributes)?,
+        },
+        "option" => Type::Option {
+            item: item(attributes)?,
+        },
+        "map" => Type::Map {
+            key: item(&attributes["key"])?,
+            value: item(&attributes["value"])?,
+        },
+        "ref" => {
+            let name = attributes
+                .as_str()
+                .ok_or_else(|| format!("{form} names no type"))?;
+            let definition = types
+                .get(name)
+                .ok_or_else(|| format!("type {name} is not defined"))?;
+            Type::Named {
+                name: name.to_owned(),
+                ty: item(definition)?,
+            }
+        }
+        "struct" => {
+            let entries = attributes
+                .as_object()
+                .ok_or_else(|| format!("{form} has no fields"))?;
+            let fields = entries
+                .iter()
+                .map(|(name, entry)| field_from_vocabulary(name, entry, types))
+                .collect::<Result<_, _>>()?;
+            Type::Struct { fields }
+        }
+        other => return Err(format!("{other} is not a type of the vocabulary")),
+    })
+}
+
+fn field_from_vocabulary(
+    name: &str,
+    entry: &Value,
+    types: &Map<String, Value>,
+) -> Result<Field, String> {
+    let mut form = entry.as_object().cloned().unwrap_or_default();
+    let default = form.remove("default");
+    let change = match form.remove("change").as_ref().and_then(Value::as_str) {
+        None => None,
+        Some("roll") => Some(Change::Roll),
+        Some("key") => Some(Change::Key),
+        Some("breaking") => Some(Change::Breaking),
+        Some(other) => return Err(format!("{name}: {other} is not a change class")),
+    };
+    let view_skip = form.remove("view").is_some();
+    let doc = form
+        .remove("description")
+        .and_then(|d| d.as_str().map(str::to_owned));
+    Ok(Field {
+        name: name.to_owned(),
+        ty: from_vocabulary(&Value::Object(form), types).map_err(|e| format!("{name}: {e}"))?,
+        default,
+        change,
+        doc,
+        view_skip,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
