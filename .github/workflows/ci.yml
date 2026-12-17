@@ -37,11 +37,13 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # An RT priority limit of 49 lets the tick-thread test take
-      # SCHED_FIFO; without it the test sees only the refusal.
+      # An RT priority limit of 49, a nice limit of 40 and no memlock limit
+      # let the RT set-up tests take SCHED_FIFO, nice -20 and lock memory;
+      # without them they see only the refusals, which they also run with
+      # the limits lowered.
       - name: Test
         run: |
-          sudo prlimit --pid $$ --rtprio=49
+          sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
           cargo test --workspace --locked
 
       # The lock-free structures, every interleaving loom finds.

@@ -148,6 +148,8 @@ spec:
           value: {{ .Values.mfdk.descriptorDigest | quote }}
         - name: MFDK_CPU_REQUEST
           valueFrom: {resourceFieldRef: {resource: requests.cpu, divisor: 1m}}
+        - name: MFDK_CPU_LIMIT
+          valueFrom: {resourceFieldRef: {resource: limits.cpu, divisor: 1m}}
         - name: MFDK_MEMORY_LIMIT
           valueFrom: {resourceFieldRef: {resource: limits.memory}}
         {{- if .Values.mfdk.nmos }}

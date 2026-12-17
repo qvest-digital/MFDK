@@ -7,6 +7,8 @@
 //! - [`ring`]: the wait-free rings between control and RT threads.
 //! - [`host`]: the signal state a step runs on, and the tick threads'
 //!   scheduling class.
+//! - [`setup`]: the process and thread steps for RT, each degrading
+//!   and reporting.
 //! - [`fpenv`]: the denormal mode of the threads that compute content.
 //!
 //! `docs/concepts/scheduler.md` describes the threads and rings.
@@ -21,5 +23,6 @@ pub mod params;
 pub mod pull;
 pub mod ring;
 pub mod schedule;
+pub mod setup;
 mod sync;
 pub mod token;
