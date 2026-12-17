@@ -27,6 +27,7 @@
 
 use crate::codec;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
 
@@ -140,7 +141,18 @@ pub enum Type {
     Struct {
         fields: Vec<Field>,
     },
+    /// A type under the name its declaration gives it, such as the Rust
+    /// struct a state type nests. Its values, encoding and schema are those
+    /// of `ty`; only a descriptor rendering ([`Type::vocabulary_refs`])
+    /// writes it as `{"ref": name}`.
+    Named {
+        name: String,
+        ty: Box<Type>,
+    },
 }
+
+/// The definitions of the named types a rendering refers to, by name.
+pub type Refs = BTreeMap<String, Value>;
 
 /// The change class of a parameter: what a booking needs to take a new
 /// value of it.
@@ -222,6 +234,8 @@ pub enum VocabErrorKind {
     NotAStruct,
     /// A parameter named [`RESERVED_PARAMETER`].
     Reserved,
+    /// One name given to two different types.
+    RefConflict(String),
 }
 
 impl fmt::Display for VocabError {
@@ -240,6 +254,9 @@ impl fmt::Display for VocabError {
             VocabErrorKind::NotAStruct => "parameter set is not a struct".to_owned(),
             VocabErrorKind::Reserved => {
                 format!("parameter name `{RESERVED_PARAMETER}` is the MFDK's")
+            }
+            VocabErrorKind::RefConflict(name) => {
+                format!("type name `{name}` names two different types")
             }
         };
         f.write_str(&what)?;
@@ -289,11 +306,11 @@ impl Field {
     /// `default`, `change`, `view` and `description` beside the type name.
     pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
         self.validate().map_err(|e| e.within(&self.name))?;
-        Ok(self.entry(docs))
+        Ok(self.entry(docs, None))
     }
 
-    fn entry(&self, docs: Docs) -> Value {
-        let mut entry = object(self.ty.render_vocabulary(docs));
+    fn entry(&self, docs: Docs, refs: Option<&mut Collected>) -> Value {
+        let mut entry = object(self.ty.render_vocabulary(docs, refs));
         if let Some(default) = self.full_default() {
             entry.insert("default".to_owned(), default);
         }
@@ -391,6 +408,7 @@ impl Type {
                 }
                 item.validate().map_err(|e| e.within("item"))?;
             }
+            Type::Named { ty, .. } => ty.validate()?,
             Type::Struct { fields } => {
                 let mut seen = std::collections::BTreeSet::new();
                 for field in fields {
@@ -418,6 +436,7 @@ impl Type {
                 item.every_field_defaulted().map_err(|e| e.within("item"))
             }
             Type::Map { value, .. } => value.every_field_defaulted().map_err(|e| e.within("value")),
+            Type::Named { ty, .. } => ty.every_field_defaulted(),
             Type::Struct { fields } => fields.iter().try_for_each(|f| {
                 if f.default.is_none() {
                     return Err(VocabError::here(VocabErrorKind::MissingDefault).within(&f.name));
@@ -456,11 +475,30 @@ impl Type {
     /// its item type's form, a list `maxLen` beside it.
     pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
         self.validate()?;
-        Ok(self.render_vocabulary(docs))
+        Ok(self.render_vocabulary(docs, None))
     }
 
-    fn render_vocabulary(&self, docs: Docs) -> Value {
+    /// The vocabulary form with every [`Type::Named`] within written as
+    /// `{"ref": name}` and its definition, its own form with the same rule,
+    /// added to `refs`. A name already in `refs` for another definition is
+    /// refused.
+    pub fn vocabulary_refs(&self, docs: Docs, refs: &mut Refs) -> Result<Value, VocabError> {
+        self.validate()?;
+        let mut collected = Collected {
+            defs: std::mem::take(refs),
+            conflict: None,
+        };
+        let form = self.render_vocabulary(docs, Some(&mut collected));
+        *refs = collected.defs;
+        match collected.conflict {
+            Some(name) => Err(VocabError::here(VocabErrorKind::RefConflict(name))),
+            None => Ok(form),
+        }
+    }
+
+    fn render_vocabulary(&self, docs: Docs, mut refs: Option<&mut Collected>) -> Value {
         let (name, attributes) = match self {
+            Type::Named { name, ty } => return self.render_named(name, ty, docs, refs),
             Type::Int { kind, range } => {
                 let range = range.as_ref().filter(|r| **r != kind.bounds());
                 let attributes = match range {
@@ -477,27 +515,43 @@ impl Type {
             Type::SourceId => ("sourceId", json!({})),
             Type::Enum { values } => ("enum", json!({"values": values})),
             Type::List { item, max_len } => {
-                let mut attributes = object(item.render_vocabulary(docs));
+                let mut attributes = object(item.render_vocabulary(docs, refs.as_deref_mut()));
                 attributes.insert("maxLen".to_owned(), (*max_len).into());
                 ("list", Value::Object(attributes))
             }
-            Type::Set { item } => ("set", item.render_vocabulary(docs)),
+            Type::Set { item } => ("set", item.render_vocabulary(docs, refs.as_deref_mut())),
             Type::Map { key, value } => (
                 "map",
-                json!({"key": key.render_vocabulary(docs), "value": value.render_vocabulary(docs)}),
+                json!({"key": key.render_vocabulary(docs, refs.as_deref_mut()), "value": value.render_vocabulary(docs, refs.as_deref_mut())}),
             ),
-            Type::Option { item } => ("option", item.render_vocabulary(docs)),
+            Type::Option { item } => ("option", item.render_vocabulary(docs, refs.as_deref_mut())),
             Type::Struct { fields } => (
                 "struct",
                 Value::Object(
                     fields
                         .iter()
-                        .map(|f| (f.name.clone(), f.entry(docs)))
+                        .map(|f| (f.name.clone(), f.entry(docs, refs.as_deref_mut())))
                         .collect(),
                 ),
             ),
         };
         json!({ name: attributes })
+    }
+
+    /// `{"ref": name}`, the definition added to `refs`; without `refs`, the
+    /// form of `ty`.
+    fn render_named(&self, name: &str, ty: &Type, docs: Docs, refs: Option<&mut Collected>) -> Value {
+        let Some(refs) = refs else {
+            return ty.render_vocabulary(docs, None);
+        };
+        let form = ty.render_vocabulary(docs, Some(refs));
+        match refs.defs.get(name) {
+            Some(known) if *known != form => refs.conflict = Some(name.to_owned()),
+            _ => {
+                refs.defs.insert(name.to_owned(), form);
+            }
+        }
+        json!({"ref": name})
     }
 
     /// A JSON Schema of the type's values, closed: a struct admits only its
@@ -542,6 +596,7 @@ impl Type {
                 "additionalProperties": value.render_schema(),
             }),
             Type::Option { item } => json!({"anyOf": [item.render_schema(), {"type": "null"}]}),
+            Type::Named { ty, .. } => ty.render_schema(),
             Type::Struct { fields } => {
                 let mut properties = Map::new();
                 let mut required = Vec::new();
@@ -580,29 +635,11 @@ impl Type {
     }
 }
 
-/// The MFDK's own parameter group, added to the closed parameter set of a
-/// function that offers more than one redundancy mode: `enabled` selects
-/// lockstep over a singleton, and `witness`, read only when `enabled` is
-/// true, two engines and a witness over lockstep N. Both are `breaking`.
-pub fn redundancy_parameter(enabled: bool, witness: bool) -> Field {
-    let group = Type::Struct {
-        fields: vec![
-            Field::new("enabled", Type::Bool)
-                .with_default(enabled.into())
-                .with_change(Change::Breaking)
-                .with_doc("Run replicated: lockstep, or two engines and a witness."),
-            Field::new("witness", Type::Bool)
-                .with_default(witness.into())
-                .with_change(Change::Breaking)
-                .with_doc(
-                    "Two engines and a witness instead of lockstep N; read when enabled is true.",
-                ),
-        ],
-    };
-    Field::new(RESERVED_PARAMETER, group)
-        .with_default(json!({"enabled": enabled, "witness": witness}))
-        .with_change(Change::Breaking)
-        .with_doc("The redundancy mode of the booking.")
+/// The named types a rendering has met, and the first name met with two
+/// definitions.
+struct Collected {
+    defs: Refs,
+    conflict: Option<String>,
 }
 
 impl VocabError {
@@ -779,8 +816,10 @@ mod tests {
             .validate_parameters()
             .unwrap();
         assert_eq!(
-            set(redundancy_parameter(true, false))
-                .validate_parameters()
+            set(Field::new(RESERVED_PARAMETER, Type::Bool)
+                .with_default(json!(false))
+                .with_change(Change::Breaking))
+            .validate_parameters()
                 .unwrap_err()
                 .kind,
             VocabErrorKind::Reserved

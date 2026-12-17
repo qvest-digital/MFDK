@@ -306,6 +306,7 @@ fn state_struct(name: &Ident, fields: &Fields) -> Result<TokenStream> {
     let defaults = (!fields.is_empty())
         .then(|| quote!(let defaults = <Self as ::core::default::Default>::default();));
     let values = struct_values(name, &fields);
+    let type_name = attrs::wire(name);
     Ok(quote! {
         #values
 
@@ -320,7 +321,12 @@ fn state_struct(name: &Ident, fields: &Fields) -> Result<TokenStream> {
         impl #k::declare::Vocabulary for #name {
             fn ty() -> #k::vocab::Type {
                 #defaults
-                #k::vocab::Type::Struct { fields: ::std::vec![#(#entries),*] }
+                #k::vocab::Type::Named {
+                    name: ::std::string::String::from(#type_name),
+                    ty: ::std::boxed::Box::new(#k::vocab::Type::Struct {
+                        fields: ::std::vec![#(#entries),*],
+                    }),
+                }
             }
         }
     })
@@ -766,6 +772,14 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         impl #k::declare::Function for #ident {
             const NAME: &'static str = #name;
             const COMPUTE_VERSION: u32 = #version;
+        }
+
+        /// The committed descriptor and lock are the ones `describe`
+        /// declares; `MFDK_BLESS=1` rewrites them.
+        #[cfg(test)]
+        #[test]
+        fn mfdk_descriptor_is_current() {
+            #k::descriptor::assert_current::<#ident>(::core::env!("CARGO_MANIFEST_DIR"));
         }
     })
 }

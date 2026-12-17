@@ -1,0 +1,1927 @@
+//! The `describe` builder: what a function declares beyond its parameter,
+//! command and state types. [`Component::describe`] fills a [`Describe`],
+//! which [`crate::descriptor`] renders into the descriptor.
+//!
+//! ```
+//! use mfdk_describe::describe::*;
+//!
+//! const TC: Out<Data> = Out::new("timecode");
+//! const TICK: Domain = Domain::new("tc");
+//!
+//! let mut d = Describe::default();
+//! d.profile(Profile::per_booking(Mode::Lockstep).witness()).replicas(3, 3..=7);
+//! d.nmos(Nmos::on());
+//! d.domain(TICK).rate(Rate::lit(50, 1)).compute_ms(1);
+//! d.output(TC).domain(TICK).format("video/smpte291").identity(Identity::L3).nmos_sender();
+//! assert_eq!(d.profile_decl().default_mode(), Mode::Singleton);
+//! ```
+
+use crate::codec::escape_pointer;
+use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, Role, State};
+use crate::vocab::{Change, Field, RESERVED_PARAMETER, Type};
+use serde_json::{Map, Value, json};
+use std::fmt;
+use std::marker::PhantomData;
+use std::ops::RangeInclusive;
+
+/// A function's one component: its types and its declaration.
+pub trait Component: Function {
+    type Config: Parameters;
+    type Command: Commands;
+    type State: State + Default;
+
+    /// Declares the profile, the domain, the ports and the function-level
+    /// keys. It reads no booking value and no environment, so two calls
+    /// declare the same.
+    fn describe(d: &mut Describe);
+}
+
+/// A declaration the descriptor refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribeError {
+    /// Where in the descriptor, as a JSON Pointer.
+    pub at: String,
+    pub reason: String,
+}
+
+impl DescribeError {
+    pub(crate) fn new(at: impl Into<String>, reason: impl Into<String>) -> Self {
+        DescribeError {
+            at: at.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for DescribeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at `{}`", self.reason, self.at)
+    }
+}
+
+impl std::error::Error for DescribeError {}
+
+/// Refuses an empty string where the descriptor writes a name.
+pub(crate) fn name(at: &str, name: &str) -> Result<(), DescribeError> {
+    if name.is_empty() {
+        return Err(DescribeError::new(at, "an empty name"));
+    }
+    Ok(())
+}
+
+/// The index and the name of the first name that repeats an earlier one.
+fn repeated<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<(usize, &'a str)> {
+    let mut seen = std::collections::BTreeSet::new();
+    names
+        .into_iter()
+        .enumerate()
+        .find(|(_, n)| !seen.insert(*n))
+}
+
+/// Refuses a name of `names`, the entries of the list at `at`, that
+/// repeats an earlier one.
+fn once<'a>(at: &str, names: impl IntoIterator<Item = &'a str>) -> Result<(), DescribeError> {
+    match repeated(names) {
+        Some((i, n)) => Err(DescribeError::new(
+            format!("{at}/{i}"),
+            format!("`{n}` is declared twice"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A redundancy mode a booking runs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One pod.
+    Singleton,
+    /// N engines, N the class's value.
+    Lockstep,
+    /// Two engines and a witness.
+    TwoPlusWitness,
+}
+
+impl Mode {
+    /// The name the descriptor writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Singleton => "singleton",
+            Mode::Lockstep => "lockstep",
+            Mode::TwoPlusWitness => "2w",
+        }
+    }
+}
+
+/// The modes a function offers, the default among them, and whether a
+/// singleton keeps its state across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    singleton: bool,
+    lockstep: bool,
+    /// [`Profile::witness`] was called.
+    witness: bool,
+    per_booking: Option<Mode>,
+    default: Option<Mode>,
+    persistent: bool,
+    provisional: bool,
+}
+
+impl Profile {
+    const fn of(singleton: bool, lockstep: bool) -> Self {
+        Profile {
+            singleton,
+            lockstep,
+            witness: false,
+            per_booking: None,
+            default: None,
+            persistent: false,
+            provisional: false,
+        }
+    }
+
+    /// One pod.
+    pub const fn singleton() -> Self {
+        Profile::of(true, false)
+    }
+
+    /// N engines.
+    pub const fn lockstep() -> Self {
+        Profile::of(false, true)
+    }
+
+    /// The singleton and the redundant mode `mode`, chosen per booking:
+    /// [`Mode::Lockstep`] or [`Mode::TwoPlusWitness`].
+    /// [`Profile::witness`] adds 2 + W to the first.
+    pub const fn per_booking(mode: Mode) -> Self {
+        let mut p = Profile::of(true, matches!(mode, Mode::Lockstep));
+        p.per_booking = Some(mode);
+        p
+    }
+
+    /// Adds two engines and a witness to a profile offering lockstep.
+    pub const fn witness(mut self) -> Self {
+        self.witness = true;
+        self
+    }
+
+    /// The singleton keeps its state across restarts on a volume.
+    pub const fn persistent(mut self) -> Self {
+        self.persistent = true;
+        self
+    }
+
+    /// The mode a booking that sets no mode key runs in.
+    pub const fn default(mut self, mode: Mode) -> Self {
+        self.default = Some(mode);
+        self
+    }
+
+    /// The profile is a default a template or a tool chose, not yet decided.
+    pub const fn provisional(mut self) -> Self {
+        self.provisional = true;
+        self
+    }
+
+    fn offers_witness(&self) -> bool {
+        self.witness || self.per_booking == Some(Mode::TwoPlusWitness)
+    }
+
+    /// The modes offered, in the order singleton, lockstep, 2 + W.
+    pub fn modes(&self) -> Vec<Mode> {
+        [
+            (self.singleton, Mode::Singleton),
+            (self.lockstep, Mode::Lockstep),
+            (self.offers_witness(), Mode::TwoPlusWitness),
+        ]
+        .into_iter()
+        .filter_map(|(offered, mode)| offered.then_some(mode))
+        .collect()
+    }
+
+    /// The declared default, else the singleton where offered, else the
+    /// first mode named.
+    pub fn default_mode(&self) -> Mode {
+        self.default.unwrap_or(if self.singleton {
+            Mode::Singleton
+        } else {
+            Mode::Lockstep
+        })
+    }
+
+    /// Whether a booking can run replicated: lockstep or 2 + W offered.
+    pub fn redundant(&self) -> bool {
+        self.lockstep || self.offers_witness()
+    }
+
+    /// The MFDK's parameter group `redundancy` that selects the mode of a
+    /// booking, with a key only for the modes offered: none for one mode,
+    /// `enabled` for the singleton and one redundant mode, `witness` for
+    /// lockstep and 2 + W, both for all three. Each key defaults from the
+    /// default mode, and `enabled: false` runs a singleton whatever
+    /// `witness` says.
+    pub fn redundancy(&self) -> Option<Field> {
+        if self.modes().len() < 2 {
+            return None;
+        }
+        let default = self.default_mode();
+        let key = |name: &str, value: bool, doc: &str| {
+            Field::new(name, Type::Bool)
+                .with_default(value.into())
+                .with_change(Change::Breaking)
+                .with_doc(doc)
+        };
+        let mut fields = Vec::new();
+        if self.singleton {
+            let doc = if self.lockstep {
+                "Run replicated; false runs a singleton."
+            } else {
+                "Run two engines and a witness; false runs a singleton."
+            };
+            fields.push(key("enabled", default != Mode::Singleton, doc));
+        }
+        if self.lockstep && self.offers_witness() {
+            let doc = if self.singleton {
+                "Two engines and a witness instead of lockstep N; ignored when enabled is false."
+            } else {
+                "Two engines and a witness instead of lockstep N."
+            };
+            fields.push(key("witness", default == Mode::TwoPlusWitness, doc));
+        }
+        let defaults: Map<String, Value> = fields
+            .iter()
+            .map(|f| (f.name.clone(), f.default.clone().expect("a default")))
+            .collect();
+        Some(
+            Field::new(RESERVED_PARAMETER, Type::Struct { fields })
+                .with_default(Value::Object(defaults))
+                .with_change(Change::Breaking)
+                .with_doc("The redundancy mode of the booking."),
+        )
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        match self.per_booking {
+            Some(Mode::Singleton) => {
+                return Err("per_booking takes Mode::Lockstep or Mode::TwoPlusWitness");
+            }
+            Some(Mode::TwoPlusWitness) if self.witness => {
+                return Err("per_booking(Mode::TwoPlusWitness) offers 2 + W; witness() repeats it");
+            }
+            _ => {}
+        }
+        if self.witness && !self.lockstep {
+            return Err("witness() adds 2 + W to a profile offering lockstep");
+        }
+        if !self.modes().contains(&self.default_mode()) {
+            return Err("the default mode is not one the profile offers");
+        }
+        if self.persistent && !self.singleton {
+            return Err("persistent needs a profile offering the singleton");
+        }
+        Ok(())
+    }
+
+    fn render(&self) -> Value {
+        let values: Vec<&str> = self
+            .modes()
+            .into_iter()
+            .filter(|m| *m != Mode::TwoPlusWitness)
+            .map(Mode::name)
+            .collect();
+        let mut profile = json!({
+            "values": values,
+            "witness": self.offers_witness(),
+            "default": self.default_mode().name(),
+            "persistent": self.persistent,
+        });
+        if self.provisional {
+            profile["provisional"] = true.into();
+        }
+        profile
+    }
+}
+
+/// The class a component's state belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateClass {
+    /// A joiner takes a snapshot and resumes at the next tick.
+    #[default]
+    Stateless,
+    /// A joiner replays the log from its snapshot to catch up.
+    Unbounded,
+}
+
+/// A clock domain's handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Domain(&'static str);
+
+impl Domain {
+    pub const fn new(name: &'static str) -> Self {
+        Domain(name)
+    }
+}
+
+/// A domain's grain rate: a literal, or a top-level `Rational` parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rate {
+    Lit(Rational),
+    Param(&'static str),
+}
+
+impl Rate {
+    pub const fn lit(numerator: i64, denominator: i64) -> Self {
+        Rate::Lit(Rational::new(numerator, denominator))
+    }
+
+    pub const fn param(p: Param<Rational>) -> Self {
+        Rate::Param(p.name())
+    }
+}
+
+/// The execution class of a domain's step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exec {
+    HardRt,
+    SoftRtPull,
+    Control,
+}
+
+impl Exec {
+    fn name(self) -> &'static str {
+        match self {
+            Exec::HardRt => "hard-rt",
+            Exec::SoftRtPull => "soft-rt-pull",
+            Exec::Control => "control",
+        }
+    }
+}
+
+/// The default bound on a domain's params pool: 16 MiB.
+pub const DEFAULT_PARAMS_POOL_BYTES: u64 = 16 << 20;
+
+/// A clock domain as declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainDecl {
+    name: &'static str,
+    pub(crate) rate: Option<Rate>,
+    pub(crate) block: u32,
+    execution: Option<Exec>,
+    depth: u8,
+    pub(crate) compute_ms: Option<u32>,
+    params_pool_bytes: u64,
+}
+
+impl DomainDecl {
+    pub fn rate(&mut self, rate: Rate) -> &mut Self {
+        self.rate = Some(rate);
+        self
+    }
+
+    /// Grains or samples per tick; 1 unless given.
+    pub fn block(&mut self, block: u32) -> &mut Self {
+        self.block = block;
+        self
+    }
+
+    /// Soft-rt pull for a tick of 10 ms or more, else hard-rt, unless given.
+    pub fn execution(&mut self, exec: Exec) -> &mut Self {
+        self.execution = Some(exec);
+        self
+    }
+
+    /// Ticks in flight, 1 to 3; 1 unless given.
+    pub fn depth(&mut self, depth: u8) -> &mut Self {
+        self.depth = depth;
+        self
+    }
+
+    /// The mean compute per tick at the largest block, in milliseconds.
+    pub fn compute_ms(&mut self, ms: u32) -> &mut Self {
+        self.compute_ms = Some(ms);
+        self
+    }
+
+    /// The bound on the params pool; [`DEFAULT_PARAMS_POOL_BYTES`] unless
+    /// given.
+    pub fn params_pool_max_bytes(&mut self, bytes: u64) -> &mut Self {
+        self.params_pool_bytes = bytes;
+        self
+    }
+
+    /// The domain's entry; `rate` is the rate the default execution class
+    /// is taken at.
+    pub(crate) fn render(&self, rate: Rational) -> Result<Value, DescribeError> {
+        let at = format!("/domains/{}", self.name);
+        let declared = self
+            .rate
+            .as_ref()
+            .ok_or_else(|| DescribeError::new(&at, "a domain needs a rate"))?;
+        let compute = self
+            .compute_ms
+            .ok_or_else(|| DescribeError::new(&at, "a domain needs compute_ms"))?;
+        if self.block == 0 {
+            return Err(DescribeError::new(&at, "a block of zero"));
+        }
+        if !(1..=3).contains(&self.depth) {
+            return Err(DescribeError::new(&at, "depth is 1 to 3"));
+        }
+        if self.params_pool_bytes == 0 {
+            return Err(DescribeError::new(
+                format!("{at}/paramsPool/maxBytes"),
+                "a params pool of zero bytes",
+            ));
+        }
+        // A tick of block / rate seconds is 10 ms or more.
+        let long_tick = 100 * i128::from(self.block) * i128::from(rate.denominator)
+            >= i128::from(rate.numerator);
+        let exec = self.execution.unwrap_or(if long_tick {
+            Exec::SoftRtPull
+        } else {
+            Exec::HardRt
+        });
+        let rate = match declared {
+            Rate::Lit(r) => json!({"lit": [r.numerator, r.denominator]}),
+            Rate::Param(p) => json!({"param": p}),
+        };
+        Ok(json!({
+            "rate": rate,
+            "block": self.block,
+            "execution": exec.name(),
+            "depth": self.depth,
+            "computeMs": compute,
+            "paramsPool": {"maxBytes": self.params_pool_bytes},
+        }))
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub(crate) fn exec_hard_rt(&self, rate: Rational) -> bool {
+        self.render(rate)
+            .is_ok_and(|v| v["execution"] == Exec::HardRt.name())
+    }
+}
+
+/// The essence kinds a port carries.
+pub trait Kind {
+    const NAME: &'static str;
+}
+
+macro_rules! kinds {
+    ($($(#[$doc:meta])* $kind:ident = $name:literal),*) => {$(
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $kind {}
+
+        impl Kind for $kind {
+            const NAME: &'static str = $name;
+        }
+    )*};
+}
+
+kinds!(
+    /// Audio samples.
+    Audio = "audio",
+    /// Video grains.
+    Video = "video",
+    /// Data grains of SMPTE 291 ancillary data.
+    Data = "data",
+    /// Event envelopes in data grains.
+    Event = "event"
+);
+
+macro_rules! ports {
+    ($($(#[$doc:meta])* $port:ident),*) => {$(
+        $(#[$doc])*
+        pub struct $port<K> {
+            name: &'static str,
+            pattern: Option<&'static str>,
+            kind: PhantomData<fn() -> K>,
+        }
+
+        impl<K> Clone for $port<K> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<K> Copy for $port<K> {}
+
+        impl<K> fmt::Debug for $port<K> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($port), self.name)
+            }
+        }
+
+        impl<K: Kind> PortRef for $port<K> {
+            fn port(&self) -> (&'static str, &'static str, Option<&'static str>) {
+                (self.name, K::NAME, self.pattern)
+            }
+        }
+    )*};
+}
+
+ports!(
+    /// An input port, by the name a claim's port carries.
+    In,
+    /// An output port, by the name a claim's port carries.
+    Out,
+    /// The claim's input ports whose names match a pattern.
+    InFamily,
+    /// The claim's output ports whose names match a pattern.
+    OutFamily
+);
+
+/// A port handle: its name, kind and, for a family, its name pattern.
+pub trait PortRef {
+    fn port(&self) -> (&'static str, &'static str, Option<&'static str>);
+}
+
+/// An input handle: a port or a family.
+pub trait InputPort: PortRef {}
+/// An output handle: a port or a family.
+pub trait OutputPort: PortRef {}
+impl<K: Kind> InputPort for In<K> {}
+impl<K: Kind> InputPort for InFamily<K> {}
+impl<K: Kind> OutputPort for Out<K> {}
+impl<K: Kind> OutputPort for OutFamily<K> {}
+
+impl<K> In<K> {
+    pub const fn new(name: &'static str) -> Self {
+        In {
+            name,
+            pattern: None,
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<K> Out<K> {
+    pub const fn new(name: &'static str) -> Self {
+        Out {
+            name,
+            pattern: None,
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<K> InFamily<K> {
+    /// A family named `name` whose members are the claim's input ports
+    /// matching the anchored RE2 `pattern`.
+    pub const fn new(name: &'static str, pattern: &'static str) -> Self {
+        InFamily {
+            name,
+            pattern: Some(pattern),
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<K> OutFamily<K> {
+    /// A family named `name` whose members are the claim's output ports
+    /// matching the anchored RE2 `pattern`.
+    pub const fn new(name: &'static str, pattern: &'static str) -> Self {
+        OutFamily {
+            name,
+            pattern: Some(pattern),
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<K> OutputName for Out<K> {
+    fn output_name(&self) -> &str {
+        self.name
+    }
+}
+
+impl<K> OutputName for OutFamily<K> {
+    fn output_name(&self) -> &str {
+        self.name
+    }
+}
+
+/// A count or a dimension: a literal, or a top-level parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    Lit(u32),
+    Param(&'static str),
+}
+
+impl Expr {
+    pub const fn lit(n: u32) -> Self {
+        Expr::Lit(n)
+    }
+
+    pub const fn param<T>(p: Param<T>) -> Self {
+        Expr::Param(p.name())
+    }
+
+    fn render(&self) -> Value {
+        match self {
+            Expr::Lit(n) => (*n).into(),
+            Expr::Param(p) => json!({"param": p}),
+        }
+    }
+
+    /// The default and the largest value of a count at `at`: the literal
+    /// for both, or those of the integer parameter of `params` it names.
+    /// A count is at least 1.
+    pub(crate) fn bounds(&self, params: &Type, at: &str) -> Result<(u64, u64), DescribeError> {
+        let name = match self {
+            Expr::Lit(0) => return Err(DescribeError::new(at, "a count of zero")),
+            Expr::Lit(n) => return Ok((u64::from(*n), u64::from(*n))),
+            Expr::Param(name) => *name,
+        };
+        let Type::Struct { fields } = params else {
+            unreachable!("validated parameters are a struct")
+        };
+        let field = fields.iter().find(|f| f.name == name);
+        let Some((Type::Int { kind, range }, Some(default))) = field.map(|f| (&f.ty, &f.default))
+        else {
+            return Err(DescribeError::new(
+                at,
+                "the count names no integer parameter",
+            ));
+        };
+        let range = range.clone().unwrap_or_else(|| kind.bounds());
+        if *range.start() < 1 {
+            return Err(DescribeError::new(
+                at,
+                "a count parameter's values are at least 1",
+            ));
+        }
+        let default = default.as_u64().expect("a validated default");
+        Ok((default, u64::try_from(*range.end()).expect("at least 1")))
+    }
+}
+
+/// How many members a family has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    min: u32,
+    max: Expr,
+}
+
+impl Card {
+    pub const fn range(min: u32, max: u32) -> Self {
+        Card {
+            min,
+            max: Expr::Lit(max),
+        }
+    }
+
+    /// One to the parameter's value.
+    pub const fn param<T>(p: Param<T>) -> Self {
+        Card {
+            min: 1,
+            max: Expr::param(p),
+        }
+    }
+}
+
+/// What a read that fails at the due time yields, or what an output
+/// writes when withheld locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    Repeat,
+    Black,
+    Silence,
+    Empty,
+    Constant,
+    None,
+}
+
+impl Fill {
+    fn name(self) -> &'static str {
+        match self {
+            Fill::Repeat => "repeat",
+            Fill::Black => "black",
+            Fill::Silence => "silence",
+            Fill::Empty => "empty",
+            Fill::Constant => "constant",
+            Fill::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fills {
+    options: Vec<Fill>,
+    default: Fill,
+}
+
+impl Fills {
+    /// The entry of the fill at `at`.
+    fn render(&self, at: &str) -> Result<Value, DescribeError> {
+        let options: Vec<_> = self.options.iter().map(|f| f.name()).collect();
+        once(&format!("{at}/options"), options.iter().copied())?;
+        if !self.options.contains(&self.default) {
+            return Err(DescribeError::new(
+                format!("{at}/default"),
+                "the fill default is not an option",
+            ));
+        }
+        Ok(json!({"options": options, "default": self.default.name()}))
+    }
+}
+
+/// The input's arrival margin: derived, or a floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Margin {
+    #[default]
+    Auto,
+    FloorMs(u32),
+}
+
+/// BCP-004 receiver capabilities of a video or audio input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caps {
+    kind: &'static str,
+    formats: Vec<String>,
+    frame: Option<(u32, u32)>,
+    channels: Option<u32>,
+}
+
+impl Caps {
+    fn new<'a>(kind: &'static str, formats: impl IntoIterator<Item = &'a str>) -> Self {
+        Caps {
+            kind,
+            formats: formats.into_iter().map(str::to_owned).collect(),
+            frame: None,
+            channels: None,
+        }
+    }
+
+    pub fn video<'a>(formats: impl IntoIterator<Item = &'a str>) -> Self {
+        Caps::new(Video::NAME, formats)
+    }
+
+    pub fn audio<'a>(formats: impl IntoIterator<Item = &'a str>) -> Self {
+        Caps::new(Audio::NAME, formats)
+    }
+
+    /// The largest frame, a maximum; video only.
+    pub fn frame(mut self, width: u32, height: u32) -> Self {
+        self.frame = Some((width, height));
+        self
+    }
+
+    /// Audio only.
+    pub fn channels(mut self, channels: u32) -> Self {
+        self.channels = Some(channels);
+        self
+    }
+
+    /// The entry at `at` of the caps of an input of `kind`.
+    fn render(&self, kind: &str, at: &str) -> Result<Value, DescribeError> {
+        let refuse = |at: String, reason: &str| Err(DescribeError::new(at, reason));
+        if self.kind != kind {
+            return refuse(at.to_owned(), "the caps are another kind's");
+        }
+        if self.formats.is_empty() {
+            return refuse(format!("{at}/formats"), "caps need formats");
+        }
+        for (i, format) in self.formats.iter().enumerate() {
+            name(&format!("{at}/formats/{i}"), format)?;
+        }
+        let mut caps = json!({"formats": self.formats});
+        if let Some((width, height)) = self.frame {
+            if kind != Video::NAME {
+                return refuse(format!("{at}/frame"), "a frame is a video input's");
+            }
+            caps["frame"] = json!({"width": width, "height": height});
+        }
+        if let Some(channels) = self.channels {
+            if kind != Audio::NAME {
+                return refuse(format!("{at}/channels"), "channels are an audio input's");
+            }
+            caps["channels"] = channels.into();
+        }
+        Ok(caps)
+    }
+}
+
+/// An input as declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDecl {
+    name: &'static str,
+    kind: &'static str,
+    pattern: Option<&'static str>,
+    formats: Vec<String>,
+    caps: Option<Option<Caps>>,
+    card: Option<Card>,
+    offset: u64,
+    margin: Margin,
+    fill: Option<Fills>,
+    pub(crate) nmos: bool,
+}
+
+impl InputDecl {
+    pub fn formats<'a>(&mut self, formats: impl IntoIterator<Item = &'a str>) -> &mut Self {
+        self.formats = formats.into_iter().map(str::to_owned).collect();
+        self
+    }
+
+    /// Static capabilities; every format in `formats` unless given.
+    pub fn caps(&mut self, caps: Caps) -> &mut Self {
+        self.caps = Some(Some(caps));
+        self
+    }
+
+    /// Capabilities `plan` computes from the booking.
+    pub fn caps_from_plan(&mut self) -> &mut Self {
+        self.caps = Some(None);
+        self
+    }
+
+    /// A family's member count; one to one unless given.
+    pub fn card(&mut self, card: Card) -> &mut Self {
+        self.card = Some(card);
+        self
+    }
+
+    /// The initial content offset in grains; 0 unless given.
+    pub fn offset(&mut self, initial: u64) -> &mut Self {
+        self.offset = initial;
+        self
+    }
+
+    pub fn margin(&mut self, margin: Margin) -> &mut Self {
+        self.margin = margin;
+        self
+    }
+
+    /// `fill` as the one option and the default.
+    pub fn fill(&mut self, fill: Fill) -> &mut Self {
+        self.fill_options(&[fill], fill)
+    }
+
+    pub fn fill_options(&mut self, options: &[Fill], default: Fill) -> &mut Self {
+        self.fill = Some(Fills {
+            options: options.to_vec(),
+            default,
+        });
+        self
+    }
+
+    /// The input is an IS-05 receiver.
+    pub fn nmos_receiver(&mut self) -> &mut Self {
+        self.nmos = true;
+        self
+    }
+
+    /// The entry at `at`; a cardinality's parameter is one of `params`.
+    pub(crate) fn render(&self, at: &str, params: &Type) -> Result<Value, DescribeError> {
+        name(&format!("{at}/name"), self.name)?;
+        if self.formats.is_empty() {
+            return Err(DescribeError::new(at, "an input needs formats"));
+        }
+        for (i, format) in self.formats.iter().enumerate() {
+            name(&format!("{at}/formats/{i}"), format)?;
+        }
+        if self.card.is_some() && self.pattern.is_none() {
+            return Err(DescribeError::new(at, "a cardinality bounds a family"));
+        }
+        let caps_at = format!("{at}/caps");
+        let caps = match &self.caps {
+            Some(None) => json!("plan"),
+            Some(Some(caps)) => caps.render(self.kind, &caps_at)?,
+            None => {
+                let formats = self.formats.iter().map(String::as_str);
+                Caps::new(self.kind, formats).render(self.kind, &caps_at)?
+            }
+        };
+        let mut input = json!({
+            "name": self.name,
+            "kind": self.kind,
+            "formats": self.formats,
+            "caps": caps,
+            "offset": {"initial": self.offset},
+            "margin": match self.margin {
+                Margin::Auto => json!("auto"),
+                Margin::FloorMs(ms) => json!({"floorMs": ms}),
+            },
+        });
+        if let Some(pattern) = self.pattern {
+            name(&format!("{at}/namePattern"), pattern)?;
+            input["namePattern"] = pattern.into();
+            let card = self.card.clone().unwrap_or(Card::range(1, 1));
+            let (_, max) = card.max.bounds(params, &format!("{at}/cardinality/max"))?;
+            if u64::from(card.min) > max {
+                return Err(DescribeError::new(
+                    format!("{at}/cardinality"),
+                    "a cardinality's min is above its max",
+                ));
+            }
+            input["cardinality"] = json!({"min": card.min, "max": card.max.render()});
+        }
+        if let Some(fill) = &self.fill {
+            input["fill"] = fill.render(&format!("{at}/fill"))?;
+        }
+        if self.nmos {
+            input["nmos"] = "receiver".into();
+        }
+        Ok(input)
+    }
+}
+
+/// How identical every replica's output is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// Equal by fingerprint.
+    L2,
+    /// Equal bit for bit.
+    L3,
+}
+
+/// How much of each video grain verification hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verify {
+    Sampled,
+    Full,
+}
+
+/// Video scan order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Interlace {
+    #[default]
+    Progressive,
+    Tff,
+    Bff,
+}
+
+/// An output's geometry: a literal, a parameter expression, or that of an
+/// input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Geometry {
+    form: GeometryForm,
+    interlace: Option<Interlace>,
+    colorimetry: Option<(String, String)>,
+    provisional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GeometryForm {
+    Audio(Expr),
+    Video { width: Expr, height: Expr },
+    Follow(&'static str),
+}
+
+impl Geometry {
+    fn of(form: GeometryForm) -> Self {
+        Geometry {
+            form,
+            interlace: None,
+            colorimetry: None,
+            provisional: false,
+        }
+    }
+
+    pub fn audio(channels: Expr) -> Self {
+        Geometry::of(GeometryForm::Audio(channels))
+    }
+
+    /// Progressive, BT709 and SDR unless given.
+    pub fn video(width: Expr, height: Expr) -> Self {
+        Geometry::of(GeometryForm::Video { width, height })
+    }
+
+    /// The geometry of the input `src`, from its committed flow.
+    pub fn follow(src: In<Video>) -> Self {
+        Geometry::of(GeometryForm::Follow(src.name))
+    }
+
+    /// Video only.
+    pub fn interlace(mut self, scan: Interlace) -> Self {
+        self.interlace = Some(scan);
+        self
+    }
+
+    /// IS-04's colorspace and transfer characteristic; video only.
+    pub fn colorimetry(mut self, space: &str, characteristic: &str) -> Self {
+        self.colorimetry = Some((space.to_owned(), characteristic.to_owned()));
+        self
+    }
+
+    pub fn provisional(mut self) -> Self {
+        self.provisional = true;
+        self
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.form {
+            GeometryForm::Audio(_) => Audio::NAME,
+            GeometryForm::Video { .. } | GeometryForm::Follow(_) => Video::NAME,
+        }
+    }
+
+    /// The entry at `at`: a dimension's parameter is one of `params`, and
+    /// a followed input one of `inputs`.
+    fn render(
+        &self,
+        at: &str,
+        params: &Type,
+        inputs: &[InputDecl],
+    ) -> Result<Value, DescribeError> {
+        let mut geometry = match &self.form {
+            GeometryForm::Video { width, height } => {
+                width.bounds(params, &format!("{at}/width"))?;
+                height.bounds(params, &format!("{at}/height"))?;
+                let (colorspace, transfer) = self
+                    .colorimetry
+                    .clone()
+                    .unwrap_or(("BT709".to_owned(), "SDR".to_owned()));
+                name(&format!("{at}/colorspace"), &colorspace)?;
+                name(&format!("{at}/transfer"), &transfer)?;
+                json!({
+                    "width": width.render(),
+                    "height": height.render(),
+                    "interlace": match self.interlace.unwrap_or_default() {
+                        Interlace::Progressive => "progressive",
+                        Interlace::Tff => "tff",
+                        Interlace::Bff => "bff",
+                    },
+                    "colorspace": colorspace,
+                    "transfer": transfer,
+                })
+            }
+            _ if self.interlace.is_some() || self.colorimetry.is_some() => {
+                return Err(DescribeError::new(
+                    at,
+                    "interlace and colorimetry are a video geometry's",
+                ));
+            }
+            GeometryForm::Audio(channels) => {
+                channels.bounds(params, &format!("{at}/channels"))?;
+                json!({"channels": channels.render()})
+            }
+            GeometryForm::Follow(src) => {
+                let declared = inputs
+                    .iter()
+                    .any(|i| i.name == *src && i.kind == Video::NAME && i.pattern.is_none());
+                if !declared {
+                    return Err(DescribeError::new(
+                        format!("{at}/follow"),
+                        "the geometry follows no declared video input",
+                    ));
+                }
+                json!({"follow": src})
+            }
+        };
+        if self.provisional {
+            geometry["provisional"] = true.into();
+        }
+        Ok(geometry)
+    }
+}
+
+/// The size libmxl fixes data and event grains at.
+pub const DATA_GRAIN_BYTES: u32 = 4096;
+
+/// An output as declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDecl {
+    name: &'static str,
+    kind: &'static str,
+    pattern: Option<&'static str>,
+    pub(crate) domain: Option<&'static str>,
+    format: Option<String>,
+    identity: Option<Identity>,
+    verify: Option<Verify>,
+    geometry: Option<Geometry>,
+    max_bytes: Option<u32>,
+    anc: Vec<(u8, u8)>,
+    capacity: Option<(u32, u32)>,
+    fill: Option<Fills>,
+    pub(crate) nmos: bool,
+}
+
+impl OutputDecl {
+    pub fn domain(&mut self, domain: Domain) -> &mut Self {
+        self.domain = Some(domain.0);
+        self
+    }
+
+    pub fn format(&mut self, format: &str) -> &mut Self {
+        self.format = Some(format.to_owned());
+        self
+    }
+
+    pub fn identity(&mut self, identity: Identity) -> &mut Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Video at L3 only; sampled unless given.
+    pub fn verify(&mut self, verify: Verify) -> &mut Self {
+        self.verify = Some(verify);
+        self
+    }
+
+    /// Required on audio and video outputs.
+    pub fn geometry(&mut self, geometry: Geometry) -> &mut Self {
+        self.geometry = Some(geometry);
+        self
+    }
+
+    /// The bytes of a data grain the step writes, at most
+    /// [`DATA_GRAIN_BYTES`], which it is unless given.
+    pub fn max_bytes(&mut self, bytes: u32) -> &mut Self {
+        self.max_bytes = Some(bytes);
+        self
+    }
+
+    /// The ANC packets a data output carries, as `(DID, SDID)`.
+    pub fn anc(&mut self, packets: &[(u8, u8)]) -> &mut Self {
+        self.anc = packets.to_vec();
+        self
+    }
+
+    /// Events per grain and the bytes of one event; required on an event
+    /// output.
+    pub fn capacity(&mut self, events: u32, max_event_bytes: u32) -> &mut Self {
+        self.capacity = Some((events, max_event_bytes));
+        self
+    }
+
+    pub fn fill(&mut self, fill: Fill) -> &mut Self {
+        self.fill_options(&[fill], fill)
+    }
+
+    pub fn fill_options(&mut self, options: &[Fill], default: Fill) -> &mut Self {
+        self.fill = Some(Fills {
+            options: options.to_vec(),
+            default,
+        });
+        self
+    }
+
+    /// The output is an IS-04 sender.
+    pub fn nmos_sender(&mut self) -> &mut Self {
+        self.nmos = true;
+        self
+    }
+
+    /// The entry at `at`; a geometry's parameter is one of `params`, and
+    /// a followed input one of `inputs`.
+    pub(crate) fn render(
+        &self,
+        at: &str,
+        params: &Type,
+        inputs: &[InputDecl],
+    ) -> Result<Value, DescribeError> {
+        let refuse = |reason: &str| Err(DescribeError::new(at, reason));
+        name(&format!("{at}/name"), self.name)?;
+        let Some(domain) = self.domain else {
+            return refuse("an output names its domain");
+        };
+        let Some(format) = &self.format else {
+            return refuse("an output needs a format");
+        };
+        name(&format!("{at}/format"), format)?;
+        let media = self.kind == Audio::NAME || self.kind == Video::NAME;
+        match &self.geometry {
+            None if media => return refuse("an audio or video output needs a geometry"),
+            Some(_) if !media => return refuse("a data or event output takes no geometry"),
+            Some(g) if g.kind() != self.kind => return refuse("the geometry is another kind's"),
+            _ => {}
+        }
+        let data = self.kind == Data::NAME || self.kind == Event::NAME;
+        if !data && (self.max_bytes.is_some() || !self.anc.is_empty()) {
+            return refuse("max_bytes and anc are a data output's");
+        }
+        let verified = self.kind == Video::NAME && self.identity == Some(Identity::L3);
+        if self.verify.is_some() && !verified {
+            return refuse("verify is an L3 video output's");
+        }
+        match (self.kind == Event::NAME, self.capacity) {
+            (true, None) => return refuse("an event output needs a capacity"),
+            (true, Some((0, _) | (_, 0))) => return refuse("a capacity of zero"),
+            (false, Some(_)) => return refuse("a capacity is an event output's"),
+            _ => {}
+        }
+        let mut output = json!({
+            "name": self.name,
+            "kind": self.kind,
+            "domain": domain,
+            "format": format,
+        });
+        if let Some(pattern) = self.pattern {
+            name(&format!("{at}/namePattern"), pattern)?;
+            output["namePattern"] = pattern.into();
+        }
+        if let Some(identity) = self.identity {
+            output["identity"] = match identity {
+                Identity::L2 => "L2",
+                Identity::L3 => "L3",
+            }
+            .into();
+        }
+        if let Some(geometry) = &self.geometry {
+            output["geometry"] = geometry.render(&format!("{at}/geometry"), params, inputs)?;
+        }
+        if verified {
+            output["verify"] = match self.verify.unwrap_or(Verify::Sampled) {
+                Verify::Sampled => "sampled",
+                Verify::Full => "full",
+            }
+            .into();
+        }
+        if data {
+            let max = self.max_bytes.unwrap_or(DATA_GRAIN_BYTES);
+            if max == 0 || max > DATA_GRAIN_BYTES {
+                return refuse("max_bytes is 1 to 4096");
+            }
+            output["maxBytes"] = max.into();
+        }
+        if !self.anc.is_empty() {
+            let packets: Vec<_> = self
+                .anc
+                .iter()
+                .map(|(did, sdid)| json!({"did": did, "sdid": sdid}))
+                .collect();
+            output["anc"] = json!({"packets": packets});
+        }
+        if let Some((events, bytes)) = self.capacity {
+            output["capacity"] = events.into();
+            output["maxEventBytes"] = bytes.into();
+        }
+        if let Some(fill) = &self.fill {
+            output["fill"] = fill.render(&format!("{at}/fill"))?;
+        }
+        if self.nmos {
+            output["nmos"] = "sender".into();
+        }
+        Ok(output)
+    }
+}
+
+/// Which NMOS interfaces the function serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Nmos {
+    pub is04: bool,
+    pub is05: bool,
+    pub is12: bool,
+}
+
+impl Nmos {
+    /// IS-04, IS-05 and IS-12.
+    pub const fn on() -> Self {
+        Nmos {
+            is04: true,
+            is05: true,
+            is12: true,
+        }
+    }
+}
+
+/// A platform a function is built and runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Platform {
+    LinuxAmd64,
+    LinuxArm64,
+}
+
+impl Platform {
+    fn name(self) -> &'static str {
+        match self {
+            Platform::LinuxAmd64 => "linux/amd64",
+            Platform::LinuxArm64 => "linux/arm64",
+        }
+    }
+
+    fn arch(self) -> &'static str {
+        match self {
+            Platform::LinuxAmd64 => "amd64",
+            Platform::LinuxArm64 => "arm64",
+        }
+    }
+}
+
+/// What kind of value a metric reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// The backend a device runs content on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backend {
+    /// An accelerator of a kind and an architecture.
+    Accelerator { kind: String, arch: String },
+    /// A programmable device loaded with a bitstream.
+    Bitstream { digest: String },
+}
+
+/// A device the function requests, as a Kubernetes extended resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    resource: String,
+    count: u32,
+    memory_mib: Option<u32>,
+    backend: Option<Backend>,
+}
+
+impl Device {
+    pub fn new(resource: &str, count: u32) -> Self {
+        Device {
+            resource: resource.to_owned(),
+            count,
+            memory_mib: None,
+            backend: None,
+        }
+    }
+
+    pub fn memory_mib(mut self, mib: u32) -> Self {
+        self.memory_mib = Some(mib);
+        self
+    }
+
+    pub fn backend(mut self, backend: Backend) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    /// The entry at `at`.
+    fn render(&self, at: &str) -> Result<Value, DescribeError> {
+        name(&format!("{at}/resource"), &self.resource)?;
+        if self.count == 0 || self.memory_mib == Some(0) {
+            return Err(DescribeError::new(at, "a device count or memory of zero"));
+        }
+        let mut device = json!({"resource": self.resource, "count": self.count});
+        if let Some(mib) = self.memory_mib {
+            device["memoryMib"] = mib.into();
+        }
+        let backend = format!("{at}/backend");
+        match &self.backend {
+            Some(Backend::Accelerator { kind, arch }) => {
+                name(&format!("{backend}/accelerator/kind"), kind)?;
+                name(&format!("{backend}/accelerator/arch"), arch)?;
+                device["backend"] = json!({"accelerator": {"kind": kind, "arch": arch}});
+            }
+            Some(Backend::Bitstream { digest }) => {
+                name(&format!("{backend}/bitstream/digest"), digest)?;
+                device["backend"] = json!({"bitstream": {"digest": digest}});
+            }
+            None => {}
+        }
+        Ok(device)
+    }
+}
+
+/// A runtime extension registered by the function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extension {
+    name: String,
+    content_affecting: bool,
+}
+
+impl Extension {
+    pub fn new(name: &str) -> Self {
+        Extension {
+            name: name.to_owned(),
+            content_affecting: false,
+        }
+    }
+
+    /// The extension changes content, so it enters the compatibility key.
+    pub fn content_affecting(mut self) -> Self {
+        self.content_affecting = true;
+        self
+    }
+}
+
+/// Where the function's static UI bundle comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiBundle {
+    Embedded,
+    Dir(String),
+}
+
+/// The most integer fields a log event carries.
+pub const MAX_LOG_EVENT_FIELDS: usize = 5;
+
+/// A fixed-size scalar a telemetry value is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scalar {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl Scalar {
+    fn name(self) -> &'static str {
+        match self {
+            Scalar::Bool => "bool",
+            Scalar::U8 => "u8",
+            Scalar::U16 => "u16",
+            Scalar::U32 => "u32",
+            Scalar::U64 => "u64",
+            Scalar::I8 => "i8",
+            Scalar::I16 => "i16",
+            Scalar::I32 => "i32",
+            Scalar::I64 => "i64",
+            Scalar::F32 => "f32",
+            Scalar::F64 => "f64",
+        }
+    }
+}
+
+/// A telemetry topic's value type: a scalar, or a fixed array of one,
+/// written `f32` and `f32[2]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryType {
+    Scalar(Scalar),
+    Array(Scalar, u32),
+}
+
+/// A telemetry topic's highest rate unless given, in hertz.
+pub const DEFAULT_TELEMETRY_HZ: u32 = 25;
+/// The highest rate a telemetry topic can declare, in hertz.
+pub const MAX_TELEMETRY_HZ: u32 = 60;
+
+/// A telemetry topic as declared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryDecl {
+    topic: String,
+    ty: TelemetryType,
+    max_hz: u32,
+}
+
+impl TelemetryDecl {
+    /// The highest rate the stream sends the topic at, 1 to
+    /// [`MAX_TELEMETRY_HZ`]; [`DEFAULT_TELEMETRY_HZ`] unless given.
+    pub fn max_hz(&mut self, hz: u32) -> &mut Self {
+        self.max_hz = hz;
+        self
+    }
+
+    /// The entry at `at`.
+    fn render(&self, at: &str) -> Result<Value, DescribeError> {
+        let ty = match self.ty {
+            TelemetryType::Scalar(s) => s.name().to_owned(),
+            TelemetryType::Array(_, 0) => {
+                return Err(DescribeError::new(
+                    format!("{at}/type"),
+                    "an array of no items",
+                ));
+            }
+            TelemetryType::Array(s, len) => format!("{}[{len}]", s.name()),
+        };
+        if !(1..=MAX_TELEMETRY_HZ).contains(&self.max_hz) {
+            return Err(DescribeError::new(
+                format!("{at}/maxHz"),
+                "a telemetry rate is 1 to 60 Hz",
+            ));
+        }
+        Ok(json!({"type": ty, "maxHz": self.max_hz}))
+    }
+}
+
+/// The declaration `describe` fills.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Describe {
+    profile: Option<Profile>,
+    replicas: Option<(u32, RangeInclusive<u32>)>,
+    pub(crate) state_class: StateClass,
+    state_max_bytes: Option<u64>,
+    pub(crate) domains: Vec<DomainDecl>,
+    pub(crate) inputs: Vec<InputDecl>,
+    pub(crate) outputs: Vec<OutputDecl>,
+    pub(crate) nmos: Nmos,
+    roles: Option<Vec<Role>>,
+    secrets: Vec<(String, Vec<String>)>,
+    metrics: Vec<(String, MetricKind)>,
+    log_events: Vec<(String, Vec<String>)>,
+    targets: Option<(u32, u32)>,
+    ui: Option<(UiBundle, Option<String>)>,
+    telemetry: Vec<TelemetryDecl>,
+    platforms: Option<(Vec<Platform>, String)>,
+    cpu_baselines: Vec<(Platform, String, String)>,
+    devices: Vec<Device>,
+    extensions: Vec<Extension>,
+    clock_guard_ms: Option<u32>,
+    reference: Option<&'static str>,
+    image_flavour: Option<String>,
+}
+
+impl Describe {
+    /// The modes the function offers; a singleton unless given.
+    pub fn profile(&mut self, profile: Profile) -> &mut Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// The profile as declared.
+    pub fn profile_decl(&self) -> Profile {
+        self.profile.clone().unwrap_or(Profile::singleton())
+    }
+
+    /// N for a lockstep booking, its default and range, each 3, 5 or 7;
+    /// 3 within 3 to 7 unless given.
+    pub fn replicas(&mut self, default: u32, range: RangeInclusive<u32>) -> &mut Self {
+        self.replicas = Some((default, range));
+        self
+    }
+
+    pub fn state_class(&mut self, class: StateClass) -> &mut Self {
+        self.state_class = class;
+        self
+    }
+
+    /// The bound on the state's canonical encoding; 1 MiB unless given.
+    pub fn state_max_bytes(&mut self, bytes: u64) -> &mut Self {
+        self.state_max_bytes = Some(bytes);
+        self
+    }
+
+    /// The clock domain `domain`, declared on first use.
+    pub fn domain(&mut self, domain: Domain) -> &mut DomainDecl {
+        let i = match self.domains.iter().position(|d| d.name == domain.0) {
+            Some(i) => i,
+            None => {
+                self.domains.push(DomainDecl {
+                    name: domain.0,
+                    rate: None,
+                    block: 1,
+                    execution: None,
+                    depth: 1,
+                    compute_ms: None,
+                    params_pool_bytes: DEFAULT_PARAMS_POOL_BYTES,
+                });
+                self.domains.len() - 1
+            }
+        };
+        &mut self.domains[i]
+    }
+
+    pub fn input(&mut self, port: impl InputPort) -> &mut InputDecl {
+        let (name, kind, pattern) = port.port();
+        self.inputs.push(InputDecl {
+            name,
+            kind,
+            pattern,
+            formats: Vec::new(),
+            caps: None,
+            card: None,
+            offset: 0,
+            margin: Margin::Auto,
+            fill: None,
+            nmos: false,
+        });
+        self.inputs.last_mut().expect("pushed")
+    }
+
+    pub fn output(&mut self, port: impl OutputPort) -> &mut OutputDecl {
+        let (name, kind, pattern) = port.port();
+        self.outputs.push(OutputDecl {
+            name,
+            kind,
+            pattern,
+            domain: None,
+            format: None,
+            identity: None,
+            verify: None,
+            geometry: None,
+            max_bytes: None,
+            anc: Vec::new(),
+            capacity: None,
+            fill: None,
+            nmos: false,
+        });
+        self.outputs.last_mut().expect("pushed")
+    }
+
+    /// The NMOS interfaces served; none unless given.
+    pub fn nmos(&mut self, nmos: Nmos) -> &mut Self {
+        self.nmos = nmos;
+        self
+    }
+
+    /// The roles a token may carry; viewer, operator and admin unless
+    /// given.
+    pub fn roles(&mut self, roles: &[Role]) -> &mut Self {
+        self.roles = Some(roles.to_vec());
+        self
+    }
+
+    /// A Secret the function reads, by name and keys.
+    pub fn secret(&mut self, name: &str, keys: &[&str]) -> &mut Self {
+        let keys = keys.iter().map(|k| (*k).to_owned()).collect();
+        self.secrets.push((name.to_owned(), keys));
+        self
+    }
+
+    pub fn metric(&mut self, name: &str, kind: MetricKind) -> &mut Self {
+        self.metrics.push((name.to_owned(), kind));
+        self
+    }
+
+    /// A log event with up to [`MAX_LOG_EVENT_FIELDS`] integer fields.
+    pub fn log_event(&mut self, name: &str, fields: &[&str]) -> &mut Self {
+        let fields = fields.iter().map(|f| (*f).to_owned()).collect();
+        self.log_events.push((name.to_owned(), fields));
+        self
+    }
+
+    /// The latency targets for media and for commands, in milliseconds.
+    pub fn targets(&mut self, media_ms: u32, command_ms: u32) -> &mut Self {
+        self.targets = Some((media_ms, command_ms));
+        self
+    }
+
+    /// The static UI bundle and its Content-Security-Policy.
+    pub fn ui(&mut self, bundle: UiBundle, csp: Option<&str>) -> &mut Self {
+        self.ui = Some((bundle, csp.map(str::to_owned)));
+        self
+    }
+
+    /// A telemetry topic and its value type.
+    pub fn telemetry(&mut self, topic: &str, ty: TelemetryType) -> &mut TelemetryDecl {
+        self.telemetry.push(TelemetryDecl {
+            topic: topic.to_owned(),
+            ty,
+            max_hz: DEFAULT_TELEMETRY_HZ,
+        });
+        self.telemetry.last_mut().expect("pushed")
+    }
+
+    /// Narrows the platforms from linux/amd64 and linux/arm64, for a
+    /// reason.
+    pub fn platforms(&mut self, platforms: &[Platform], reason: &str) -> &mut Self {
+        self.platforms = Some((platforms.to_vec(), reason.to_owned()));
+        self
+    }
+
+    /// Raises a platform's CPU baseline above the BOM's, for a reason.
+    pub fn cpu_baseline(&mut self, platform: Platform, baseline: &str, reason: &str) -> &mut Self {
+        self.cpu_baselines
+            .push((platform, baseline.to_owned(), reason.to_owned()));
+        self
+    }
+
+    pub fn device(&mut self, device: Device) -> &mut Self {
+        self.devices.push(device);
+        self
+    }
+
+    pub fn extension(&mut self, extension: Extension) -> &mut Self {
+        self.extensions.push(extension);
+        self
+    }
+
+    /// The clock guard g this function requires, in milliseconds.
+    pub fn clock_guard_ms(&mut self, ms: u32) -> &mut Self {
+        self.clock_guard_ms = Some(ms);
+        self
+    }
+
+    /// The output whose tick the function's timing refers to.
+    pub fn reference(&mut self, output: Out<impl Kind>) -> &mut Self {
+        self.reference = Some(output.name);
+        self
+    }
+
+    /// The image flavour; `base` unless given.
+    pub fn image_flavour(&mut self, flavour: &str) -> &mut Self {
+        self.image_flavour = Some(flavour.to_owned());
+        self
+    }
+
+    pub(crate) fn render_profile(&self) -> Result<(Value, Option<Value>), DescribeError> {
+        let profile = self.profile_decl();
+        profile
+            .check()
+            .map_err(|reason| DescribeError::new("/component/profile", reason))?;
+        if !profile.lockstep {
+            if self.replicas.is_some() {
+                return Err(DescribeError::new(
+                    "/component/replicas",
+                    "replicas need a profile offering lockstep",
+                ));
+            }
+            return Ok((profile.render(), None));
+        }
+        let (default, range) = self.replicas.clone().unwrap_or((3, 3..=7));
+        let odd = |n: u32| matches!(n, 3 | 5 | 7);
+        if ![default, *range.start(), *range.end()].into_iter().all(odd)
+            || !range.contains(&default)
+        {
+            return Err(DescribeError::new(
+                "/component/replicas",
+                "N is 3, 5 or 7, its default within its range",
+            ));
+        }
+        let replicas = json!({"default": default, "min": range.start(), "max": range.end()});
+        Ok((profile.render(), Some(replicas)))
+    }
+
+    pub(crate) fn state_entry(&self) -> Result<Value, DescribeError> {
+        let max_bytes = self
+            .state_max_bytes
+            .unwrap_or(crate::codec::DEFAULT_MAX_STATE_BYTES);
+        if max_bytes == 0 {
+            return Err(DescribeError::new(
+                "/components/0/state/maxBytes",
+                "a state bound of zero bytes",
+            ));
+        }
+        Ok(json!({
+            "class": match self.state_class {
+                StateClass::Stateless => "stateless",
+                StateClass::Unbounded => "unbounded",
+            },
+            "maxBytes": max_bytes,
+        }))
+    }
+
+    /// The function-level keys, defaults resolved.
+    pub(crate) fn function_keys(&self) -> Result<Map<String, Value>, DescribeError> {
+        let mut keys = Map::new();
+        let mut put = |name: &str, value: Value| {
+            keys.insert(name.to_owned(), value);
+        };
+        put(
+            "nmos",
+            json!({"is04": self.nmos.is04, "is05": self.nmos.is05, "is12": self.nmos.is12}),
+        );
+        let roles = self
+            .roles
+            .clone()
+            .unwrap_or(vec![Role::Viewer, Role::Operator, Role::Admin]);
+        let roles: Vec<_> = roles.into_iter().map(Role::name).collect();
+        if roles.is_empty() {
+            return Err(DescribeError::new("/auth/roles", "no role"));
+        }
+        once("/auth/roles", roles.iter().copied())?;
+        put("auth", json!({"roles": roles}));
+        let flavour = self.image_flavour.as_deref().unwrap_or("base");
+        name("/image/flavour", flavour)?;
+        put("image", json!({"flavour": flavour}));
+        let platforms = match &self.platforms {
+            None => json!({"values": ["linux/amd64", "linux/arm64"]}),
+            Some((values, reason)) => {
+                if values.is_empty() {
+                    return Err(DescribeError::new("/platforms/values", "no platform"));
+                }
+                once("/platforms/values", values.iter().map(|p| p.name()))?;
+                let mut values = values.clone();
+                values.sort();
+                let values: Vec<_> = values.into_iter().map(Platform::name).collect();
+                json!({"values": values, "reason": reason})
+            }
+        };
+        put("platforms", platforms);
+        if !self.cpu_baselines.is_empty() {
+            let mut baselines = Map::new();
+            for (platform, baseline, reason) in &self.cpu_baselines {
+                let at = format!("/cpuBaseline/{}", platform.arch());
+                if baselines.contains_key(platform.arch()) {
+                    return Err(DescribeError::new(at, "a second baseline for the platform"));
+                }
+                name(&format!("{at}/baseline"), baseline)?;
+                let entry = json!({"baseline": baseline, "reason": reason});
+                baselines.insert(platform.arch().to_owned(), entry);
+            }
+            put("cpuBaseline", Value::Object(baselines));
+        }
+        let mut secrets = Vec::new();
+        for (i, (secret, keys)) in self.secrets.iter().enumerate() {
+            let at = format!("/secrets/{i}");
+            name(&format!("{at}/name"), secret)?;
+            if keys.is_empty() {
+                return Err(DescribeError::new(
+                    format!("{at}/keys"),
+                    "a secret of no keys",
+                ));
+            }
+            for (k, key) in keys.iter().enumerate() {
+                name(&format!("{at}/keys/{k}"), key)?;
+            }
+            secrets.push(json!({"name": secret, "keys": keys}));
+        }
+        once("/secrets", self.secrets.iter().map(|(n, _)| n.as_str()))?;
+        put("secrets", secrets.into());
+        let mut metrics = Vec::new();
+        for (i, (metric, kind)) in self.metrics.iter().enumerate() {
+            name(&format!("/metrics/{i}/name"), metric)?;
+            let kind = match kind {
+                MetricKind::Counter => "counter",
+                MetricKind::Gauge => "gauge",
+                MetricKind::Histogram => "histogram",
+            };
+            metrics.push(json!({"name": metric, "kind": kind}));
+        }
+        once("/metrics", self.metrics.iter().map(|(n, _)| n.as_str()))?;
+        put("metrics", metrics.into());
+        let mut events = Vec::new();
+        for (name, fields) in &self.log_events {
+            if fields.len() > MAX_LOG_EVENT_FIELDS {
+                return Err(DescribeError::new(
+                    format!("/logEvents/{name}"),
+                    "a log event carries at most five fields",
+                ));
+            }
+            for (f, field) in fields.iter().enumerate() {
+                name(&format!("{at}/fields/{f}"), field)?;
+            }
+            events.push(json!({"name": event, "fields": fields}));
+        }
+        once(
+            "/logEvents",
+            self.log_events.iter().map(|(n, _)| n.as_str()),
+        )?;
+        put("logEvents", events.into());
+        let mut telemetry = Map::new();
+        for topic in &self.telemetry {
+            let at = format!("/telemetry/{}", escape_pointer(&topic.topic));
+            name(&at, &topic.topic)?;
+            if telemetry.contains_key(&topic.topic) {
+                return Err(DescribeError::new(at, "the topic is declared twice"));
+            }
+            telemetry.insert(topic.topic.clone(), topic.render(&at)?);
+        }
+        put("telemetry", Value::Object(telemetry));
+        let mut extensions = Vec::new();
+        for (i, e) in self.extensions.iter().enumerate() {
+            name(&format!("/extensions/{i}/name"), &e.name)?;
+            extensions.push(json!({"name": e.name, "contentAffecting": e.content_affecting}));
+        }
+        once(
+            "/extensions",
+            self.extensions.iter().map(|e| e.name.as_str()),
+        )?;
+        put("extensions", extensions.into());
+        if let Some((media, command)) = self.targets {
+            put("targets", json!({"mediaMs": media, "commandMs": command}));
+        }
+        if let Some((bundle, csp)) = &self.ui {
+            let mut ui = match bundle {
+                UiBundle::Embedded => json!({"bundle": "embedded"}),
+                UiBundle::Dir(dir) => {
+                    name("/ui/dir", dir)?;
+                    json!({"bundle": "dir", "dir": dir})
+                }
+            };
+            if let Some(csp) = csp {
+                ui["csp"] = csp.as_str().into();
+            }
+            put("ui", ui);
+        }
+        if let Some(ms) = self.clock_guard_ms {
+            put("clock", json!({"guardMs": ms}));
+        }
+        if let Some(output) = self.reference {
+            put("referenceEssence", output.into());
+        }
+        Ok(keys)
+    }
+
+    /// Refuses a port name declared twice in one direction: a claim's
+    /// port resolves by its name within its direction.
+    pub(crate) fn ports_once(&self) -> Result<(), DescribeError> {
+        for (at, names) in [
+            (
+                "/components/0/inputs",
+                self.inputs.iter().map(|i| i.name).collect::<Vec<_>>(),
+            ),
+            (
+                "/components/0/outputs",
+                self.outputs.iter().map(|o| o.name).collect(),
+            ),
+        ] {
+            if let Some((i, n)) = repeated(names) {
+                return Err(DescribeError::new(
+                    format!("{at}/{i}/name"),
+                    format!("port `{n}` is declared twice"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn devices(&self) -> Result<Value, DescribeError> {
+        let at = "/components/0/devices";
+        let devices = self
+            .devices
+            .iter()
+            .enumerate()
+            .map(|(i, d)| d.render(&format!("{at}/{i}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        once(at, self.devices.iter().map(|d| d.resource.as_str()))?;
+        Ok(devices.into())
+    }
+}

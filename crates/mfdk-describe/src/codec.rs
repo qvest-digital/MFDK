@@ -220,6 +220,7 @@ fn normalize(ty: &Type, value: &Value) -> Result<(Value, Value), Error> {
             }
             Ok((Value::Object(full), Value::Object(canonical)))
         }
+        Type::Named { ty, .. } => normalize(ty, value),
         Type::Option { item } => match value {
             Value::Null => scalar(Value::Null),
             v => normalize(item, v),
@@ -307,7 +308,7 @@ pub(crate) fn is_uuid(s: &str) -> bool {
 }
 
 /// A JSON Pointer reference token (RFC 6901): `~` as `~0`, `/` as `~1`.
-pub(crate) fn escape_pointer(segment: &str) -> Cow<'_, str> {
+pub fn escape_pointer(segment: &str) -> Cow<'_, str> {
     if segment.contains(['~', '/']) {
         Cow::Owned(segment.replace('~', "~0").replace('/', "~1"))
     } else {

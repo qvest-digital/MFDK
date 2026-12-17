@@ -254,6 +254,17 @@ pub enum Role {
     Admin,
 }
 
+impl Role {
+    /// The name the descriptor writes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Admin => "admin",
+        }
+    }
+}
+
 /// Hints for a generic control panel.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ui {
@@ -316,12 +327,7 @@ impl Command {
             Lock::Scheduled => "scheduled",
         };
         entry.insert("lock".to_owned(), lock.into());
-        let role = match self.role {
-            Role::Viewer => "viewer",
-            Role::Operator => "operator",
-            Role::Admin => "admin",
-        };
-        entry.insert("role".to_owned(), role.into());
+        entry.insert("role".to_owned(), self.role.name().into());
         if docs == Docs::Include {
             if let Some(ui) = &self.ui {
                 entry.insert("ui".to_owned(), ui.render());

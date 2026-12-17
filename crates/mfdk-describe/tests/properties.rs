@@ -171,6 +171,7 @@ fn value(ty: &Type) -> BoxedStrategy<Value> {
                 )
             })
             .boxed(),
+        Type::Named { ty, .. } => value(ty),
         Type::Option { item } => prop_oneof![Just(Value::Null), value(item)].boxed(),
         Type::Struct { fields } => fields
             .iter()
