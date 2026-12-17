@@ -258,7 +258,7 @@ mod tests {
 
     use mfdk_describe::describe::{Fill, In, Video};
     use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
-    use mfdk_describe::tick::{Read, Samples, SamplesMut};
+    use mfdk_describe::tick::{InputState, Read, Samples, SamplesMut, Source};
     use mfdk_mxl::flow::Format;
     use mfdk_time::{Harness, Rate};
 
@@ -295,6 +295,7 @@ mod tests {
             rate: Rate::new(50, 1).unwrap(),
             offset,
             fill: Fill::Empty,
+            constant: vec![],
             channels: 0,
             frame: None,
         }
@@ -406,6 +407,14 @@ mod tests {
 
         fn events(&self, _: &str) -> Read<Envelope<'_>> {
             Read::Missing
+        }
+
+        fn state(&self, _: &str) -> InputState {
+            InputState::Live
+        }
+
+        fn source(&self, _: &str) -> Option<Source<'_>> {
+            None
         }
     }
 

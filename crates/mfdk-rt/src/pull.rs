@@ -254,6 +254,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         } else {
             lane.place()
         };
+        lane.commit_inputs(tick);
         let params = lane.params.take(tick).expect("params covering the tick");
         let inputs = TickInputs(&lane.inputs);
         let mut outputs = TickOutputs {

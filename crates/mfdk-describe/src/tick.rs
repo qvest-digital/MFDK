@@ -11,7 +11,7 @@
 //! ```
 //! use mfdk_describe::describe::{Data, In, Out};
 //! use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
-//! use mfdk_describe::tick::{Inputs, Outputs, Read, Samples, SamplesMut, Tick};
+//! use mfdk_describe::tick::{InputState, Inputs, Outputs, Read, Samples, SamplesMut, Source, Tick};
 //!
 //! const SRC: In<Data> = In::new("src");
 //! const DST: Out<Data> = Out::new("dst");
@@ -20,6 +20,12 @@
 //! impl Inputs for Ins {
 //!     fn grain(&self, _: &str) -> Read<&[u8]> {
 //!         Read::Ready(b"in")
+//!     }
+//!     fn state(&self, _: &str) -> InputState {
+//!         InputState::Live
+//!     }
+//!     fn source(&self, _: &str) -> Option<Source<'_>> {
+//!         Some(Source { flow: "a-flow", offset: 2 })
 //!     }
 //!     fn samples(&self, _: &str) -> Read<&dyn Samples> {
 //!         Read::Missing
@@ -44,6 +50,8 @@
 //! let mut outs = Outs([0; 2]);
 //! let mut t = Tick::new(7..8, 140_000_000, &Ins, &mut outs);
 //! let (ins, mut outs) = t.split();
+//! assert_eq!(ins.input_state(SRC), InputState::Live);
+//! assert_eq!(ins.source(SRC).map(|s| s.offset), Some(2));
 //! if let Read::Ready(bytes) = ins.get(SRC) {
 //!     outs.get_mut(DST).copy_from_slice(bytes);
 //! }
@@ -52,7 +60,7 @@
 
 use std::ops::Range;
 
-use crate::describe::{Audio, Data, Event, In, Out, PortRef, Video};
+use crate::describe::{Audio, Data, Event, Fill, In, Out, PortRef, Video};
 use crate::envelope::{Envelope, EnvelopeWriter};
 
 /// How the read of one input settled for the tick.
@@ -63,8 +71,35 @@ pub enum Read<V> {
     /// The read failed; the view is the input's declared fill and the
     /// tick is degraded. Why it failed is not the step's to see.
     Filled(V),
-    /// The read failed and the input declares no fill; degraded.
+    /// No view: the read failed and the input declares no fill, which
+    /// degrades the tick, or the set took the input down or refused its
+    /// flow ([`InputState`]) and it declares no fill.
     Missing,
+}
+
+/// An input's state for a tick: the set's decision in force at the tick's
+/// index, alike on every replica, so content may depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputState {
+    /// The input is read at the tick's index.
+    Live,
+    /// The set took the input down. It is not read: its declared fill is
+    /// its content, read as [`Read::Ready`], or [`Read::Missing`] for fill
+    /// none, and the tick is not degraded. A black fill on a replica that
+    /// never opened the flow cannot be rendered: that read fails and
+    /// degrades the tick.
+    Filled(Fill),
+    /// The set refused the input's flow: the input reads as under
+    /// [`InputState::Filled`].
+    Absent,
+}
+
+/// Where an input's content comes from: its flow id and content offset,
+/// in input indices. Never which member flow or node served the bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Source<'a> {
+    pub flow: &'a str,
+    pub offset: u64,
 }
 
 /// What `process` returns for the outputs of its domain.
@@ -103,6 +138,11 @@ pub trait Inputs {
     fn samples(&self, port: &str) -> Read<&dyn Samples>;
     /// The envelope of an event input's grain.
     fn events(&self, port: &str) -> Read<Envelope<'_>>;
+    /// The input's state for the tick; [`InputState::Live`] for a port the
+    /// host does not know.
+    fn state(&self, port: &str) -> InputState;
+    /// The input's source; `None` for a port the host reads from no flow.
+    fn source(&self, port: &str) -> Option<Source<'_>>;
 }
 
 /// The outputs a host gives a tick, by port name. Each is the member
@@ -188,6 +228,22 @@ impl<'t> Ins<'t> {
     pub fn events(&self, port: In<Event>) -> Read<Envelope<'t>> {
         self.0.events(port.port().0)
     }
+
+    /// The input's state for the tick.
+    pub fn input_state<K>(&self, port: In<K>) -> InputState
+    where
+        In<K>: PortRef,
+    {
+        self.0.state(port.port().0)
+    }
+
+    /// The flow and content offset the input reads.
+    pub fn source<K>(&self, port: In<K>) -> Option<Source<'t>>
+    where
+        In<K>: PortRef,
+    {
+        self.0.source(port.port().0)
+    }
 }
 
 /// A tick's outputs.
@@ -270,6 +326,18 @@ mod tests {
             assert_eq!(port, "tally");
             Read::Filled(Envelope::read(&self.tally).unwrap())
         }
+        fn state(&self, port: &str) -> InputState {
+            match port {
+                "b" => InputState::Filled(Fill::Black),
+                _ => InputState::Live,
+            }
+        }
+        fn source(&self, port: &str) -> Option<Source<'_>> {
+            (port == "a").then_some(Source {
+                flow: "flow-a",
+                offset: 3,
+            })
+        }
     }
     struct One(Vec<String>, [u8; 4], Block, [u8; 16]);
     impl Default for One {
@@ -312,6 +380,13 @@ mod tests {
         let (ins, mut o) = t.split();
         assert_eq!(ins.get(A), Read::Ready(&b"a"[..]));
         assert_eq!(ins.get(B), Read::Filled(&b"fill"[..]));
+        assert_eq!(ins.input_state(A), InputState::Live);
+        assert_eq!(ins.input_state(B), InputState::Filled(Fill::Black));
+        let source = Source {
+            flow: "flow-a",
+            offset: 3,
+        };
+        assert_eq!((ins.source(A), ins.source(B)), (Some(source), None));
         o.get_mut(X)[0] = 1;
         assert_eq!((outs.0, outs.1), (vec!["x".to_string()], [1, 0, 0, 0]));
     }

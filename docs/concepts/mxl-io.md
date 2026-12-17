@@ -48,6 +48,45 @@ stateDiagram-v2
 the tick and stands for the input's declared fill; `Missing` degrades it
 with no fill. The failure reason is telemetry, not the step's.
 
+## Input state and source
+
+Each input also carries the set's state for the tick, the decision in
+force at the tick's index and alike on every replica, which `process`
+reads with `input_state`:
+
+```mermaid
+flowchart LR
+    S{input state} -- Live --> R[read at the index]
+    R --> RD[Ready, or Filled / Missing on a failure: degraded]
+    S -- "Filled(fill): the set took it down" --> F[not read]
+    S -- "Absent: the set refused its flow" --> F
+    F --> FV{declared fill<br/>renderable here?}
+    FV -- yes --> FR[Ready: the fill, not degraded]
+    FV -- "fill none" --> FM[Missing, not degraded]
+    FV -- "black, no flow opened" --> FF[Filled: empty, degraded]
+```
+
+A black fill renders the black grain of the flow this replica opened.
+One that never opened the flow cannot render the picture its peers hand
+over, so its read fails and the tick is degraded rather than computed
+from other bytes. `source` names the flow id and content offset the
+input reads, never which member or node served the bytes.
+
+| fill | failed read | content of a down or refused input |
+|---|---|---|
+| repeat | the last good grain, empty before the first | the same |
+| black | the opened flow's black grain | the same; a failed read without a flow |
+| constant | the function's bytes | the same |
+| empty | an empty grain or envelope | the same |
+| silence | zeros on every channel | the same |
+| none | `Missing` | `Missing` |
+
+A constant fill's content is the bytes the function gives at set-up. On
+an output it must be one grain of the output's flow; on an input it is
+handed over as given, since no input flow is known when the lane is
+built. Constant on an audio or event port, or an input constant without
+content, refuses the lane.
+
 A flow's files and the slot header a read takes `grainSize` from are
 written by another process. A reader takes each slot's size from the
 flow when it opens: 4096 bytes for data, and for video the line length of

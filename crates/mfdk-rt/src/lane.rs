@@ -11,6 +11,13 @@
 //! judged at that read. A failed read hands `process` the input's
 //! declared fill.
 //!
+//! Each input also has the state the set committed for it, which the
+//! reducer hands over with the params ([`crate::params::Change`]). An
+//! input the set took down or whose flow it refused is not read: `process`
+//! gets its declared fill as content, or `Missing` for fill none, and the
+//! tick is not degraded. A black fill on a replica that never opened the
+//! flow cannot be rendered: that read fails and degrades the tick.
+//!
 //! The computed tick waits in the pending queue for its commit: a
 //! singleton's at its earliest commit, a replica's once its fence decides.
 //! A tick the runtime withholds is committed as such at its last instant:
@@ -28,7 +35,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
-use mfdk_describe::tick::{Inputs, Outcome, Outputs, Read, Samples, SamplesMut};
+use mfdk_describe::tick::{
+    InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source,
+};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, black, check_frame};
 use mfdk_mxl::read::{Failure, Reader, SampleView, input_range};
@@ -154,6 +163,9 @@ pub struct InputSpec {
     /// first good grain, and black before its flow first opened, are an
     /// empty grain.
     pub fill: Fill,
+    /// A constant fill's content, the bytes the function gives at set-up;
+    /// empty for any other fill.
+    pub constant: Vec<u8>,
     /// The channels of an audio input's fill.
     pub channels: usize,
     /// A video input's static frame cap, the largest width and height: a
@@ -170,6 +182,9 @@ pub struct OutputSpec {
     pub def: FlowDef,
     /// What a singleton writes for a tick it withholds.
     pub fill: Fill,
+    /// A constant fill's content, one grain of the output's flow; empty for
+    /// any other fill.
+    pub constant: Vec<u8>,
     /// An event output's capacity and longest event, in bytes.
     pub events: Option<(u16, u16)>,
 }
@@ -181,7 +196,8 @@ pub enum Error {
     Output(DomainError),
     /// A fill this runtime cannot render for the port: black on a port
     /// that is not video, or on an output whose black grain is not its
-    /// flow's grain, and constant, whose content no declaration gives.
+    /// flow's grain; constant on an audio or event port, without content
+    /// on an input, or on an output whose grain is of another length.
     Fill { port: String, fill: Fill },
     /// A frame cap on an input that is not video, whose flows have no
     /// frame to check.
@@ -200,6 +216,8 @@ enum Got {
     Samples,
     Events(Envelope<'static>),
     Failed,
+    /// Not read: the set took the input down or refused its flow.
+    Committed,
 }
 
 /// A fill view of an audio input: zeros on every channel.
@@ -232,8 +250,8 @@ pub(crate) struct Input<'d, 'l> {
     /// The view of an audio read, valid for the tick.
     samples: UnsafeCell<Option<SampleView<'static>>>,
     /// The last good grain of a discrete input with a repeat fill, in a
-    /// slot of the flow's grain size, or the flow's black grain for a
-    /// black fill; empty while no flow was opened.
+    /// slot of the flow's grain size, the flow's black grain for a black
+    /// fill, empty while no flow was opened, or a constant fill's content.
     held: UnsafeCell<Vec<u8>>,
     held_len: Cell<usize>,
     held_index: Cell<Option<u64>>,
@@ -243,6 +261,8 @@ pub(crate) struct Input<'d, 'l> {
     empty: [u8; ENVELOPE_HEADER_BYTES as usize],
     /// The head last seen to move, and when.
     watch: (u64, u64),
+    /// The set's state of the input for the tick.
+    state: InputState,
     /// A request to the opener is unanswered.
     asked: bool,
     /// No request goes to the opener before this instant.
@@ -254,15 +274,24 @@ pub(crate) struct Input<'d, 'l> {
 unsafe impl Send for Input<'_, '_> {}
 
 impl<'d, 'l> Input<'d, 'l> {
-    /// An input over `reader`, with the held slot [`open`] gave it.
-    fn new(spec: InputSpec, reader: Option<Reader<'d, 'l>>, held: Vec<u8>, block: usize) -> Self {
+    /// An input over `reader`, with the held slot [`open`] gave it. A
+    /// constant fill's content moves into the held slot, its only copy.
+    fn new(
+        mut spec: InputSpec,
+        reader: Option<Reader<'d, 'l>>,
+        held: Vec<u8>,
+        block: usize,
+    ) -> Self {
         let channels = spec.channels;
         let mut empty = [0; ENVELOPE_HEADER_BYTES as usize];
         EnvelopeWriter::start(&mut empty, 0, 0);
-        let held_len = if spec.fill == Fill::Black {
-            held.len()
-        } else {
-            0
+        let held = match spec.fill {
+            Fill::Constant => std::mem::take(&mut spec.constant),
+            _ => held,
+        };
+        let held_len = match spec.fill {
+            Fill::Black | Fill::Constant => held.len(),
+            _ => 0,
         };
         let zeros = if spec.fill == Fill::Silence {
             vec![0; block.saturating_mul(SAMPLE_BYTES)]
@@ -288,6 +317,7 @@ impl<'d, 'l> Input<'d, 'l> {
             },
             empty,
             watch: (u64::MAX, 0),
+            state: InputState::Live,
             asked: false,
             next_ask: 0,
         }
@@ -305,7 +335,13 @@ impl<'d, 'l> Input<'d, 'l> {
         if !matches!(self.got.get(), Got::Unread) {
             return self.got.get();
         }
+        // A black fill this replica has no flow to render is a failed
+        // read, which degrades the tick, rather than other bytes than the
+        // replicas that opened the flow hand over.
+        let unrendered = self.spec.fill == Fill::Black && self.held_len.get() == 0;
         let got = match (&self.reader, self.arrived) {
+            _ if self.state != InputState::Live && unrendered => Got::Failed,
+            _ if self.state != InputState::Live => Got::Committed,
             (None, _) => Got::Failed,
             (Some(_), false) => Got::Failed,
             (Some(reader), true) if self.spec.format == Format::Audio => {
@@ -344,7 +380,7 @@ impl<'d, 'l> Input<'d, 'l> {
                 Err(_) => Got::Failed,
             },
         };
-        if matches!(got, Got::Failed) && self.spec.fill == Fill::Repeat {
+        if matches!(got, Got::Failed | Got::Committed) && self.spec.fill == Fill::Repeat {
             self.hold();
         }
         self.got.set(got);
@@ -380,13 +416,15 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 
     fn grain(&self) -> Read<&[u8]> {
+        let fill = || match self.spec.fill {
+            Fill::Repeat | Fill::Black | Fill::Constant => Some(self.held()),
+            Fill::Empty => Some(&[][..]),
+            _ => None,
+        };
         match self.read() {
             Got::Grain(bytes) => Read::Ready(bytes),
-            Got::Failed => match self.spec.fill {
-                Fill::Repeat | Fill::Black => Read::Filled(self.held()),
-                Fill::Empty => Read::Filled(&[]),
-                _ => Read::Missing,
-            },
+            Got::Failed => fill().map_or(Read::Missing, Read::Filled),
+            Got::Committed => fill().map_or(Read::Missing, Read::Ready),
             _ => Read::Missing,
         }
     }
@@ -399,21 +437,22 @@ impl<'d, 'l> Input<'d, 'l> {
                 None => Read::Missing,
             },
             Got::Failed if self.spec.fill == Fill::Silence => Read::Filled(&self.silence),
+            Got::Committed if self.spec.fill == Fill::Silence => Read::Ready(&self.silence),
             _ => Read::Missing,
         }
     }
 
     fn events(&self) -> Read<Envelope<'_>> {
         let empty = || Envelope::read(&self.empty).expect("an empty envelope");
+        let fill = || match self.spec.fill {
+            Fill::Repeat => Some(Envelope::read(self.held()).unwrap_or_else(|_| empty())),
+            Fill::Empty => Some(empty()),
+            _ => None,
+        };
         match self.read() {
             Got::Events(envelope) => Read::Ready(envelope),
-            Got::Failed => match self.spec.fill {
-                Fill::Repeat => {
-                    Read::Filled(Envelope::read(self.held()).unwrap_or_else(|_| empty()))
-                }
-                Fill::Empty => Read::Filled(empty()),
-                _ => Read::Missing,
-            },
+            Got::Failed => fill().map_or(Read::Missing, Read::Filled),
+            Got::Committed => fill().map_or(Read::Missing, Read::Ready),
             _ => Read::Missing,
         }
     }
@@ -510,9 +549,9 @@ pub(crate) struct Writing<'d, 'l> {
     /// Where a write that cannot reach the flow lands, and where a repeat
     /// fill copies the last good grain out first.
     scratch: Vec<u8>,
-    /// The black grain a singleton's black fill writes; empty for any
-    /// other fill.
-    black: Vec<u8>,
+    /// The grain a singleton's black or constant fill writes; empty for
+    /// any other fill.
+    template: Vec<u8>,
     scratch_block: Block,
     last_valid: Option<u64>,
     /// The tick whose slot `process` opened.
@@ -667,11 +706,13 @@ impl Writing<'_, '_> {
                     Err(_) => invalid(w, k),
                 }
             }
-            (Writer::Grains(w), Some((Fill::Black, _))) => {
+            (Writer::Grains(w), Some((Fill::Black | Fill::Constant, _))) => {
                 valid = true;
                 open_held(w, k).and_then(|()| {
-                    // The black grain is the writer's size: `output` checked.
-                    w.payload().expect("held open").copy_from_slice(&self.black);
+                    // The template is the writer's size: `output` checked.
+                    w.payload()
+                        .expect("held open")
+                        .copy_from_slice(&self.template);
                     w.finish(true)
                 })
             }
@@ -759,6 +800,17 @@ impl Inputs for TickInputs<'_, '_, '_> {
 
     fn events(&self, port: &str) -> Read<Envelope<'_>> {
         self.find(port).map_or(Read::Missing, Input::events)
+    }
+
+    fn state(&self, port: &str) -> InputState {
+        self.find(port).map_or(InputState::Live, |i| i.state)
+    }
+
+    fn source(&self, port: &str) -> Option<Source<'_>> {
+        self.find(port).map(|i| Source {
+            flow: &i.spec.flow,
+            offset: i.spec.offset,
+        })
     }
 }
 
@@ -963,12 +1015,23 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             .unwrap_or(usize::MAX)
             .saturating_add(2);
         let video = |o: &OutputSpec| matches!(o.def.essence, Essence::Video { .. });
-        for (port, fill, video) in inputs
+        let grains =
+            |o: &OutputSpec| o.events.is_none() && !matches!(o.def.essence, Essence::Audio { .. });
+        for (port, fill, video, grains, content) in inputs
             .iter()
-            .map(|i| (&i.name, i.fill, i.format == Format::Video))
-            .chain(outputs.iter().map(|o| (&o.name, o.fill, video(o))))
+            .map(|i| {
+                let grains = !i.events && i.format.discrete();
+                let content = !i.constant.is_empty();
+                (&i.name, i.fill, i.format == Format::Video, grains, content)
+            })
+            .chain(
+                outputs
+                    .iter()
+                    .map(|o| (&o.name, o.fill, video(o), grains(o), true)),
+            )
         {
-            if fill == Fill::Constant || (fill == Fill::Black && !video) {
+            let constant = fill == Fill::Constant && !(grains && content);
+            if constant || (fill == Fill::Black && !video) {
                 return Err(Error::Fill {
                     port: port.clone(),
                     fill,
@@ -1064,6 +1127,16 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     pub(crate) fn report(&mut self, report: Report) {
         if self.reports.push(report).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Takes the input states in force at tick `k`, once its params cover
+    /// it.
+    pub(crate) fn commit_inputs(&mut self, k: u64) {
+        while let Some(change) = self.params.change(k) {
+            if let Some(input) = self.inputs.get_mut(change.input) {
+                input.state = change.state;
+            }
         }
     }
 
@@ -1434,15 +1507,17 @@ fn output<'d, 'l>(
         Writer::Grains(w) => (w.size() as usize, 0),
         Writer::Samples(_, blocks) => (0, blocks[0].channels),
     };
-    let black = match spec.fill {
-        Fill::Black => black(&spec.def.to_json())
-            .filter(|b| b.len() == grain)
-            .ok_or_else(|| Error::Fill {
-                port: spec.name.clone(),
-                fill: Fill::Black,
-            })?,
-        _ => Vec::new(),
+    let template = match spec.fill {
+        Fill::Black => black(&spec.def.to_json()),
+        Fill::Constant => Some(spec.constant),
+        _ => Some(Vec::new()),
     };
+    let template = template
+        .filter(|t| t.len() == grain || !matches!(spec.fill, Fill::Black | Fill::Constant))
+        .ok_or_else(|| Error::Fill {
+            port: spec.name.clone(),
+            fill: spec.fill,
+        })?;
     let output = Output {
         name: spec.name,
         fill: spec.fill,
@@ -1457,7 +1532,7 @@ fn output<'d, 'l>(
             foreign: false,
             reported: false,
             scratch: vec![0; grain],
-            black,
+            template,
             scratch_block: block(channels),
             last_valid: None,
             opened: None,
@@ -1592,5 +1667,96 @@ mod tests {
             replicated(Some(true), &p, T.earliest),
             Some(Verdict::Withhold(Reason::Suspect))
         );
+    }
+
+    /// An input without a reader, as before its flow first opens, in the
+    /// state `state` gives for its fill, with the held slot `open` gives a
+    /// flow's black or repeat.
+    fn committed(
+        format: Format,
+        events: bool,
+        fill: Fill,
+        held: Vec<u8>,
+        state: fn(Fill) -> InputState,
+    ) -> Input<'static, 'static> {
+        let spec = InputSpec {
+            name: "in".into(),
+            flow: "flow".into(),
+            format,
+            events,
+            rate: Rate::new(50, 1).unwrap(),
+            offset: 0,
+            fill,
+            constant: if fill == Fill::Constant {
+                vec![0xc5; 8]
+            } else {
+                vec![]
+            },
+            channels: 2,
+            frame: None,
+        };
+        let mut input = Input::new(spec, None, held, 4);
+        input.state = state(fill);
+        input.silence.bytes.set(input.silence.zeros.len());
+        input
+    }
+
+    // An input the set took down or refused is not read: its fill is its
+    // content, handed over as Ready, and the read does not fail, so it adds
+    // nothing to the tick's digest. Fill none has no content and reads
+    // Missing, not degraded. Black on a replica that never opened the flow
+    // cannot render its peers' picture: that read fails and degrades.
+    #[test]
+    fn a_committed_state_hands_the_fill_as_content() {
+        let video = |fill, held, state| committed(Format::Video, false, fill, held, state);
+        let black = vec![0x10; 8];
+        let states: [fn(Fill) -> InputState; 2] = [InputState::Filled, |_| InputState::Absent];
+        for state in states {
+            let input = video(Fill::Constant, vec![], state);
+            assert_eq!(input.grain(), Read::Ready(&[0xc5; 8][..]));
+            assert!(!input.failed());
+            let opened = video(Fill::Black, black.clone(), state);
+            assert_eq!(opened.grain(), Read::Ready(&black[..]));
+            assert!(!opened.failed());
+            let unopened = video(Fill::Black, vec![], state);
+            assert_eq!(unopened.grain(), Read::Filled(&[][..]));
+            assert!(unopened.failed());
+            let first = video(Fill::Repeat, vec![0; 8], state);
+            assert_eq!(first.grain(), Read::Ready(&[][..]));
+            let mut repeat = video(Fill::Repeat, vec![0; 8], state);
+            repeat.held.get_mut().fill(0x22);
+            repeat.held_len.set(8);
+            assert_eq!(repeat.grain(), Read::Ready(&[0x22; 8][..]));
+            assert!(!repeat.failed());
+            let empty = video(Fill::Empty, vec![], state);
+            assert_eq!(empty.grain(), Read::Ready(&[][..]));
+            assert!(!empty.failed());
+            let none = video(Fill::None, vec![], state);
+            assert_eq!(none.grain(), Read::Missing);
+            assert!(!none.failed());
+
+            let events = committed(Format::Data, true, Fill::Empty, vec![], state);
+            assert!(matches!(events.events(), Read::Ready(e) if e.is_empty()));
+            assert!(!events.failed());
+            let events = committed(Format::Data, true, Fill::None, vec![], state);
+            assert!(matches!(events.events(), Read::Missing));
+            assert!(!events.failed());
+
+            let silence = committed(Format::Audio, false, Fill::Silence, vec![], state);
+            let Read::Ready(view) = silence.samples() else {
+                panic!("silence is Ready");
+            };
+            assert_eq!(view.channels(), 2);
+            assert_eq!(view.channel(1), [&[0; 16][..], &[][..]]);
+            assert!(!silence.failed());
+            let audio = committed(Format::Audio, false, Fill::None, vec![], state);
+            assert!(matches!(audio.samples(), Read::Missing));
+            assert!(!audio.failed());
+        }
+        // The same input left live fails its read: the fill is handed over
+        // as Filled and the tick is degraded.
+        let live = video(Fill::Constant, vec![], |_| InputState::Live);
+        assert_eq!(live.grain(), Read::Filled(&[0xc5; 8][..]));
+        assert!(live.failed());
     }
 }

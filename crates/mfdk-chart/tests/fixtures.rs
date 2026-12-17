@@ -167,6 +167,17 @@ fn a_ring_without_a_size_bound_is_refused() {
     );
 }
 
+// A v210a grain carries a key plane after the v210 one: at 1920 pixels a
+// key line of 640 words, 2560 bytes, beside the 5120 of the fill line.
+#[test]
+fn a_v210a_ring_holds_the_key_plane() {
+    let mut d = descriptor::<Detector>().unwrap();
+    d["components"][0]["outputs"][0]["format"] = json!("video/v210a");
+    let values = mfdk_chart::values(&jcs::to_vec(&d).unwrap(), &options("detector").image).unwrap();
+    // 11 grains of 1080 lines of 7680 bytes.
+    assert_eq!(values["mfdk"]["outputs"][0]["ringBytes"], json!(91_238_400));
+}
+
 #[test]
 fn a_ring_past_64_bits_is_refused() {
     let mut d = descriptor::<Detector>().unwrap();

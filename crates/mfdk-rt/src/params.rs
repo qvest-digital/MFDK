@@ -6,9 +6,15 @@
 //! that tick. The RT thread takes tick k's params only once they cover k,
 //! never older ones. Replaced params go back on a return ring, so the RT
 //! thread never frees one; when that ring is full they are leaked.
+//!
+//! The committed state of each input travels the same way: the reducer
+//! pushes a [`Change`] from the first tick it applies to before it covers
+//! that tick, so a covered tick finds every change in force at it.
 
 use std::mem;
 use std::sync::Arc;
+
+use mfdk_describe::tick::InputState;
 
 use crate::ring::{Consumer, Producer, ring};
 use crate::sync::{AtomicU64, Ordering, Padded};
@@ -26,12 +32,31 @@ pub struct Slot<P> {
     pub params: Box<P>,
 }
 
+/// Input `input`'s committed state from tick `from` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    pub from: u64,
+    /// The input's position in the lane's inputs.
+    pub input: usize,
+    pub state: InputState,
+}
+
 /// Why a slot was not pushed; the slot comes back.
 pub enum Refused<P> {
     /// The pending ring is full.
     Busy(Slot<P>),
     /// The slot's first tick starts beyond the arming window.
     NotArmed(Slot<P>),
+}
+
+/// Why a change was not pushed; the change comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpushed {
+    /// The change ring is full.
+    Busy(Change),
+    /// The params already cover its first tick, which a replica may have
+    /// computed without it: replicas would take it at different ticks.
+    Covered(Change),
 }
 
 /// What both ends share, each value on a line of its own.
@@ -45,6 +70,7 @@ struct Shared {
 /// The reducer's end.
 pub struct Feeder<P> {
     slots: Producer<Slot<P>>,
+    changes: Producer<Change>,
     returns: Consumer<Box<P>>,
     shared: Arc<Shared>,
 }
@@ -52,6 +78,8 @@ pub struct Feeder<P> {
 /// The RT thread's end.
 pub struct Taker<P> {
     slots: Consumer<Slot<P>>,
+    changes: Consumer<Change>,
+    next_change: Option<Change>,
     returns: Producer<Box<P>>,
     shared: Arc<Shared>,
     next: Option<Slot<P>>,
@@ -62,17 +90,21 @@ pub struct Taker<P> {
 pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
     let (slots_tx, slots_rx) = ring(PENDING);
     let (returns_tx, returns_rx) = ring(PENDING);
+    let (changes_tx, changes_rx) = ring(PENDING);
     let shared = Arc::new(Shared {
         covered: Padded(AtomicU64::new(0)),
         leaked: Padded(AtomicU64::new(0)),
     });
     let feeder = Feeder {
         slots: slots_tx,
+        changes: changes_tx,
         returns: returns_rx,
         shared: shared.clone(),
     };
     let taker = Taker {
         slots: slots_rx,
+        changes: changes_rx,
+        next_change: None,
         returns: returns_tx,
         shared,
         next: None,
@@ -92,8 +124,18 @@ impl<P> Feeder<P> {
         self.slots.push(slot).map_err(Refused::Busy)
     }
 
+    /// Pushes `change`, before the params cover its first tick. Changes
+    /// are pushed in tick order.
+    pub fn change(&mut self, change: Change) -> Result<(), Unpushed> {
+        // Only this end writes `covered`.
+        if change.from < self.shared.covered.0.load(Ordering::Relaxed) {
+            return Err(Unpushed::Covered(change));
+        }
+        self.changes.push(change).map_err(Unpushed::Busy)
+    }
+
     /// Declares the params of every tick below `tick` final: every slot
-    /// covering them is pushed.
+    /// and change covering them is pushed.
     pub fn cover(&mut self, tick: u64) {
         self.shared.covered.0.fetch_max(tick, Ordering::Release);
     }
@@ -139,6 +181,21 @@ impl<P> Taker<P> {
         }
         self.current.as_deref()
     }
+
+    /// The next input change in force at tick `k`, once the params cover
+    /// k: every change from k or earlier comes out, in the order pushed.
+    pub fn change(&mut self, k: u64) -> Option<Change> {
+        if self.shared.covered.0.load(Ordering::Acquire) <= k {
+            return None;
+        }
+        let next = self.next_change.take().or_else(|| self.changes.pop())?;
+        if next.from <= k {
+            Some(next)
+        } else {
+            self.next_change = Some(next);
+            None
+        }
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -165,6 +222,39 @@ mod tests {
         tx.cover(6);
         assert_eq!(rx.take(5), Some(&50));
         tx.reclaim();
+    }
+
+    // A change waits for the params to cover its tick, and one from a
+    // later tick waits for that tick. A change from a tick already covered
+    // comes back: a replica may have computed that tick without it.
+    #[test]
+    fn an_input_change_comes_out_once_its_tick_is_covered() {
+        let (mut tx, mut rx) = feed::<u32>();
+        let change = |from, state| Change {
+            from,
+            input: 1,
+            state,
+        };
+        let down = change(5, InputState::Filled(mfdk_describe::describe::Fill::Black));
+        let refused = change(7, InputState::Absent);
+        assert!(tx.change(down).is_ok() && tx.change(refused).is_ok());
+        assert_eq!(rx.change(5), None, "not covered");
+        tx.cover(6);
+        assert_eq!(rx.change(4), None, "from 5 on");
+        assert_eq!(rx.change(5), Some(down));
+        assert_eq!(rx.change(5), None);
+        tx.cover(8);
+        assert_eq!(rx.change(6), None);
+        assert_eq!(rx.change(7), Some(refused));
+        let behind = change(7, InputState::Live);
+        assert_eq!(tx.change(behind), Err(Unpushed::Covered(behind)));
+        let next = change(8, InputState::Live);
+        assert!(tx.change(next).is_ok());
+        for from in 9..PENDING as u64 + 8 {
+            assert!(tx.change(change(from, InputState::Live)).is_ok());
+        }
+        let full = change(PENDING as u64 + 8, InputState::Live);
+        assert_eq!(tx.change(full), Err(Unpushed::Busy(full)));
     }
 
     #[test]
@@ -249,6 +339,44 @@ mod loom_tests {
             }
             reducer.join().unwrap();
             assert_eq!(rx.take(1), Some(&1));
+        });
+    }
+
+    // Whatever the interleaving, a tick whose params are covered finds the
+    // change the reducer pushed for it before it covered the tick.
+    #[test]
+    fn a_covered_tick_never_misses_its_change() {
+        loom::model(|| {
+            let (mut tx, mut rx) = feed::<u32>();
+            tx.push(
+                Slot {
+                    from: 0,
+                    params: Box::new(0),
+                },
+                0,
+                0,
+            )
+            .ok()
+            .unwrap();
+            tx.cover(1);
+            let absent = Change {
+                from: 1,
+                input: 0,
+                state: InputState::Absent,
+            };
+            let reducer = loom::thread::spawn(move || {
+                tx.change(absent).unwrap();
+                tx.cover(2);
+            });
+            assert_eq!(rx.change(0), None);
+            let covered = rx.take(1).is_some();
+            let taken = rx.change(1);
+            if covered {
+                assert_eq!(taken, Some(absent));
+            }
+            reducer.join().unwrap();
+            assert_eq!(taken.or_else(|| rx.change(1)), Some(absent));
+            assert_eq!(rx.change(1), None);
         });
     }
 }

@@ -30,7 +30,9 @@ use mfdk_describe::describe::{Component, DATA_GRAIN_BYTES, Domain};
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
-use mfdk_describe::tick::{Entry, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Tick};
+use mfdk_describe::tick::{
+    Entry, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
+};
 use mfdk_rt::fpenv;
 use mfdk_rt::host::Signal;
 use mfdk_time::{IndexMath, Rate};
@@ -647,6 +649,15 @@ impl Inputs for Synthed {
             Some(Ok(envelope)) => Read::Ready(envelope),
             _ => Read::Missing,
         }
+    }
+
+    fn state(&self, _: &str) -> InputState {
+        InputState::Live
+    }
+
+    /// A synthesised input reads no flow.
+    fn source(&self, _: &str) -> Option<Source<'_>> {
+        None
     }
 }
 

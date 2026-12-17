@@ -17,7 +17,7 @@ use std::{env, fs, process, ptr, thread};
 
 use mfdk_describe::describe::Fill;
 use mfdk_describe::describe::{Audio, In, Out, Video};
-use mfdk_describe::tick::{Outcome, Read, Tick};
+use mfdk_describe::tick::{InputState, Outcome, Read, Tick};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black};
 use mfdk_mxl::member_flow_id;
@@ -27,7 +27,7 @@ use mfdk_rt::clock::Clock;
 use mfdk_rt::lane::{
     Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
 };
-use mfdk_rt::params::{Feeder, Slot, feed};
+use mfdk_rt::params::{Change, Feeder, Slot, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::{hard, opener, pull};
 use mfdk_time::{IndexMath, Mxl, Rate};
@@ -161,6 +161,7 @@ fn input(fill: Fill) -> InputSpec {
         rate: rate(),
         offset: 0,
         fill,
+        constant: vec![],
         channels: 0,
         frame: None,
     }
@@ -171,6 +172,7 @@ fn output(fill: Fill) -> OutputSpec {
         name: "out".into(),
         def: video(member_flow_id(OUTPUT, 0), 64, 4),
         fill,
+        constant: vec![],
         events: None,
     }
 }
@@ -313,6 +315,166 @@ fn a_black_fill_is_the_black_picture_of_the_flow() {
     }
 }
 
+// Two replicas read one input alike: byte-equal grains and the same
+// input state and source at every tick, and both commit every tick and
+// write the same grains. The set takes the input down at tick 3 and
+// refuses its flow at 5, so both hand the author's constant as content,
+// not degraded, and read it again from 7. Tick 8's grain is invalid: the
+// failed read hands the constant as a fill and degrades the tick, which
+// the fence commits through.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn two_replicas_read_one_input_alike() {
+    struct Commit;
+    impl Fence for Commit {
+        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+            Some(true)
+        }
+    }
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "alike");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let replicated =
+        || Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = replicated().first_tick(start, 20 * MS).unwrap();
+    let mut w = domain.grain_writer(&video(INPUT.into(), 64, 4)).unwrap();
+    for i in first..first + 8 {
+        let mut g = w.open(i).unwrap();
+        g.payload().fill(i as u8);
+        g.commit().unwrap();
+    }
+    // An invalid grain fails tick 8's read at once, in time to commit.
+    w.write_invalid(first + 8).unwrap();
+    let constant = vec![0xc5; 1024];
+    let changes = [
+        (3, InputState::Filled(Fill::Constant)),
+        (5, InputState::Absent),
+        (7, InputState::Live),
+    ];
+    let mut runs = vec![];
+    for slot in 0..2 {
+        let schedule = replicated();
+        let (mut feeder, taker) = params(&schedule, first, first, start);
+        for (at, state) in changes {
+            let change = Change {
+                from: first + at,
+                input: 0,
+                state,
+            };
+            assert!(feeder.change(change).is_ok());
+        }
+        feeder.cover(u64::MAX);
+        let spec = InputSpec {
+            constant: constant.clone(),
+            ..input(Fill::Constant)
+        };
+        let out = OutputSpec {
+            def: video(member_flow_id(OUTPUT, slot), 64, 4),
+            ..output(Fill::None)
+        };
+        let fence: Box<dyn Fence + Send> = Box::new(Commit);
+        let (mut lane, mut reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![spec],
+            vec![out],
+            Some(fence),
+        )
+        .unwrap();
+        // Past tick 8's commit; the ticks after it are not checked.
+        let end = schedule.times(first + 10).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let mut seen = vec![];
+        // A replica's tick thread computes under the denormal mode.
+        assert!(mfdk_rt::fpenv::set());
+        let stopped = hard::run(
+            &mut lane,
+            |t, _| {
+                let tick = t.index() - first;
+                if tick > 8 {
+                    return Outcome::Write;
+                }
+                let (ins, mut outs) = t.split();
+                let state = ins.input_state(IN);
+                let source = ins.source(IN).map(|s| (s.flow.to_owned(), s.offset));
+                let read = match ins.get(IN) {
+                    Read::Ready(bytes) => (true, bytes.to_vec()),
+                    Read::Filled(bytes) => (false, bytes.to_vec()),
+                    Read::Missing => panic!("a constant fill always has a view"),
+                };
+                outs.get_mut(OUT).copy_from_slice(&read.1);
+                seen.push((tick, state, source, read));
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(stopped, Stop::Stopped);
+        let mut digests = vec![];
+        while let Some(report) = reports.pop() {
+            if let Report::Tick { tick, fate, digest } = report
+                && tick <= first + 8
+            {
+                digests.push((tick - first, digest != 0, fate));
+            }
+        }
+        let r = domain
+            .reader(&member_flow_id(OUTPUT, slot), Format::Video, rate())
+            .unwrap();
+        // The ring holds the newest grains only: early ticks may have aged
+        // out by the end of the run.
+        let written: Vec<Option<Vec<u8>>> = (first..first + 9)
+            .map(|i| r.grain(i).ok().map(|g| g.payload.to_vec()))
+            .collect();
+        runs.push((seen, digests, written));
+    }
+    let (seen, digests, written) = &runs[0];
+    assert_eq!(runs[1], runs[0], "the replicas differ");
+    let states: Vec<_> = seen.iter().map(|s| (s.0, s.1, (s.3).0)).collect();
+    let (live, down) = (InputState::Live, InputState::Filled(Fill::Constant));
+    let absent = InputState::Absent;
+    assert_eq!(
+        states,
+        [
+            (0, live, true),
+            (1, live, true),
+            (2, live, true),
+            (3, down, true),
+            (4, down, true),
+            (5, absent, true),
+            (6, absent, true),
+            (7, live, true),
+            (8, live, false),
+        ]
+    );
+    for (tick, .., (_, bytes)) in seen {
+        let grain = vec![(first + tick) as u8; 1024];
+        let want = if (3..7).contains(tick) || *tick == 8 {
+            &constant
+        } else {
+            &grain
+        };
+        assert_eq!(bytes, want, "tick {tick}");
+        match &written[*tick as usize] {
+            Some(written) => assert_eq!(written, want, "tick {tick}"),
+            None => assert!(*tick < 3, "tick {tick} is not readable"),
+        }
+    }
+    let source = Some((INPUT.to_owned(), 0));
+    assert!(seen.iter().all(|s| s.2 == source));
+    let fates: Vec<_> = digests.iter().map(|d| (d.0, d.2)).collect();
+    let committed: Vec<_> = (0..9).map(|t| (t, Fate::Committed)).collect();
+    assert_eq!(fates, committed);
+    let degraded: Vec<u64> = digests.iter().filter(|d| d.1).map(|d| d.0).collect();
+    assert_eq!(degraded, [8], "only the failed read degrades: {digests:?}");
+}
+
 // A fill the lane cannot render, and a frame cap on an input whose flows
 // have no frame, refuse the lane when it is built.
 #[test]
@@ -356,6 +518,22 @@ fn a_lane_refuses_fills_it_cannot_render_and_caps_without_frames() {
             vec![input(Fill::Constant)],
             vec![],
             fill("in", Fill::Constant),
+        ),
+        (
+            vec![InputSpec {
+                constant: vec![1; 64],
+                ..of(Format::Audio, Fill::Constant)
+            }],
+            vec![],
+            fill("in", Fill::Constant),
+        ),
+        (
+            vec![],
+            vec![OutputSpec {
+                constant: vec![1; 1023],
+                ..output(Fill::Constant)
+            }],
+            fill("out", Fill::Constant),
         ),
         (vec![], vec![audio], fill("out", Fill::Black)),
         (
@@ -544,6 +722,7 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
         name: "out".into(),
         def,
         fill: Fill::None,
+        constant: vec![],
         events: None,
     };
     let (mut lane, mut reports, _opener) = Lane::new(
@@ -755,6 +934,105 @@ fn a_pull_replica_withholds_a_tick_computed_without_the_denormal_mode() {
             }
         }
     }
+}
+
+// The pull host takes each input's committed state before `process`, as
+// the hard-rt host does: an input without a flow fails its read and hands
+// its constant as a fill, and once the set takes it down hands the same
+// constant as content. A singleton writes its output's constant for a tick
+// it withholds.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_singleton_takes_input_states_and_writes_its_constant() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull-constant");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (mut feeder, taker) = params(&schedule, first, first, math.now());
+    let down = InputState::Filled(Fill::Constant);
+    let change = Change {
+        from: first + 2,
+        input: 0,
+        state: down,
+    };
+    assert!(feeder.change(change).is_ok());
+    feeder.cover(u64::MAX);
+    let constant = vec![0xc5; 1024];
+    let spec = InputSpec {
+        constant: constant.clone(),
+        ..input(Fill::Constant)
+    };
+    let filled = vec![0x3c; 1024];
+    let out = OutputSpec {
+        constant: filled.clone(),
+        ..output(Fill::Constant)
+    };
+    let (mut lane, _reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![spec],
+        vec![out],
+        None,
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let (seen, withheld) = pull::run(
+        &mut lane,
+        &math,
+        &stop,
+        || {},
+        |puller| {
+            let mut seen = Vec::with_capacity(4);
+            let mut withheld = None;
+            for n in 0..4 {
+                let mut tick = puller.next_tick().unwrap();
+                let k = tick.index();
+                tick.run(|t, _| {
+                    let (ins, mut outs) = t.split();
+                    let read = match ins.get(IN) {
+                        Read::Ready(bytes) => (true, bytes.to_vec()),
+                        Read::Filled(bytes) => (false, bytes.to_vec()),
+                        Read::Missing => panic!("a constant fill always has a view"),
+                    };
+                    seen.push((k - first, ins.input_state(IN), read));
+                    outs.get_mut(OUT).fill(0x11);
+                    if n == 3 {
+                        Outcome::Suspect("withheld")
+                    } else {
+                        Outcome::Write
+                    }
+                })
+                .unwrap();
+                let fate = tick.commit();
+                if n == 3 {
+                    withheld = Some((k, fate));
+                }
+            }
+            (seen, withheld)
+        },
+    )
+    .unwrap();
+    let live = InputState::Live;
+    assert_eq!(
+        seen,
+        [
+            (0, live, (false, constant.clone())),
+            (1, live, (false, constant.clone())),
+            (2, down, (true, constant.clone())),
+            (3, down, (true, constant)),
+        ]
+    );
+    let (tick, fate) = withheld.unwrap();
+    assert!(matches!(fate, Fate::Filled(_)), "{fate:?}");
+    let r = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
+        .unwrap();
+    assert_eq!(r.grain(tick).unwrap().payload, &filled[..]);
 }
 
 // An input whose flow appears after the lane is built is opened once,

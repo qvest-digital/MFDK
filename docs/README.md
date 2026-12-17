@@ -26,9 +26,10 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Commands in the log](concepts/commands.md): the envelope, stamping
   and the apply lead, admission and dedup, enabling commands, and the
   timeline.
-- [MXL I/O](concepts/mxl-io.md): reading inputs by index, writing member
-  flows with INVALID grains and zero blocks, member flow ids, the
-  process's own flows, and the event envelope.
+- [MXL I/O](concepts/mxl-io.md): reading inputs by index, input state,
+  source and fills, writing member flows with INVALID grains and zero
+  blocks, member flow ids, the process's own flows, and the event
+  envelope.
 - [Commit and withhold](concepts/commit-and-withhold.md): one tick's
   commit, hold or withhold, the evidence for a commit through, the
   rank order, the leader's turn and decisions, and the answers.

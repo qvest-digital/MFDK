@@ -22,7 +22,7 @@ pub use mfdk_describe::describe::{
 pub use mfdk_describe::envelope::{Envelope, EnvelopeError, EnvelopeWriter};
 pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, Reject, apply, derive};
 pub use mfdk_describe::tick::{
-    Inputs, Ins, Outcome, Outputs, Outs, Read, Samples, SamplesMut, Tick,
+    InputState, Inputs, Ins, Outcome, Outputs, Outs, Read, Samples, SamplesMut, Source, Tick,
 };
 pub use mfdk_macros::{Commands, Parameters, State, function};
 pub use mfdk_rt::host::Signal;

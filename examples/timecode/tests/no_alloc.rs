@@ -3,7 +3,8 @@
 //! also makes no blocking call.
 
 use mfdk::{
-    Envelope, EnvelopeWriter, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Signal, Tick,
+    Envelope, EnvelopeWriter, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut,
+    Signal, Source, Tick,
 };
 use mfdk_example_timecode::{Config, Params, State, TcGen};
 use mfdk_rt::gate::{Counting, rt};
@@ -22,6 +23,12 @@ impl Inputs for NoInputs {
     }
     fn events(&self, _: &str) -> Read<Envelope<'_>> {
         Read::Missing
+    }
+    fn state(&self, _: &str) -> InputState {
+        InputState::Live
+    }
+    fn source(&self, _: &str) -> Option<Source<'_>> {
+        None
     }
 }
 
