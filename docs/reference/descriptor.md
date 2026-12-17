@@ -343,7 +343,7 @@ flowchart LR
   desc["descriptor"] --> comps["key components"]
   comps --> key["compatibility key"]
   kv["booking: key values"] --> key
-  core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline"] --> key
+  core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline, version and digest<br/>of content-affecting extensions"] --> key
   bv["booking: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
 ```
 
@@ -353,16 +353,24 @@ out. An omitted and an explicit default hash alike, and a doc edit keeps
 the digest.
 
 `key::key_components` reads the compute version, the state derivation
-version and `maxBytes`, each domain's depth, the extensions and the
-device backends from a descriptor. `key::compatibility_key` adds the
-booking's `key` values and the facts of the core and the binary, which
-the caller passes as `key::Core`; its CPU baseline is the one the binary
-is built at, the descriptor's raised `cpuBaseline` for that arch where
-one is declared. `key::config_hash` covers the booking's `breaking`
-values, the mode its mode keys select, and the member names of each
-input and output family. The mode is resolved against the profile, an
-omitted key taking the default mode's value, so `{"enabled": false}`
-and `{"enabled": false, "witness": true}` hash alike. All three are
+version and `maxBytes`, each domain's depth, the names of the
+content-affecting extensions and the device backends from a descriptor.
+`key::compatibility_key` adds the booking's `key` values and the facts
+of the core and the binary, which the caller passes as `key::Core`; its
+CPU baseline is the one the binary is built at, the descriptor's raised
+`cpuBaseline` for that arch where one is declared, and of the
+extensions it links the key takes the version and artifact digest of the
+content-affecting ones only. An extension is content-affecting unless
+`describe` registers it with `Extension::not_content_affecting`, so
+replicas that differ only in another extension peer. A content-affecting
+extension of the descriptor that `Core::extensions` does not pin is
+refused with `key::UnpinnedExtension`, naming it.
+
+`key::config_hash` covers the booking's `breaking` values, the mode its
+mode keys select, and the member names of each input and output family.
+The mode is resolved against the profile, an omitted key taking the
+default mode's value, so `{"enabled": false}` and
+`{"enabled": false, "witness": true}` hash alike. All three are
 SHA-256 over RFC 8785 bytes.
 
 `family::resolve` maps a claim's port names to the descriptor's ports:

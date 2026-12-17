@@ -1818,7 +1818,9 @@ impl Device {
     }
 }
 
-/// A runtime extension registered by the function.
+/// A runtime extension registered by the function. It counts as changing
+/// content, and so enters the compatibility key, unless it declares
+/// otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extension {
     name: String,
@@ -1829,13 +1831,14 @@ impl Extension {
     pub fn new(name: &str) -> Self {
         Extension {
             name: name.to_owned(),
-            content_affecting: false,
+            content_affecting: true,
         }
     }
 
-    /// The extension changes content, so it enters the compatibility key.
-    pub fn content_affecting(mut self) -> Self {
-        self.content_affecting = true;
+    /// The extension changes no content, so it stays out of the
+    /// compatibility key.
+    pub fn not_content_affecting(mut self) -> Self {
+        self.content_affecting = false;
         self
     }
 }
@@ -2924,7 +2927,8 @@ mod tests {
             .ui(UiBundle::Dir("/srv/ui".into()), Some("default-src 'self'"))
             .platforms(&[Platform::LinuxArm64], "an arm64-only device stack")
             .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
-            .extension(Extension::new("ext").content_affecting())
+            .extension(Extension::new("ext"))
+            .extension(Extension::new("meter").not_content_affecting())
             .clock_guard_ms(2)
             .reference(PGM)
             .image_flavour("accelerator")
@@ -2980,7 +2984,10 @@ mod tests {
         );
         assert_eq!(
             keys["extensions"],
-            json!([{"name": "ext", "contentAffecting": true}])
+            json!([
+                {"name": "ext", "contentAffecting": true},
+                {"name": "meter", "contentAffecting": false},
+            ])
         );
         assert_eq!(keys["clock"], json!({"guardMs": 2}));
         assert_eq!(
