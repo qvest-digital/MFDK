@@ -173,6 +173,8 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     if let Some(replicas) = replicas {
         component["replicas"] = replicas;
     }
+    describe::sizes_are_breaking(&component, &params)?;
+    describe::sweep::<F>(&d, &params)?;
     let mut descriptor = d.function_keys()?;
     if let Some(reference) = descriptor.get("referenceEssence")
         && !component["outputs"]

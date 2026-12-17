@@ -6,9 +6,9 @@ use mfdk::__private::mfdk_describe::descriptor::{self, check, check_lock};
 use mfdk::__private::mfdk_describe::vocab::{Field, IntKind, Type};
 use mfdk::{
     Arch, Audio, Backend, Caps, Card, Component, Data, Describe, Device, Domain, Event, Exec, Expr,
-    Extension, Fill, Function, Geometry, Identity, In, InFamily, Margin, MetricKind, Mode, Nmos,
-    Out, OutFamily, Platform, Profile, Rate, Rational, Role, Scalar, State, StateClass,
-    TelemetryType, UiBundle, Video,
+    Extension, Fill, FlowDef, Function, Geometry, Identity, In, InFamily, Margin, MetricKind, Mode,
+    Nmos, Out, OutFamily, Plan, Platform, Profile, Rate, Rational, Refuse, Role, Scalar, State,
+    StateClass, TelemetryType, UiBundle, Video,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -33,6 +33,12 @@ pub struct Config {
     pub level: u8,
     #[mfdk(change = breaking, default = 2, range = 1..=16, provisional)]
     pub channels: u16,
+    #[mfdk(change = roll, default = false)]
+    pub mute: bool,
+    #[mfdk(change = key, default = 1, range = 1..=8)]
+    pub lanes: u8,
+    #[mfdk(change = key, default = "50/1")]
+    pub keyed_rate: Rational,
 }
 
 #[derive(mfdk::Commands, Clone)]
@@ -57,6 +63,9 @@ pub struct St {
 /// type and `describe` a test gives.
 macro_rules! component {
     ($name:ident, $state:ty, $describe:expr) => {
+        component!($name, $state, $describe, |_: &Config| Ok(Plan::default()));
+    };
+    ($name:ident, $state:ty, $describe:expr, $plan:expr) => {
         pub struct $name;
         impl Function for $name {
             const NAME: &'static str = "fixture";
@@ -68,6 +77,9 @@ macro_rules! component {
             type State = $state;
             fn describe(d: &mut Describe) {
                 ($describe)(d)
+            }
+            fn plan(config: &Config) -> Result<Plan, Refuse> {
+                ($plan)(config)
             }
         }
     };
@@ -547,6 +559,153 @@ fn a_lock_matches_only_its_descriptor() {
     );
 }
 
+const MICS: In<Audio> = In::new("mics");
+
+/// An input whose caps `plan` computes, beside the base ports.
+fn planned(d: &mut Describe) {
+    base(d);
+    d.input(MICS).formats(["audio/float32"]).caps_from_plan();
+}
+fn caps(channels: u16) -> Result<Plan, Refuse> {
+    Ok(Plan::default().caps(
+        MICS,
+        Caps::audio(["audio/float32"]).channels(channels.into()),
+    ))
+}
+component!(PlanFromBreaking, St, planned, |c: &Config| caps(c.channels));
+component!(PlanFromKey, St, planned, |c: &Config| caps(c.lanes.into()));
+component!(PlanFromRoll, St, planned, |c: &Config| caps(if c.mute {
+    1
+} else {
+    2
+}));
+component!(PlanFromRefusedRoll, St, planned, |c: &Config| if c.mute {
+    Err(Refuse::new("muted"))
+} else {
+    caps(2)
+});
+component!(PlanRefusingEveryDefault, St, planned, |_: &Config| Err(
+    Refuse::new("never")
+));
+component!(PlanWithoutCaps, St, planned);
+// The default booking gets caps, the sampled level 255 none.
+component!(
+    PlanDroppingCaps,
+    St,
+    planned,
+    |c: &Config| if c.level == u8::MAX {
+        Ok(Plan::default())
+    } else {
+        caps(2)
+    }
+);
+component!(PlanForUndeclaredInput, St, base, |_: &Config| caps(2));
+component!(
+    PlanForStaticInput,
+    St,
+    |d: &mut Describe| {
+        base(d);
+        d.input(MICS).formats(["audio/float32"]);
+    },
+    |_: &Config| caps(2)
+);
+static PLANS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+component!(PlanImpure, St, planned, |_: &Config| caps(
+    PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+));
+static REFUSALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Refuses every other call, so one booking is planned once and refused once.
+component!(PlanRefusingAlternately, St, planned, |_: &Config| {
+    if REFUSALS.fetch_xor(true, std::sync::atomic::Ordering::Relaxed) {
+        Err(Refuse::new("again"))
+    } else {
+        caps(2)
+    }
+});
+
+#[test]
+fn a_roll_parameter_leaves_the_plan_unchanged() {
+    descriptor::descriptor::<PlanFromBreaking>().unwrap();
+    descriptor::descriptor::<PlanFromKey>().unwrap();
+    descriptor::descriptor::<PlanFromRefusedRoll>().unwrap();
+    let e = descriptor::descriptor::<PlanFromRoll>().unwrap_err();
+    assert_eq!(e.at, "/parameters/mute/change");
+}
+
+#[test]
+fn plan_is_pure_and_gives_caps_to_exactly_the_planned_inputs() {
+    for e in [
+        descriptor::descriptor::<PlanImpure>(),
+        descriptor::descriptor::<PlanRefusingAlternately>(),
+    ] {
+        let e = e.unwrap_err();
+        assert!(e.reason.contains("twice differently"), "{e}");
+    }
+    let e = descriptor::descriptor::<PlanWithoutCaps>().unwrap_err();
+    assert_eq!(e.at, "/components/0/inputs/0/caps");
+    let e = descriptor::descriptor::<PlanDroppingCaps>().unwrap_err();
+    assert_eq!(e.at, "/components/0/inputs/0/caps");
+    assert!(e.reason.contains("level = 255"), "{e}");
+    let e = descriptor::descriptor::<PlanForStaticInput>().unwrap_err();
+    assert_eq!(e.at, "/components/0/inputs");
+}
+
+component!(BlockFromKey, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(Expr::param(Config::LANES));
+});
+
+component!(RateFromKey, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).rate(Rate::param(Config::KEYED_RATE));
+});
+component!(GeometryFromKey, St, |d: &mut Describe| {
+    base(d);
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .geometry(Geometry::audio(Expr::param(Config::LANES)));
+});
+component!(CardinalityFromKey, St, |d: &mut Describe| {
+    base(d);
+    d.input(InFamily::<Audio>::new("mics", "^mic-[0-9]+$"))
+        .formats(["audio/float32"])
+        .card(Card::param(Config::LANES));
+});
+
+#[test]
+fn a_parameter_that_sizes_a_port_is_breaking() {
+    for (e, at) in [
+        (descriptor::descriptor::<BlockFromKey>(), "lanes"),
+        (descriptor::descriptor::<RateFromKey>(), "keyed_rate"),
+        (descriptor::descriptor::<GeometryFromKey>(), "lanes"),
+        (descriptor::descriptor::<CardinalityFromKey>(), "lanes"),
+    ] {
+        assert_eq!(e.unwrap_err().at, format!("/parameters/{at}/change"));
+    }
+}
+
+#[derive(mfdk::Commands, Clone)]
+pub enum Explicit {
+    #[mfdk(
+        name = "nudge",
+        keys = ["/at"],
+        affects = [OUT],
+        role = operator,
+        lock = none,
+        timing(modes = [immediate, absolute, relative], max_ahead_ms = 300_000, late = earliest)
+    )]
+    Nudge { by: u8 },
+}
+
+#[test]
+fn an_omitted_and_an_explicit_default_give_one_command_digest() {
+    use mfdk::__private::mfdk_describe::key::command_digest;
+    use mfdk::Commands;
+    let digest = |commands: Vec<_>| command_digest(&commands[0]).unwrap();
+    assert_eq!(digest(Explicit::commands()), digest(Cmd::commands()));
+}
+
 #[test]
 fn every_provisional_mark_is_listed_by_pointer() {
     let full = descriptor::descriptor::<Full>().unwrap();
@@ -594,75 +753,85 @@ fn entries_differ_by_pointer() {
     );
 }
 
-component!(Full, St, |d: &mut Describe| {
-    base(d);
-    d.domain(TICK)
-        .rate(Rate::lit(50, 1))
-        .execution(Exec::HardRt)
-        .params_pool_max_bytes(1 << 20);
-    d.profile(
-        Profile::per_booking(Mode::Lockstep)
-            .witness()
-            .persistent()
-            .provisional(),
-    )
-    .replicas(5, 3..=7)
-    .state_class(StateClass::Unbounded)
-    .state_max_bytes(4096);
-    d.input(In::<Video>::new("src"))
-        .formats(["video/v210"])
-        .caps(Caps::video(["video/v210"]).frame(1920, 1080))
-        .margin(Margin::FloorMs(4))
-        .fill(Fill::Repeat)
-        .nmos_receiver();
-    d.input(InFamily::<Audio>::new("mics", "^mic-[0-9]+$"))
-        .formats(["audio/float32"])
-        .caps_from_plan()
-        .card(Card::param(Config::CHANNELS));
-    d.output(Out::<Video>::new("pgm"))
-        .domain(TICK)
-        .format("video/v210")
-        .identity(Identity::L3)
-        .geometry(Geometry::follow(In::new("src")).provisional());
-    d.output(Out::<Audio>::new("mix"))
-        .domain(TICK)
-        .format("audio/float32")
-        .identity(Identity::L3)
-        .geometry(Geometry::audio(Expr::param(Config::CHANNELS)))
-        .fill_options(&[Fill::Silence, Fill::None], Fill::Silence);
-    d.output(Out::<Event>::new("tally"))
-        .domain(TICK)
-        .format("video/smpte291")
-        .capacity(8, 64);
-    d.output(OutFamily::<Video>::new("aux", "^aux-[0-9]$"))
-        .domain(TICK)
-        .format("video/v210")
-        .geometry(Geometry::video(Expr::lit(1920), Expr::lit(1080)).colorimetry("BT2020", "PQ"));
-    d.telemetry("level", TelemetryType::Array(Scalar::F32, 2));
-    d.nmos(Nmos::on())
-        .roles(&[Role::Operator])
-        .secret("license", &["key"])
-        .metric("frames", MetricKind::Counter)
-        .log_event("jam", &["frames"])
-        .targets(40, 200)
-        .ui(UiBundle::Embedded, Some("default-src 'self'"))
-        .platforms(&[Platform::LinuxAmd64], "one build")
-        .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
-        .device(
-            Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
-                kind: "gpu".into(),
-                arch: Arch::param(Config::GPU_ARCH),
-            }),
+component!(
+    Full,
+    St,
+    |d: &mut Describe| {
+        base(d);
+        d.domain(TICK)
+            .rate(Rate::lit(50, 1))
+            .execution(Exec::HardRt)
+            .params_pool_max_bytes(1 << 20);
+        d.profile(
+            Profile::per_booking(Mode::Lockstep)
+                .witness()
+                .persistent()
+                .provisional(),
         )
-        .device(
-            Device::new("example.com/fpga", 1).backend(Backend::Bitstream {
-                digest: "sha256:00".into(),
-            }),
-        )
-        .extension(Extension::new("ext"))
-        .clock_guard_ms(2)
-        .reference(Out::<Video>::new("pgm"));
-});
+        .replicas(5, 3..=7)
+        .state_class(StateClass::Unbounded)
+        .state_max_bytes(4096);
+        d.input(In::<Video>::new("src"))
+            .formats(["video/v210"])
+            .caps(Caps::video(["video/v210"]).frame(1920, 1080))
+            .margin(Margin::FloorMs(4))
+            .fill(Fill::Repeat)
+            .nmos_receiver();
+        d.input(InFamily::<Audio>::new("mics", "^mic-[0-9]+$"))
+            .formats(["audio/float32"])
+            .caps_from_plan()
+            .card(Card::param(Config::CHANNELS));
+        d.output(Out::<Video>::new("pgm"))
+            .domain(TICK)
+            .format("video/v210")
+            .identity(Identity::L3)
+            .geometry(Geometry::follow(In::new("src")).provisional());
+        d.output(Out::<Audio>::new("mix"))
+            .domain(TICK)
+            .format("audio/float32")
+            .identity(Identity::L3)
+            .geometry(Geometry::audio(Expr::param(Config::CHANNELS)))
+            .fill_options(&[Fill::Silence, Fill::None], Fill::Silence);
+        d.output(Out::<Event>::new("tally"))
+            .domain(TICK)
+            .format("video/smpte291")
+            .capacity(8, 64);
+        d.output(OutFamily::<Video>::new("aux", "^aux-[0-9]$"))
+            .domain(TICK)
+            .format("video/v210")
+            .geometry(
+                Geometry::video(Expr::lit(1920), Expr::lit(1080)).colorimetry("BT2020", "PQ"),
+            );
+        d.telemetry("level", TelemetryType::Array(Scalar::F32, 2));
+        d.nmos(Nmos::on())
+            .roles(&[Role::Operator])
+            .secret("license", &["key"])
+            .metric("frames", MetricKind::Counter)
+            .log_event("jam", &["frames"])
+            .targets(40, 200)
+            .ui(UiBundle::Embedded, Some("default-src 'self'"))
+            .platforms(&[Platform::LinuxAmd64], "one build")
+            .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
+            .device(
+                Device::new("example.com/accelerator", 1).backend(Backend::Accelerator {
+                    kind: "gpu".into(),
+                    arch: Arch::param(Config::GPU_ARCH),
+                }),
+            )
+            .device(
+                Device::new("example.com/fpga", 1).backend(Backend::Bitstream {
+                    digest: "sha256:00".into(),
+                }),
+            )
+            .extension(Extension::new("ext"))
+            .clock_guard_ms(2)
+            .reference(Out::<Video>::new("pgm"));
+    },
+    |c: &Config| Ok(Plan::default().caps(
+        InFamily::<Audio>::new("mics", "^mic-[0-9]+$"),
+        Caps::audio(["audio/float32"]).channels(c.channels.into())
+    ))
+);
 
 fn schema(name: &str) -> jsonschema::Validator {
     let path = format!("{}/../../schemas/{name}", env!("CARGO_MANIFEST_DIR"));

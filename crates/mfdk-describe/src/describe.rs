@@ -34,6 +34,216 @@ pub trait Component: Function {
     /// keys. It reads no booking value and no environment, so two calls
     /// declare the same.
     fn describe(d: &mut Describe);
+
+    /// The capabilities a booking gives each input declared
+    /// `caps_from_plan`, or the refusal of a booking whose parameter
+    /// values, each within its declared type, cannot run together. A pure
+    /// function of `config`: the build calls it twice per sampled booking
+    /// and refuses two different answers.
+    fn plan(config: &Self::Config) -> Result<Plan, Refuse> {
+        let _ = config;
+        Ok(Plan::default())
+    }
+
+    /// Whether the input named `input`, a literal input or a family
+    /// member, takes the committed flow `flow`. A refusal leaves the input
+    /// `Absent` with the reason, on every replica alike, so it reads
+    /// nothing but its arguments.
+    fn accept(input: &str, flow: &FlowDef, config: &Self::Config) -> Result<(), Refuse> {
+        let _ = (input, flow, config);
+        Ok(())
+    }
+}
+
+/// A booking [`Component::plan`] refuses, or a flow [`Component::accept`]
+/// refuses, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refuse {
+    pub reason: String,
+}
+
+impl Refuse {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Refuse {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// A committed input flow's definition: the JSON object libmxl holds for
+/// the flow, with members such as `media_type`, `grain_rate` and
+/// `frame_width`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlowDef(pub Value);
+
+/// What [`Component::plan`] computes from a booking: the capabilities of
+/// each input declared `caps_from_plan`, by input name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    caps: std::collections::BTreeMap<&'static str, Caps>,
+}
+
+impl Plan {
+    /// Gives `input` the capabilities `caps`.
+    pub fn caps(mut self, input: impl InputPort, caps: Caps) -> Self {
+        self.caps.insert(input.port().0, caps);
+        self
+    }
+}
+
+/// The values the sweep gives a parameter besides its default: both ends
+/// of an integer range or kind, both booleans, every enum value and every allowed
+/// rate. A string or an id keeps its default.
+fn samples(field: &Field) -> Vec<Value> {
+    match &field.ty {
+        Type::Bool => vec![true.into(), false.into()],
+        Type::Int { kind, range } => {
+            let range = range.clone().unwrap_or_else(|| kind.bounds());
+            vec![(*range.start()).into(), (*range.end()).into()]
+        }
+        Type::Enum { values } => values.iter().map(|v| v.as_str().into()).collect(),
+        Type::Rational => field.one_of.clone().unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// The change-class sweep: plans the default booking and, for each
+/// parameter, the bookings that differ from it in that parameter alone.
+/// A booking `plan` refuses is passed over. `plan` must answer the same
+/// twice and give every booking the capabilities of exactly the inputs
+/// declared `caps_from_plan`; a `roll` parameter must leave the plan
+/// unchanged, since a roll reaches running replicas without a new
+/// negotiation. The sweep has no claim, so a family has no members in it.
+pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), DescribeError> {
+    use crate::declare::AsValue;
+    let Type::Struct { fields } = params else {
+        unreachable!("validated parameters are a struct")
+    };
+    let defaults: Map<String, Value> = fields
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                f.default.clone().expect("a validated parameter"),
+            )
+        })
+        .collect();
+    let plan = |values: &Map<String, Value>, at: &str| -> Result<Option<Plan>, DescribeError> {
+        let config = F::Config::from_value(&Value::Object(values.clone())).map_err(|e| {
+            DescribeError::new(at, format!("a sampled booking does not decode: {e}"))
+        })?;
+        let planned = F::plan(&config);
+        if F::plan(&config) != planned {
+            return Err(DescribeError::new(
+                at,
+                "plan answered one booking twice differently; it reads nothing but the booking",
+            ));
+        }
+        let Ok(planned) = planned else {
+            return Ok(None);
+        };
+        planned_caps(d, &planned)?;
+        Ok(Some(planned))
+    };
+    let base = plan(&defaults, "/parameters")?.ok_or_else(|| {
+        DescribeError::new("/parameters", "plan refuses the booking of every default")
+    })?;
+    for field in fields {
+        let at = format!("/parameters/{}", escape_pointer(&field.name));
+        for value in samples(field) {
+            let mut values = defaults.clone();
+            values.insert(field.name.clone(), value.clone());
+            let planned = plan(&values, &at).map_err(|e| {
+                DescribeError::new(e.at, format!("{}, at {} = {value}", e.reason, field.name))
+            })?;
+            if planned.is_some_and(|p| p != base) && field.change == Some(Change::Roll) {
+                return Err(DescribeError::new(
+                    format!("{at}/change"),
+                    "a roll parameter changes the planned caps; the caps need class key",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a plan unless it gives valid capabilities to exactly the inputs
+/// of `d` declared `caps_from_plan`.
+fn planned_caps(d: &Describe, plan: &Plan) -> Result<(), DescribeError> {
+    for (i, input) in d.inputs.iter().enumerate() {
+        let at = format!("/components/0/inputs/{i}/caps");
+        match (&input.caps, plan.caps.get(input.name)) {
+            (Some(None), Some(caps)) => {
+                caps.render(input.kind, &at)?;
+            }
+            (Some(None), None) => {
+                return Err(DescribeError::new(at, "plan gives this input no caps"));
+            }
+            (_, Some(_)) => {
+                return Err(DescribeError::new(
+                    at,
+                    "plan gives caps an input takes statically",
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = plan
+        .caps
+        .keys()
+        .find(|n| !d.inputs.iter().any(|i| i.name == **n))
+    {
+        return Err(DescribeError::new(
+            "/components/0/inputs",
+            format!("plan gives caps to {name:?}, which is no input"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a parameter that sizes a rate, a block, a geometry or a
+/// cardinality unless it is `breaking`: every replica allocates by it,
+/// so no running set can move it. `component` is the rendered entry.
+pub(crate) fn sizes_are_breaking(component: &Value, params: &Type) -> Result<(), DescribeError> {
+    fn names(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) if map.len() == 1 && map.contains_key("param") => {
+                out.extend(map["param"].as_str().map(str::to_owned));
+            }
+            Value::Object(map) => map.values().for_each(|v| names(v, out)),
+            Value::Array(items) => items.iter().for_each(|v| names(v, out)),
+            _ => {}
+        }
+    }
+    let mut sized = Vec::new();
+    for domain in component["domains"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+    {
+        names(&domain["rate"], &mut sized);
+        names(&domain["block"], &mut sized);
+    }
+    for output in component["outputs"].as_array().into_iter().flatten() {
+        names(&output["geometry"], &mut sized);
+    }
+    for input in component["inputs"].as_array().into_iter().flatten() {
+        names(&input["cardinality"], &mut sized);
+    }
+    let Type::Struct { fields } = params else {
+        unreachable!("validated parameters are a struct")
+    };
+    for name in sized {
+        if let Some(f) = fields.iter().find(|f| f.name == name)
+            && f.change != Some(Change::Breaking)
+        {
+            return Err(DescribeError::new(
+                format!("/parameters/{}/change", escape_pointer(&name)),
+                "a parameter that sizes a rate, block, geometry or cardinality is breaking",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A declaration the descriptor refuses.
