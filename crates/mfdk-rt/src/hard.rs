@@ -12,7 +12,7 @@ use mfdk_describe::tick::{Outcome, Tick};
 use mfdk_time::IndexMath;
 
 use crate::clock::Clock;
-use crate::lane::{Lane, Pending, Reason, Report, Stop, TickInputs, TickOutputs};
+use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs, TickOutputs};
 use crate::schedule::{Next, Profile};
 
 /// Runs `lane`'s ticks through `process`, a [`crate::host::Signal`]'s
@@ -44,6 +44,7 @@ pub fn run<P, M: IndexMath>(
                     to: newest,
                 });
                 lane.next = newest;
+                lane.unprepared = None;
                 continue;
             }
             Next::Wait { due, .. } => {
@@ -52,16 +53,22 @@ pub fn run<P, M: IndexMath>(
             }
             Next::Run { tick, .. } => tick,
         };
-        // A tick in place holds its grain open until its commit, so no
-        // more ticks run ahead of their commits than the depth allows.
-        if lane.pending.len() >= usize::from(lane.depth) {
+        // A grain in place stays open until its commit, and an audio block
+        // waits in the hold ring, so no more ticks run ahead of their
+        // commits than the lane's gate allows.
+        if lane.unprepared != Some(tick) && lane.full() {
             if let Some(wake) = lane.pending_wake(now) {
                 clock.sleep_until(wake);
             }
             continue;
         }
-        if let Err(stop) = compute(lane, &mut process, clock, tick, now) {
-            return stop;
+        match compute(lane, &mut process, clock, tick, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                let poll = now.saturating_add(POLL_NS);
+                clock.sleep_until(lane.pending_wake(now).map_or(poll, |w| w.min(poll)));
+            }
+            Err(stop) => return stop,
         }
     }
 }
@@ -75,55 +82,76 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
         };
         lane.pending.pop_front();
         // SAFETY: this thread is the only one using the outputs.
-        let fate = lane.apply(&p, &verdict, |o| Some(unsafe { o.writing() }));
-        lane.report(Report::Tick { tick: p.tick, fate });
+        let fate = lane.apply(&p, &verdict, |o| unsafe { o.writing() });
+        lane.report(Report::Tick {
+            tick: p.tick,
+            fate,
+            digest: p.digest,
+        });
     }
     for output in 0..lane.outputs.len() {
         // SAFETY: as above.
-        if unsafe { lane.outputs[output].writing() }.check_foreign() {
+        let w = unsafe { lane.outputs[output].writing() };
+        w.check_foreign();
+        if w.foreign_found() {
             let tick = lane.next;
             lane.report(Report::Foreign { output, tick });
         }
     }
 }
 
-/// Runs `process` for due tick `tick`, or withholds it when its params do
-/// not cover it, and queues it for its commit.
+/// Runs `process` for due tick `tick` and queues it for its commit. A tick
+/// whose params do not cover it at its first wake is queued withheld, and
+/// computed into scratch once they do; `Ok(false)` while it waits.
 fn compute<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
     process: &mut impl FnMut(&mut Tick<'_>, &P) -> Outcome,
     clock: &impl Clock,
     tick: u64,
     now: u64,
-) -> Result<(), Stop> {
+) -> Result<bool, Stop> {
     let (Some(times), Some(range)) = (lane.schedule.times(tick), lane.schedule.range(tick)) else {
         return Err(Stop::Timeline);
     };
-    lane.next = tick + 1;
-    lane.swap_readers();
-    lane.prepare(tick, now);
-    let place = lane.place();
+    let unprepared = lane.unprepared == Some(tick);
+    if !unprepared {
+        lane.swap_readers(now);
+        lane.prepare(tick, now);
+    }
+    let place = if unprepared {
+        Place::Scratch
+    } else {
+        lane.place()
+    };
     let Some(params) = lane.params.take(tick) else {
-        lane.pending.push_back(Pending {
-            tick,
-            times,
-            outcome: Outcome::Invalid,
-            withheld: Some(Reason::Preparation),
-            digest: 0,
-            done: now,
-        });
-        return Ok(());
+        if !unprepared {
+            lane.unprepared = Some(tick);
+            lane.pending.push_back(Pending {
+                tick,
+                times,
+                outcome: Outcome::Invalid,
+                withheld: Some(Reason::Preparation),
+                digest: 0,
+                done: now,
+            });
+        }
+        return Ok(false);
     };
     let inputs = TickInputs(&lane.inputs);
     let mut outputs = TickOutputs {
         outputs: &lane.outputs,
+        scratch: &mut lane.scratch,
         tick,
         place,
-        claim: false,
     };
     let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
     let outcome = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)))
         .map_err(|_| Stop::Fault { tick })?;
+    lane.next = tick + 1;
+    if unprepared {
+        lane.unprepared = None;
+        return Ok(true);
+    }
     let digest = lane.digest();
     lane.pending.push_back(Pending {
         tick,
@@ -133,5 +161,5 @@ fn compute<P, M: IndexMath>(
         digest,
         done: clock.now(),
     });
-    Ok(())
+    Ok(true)
 }

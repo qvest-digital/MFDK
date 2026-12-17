@@ -2,21 +2,29 @@
 //! its inputs and outputs, the views a tick reads and writes, and the
 //! commit or withhold of every tick.
 //!
-//! A tick runs once it is due and its params cover it. The heads of its
-//! inputs are polled at that instant: an input whose head has not reached
-//! the tick's index has failed for the tick, whatever arrives later. Each
-//! input is read when `process` first asks for it, and every input it did
-//! not ask for is read after it, so every input gates the tick. A failed
-//! read hands `process` the input's declared fill.
+//! Every tick is computed, in index order. The heads of a tick's inputs
+//! are polled when its thread wakes for it, at or after its due time: an
+//! input whose head has not reached the tick's index then has failed for
+//! the tick, whatever arrives later. Each input is read when `process`
+//! first asks for it, and every input it did not ask for is read after it,
+//! so every input gates the tick; the slices of a discrete grain are
+//! judged at that read. A failed read hands `process` the input's
+//! declared fill.
 //!
 //! The computed tick waits in the pending queue for its commit: a
 //! singleton's at its earliest commit, a replica's once its fence decides.
 //! A tick the runtime withholds is committed as such at its last instant:
-//! a replica's outputs INVALID or as zeros, a singleton's filled.
+//! a replica's outputs INVALID or as zeros, a singleton's filled. Such a
+//! tick is still computed, into scratch slots: a late one, and one whose
+//! params did not cover it by its due time, once they do.
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
@@ -30,7 +38,7 @@ use mfdk_time::{IndexMath, Rate};
 use crate::params::Taker;
 use crate::ring::{Consumer, Producer, ring};
 use crate::schedule::{Profile, Schedule, Times};
-use crate::token::{Holder, Token};
+use crate::token::Token;
 
 /// How often a tick waiting for its fence or its params polls them.
 pub const POLL_NS: u64 = 500_000;
@@ -51,6 +59,8 @@ pub enum Reason {
     Preparation,
     /// The fence did not pass the tick, or another writer was found.
     Fence,
+    /// `process` panicked.
+    Fault,
 }
 
 /// What became of a tick.
@@ -73,27 +83,20 @@ pub enum Report {
     Tick {
         tick: u64,
         fate: Fate,
+        /// The digest of the inputs whose read failed; 0 when none did or
+        /// the tick was not computed by then.
+        digest: u64,
     },
     /// A singleton beyond its catch-up budget resumed at tick `to`; the
-    /// ticks from `from` were neither computed nor written.
-    Gap {
-        from: u64,
-        to: u64,
-    },
+    /// ticks from `from` were not computed, nor written unless already
+    /// queued withheld.
+    Gap { from: u64, to: u64 },
     /// Another writer moved output `output`'s head; the output stopped.
-    Foreign {
-        output: usize,
-        tick: u64,
-    },
+    Foreign { output: usize, tick: u64 },
     /// A write of output `output` failed.
-    WriteFailed {
-        output: usize,
-        tick: u64,
-    },
+    WriteFailed { output: usize, tick: u64 },
     /// Input `input` reads a flow the opener opened again.
-    Reopen {
-        input: usize,
-    },
+    Reopen { input: usize },
 }
 
 /// Why a lane stopped.
@@ -143,6 +146,8 @@ pub struct InputSpec {
     pub rate: Rate,
     /// The content offset, in input indices.
     pub offset: u64,
+    /// What a failed read hands `process`. A repeat before the input's
+    /// first good grain is an empty grain.
     pub fill: Fill,
     /// The channels of an audio input's fill.
     pub channels: usize,
@@ -169,6 +174,11 @@ pub enum Error {
     /// A fill that needs the port's geometry, which this runtime does not
     /// render yet: black and constant.
     Fill { port: String, fill: Fill },
+    /// A replicated profile without a fence, which could commit nothing.
+    NoFence,
+    /// An audio output on the pull host, whose commit there would wait for
+    /// the tick's fence; the hard-rt host runs it.
+    PullAudio { port: String },
 }
 
 #[derive(Clone, Copy)]
@@ -201,15 +211,16 @@ impl Samples for Silence {
 /// An input of a running lane.
 pub(crate) struct Input<'d, 'l> {
     pub(crate) spec: InputSpec,
-    pub(crate) reader: Option<Reader<'d, 'l>>,
+    reader: Option<Reader<'d, 'l>>,
     /// The inode of the reader's flow data file, which the opener compares.
-    pub(crate) inode: u64,
+    inode: u64,
     range: Range<u64>,
     arrived: bool,
     got: Cell<Got>,
     /// The view of an audio read, valid for the tick.
     samples: UnsafeCell<Option<SampleView<'static>>>,
-    /// The last good grain of a discrete input with a repeat fill.
+    /// The last good grain of a discrete input with a repeat fill, in a
+    /// slot of the flow's grain size; empty while no flow was opened.
     held: UnsafeCell<Vec<u8>>,
     held_len: Cell<usize>,
     held_index: Cell<Option<u64>>,
@@ -218,7 +229,11 @@ pub(crate) struct Input<'d, 'l> {
     /// An envelope of no events, an event input's empty fill.
     empty: [u8; ENVELOPE_HEADER_BYTES as usize],
     /// The head last seen to move, and when.
-    pub(crate) watch: (u64, u64),
+    watch: (u64, u64),
+    /// A request to the opener is unanswered.
+    asked: bool,
+    /// No request goes to the opener before this instant.
+    next_ask: u64,
 }
 
 // SAFETY: the cells are touched only by the thread that runs the lane's
@@ -226,10 +241,16 @@ pub(crate) struct Input<'d, 'l> {
 unsafe impl Send for Input<'_, '_> {}
 
 impl<'d, 'l> Input<'d, 'l> {
-    fn new(spec: InputSpec, reader: Option<Reader<'d, 'l>>, slot: usize, block: usize) -> Self {
+    fn new(spec: InputSpec, reader: Option<Reader<'d, 'l>>, block: usize) -> Self {
         let channels = spec.channels;
         let mut empty = [0; ENVELOPE_HEADER_BYTES as usize];
         EnvelopeWriter::start(&mut empty, 0, 0);
+        let held = reader.as_ref().map_or_else(Vec::new, |r| slot(&spec, r));
+        let zeros = if spec.fill == Fill::Silence {
+            vec![0; block.saturating_mul(SAMPLE_BYTES)]
+        } else {
+            Vec::new()
+        };
         Input {
             spec,
             reader,
@@ -238,17 +259,19 @@ impl<'d, 'l> Input<'d, 'l> {
             arrived: false,
             got: Cell::new(Got::Unread),
             samples: UnsafeCell::new(None),
-            held: UnsafeCell::new(vec![0; slot]),
+            held: UnsafeCell::new(held),
             held_len: Cell::new(0),
             held_index: Cell::new(None),
             last_good: Cell::new(None),
             silence: Silence {
-                zeros: vec![0; block * 4],
+                zeros,
                 channels,
                 bytes: Cell::new(0),
             },
             empty,
             watch: (u64::MAX, 0),
+            asked: false,
+            next_ask: 0,
         }
     }
 
@@ -382,6 +405,16 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 }
 
+/// The held slot a repeat fill of `spec` needs over `reader`'s flow: one
+/// grain's payload, or nothing for any other fill.
+pub(crate) fn slot(spec: &InputSpec, reader: &Reader<'_, '_>) -> Vec<u8> {
+    if spec.fill == Fill::Repeat && spec.format.discrete() {
+        vec![0; reader.slot() as usize]
+    } else {
+        Vec::new()
+    }
+}
+
 /// An audio block rendered off the flow's ring, copied in at commit.
 pub(crate) struct Block {
     bytes: Vec<u8>,
@@ -426,7 +459,12 @@ pub(crate) struct Writing<'d, 'l> {
     own: Reader<'d, 'l>,
     /// The head after this writer's last commit.
     seen: u64,
-    pub(crate) foreign: bool,
+    /// Another writer moved the head: this one writes no more.
+    foreign: bool,
+    /// The control side was told of the other writer.
+    reported: bool,
+    /// Where a write that cannot reach the flow lands, and where a repeat
+    /// fill copies the last good grain out first.
     scratch: Vec<u8>,
     scratch_block: Block,
     last_valid: Option<u64>,
@@ -438,8 +476,12 @@ pub(crate) struct Writing<'d, 'l> {
 pub(crate) struct Output<'d, 'l> {
     pub(crate) name: String,
     pub(crate) fill: Fill,
-    events: Events,
+    pub(crate) events: Events,
+    pub(crate) audio: bool,
     pub(crate) token: Token,
+    /// The last tick the pull host's clock thread failed to write, or
+    /// `u64::MAX`; the step reports it.
+    pub(crate) failed: AtomicU64,
     cell: UnsafeCell<Writing<'d, 'l>>,
 }
 
@@ -465,60 +507,54 @@ impl<'d, 'l> Output<'d, 'l> {
 }
 
 impl Writing<'_, '_> {
-    /// Checks the head for another writer's commit; true when found now.
-    pub(crate) fn check_foreign(&mut self) -> bool {
-        if self.foreign {
-            return false;
-        }
-        match self.own.head() {
-            Ok(head) if head != self.seen => {
-                self.foreign = true;
-                true
-            }
-            _ => false,
+    /// Checks the head for another writer's commit, before every write and
+    /// at every wake of the hard-rt host.
+    pub(crate) fn check_foreign(&mut self) {
+        if !self.foreign && self.own.head().is_ok_and(|head| head != self.seen) {
+            self.foreign = true;
         }
     }
 
-    /// The grain `process` writes for tick `k`: in place, staged or scratch.
-    fn grain(&mut self, k: u64, place: Place, events: Events) -> &mut [u8] {
+    /// True once, when another writer was found.
+    pub(crate) fn foreign_found(&mut self) -> bool {
+        let found = self.foreign && !self.reported;
+        self.reported = self.foreign;
+        found
+    }
+
+    /// The grain `process` writes for tick `k`: staged or in place, or
+    /// scratch when the flow cannot take it.
+    fn grain(&mut self, k: u64, staged: bool) -> &mut [u8] {
         self.opened = Some(k);
         let Writer::Grains(w) = &mut self.writer else {
             return &mut [];
         };
-        let bytes = match place {
-            Place::Flow if !self.foreign => {
-                if w.held() == Some(k) || w.begin(k).is_ok() {
-                    w.payload()
-                } else {
-                    None
-                }
-            }
-            Place::Staged if !self.foreign => Some(w.stage(k)),
-            _ => None,
+        let bytes = if self.foreign {
+            None
+        } else if staged {
+            Some(w.stage(k))
+        } else if w.held() == Some(k) || w.begin(k).is_ok() {
+            w.payload()
+        } else {
+            None
         };
-        let bytes = match bytes {
+        match bytes {
             Some(bytes) => bytes,
             None => {
                 self.scratch.fill(0);
                 &mut self.scratch[..]
             }
-        };
-        if let Some((capacity, max)) = events {
-            EnvelopeWriter::start(bytes, capacity, max);
         }
-        bytes
     }
 
-    fn block(&mut self, k: u64, place: Place) -> &mut Block {
+    /// The hold-ring block `process` writes for tick `k`.
+    fn block(&mut self, k: u64) -> &mut Block {
         self.opened = Some(k);
-        let ring = match &self.writer {
-            Writer::Samples(_, blocks) if !self.foreign && place != Place::Scratch => {
-                Some((k % blocks.len() as u64) as usize)
+        let block = match &mut self.writer {
+            Writer::Samples(_, blocks) if !self.foreign => {
+                let n = blocks.len() as u64;
+                &mut blocks[(k % n) as usize]
             }
-            _ => None,
-        };
-        let block = match (ring, &mut self.writer) {
-            (Some(i), Writer::Samples(_, blocks)) => &mut blocks[i],
             _ => &mut self.scratch_block,
         };
         block.bytes.fill(0);
@@ -533,6 +569,7 @@ impl Writing<'_, '_> {
         range: Range<u64>,
         valid: bool,
     ) -> Result<(), WriteError> {
+        self.check_foreign();
         if self.foreign {
             return Ok(());
         }
@@ -557,6 +594,7 @@ impl Writing<'_, '_> {
         range: Range<u64>,
         fill: Option<(Fill, Events)>,
     ) -> Result<(), WriteError> {
+        self.check_foreign();
         if self.foreign {
             return Ok(());
         }
@@ -669,65 +707,77 @@ impl Inputs for TickInputs<'_, '_, '_> {
     }
 }
 
+/// An output's slots for the ticks the runtime already withholds, which
+/// the computing thread owns.
+pub(crate) struct Scratch {
+    grain: Vec<u8>,
+    block: Block,
+}
+
 /// The slots of one tick's outputs.
 pub(crate) struct TickOutputs<'a, 'd, 'l> {
     pub(crate) outputs: &'a [Output<'d, 'l>],
+    pub(crate) scratch: &'a mut [Scratch],
     pub(crate) tick: u64,
     pub(crate) place: Place,
-    /// The pull host's step claims each output's token for the tick.
-    pub(crate) claim: bool,
 }
 
 impl<'d, 'l> TickOutputs<'_, 'd, 'l> {
-    fn open(&mut self, port: &str) -> Option<(&mut Writing<'d, 'l>, Place, Events)> {
-        let output = self.outputs.iter().find(|o| o.name == port)?;
-        let mut place = self.place;
-        if self.claim {
-            // SAFETY: a held token is the claim on the writer state; a
-            // claim that fails leaves it to the clock thread, and this
-            // thread uses only the scratch slot, which nothing else
-            // touches while the step runs.
-            let held = output.token.claim(self.tick, Holder::Step);
-            if !held && !Self::holds(output, self.tick) {
-                place = Place::Scratch;
-            }
-        }
-        // SAFETY: the hard-rt host's one thread, or the token's holder.
-        let writing = unsafe { output.writing() };
-        Some((writing, place, output.events))
+    fn find(&self, port: &str) -> Option<usize> {
+        self.outputs.iter().position(|o| o.name == port)
     }
 
-    /// The step already holds the output's token for `tick`.
-    fn holds(output: &Output<'_, '_>, tick: u64) -> bool {
-        output.token.turn() == tick && !output.token.claim(tick, Holder::Clock) && {
-            // The claim above failed: someone holds the tick. The step
-            // opened it earlier in this tick only if `opened` says so.
-            // SAFETY: read only; the step is the one writer of `opened`.
-            unsafe { output.writing() }.opened == Some(tick)
+    /// Output `i`'s writer state.
+    fn writing(&mut self, i: usize) -> &mut Writing<'d, 'l> {
+        // SAFETY: the hard-rt host's one thread, or the pull host's step,
+        // which holds every output's token for a tick it does not compute
+        // into scratch.
+        unsafe { self.outputs[i].writing() }
+    }
+
+    /// Output `port`'s grain for the tick, with an envelope started in it
+    /// for an event output.
+    fn slot(&mut self, port: &str) -> Option<(&mut [u8], Events)> {
+        let i = self.find(port)?;
+        let events = self.outputs[i].events;
+        let (tick, place) = (self.tick, self.place);
+        let bytes = if place == Place::Scratch {
+            let grain = &mut self.scratch[i].grain[..];
+            grain.fill(0);
+            grain
+        } else {
+            self.writing(i).grain(tick, place == Place::Staged)
+        };
+        if let Some((capacity, max)) = events {
+            EnvelopeWriter::start(bytes, capacity, max);
         }
+        Some((bytes, events))
     }
 }
 
 impl Outputs for TickOutputs<'_, '_, '_> {
     fn grain(&mut self, port: &str) -> &mut [u8] {
-        let tick = self.tick;
-        match self.open(port) {
-            Some((w, place, events)) => w.grain(tick, place, events),
+        match self.slot(port) {
+            Some((bytes, _)) => bytes,
             None => &mut [],
         }
     }
 
     fn samples(&mut self, port: &str) -> &mut dyn SamplesMut {
+        let i = self.find(port).expect("an audio output of the domain");
         let tick = self.tick;
-        let (w, place, _) = self.open(port).expect("an audio output of the domain");
-        w.block(tick, place)
+        if self.place == Place::Scratch {
+            let block = &mut self.scratch[i].block;
+            block.bytes.fill(0);
+            block
+        } else {
+            self.writing(i).block(tick)
+        }
     }
 
     fn events(&mut self, port: &str) -> EnvelopeWriter<'_> {
-        let tick = self.tick;
-        let (w, place, events) = self.open(port).expect("an event output of the domain");
+        let (bytes, events) = self.slot(port).expect("an event output of the domain");
         let (capacity, max) = events.unwrap_or((0, 0));
-        let bytes = w.grain(tick, place, None);
         EnvelopeWriter::start(bytes, capacity, max)
     }
 }
@@ -751,11 +801,30 @@ pub(crate) enum Verdict {
     Withhold(Reason),
 }
 
-/// The links to the opener thread.
+/// The opener's answer to a request for an input.
+pub(crate) enum Answer<'d, 'l> {
+    /// Nothing to do: the flow is absent, or it is the one the input reads.
+    Unchanged,
+    /// The flow was created again: the input's reader goes back first.
+    Detach,
+    /// A reader of the flow, the inode of its data file, and the held slot
+    /// a repeat fill needs over it.
+    Opened(Reader<'d, 'l>, u64, Vec<u8>),
+}
+
+/// What the tick thread hands the opener to release or free.
+pub(crate) enum Spent<'d, 'l> {
+    Reader(Reader<'d, 'l>),
+    Slot(Vec<u8>),
+}
+
+/// The links to the opener thread: an input, the inode of the flow it
+/// reads and whether it holds a reader; the answer for an input; what the
+/// tick thread hands back.
 pub(crate) struct Links<'d, 'l> {
     pub(crate) requests: Producer<(usize, u64, bool)>,
-    pub(crate) opened: Consumer<(usize, Option<Reader<'d, 'l>>, u64)>,
-    pub(crate) returns: Producer<Reader<'d, 'l>>,
+    pub(crate) answers: Consumer<(usize, Answer<'d, 'l>)>,
+    pub(crate) spent: Producer<Spent<'d, 'l>>,
 }
 
 /// One clock domain: its schedule, params, inputs and outputs, and the
@@ -765,26 +834,50 @@ pub struct Lane<'d, 'l, P, M> {
     pub(crate) depth: u8,
     pub(crate) params: Taker<P>,
     pub(crate) inputs: Vec<Input<'d, 'l>>,
-    pub(crate) outputs: Vec<Output<'d, 'l>>,
+    pub(crate) outputs: Arc<[Output<'d, 'l>]>,
+    /// Per output, the slots of the ticks the runtime already withholds.
+    pub(crate) scratch: Vec<Scratch>,
     /// The next tick to compute.
     pub(crate) next: u64,
     pub(crate) pending: VecDeque<Pending>,
+    /// The most ticks pending: the depth while an output holds grains,
+    /// the hold ring's blocks when every output is audio.
+    gate: usize,
+    /// The next tick, queued withheld because its params did not cover it
+    /// at its due time, and computed once they do.
+    pub(crate) unprepared: Option<u64>,
     pub(crate) fence: Option<Box<dyn Fence + Send>>,
-    pub(crate) reports: Producer<Report>,
+    reports: Producer<Report>,
+    dropped: Arc<AtomicU64>,
+    links: Links<'d, 'l>,
+    stall_ns: u64,
+}
+
+/// The control side's end of a lane's reports.
+pub struct Reports {
+    ring: Consumer<Report>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Reports {
+    pub fn pop(&mut self) -> Option<Report> {
+        self.ring.pop()
+    }
+
     /// Reports dropped because the ring was full.
-    pub dropped: u64,
-    pub(crate) links: Links<'d, 'l>,
-    pub(crate) stall_ns: u64,
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
 }
 
 /// The lane's end of the opener thread.
 pub struct OpenerEnd<'d, 'l> {
     pub(crate) domain: &'d Domain<'l>,
-    pub(crate) flows: Vec<(String, Format)>,
+    pub(crate) inputs: Vec<InputSpec>,
     pub(crate) rate: Rate,
     pub(crate) requests: Consumer<(usize, u64, bool)>,
-    pub(crate) opened: Producer<(usize, Option<Reader<'d, 'l>>, u64)>,
-    pub(crate) returns: Consumer<Reader<'d, 'l>>,
+    pub(crate) answers: Producer<(usize, Answer<'d, 'l>)>,
+    pub(crate) spent: Consumer<Spent<'d, 'l>>,
 }
 
 impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
@@ -801,14 +894,19 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         inputs: Vec<InputSpec>,
         outputs: Vec<OutputSpec>,
         fence: Option<Box<dyn Fence + Send>>,
-    ) -> Result<(Self, Consumer<Report>, OpenerEnd<'d, 'l>), Error> {
+    ) -> Result<(Self, Reports, OpenerEnd<'d, 'l>), Error> {
+        if schedule.profile() == Profile::Replicated && fence.is_none() {
+            return Err(Error::NoFence);
+        }
         let rate = schedule.rate();
         let tick_ns = schedule.tick_ns();
         // Ticks from due to last instant, and one being computed.
         let span = schedule
             .times(first)
-            .map_or(0, |t| (t.withhold - t.due) / tick_ns.max(1));
-        let capacity = span as usize + 2;
+            .map_or(0, |t| t.withhold.saturating_sub(t.due) / tick_ns.max(1));
+        let capacity = usize::try_from(span)
+            .unwrap_or(usize::MAX)
+            .saturating_add(2);
         for (port, fill) in inputs
             .iter()
             .map(|i| (&i.name, i.fill))
@@ -835,55 +933,70 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                     .range_of(rate, 0..tick, spec.rate)
                     .end
                     .saturating_add(1) as usize;
-                let slot = reader.as_ref().map_or(0, |r| r.slot() as usize);
-                let mut input = Input::new(spec, reader, slot.max(DATA_SLOT), block);
+                let mut input = Input::new(spec, reader, block);
                 input.inode = inode;
                 input
             })
             .collect::<Vec<_>>();
+        let audio = outputs
+            .iter()
+            .all(|o| matches!(o.def.essence, Essence::Audio { .. }));
         let mut lane_outputs = Vec::with_capacity(outputs.len());
+        let mut scratch = Vec::with_capacity(outputs.len());
         for spec in outputs {
-            lane_outputs.push(output(domain, spec, depth, capacity, tick, first)?);
+            let (output, slots) = output(domain, spec, depth, capacity, tick, first)?;
+            lane_outputs.push(output);
+            scratch.push(slots);
         }
-        let (reports, reports_rx) = ring(REPORTS);
-        let (requests, requests_rx) = ring(lanes_inputs.len().max(1));
-        let (opened_tx, opened) = ring(lanes_inputs.len().max(1));
-        let (returns, returns_rx) = ring(lanes_inputs.len().max(1));
+        let (reports, ring_rx) = ring(REPORTS);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let n = lanes_inputs.len().max(1);
+        let (requests, requests_rx) = ring(n);
+        let (answers_tx, answers) = ring(n);
+        // An input hands back a reader and a held slot at most.
+        let (spent, spent_rx) = ring(2 * n);
         let opener = OpenerEnd {
             domain,
-            flows: lanes_inputs
-                .iter()
-                .map(|i| (i.spec.flow.clone(), i.spec.format))
-                .collect(),
+            inputs: lanes_inputs.iter().map(|i| i.spec.clone()).collect(),
             rate,
             requests: requests_rx,
-            opened: opened_tx,
-            returns: returns_rx,
+            answers: answers_tx,
+            spent: spent_rx,
         };
         let lane = Lane {
-            stall_ns: (50 * tick_ns).max(2_000_000_000),
+            stall_ns: tick_ns.saturating_mul(50).max(2_000_000_000),
             schedule,
             depth,
             params,
             inputs: lanes_inputs,
-            outputs: lane_outputs,
+            outputs: lane_outputs.into(),
+            scratch,
             next: first,
             pending: VecDeque::with_capacity(capacity),
+            gate: if audio { capacity } else { usize::from(depth) },
+            unprepared: None,
             fence,
             reports,
-            dropped: 0,
+            dropped: dropped.clone(),
             links: Links {
                 requests,
-                opened,
-                returns,
+                answers,
+                spent,
             },
         };
-        Ok((lane, reports_rx, opener))
+        Ok((
+            lane,
+            Reports {
+                ring: ring_rx,
+                dropped,
+            },
+            opener,
+        ))
     }
 
     pub(crate) fn report(&mut self, report: Report) {
         if self.reports.push(report).is_err() {
-            self.dropped += 1;
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -896,38 +1009,67 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
-    /// Between two ticks, hands the opener the reader of an input whose
-    /// flow was created again, which libmxl must release before it opens
-    /// the new flow, and takes the readers the opener opened.
-    pub(crate) fn swap_readers(&mut self) {
-        while let Some((i, reader, inode)) = self.links.opened.pop() {
+    /// No more ticks are computed until the oldest pending one commits.
+    pub(crate) fn full(&self) -> bool {
+        self.pending.len() >= self.gate
+    }
+
+    /// Between two ticks, takes the opener's answers: hands back the
+    /// reader of an input whose flow was created again, which libmxl must
+    /// release before it opens the new flow, and swaps in the readers the
+    /// opener opened. Nothing is released on this thread: what it replaces
+    /// goes back to the opener.
+    pub(crate) fn swap_readers(&mut self, now: u64) {
+        while let Some((i, answer)) = self.links.answers.pop() {
             let input = &mut self.inputs[i];
-            input.clear();
-            input.watch = (u64::MAX, 0);
-            match reader {
-                Some(reader) => {
+            input.asked = false;
+            input.next_ask = now.saturating_add(self.stall_ns);
+            let (spent, reopened) = match answer {
+                Answer::Unchanged => ([None, None], false),
+                Answer::Detach => {
+                    input.clear();
+                    input.inode = 0;
+                    // Asked again at once: the opener takes that request,
+                    // then releases the reader before it opens the flow.
+                    input.next_ask = now;
+                    ([input.reader.take().map(Spent::Reader), None], false)
+                }
+                Answer::Opened(reader, _, slot) if input.reader.is_some() => (
+                    [Some(Spent::Reader(reader)), Some(Spent::Slot(slot))],
+                    false,
+                ),
+                Answer::Opened(reader, inode, slot) => {
+                    input.clear();
                     input.reader = Some(reader);
                     input.inode = inode;
-                    if self.reports.push(Report::Reopen { input: i }).is_err() {
-                        self.dropped += 1;
-                    }
+                    input.watch = (u64::MAX, now);
+                    let held = input.held.get_mut();
+                    let spent = if slot.len() > held.len() {
+                        input.held_len.set(0);
+                        input.held_index.set(None);
+                        std::mem::replace(held, slot)
+                    } else {
+                        slot
+                    };
+                    ([Some(Spent::Slot(spent)), None], true)
                 }
-                None => {
-                    input.inode = 0;
-                    if let Some(old) = input.reader.take() {
-                        // The opener releases it: never on this thread.
-                        if let Err(old) = self.links.returns.push(old) {
-                            std::mem::forget(old);
-                        }
-                    }
+            };
+            for spent in spent.into_iter().flatten() {
+                if let Err(spent) = self.links.spent.push(spent) {
+                    // Leaked, never freed on this thread.
+                    std::mem::forget(spent);
                 }
+            }
+            if reopened {
+                self.report(Report::Reopen { input: i });
             }
         }
     }
 
-    /// Polls each input's head at tick `k`'s due time, and each output's
-    /// head for another writer. A head that has not moved for the stall
-    /// time, or an input without a reader, is sent to the opener.
+    /// Polls each input's head at the wake for tick `k`. An input without
+    /// a reader, or whose head has not moved for the stall time, is sent to
+    /// the opener, one request at a time. After a detach the next request
+    /// follows at once; after any other answer, a stall time later.
     pub(crate) fn prepare(&mut self, k: u64, now: u64) {
         let math = self.schedule.math();
         let rate = self.schedule.rate();
@@ -950,27 +1092,32 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             } else {
                 input.range.end
             };
+            let samples = (input.range.end - input.range.start) as usize;
             input.silence.bytes.set(
-                ((input.range.end - input.range.start) as usize * 4).min(input.silence.zeros.len()),
+                samples
+                    .saturating_mul(SAMPLE_BYTES)
+                    .min(input.silence.zeros.len()),
             );
             let head = input.reader.as_ref().map(|r| r.head());
             input.arrived = matches!(head, Some(Ok(h)) if h != u64::MAX && h >= need);
             let stalled = match head {
-                None => true,
-                Some(Err(Failure::FlowInvalid)) => true,
+                None | Some(Err(Failure::FlowInvalid)) => true,
                 Some(Ok(h)) if h != input.watch.0 => {
                     input.watch = (h, now);
                     false
                 }
                 _ => now.saturating_sub(input.watch.1) >= self.stall_ns,
             };
-            if stalled && input.watch.1 != now {
-                // Asked again only after another stall time.
-                input.watch.1 = now;
-                let _ = self
+            if stalled
+                && !input.asked
+                && now >= input.next_ask
+                && self
                     .links
                     .requests
-                    .push((i, input.inode, input.reader.is_some()));
+                    .push((i, input.inode, input.reader.is_some()))
+                    .is_ok()
+            {
+                input.asked = true;
             }
         }
     }
@@ -1009,16 +1156,16 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         &mut self,
         p: &Pending,
         verdict: &Verdict,
-        mut writing: impl for<'a> FnMut(&'a Output<'d, 'l>) -> Option<&'a mut Writing<'d, 'l>>,
+        mut writing: impl for<'a> FnMut(&'a Output<'d, 'l>) -> &'a mut Writing<'d, 'l>,
     ) -> Fate {
         let range = self
             .schedule
             .range(p.tick)
             .expect("a computed tick has a range");
         let singleton = self.schedule.profile() == Profile::Singleton;
-        let mut failed = None;
-        for (i, output) in self.outputs.iter().enumerate() {
-            let Some(w) = writing(output) else { continue };
+        let outputs = Arc::clone(&self.outputs);
+        for (i, output) in outputs.iter().enumerate() {
+            let w = writing(output);
             let result = match verdict {
                 Verdict::Commit(fate) => w.commit(p.tick, range.clone(), *fate != Fate::Invalid),
                 Verdict::Withhold(_) => {
@@ -1027,14 +1174,17 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 }
             };
             if result.is_err() {
-                failed = Some(i);
+                self.report(Report::WriteFailed {
+                    output: i,
+                    tick: p.tick,
+                });
             }
-        }
-        if let Some(output) = failed {
-            self.report(Report::WriteFailed {
-                output,
-                tick: p.tick,
-            });
+            if w.foreign_found() {
+                self.report(Report::Foreign {
+                    output: i,
+                    tick: p.tick,
+                });
+            }
         }
         match verdict {
             Verdict::Commit(fate) => *fate,
@@ -1045,14 +1195,18 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
 
     /// The next instant a pending tick needs this thread, if any.
     pub(crate) fn pending_wake(&self, now: u64) -> Option<u64> {
-        let p = self.pending.front()?;
-        Some(if p.withheld.is_some() {
+        self.pending.front().map(|p| self.wake(p, now))
+    }
+
+    /// The next instant pending tick `p` needs its thread.
+    pub(crate) fn wake(&self, p: &Pending, now: u64) -> u64 {
+        if p.withheld.is_some() {
             p.times.withhold
         } else if now < p.times.earliest {
             p.times.earliest
         } else {
             now.saturating_add(POLL_NS).min(p.times.withhold)
-        })
+        }
     }
 }
 
@@ -1103,6 +1257,7 @@ pub(crate) fn verdict(
                 })
             };
             match decision {
+                Some(true) if suspect => Some(withhold()),
                 Some(true) if p.outcome == Outcome::Invalid => Some(Verdict::Commit(Fate::Invalid)),
                 Some(true) => Some(Verdict::Commit(Fate::Committed)),
                 Some(false) => Some(withhold()),
@@ -1113,16 +1268,32 @@ pub(crate) fn verdict(
     }
 }
 
-/// The payload bytes of a data grain slot, libmxl's for data flows.
-const DATA_SLOT: usize = 4096;
+/// The bytes of an audio sample, 32-bit float.
+const SAMPLE_BYTES: usize = 4;
 
-/// The inode of flow `id`'s directory on `domain`, 0 when there is none:
-/// a flow deleted and created again has another.
+/// The inode of flow `id`'s data file on `domain`, 0 when there is none:
+/// a flow deleted and created again has another. Each name is taken from
+/// a directory listing, never looked up, so an absent flow costs no lookup
+/// a mount may hold until the name appears.
 pub(crate) fn data_inode(domain: &Domain<'_>, id: &str) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(domain.flow_path(id)).map_or(0, |m| m.ino())
+    use std::os::unix::fs::DirEntryExt;
+    let listed = |dir: &Path, name: &OsStr| {
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .find(|entry| entry.file_name() == name)
+    };
+    let flow = domain.flow_path(id);
+    let (Some(dir), Some(name)) = (flow.parent(), flow.file_name()) else {
+        return 0;
+    };
+    listed(dir, name)
+        .and_then(|_| listed(&flow, OsStr::new("data")))
+        .map_or(0, |data| data.ino())
 }
 
+/// The output `spec` describes, with its member flow created, and its
+/// scratch slots.
 fn output<'d, 'l>(
     domain: &'d Domain<'l>,
     spec: OutputSpec,
@@ -1130,29 +1301,32 @@ fn output<'d, 'l>(
     capacity: usize,
     tick: u64,
     first: u64,
-) -> Result<Output<'d, 'l>, Error> {
+) -> Result<(Output<'d, 'l>, Scratch), Error> {
     let format = match spec.def.essence {
         Essence::Video { .. } => Format::Video,
         Essence::Audio { .. } => Format::Audio,
         Essence::Data { .. } => Format::Data,
     };
+    let block = |channels: usize| Block {
+        bytes: vec![
+            0;
+            channels
+                .saturating_mul(tick as usize)
+                .saturating_mul(SAMPLE_BYTES)
+        ],
+        channels,
+    };
     let writer = match spec.def.essence {
         Essence::Audio { channels } => {
             let w = domain.sample_writer(&spec.def).map_err(Error::Output)?;
-            let channels = channels as usize;
-            let bytes = channels * tick as usize * 4;
-            let blocks = (0..capacity)
-                .map(|_| Block {
-                    bytes: vec![0; bytes],
-                    channels,
-                })
-                .collect();
+            let blocks = (0..capacity).map(|_| block(channels as usize)).collect();
             Writer::Samples(Box::new(w), blocks)
         }
         _ => {
             let mut w = domain.grain_writer(&spec.def).map_err(Error::Output)?;
             if depth > 1 {
-                w.stage_depth(capacity);
+                // One tick in flight: at most `depth` ticks are pending.
+                w.stage_depth(usize::from(depth));
             }
             Writer::Grains(Box::new(w))
         }
@@ -1166,29 +1340,34 @@ fn output<'d, 'l>(
             })
         })?;
     let seen = own.head().unwrap_or(u64::MAX);
-    let (scratch, channels) = match &writer {
-        Writer::Grains(w) => (vec![0; w.size() as usize], 1),
-        Writer::Samples(_, blocks) => (Vec::new(), blocks[0].channels),
+    let (grain, channels) = match &writer {
+        Writer::Grains(w) => (w.size() as usize, 0),
+        Writer::Samples(_, blocks) => (0, blocks[0].channels),
     };
-    Ok(Output {
+    let output = Output {
         name: spec.name,
         fill: spec.fill,
         events: spec.events,
+        audio: format == Format::Audio,
         token: Token::new(first),
+        failed: AtomicU64::new(u64::MAX),
         cell: UnsafeCell::new(Writing {
             writer,
             own,
             seen,
             foreign: false,
-            scratch,
-            scratch_block: Block {
-                bytes: vec![0; channels * tick as usize * 4],
-                channels,
-            },
+            reported: false,
+            scratch: vec![0; grain],
+            scratch_block: block(channels),
             last_valid: None,
             opened: None,
         }),
-    })
+    };
+    let scratch = Scratch {
+        grain: vec![0; grain],
+        block: block(channels),
+    };
+    Ok((output, scratch))
 }
 
 #[cfg(test)]
@@ -1301,6 +1480,17 @@ mod tests {
         assert_eq!(
             verdict(Profile::Replicated, 0, None, &p, T.earliest),
             Some(Verdict::Withhold(Reason::Fence))
+        );
+    }
+
+    // A suspect tick fails only this replica, so it never commits through,
+    // whatever the fence answers.
+    #[test]
+    fn a_suspect_tick_never_commits_through() {
+        let p = pending(Outcome::Suspect("device"), T.bound, 0);
+        assert_eq!(
+            replicated(Some(true), &p, T.earliest),
+            Some(Verdict::Withhold(Reason::Suspect))
         );
     }
 }
