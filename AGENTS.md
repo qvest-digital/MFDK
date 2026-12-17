@@ -42,7 +42,8 @@ The main checkout is for reading only.
   abstraction with a single use, no configuration nobody asked for, no dead
   code, no duplicated logic, no comment that restates the code.
 - Every `unsafe` block carries a `// SAFETY:` comment saying why its
-  invariants hold.
+  invariants hold. Generated bindings are exempt: they are regenerated,
+  never edited.
 - CI runs the following on amd64 and arm64; run them before pushing:
 
   ```sh

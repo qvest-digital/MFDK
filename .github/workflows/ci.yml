@@ -51,11 +51,98 @@ jobs:
           python3 -m unittest discover -s .github/scripts
           python3 .github/scripts/crate_versions.py
 
+      - name: The BOM matches its schema
+        run: |
+          set -u
+          check="pipx run --spec check-jsonschema==0.40.0 check-jsonschema --schemafile schemas/bom.schema.json"
+          $check bom/bom.yaml
+          for f in schemas/testdata/bom-*.yaml; do
+            if $check "$f"; then
+              echo "::error file=$f::$f passed the schema"
+              exit 1
+            fi
+          done
+
+      # The domain-runtime build checks this as well, but a cached build
+      # skips the check while the BOM is unchanged.
+      - name: The BOM's tag resolves to its commit
+        run: |
+          set -eu
+          repository=$(yq -e .libmxl.repository bom/bom.yaml)
+          tag=$(yq -e .libmxl.tag bom/bom.yaml)
+          commit=$(yq -e .libmxl.commit bom/bom.yaml)
+          if ! refs=$(git ls-remote --exit-code "$repository" "refs/tags/$tag" "refs/tags/$tag^{}"); then
+            echo "::error file=bom/bom.yaml::$repository has no tag $tag"
+            exit 1
+          fi
+          # An annotated tag's commit is on the last line, refs/tags/<tag>^{}.
+          got=$(printf '%s\n' "$refs" | tail -n 1 | cut -f 1)
+          if [ "$got" != "$commit" ]; then
+            echo "::error file=bom/bom.yaml::$tag is $got, the BOM pins $commit"
+            exit 1
+          fi
+
+  # libmxl built natively on each arch, never under emulation.
+  domain-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    # A cold build compiles libmxl and every vcpkg port of its manifest.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Key test
+        run: domain-runtime/key_test.sh
+
+      # libmxl is built for the BOM's baseline; a runner CPU below it fails
+      # the load test with SIGILL.
+      - name: Runner CPU
+        run: grep -m1 -E '^(flags|Features)' /proc/cpuinfo
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Gives buildx in build.sh the cache service.
+      - uses: crazy-max/ghaction-github-runtime@v4
+
+      - name: Build
+        run: >-
+          domain-runtime/build.sh runtime target/domain-runtime
+          --cache-from type=gha,scope=domain-runtime-${{ runner.arch }}
+          --cache-to type=gha,mode=max,ignore-error=true,scope=domain-runtime-${{ runner.arch }}
+
+      - name: Key
+        run: |
+          key=$(cat target/domain-runtime/opt/mxl/share/mfdk/domain-runtime-key)
+          echo "$key"
+          echo "Domain runtime key on ${{ runner.arch }}: \`$key\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Bindings are current
+        run: |
+          domain-runtime/build.sh bindings target/bindings \
+            --cache-from type=gha,scope=bindings-${{ runner.arch }} \
+            --cache-to type=gha,mode=max,ignore-error=true,scope=bindings-${{ runner.arch }}
+          diff -u crates/mxl-sys/src/bindings.rs target/bindings/bindings.rs
+
+      # The runtime's own distribution, so libmxl finds the glibc and
+      # libstdc++ it was built against. Renovate updates an image named in
+      # `uses:`, not one in `run:`. The container mounts the workspace at
+      # /github/workspace.
+      - name: Load test
+        uses: docker://rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
+        env:
+          MFDK_DOMAIN_RUNTIME: /github/workspace/target/domain-runtime/opt/mxl
+          CARGO_TARGET_DIR: /github/workspace/target/trixie
+        with:
+          args: cargo test -p mxl-sys --locked -- --include-ignored
+
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, repository]
+    needs: [rust, repository, domain-runtime]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2

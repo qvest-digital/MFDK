@@ -1,0 +1,14 @@
+# The bill of materials: what an MFDK build pins. schemas/bom.schema.json
+# is its schema; docs/reference/domain-runtime.md describes it.
+
+# The libmxl revision the domain runtime is built from and mxl-sys binds.
+# The commit is the source digest; the tag must resolve to it.
+libmxl:
+  repository: https://github.com/dmf-mxl/mxl
+  tag: v1.1.0
+  commit: 8f3f1096e804bfb822eb959cdf2fc23199a7d15d
+
+# The CPU baseline per arch, passed to libmxl's build as MXL_TARGET_ARCH.
+baselines:
+  amd64: x86-64-v3
+  arm64: armv8.5-a

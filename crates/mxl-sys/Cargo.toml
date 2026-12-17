@@ -1,0 +1,11 @@
+[package]
+name = "mxl-sys"
+description = "Bindings to libmxl, loaded at run time"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+libloading = "0.8.9"
