@@ -737,7 +737,7 @@ impl DomainDecl {
         self
     }
 
-    /// The mean compute per tick at the largest accepted block, in
+    /// The p99.99 compute per tick at the largest accepted block, in
     /// microseconds; a smaller block takes it scaled linearly.
     pub fn compute_us(&mut self, us: u32) -> &mut Self {
         self.compute_us = Some(us);
@@ -992,8 +992,8 @@ impl Expr {
     }
 
     /// The default and the values of a count at `at`: the literal, or
-    /// those of the integer parameter of `params` it names. A count is at
-    /// least 1.
+    /// those of the integer parameter of `params` it names, which declares
+    /// a range. A count is at least 1.
     pub(crate) fn bounds(
         &self,
         params: &Type,
@@ -1008,14 +1008,20 @@ impl Expr {
             unreachable!("validated parameters are a struct")
         };
         let field = fields.iter().find(|f| f.name == name);
-        let Some((Type::Int { kind, range }, Some(default))) = field.map(|f| (&f.ty, &f.default))
+        let Some((Type::Int { range, .. }, Some(default))) = field.map(|f| (&f.ty, &f.default))
         else {
             return Err(DescribeError::new(
                 at,
                 "the count names no integer parameter",
             ));
         };
-        let range = range.clone().unwrap_or_else(|| kind.bounds());
+        let Some(range) = range else {
+            return Err(DescribeError::new(
+                at,
+                "a count parameter declares a range: the admission checks and the chart \
+                 take a count at its largest value",
+            ));
+        };
         if *range.start() < 1 {
             return Err(DescribeError::new(
                 at,
@@ -1812,7 +1818,9 @@ impl Device {
     }
 }
 
-/// A runtime extension registered by the function.
+/// A runtime extension registered by the function. It counts as changing
+/// content, and so enters the compatibility key, unless it declares
+/// otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Extension {
     name: String,
@@ -1823,13 +1831,14 @@ impl Extension {
     pub fn new(name: &str) -> Self {
         Extension {
             name: name.to_owned(),
-            content_affecting: false,
+            content_affecting: true,
         }
     }
 
-    /// The extension changes content, so it enters the compatibility key.
-    pub fn content_affecting(mut self) -> Self {
-        self.content_affecting = true;
+    /// The extension changes no content, so it stays out of the
+    /// compatibility key.
+    pub fn not_content_affecting(mut self) -> Self {
+        self.content_affecting = false;
         self
     }
 }
@@ -2918,7 +2927,8 @@ mod tests {
             .ui(UiBundle::Dir("/srv/ui".into()), Some("default-src 'self'"))
             .platforms(&[Platform::LinuxArm64], "an arm64-only device stack")
             .cpu_baseline(Platform::LinuxAmd64, "x86-64-v4", "wide vectors")
-            .extension(Extension::new("ext").content_affecting())
+            .extension(Extension::new("ext"))
+            .extension(Extension::new("meter").not_content_affecting())
             .clock_guard_ms(2)
             .reference(PGM)
             .image_flavour("accelerator")
@@ -2974,7 +2984,10 @@ mod tests {
         );
         assert_eq!(
             keys["extensions"],
-            json!([{"name": "ext", "contentAffecting": true}])
+            json!([
+                {"name": "ext", "contentAffecting": true},
+                {"name": "meter", "contentAffecting": false},
+            ])
         );
         assert_eq!(keys["clock"], json!({"guardMs": 2}));
         assert_eq!(

@@ -216,8 +216,10 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   `computeUs`, a depth outside 1 to 3, a rate parameter that is not a
   `Rational`, or a params pool or state bound of zero bytes;
 - a block, a geometry dimension, a channel count or a cardinality
-  maximum of zero, or one naming no integer parameter whose values are
-  all at least 1, or a cardinality whose minimum exceeds its maximum;
+  maximum of zero, or one naming no integer parameter with a declared
+  range whose values are all at least 1, since the admission checks and
+  the chart take a count at its largest value, or a cardinality whose
+  minimum exceeds its maximum;
 - an input without formats, caps of another kind or without formats, a
   frame on caps not a video input's or channels on caps not an audio
   input's, a cardinality on a single port, a repeated fill option, or a
@@ -245,9 +247,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   output whose capacity times `maxEventBytes` exceeds a 4096-byte grain,
   a platform narrowing to both platforms or without a reason, or a CPU
   baseline without a reason;
-- a rate parameter without an allowed-rate set (`rates`) on a component
-  offering lockstep or 2 + W, so that its admission holds at every rate
-  a booking can choose;
+- a rate parameter without an allowed-rate set (`rates`): the
+  admission checks, the output rings and the skew budget are taken at
+  every rate a booking can choose;
 - a name pattern that does not compile, does not anchor every branch at
   `^` and `$`, or holds a nested class or a class set operation (`&&`,
   `--`, `~~`), which RE2 does not have and reads as literal characters;
@@ -260,41 +262,42 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 ### Admission
 
 `Admission::check` takes one domain at one rate and one block, in
-integers. The descriptor runs it at the literal rate, at each value of
-the rate parameter's allowed-rate set, or at the parameter's default
-for a rate parameter without a set, which only a component offering no
-redundant mode declares; each at the smallest and the largest accepted
-block. Each bound is linear in the
+integers. The descriptor runs it at the literal rate or at each value
+of the rate parameter's allowed-rate set, each at the smallest and the
+largest accepted block. Each bound is linear in the
 block or the minimum of linear terms, so those two blocks hold the
-extremes. `computeUs` is the compute at the largest accepted block; a
-smaller block takes it scaled linearly.
+extremes. `computeUs` is the p99.99 compute per tick at the largest
+accepted block; a smaller block takes it scaled linearly.
 
 | Check | Holds when | Refused at |
 |---|---|---|
 | depth 1 in place | a domain with a video, data or event output has a tick of at least 2w | `depth` |
-| latency | C + J <= K + D, J taken as 0 | `computeUs` |
+| latency | C + J <= the latency bound below, J taken as 0 | `computeUs` |
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
 
 w is the contact window, 8 ms, and tau the tick. A domain with a video,
 data or event output is discrete; any other is audio.
 
-| Domain | K + D at depth 1 | K + D at depth k > 1 | f |
+| Domain | latency bound at depth 1 | latency bound at depth k > 1 | f |
 |---|---|---|---|
-| discrete | the smaller of 10 ms and tau - w | (k - 1) tau - w | 0 at depth 1, w above it |
-| audio | 10 ms | (k - 1) tau + 10 ms | 0 |
+| discrete | K + D: the smaller of 10 ms and tau - w | tau - w | 0 at depth 1, w above it |
+| audio | K + D: 10 ms | K + D: (k - 1) tau + 10 ms | 0 |
 
 Above depth 1 a discrete domain's commit of tick k blocks until the
-tick is committed or withheld, which can take the hold D + w. Tick
-k + 1 loses that hold from its latency bound, and the time f from the
-end of the compute to the fence is taken at its bound w. An audio
-commit returns once the block is in the ring, so audio keeps K + D and
-f = 0. J, the wake jitter, and the staging copy are measured where the
-function runs, so the build takes them as 0. Where the latency bound
-lies above the tick less f, the throughput bound is the one that
-refuses: at 25/1 and depth 3 a discrete domain is allowed 72 ms of
-latency and 32 ms of compute, and 48 kHz audio at block 256 and depth
-2 is allowed 15.33 ms of latency and 5.33 ms of compute. A joiner
+tick is committed or withheld, at the latest at the withhold instant
+[due(k)](../concepts/contact.md#the-fence) + K + D + w. Tick k + 1 is
+fenced by `due(k + 1) + K + D`, so it computes within tau - w at every
+depth above 1: at 25/1 a discrete domain is allowed 32 ms of compute at
+depth 2 and at depth 3 alike, and depth 3 adds a tick of latency only.
+The time f from the end of the
+compute to the fence is taken at its bound w. An audio commit returns
+once the block is in the ring, so audio keeps K + D and f = 0. J, the
+wake jitter, and the staging copy are measured where the function
+runs, so the build takes them as 0. Where the latency bound lies above
+the tick, the throughput bound is the one that refuses: 48 kHz audio
+at block 256 and depth 2 is allowed 15.33 ms of latency and 5.33 ms of
+compute. A joiner
 replays the log at twice real time, hence the half tick. The
 throughput and half-tick checks multiply both sides by the rate's
 numerator and the largest block, so nothing rounds; a product beyond
@@ -340,7 +343,7 @@ flowchart LR
   desc["descriptor"] --> comps["key components"]
   comps --> key["compatibility key"]
   kv["booking: key values"] --> key
-  core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline"] --> key
+  core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline, version and digest<br/>of content-affecting extensions"] --> key
   bv["booking: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
 ```
 
@@ -350,16 +353,24 @@ out. An omitted and an explicit default hash alike, and a doc edit keeps
 the digest.
 
 `key::key_components` reads the compute version, the state derivation
-version and `maxBytes`, each domain's depth, the extensions and the
-device backends from a descriptor. `key::compatibility_key` adds the
-booking's `key` values and the facts of the core and the binary, which
-the caller passes as `key::Core`; its CPU baseline is the one the binary
-is built at, the descriptor's raised `cpuBaseline` for that arch where
-one is declared. `key::config_hash` covers the booking's `breaking`
-values, the mode its mode keys select, and the member names of each
-input and output family. The mode is resolved against the profile, an
-omitted key taking the default mode's value, so `{"enabled": false}`
-and `{"enabled": false, "witness": true}` hash alike. All three are
+version and `maxBytes`, each domain's depth, the names of the
+content-affecting extensions and the device backends from a descriptor.
+`key::compatibility_key` adds the booking's `key` values and the facts
+of the core and the binary, which the caller passes as `key::Core`; its
+CPU baseline is the one the binary is built at, the descriptor's raised
+`cpuBaseline` for that arch where one is declared, and of the
+extensions it links the key takes the version and artifact digest of the
+content-affecting ones only. An extension is content-affecting unless
+`describe` registers it with `Extension::not_content_affecting`, so
+replicas that differ only in another extension peer. A content-affecting
+extension of the descriptor that `Core::extensions` does not pin is
+refused with `key::UnpinnedExtension`, naming it.
+
+`key::config_hash` covers the booking's `breaking` values, the mode its
+mode keys select, and the member names of each input and output family.
+The mode is resolved against the profile, an omitted key taking the
+default mode's value, so `{"enabled": false}` and
+`{"enabled": false, "witness": true}` hash alike. All three are
 SHA-256 over RFC 8785 bytes.
 
 `family::resolve` maps a claim's port names to the descriptor's ports:

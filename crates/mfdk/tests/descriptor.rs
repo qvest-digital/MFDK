@@ -29,6 +29,10 @@ pub struct Config {
     pub label: String,
     #[mfdk(change = breaking, default = 48, range = 48..=1024)]
     pub block_samples: u16,
+    #[mfdk(change = breaking, default = 48)]
+    pub free_block: u16,
+    #[mfdk(change = breaking, default = 8, range = 0..=8)]
+    pub zero_block: u16,
     #[mfdk(change = key, default = 0)]
     pub level: u8,
     #[mfdk(change = breaking, default = 2, range = 1..=16, provisional)]
@@ -37,7 +41,7 @@ pub struct Config {
     pub mute: bool,
     #[mfdk(change = key, default = 1, range = 1..=8)]
     pub lanes: u8,
-    #[mfdk(change = key, default = "50/1")]
+    #[mfdk(change = key, default = "50/1", rates = ["25/1", "50/1"])]
     pub keyed_rate: Rational,
 }
 
@@ -303,18 +307,21 @@ component!(SingletonAtParameter, St, |d: &mut Describe| {
     d.domain(TICK).rate(Rate::param(Config::FREE_RATE));
 });
 
+/// The chart sizes the output rings and the skew budget at the allowed
+/// rates in every mode, so a singleton needs them too.
 #[test]
-fn a_rate_parameter_of_a_replicated_component_declares_its_rates() {
+fn a_rate_parameter_declares_its_rates_in_every_profile() {
     for e in [
         descriptor::descriptor::<ReplayAtParameter>(),
         descriptor::descriptor::<StatelessAtParameter>(),
+        descriptor::descriptor::<SingletonAtParameter>(),
     ] {
         let e = e.unwrap_err();
         assert_eq!(e.at, "/components/0/domains/tick/rate");
-        assert!(e.reason.contains("rates"), "{e}");
+        assert!(e.reason.contains("allowed rates with rates"), "{e}");
     }
     descriptor::descriptor::<StatelessAtRates>().unwrap();
-    descriptor::descriptor::<SingletonAtParameter>().unwrap();
+    descriptor::descriptor::<Plain>().unwrap();
     let d = descriptor::descriptor::<Profiled<4>>().unwrap();
     assert_eq!(
         d["parameters"]["rate"]["rational"]["rates"],
@@ -1360,6 +1367,10 @@ component!(BlockFromZero, St, |d: &mut Describe| {
     base(d);
     d.domain(TICK).block(Expr::param(Config::LEVEL));
 });
+component!(BlockRangeFromZero, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(Expr::param(Config::ZERO_BLOCK));
+});
 component!(BlockZero, St, |d: &mut Describe| {
     base(d);
     d.domain(TICK).block(0);
@@ -1374,6 +1385,38 @@ fn a_block_is_at_least_one_and_a_parameter_block_an_integer() {
     ] {
         assert_eq!(e.unwrap_err().at, "/components/0/domains/tick/block");
     }
+}
+
+component!(FreeBlock, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(Expr::param(Config::FREE_BLOCK));
+});
+component!(RedundantFreeBlock, St, |d: &mut Describe| {
+    base(d);
+    d.profile(LOCKSTEP);
+    d.domain(TICK).block(Expr::param(Config::FREE_BLOCK));
+});
+
+/// `computeUs` is declared at the largest block, so a block without a
+/// range would scale it from the integer type's maximum to about zero.
+#[test]
+fn a_block_parameter_declares_a_range_in_every_profile() {
+    for e in [
+        descriptor::descriptor::<RedundantFreeBlock>(),
+        descriptor::descriptor::<FreeBlock>(),
+    ] {
+        let e = e.unwrap_err();
+        assert_eq!(e.at, "/components/0/domains/tick/block");
+        assert!(e.reason.contains("declares a range"), "{e}");
+    }
+}
+
+/// A declared range that starts at 0 admits a block of 0.
+#[test]
+fn a_block_range_starting_at_zero_is_refused() {
+    let e = descriptor::descriptor::<BlockRangeFromZero>().unwrap_err();
+    assert_eq!(e.at, "/components/0/domains/tick/block");
+    assert!(e.reason.contains("at least 1"), "{e}");
 }
 
 /// Runs `assert_current` on [`Plain`] in the directory `MFDK_BLESS_DIR`

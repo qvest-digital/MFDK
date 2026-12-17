@@ -4,11 +4,14 @@
 //! ```text
 //!   descriptor --+-- each command entry, docs left out ------> command digest
 //!                |
-//!                +-- versions, maxBytes, depths, extensions,
-//!                |   devices (the lock's key components) --+
+//!                +-- versions, maxBytes, depths, content-
+//!                |   affecting extensions, devices
+//!                |   (the lock's key components) ----------+
 //!   booking -----+-- `key` values -------------------------+--> compatibility key
 //!   core, binary --- core versions, admission bounds,      |
-//!                    target triple, CPU baseline ----------+
+//!                    target triple, CPU baseline, version  |
+//!                    and digest of each content-affecting  |
+//!                    extension ----------------------------+
 //!   booking -------- `breaking` values, mode resolved from the
 //!                    mode keys, family member names -----------> config hash
 //! ```
@@ -63,7 +66,7 @@ pub fn command_digest(command: &Command) -> Result<String, VocabError> {
 
 /// The components of the compatibility key a descriptor fixes: the
 /// compute and derivation versions, the state bound, each domain's depth,
-/// the extensions and the device backends.
+/// the names of the content-affecting extensions and the device backends.
 ///
 /// ```
 /// use mfdk_describe::key::key_components;
@@ -83,7 +86,7 @@ pub fn command_digest(command: &Command) -> Result<String, VocabError> {
 ///         "derivationVersion": 1,
 ///         "stateMaxBytes": 64,
 ///         "depths": {"tick": 1},
-///         "extensions": null,
+///         "extensions": [],
 ///         "backends": [],
 ///     })
 /// );
@@ -103,15 +106,52 @@ pub fn key_components(descriptor: &Value) -> Value {
         .as_array()
         .map(|devices| devices.iter().map(|d| d["backend"].clone()).collect())
         .unwrap_or_default();
+    let extensions: Vec<&Value> = content_affecting(descriptor).collect();
     json!({
         "computeVersion": descriptor["function"]["computeVersion"],
         "derivationVersion": component["state"]["version"],
         "stateMaxBytes": component["state"]["maxBytes"],
         "depths": depths,
-        "extensions": descriptor["extensions"],
+        "extensions": extensions,
         "backends": backends,
     })
 }
+
+/// The names of the extensions of `descriptor` that change content; one
+/// that does not declare `contentAffecting` counts as one.
+fn content_affecting(descriptor: &Value) -> impl Iterator<Item = &Value> {
+    descriptor["extensions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["contentAffecting"] != false)
+        .map(|e| &e["name"])
+}
+
+/// An extension as the binary links it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionPin {
+    pub version: String,
+    /// The artifact digest `Cargo.lock` records.
+    pub digest: String,
+}
+
+/// A content-affecting extension of the descriptor that
+/// [`Core::extensions`] does not pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpinnedExtension(pub String);
+
+impl std::fmt::Display for UnpinnedExtension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the content-affecting extension {} has no version and digest in the core's extensions",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnpinnedExtension {}
 
 /// What the replica core and the binary add to the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +167,9 @@ pub struct Core {
     /// `cpuBaseline` for the target's arch where it declares one, else
     /// the fixed baseline of that arch.
     pub cpu_baseline: String,
+    /// The extensions the binary links, by name. The key takes those the
+    /// descriptor marks content-affecting.
+    pub extensions: BTreeMap<String, ExtensionPin>,
 }
 
 /// The values of the parameters of `class` in `config`, the booking's
@@ -150,7 +193,11 @@ fn of_class(descriptor: &Value, config: &Value, class: &str) -> Value {
 
 /// The compatibility key of a replica: the descriptor's key components,
 /// the booking's `key` values from `config`, and the core's and the
-/// binary's facts. Replicas of equal keys run side by side as peers.
+/// binary's facts, among them the version and digest of each
+/// content-affecting extension. A content-affecting extension that
+/// `core` does not pin is refused, naming it: its version and digest
+/// would otherwise be missing from the key. Replicas of equal keys run
+/// side by side as peers.
 ///
 /// ```
 /// use mfdk_describe::key::{Core, compatibility_key};
@@ -170,26 +217,42 @@ fn of_class(descriptor: &Value, config: &Value, class: &str) -> Value {
 ///     admission_bounds: Default::default(),
 ///     target_triple: "x86_64-unknown-linux-gnu".into(),
 ///     cpu_baseline: "x86-64-v3".into(),
+///     extensions: Default::default(),
 /// };
-/// let key = compatibility_key(&descriptor, &json!({}), &core);
+/// let key = compatibility_key(&descriptor, &json!({}), &core).unwrap();
 /// // An explicit default and a roll value keep the key.
 /// let rolled = json!({"gain": 0, "label": "studio 2"});
-/// assert_eq!(compatibility_key(&descriptor, &rolled, &core), key);
+/// assert_eq!(compatibility_key(&descriptor, &rolled, &core).unwrap(), key);
 /// // A key value and the binary's target each move it.
-/// assert_ne!(compatibility_key(&descriptor, &json!({"gain": 1}), &core), key);
+/// assert_ne!(compatibility_key(&descriptor, &json!({"gain": 1}), &core).unwrap(), key);
 /// let arm = Core { target_triple: "aarch64-unknown-linux-gnu".into(), ..core.clone() };
-/// assert_ne!(compatibility_key(&descriptor, &json!({}), &arm), key);
+/// assert_ne!(compatibility_key(&descriptor, &json!({}), &arm).unwrap(), key);
 /// ```
-pub fn compatibility_key(descriptor: &Value, config: &Value, core: &Core) -> String {
-    digest(&json!({
+pub fn compatibility_key(
+    descriptor: &Value,
+    config: &Value,
+    core: &Core,
+) -> Result<String, UnpinnedExtension> {
+    let pins = content_affecting(descriptor)
+        .map(|name| {
+            let name = name.as_str().unwrap_or_default();
+            let pin = core
+                .extensions
+                .get(name)
+                .ok_or_else(|| UnpinnedExtension(name.to_owned()))?;
+            Ok(json!({"version": pin.version, "digest": pin.digest}))
+        })
+        .collect::<Result<Vec<Value>, UnpinnedExtension>>()?;
+    Ok(digest(&json!({
         "components": key_components(descriptor),
+        "extensionPins": pins,
         "keyValues": of_class(descriptor, config, "key"),
         "contentVersion": core.content_version,
         "nmosProjectionVersion": core.nmos_projection_version,
         "admissionBounds": core.admission_bounds,
         "targetTriple": core.target_triple,
         "cpuBaseline": core.cpu_baseline,
-    }))
+    })))
 }
 
 /// The mode a booking runs in, by its descriptor name: the booking's mode
@@ -317,7 +380,10 @@ mod tests {
                 "channels": {"change": "breaking", "default": 2},
                 "label": {"change": "roll", "default": "a"},
             },
-            "extensions": [{"name": "ext", "contentAffecting": true}],
+            "extensions": [
+                {"name": "ext", "contentAffecting": true},
+                {"name": "meter", "contentAffecting": false},
+            ],
             "components": [{
                 "profile": {"values": ["singleton", "lockstep"], "witness": true, "default": "singleton"},
                 "state": {"version": 1, "maxBytes": 1024},
@@ -335,56 +401,82 @@ mod tests {
             admission_bounds: BTreeMap::from([("dedup_keys".to_owned(), 100_000)]),
             target_triple: "x86_64-unknown-linux-gnu".into(),
             cpu_baseline: "x86-64-v3".into(),
+            extensions: BTreeMap::from([
+                ("ext".to_owned(), pin("1.0.0", "sha256:e0")),
+                ("meter".to_owned(), pin("1.0.0", "sha256:m0")),
+            ]),
+        }
+    }
+
+    fn pin(version: &str, digest: &str) -> ExtensionPin {
+        ExtensionPin {
+            version: version.into(),
+            digest: digest.into(),
         }
     }
 
     #[test]
     fn the_key_moves_with_each_component_and_not_with_a_command_or_a_roll_value() {
         let config = json!({"gain": 0, "channels": 2, "label": "a"});
-        let key = compatibility_key(&descriptor(), &config, &core());
+        let key = compatibility_key(&descriptor(), &config, &core()).unwrap();
         let mut same = descriptor();
         same["components"][0]["commands"]["set_gain"]["digest"] = "sha256:01".into();
         assert_eq!(
-            compatibility_key(&descriptor(), &json!({}), &core()),
+            compatibility_key(&descriptor(), &json!({}), &core()).unwrap(),
             key,
             "omitted"
         );
-        assert_eq!(compatibility_key(&same, &config, &core()), key, "command");
+        assert_eq!(
+            compatibility_key(&same, &config, &core()).unwrap(),
+            key,
+            "command"
+        );
         let roll = json!({"gain": 0, "channels": 2, "label": "b"});
         assert_eq!(
-            compatibility_key(&descriptor(), &roll, &core()),
+            compatibility_key(&descriptor(), &roll, &core()).unwrap(),
             key,
             "roll"
         );
         let breaking = json!({"gain": 0, "channels": 4, "label": "a"});
         assert_eq!(
-            compatibility_key(&descriptor(), &breaking, &core()),
+            compatibility_key(&descriptor(), &breaking, &core()).unwrap(),
             key,
             "breaking"
         );
 
-        let edits: [fn(&mut Value); 5] = [
+        let edits: [fn(&mut Value); 7] = [
             |d| d["function"]["computeVersion"] = 2.into(),
             |d| d["components"][0]["state"]["version"] = 2.into(),
             |d| d["components"][0]["state"]["maxBytes"] = 2048.into(),
             |d| d["components"][0]["domains"]["audio"]["depth"] = 2.into(),
             |d| d["extensions"][0]["contentAffecting"] = false.into(),
+            |d| d["extensions"][1]["contentAffecting"] = true.into(),
+            |d| {
+                d["extensions"][1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("contentAffecting");
+            },
         ];
         for edit in edits {
             let mut d = descriptor();
             edit(&mut d);
-            assert_ne!(compatibility_key(&d, &config, &core()), key, "{d}");
+            assert_ne!(compatibility_key(&d, &config, &core()).unwrap(), key, "{d}");
         }
         let mut d = descriptor();
         d["components"][0]["devices"][0]["backend"]["accelerator"]["arch"] = "a2".into();
-        assert_ne!(compatibility_key(&d, &config, &core()), key, "arch");
+        assert_ne!(
+            compatibility_key(&d, &config, &core()).unwrap(),
+            key,
+            "arch"
+        );
         let value = json!({"gain": 1, "channels": 2, "label": "a"});
         assert_ne!(
-            compatibility_key(&descriptor(), &value, &core()),
+            compatibility_key(&descriptor(), &value, &core()).unwrap(),
             key,
             "key value"
         );
-        let cores: [fn(&mut Core); 5] = [
+        let cores: [fn(&mut Core); 7] = [
             |c| c.content_version = 2,
             |c| c.nmos_projection_version = 2,
             |c| {
@@ -392,12 +484,57 @@ mod tests {
             },
             |c| c.target_triple = "aarch64-unknown-linux-gnu".into(),
             |c| c.cpu_baseline = "x86-64-v4".into(),
+            |c| {
+                c.extensions.insert("ext".into(), pin("1.0.1", "sha256:e0"));
+            },
+            |c| {
+                c.extensions.insert("ext".into(), pin("1.0.0", "sha256:e1"));
+            },
         ];
         for edit in cores {
             let mut c = core();
             edit(&mut c);
-            assert_ne!(compatibility_key(&descriptor(), &config, &c), key, "{c:?}");
+            assert_ne!(
+                compatibility_key(&descriptor(), &config, &c).unwrap(),
+                key,
+                "{c:?}"
+            );
         }
+    }
+
+    /// Replicas that differ only in an extension that changes no content
+    /// still peer.
+    #[test]
+    fn an_extension_that_changes_no_content_stays_out_of_the_key() {
+        let key = compatibility_key(&descriptor(), &json!({}), &core()).unwrap();
+        let mut c = core();
+        c.extensions
+            .insert("meter".into(), pin("2.0.0", "sha256:m1"));
+        assert_eq!(
+            compatibility_key(&descriptor(), &json!({}), &c).unwrap(),
+            key
+        );
+        c.extensions.remove("meter");
+        assert_eq!(
+            compatibility_key(&descriptor(), &json!({}), &c).unwrap(),
+            key
+        );
+        let mut d = descriptor();
+        d["extensions"].as_array_mut().unwrap().pop();
+        assert_eq!(compatibility_key(&d, &json!({}), &core()).unwrap(), key);
+        assert_eq!(key_components(&d), key_components(&descriptor()));
+        assert_eq!(key_components(&d)["extensions"], json!(["ext"]));
+    }
+
+    /// A content-affecting extension without a pin would enter the key as
+    /// nothing, so two binaries linking different versions would peer.
+    #[test]
+    fn a_content_affecting_extension_without_a_pin_is_refused() {
+        let mut c = core();
+        c.extensions.remove("ext");
+        let e = compatibility_key(&descriptor(), &json!({}), &c).unwrap_err();
+        assert_eq!(e, UnpinnedExtension("ext".into()));
+        assert!(e.to_string().contains("ext"), "{e}");
     }
 
     #[test]
