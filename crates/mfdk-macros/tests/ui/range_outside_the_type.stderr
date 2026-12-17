@@ -1,0 +1,5 @@
+error: `range` reaches outside 0..=255
+ --> tests/ui/range_outside_the_type.rs:4:16
+  |
+4 |     pub level: u8,
+  |                ^^

@@ -1,0 +1,5 @@
+error: floats are not in the MFDK vocabulary
+ --> tests/ui/state_float.rs:3:16
+  |
+3 |     pub level: f32,
+  |                ^^^

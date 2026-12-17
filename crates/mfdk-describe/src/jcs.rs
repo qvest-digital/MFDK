@@ -8,7 +8,9 @@
 //!
 //! RFC 8785 serializes doubles only. An integer that no double holds
 //! exactly, such as `2^53 + 1`, has no canonical form and is refused, never
-//! rounded.
+//! rounded. An integral double above `2^53` in magnitude that fits a `u64`
+//! or an `i64` is written without a fraction, so serde_json reads the text
+//! back as an integer, which is refused unless a double holds it exactly.
 //!
 //! ```
 //! use mfdk_describe::jcs;

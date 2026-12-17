@@ -1,0 +1,5 @@
+error: a parameter needs `#[mfdk(default = ..)]`
+ --> tests/ui/parameter_without_default.rs:4:9
+  |
+4 |     pub gain: i32,
+  |         ^^^^

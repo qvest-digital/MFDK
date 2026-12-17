@@ -1,0 +1,5 @@
+error: a declared type takes no generic parameters
+ --> tests/ui/state_generic.rs:2:13
+  |
+2 | pub struct S<T> {
+  |             ^

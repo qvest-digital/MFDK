@@ -1,0 +1,23 @@
+error: with `range`, a type not written as an integer or an `Option` needs `#[mfdk(default = ..)]`
+ --> tests/ui/state_alias.rs:7:16
+  |
+7 |     pub level: Level,
+  |                ^^^^^
+
+error: the field's default, 0, lies outside `range`; give it `#[mfdk(default = ..)]`
+  --> tests/ui/state_alias.rs:13:9
+   |
+13 |     pub level: core::primitive::u8,
+   |         ^^^^^
+
+error: the default 9007199254740992 lies outside -9007199254740991..=9007199254740991
+  --> tests/ui/state_alias.rs:18:22
+   |
+18 |     #[mfdk(default = 9_007_199_254_740_992)]
+   |                      ^^^^^^^^^^^^^^^^^^^^^
+
+error: `range` reaches outside -9007199254740991..=9007199254740991
+  --> tests/ui/state_alias.rs:25:16
+   |
+25 |     pub count: Count,
+   |                ^^^^^

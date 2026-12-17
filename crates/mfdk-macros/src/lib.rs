@@ -1,0 +1,147 @@
+//! The derives that declare a function's parameters, commands and state,
+//! and the attribute that names the function. The `mfdk` crate re-exports
+//! them; the code they emit names it, so a function depends on `mfdk`
+//! alone.
+//!
+//! ```
+//! use mfdk::{Commands, Idx, Parameters, Rational, State};
+//!
+//! #[derive(mfdk::Parameters, Clone, PartialEq)]
+//! pub struct Config {
+//!     /// Frame rate of the timecode grid.
+//!     #[mfdk(change = breaking, default = "50/1")]
+//!     pub grain_rate: Rational,
+//!     #[mfdk(change = key, default = 0, range = -86_400..=86_400)]
+//!     pub utc_offset_s: i32,
+//! }
+//!
+//! #[derive(mfdk::Commands, Clone, PartialEq)]
+//! pub enum Cmd {
+//!     /// Free-run from `tc_frames` at the apply point.
+//!     #[mfdk(keys = ["/mode", "/at", "/tc_frames"])]
+//!     Jam { tc_frames: u32 },
+//!     TimeOfDay {},
+//! }
+//!
+//! #[derive(mfdk::State, Clone, Copy, PartialEq)]
+//! #[mfdk(version = 1)]
+//! pub struct Tc { pub mode: u32, pub at: Idx, pub tc_frames: u32 }
+//!
+//! #[mfdk::function(name = "tcgen", compute_version = 1)]
+//! pub struct TcGen;
+//!
+//! assert_eq!(Config::GRAIN_RATE.name(), "grain_rate");
+//! assert_eq!(Cmd::commands()[1].name, "time_of_day");
+//! assert_eq!(<Tc as State>::VERSION, Some(1));
+//! assert_eq!(<TcGen as mfdk::Function>::NAME, "tcgen");
+//! ```
+//!
+//! A field type outside the vocabulary does not compile. The derive names
+//! floats, `HashMap`, `HashSet` and an unbounded `String` or `Vec` itself;
+//! the compiler names the rest, such as a list of strings, whose items have
+//! no bound:
+//!
+//! ```compile_fail,E0277
+//! #[derive(mfdk::State)]
+//! pub struct Names { #[mfdk(max_len = 8)] pub names: Vec<String> }
+//! ```
+//!
+//! or a state field with no default, neither from `#[mfdk(default = ..)]`
+//! nor from its type's `Default`:
+//!
+//! ```compile_fail,E0277
+//! #[derive(mfdk::State, Clone, Copy)]
+//! pub enum Mode { Free, Locked }
+//!
+//! #[derive(mfdk::State)]
+//! pub struct Clock { pub mode: Mode }
+//! ```
+//!
+//! The derive implements `Default` for a state struct from those defaults,
+//! so decoding `{}` gives `Default::default()`. Literal defaults are
+//! checked against the declaration when compiled, for a field type written
+//! by its name rather than through an alias. A second `Default` for the
+//! struct conflicts:
+//!
+//! ```compile_fail,E0119
+//! #[derive(mfdk::State, Default)]
+//! pub struct Counter { pub count: u32 }
+//! ```
+//!
+//! or a set of values without one order:
+//!
+//! ```compile_fail,E0277
+//! #[derive(mfdk::State)]
+//! pub struct Flags { pub flags: std::collections::BTreeSet<bool> }
+//! ```
+//!
+//! or a map keyed by integers, whose keys are strings on the wire:
+//!
+//! ```compile_fail,E0277
+//! #[derive(mfdk::State)]
+//! pub struct Levels { pub levels: std::collections::BTreeMap<u8, bool> }
+//! ```
+//!
+//! or an integer whose width depends on the platform:
+//!
+//! ```compile_fail,E0277
+//! #[derive(mfdk::State)]
+//! pub struct Count { pub count: usize }
+//! ```
+//!
+//! or a tuple:
+//!
+//! ```compile_fail,E0277
+//! #[derive(mfdk::State)]
+//! pub struct Pair { pub pair: (u8, u8) }
+//! ```
+
+mod attrs;
+mod expand;
+
+use proc_macro::TokenStream;
+use syn::{DeriveInput, parse_macro_input};
+
+/// Declares a function's parameter set on a struct. Each field carries
+/// `default` and `change = roll | key | breaking`, and may carry `range`
+/// (an integer's) or `max_len` (a string's or list's); its doc comment is
+/// its description. Each field gets a const, `CHANNELS` for `channels`,
+/// that names the parameter.
+#[proc_macro_derive(Parameters, attributes(mfdk))]
+pub fn derive_parameters(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    into(expand::parameters(&input))
+}
+
+/// Declares a component's commands on an enum, one variant per command,
+/// its named fields the arguments. A variant carries `name`, `keys`,
+/// `affects`, `timing(modes, max_ahead_ms, late)`, `lock`, `role` and
+/// `ui(label, unit, group, order, continuous, max_rate_hz)`; an argument
+/// `default`, `range` and `max_len`.
+#[proc_macro_derive(Commands, attributes(mfdk))]
+pub fn derive_commands(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    into(expand::commands(&input))
+}
+
+/// Declares a state type on a struct, or a type within one on a struct or
+/// a fieldless enum. The type carries `version`; a field `default`,
+/// `range`, `max_len` and `view = skip`. A field without `default` takes
+/// its type's `Default`. A state struct gets `Default` from these
+/// defaults.
+#[proc_macro_derive(State, attributes(mfdk))]
+pub fn derive_state(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    into(expand::state(&input))
+}
+
+/// Names the function, `#[mfdk::function(name = "..", compute_version =
+/// N)]`, on its component type.
+#[proc_macro_attribute]
+pub fn function(args: TokenStream, item: TokenStream) -> TokenStream {
+    into(expand::function(args.into(), item.into()))
+}
+
+fn into(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
+    result.unwrap_or_else(syn::Error::into_compile_error).into()
+}

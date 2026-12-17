@@ -27,6 +27,10 @@ Commands, state and parameters are built from these types and no others.
 Each type has a vocabulary form, which the descriptor carries, and a JSON
 Schema. The schemas use only keywords JSON Schema draft-07 and 2020-12
 share, and every struct schema is closed (`additionalProperties: false`).
+A schema accepts what the codec accepts, with one exception: JSON
+Schema's `integer` admits a number with a zero fractional part, such as
+`1.0` or `1e2`, which the codec refuses as not an integer. No keyword
+both drafts share excludes it.
 
 | type | vocabulary form | value |
 |---|---|---|
@@ -36,7 +40,7 @@ share, and every struct schema is closed (`additionalProperties: false`).
 | `rational` | `{"rational": {}}` | `{"numerator": n, "denominator": d}`, `d >= 1`, not reduced: `2/4` is not `1/2` |
 | `idx` | `{"idx": {}}` | a media index, `0` to `2^53 - 1` |
 | `string` | `{"string": {"maxLen": 64}}` | at most `maxLen` Unicode code points |
-| `flowId` `sourceId` | `{"flowId": {}}` | a lowercase hyphenated UUID |
+| `flowId` `sourceId` | `{"flowId": {}}` | a lowercase hyphenated UUID of version 1 to 5 and the RFC 4122 variant, IS-04's resource id pattern |
 | `enum` | `{"enum": {"values": ["tff", "bff"]}}` | one of the values |
 | `list` | `{"list": {"u8": {}, "maxLen": 8}}`, the item type's form with `maxLen` | at most `maxLen` items, in order |
 | `set` | `{"set": {"string": {"maxLen": 8}}}`, the item type's form | distinct integers, strings, ids or enum values |
@@ -94,5 +98,6 @@ the full value. It refuses a value of another type, a member the struct
 does not declare, a missing field without a default, and bytes that are
 not the canonical encoding of what they hold.
 
-A state's canonical encoding is bounded, by default at 1 MiB
-(1048576 bytes).
+A function declares a bound on the length of its state's canonical
+encoding, by default 1 MiB (1048576 bytes). The codec does not check
+it.

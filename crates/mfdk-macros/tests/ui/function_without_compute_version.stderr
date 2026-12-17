@@ -1,0 +1,7 @@
+error: `#[mfdk::function]` needs `name = ".."` and `compute_version = N`
+ --> tests/ui/function_without_compute_version.rs:1:1
+  |
+1 | #[mfdk::function(name = "gain")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `mfdk::function` (in Nightly builds, run with -Z macro-backtrace for more info)

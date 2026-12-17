@@ -28,15 +28,16 @@
 //! ```
 
 use crate::jcs;
-use crate::vocab::{MAX_SAFE_INTEGER, Type};
+use crate::vocab::{MAX_SAFE_INTEGER, Type, VocabError};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
-/// The bound on a state's canonical encoding that applies when a function
-/// declares none: 1 MiB.
-pub const DEFAULT_MAX_STATE_BYTES: usize = 1 << 20;
+/// The bound on the length of a state's canonical encoding that a function
+/// declares when it names none: 1 MiB. [`encode`] and [`decode`] do not
+/// check it.
+pub const DEFAULT_MAX_STATE_BYTES: u64 = 1 << 20;
 
 /// A value that is not a value of its type, or bytes that are not its
 /// canonical encoding.
@@ -49,6 +50,8 @@ pub struct Error {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ErrorKind {
+    /// A type that breaks the vocabulary's rules (`Type::validate`).
+    InvalidType(Box<VocabError>),
     /// Bytes that are not JSON.
     Syntax(String),
     /// A JSON value of another JSON type than the one named.
@@ -59,7 +62,7 @@ pub enum ErrorKind {
     TooLong,
     /// A string that is not one of the enum's values.
     UnknownValue,
-    /// A string that is not a lowercase hyphenated UUID.
+    /// A string that does not match [`UUID_PATTERN`](crate::vocab::UUID_PATTERN).
     MalformedId,
     /// A member that the struct does not declare.
     UnknownField,
@@ -74,16 +77,20 @@ pub enum ErrorKind {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
+            ErrorKind::InvalidType(e) => write!(f, "invalid type: {e}")?,
             ErrorKind::Syntax(e) => write!(f, "not JSON: {e}")?,
             ErrorKind::Expected(json_type) => write!(f, "expected {json_type}")?,
             ErrorKind::OutOfRange => f.write_str("integer out of range")?,
             ErrorKind::TooLong => f.write_str("longer than max_len")?,
             ErrorKind::UnknownValue => f.write_str("not a value of the enum")?,
-            ErrorKind::MalformedId => f.write_str("not a lowercase hyphenated UUID")?,
+            ErrorKind::MalformedId => f.write_str("not an IS-04 resource id")?,
             ErrorKind::UnknownField => f.write_str("unknown field")?,
             ErrorKind::MissingField => f.write_str("missing field without a default")?,
             ErrorKind::Repeated => f.write_str("set item repeated")?,
             ErrorKind::NonCanonical => f.write_str("not the canonical encoding")?,
+        }
+        if self.at.is_empty() {
+            return Ok(());
         }
         write!(f, " at `{}`", self.at)
     }
@@ -93,6 +100,7 @@ impl std::error::Error for Error {}
 
 /// The canonical encoding of `value` as a value of `ty`.
 pub fn encode(ty: &Type, value: &Value) -> Result<Vec<u8>, Error> {
+    valid(ty)?;
     let (_, canonical) = normalize(ty, value)?;
     Ok(jcs::to_vec(&canonical).expect("the vocabulary holds only exact integers"))
 }
@@ -100,6 +108,7 @@ pub fn encode(ty: &Type, value: &Value) -> Result<Vec<u8>, Error> {
 /// The value whose canonical encoding as a value of `ty` is `bytes`, with
 /// every field present.
 pub fn decode(ty: &Type, bytes: &[u8]) -> Result<Value, Error> {
+    valid(ty)?;
     let parsed: Value =
         serde_json::from_slice(bytes).map_err(|e| Error::here(ErrorKind::Syntax(e.to_string())))?;
     let (full, canonical) = normalize(ty, &parsed)?;
@@ -109,7 +118,16 @@ pub fn decode(ty: &Type, bytes: &[u8]) -> Result<Value, Error> {
     Ok(full)
 }
 
-/// `value` with every field present and set items in order.
+/// Refuses a type outside the vocabulary's rules, whose values have no
+/// one encoding: an option of an option encodes `None` and `Some(None)`
+/// alike.
+fn valid(ty: &Type) -> Result<(), Error> {
+    ty.validate()
+        .map_err(|e| Error::here(ErrorKind::InvalidType(Box::new(e))))
+}
+
+/// `value` with every field present and set items in order. Only called
+/// on a validated type.
 pub(crate) fn complete(ty: &Type, value: &Value) -> Result<Value, Error> {
     normalize(ty, value).map(|(full, _)| full)
 }
@@ -277,10 +295,13 @@ fn expect_object(value: &Value) -> Result<&Map<String, Value>, Error> {
         .ok_or_else(|| Error::here(ErrorKind::Expected("object")))
 }
 
-fn is_uuid(s: &str) -> bool {
+/// Whether `s` matches [`UUID_PATTERN`](crate::vocab::UUID_PATTERN).
+pub(crate) fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
+            14 => matches!(b, b'1'..=b'5'),
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
             _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
         })
 }
@@ -295,14 +316,14 @@ pub(crate) fn escape_pointer(segment: &str) -> Cow<'_, str> {
 }
 
 impl Error {
-    fn here(kind: ErrorKind) -> Self {
+    pub(crate) fn here(kind: ErrorKind) -> Self {
         Error {
             at: String::new(),
             kind,
         }
     }
 
-    fn within(mut self, segment: &str) -> Self {
+    pub(crate) fn within(mut self, segment: &str) -> Self {
         self.at = format!("/{}{}", escape_pointer(segment), self.at);
         self
     }
@@ -387,6 +408,29 @@ mod tests {
         );
         let bare = id.replace('-', "");
         assert_eq!(err(&Type::FlowId, json!(bare)).kind, ErrorKind::MalformedId);
+    }
+
+    #[test]
+    fn ids_take_versions_1_to_5_and_the_rfc_4122_variant() {
+        for version in ['1', '5'] {
+            for variant in ['8', '9', 'a', 'b'] {
+                let id = format!("01234567-89ab-{version}cde-{variant}f01-23456789abcd");
+                assert!(encode(&Type::FlowId, &json!(id)).is_ok(), "{id}");
+            }
+        }
+        for id in [
+            "01234567-89ab-0cde-8f01-23456789abcd",
+            "01234567-89ab-6cde-8f01-23456789abcd",
+            "01234567-89ab-4cde-7f01-23456789abcd",
+            "01234567-89ab-4cde-cf01-23456789abcd",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            assert_eq!(
+                err(&Type::SourceId, json!(id)).kind,
+                ErrorKind::MalformedId,
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -524,6 +568,45 @@ mod tests {
             decode(&ty, b"{").unwrap_err().kind,
             ErrorKind::Syntax(_)
         ));
+    }
+
+    #[test]
+    fn refuses_a_type_outside_the_vocabulary() {
+        let set_of_bools = Type::Set {
+            item: Box::new(Type::Bool),
+        };
+        let beyond_safe = Type::int_in(IntKind::U64, 0..=i64::MAX);
+        let option_of_option = Type::Option {
+            item: Box::new(Type::Option {
+                item: Box::new(Type::Bool),
+            }),
+        };
+        for (ty, value) in [
+            (set_of_bools, json!([true, false])),
+            (beyond_safe, json!((1u64 << 60) + 1)),
+            (option_of_option, json!(null)),
+        ] {
+            let e = encode(&ty, &value).unwrap_err();
+            assert!(matches!(e.kind, ErrorKind::InvalidType(_)), "{e}");
+            let e = decode(&ty, b"null").unwrap_err();
+            assert!(matches!(e.kind, ErrorKind::InvalidType(_)), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_type_names_only_the_pointers_it_has() {
+        let ty = Type::Struct {
+            fields: vec![Field::new("x", Type::int_in(IntKind::U8, 0..=1)).with_default(json!(5))],
+        };
+        assert_eq!(
+            encode(&ty, &json!({})).unwrap_err().to_string(),
+            "invalid type: default is not a value of the type: integer out of range at `/x`"
+        );
+    }
+
+    #[test]
+    fn the_default_state_bound_is_one_mebibyte() {
+        assert_eq!(DEFAULT_MAX_STATE_BYTES, 1_048_576);
     }
 
     #[test]

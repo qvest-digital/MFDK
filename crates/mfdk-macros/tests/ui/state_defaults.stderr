@@ -1,0 +1,35 @@
+error: the field's default, 0, lies outside `range`; give it `#[mfdk(default = ..)]`
+ --> tests/ui/state_defaults.rs:6:9
+  |
+6 |     pub level: u8,
+  |         ^^^^^
+
+error: the default 100 lies outside 0..=10
+  --> tests/ui/state_defaults.rs:11:22
+   |
+11 |     #[mfdk(default = 100, range = 0..=10)]
+   |                      ^^^
+
+error: the default 9007199254740992 lies outside 0..=9007199254740991
+  --> tests/ui/state_defaults.rs:17:22
+   |
+17 |     #[mfdk(default = 9_007_199_254_740_992)]
+   |                      ^^^^^^^^^^^^^^^^^^^^^
+
+error: the default is longer than `max_len`
+  --> tests/ui/state_defaults.rs:23:35
+   |
+23 |     #[mfdk(max_len = 2, default = "abc")]
+   |                                   ^^^^^
+
+error: a Rational default is `"n/d"`, integers below 2^53 in magnitude, d at least 1
+  --> tests/ui/state_defaults.rs:29:22
+   |
+29 |     #[mfdk(default = "fifty")]
+   |                      ^^^^^^^
+
+error: `not-an-id` is not an IS-04 resource id
+  --> tests/ui/state_defaults.rs:35:22
+   |
+35 |     #[mfdk(default = "not-an-id")]
+   |                      ^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: unknown key; expected one of `default`, `range`, `max_len`, `view`
+ --> tests/ui/unknown_key.rs:3:12
+  |
+3 |     #[mfdk(maxlen = 4)]
+  |            ^^^^^^

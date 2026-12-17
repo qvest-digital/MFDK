@@ -11,3 +11,5 @@ The documentation of the MFDK is indexed here, one entry per document.
   between voters, and the openraft behaviours the log relies on.
 - [Time](reference/time.md): index and time math from libmxl, its
   offline copy for the test harness, and the TAI clock check.
+- [Declarations](reference/declarations.md): the derives that declare a
+  function's parameters, commands and state, and their attributes.

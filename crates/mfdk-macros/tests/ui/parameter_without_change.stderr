@@ -1,0 +1,5 @@
+error: a parameter needs `#[mfdk(change = roll | key | breaking)]`
+ --> tests/ui/parameter_without_change.rs:4:9
+  |
+4 |     pub gain: i32,
+  |         ^^^^

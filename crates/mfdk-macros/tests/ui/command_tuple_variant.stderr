@@ -1,0 +1,5 @@
+error: a command has named fields only
+ --> tests/ui/command_tuple_variant.rs:3:12
+  |
+3 |     SetGain(i32),
+  |            ^^^^^

@@ -41,8 +41,10 @@ pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 /// redundancy mode of a booking.
 pub const RESERVED_PARAMETER: &str = "redundancy";
 
-/// The lowercase hyphenated form flow and source ids take.
-pub const UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+/// The form flow and source ids take: IS-04's resource id pattern, a
+/// lowercase hyphenated UUID of version 1 to 5 and the RFC 4122 variant.
+pub const UUID_PATTERN: &str =
+    "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
 
 /// A fixed-width integer type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,9 +110,9 @@ pub enum Type {
     String {
         max_len: u32,
     },
-    /// A flow id, a lowercase hyphenated UUID.
+    /// A flow id, of the form [`UUID_PATTERN`] describes.
     FlowId,
-    /// A source id, a lowercase hyphenated UUID.
+    /// A source id, of the form [`UUID_PATTERN`] describes.
     SourceId,
     /// One of `values`; an enum with fieldless variants.
     Enum {
@@ -174,6 +176,8 @@ pub struct Field {
     pub change: Option<Change>,
     /// The description; documentation only.
     pub doc: Option<String>,
+    /// Left out of the view a client reads, on state fields.
+    pub view_skip: bool,
 }
 
 /// Whether a rendering carries descriptions.
@@ -238,7 +242,11 @@ impl fmt::Display for VocabError {
                 format!("parameter name `{RESERVED_PARAMETER}` is the MFDK's")
             }
         };
-        write!(f, "{what} at `{}`", self.at)
+        f.write_str(&what)?;
+        if self.at.is_empty() {
+            return Ok(());
+        }
+        write!(f, " at `{}`", self.at)
     }
 }
 
@@ -253,6 +261,7 @@ impl Field {
             default: None,
             change: None,
             doc: None,
+            view_skip: false,
         }
     }
 
@@ -271,8 +280,13 @@ impl Field {
         self
     }
 
+    pub fn with_view_skip(mut self) -> Self {
+        self.view_skip = true;
+        self
+    }
+
     /// The field's entry in the vocabulary form: its type's object with
-    /// `default`, `change` and `description` beside the type name.
+    /// `default`, `change`, `view` and `description` beside the type name.
     pub fn vocabulary(&self, docs: Docs) -> Result<Value, VocabError> {
         self.validate().map_err(|e| e.within(&self.name))?;
         Ok(self.entry(docs))
@@ -285,6 +299,9 @@ impl Field {
         }
         if let Some(change) = self.change {
             entry.insert("change".to_owned(), change.name().into());
+        }
+        if self.view_skip {
+            entry.insert("view".to_owned(), "skip".into());
         }
         if let (Docs::Include, Some(doc)) = (docs, &self.doc) {
             entry.insert("description".to_owned(), doc.as_str().into());
@@ -486,7 +503,9 @@ impl Type {
     /// A JSON Schema of the type's values, closed: a struct admits only its
     /// fields. It uses only keywords JSON Schema draft-07 and 2020-12 share,
     /// and describes the values in the form the canonical encoding reads
-    /// and writes.
+    /// and writes, with one exception: `integer` admits a number with a
+    /// zero fractional part, such as `1.0` or `1e2`, which the codec
+    /// refuses. No keyword both drafts share excludes it.
     pub fn json_schema(&self) -> Result<Value, VocabError> {
         self.validate()?;
         Ok(self.render_schema())
@@ -797,6 +816,21 @@ mod tests {
         assert_eq!(
             ty.vocabulary(Docs::Include).unwrap()["struct"]["description"]["description"],
             json!("A field named like the documentation key.")
+        );
+    }
+
+    #[test]
+    fn a_field_left_out_of_the_view_says_so() {
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new("cache", Type::Bool)
+                    .with_default(json!(false))
+                    .with_view_skip(),
+            ],
+        };
+        assert_eq!(
+            ty.vocabulary(Docs::Omit).unwrap(),
+            json!({"struct": {"cache": {"bool": {}, "default": false, "view": "skip"}}})
         );
     }
 

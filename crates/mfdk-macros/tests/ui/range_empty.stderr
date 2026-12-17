@@ -1,0 +1,5 @@
+error: `range` is empty
+ --> tests/ui/range_empty.rs:3:20
+  |
+3 |     #[mfdk(range = 2..=1)]
+  |                    ^

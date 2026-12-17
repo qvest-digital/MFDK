@@ -5,10 +5,13 @@
 //!   Schema.
 //! - [`codec`]: the one canonical encoding of a value of that vocabulary.
 //! - [`jcs`]: canonical JSON as RFC 8785 defines it, which both write.
+//! - [`declare`]: the Rust types of the vocabulary and the traits the
+//!   declaration derives implement.
 //!
 //! The crate links nothing native, so the declaration and its encodings are
 //! produced and checked on any build host.
 
 pub mod codec;
+pub mod declare;
 pub mod jcs;
 pub mod vocab;

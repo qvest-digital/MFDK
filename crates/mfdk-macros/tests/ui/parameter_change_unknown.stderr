@@ -1,0 +1,5 @@
+error: expected one of `roll`, `key`, `breaking`
+ --> tests/ui/parameter_change_unknown.rs:3:21
+  |
+3 |     #[mfdk(change = live, default = 0)]
+  |                     ^^^^
