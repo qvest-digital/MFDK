@@ -87,6 +87,12 @@ sequenceDiagram
   held back fails the attempt. Its product state is its own and is
   dropped at the hand-off: only the signal state moves. Until then the
   joiner reports its state not built.
+- **History.** Before the first attempt, every input with a committed
+  history must hold the joiner's read window plus 50 ms.
+  `Observed::join_history` answers the history a short input needs, a
+  configuration fix, or else the budget's `history`, the least history
+  less the read window ([Inputs](verification.md#inputs)). The caller
+  that starts the join runs it and refuses the join on a shortfall.
 - **Speed.** `Budget::judge` judges the replay from its eighth tick and
   50 ms of input on. At its measured speed it must catch up while the
   first inputs it read stay in the history less the read window:

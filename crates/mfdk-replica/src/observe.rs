@@ -10,8 +10,8 @@
 //! the descriptor gives. An engine requiring more than the checks allow
 //! cannot take part and is alarmed; the others' requirements are entered
 //! without it. Input liveness, an input's readable history and its flow
-//! definition are aggregates of the same reports. Each takes effect from
-//! its entry's apply point.
+//! are aggregates of the same reports. Each takes effect from its entry's
+//! apply point.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::NodeId;
 use crate::contact::Timing;
 use crate::entry::Body;
+use crate::report::InputRecord;
 
 const MS: u64 = 1_000_000;
 
@@ -275,24 +276,35 @@ impl Liveness {
     }
 }
 
-/// The value a strict majority of `values` holds.
-pub fn majority(values: &[u64]) -> Option<u64> {
+/// The value more than half of `voters` hold, each holding one of
+/// `values` or none.
+pub fn majority(values: &[u64], voters: usize) -> Option<u64> {
     values
         .iter()
         .copied()
-        .find(|v| 2 * values.iter().filter(|x| *x == v).count() > values.len())
+        .find(|v| 2 * values.iter().filter(|x| *x == v).count() > voters)
 }
 
-/// Whether an input's readable history covers a joining voter's read
-/// window, `(catchup + 2) tau + M + |d|`, plus the resync budget.
-pub fn history_fits(history: u64, catchup: u64, tau: u64, m: u64, offset: i64) -> bool {
+/// A voter's read window of an input, `(catchup + 2) tau + M + |d|`:
+/// how far behind the newest grain its reads of that input go. `None` on
+/// overflow.
+pub fn read_window(catchup: u64, tau: u64, m: u64, offset: i64) -> Option<u64> {
     catchup
-        .checked_add(2)
-        .and_then(|t| t.checked_mul(tau))
-        .and_then(|w| w.checked_add(m))
-        .and_then(|w| w.checked_add(offset.unsigned_abs()))
-        .and_then(|w| w.checked_add(RESYNC_NS))
-        .is_some_and(|need| history >= need)
+        .checked_add(2)?
+        .checked_mul(tau)?
+        .checked_add(m)?
+        .checked_add(offset.unsigned_abs())
+}
+
+/// An input whose committed history is shorter than a joining voter needs:
+/// its read window plus the resync budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryShort {
+    pub input: u16,
+    /// The history the voter needs, in ns.
+    pub need: u64,
+    /// The committed history, in ns.
+    pub have: u64,
 }
 
 /// The readable history of a flow ring of `grain_count` grains: one grain
@@ -331,6 +343,16 @@ pub fn clock_outliers(
         .collect()
 }
 
+/// An input's committed flow.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Flow {
+    /// The digest of the definition a strict majority of the engine voters
+    /// reads.
+    pub digest: u64,
+    /// The definition, when the leader that entered it read that flow.
+    pub definition: Option<String>,
+}
+
 /// The observations committed so far, as the state holds them.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Observed {
@@ -338,10 +360,10 @@ pub struct Observed {
     pub timing: Vec<(u64, Timing)>,
     /// Each input's state from each apply point on.
     pub live: BTreeMap<u16, Vec<(u64, bool)>>,
-    /// Each input's readable history, in ns.
-    pub history: BTreeMap<u16, u64>,
-    /// Each input's flow definition.
-    pub flow: BTreeMap<u16, String>,
+    /// Each input's readable history, in ns, from each apply point on.
+    pub history: BTreeMap<u16, Vec<(u64, u64)>>,
+    /// Each input's flow from each apply point on.
+    pub flow: BTreeMap<u16, Vec<(u64, Flow)>>,
     /// The voters whose clock the leader judged off the others'.
     pub clock_out: BTreeSet<NodeId>,
     /// The engine replicas' rank order from each apply point on, best
@@ -361,9 +383,9 @@ fn prune<T>(schedule: &mut Vec<(u64, T)>, through: u64) {
     schedule.drain(..i.saturating_sub(1));
 }
 
-fn at<T: Copy>(schedule: &[(u64, T)], t: u64) -> Option<T> {
+fn at<T>(schedule: &[(u64, T)], t: u64) -> Option<&T> {
     let i = schedule.partition_point(|(a, _)| *a <= t);
-    i.checked_sub(1).map(|i| schedule[i].1)
+    i.checked_sub(1).map(|i| &schedule[i].1)
 }
 
 impl Observed {
@@ -378,14 +400,25 @@ impl Observed {
                 apply_ns,
             } => keep(self.live.entry(*input).or_default(), *apply_ns, *live),
             Body::InputHistory {
-                input, history_ns, ..
-            } => {
-                self.history.insert(*input, *history_ns);
-            }
+                input,
+                history_ns,
+                apply_ns,
+            } => keep(
+                self.history.entry(*input).or_default(),
+                *apply_ns,
+                *history_ns,
+            ),
             Body::InputFlow {
-                input, definition, ..
+                input,
+                digest,
+                definition,
+                apply_ns,
             } => {
-                self.flow.insert(*input, definition.clone());
+                let flow = Flow {
+                    digest: *digest,
+                    definition: definition.clone(),
+                };
+                keep(self.flow.entry(*input).or_default(), *apply_ns, flow);
             }
             Body::ClockVerdict { voter, out: true } => {
                 self.clock_out.insert(*voter);
@@ -412,13 +445,115 @@ impl Observed {
 
     /// The timing for a tick that starts at `t`.
     pub fn timing_at(&self, t: u64) -> Option<Timing> {
-        at(&self.timing, t)
+        at(&self.timing, t).copied()
     }
 
     /// Whether `input` is up for a tick that starts at `t`: from an
     /// entry's apply point on, a down input's fill is state.
     pub fn live_at(&self, input: u16, t: u64) -> bool {
-        self.live.get(&input).and_then(|s| at(s, t)).unwrap_or(true)
+        self.live
+            .get(&input)
+            .and_then(|s| at(s, t))
+            .is_none_or(|l| *l)
+    }
+
+    /// The flow `input` reads for a tick that starts at `t`, once one was
+    /// committed.
+    pub fn flow_at(&self, input: u16, t: u64) -> Option<&Flow> {
+        self.flow.get(&input).and_then(|s| at(s, t))
+    }
+
+    /// The input observations the leader enters at `apply_ns`, from the
+    /// engines' input records ([`crate::contact::Contact::input_records`])
+    /// when `engines` engine voters are counted:
+    ///
+    /// - `InputHistory` where the least history over the records differs
+    ///   from the one in force at `apply_ns`;
+    /// - `InputFlow` where a strict majority of the counted engines reads a
+    ///   flow other than the one in force at `apply_ns`. `own` gives the
+    ///   leader's definition of an input when its own flow has the digest
+    ///   asked for; without it the entry carries the digest alone.
+    ///
+    /// Each engine votes once per input: records of one engine that name
+    /// two flows count for neither. A value scheduled past `apply_ns` is
+    /// compared once it is in force.
+    pub fn input_entries(
+        &self,
+        records: &[(NodeId, InputRecord)],
+        engines: usize,
+        own: impl Fn(u16, u64) -> Option<String>,
+        apply_ns: u64,
+    ) -> Vec<Body> {
+        // Per input and engine: the least history and the one digest.
+        let mut votes: BTreeMap<(u16, NodeId), (u64, Option<u64>)> = BTreeMap::new();
+        for (voter, r) in records {
+            votes
+                .entry((r.input, *voter))
+                .and_modify(|(h, d)| {
+                    *h = (*h).min(r.history_ns);
+                    *d = d.filter(|d| *d == r.flow);
+                })
+                .or_insert((r.history_ns, Some(r.flow)));
+        }
+        let inputs: BTreeSet<u16> = votes.keys().map(|(input, _)| *input).collect();
+        let mut entries = Vec::new();
+        for input in inputs {
+            let of = || {
+                votes
+                    .range((input, 0)..=(input, NodeId::MAX))
+                    .map(|(_, v)| v)
+            };
+            let last_history = self.history.get(&input).and_then(|s| at(s, apply_ns));
+            let least = of().map(|(h, _)| *h).min();
+            if let Some(history_ns) = least.filter(|h| last_history != Some(h)) {
+                entries.push(Body::InputHistory {
+                    input,
+                    history_ns,
+                    apply_ns,
+                });
+            }
+            let digests: Vec<u64> = of().filter_map(|(_, d)| *d).collect();
+            let last = self.flow_at(input, apply_ns);
+            let changed = |d: &u64| last.is_none_or(|f| f.digest != *d);
+            if let Some(digest) = majority(&digests, engines).filter(changed) {
+                entries.push(Body::InputFlow {
+                    input,
+                    digest,
+                    definition: own(input, digest),
+                    apply_ns,
+                });
+            }
+        }
+        entries
+    }
+
+    /// The join budget's history ([`crate::join::Budget::history`]) of a
+    /// voter joining at `t` whose read window of each input `windows` gives
+    /// ([`read_window`]): the least history in force at `t` less the
+    /// window, over the inputs with a committed history. An input whose
+    /// history does not cover its window plus the resync budget refuses
+    /// the join, naming the history it needs. An input no engine reported has no ring to replay
+    /// from and bounds nothing.
+    pub fn join_history(
+        &self,
+        t: u64,
+        windows: impl IntoIterator<Item = (u16, u64)>,
+    ) -> Result<u64, HistoryShort> {
+        let mut least = u64::MAX;
+        for (input, window) in windows {
+            let Some(&have) = self.history.get(&input).and_then(|s| at(s, t)) else {
+                continue;
+            };
+            // A window too large to add the budget to needs more than any
+            // history holds.
+            let need = window.checked_add(RESYNC_NS);
+            if need.is_none_or(|n| have < n) {
+                let need = need.unwrap_or(u64::MAX);
+                return Err(HistoryShort { input, need, have });
+            }
+            least = least.min(have - window);
+        }
+        Ok(least)
     }
 
     /// Drops the changes that no tick from `through` on reads: the state
@@ -427,6 +562,12 @@ impl Observed {
         prune(&mut self.timing, through);
         prune(&mut self.baselines, through);
         for s in self.live.values_mut() {
+            prune(s, through);
+        }
+        for s in self.flow.values_mut() {
+            prune(s, through);
+        }
+        for s in self.history.values_mut() {
             prune(s, through);
         }
     }
@@ -579,20 +720,235 @@ mod tests {
         assert_eq!(Liveness::new(100 * MS).hold, 200 * MS);
     }
 
-    #[test]
-    fn a_join_needs_history_for_its_window_and_the_resync_budget() {
-        // (1 + 2) 20 + 30 + 5 + 50 = 145 ms.
-        let need = 145 * MS;
-        assert!(history_fits(need, 1, TAU, 30 * MS, -5 * MS as i64));
-        assert!(!history_fits(need - 1, 1, TAU, 30 * MS, 5 * MS as i64));
-        assert_eq!(readable_history(8, TAU), 140 * MS);
+    fn record(input: u16, history_ns: u64, flow: u64) -> InputRecord {
+        InputRecord {
+            input,
+            history_ns,
+            flow,
+        }
     }
 
+    fn history(input: u16, history_ns: u64) -> Body {
+        history_at(input, history_ns, 0)
+    }
+
+    fn history_at(input: u16, history_ns: u64, apply_ns: u64) -> Body {
+        Body::InputHistory {
+            input,
+            history_ns,
+            apply_ns,
+        }
+    }
+
+    fn flow(input: u16, digest: u64, definition: Option<&str>, apply_ns: u64) -> Body {
+        Body::InputFlow {
+            input,
+            digest,
+            definition: definition.map(str::to_owned),
+            apply_ns,
+        }
+    }
+
+    // The window at catch-up 1, 50p, M 30 ms and d -5 ms is (1 + 2) 20 +
+    // 30 + 5 = 95 ms; a join needs it and 50 ms more. Input 2's 160 ms
+    // leaves the most, input 1's 145 ms the least: 50 ms. Below 145 ms the
+    // join is refused, naming 145 ms; an input never reported bounds
+    // nothing.
     #[test]
-    fn a_majority_needs_more_than_half() {
-        assert_eq!(majority(&[1, 1, 2]), Some(1));
-        assert_eq!(majority(&[1, 2]), None);
-        assert_eq!(majority(&[]), None);
+    fn a_join_needs_history_for_its_window_and_the_resync_budget() {
+        let window = read_window(1, TAU, 30 * MS, -5 * MS as i64).unwrap();
+        assert_eq!(window, 95 * MS);
+        assert_eq!(read_window(u64::MAX, TAU, 0, 0), None);
+        assert_eq!(readable_history(8, TAU), 140 * MS);
+        let mut o = Observed::default();
+        assert_eq!(o.join_history(0, [(1, window)]), Ok(u64::MAX));
+        o.apply(&history(1, 145 * MS));
+        o.apply(&history(2, 160 * MS));
+        assert_eq!(o.join_history(0, [(1, window), (2, window)]), Ok(50 * MS));
+        o.apply(&history(1, 145 * MS - 1));
+        let short = HistoryShort {
+            input: 1,
+            need: 145 * MS,
+            have: 145 * MS - 1,
+        };
+        assert_eq!(o.join_history(0, [(2, window), (1, window)]), Err(short));
+        assert_eq!(o.join_history(0, [(2, window), (3, window)]), Ok(65 * MS));
+    }
+
+    // Three engines counted: input 1's flow 7 is read by two, a majority,
+    // and input 2's flows by one each, none. The history is the least
+    // over the engines, and the leader, reading flow 7, attaches its
+    // definition.
+    #[test]
+    fn the_leader_enters_the_least_history_and_the_majority_flow() {
+        let records = [
+            (1, record(1, 140 * MS, 7)),
+            (2, record(1, 120 * MS, 7)),
+            (3, record(1, 160 * MS, 8)),
+            (1, record(2, 140 * MS, 5)),
+            (2, record(2, 140 * MS, 6)),
+        ];
+        let own = |input, digest| (input == 1 && digest == 7).then(|| "seven".to_owned());
+        let o = Observed::default();
+        assert_eq!(
+            o.input_entries(&records, 3, own, 9),
+            [
+                Body::InputHistory {
+                    input: 1,
+                    history_ns: 120 * MS,
+                    apply_ns: 9
+                },
+                flow(1, 7, Some("seven"), 9),
+                Body::InputHistory {
+                    input: 2,
+                    history_ns: 140 * MS,
+                    apply_ns: 9
+                },
+            ]
+        );
+        // An engine counted without a record of input 1 keeps flow 7 from
+        // a majority of four.
+        let none: [Body; 1] = [Body::InputHistory {
+            input: 1,
+            history_ns: 120 * MS,
+            apply_ns: 9,
+        }];
+        assert_eq!(o.input_entries(&records[..3], 4, own, 9), none);
+    }
+
+    // The leader reading another flow than the majority's enters the
+    // majority's digest alone. Once committed, the same values enter
+    // nothing; a new majority flow enters again.
+    #[test]
+    fn an_input_observation_enters_only_a_change() {
+        let records = [(1, record(1, 140 * MS, 7)), (2, record(1, 140 * MS, 7))];
+        let mut o = Observed::default();
+        let entries = o.input_entries(&records, 3, |_, _| None, 9);
+        assert_eq!(entries[1], flow(1, 7, None, 9));
+        for e in &entries {
+            o.apply(e);
+        }
+        assert!(o.input_entries(&records, 3, |_, _| None, 10).is_empty());
+        let moved = [(1, record(1, 140 * MS, 8)), (2, record(1, 140 * MS, 8))];
+        let entries = o.input_entries(&moved, 3, |_, _| None, 10);
+        assert_eq!(entries, [flow(1, 8, None, 10)]);
+    }
+
+    // One engine votes once per input: two records of flow 7 from engine
+    // 1 make no majority of three, and engine 1 naming flows 7 and 8
+    // counts for neither, so engine 2 alone holds 7.
+    #[test]
+    fn an_engine_votes_once_per_input() {
+        let o = Observed::default();
+        let twice = [(1, record(1, 140 * MS, 7)), (1, record(1, 140 * MS, 7))];
+        let flows = |records: &[(NodeId, InputRecord)]| {
+            let entries = o.input_entries(records, 3, |_, _| None, 9);
+            entries
+                .into_iter()
+                .filter(|e| matches!(e, Body::InputFlow { .. }))
+                .count()
+        };
+        assert_eq!(flows(&twice), 0);
+        let torn = [
+            (1, record(1, 140 * MS, 7)),
+            (1, record(1, 130 * MS, 8)),
+            (2, record(1, 140 * MS, 7)),
+        ];
+        assert_eq!(flows(&torn), 0);
+        assert_eq!(flows(&[torn[0], torn[2]]), 1);
+        let least = o.input_entries(&torn, 3, |_, _| None, 9);
+        assert_eq!(least, [history_at(1, 130 * MS, 9)]);
+    }
+
+    // A window too large to add the resync budget to needs more than any
+    // history holds.
+    #[test]
+    fn a_window_past_64_bits_refuses_the_join() {
+        let mut o = Observed::default();
+        o.apply(&history(1, u64::MAX));
+        let short = HistoryShort {
+            input: 1,
+            need: u64::MAX,
+            have: u64::MAX,
+        };
+        assert_eq!(o.join_history(0, [(1, u64::MAX)]), Err(short));
+        assert_eq!(
+            o.join_history(0, [(1, u64::MAX - RESYNC_NS)]),
+            Ok(RESYNC_NS)
+        );
+    }
+
+    // A larger history admits a join only from its apply point: before
+    // it, the smaller one in force refuses a window of 120 ms.
+    #[test]
+    fn a_history_applies_from_its_apply_point() {
+        let mut o = Observed::default();
+        o.apply(&history(1, 145 * MS));
+        o.apply(&history_at(1, 200 * MS, 100));
+        let window = [(1, 120 * MS)];
+        let short = HistoryShort {
+            input: 1,
+            need: 170 * MS,
+            have: 145 * MS,
+        };
+        assert_eq!(o.join_history(99, window), Err(short));
+        assert_eq!(o.join_history(100, window), Ok(80 * MS));
+        o.prune(150);
+        assert_eq!(o.history[&1], [(100, 200 * MS)]);
+    }
+
+    // The leader compares with the flow in force at its apply point, in
+    // whatever order the schedule was committed: flow 7 in force at 400
+    // enters nothing although 8 is scheduled from 500, and from 500 on
+    // the majority's 7 is entered again.
+    #[test]
+    fn the_flow_in_force_is_the_one_compared() {
+        let mut o = Observed::default();
+        o.apply(&flow(1, 8, None, 500));
+        o.apply(&flow(1, 7, None, 300));
+        let of = |d| [(1, record(1, 140 * MS, d)), (2, record(1, 140 * MS, d))];
+        let flows = |d, at| {
+            let entries = o.input_entries(&of(d), 3, |_, _| None, at);
+            entries
+                .into_iter()
+                .filter(|e| matches!(e, Body::InputFlow { .. }))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flows(7, 400), []);
+        assert_eq!(flows(8, 400), [flow(1, 8, None, 400)]);
+        assert_eq!(flows(7, 600), [flow(1, 7, None, 600)]);
+        assert_eq!(flows(8, 600), []);
+    }
+
+    // A flow applies from its apply point, and a prune keeps the one in
+    // force.
+    #[test]
+    fn a_flow_applies_from_its_apply_point() {
+        let mut o = Observed::default();
+        o.apply(&flow(1, 7, Some("seven"), 100));
+        o.apply(&flow(1, 8, None, 200));
+        assert_eq!(o.flow_at(1, 99), None);
+        assert_eq!(o.flow_at(1, 100).map(|f| f.digest), Some(7));
+        let eight = Flow {
+            digest: 8,
+            definition: None,
+        };
+        assert_eq!(o.flow_at(1, 200), Some(&eight));
+        assert_eq!(o.flow_at(2, 200), None);
+        o.prune(150);
+        assert_eq!(o.flow[&1].len(), 2);
+        o.prune(250);
+        assert_eq!(o.flow[&1], [(200, eight)]);
+    }
+
+    // A voter that holds no value counts against every value.
+    #[test]
+    fn a_majority_needs_more_than_half_of_the_voters() {
+        assert_eq!(majority(&[1, 1, 2], 3), Some(1));
+        assert_eq!(majority(&[1, 1], 3), Some(1));
+        assert_eq!(majority(&[1, 1], 4), None);
+        assert_eq!(majority(&[1, 2], 2), None);
+        assert_eq!(majority(&[], 0), None);
     }
 
     // Offsets 0, 1, 2 and 30 ms: median 1, MAD 1, so the bound is 4 MAD,

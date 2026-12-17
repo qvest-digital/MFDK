@@ -144,10 +144,40 @@ ticks, at least two, before the leader enters `InputLiveness`. From its
 apply point the input's fill is state.
 
 Engines also report each input's readable history, `(grainCount - 1)`
-grains of its flow, and a digest of its flow definition. `InputHistory`
-carries the least history over the engines, `InputFlow` the definition a
-strict majority reads. A joining voter needs history for its read
-window, `(catchup + 2) tau + M + |d|`, plus a resync budget of 50 ms.
+grains of its flow, and a digest of its flow definition. The leader
+enters, from the records of the engines it counts:
+
+- `InputHistory`, the least history over the engines, when it differs
+  from the one in force at the entry's apply point;
+- `InputFlow`, the digest more than half of the counted engines report,
+  when it differs from the last committed digest. An engine counted
+  without a record of the input counts against every digest.
+
+```mermaid
+flowchart LR
+    E1[engine: digest A] --> L{more than half<br/>of the engines?}
+    E2[engine: digest A] --> L
+    E3[engine: digest B] --> L
+    L -- no --> N[nothing entered]
+    L -- "yes: A" --> O{leader's own<br/>flow is A?}
+    O -- yes --> W["InputFlow A + definition"]
+    O -- no --> D[InputFlow A, digest alone]
+    W --> R[replica: own digest A?]
+    D --> R
+```
+
+No replica fetches a definition it lacks. A replica compares the
+committed digest with its own flow's: one that reads another flow does
+not read the input the set reads. The flow applies from the entry's
+apply point, so a tick reads the flow in force at its start.
+
+A joining voter's read window of an input is `(catchup + 2) tau + M +
+|d|`. Each input's history in force when the join starts must cover the
+window plus a resync budget of 50 ms; `Observed::join_history` answers
+the shortfall, naming the history needed, or the join budget's history,
+the least history less the window over the inputs. An input no engine
+reported bounds nothing. The caller that starts a join runs this check
+and refuses the join on a shortfall.
 
 The committed observations and clock verdicts are part of the state
 snapshot.

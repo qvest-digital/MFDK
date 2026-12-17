@@ -293,11 +293,14 @@ pub enum Body {
         history_ns: u64,
         apply_ns: u64,
     },
-    /// An observation: the flow definition of input `input` a majority of
-    /// the engine voters reads.
+    /// An observation: input `input` reads, from `apply_ns` on, the flow
+    /// a strict majority of the engine voters reads, by the digest of its
+    /// definition. The definition comes with it only when the leader reads
+    /// that flow too; a replica compares the digest with its own flow's.
     InputFlow {
         input: u16,
-        definition: String,
+        digest: u64,
+        definition: Option<String>,
         apply_ns: u64,
     },
     /// The leader judged `voter`'s clock off the others' (`out`), or back
