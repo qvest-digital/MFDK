@@ -152,6 +152,14 @@ pub struct Own {
     /// The start of the first tick from which this engine is withdrawn:
     /// it commits only through on evidence.
     pub withdrawn: Option<u64>,
+    /// The kernel's TAI offset on the sender's node, in whole seconds.
+    pub tai_offset_s: i32,
+    /// When the sender's clock last stepped, on its clock after the step.
+    /// A peer drops its exchanges with the sender from before it.
+    pub stepped_at: Option<u64>,
+    /// The sender's clock lay within g of a majority when it built the
+    /// report.
+    pub clock_verified: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +207,9 @@ pub(crate) fn full() -> Report {
         processed: Some(u64::MAX),
         build_ns: Some(u64::MAX),
         withdrawn: Some(u64::MAX),
+        tai_offset_s: i32::MIN,
+        stepped_at: Some(u64::MAX),
+        clock_verified: true,
     };
     let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
     let mut r = Report {

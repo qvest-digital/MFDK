@@ -314,7 +314,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
         let now = tai_now();
-        contact.record_jitter(now.saturating_sub(next));
+        contact.record_jitter(now.saturating_sub(next), now);
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         for slot in inboxes {
             let Some((len, at)) = slot.take(&mut frame[..]) else {

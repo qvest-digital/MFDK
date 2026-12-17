@@ -12,9 +12,13 @@
 //!
 //! Each engine voter decides every tick of one output with the real
 //! [`withhold::step`]: it commits a fenced tick that nothing degraded,
-//! holds one that an unresolved entry, an entry missing its body or a
-//! clock not yet within g degrades, and commits that one through only on
-//! the other voters' statuses. A case can cut the reports of one link.
+//! holds one that an unresolved entry or an entry missing its body
+//! degrades, and commits that one through only on the other voters'
+//! statuses. A voter whose clock is not within g withholds. By default a
+//! voter's clock counts as within g while its offset from true time is,
+//! so offsets reach 2g between voters, the bound the fence must hold to;
+//! a case can take the contact core's own clock verification instead. A
+//! case can cut the reports of one link.
 //! The content of a tick is the entries held in time up to it; an
 //! unresolved entry is left out. The run reports every tick two voters
 //! committed with different content.
@@ -135,6 +139,9 @@ pub struct Case {
     pub stamps: Vec<(u64, u64)>,
     /// One-way delay range of every message, in ns.
     pub delay: (u64, u64),
+    /// Each voter's clock counts as within g by the contact core's clock
+    /// verification, not by its offset from true time.
+    pub verify_clocks: bool,
 }
 
 impl Case {
@@ -165,6 +172,7 @@ impl Case {
             extra_ticks: 2,
             stamps: vec![],
             delay: (100_000, 600_000),
+            verify_clocks: false,
         }
     }
 }
@@ -538,10 +546,15 @@ impl Sim<'_> {
                     due: end + case.margin,
                 },
                 k: 0,
-                digest: missing | u64::from(voter.starting),
-                may_commit_through: !voter.starting,
+                digest: missing,
+                may_commit_through: true,
                 rank: 0,
                 diverged: false,
+                clock_verified: if case.verify_clocks {
+                    voter.contact.clock_verified(now)
+                } else {
+                    !voter.starting
+                },
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {
                 return;

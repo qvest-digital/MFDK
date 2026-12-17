@@ -9,6 +9,7 @@
 //! stay within their capacities.
 
 use heapless::Vec as Fixed;
+use mfdk_time::window::{Histogram, Window};
 use openraft::{EntryPayload, LogId};
 
 use crate::NodeId;
@@ -34,11 +35,11 @@ const KNOWN: usize = 4096 + crate::report::LISTED;
 /// allocate; none is dropped before its `until`.
 const TICKS: usize = 256;
 
-/// Samples before a measurement counts.
-const MEASURED: u64 = 10_000;
+/// The bucket width of the contact measurements, in ns.
+const BUCKET: u64 = 50_000;
 
-/// p99.99, in parts per million.
-const P9999: u64 = 999_900;
+/// The clock exchanges kept per peer for its offset estimate.
+const EXCHANGES: usize = 64;
 
 /// The set's timing values, in ns: contact window w, clock guard g, hold
 /// D, and the lead cap.
@@ -93,61 +94,30 @@ pub struct Known {
     pub restored: bool,
 }
 
-/// Counts of samples in buckets of 50 us, the last for 12.8 ms and above.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Histogram {
-    buckets: [u64; Self::BUCKETS + 1],
-    count: u64,
-}
-
-impl Default for Histogram {
-    fn default() -> Self {
-        Histogram {
-            buckets: [0; Self::BUCKETS + 1],
-            count: 0,
-        }
-    }
-}
-
-impl Histogram {
-    const BUCKET: u64 = 50_000;
-    const BUCKETS: usize = 256;
-
-    pub fn record(&mut self, ns: u64) {
-        let i = ((ns / Self::BUCKET) as usize).min(Self::BUCKETS);
-        self.buckets[i] += 1;
-        self.count += 1;
-    }
-
-    pub fn count(&self) -> u64 {
-        self.count
-    }
-
-    /// The upper bound of the bucket holding the `ppm` quantile, in ns, and
-    /// `u64::MAX` past the last bound.
-    pub fn quantile(&self, ppm: u64) -> Option<u64> {
-        let rank = (self.count * ppm).div_ceil(1_000_000).max(1);
-        let mut seen = 0;
-        for (i, n) in self.buckets.iter().enumerate() {
-            seen += n;
-            if seen >= rank {
-                return Some(if i == Self::BUCKETS {
-                    u64::MAX
-                } else {
-                    (i as u64 + 1) * Self::BUCKET
-                });
-            }
-        }
-        None
-    }
-}
-
-/// The contact measurements: the send jitter J_c, and the round trip to
-/// each peer by its role.
-#[derive(Clone, Debug, Default)]
+/// The contact measurements over their window: the send jitter J_c, and
+/// the round trip to each peer by its role.
+#[derive(Clone, Debug)]
 pub struct Stats {
     pub jitter: Histogram,
     pub rtt: Fixed<(NodeId, Role, Histogram), { crate::report::HEARD }>,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Stats {
+            jitter: Histogram::new(BUCKET),
+            rtt: Fixed::new(),
+        }
+    }
+}
+
+/// One four-timestamp exchange with a peer: the peer's clock less this
+/// voter's, and the round trip less the time the peer held the report,
+/// in ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Exchange {
+    offset: i64,
+    rtt: u64,
 }
 
 struct Peer {
@@ -160,7 +130,12 @@ struct Peer {
     silent_until: Option<u64>,
     /// The highest echo counted as a round trip.
     echoed: u64,
-    rtt: Histogram,
+    rtt: Window,
+    /// The latest exchanges, oldest first, since the last clock step on
+    /// either side.
+    exchanges: Fixed<Exchange, EXCHANGES>,
+    /// The peer's newest clock step it reported.
+    stepped_at: Option<u64>,
 }
 
 impl Peer {
@@ -214,6 +189,9 @@ pub struct Contact {
     config: Config,
     addressees: Ids,
     seq: u64,
+    /// The seq of the last report sent before this voter's clock last
+    /// stepped: an echo of it or of an earlier one spans the step.
+    stepped_seq: u64,
     /// The seq and send time of each report sent, by seq modulo the length.
     sent: Box<[(u64, u64); SENT]>,
     peers: Vec<Peer>,
@@ -224,7 +202,7 @@ pub struct Contact {
     estimate: Option<u64>,
     slack: Fixed<Slack, SLACK>,
     slack_dropped: u64,
-    jitter: Histogram,
+    jitter: Window,
     ticks: Vec<Status>,
     /// The function state differs from what the log decided: every tick
     /// is withheld until a resync.
@@ -261,6 +239,7 @@ impl Contact {
             config: Config::default(),
             addressees: Ids::new(),
             seq: 0,
+            stepped_seq: 0,
             sent: Box::new([(0, 0); SENT]),
             peers: Vec::with_capacity(crate::report::HEARD),
             known: Vec::with_capacity(KNOWN),
@@ -269,7 +248,7 @@ impl Contact {
             estimate: None,
             slack: Fixed::new(),
             slack_dropped: 0,
-            jitter: Histogram::default(),
+            jitter: Window::new(BUCKET, 0),
             ticks: Vec::with_capacity(TICKS),
             diverged: false,
             slack_in: Fixed::new(),
@@ -326,11 +305,16 @@ impl Contact {
         std::iter::once((self.own, 0)).chain(peers)
     }
 
-    /// E: the most advanced processed end of a counted engine, each aged by
-    /// the time since its report arrived. Only this voter's clock enters
-    /// it, so the leader's clock offset does not move it.
+    /// E: the most advanced processed end of this voter and of each
+    /// counted engine whose clock is verified, each aged by the time since
+    /// its report arrived. A peer's processed end is a time on its own
+    /// clock, so one out of guard or fenced by a clock step does not count;
+    /// the leader's clock offset does not move E, since only this voter's
+    /// clock ages it.
     pub fn estimate(&self, now: u64) -> Option<u64> {
-        self.counted_own(now)
+        let peers = self.counted_own(now).skip(1);
+        std::iter::once((self.own, 0))
+            .chain(peers.filter(|(own, _)| own.clock_verified))
             .filter_map(|(own, age)| own.processed.map(|p| p.saturating_add(age)))
             .max()
     }
@@ -381,9 +365,73 @@ impl Contact {
         self.slack_dropped
     }
 
-    /// Records how late the period that builds the next reports started.
-    pub fn record_jitter(&mut self, ns: u64) {
-        self.jitter.record(ns);
+    /// Records how late the period that builds the next reports, starting
+    /// at `now`, started.
+    pub fn record_jitter(&mut self, ns: u64, now: u64) {
+        self.jitter.record(ns, now);
+    }
+
+    /// The kernel's TAI offset on this voter's node, in whole seconds. A
+    /// peer counts towards this voter's clock majority only at the same
+    /// offset.
+    pub fn set_tai_offset(&mut self, seconds: i32) {
+        self.own.tai_offset_s = seconds;
+    }
+
+    /// This voter's TAI clock stepped against its monotonic clock at
+    /// `now`, on the clock after the step. Every exchange measured so far
+    /// is dropped, here and, once the reports carry the step, on every
+    /// peer: the voter is clock-unverified until fresh exchanges place it
+    /// within g of a majority again.
+    pub fn clock_step(&mut self, now: u64) {
+        self.own.stepped_at = Some(now);
+        self.stepped_seq = self.seq;
+        self.own.clock_verified = false;
+        for p in &mut self.peers {
+            p.exchanges.clear();
+        }
+    }
+
+    /// The offset of `peer`'s clock against this voter's, from the
+    /// exchange of lowest round trip among its last 64, and that
+    /// exchange's one-way delay, half its round trip.
+    pub fn clock_offset(&self, peer: NodeId) -> Option<(i64, u64)> {
+        let p = self.peer(peer)?;
+        let best = p.exchanges.iter().min_by_key(|x| x.rtt)?;
+        Some((best.offset, best.rtt / 2))
+    }
+
+    /// Whether `peer`'s clock lies within g of this voter's: the estimate
+    /// plus its one-way delay within g, so that two voters within g of a
+    /// third are within 2g of each other whatever the estimate's error.
+    fn within_guard(&self, peer: &Peer, now: u64) -> bool {
+        let g = self.timing(now).g;
+        let same_offset = peer
+            .last
+            .as_ref()
+            .is_some_and(|r| r.own.tai_offset_s == self.own.tai_offset_s);
+        let best = peer.exchanges.iter().min_by_key(|x| x.rtt);
+        same_offset
+            && best.is_some_and(|x| {
+                u128::from(x.offset.unsigned_abs()) + u128::from(x.rtt / 2) <= u128::from(g)
+            })
+    }
+
+    /// Whether this voter's clock lies within g of a majority of every set
+    /// of its configuration, itself included: of voters it does not hold
+    /// silent, at its own kernel TAI offset, by [`Contact::clock_offset`].
+    /// A voter produces output only while it is.
+    pub fn clock_verified(&self, now: u64) -> bool {
+        let within = |v: NodeId| {
+            v == self.me
+                || !self.silent(v, now) && self.peer(v).is_some_and(|p| self.within_guard(p, now))
+        };
+        !self.config.sets.is_empty()
+            && self
+                .config
+                .sets
+                .iter()
+                .all(|set| 2 * set.iter().filter(|&&v| within(v)).count() > set.len())
     }
 
     fn timing_at(&self, key: (u64, u64)) -> Timing {
@@ -620,6 +668,7 @@ impl Contact {
         }
         let silence = self.timing(now).silence();
         let sent_at = self.sent_at(report.echo.map_or(0, |e| e.seq));
+        let stepped_seq = self.stepped_seq;
         let Some(peer) = self.peer_mut(report.from) else {
             return;
         };
@@ -637,6 +686,10 @@ impl Contact {
         if peer.silent(received_at, silence) {
             peer.silent_until = Some(received_at);
         }
+        if peer.stepped_at != report.own.stepped_at {
+            peer.stepped_at = report.own.stepped_at;
+            peer.exchanges.clear();
+        }
         if let (Some(echo), Some(t1)) = (report.echo, sent_at)
             && echo.seq > peer.echoed
         {
@@ -644,8 +697,28 @@ impl Contact {
             // received here.
             let away = received_at.saturating_sub(t1);
             let held = report.sent_at.saturating_sub(echo.received_at);
-            peer.rtt.record(away.saturating_sub(held));
+            peer.rtt.record(away.saturating_sub(held), received_at);
             peer.echoed = echo.seq;
+            // An exchange counts for the clock only when no step on either
+            // side falls inside it, and when its times are consistent: a
+            // step back on the peer between its receipt and its send shows
+            // as a send before the receipt.
+            let after_own = echo.seq > stepped_seq;
+            let after_peer = peer.stepped_at.is_none_or(|s| echo.received_at >= s);
+            let consistent = report.sent_at >= echo.received_at && held <= away;
+            if after_own && after_peer && consistent {
+                let offset = (i128::from(echo.received_at) - i128::from(t1)
+                    + i128::from(report.sent_at)
+                    - i128::from(received_at))
+                    / 2;
+                if peer.exchanges.is_full() {
+                    peer.exchanges.remove(0);
+                }
+                let _ = peer.exchanges.push(Exchange {
+                    offset: offset.clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+                    rtt: away - held,
+                });
+            }
         }
         peer.rx_at = received_at;
         peer.last = Some(report.clone());
@@ -688,7 +761,9 @@ impl Contact {
                     rx_at: 0,
                     silent_until: None,
                     echoed: 0,
-                    rtt: Histogram::default(),
+                    rtt: Window::new(BUCKET, 0),
+                    exchanges: Fixed::new(),
+                    stepped_at: None,
                 });
                 self.peers.len() - 1
             }
@@ -1082,20 +1157,20 @@ impl Contact {
 
     /// The w this voter's measurements require: two periods, the p99.99
     /// round trip to the engine peers in contact, the p99.99 send jitter
-    /// and 2 ms. A witness's round trips never count, and a witness
-    /// requires none.
+    /// and 2 ms, each over the last 300 s and from 10^4 samples. A
+    /// witness's round trips never count, and a witness requires none.
     pub fn required_w(&self, now: u64) -> Option<u64> {
-        if self.own.role == Role::Witness || self.jitter.count() < MEASURED {
+        if self.own.role == Role::Witness {
             return None;
         }
         let rtt = self
             .peers
             .iter()
-            .filter(|p| !self.silent(p.id, now) && p.rtt.count() >= MEASURED)
+            .filter(|p| !self.silent(p.id, now))
             .filter(|p| p.last.as_ref().is_some_and(|r| r.own.role == Role::Engine))
-            .filter_map(|p| p.rtt.quantile(P9999))
+            .filter_map(|p| p.rtt.p9999())
             .max()?;
-        let jitter = self.jitter.quantile(P9999)?;
+        let jitter = self.jitter.p9999()?;
         Some(
             (2 * PERIOD + 2_000_000)
                 .saturating_add(rtt)
@@ -1104,12 +1179,12 @@ impl Contact {
     }
 
     pub fn stats(&self, into: &mut Stats) {
-        into.jitter.clone_from(&self.jitter);
+        into.jitter.clone_from(self.jitter.total());
         into.rtt.clear();
         for p in &self.peers {
             let role = p.last.as_ref().map_or(Role::Engine, |r| r.own.role);
-            if into.rtt.push((p.id, role, Histogram::default())).is_ok() {
-                into.rtt.last_mut().unwrap().2.clone_from(&p.rtt);
+            if into.rtt.push((p.id, role, Histogram::new(BUCKET))).is_ok() {
+                into.rtt.last_mut().unwrap().2.clone_from(p.rtt.total());
             }
         }
     }
@@ -1122,6 +1197,11 @@ impl Contact {
         // numbers its reports above those of its earlier process.
         self.seq = (self.seq + 1).max(now / PERIOD + 1);
         self.sent[self.seq as usize % SENT] = (self.seq, now);
+        self.jitter.advance(now);
+        for p in &mut self.peers {
+            p.rtt.advance(now);
+        }
+        self.own.clock_verified = self.clock_verified(now);
         let required_w = self.required_w(now);
         let silence = self.timing(now).silence();
         let cap = self.timing(now);
@@ -1760,7 +1840,10 @@ mod tests {
         cs[0].set_processed(Some(100 * MS), Some(MS));
         cs[1].set_processed(Some(104 * MS), Some(30 * MS));
         cs[2].set_processed(Some(90 * MS), None);
-        round(&mut cs, 0, &[]);
+        // Two rounds measure the clocks, the third reports them verified.
+        for _ in 0..3 {
+            round(&mut cs, 0, &[]);
+        }
         assert_eq!(cs[0].estimate(3 * MS), Some(107 * MS));
         assert_eq!(cs[0].build_lead(3 * MS), 30 * MS);
         // 2 silent: no longer counted.
@@ -1811,14 +1894,147 @@ mod tests {
         assert_eq!(relayed.unwrap(), [1, 3]);
     }
 
+    /// Rounds in which voter i's clock reads true time plus `offsets[i]`
+    /// and every report takes `delay`.
+    fn skewed(cs: &mut [Contact], offsets: &[i64], from: u64, to: u64, delay: u64) {
+        let local = |i: usize, t: u64| t.checked_add_signed(offsets[i]).unwrap();
+        for t in (from..to).step_by(PERIOD as usize) {
+            let mut sent = std::vec::Vec::new();
+            for (i, c) in cs.iter_mut().enumerate() {
+                c.period(local(i, t), |to, r| sent.push((to as usize - 1, r.clone())));
+            }
+            for (to, r) in sent {
+                let at = local(to, t + delay);
+                cs[to].fold(&r, at, at);
+            }
+        }
+    }
+
+    const START: u64 = 1_000 * MS;
+
+    // g is 6 ms: 0 and 4 ms are within it, 0 and 8 ms are not, so the
+    // middle voter is within g of all and each outer one of a majority.
+    // At 7 ms and -7 ms, 0 is within g of nobody and 7 of nobody.
+    #[test]
+    fn a_clock_within_g_of_a_majority_is_verified() {
+        let mut cs = mesh(3);
+        let offsets = [0, 4 * MS as i64, 8 * MS as i64];
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+        let at = |i: usize| START + 10 * PERIOD + offsets[i] as u64;
+        assert!((0..3).all(|i| cs[i].clock_verified(at(i))));
+        let (offset, delay) = cs[0].clock_offset(3).unwrap();
+        assert_eq!((offset, delay), (8 * MS as i64, 100_000));
+
+        let mut cs = mesh(3);
+        let offsets = [0, 7 * MS as i64, -7 * MS as i64];
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 100_000);
+        let at = |i: usize| {
+            (START + 10 * PERIOD)
+                .checked_add_signed(offsets[i])
+                .unwrap()
+        };
+        assert!((0..3).all(|i| !cs[i].clock_verified(at(i))));
+    }
+
+    // Within g by its estimate, but not once the exchange's one-way delay
+    // is added: 5.5 ms plus 0.6 ms is past 6 ms.
+    #[test]
+    fn the_one_way_delay_counts_against_the_guard() {
+        let mut cs = mesh(2);
+        let offsets = [0, 5_500_000];
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 600_000);
+        assert!(!cs[0].clock_verified(START + 10 * PERIOD));
+        let mut cs = mesh(2);
+        skewed(&mut cs, &offsets, START, START + 10 * PERIOD, 400_000);
+        assert!(cs[0].clock_verified(START + 10 * PERIOD));
+    }
+
+    // A step drops every exchange on both sides: the stepped voter is
+    // unverified until fresh exchanges place it again, and so is a peer
+    // that needs it for its majority.
+    #[test]
+    fn a_clock_step_drops_the_exchanges_on_every_side() {
+        let mut cs = mesh(2);
+        let end = START + 10 * PERIOD;
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        assert!(cs[0].clock_verified(end) && cs[1].clock_verified(end));
+        cs[1].clock_step(end);
+        assert!(!cs[1].clock_verified(end));
+        assert!(cs[1].clock_offset(1).is_none());
+        skewed(&mut cs, &[0, 0], end, end + PERIOD, 100_000);
+        assert!(cs[0].clock_offset(2).is_none(), "the peer dropped them");
+        skewed(&mut cs, &[0, 0], end + PERIOD, end + 4 * PERIOD, 100_000);
+        assert!(cs[0].clock_verified(end + 4 * PERIOD));
+        assert!(cs[1].clock_verified(end + 4 * PERIOD));
+    }
+
+    // A clock steps back while a report is in flight: the stepped voter's
+    // report left before its step, or the peer received before its step.
+    // Either exchange would place the peer closer than it is.
+    #[test]
+    fn an_exchange_across_a_backward_step_counts_on_neither_side() {
+        let end = START + 10 * PERIOD;
+        let send = |c: &mut Contact, now| {
+            let mut out = None;
+            c.period(now, |_, r| out = Some(r.clone()));
+            out.unwrap()
+        };
+        // 1 steps back 2 ms; its report takes 1.5 ms each way.
+        let mut cs = mesh(2);
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        let r = send(&mut cs[0], end);
+        cs[1].fold(&r, end + 1_500_000, end + 1_500_000);
+        cs[0].clock_step(end + 500_000 - 2 * MS);
+        let r = send(&mut cs[1], end + 1_500_000);
+        cs[0].fold(&r, end + MS, end + MS);
+        assert_eq!(cs[0].clock_offset(2), None);
+        // 2 steps back 10 ms after receiving and sends 0.8 ms later.
+        let mut cs = mesh(2);
+        skewed(&mut cs, &[0, 0], START, end, 100_000);
+        let r = send(&mut cs[0], end);
+        cs[1].fold(&r, end + 100_000, end + 100_000);
+        cs[1].clock_step(end + 200_000 - 10 * MS);
+        let r = send(&mut cs[1], end + MS - 10 * MS);
+        cs[0].fold(&r, end + 1_200_000, end + 1_200_000);
+        assert_eq!(cs[0].clock_offset(2), None);
+    }
+
+    // However close its clock reads, a peer at another kernel TAI offset
+    // is not within g.
+    #[test]
+    fn a_peer_at_another_tai_offset_is_not_within_g() {
+        let mut cs = mesh(2);
+        cs[1].set_tai_offset(37);
+        skewed(&mut cs, &[0, 0], START, START + 10 * PERIOD, 100_000);
+        assert!(!cs[0].clock_verified(START + 10 * PERIOD));
+        cs[0].set_tai_offset(37);
+        assert!(cs[0].clock_verified(START + 10 * PERIOD));
+    }
+
+    #[test]
+    fn e_counts_only_engines_whose_clock_is_verified() {
+        let mut cs = mesh(3);
+        cs[0].set_processed(Some(100 * MS), None);
+        cs[1].set_processed(Some(104 * MS), None);
+        cs[2].set_processed(Some(90 * MS), None);
+        let offsets = [0, 13 * MS as i64, 0];
+        skewed(&mut cs, &offsets, START, START + 5 * PERIOD, 100_000);
+        let now = START + 5 * PERIOD;
+        assert_eq!(cs[0].estimate(now), Some(100 * MS));
+        let mut cs = mesh(3);
+        cs[1].set_processed(Some(104 * MS), None);
+        skewed(&mut cs, &[0, 0, 0], START, START + 5 * PERIOD, 100_000);
+        assert_eq!(cs[0].estimate(now), Some(104 * MS + PERIOD - 100_000));
+    }
+
     /// `rtt` round trips from 1 to a peer of `role`, and as many periods of
     /// jitter.
     fn measured(role: Role, rtt: u64) -> Contact {
         let mut c = Contact::new(1, Role::Engine, T);
         c.set_config(config(&[&[1, 2, 3]]), &[]);
-        for i in 0..MEASURED {
+        for i in 0..mfdk_time::window::MEASURED {
             let now = i * PERIOD;
-            c.record_jitter(0);
+            c.record_jitter(0, now);
             c.period(now, |_, _| {});
             let mut r = report(2, i + 1, &[], None);
             r.own.role = role;
@@ -1835,7 +2051,7 @@ mod tests {
 
     #[test]
     fn a_slow_witness_leaves_the_required_w_alone() {
-        let now = MEASURED * PERIOD;
+        let now = mfdk_time::window::MEASURED * PERIOD;
         let fast = measured(Role::Engine, 100_000).required_w(now).unwrap();
         assert_eq!(fast, 2 * PERIOD + 2 * MS + 150_000 + 50_000);
         let slow = 5 * MS;
@@ -1991,19 +2207,6 @@ mod tests {
         b.committed(id(1, 6), A, None, DEADLINE);
         assert_ne!(d, b.unresolved_digest(A, DEADLINE));
         assert_eq!(b.unresolved_digest(A - 1, DEADLINE), 0);
-    }
-
-    #[test]
-    fn a_histogram_quantile_is_its_bucket_bound() {
-        let mut h = Histogram::default();
-        assert_eq!(h.quantile(P9999), None);
-        for _ in 0..9_999 {
-            h.record(10_000);
-        }
-        h.record(20 * MS);
-        assert_eq!(h.quantile(P9999), Some(50_000));
-        h.record(20 * MS);
-        assert_eq!(h.quantile(P9999), Some(u64::MAX));
     }
 
     // A 50p output beside a 1 ms one whose status changes every tick: more

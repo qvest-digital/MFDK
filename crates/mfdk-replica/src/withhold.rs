@@ -20,7 +20,9 @@
 //! ```
 //!
 //! A tick first looked at past its commit bound is withheld even if it
-//! passed the fence: the bound is what lets the others count on it. A held
+//! passed the fence: the bound is what lets the others count on it. A
+//! replica whose clock is not verified withholds every tick it decides
+//! meanwhile: clock accuracy decides when it writes, never what. A held
 //! tick keeps the digest it was held with. A tick computed from a state a
 //! committed decision contradicted ([`Commands::diverged`]) diverges the
 //! voter ([`Contact::diverge`]), which from then withholds every tick it
@@ -51,6 +53,10 @@ pub struct Computed {
     ///
     /// [`Commands::diverged`]: crate::timeline::Commands::diverged
     pub diverged: bool,
+    /// This replica's clock is verified, as [`Contact::clock_verified`]
+    /// reads at the call: within g of a majority, and not fenced by a
+    /// clock step since.
+    pub clock_verified: bool,
 }
 
 /// What became of a tick.
@@ -101,7 +107,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         contact.resume();
     }
     let held = held.is_some();
-    let decision = if contact.named_at(t) || contact.diverged() {
+    let decision = if contact.named_at(t) || contact.diverged() || !c.clock_verified {
         Decision::Withheld
     } else if !held && now >= bound {
         // First looked at past its commit bound: too late to commit,
@@ -207,6 +213,7 @@ mod tests {
             may_commit_through: true,
             rank: 1,
             diverged: false,
+            clock_verified: true,
         }
     }
 
@@ -264,6 +271,26 @@ mod tests {
         let decided = step(&mut cs[0], &computed(7), TICK.due + PERIOD);
         assert_eq!(decided, Some(Decision::Withheld));
         assert_eq!(cs[0].withdrawn(), Some(TICK.start));
+    }
+
+    // Out of guard, a replica withholds a tick it would commit, and
+    // withdraws; the others keep committing.
+    #[test]
+    fn a_tick_decided_with_the_clock_unverified_is_withheld() {
+        let mut cs = in_contact();
+        let unverified = Computed {
+            clock_verified: false,
+            ..computed(0)
+        };
+        assert_eq!(
+            step(&mut cs[0], &unverified, TICK.due),
+            Some(Decision::Withheld)
+        );
+        assert_eq!(cs[0].withdrawn(), Some(TICK.start));
+        assert_eq!(
+            step(&mut cs[1], &computed(0), TICK.due),
+            Some(Decision::Committed)
+        );
     }
 
     #[test]
