@@ -8,8 +8,11 @@
 
 use std::io::Cursor;
 
+pub mod contact;
 mod error;
 pub mod net;
+pub mod quorum;
+pub mod report;
 pub mod state;
 pub mod store;
 pub mod wire;

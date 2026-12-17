@@ -1,0 +1,254 @@
+//! The contact report each voter sends every other voter every period.
+//!
+//! Every field has a fixed capacity, so a report is built, encoded and
+//! decoded without allocating. A frame is a 4-byte little-endian length
+//! followed by the report in postcard, at most [`MAX_REPORT`] bytes in all.
+
+use heapless::Vec;
+use openraft::LogId;
+use serde::{Deserialize, Serialize};
+
+use crate::NodeId;
+
+/// The most voters in one configuration.
+pub const MEMBERS: usize = 7;
+/// The most entries one report lists.
+pub const LISTED: usize = 64;
+/// The most slack records one report carries.
+pub const SLACK: usize = 64;
+/// The most voters a report relays: every member of a joint configuration
+/// but the sender.
+pub const HEARD: usize = 2 * MEMBERS - 1;
+/// The largest frame of a report, length included.
+pub const MAX_REPORT: usize = 8 << 10;
+
+/// Voter ids, as many as a joint configuration holds.
+pub type Ids = Vec<NodeId, { 2 * MEMBERS }>;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub from: NodeId,
+    /// The sender's period: the periods on its TAI clock, or one above its
+    /// last report's if that is not higher. One value per period for every
+    /// peer, and higher after a restart than before it.
+    pub seq: u64,
+    /// The sender's TAI clock when it built the report, in ns.
+    pub sent_at: u64,
+    /// The addressee's newest report the sender holds.
+    pub echo: Option<Echo>,
+    /// The voters the sender holds silent.
+    pub silent: Ids,
+    /// The newest entry the sender knows committed.
+    pub committed: Option<LogId<NodeId>>,
+    /// The newest configuration in the sender's log.
+    pub config: Config,
+    /// Entries the sender stores above the addressee's commit index, lowest
+    /// apply point first.
+    pub listed: Vec<Listed, LISTED>,
+    /// The lowest apply point of an entry that did not fit in `listed`.
+    pub unlisted_min: Option<u64>,
+    /// The leader's estimate E of the most advanced processed end, in ns.
+    pub estimate: Option<u64>,
+    /// The highest stamping floor P the sender has seen, in ns.
+    pub floor: Option<u64>,
+    pub slack: Vec<Slack, SLACK>,
+    pub own: Own,
+    /// The `own` of each other voter the sender heard directly: one relay
+    /// hop.
+    pub heard: Vec<Heard, HEARD>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Echo {
+    pub seq: u64,
+    /// When the echoed report arrived, on the echoing voter's clock.
+    pub received_at: u64,
+    /// The latest instant the echoing voter held the addressee silent, on
+    /// its clock; `None` if it never did.
+    pub silent_at: Option<u64>,
+}
+
+/// A configuration: one voter set, or both halves of a joint one.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    pub id: Option<LogId<NodeId>>,
+    pub sets: Vec<Vec<NodeId, MEMBERS>, 2>,
+}
+
+impl Config {
+    pub fn contains(&self, voter: NodeId) -> bool {
+        self.sets.iter().any(|s| s.contains(&voter))
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub log_id: LogId<NodeId>,
+    pub apply_ns: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slack {
+    pub log_index: u64,
+    pub slack_ns: i64,
+    pub stamp_ns: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    #[default]
+    Engine,
+    Witness,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Own {
+    pub role: Role,
+    pub ready: bool,
+    /// The contact window w this voter's measurements require, in ns, once
+    /// they count; a witness requires none.
+    pub required_w: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Heard {
+    pub voter: NodeId,
+    /// The `sent_at` of the voter's report the `own` came from.
+    pub generated_at: u64,
+    pub own: Own,
+}
+
+/// Writes `report` as one frame at the start of `buf` and returns its
+/// length.
+///
+/// ```
+/// use mfdk_replica::report::{MAX_REPORT, Report, decode, encode};
+/// let report = Report { from: 2, seq: 9, ..Report::default() };
+/// let mut buf = [0; MAX_REPORT];
+/// let len = encode(&report, &mut buf).unwrap();
+/// assert_eq!(decode(&buf[..len]).unwrap(), report);
+/// ```
+pub fn encode(report: &Report, buf: &mut [u8; MAX_REPORT]) -> postcard::Result<usize> {
+    let len = postcard::to_slice(report, &mut buf[4..])?.len();
+    buf[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    Ok(4 + len)
+}
+
+/// Reads the report of one whole frame.
+pub fn decode(frame: &[u8]) -> postcard::Result<Report> {
+    let len = frame
+        .get(..4)
+        .map(|l| u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize);
+    match len {
+        Some(len) if frame.len() == 4 + len => postcard::from_bytes(&frame[4..]),
+        _ => Err(postcard::Error::DeserializeUnexpectedEnd),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn full() -> Report {
+    let id = |i: u64| LogId::new(openraft::CommittedLeaderId::new(u64::MAX, i), u64::MAX - i);
+    let own = Own {
+        role: Role::Witness,
+        ready: true,
+        required_w: Some(u64::MAX),
+    };
+    let set = || Vec::from_slice(&[u64::MAX; MEMBERS]).unwrap();
+    let mut r = Report {
+        from: u64::MAX,
+        seq: u64::MAX,
+        sent_at: u64::MAX,
+        echo: Some(Echo {
+            seq: u64::MAX,
+            received_at: u64::MAX,
+            silent_at: Some(u64::MAX),
+        }),
+        silent: Vec::from_slice(&[u64::MAX; 2 * MEMBERS]).unwrap(),
+        committed: Some(id(0)),
+        config: Config {
+            id: Some(id(1)),
+            sets: Vec::from_slice(&[set(), set()]).unwrap(),
+        },
+        unlisted_min: Some(u64::MAX),
+        estimate: Some(u64::MAX),
+        floor: Some(u64::MAX),
+        own,
+        ..Report::default()
+    };
+    for i in 0..LISTED as u64 {
+        r.listed
+            .push(Listed {
+                log_id: id(i),
+                apply_ns: u64::MAX,
+            })
+            .unwrap();
+    }
+    for i in 0..SLACK as u64 {
+        r.slack
+            .push(Slack {
+                log_index: u64::MAX - i,
+                slack_ns: i64::MIN,
+                stamp_ns: u64::MAX,
+            })
+            .unwrap();
+    }
+    for i in 0..HEARD as u64 {
+        r.heard
+            .push(Heard {
+                voter: u64::MAX - i,
+                generated_at: u64::MAX,
+                own,
+            })
+            .unwrap();
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_report_fits_one_frame_and_round_trips() {
+        let report = full();
+        let mut buf = [0; MAX_REPORT];
+        let len = encode(&report, &mut buf).unwrap();
+        assert!(len <= MAX_REPORT);
+        assert_eq!(decode(&buf[..len]).unwrap(), report);
+    }
+
+    #[test]
+    fn a_frame_cut_short_or_padded_does_not_decode() {
+        let mut buf = [0; MAX_REPORT];
+        let len = encode(&full(), &mut buf).unwrap();
+        for cut in [0, 3, 4, len / 2, len - 1] {
+            assert!(decode(&buf[..cut]).is_err(), "cut at {cut}");
+        }
+        assert!(decode(&buf[..len + 1]).is_err());
+    }
+
+    #[test]
+    fn a_list_longer_than_its_capacity_is_refused() {
+        // A sender of another build listing more than 64 entries.
+        let mut r = full();
+        r.listed.clear();
+        let mut body = postcard::to_allocvec(&r).unwrap();
+        // postcard writes the fields in order, so `listed` starts where the
+        // fields before it end.
+        let head = (
+            r.from,
+            r.seq,
+            r.sent_at,
+            r.echo,
+            &r.silent,
+            r.committed,
+            &r.config,
+        );
+        let listed_at = postcard::to_allocvec(&head).unwrap().len();
+        assert_eq!(body[listed_at], 0, "an empty list's length");
+        body[listed_at] = LISTED as u8 + 1;
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(decode(&frame).is_err());
+    }
+}

@@ -8,6 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# Fixed-capacity report fields, so the contact thread never allocates.
+heapless = { version = "0.7", features = ["serde"] }
+# CLOCK_TAI, the contact thread's CPU time and its absolute sleep.
+libc = "0.2"
 # Pinned exactly: the library checks in tests/library_checks.rs prove the
 # behaviours the log relies on for this version only.
 openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }

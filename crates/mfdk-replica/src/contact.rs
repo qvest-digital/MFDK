@@ -1,0 +1,1121 @@
+//! The contact exchange's core: what a voter learns from the reports it
+//! receives and from its own log, whether a tick passed the fence, and the
+//! reports it sends.
+//!
+//! [`Contact`] reads no clock and does no I/O: every call takes `now`, the
+//! voter's own TAI time in ns. The contact thread drives it in real time,
+//! and the simulation in `mfdk-sim` with a seeded clock. Once built, it does
+//! not allocate while the configuration and the number of entries it knows
+//! stay within their capacities.
+
+use heapless::Vec as Fixed;
+use openraft::LogId;
+
+use crate::NodeId;
+use crate::report::{Config, Echo, Heard, Ids, Listed, Own, Report, Role, SLACK, Slack};
+
+/// The report period p, in ns.
+pub const PERIOD: u64 = 2_000_000;
+
+/// Reports whose send time stays known for echoes: 2 s of periods.
+const SENT: usize = 1024;
+
+/// Entries known at once without allocating: the pending set and one
+/// report's listing.
+const KNOWN: usize = 4096 + crate::report::LISTED;
+
+/// Samples before a measurement counts.
+const MEASURED: u64 = 10_000;
+
+/// p99.99, in parts per million.
+const P9999: u64 = 999_900;
+
+/// The set's timing values, in ns: contact window w, clock guard g, hold
+/// D, and the lead cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    pub w: u64,
+    pub g: u64,
+    pub d: u64,
+    pub cap: u64,
+}
+
+impl Timing {
+    /// The apply guard `w + 2g`: an entry's apply deadline is its apply
+    /// point less this.
+    pub fn guard(&self) -> u64 {
+        self.w + 2 * self.g
+    }
+
+    /// A voter not heard for this long is held silent.
+    pub fn silence(&self) -> u64 {
+        self.w + self.d
+    }
+}
+
+/// Whether a replica knew an entry's commit by the entry's apply deadline
+/// on its own clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Known, its commit not yet, its deadline not yet passed.
+    Awaited,
+    /// Its commit was known before its deadline.
+    InTime,
+    /// Its deadline passed first, or it was first learned at or after it.
+    Unresolved,
+}
+
+/// An entry with an apply point that this replica knows of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub log_id: LogId<NodeId>,
+    pub apply_ns: u64,
+    pub held: Held,
+    /// Whether this replica stores the entry; one only listed to it does
+    /// not.
+    pub stored: bool,
+    /// The timing the entry changes to, from its apply point.
+    pub raise: Option<Timing>,
+}
+
+/// Counts of samples in buckets of 50 us, the last for 12.8 ms and above.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Histogram {
+    buckets: [u64; Self::BUCKETS + 1],
+    count: u64,
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Histogram {
+            buckets: [0; Self::BUCKETS + 1],
+            count: 0,
+        }
+    }
+}
+
+impl Histogram {
+    const BUCKET: u64 = 50_000;
+    const BUCKETS: usize = 256;
+
+    pub fn record(&mut self, ns: u64) {
+        let i = ((ns / Self::BUCKET) as usize).min(Self::BUCKETS);
+        self.buckets[i] += 1;
+        self.count += 1;
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The upper bound of the bucket holding the `ppm` quantile, in ns, and
+    /// `u64::MAX` past the last bound.
+    pub fn quantile(&self, ppm: u64) -> Option<u64> {
+        let rank = (self.count * ppm).div_ceil(1_000_000).max(1);
+        let mut seen = 0;
+        for (i, n) in self.buckets.iter().enumerate() {
+            seen += n;
+            if seen >= rank {
+                return Some(if i == Self::BUCKETS {
+                    u64::MAX
+                } else {
+                    (i as u64 + 1) * Self::BUCKET
+                });
+            }
+        }
+        None
+    }
+}
+
+/// The contact measurements: the send jitter J_c, and the round trip to
+/// each peer by its role.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub jitter: Histogram,
+    pub rtt: Fixed<(NodeId, Role, Histogram), { crate::report::HEARD }>,
+}
+
+struct Peer {
+    id: NodeId,
+    last: Option<Report>,
+    /// When `last` arrived.
+    rx_at: u64,
+    /// The latest instant this replica held the peer silent, once it was
+    /// heard again.
+    silent_until: Option<u64>,
+    /// The highest echo counted as a round trip.
+    echoed: u64,
+    rtt: Histogram,
+}
+
+impl Peer {
+    fn silent(&self, now: u64, silence: u64) -> bool {
+        self.last.is_none() || self.rx_at + silence <= now
+    }
+}
+
+/// One voter's side of the contact exchange.
+pub struct Contact {
+    me: NodeId,
+    own: Own,
+    /// The timing in force from each (apply point, log index), in order.
+    timings: Vec<((u64, u64), Timing)>,
+    config: Config,
+    addressees: Ids,
+    seq: u64,
+    /// The seq and send time of each report sent, by seq modulo the length.
+    sent: Box<[(u64, u64); SENT]>,
+    peers: Vec<Peer>,
+    /// In (apply point, log index) order.
+    known: Vec<Known>,
+    committed: Option<LogId<NodeId>>,
+    floor: Option<u64>,
+    estimate: Option<u64>,
+    slack: Fixed<Slack, SLACK>,
+    jitter: Histogram,
+    out: Box<Report>,
+}
+
+impl Contact {
+    /// A voter `me` of `role`, under `timing` from the start of the log.
+    ///
+    /// ```
+    /// use mfdk_replica::contact::{Contact, Timing};
+    /// use mfdk_replica::report::Role;
+    /// let timing = Timing { w: 8_000_000, g: 6_000_000, d: 10_000_000, cap: 80_000_000 };
+    /// let contact = Contact::new(1, Role::Engine, timing);
+    /// // With no configuration, no tick passes the fence.
+    /// assert!(!contact.passed(0, 20_000_000, 30_000_000, 40_000_000));
+    /// ```
+    pub fn new(me: NodeId, role: Role, timing: Timing) -> Contact {
+        let mut timings = Vec::with_capacity(16);
+        timings.push(((0, 0), timing));
+        Contact {
+            me,
+            own: Own {
+                role,
+                ..Own::default()
+            },
+            timings,
+            config: Config::default(),
+            addressees: Ids::new(),
+            seq: 0,
+            sent: Box::new([(0, 0); SENT]),
+            peers: Vec::with_capacity(crate::report::HEARD),
+            known: Vec::with_capacity(KNOWN),
+            committed: None,
+            floor: None,
+            estimate: None,
+            slack: Fixed::new(),
+            jitter: Histogram::default(),
+            out: Box::default(),
+        }
+    }
+
+    /// The newest configuration in this voter's log, and its learners. The
+    /// voter reports to every other member and learner; excluded from
+    /// both, it stops reporting.
+    pub fn set_config(&mut self, config: Config, learners: &[NodeId]) {
+        let mut to = Ids::new();
+        let members = config.sets.iter().flatten().chain(learners);
+        for &id in members {
+            if id != self.me && !to.contains(&id) {
+                let _ = to.push(id);
+            }
+        }
+        if !config.contains(self.me) && !learners.contains(&self.me) {
+            to.clear();
+        }
+        for &id in &to {
+            self.peer_mut(id);
+        }
+        self.addressees = to;
+        self.config = config;
+    }
+
+    pub fn set_ready(&mut self, ready: bool) {
+        self.own.ready = ready;
+    }
+
+    pub fn set_estimate(&mut self, estimate: Option<u64>) {
+        self.estimate = estimate;
+    }
+
+    /// Raises the stamping floor this voter has seen; it never falls.
+    pub fn raise_floor(&mut self, floor: u64) {
+        self.floor = self.floor.max(Some(floor));
+    }
+
+    pub fn floor(&self) -> Option<u64> {
+        self.floor
+    }
+
+    /// Queues a slack record for the next period's reports. One that finds
+    /// the queue full is dropped.
+    pub fn slack(&mut self, slack: Slack) {
+        let _ = self.slack.push(slack);
+    }
+
+    /// Records how late the period that builds the next reports started.
+    pub fn record_jitter(&mut self, ns: u64) {
+        self.jitter.record(ns);
+    }
+
+    fn timing_at(&self, key: (u64, u64)) -> Timing {
+        let i = self.timings.partition_point(|(k, _)| *k <= key);
+        self.timings[i.max(1) - 1].1
+    }
+
+    /// The timing in force for a tick that starts at `start`.
+    pub fn timing(&self, start: u64) -> Timing {
+        self.timing_at((start, u64::MAX))
+    }
+
+    fn deadline(&self, k: &Known) -> u64 {
+        let guard = self.timing_at((k.apply_ns, k.log_id.index)).guard();
+        k.apply_ns.saturating_sub(guard)
+    }
+
+    /// Every awaited entry whose apply deadline is not after `now` becomes
+    /// unresolved. Each note below calls it first, so knowledge taken at
+    /// `now` never counts as taken before a deadline at or before `now`.
+    fn expire(&mut self, now: u64) {
+        for i in 0..self.known.len() {
+            let k = self.known[i];
+            if k.held == Held::Awaited && now >= self.deadline(&k) {
+                self.known[i].held = Held::Unresolved;
+            }
+        }
+    }
+
+    fn learn(&mut self, log_id: LogId<NodeId>, apply_ns: u64, now: u64) -> usize {
+        if let Some(i) = self.known.iter().position(|k| k.log_id == log_id) {
+            return i;
+        }
+        let mut k = Known {
+            log_id,
+            apply_ns,
+            held: Held::Awaited,
+            stored: false,
+            raise: None,
+        };
+        if now >= self.deadline(&k) {
+            k.held = Held::Unresolved;
+        }
+        let key = (apply_ns, log_id.index);
+        let i = self
+            .known
+            .partition_point(|k| (k.apply_ns, k.log_id.index) < key);
+        self.known.insert(i, k);
+        i
+    }
+
+    fn committed_at(&mut self, i: usize) {
+        if self.known[i].held == Held::Awaited {
+            self.known[i].held = Held::InTime;
+        }
+        let id = self.known[i].log_id;
+        self.settle(id);
+        self.take_raise(id);
+    }
+
+    /// Drops every other entry known at the index of `id`, which commits
+    /// there: none of them can.
+    fn settle(&mut self, id: LogId<NodeId>) {
+        self.known
+            .retain(|k| k.log_id.index != id.index || k.log_id == id);
+    }
+
+    /// A raise applies once this replica holds it in time and stores it.
+    fn take_raise(&mut self, id: LogId<NodeId>) {
+        let Some(k) = self.known.iter().find(|k| k.log_id == id) else {
+            return;
+        };
+        if let (Held::InTime, true, Some(t)) = (k.held, k.stored, k.raise) {
+            let key = (k.apply_ns, id.index);
+            let i = self.timings.partition_point(|(k, _)| *k < key);
+            if self.timings.get(i).is_none_or(|(k, _)| *k != key) {
+                self.timings.insert(i, (key, t));
+            }
+        }
+    }
+
+    /// This voter stored an entry with an apply point. `raise` is the
+    /// timing it changes to, if it is a change of timing.
+    pub fn stored(
+        &mut self,
+        log_id: LogId<NodeId>,
+        apply_ns: u64,
+        raise: Option<Timing>,
+        now: u64,
+    ) {
+        self.expire(now);
+        let i = self.learn(log_id, apply_ns, now);
+        self.known[i].stored = true;
+        self.known[i].raise = raise;
+        self.take_raise(log_id);
+    }
+
+    /// This voter's log committed an entry it stores.
+    pub fn committed(
+        &mut self,
+        log_id: LogId<NodeId>,
+        apply_ns: u64,
+        raise: Option<Timing>,
+        now: u64,
+    ) {
+        self.stored(log_id, apply_ns, raise, now);
+        let i = self.learn(log_id, apply_ns, now);
+        self.committed_at(i);
+        self.note_commit(log_id);
+    }
+
+    /// This voter's log committed an entry with no apply point.
+    pub fn note_commit(&mut self, log_id: LogId<NodeId>) {
+        self.settle(log_id);
+        self.committed = self.committed.max(Some(log_id));
+    }
+
+    /// This voter's log dropped its entries from index `from` on, to take a
+    /// new leader's. The entries it stored there are no longer listed: a
+    /// commit index another voter learns covers only what this log holds.
+    /// Called before the entries that replace them are stored or
+    /// committed.
+    pub fn truncated(&mut self, from: u64) {
+        self.known.retain(|k| !(k.stored && k.log_id.index >= from));
+    }
+
+    /// Folds a report that arrived at `received_at` into what this voter
+    /// knows, judged at the later of `received_at` and `now`. A report not
+    /// newer than the sender's last one is ignored.
+    pub fn fold(&mut self, report: &Report, received_at: u64, now: u64) {
+        let now = now.max(received_at);
+        self.expire(now);
+        if report.from == self.me {
+            return;
+        }
+        let silence = self.timing(now).silence();
+        let sent_at = self.sent_at(report.echo.map_or(0, |e| e.seq));
+        let Some(peer) = self.peer_mut(report.from) else {
+            return;
+        };
+        if peer.last.as_ref().is_some_and(|l| l.seq >= report.seq) {
+            return;
+        }
+        if peer.silent(received_at, silence) {
+            peer.silent_until = Some(received_at);
+        }
+        if let (Some(echo), Some(t1)) = (report.echo, sent_at)
+            && echo.seq > peer.echoed
+        {
+            // Four timestamps: sent here, received there, sent there,
+            // received here.
+            let away = received_at.saturating_sub(t1);
+            let held = report.sent_at.saturating_sub(echo.received_at);
+            peer.rtt.record(away.saturating_sub(held));
+            peer.echoed = echo.seq;
+        }
+        peer.rx_at = received_at;
+        peer.last = Some(report.clone());
+
+        self.floor = self.floor.max(report.floor);
+        for l in &report.listed {
+            let i = self.learn(l.log_id, l.apply_ns, now);
+            if report.committed.is_some_and(|c| c.index >= l.log_id.index) {
+                self.committed_at(i);
+            }
+        }
+    }
+
+    /// When this core sent report `seq`, while it is still in the ring; a
+    /// seq of an earlier process on the same store is not.
+    fn sent_at(&self, seq: u64) -> Option<u64> {
+        let (sent, at) = self.sent[seq as usize % SENT];
+        (seq > 0 && sent == seq).then_some(at)
+    }
+
+    fn peer(&self, id: NodeId) -> Option<&Peer> {
+        self.peers.iter().find(|p| p.id == id)
+    }
+
+    fn peer_mut(&mut self, id: NodeId) -> Option<&mut Peer> {
+        let i = match self.peers.iter().position(|p| p.id == id) {
+            Some(i) => i,
+            None if self.peers.len() < self.peers.capacity() => {
+                self.peers.push(Peer {
+                    id,
+                    last: None,
+                    rx_at: 0,
+                    silent_until: None,
+                    echoed: 0,
+                    rtt: Histogram::default(),
+                });
+                self.peers.len() - 1
+            }
+            None => return None,
+        };
+        Some(&mut self.peers[i])
+    }
+
+    /// Whether this replica holds `voter` silent at `now`.
+    pub fn silent(&self, voter: NodeId, now: u64) -> bool {
+        let silence = self.timing(now).silence();
+        self.peer(voter).is_none_or(|p| p.silent(now, silence))
+    }
+
+    /// The configurations the fence counts at `now`: this voter's own and
+    /// every one named by a voter it does not hold silent and that is a
+    /// member of one already counted.
+    fn counted(&self, now: u64) -> Fixed<&Config, { crate::report::HEARD + 1 }> {
+        let mut counted: Fixed<&Config, { crate::report::HEARD + 1 }> = Fixed::new();
+        let _ = counted.push(&self.config);
+        loop {
+            let mut grew = false;
+            for p in &self.peers {
+                let Some(r) = &p.last else { continue };
+                if self.silent(p.id, now)
+                    || !counted.iter().any(|c| c.contains(p.id))
+                    || counted.iter().any(|c| **c == r.config)
+                {
+                    continue;
+                }
+                grew |= counted.push(&r.config).is_ok();
+            }
+            if !grew {
+                return counted;
+            }
+        }
+    }
+
+    /// Whether the tick from `start` to `end`, due at `due`, passed the
+    /// fence: in every set of every counted configuration, a majority, this
+    /// voter included, echoed a report it sent at or after `end - w`. An
+    /// echo from a voter that held this one silent at or after `due - g`
+    /// does not count.
+    pub fn passed(&self, start: u64, end: u64, due: u64, now: u64) -> bool {
+        let t = self.timing(start);
+        let from = end.saturating_sub(t.w);
+        let void_from = due.saturating_sub(t.g);
+        let echoed = |v: NodeId| {
+            let echo = self.peer(v).and_then(|p| p.last.as_ref()?.echo);
+            echo.is_some_and(|e| {
+                self.sent_at(e.seq).is_some_and(|s| s >= from)
+                    && !e.silent_at.is_some_and(|s| s >= void_from)
+            })
+        };
+        let counted = self.counted(now);
+        let sets = || counted.iter().flat_map(|c| c.sets.iter());
+        sets().next().is_some()
+            && sets().all(|set| {
+                let yes = set.iter().filter(|&&v| v == self.me || echoed(v)).count();
+                2 * yes > set.len()
+            })
+    }
+
+    /// Whether every set of this voter's configuration has a majority, this
+    /// voter included, heard directly within w of `now`.
+    pub fn majority_contact(&self, now: u64) -> bool {
+        let w = self.timing(now).w;
+        let heard = |v: NodeId| {
+            v == self.me
+                || self
+                    .peer(v)
+                    .is_some_and(|p| p.last.is_some() && p.rx_at + w > now)
+        };
+        !self.config.sets.is_empty()
+            && self
+                .config
+                .sets
+                .iter()
+                .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
+    }
+
+    /// The newest `own` of `voter` this voter holds, heard directly or
+    /// relayed by one hop, and when it was generated.
+    pub fn heard(&self, voter: NodeId) -> Option<(u64, Own)> {
+        let direct = self
+            .peer(voter)
+            .and_then(|p| p.last.as_ref())
+            .map(|r| (r.sent_at, r.own));
+        let relayed = self
+            .peers
+            .iter()
+            .filter_map(|p| p.last.as_ref())
+            .flat_map(|r| r.heard.iter())
+            .filter(|h| h.voter == voter)
+            .map(|h| (h.generated_at, h.own));
+        direct.into_iter().chain(relayed).max_by_key(|(at, _)| *at)
+    }
+
+    /// Whether a tick holding apply points up to `t` is degraded at `now`
+    /// by an entry this voter cannot resolve: one unresolved, or one a
+    /// voter it hears could not list.
+    pub fn unresolved_through(&self, t: u64, now: u64) -> bool {
+        self.known
+            .iter()
+            .any(|k| k.held == Held::Unresolved && k.apply_ns <= t)
+            || self.peers.iter().any(|p| {
+                !self.silent(p.id, now)
+                    && p.last
+                        .as_ref()
+                        .and_then(|r| r.unlisted_min)
+                        .is_some_and(|a| a <= t)
+            })
+    }
+
+    /// The entries this voter knows, in (apply point, log index) order.
+    pub fn known(&self) -> &[Known] {
+        &self.known
+    }
+
+    /// Drops the entries held in time with an apply point up to `t`, once
+    /// they are applied.
+    pub fn forget_through(&mut self, t: u64) {
+        self.known
+            .retain(|k| !(k.held == Held::InTime && k.apply_ns <= t));
+    }
+
+    /// The w this voter's measurements require: two periods, the p99.99
+    /// round trip to the engine peers in contact, the p99.99 send jitter
+    /// and 2 ms. A witness's round trips never count, and a witness
+    /// requires none.
+    pub fn required_w(&self, now: u64) -> Option<u64> {
+        if self.own.role == Role::Witness || self.jitter.count() < MEASURED {
+            return None;
+        }
+        let rtt = self
+            .peers
+            .iter()
+            .filter(|p| !self.silent(p.id, now) && p.rtt.count() >= MEASURED)
+            .filter(|p| p.last.as_ref().is_some_and(|r| r.own.role == Role::Engine))
+            .filter_map(|p| p.rtt.quantile(P9999))
+            .max()?;
+        let jitter = self.jitter.quantile(P9999)?;
+        Some(
+            (2 * PERIOD + 2_000_000)
+                .saturating_add(rtt)
+                .saturating_add(jitter),
+        )
+    }
+
+    pub fn stats(&self, into: &mut Stats) {
+        into.jitter.clone_from(&self.jitter);
+        into.rtt.clear();
+        for p in &self.peers {
+            let role = p.last.as_ref().map_or(Role::Engine, |r| r.own.role);
+            if into.rtt.push((p.id, role, Histogram::default())).is_ok() {
+                into.rtt.last_mut().unwrap().2.clone_from(&p.rtt);
+            }
+        }
+    }
+
+    /// Builds this period's report for every addressee and hands each to
+    /// `send`, then drops the slack records they carried.
+    pub fn period(&mut self, now: u64, mut send: impl FnMut(NodeId, &Report)) {
+        self.expire(now);
+        // The periods on the TAI clock, so a voter restarted on its store
+        // numbers its reports above those of its earlier process.
+        self.seq = (self.seq + 1).max(now / PERIOD + 1);
+        self.sent[self.seq as usize % SENT] = (self.seq, now);
+        let required_w = self.required_w(now);
+        let silence = self.timing(now).silence();
+        let cap = self.timing(now);
+        let window = now.saturating_add(cap.cap + cap.w);
+
+        let mut out = std::mem::take(&mut self.out);
+        out.from = self.me;
+        out.seq = self.seq;
+        out.sent_at = now;
+        out.committed = self.committed;
+        out.config.clone_from(&self.config);
+        out.estimate = self.estimate;
+        out.floor = self.floor;
+        out.slack.clone_from(&self.slack);
+        out.own = Own {
+            required_w,
+            ..self.own
+        };
+        out.silent.clear();
+        out.heard.clear();
+        for p in &self.peers {
+            if p.silent(now, silence) {
+                let _ = out.silent.push(p.id);
+            } else if let Some(r) = &p.last {
+                let _ = out.heard.push(Heard {
+                    voter: p.id,
+                    generated_at: r.sent_at,
+                    own: r.own,
+                });
+            }
+        }
+
+        for to in self.addressees.clone() {
+            let Some(p) = self.peer(to) else { continue };
+            out.echo = p.last.as_ref().map(|r| Echo {
+                seq: r.seq,
+                received_at: p.rx_at,
+                silent_at: if p.silent(now, silence) {
+                    Some(now)
+                } else {
+                    p.silent_until
+                },
+            });
+            let above = p.last.as_ref().and_then(|r| r.committed).map(|c| c.index);
+            out.listed.clear();
+            out.unlisted_min = None;
+            let candidates = self.known.iter().filter(|k| {
+                k.stored && k.apply_ns < window && above.is_none_or(|c| k.log_id.index > c)
+            });
+            for k in candidates {
+                let entry = Listed {
+                    log_id: k.log_id,
+                    apply_ns: k.apply_ns,
+                };
+                if out.listed.push(entry).is_err() {
+                    out.unlisted_min = Some(k.apply_ns);
+                    break;
+                }
+            }
+            send(to, &out);
+        }
+        self.out = out;
+        self.slack.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::CommittedLeaderId;
+
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const T: Timing = Timing {
+        w: 8 * MS,
+        g: 6 * MS,
+        d: 10 * MS,
+        cap: 80 * MS,
+    };
+
+    fn id(term: u64, index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(term, 1), index)
+    }
+
+    fn config(sets: &[&[NodeId]]) -> Config {
+        let mut c = Config::default();
+        for set in sets {
+            c.sets.push(Fixed::from_slice(set).unwrap()).unwrap();
+        }
+        c
+    }
+
+    /// Voters 1..=n in one configuration.
+    fn mesh(n: u64) -> Vec<Contact> {
+        let ids: std::vec::Vec<_> = (1..=n).collect();
+        (1..=n)
+            .map(|me| {
+                let mut c = Contact::new(me, Role::Engine, T);
+                c.set_config(config(&[&ids]), &[]);
+                c
+            })
+            .collect()
+    }
+
+    /// Every voter reports at `now`; a report crosses unless its link is
+    /// cut, and arrives at once.
+    fn round(cs: &mut [Contact], now: u64, cut: &[(NodeId, NodeId)]) {
+        let mut sent = std::vec::Vec::new();
+        for c in cs.iter_mut() {
+            let from = c.me;
+            c.period(now, |to, r| sent.push((from, to, r.clone())));
+        }
+        for (from, to, r) in sent {
+            if cut.contains(&(from, to)) || cut.contains(&(to, from)) {
+                continue;
+            }
+            if let Some(c) = cs.iter_mut().find(|c| c.me == to) {
+                c.fold(&r, now, now);
+            }
+        }
+    }
+
+    fn rounds(cs: &mut [Contact], from: u64, to: u64, cut: &[(NodeId, NodeId)]) {
+        for now in (from..=to).step_by(PERIOD as usize) {
+            round(cs, now, cut);
+        }
+    }
+
+    // Tick 0 of a 50p output with M = 10 ms: ends at 20 ms, due at 30 ms.
+    const END: u64 = 20 * MS;
+    const DUE: u64 = 30 * MS;
+
+    #[test]
+    fn a_follower_cut_off_is_fenced_and_the_rest_keep_passing() {
+        let mut cs = mesh(3);
+        rounds(&mut cs, 0, DUE, &[(3, 1), (3, 2)]);
+        let passed: std::vec::Vec<_> = cs.iter().map(|c| c.passed(0, END, DUE, DUE)).collect();
+        assert_eq!(passed, [true, true, false]);
+    }
+
+    #[test]
+    fn only_echoes_of_reports_sent_at_or_after_end_minus_w_count() {
+        let mut cs = mesh(3);
+        // Every link cut from just before end - w: the last echoes are of
+        // reports sent before it.
+        let all = [(1, 2), (1, 3), (2, 3)];
+        rounds(&mut cs, 0, END - T.w - PERIOD, &[]);
+        rounds(&mut cs, END - T.w, DUE, &all);
+        assert!(cs.iter().all(|c| !c.passed(0, END, DUE, DUE)));
+        // A tick that ends one period earlier passed on the same echoes.
+        let end = END - 2 * PERIOD;
+        assert!(cs.iter().all(|c| c.passed(0, end, DUE, DUE)));
+    }
+
+    #[test]
+    fn an_echo_from_a_voter_that_held_this_one_silent_after_due_minus_g_does_not_count() {
+        let mut cs = mesh(3);
+        rounds(&mut cs, 0, 10 * MS, &[]);
+        // 3 is cut off for longer than w + D, so 1 and 2 hold it silent,
+        // then heals before the tick ends.
+        let away = [(3, 1), (3, 2)];
+        rounds(&mut cs, 12 * MS, 12 * MS + T.silence() + PERIOD, &away);
+        let back = 12 * MS + T.silence() + 2 * PERIOD;
+        rounds(&mut cs, back, back + 10 * MS, &[]);
+        let end = back;
+        // Silence ended at `back`: a tick due within g after it is not
+        // passed on 3, one due later is.
+        assert!(!cs[2].passed(0, end, back + T.g, back + 10 * MS));
+        assert!(cs[2].passed(0, end, back + T.g + 1, back + 10 * MS));
+        assert!(cs[0].passed(0, end, back + T.g, back + 10 * MS));
+    }
+
+    #[test]
+    fn a_configuration_named_by_a_voter_heard_is_counted_too() {
+        // 1 has not stored the joint configuration that adds 4 and 5; 2 has.
+        let mut cs = mesh(3);
+        let joint = config(&[&[1, 2, 3], &[1, 2, 3, 4, 5]]);
+        cs[1].set_config(joint.clone(), &[]);
+        rounds(&mut cs, 0, DUE, &[]);
+        // No echo from 4 or 5: {1, 2, 3} of five is a majority, but 1
+        // counts the new set only through 2's report.
+        assert!(cs[0].passed(0, END, DUE, DUE));
+        let mut cs4 = mesh(3);
+        cs4[1].set_config(joint, &[]);
+        rounds(&mut cs4, 0, DUE, &[(1, 3)]);
+        // Echoes from {1, 2} only: a majority of {1, 2, 3}, not of the
+        // five.
+        assert!(!cs4[0].passed(0, END, DUE, DUE));
+    }
+
+    #[test]
+    fn a_configuration_named_only_by_a_silent_voter_does_not_constrain() {
+        let mut cs = mesh(3);
+        cs[2].set_config(config(&[&[1, 2, 3], &[3, 4, 5]]), &[]);
+        rounds(&mut cs, 0, 2 * PERIOD, &[]);
+        rounds(&mut cs, 3 * PERIOD, DUE + T.silence(), &[(3, 1), (3, 2)]);
+        let now = DUE + T.silence();
+        assert!(cs[0].silent(3, now));
+        let end = now - 2 * PERIOD;
+        assert!(cs[0].passed(0, end, now, now));
+    }
+
+    #[test]
+    fn a_voter_outside_every_configuration_stops_reporting() {
+        let mut c = Contact::new(4, Role::Engine, T);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+        let mut sent = 0;
+        c.period(0, |_, _| sent += 1);
+        assert_eq!(sent, 0);
+        // A learner reports.
+        c.set_config(config(&[&[1, 2, 3]]), &[4]);
+        c.period(PERIOD, |_, _| sent += 1);
+        assert_eq!(sent, 3);
+    }
+
+    #[test]
+    fn a_voter_restarted_on_its_store_is_heard_at_once() {
+        let mut cs = mesh(3);
+        rounds(&mut cs, 0, 100 * MS, &[]);
+        // 3 restarts 50 ms later: the same id, a new core.
+        let back = 150 * MS;
+        cs[2] = Contact::new(3, Role::Engine, T);
+        cs[2].set_config(config(&[&[1, 2, 3]]), &[]);
+        // With 1 and 2 cut apart, each needs 3 for a majority.
+        round(&mut cs, back, &[(1, 2)]);
+        assert!(!cs[0].silent(3, back), "its first report counts");
+        round(&mut cs, back + PERIOD, &[(1, 2)]);
+        let end = back + 2 * PERIOD;
+        let due = end + 10 * MS;
+        assert!(cs[2].passed(0, end, due, back + PERIOD));
+        assert!(cs[0].passed(0, end, due, back + PERIOD));
+        // An echo of a report of the earlier process is no round trip.
+        let mut stats = Stats::default();
+        cs[2].stats(&mut stats);
+        let longest = |h: &Histogram| h.quantile(1_000_000);
+        assert!(stats.rtt.iter().all(|(_, _, h)| longest(h) < Some(MS)));
+    }
+
+    /// A report from `from` that lists `listed` and knows `committed`.
+    fn report(
+        from: NodeId,
+        seq: u64,
+        listed: &[(LogId<NodeId>, u64)],
+        committed: Option<LogId<NodeId>>,
+    ) -> Report {
+        let mut r = Report {
+            from,
+            seq,
+            committed,
+            ..Report::default()
+        };
+        for &(log_id, apply_ns) in listed {
+            r.listed.push(Listed { log_id, apply_ns }).unwrap();
+        }
+        r
+    }
+
+    fn held(c: &Contact, log_id: LogId<NodeId>) -> Option<Held> {
+        c.known()
+            .iter()
+            .find(|k| k.log_id == log_id)
+            .map(|k| k.held)
+    }
+
+    // An entry at 100 ms has its apply deadline at 100 - w - 2g = 80 ms.
+    const A: u64 = 100 * MS;
+    const DEADLINE: u64 = A - 20 * MS;
+
+    #[test]
+    fn a_commit_known_before_the_deadline_holds_the_entry_in_time() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.stored(id(1, 5), A, None, 10 * MS);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Awaited));
+        c.committed(id(1, 5), A, None, DEADLINE - 1);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
+        assert!(!c.unresolved_through(A, DEADLINE));
+    }
+
+    #[test]
+    fn a_commit_known_at_the_deadline_leaves_the_entry_unresolved() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.stored(id(1, 5), A, None, 10 * MS);
+        c.committed(id(1, 5), A, None, DEADLINE);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+        assert!(c.unresolved_through(A, DEADLINE));
+        assert!(!c.unresolved_through(A - 1, DEADLINE));
+    }
+
+    #[test]
+    fn an_entry_first_learned_after_its_deadline_is_unresolved_with_its_commit() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.fold(
+            &report(2, 1, &[(id(1, 5), A)], Some(id(1, 5))),
+            DEADLINE + 1,
+            DEADLINE + 1,
+        );
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    }
+
+    #[test]
+    fn a_report_folded_after_it_arrived_is_judged_at_its_arrival() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let listing = report(2, 1, &[(id(1, 5), A)], Some(id(1, 5)));
+        c.fold(&listing, DEADLINE, DEADLINE - 1);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
+    }
+
+    #[test]
+    fn a_commit_learned_only_from_the_other_follower_counts_by_the_deadline() {
+        // The leader never reaches 1; 2 lists the entry and knows it
+        // committed.
+        let mut early = Contact::new(1, Role::Engine, T);
+        let listing = report(2, 1, &[(id(1, 5), A)], Some(id(1, 6)));
+        early.fold(&listing, DEADLINE - 1, DEADLINE - 1);
+        assert_eq!(held(&early, id(1, 5)), Some(Held::InTime));
+
+        // Listed in time, its commit learned from 2 only after the deadline.
+        let mut late = Contact::new(1, Role::Engine, T);
+        late.fold(
+            &report(2, 1, &[(id(1, 5), A)], Some(id(1, 4))),
+            10 * MS,
+            10 * MS,
+        );
+        assert_eq!(held(&late, id(1, 5)), Some(Held::Awaited));
+        late.fold(
+            &report(2, 2, &[(id(1, 5), A)], Some(id(1, 5))),
+            DEADLINE,
+            DEADLINE,
+        );
+        assert_eq!(held(&late, id(1, 5)), Some(Held::Unresolved));
+    }
+
+    #[test]
+    fn the_committed_entry_at_an_index_drops_the_others() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.stored(id(1, 5), A, None, 10 * MS);
+        c.fold(
+            &report(2, 1, &[(id(2, 5), A + MS)], Some(id(2, 5))),
+            20 * MS,
+            20 * MS,
+        );
+        assert_eq!(held(&c, id(1, 5)), None, "overwritten, never committed");
+        assert_eq!(held(&c, id(2, 5)), Some(Held::InTime));
+        // A commit with no apply point drops them too.
+        c.fold(&report(2, 2, &[(id(2, 6), A)], None), 21 * MS, 21 * MS);
+        c.note_commit(id(3, 6));
+        assert_eq!(held(&c, id(2, 6)), None);
+    }
+
+    // The old leader 1 stored X at index 5 on itself and on 2, and lost
+    // it. A new leader's entries overwrite X on 1 from index 5, and 1's
+    // commit index passes 5 in one step; 2, cut off from the new leader,
+    // still stores X with a commit index below 5.
+    #[test]
+    fn an_entry_the_log_overwrote_is_never_listed_with_a_later_commit() {
+        let mut cs = mesh(2);
+        // Its apply deadline is at 30 ms.
+        let x = id(1, 5);
+        for c in &mut cs {
+            c.note_commit(id(1, 4));
+            c.stored(x, 50 * MS, None, 10 * MS);
+        }
+        round(&mut cs, 10 * MS, &[]);
+        assert_eq!(held(&cs[1], x), Some(Held::Awaited));
+        cs[0].truncated(5);
+        cs[0].note_commit(id(2, 6));
+        rounds(&mut cs, 12 * MS, 20 * MS, &[]);
+        assert_eq!(held(&cs[1], x), Some(Held::Awaited), "not committed");
+    }
+
+    #[test]
+    fn an_entry_a_peer_could_not_list_holds_ticks_from_its_apply_point() {
+        let mut c = mesh(2).remove(0);
+        let mut r = report(2, 1, &[], None);
+        r.unlisted_min = Some(A);
+        c.fold(&r, 10 * MS, 10 * MS);
+        assert!(c.unresolved_through(A, 11 * MS));
+        assert!(!c.unresolved_through(A - 1, 11 * MS));
+        // A later report that lists everything clears it.
+        c.fold(&report(2, 2, &[], None), 12 * MS, 12 * MS);
+        assert!(!c.unresolved_through(A, 13 * MS));
+    }
+
+    #[test]
+    fn a_full_listing_names_the_lowest_apply_point_left_out() {
+        let mut cs = mesh(2);
+        for i in 1..=70 {
+            cs[0].stored(id(1, i), i * MS, None, 0);
+        }
+        let mut seen = None;
+        cs[0].period(MS, |_, r| seen = Some(r.clone()));
+        let r = seen.unwrap();
+        assert_eq!(r.listed.len(), 64);
+        assert_eq!(r.listed[0].apply_ns, MS);
+        assert_eq!(r.unlisted_min, Some(65 * MS));
+    }
+
+    #[test]
+    fn the_stamping_floor_only_grows() {
+        let mut cs = mesh(2);
+        cs[1].raise_floor(50 * MS);
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].floor(), Some(50 * MS));
+        cs[0].raise_floor(40 * MS);
+        cs[1].raise_floor(30 * MS);
+        round(&mut cs, PERIOD, &[]);
+        assert_eq!(cs[0].floor(), Some(50 * MS));
+    }
+
+    #[test]
+    fn a_raise_takes_effect_at_its_apply_point_once_held_in_time() {
+        let raised = Timing { w: 12 * MS, ..T };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.stored(id(1, 7), A, Some(raised), MS);
+        // Before its commit is known, an entry after it is judged under the
+        // old guard.
+        c.stored(id(1, 8), A + 10 * MS, None, MS);
+        assert_eq!(c.timing(A).w, T.w);
+        c.committed(id(1, 7), A, Some(raised), 2 * MS);
+        assert_eq!(c.timing(A - 1).w, T.w);
+        assert_eq!(c.timing(A).w, raised.w);
+        // Entry 8's deadline moved from 90 to 86 ms; an entry at A logged
+        // before the raise keeps the old one.
+        c.stored(id(1, 6), A, None, 2 * MS);
+        c.committed(id(1, 6), A, None, 79 * MS);
+        assert_eq!(held(&c, id(1, 6)), Some(Held::InTime));
+        c.committed(id(1, 8), A + 10 * MS, None, 87 * MS);
+        assert_eq!(held(&c, id(1, 8)), Some(Held::Unresolved));
+    }
+
+    #[test]
+    fn a_voter_heard_only_through_another_is_relayed_one_hop() {
+        let mut cs = mesh(3);
+        cs[2].set_ready(true);
+        rounds(&mut cs, 0, 4 * PERIOD, &[(1, 3)]);
+        let (at, own) = cs[0].heard(3).expect("relayed by 2");
+        assert!(own.ready && at > 0);
+        // 2 relays what it heard from 3 directly, never a relay of its own.
+        let mut relayed = None;
+        cs[1].period(5 * PERIOD, |to, r| {
+            if to == 3 {
+                relayed = Some(
+                    r.heard
+                        .iter()
+                        .map(|h| h.voter)
+                        .collect::<std::vec::Vec<_>>(),
+                );
+            }
+        });
+        assert_eq!(relayed.unwrap(), [1, 3]);
+    }
+
+    /// `rtt` round trips from 1 to a peer of `role`, and as many periods of
+    /// jitter.
+    fn measured(role: Role, rtt: u64) -> Contact {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+        for i in 0..MEASURED {
+            let now = i * PERIOD;
+            c.record_jitter(0);
+            c.period(now, |_, _| {});
+            let mut r = report(2, i + 1, &[], None);
+            r.own.role = role;
+            r.sent_at = now + MS;
+            r.echo = Some(Echo {
+                seq: i + 1,
+                received_at: now + MS,
+                silent_at: None,
+            });
+            c.fold(&r, now + rtt, now + rtt);
+        }
+        c
+    }
+
+    #[test]
+    fn a_slow_witness_leaves_the_required_w_alone() {
+        let now = MEASURED * PERIOD;
+        let fast = measured(Role::Engine, 100_000).required_w(now).unwrap();
+        assert_eq!(fast, 2 * PERIOD + 2 * MS + 150_000 + 50_000);
+        let slow = 5 * MS;
+        let raised = measured(Role::Engine, slow).required_w(now).unwrap();
+        assert_eq!(raised, 2 * PERIOD + 2 * MS + slow + 50_000 + 50_000);
+        assert_eq!(
+            measured(Role::Witness, slow).required_w(now),
+            None,
+            "no engine peer measured"
+        );
+    }
+
+    #[test]
+    fn a_histogram_quantile_is_its_bucket_bound() {
+        let mut h = Histogram::default();
+        assert_eq!(h.quantile(P9999), None);
+        for _ in 0..9_999 {
+            h.record(10_000);
+        }
+        h.record(20 * MS);
+        assert_eq!(h.quantile(P9999), Some(50_000));
+        h.record(20 * MS);
+        assert_eq!(h.quantile(P9999), Some(u64::MAX));
+    }
+}
