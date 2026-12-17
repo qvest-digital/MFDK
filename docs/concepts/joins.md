@@ -52,6 +52,22 @@ boundary | function state | restamps | diverged | observations
   The rank order in force at the snapshot's boundary and every later one
   stay; older ones are dropped with the boundary.
 
+## Membership
+
+A set grows and shrinks by two voters at a time, so its count stays odd,
+up to the member cap. openraft moves through a joint configuration, and
+the contact core counts both halves meanwhile.
+`membership::next` names the next set.
+
+```text
+3 --(two learners caught up)--> joint(3, 5) --> 5
+5 --(two voters leaving)------> joint(5, 3) --> 3
+```
+
+A learner is promoted only once the set's first timing entry committed,
+once its log holds the leader's commit index, and while it reports the
+leader's config hash.
+
 ## The contact core after an install
 
 The contact core judges each entry it knows: awaited, held in time or

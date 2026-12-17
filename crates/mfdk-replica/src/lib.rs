@@ -21,6 +21,7 @@ pub mod entry;
 mod error;
 pub mod exchange;
 pub mod leader;
+pub mod membership;
 pub mod net;
 pub mod observe;
 pub mod quorum;
