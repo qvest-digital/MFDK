@@ -9,11 +9,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mfdk_replica::quorum::{CheckQuorum, check};
 use mfdk_replica::state::StateMachine;
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
 use mfdk_replica::{NodeId, Raft, TypeConfig, config};
 use openraft::error::{
-    InitializeError, InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable,
+    InitializeError, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError,
+    Unreachable,
 };
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -35,6 +37,8 @@ const WAIT: Option<Duration> = Some(Duration::from_secs(30));
 struct Router {
     nodes: Arc<Mutex<BTreeMap<NodeId, Raft>>>,
     cut: Arc<Mutex<BTreeSet<(NodeId, NodeId)>>>,
+    /// Voters whose calls arrive but whose answers are lost.
+    deaf: Arc<Mutex<BTreeSet<NodeId>>>,
     no_snapshots: Arc<Mutex<bool>>,
 }
 
@@ -45,6 +49,14 @@ impl Router {
             Some(raft) if !cut => Ok(raft.clone()),
             _ => Err(Unreachable::new(&std::io::Error::other("cut"))),
         }
+    }
+
+    fn heard<T>(&self, from: NodeId, answer: T) -> Result<T, NetworkError> {
+        if self.deaf.lock().unwrap().contains(&from) {
+            let lost = std::io::Error::other("answer lost");
+            return Err(NetworkError::new(&lost));
+        }
+        Ok(answer)
     }
 
     fn isolate(&self, node: NodeId, from: &[NodeId]) {
@@ -89,9 +101,13 @@ impl RaftNetwork<TypeConfig> for Client {
             .router
             .target(self.from, self.to)
             .map_err(RPCError::Unreachable)?;
-        raft.append_entries(rpc)
+        let answer = raft
+            .append_entries(rpc)
             .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.to, e)))
+            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.to, e)))?;
+        self.router
+            .heard(self.from, answer)
+            .map_err(RPCError::Network)
     }
 
     async fn vote(&mut self, rpc: VoteRequest<NodeId>, _: RPCOption) -> Rpc<VoteResponse<NodeId>> {
@@ -99,9 +115,13 @@ impl RaftNetwork<TypeConfig> for Client {
             .router
             .target(self.from, self.to)
             .map_err(RPCError::Unreachable)?;
-        raft.vote(rpc)
+        let answer = raft
+            .vote(rpc)
             .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.to, e)))
+            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.to, e)))?;
+        self.router
+            .heard(self.from, answer)
+            .map_err(RPCError::Network)
     }
 
     async fn install_snapshot(
@@ -445,6 +465,88 @@ async fn an_isolated_leader_does_not_step_down() {
     )
     .await;
     assert!(write.is_err(), "nothing commits");
+}
+
+/// Runs every voter's quorum gate each period, as the contact thread does,
+/// with no majority contact. Returns whether each gate lets its voter lead.
+fn gates(v: &[Voter]) -> Arc<Mutex<Vec<bool>>> {
+    let rafts: Vec<_> = v.iter().map(|v| v.raft.clone()).collect();
+    let may_lead = Arc::new(Mutex::new(vec![false; rafts.len()]));
+    let out = may_lead.clone();
+    let start = tokio::time::Instant::now();
+    tokio::spawn(async move {
+        let timeout = config().election_timeout_min;
+        let mut gates: Vec<_> = rafts.iter().map(|_| CheckQuorum::new(timeout)).collect();
+        let mut period = tokio::time::interval(Duration::from_millis(2));
+        loop {
+            period.tick().await;
+            let now_ms = start.elapsed().as_millis() as u64;
+            for (i, (gate, raft)) in gates.iter_mut().zip(&rafts).enumerate() {
+                check(gate, raft, false, now_ms);
+                out.lock().unwrap()[i] = gate.may_lead();
+            }
+        }
+    });
+    may_lead
+}
+
+// The leader's heartbeats arrive but its answers are lost, so its
+// followers keep it while no quorum acknowledges it. The quorum gate stops
+// its heartbeats after the election timeout; the others then elect within
+// the leader lease plus one election timeout. Leading a new term turns its
+// heartbeats back on.
+#[tokio::test(start_paused = true)]
+async fn the_quorum_gate_hands_over_from_a_leader_no_quorum_answers() {
+    let router = Router::default();
+    let v = three(&router).await;
+    let may_lead = gates(&v);
+    idle(Duration::from_secs(10)).await;
+    assert_eq!(
+        leader(&v[1].raft),
+        Some(1),
+        "an answered leader keeps leading"
+    );
+    assert_eq!(*may_lead.lock().unwrap(), [true, false, false]);
+
+    router.deaf.lock().unwrap().insert(1);
+    let cut = tokio::time::Instant::now();
+    let c = config();
+    idle(Duration::from_millis(c.election_timeout_min + 100)).await;
+    assert_eq!(leader(&v[1].raft), Some(1), "its heartbeats still arrive");
+    assert!(
+        !may_lead.lock().unwrap()[0],
+        "it stamps and appends nothing"
+    );
+    v[1].raft
+        .wait(WAIT)
+        .metrics(|m| m.current_leader.is_some_and(|l| l != 1), "others elect")
+        .await
+        .unwrap();
+    let bound = c.election_timeout_min + 2 * c.election_timeout_max + 100;
+    assert!(
+        cut.elapsed() <= Duration::from_millis(bound),
+        "{:?}",
+        cut.elapsed()
+    );
+
+    // The new leader is cut off the same way, and only 1 may campaign.
+    let next = leader(&v[1].raft).unwrap();
+    for other in &v[1..] {
+        other.raft.runtime_config().elect(false);
+    }
+    *router.deaf.lock().unwrap() = BTreeSet::from([next]);
+    v[1].raft
+        .wait(WAIT)
+        .metrics(|m| m.current_leader == Some(1), "1 leads again")
+        .await
+        .unwrap();
+    router.deaf.lock().unwrap().clear();
+    for other in &v[1..] {
+        other.raft.runtime_config().elect(true);
+    }
+    idle(Duration::from_secs(10)).await;
+    assert_eq!(leader(&v[1].raft), Some(1), "its heartbeats are back");
+    assert!(may_lead.lock().unwrap()[0]);
 }
 
 fn vote_request(from: &Raft, candidate: NodeId) -> VoteRequest<NodeId> {

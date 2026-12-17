@@ -29,7 +29,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::server::TlsStream;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 
 use crate::wire::{
     Answer, Call, Hello, Request, Response, Wire, negotiate, read_frame, write_frame,
@@ -40,6 +40,11 @@ use crate::{Error, NodeId, Raft, TypeConfig};
 /// `Hello`. A dialer gives up far sooner; this only frees what a silent
 /// client holds.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
+
+/// How long this voter dials no peer after the peer refused it, doubling
+/// with each refusal in a row up to the second value.
+const REFUSED_FIRST: Duration = Duration::from_secs(1);
+const REFUSED_MAX: Duration = Duration::from_secs(30);
 
 /// The most entry bytes one append carries, and the least it is cut to.
 const APPEND_MAX: usize = 1 << 20;
@@ -80,6 +85,9 @@ pub struct Endpoint {
     joining: Arc<AtomicBool>,
     peers: Arc<Mutex<BTreeMap<NodeId, Hello>>>,
     refused: Arc<Mutex<BTreeSet<NodeId>>>,
+    /// Per refusing peer: dial it again from this instant, and the wait
+    /// after its next refusal.
+    backoff: Arc<Mutex<BTreeMap<NodeId, (Instant, Duration)>>>,
     refusals: mpsc::UnboundedSender<Refusal>,
 }
 
@@ -89,6 +97,16 @@ impl Endpoint {
     /// runs in it, as the voter that formed the set and a restarted
     /// container do. A peer's refusal is reported once, and again only
     /// after a connection to it succeeded.
+    ///
+    /// ```
+    /// use mfdk_replica::net::Endpoint;
+    /// use mfdk_replica::wire::{Hello, WIRE};
+    ///
+    /// let hello = Hello { node: 2, wire: WIRE, digests: vec![] };
+    /// let (endpoint, mut refusals) = Endpoint::new(hello, true);
+    /// assert!(endpoint.peer(1).is_none());
+    /// assert!(refusals.try_recv().is_err(), "no peer refused it yet");
+    /// ```
     pub fn new(hello: Hello, joining: bool) -> (Endpoint, mpsc::UnboundedReceiver<Refusal>) {
         let (refusals, rx) = mpsc::unbounded_channel();
         let endpoint = Endpoint {
@@ -96,6 +114,7 @@ impl Endpoint {
             joining: Arc::new(AtomicBool::new(joining)),
             peers: Default::default(),
             refused: Default::default(),
+            backoff: Default::default(),
             refusals,
         };
         (endpoint, rx)
@@ -115,10 +134,18 @@ impl Endpoint {
         match negotiate(self.hello.wire, theirs.wire) {
             Ok(_) => {
                 lock(&self.refused).remove(&theirs.node);
+                lock(&self.backoff).remove(&theirs.node);
                 lock(&self.peers).insert(theirs.node, theirs);
                 Ok(())
             }
             Err(e) => {
+                let mut backoff = lock(&self.backoff);
+                let wait = backoff.get(&theirs.node).map_or(REFUSED_FIRST, |b| b.1);
+                backoff.insert(
+                    theirs.node,
+                    (Instant::now() + wait, (2 * wait).min(REFUSED_MAX)),
+                );
+                drop(backoff);
                 if lock(&self.refused).insert(theirs.node) {
                     let _ = self.refusals.send(Refusal {
                         peer: theirs.node,
@@ -130,6 +157,14 @@ impl Endpoint {
                 Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
             }
         }
+    }
+
+    /// Whether `node` refused this voter and the wait after it has not yet
+    /// passed.
+    fn backing_off(&self, node: NodeId) -> bool {
+        lock(&self.backoff)
+            .get(&node)
+            .is_some_and(|b| Instant::now() < b.0)
     }
 }
 
@@ -157,11 +192,7 @@ async fn answer(
     raft: Raft,
     endpoint: Endpoint,
 ) -> io::Result<()> {
-    tcp.set_nodelay(true)?;
-    let stream = tokio::time::timeout(HELLO_WITHIN, greet(tcp, &tls, &endpoint))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-
+    let (stream, _) = accept(tcp, &tls, &endpoint).await?;
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let mut calls = JoinSet::new();
@@ -180,13 +211,25 @@ async fn answer(
     }
 }
 
-/// The TLS handshake and the `Hello` exchange of an accepted connection. A
-/// client without a certificate is dropped, whatever the acceptor allows.
+/// The TLS handshake and the `Hello` exchange of an accepted connection,
+/// within [`HELLO_WITHIN`]. Returns the stream and the peer's node id.
+pub(crate) async fn accept(
+    tcp: TcpStream,
+    tls: &TlsAcceptor,
+    endpoint: &Endpoint,
+) -> io::Result<(TlsStream<TcpStream>, NodeId)> {
+    tcp.set_nodelay(true)?;
+    tokio::time::timeout(HELLO_WITHIN, greet(tcp, tls, endpoint))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+/// A client without a certificate is dropped, whatever the acceptor allows.
 async fn greet(
     tcp: TcpStream,
     tls: &TlsAcceptor,
     endpoint: &Endpoint,
-) -> io::Result<TlsStream<TcpStream>> {
+) -> io::Result<(TlsStream<TcpStream>, NodeId)> {
     let mut stream = tls.accept(tcp).await?;
     if stream.get_ref().1.peer_certificates().is_none() {
         return Err(io::Error::new(
@@ -196,8 +239,9 @@ async fn greet(
     }
     let theirs: Hello = read_frame(&mut stream).await?;
     write_frame(&mut stream, &*endpoint.hello).await?;
+    let node = theirs.node;
     endpoint.meet(theirs)?;
-    Ok(stream)
+    Ok((stream, node))
 }
 
 /// openraft's network. Every client openraft asks for to one peer shares
@@ -307,11 +351,12 @@ fn fitting(entries: &[Entry<TypeConfig>], budget: usize) -> (usize, usize) {
     (entries.len(), bytes)
 }
 
-/// Why a call got no answer. Only a refused connection is `Unreachable`, on
-/// which openraft backs off; anything else, a timeout included, is retried
-/// at the next heartbeat.
+/// Why a call got no answer. A refused TCP connection and a peer that
+/// refused this voter's wire version are `Unreachable`, on which openraft
+/// backs off; anything else, a timeout included, is retried at the next
+/// heartbeat.
 #[derive(Debug)]
-enum Fail {
+pub(crate) enum Fail {
     Unreachable(io::Error),
     Network(io::Error),
 }
@@ -412,14 +457,30 @@ impl RaftNetwork<TypeConfig> for Peer {
     }
 }
 
-/// Connects to `target` at `addr`. A peer whose `Hello` names another node
-/// is not `target`, so its connection is dropped.
+/// Connects to `target` at `addr`.
 async fn dial(
     tls: &TlsConnector,
     endpoint: &Endpoint,
     target: NodeId,
     addr: &str,
 ) -> Result<Conn, Fail> {
+    Ok(Conn::start(connect(tls, endpoint, target, addr).await?))
+}
+
+/// The TLS handshake and the `Hello` exchange of a dialed connection. A
+/// peer whose `Hello` names another node is not `target`, so its connection
+/// is dropped. A peer that refused this voter is not dialed again until its
+/// backoff passed.
+pub(crate) async fn connect(
+    tls: &TlsConnector,
+    endpoint: &Endpoint,
+    target: NodeId,
+    addr: &str,
+) -> Result<client::TlsStream<TcpStream>, Fail> {
+    if endpoint.backing_off(target) {
+        let e = io::Error::new(io::ErrorKind::ConnectionRefused, "refused this voter");
+        return Err(Fail::Unreachable(e));
+    }
     let tcp = TcpStream::connect(addr).await.map_err(|e| match e.kind() {
         io::ErrorKind::ConnectionRefused => Fail::Unreachable(e),
         _ => Fail::Network(e),
@@ -435,8 +496,8 @@ async fn dial(
         let e = format!("{addr} is node {}, not {target}", theirs.node);
         return Err(io::Error::new(io::ErrorKind::InvalidData, e).into());
     }
-    endpoint.meet(theirs)?;
-    Ok(Conn::start(stream))
+    endpoint.meet(theirs).map_err(Fail::Unreachable)?;
+    Ok(stream)
 }
 
 /// One connection, dialed when first needed and again once it closed.
@@ -872,6 +933,47 @@ mod tests {
             budget.returned(b, Duration::ZERO, deadline);
         }
         assert_eq!(budget.start(), APPEND_MAX);
+    }
+
+    // A joiner that refused the leader is dialed again after 1 s, then 2 s,
+    // not at every heartbeat; a successful meeting clears the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_refused_this_voter_is_not_dialed_until_its_backoff_passed() {
+        let later = Wire {
+            min: WIRE.max + 1,
+            max: WIRE.max + 1,
+        };
+        let joiner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = joiner.local_addr().unwrap().to_string();
+        let peer = peer(&Arc::default());
+        let dials = |peer: &Peer| {
+            let (tls, endpoint, addr) = (peer.tls.clone(), peer.endpoint.clone(), addr.clone());
+            tokio::spawn(async move { connect(&tls, &endpoint, 2, &addr).await.err() })
+        };
+        async fn accepted(joiner: &TcpListener) -> bool {
+            let accept = joiner.accept();
+            tokio::time::timeout(Duration::from_millis(1), accept)
+                .await
+                .is_ok()
+        }
+
+        for wait in [1000, 2000] {
+            assert!(peer.endpoint.meet(hello(2, later)).is_err());
+            let refused = dials(&peer).await.unwrap();
+            assert!(matches!(refused, Some(Fail::Unreachable(_))), "{refused:?}");
+            assert!(!accepted(&joiner).await, "not dialed while backing off");
+            tokio::time::advance(Duration::from_millis(wait - 10)).await;
+            dials(&peer).await.unwrap();
+            assert!(!accepted(&joiner).await);
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let dialing = dials(&peer);
+            assert!(accepted(&joiner).await, "dialed after {wait} ms");
+            dialing.abort();
+        }
+        assert!(peer.endpoint.meet(hello(2, WIRE)).is_ok());
+        assert!(peer.endpoint.meet(hello(2, later)).is_err());
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        assert!(!peer.endpoint.backing_off(2), "the wait starts over at 1 s");
     }
 
     #[test]

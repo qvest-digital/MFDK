@@ -936,6 +936,8 @@ dependencies = [
 name = "mfdk-replica"
 version = "0.0.0"
 dependencies = [
+ "heapless",
+ "libc",
  "openraft",
  "postcard",
  "rcgen",
@@ -943,6 +945,15 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "mfdk-sim"
+version = "0.0.0"
+dependencies = [
+ "heapless",
+ "mfdk-replica",
+ "openraft",
 ]
 
 [[package]]

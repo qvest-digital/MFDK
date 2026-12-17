@@ -6,6 +6,8 @@ it before anything in it acts. The log is openraft, pinned at 0.9.26, in
 the crate `mfdk-replica`.
 
 This page covers the log's storage and the channels between voters.
+[Contact and the fence](contact.md) covers the reports voters exchange
+beside the log.
 
 ```mermaid
 flowchart LR
@@ -101,8 +103,10 @@ sequenceDiagram
 ```
 
 A refused connection counts as unreachable, after which openraft backs
-off. Any other failure, a timeout included, is retried at the next
-heartbeat.
+off. So does a peer that refused this voter's wire version: it is not
+dialed again for 1 s, then 2 s, doubling to 30 s, until a connection to
+it succeeds. Any other failure, a timeout included, is retried at the
+next heartbeat.
 
 ## Hello
 
