@@ -1,0 +1,84 @@
+//! The RT halves of the rings, the params feed and the writer token make
+//! no allocation and no free. Under RealtimeSanitizer (`--cfg mfdk_rtsan`)
+//! the same code also makes no blocking call, and an allocation aborts.
+
+use std::hint::black_box;
+
+use mfdk_rt::gate::{Counting, rt};
+use mfdk_rt::params::{Slot, feed};
+use mfdk_rt::ring::ring;
+use mfdk_rt::token::{Holder, Token};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+#[test]
+fn a_ring_pushes_and_pops_without_allocating() {
+    let (mut tx, mut rx) = ring::<Box<u32>>(4);
+    let boxed = Box::new(7);
+    let ((), n) = rt(|| {
+        assert!(tx.push(boxed).is_ok());
+        assert!(rx.pop().is_some_and(|b| {
+            let ok = *b == 7;
+            // Handed off, not freed here.
+            std::mem::forget(b);
+            ok
+        }));
+        assert!(rx.pop().is_none());
+    });
+    assert_eq!(n, 0);
+}
+
+// Taking params that replace earlier ones hands the earlier ones back on
+// the return ring: the RT side frees nothing.
+#[test]
+fn taking_params_frees_nothing() {
+    let (mut feeder, mut taker) = feed::<Vec<u8>>();
+    for (from, len) in [(0, 8), (2, 16)] {
+        let slot = Slot {
+            from,
+            params: Box::new(vec![0; len]),
+        };
+        assert!(feeder.push(slot, 0, 0).is_ok());
+    }
+    feeder.cover(3);
+    let (lens, n) = rt(|| [0, 1, 2].map(|k| taker.take(k).map(Vec::len)));
+    assert_eq!(n, 0);
+    assert_eq!(lens, [Some(8), Some(8), Some(16)]);
+    feeder.reclaim();
+}
+
+#[test]
+fn a_token_is_claimed_and_released_without_allocating() {
+    let token = Token::new(5);
+    let (held, n) = rt(|| {
+        let held = token.claim(5, Holder::Step);
+        token.release(5, Holder::Step);
+        held && token.turn() == 6
+    });
+    assert!(held);
+    assert_eq!(n, 0);
+}
+
+// The gate itself catches an allocation: counted here, and under
+// RealtimeSanitizer an abort of a child process that names it.
+#[test]
+fn an_allocation_is_caught() {
+    if std::env::var_os("MFDK_GATE_CHILD").is_some() {
+        rt(|| drop(black_box(vec![1u8; 64])));
+        return;
+    }
+    if cfg!(mfdk_rtsan) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "an_allocation_is_caught", "--nocapture"])
+            .env("MFDK_GATE_CHILD", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("RealtimeSanitizer"), "{err}");
+    } else {
+        let ((), n) = rt(|| drop(black_box(vec![1u8; 64])));
+        assert_eq!(n, 2);
+    }
+}

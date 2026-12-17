@@ -1023,6 +1023,7 @@ name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [
  "mfdk",
+ "mfdk-rt",
  "mfdk-time",
 ]
 

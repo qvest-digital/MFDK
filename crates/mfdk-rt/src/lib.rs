@@ -11,11 +11,15 @@
 //!   and reporting.
 //! - [`fpenv`]: the denormal mode of the threads that compute content.
 //! - [`preflight`]: the CPU baseline check before the engine starts.
+//! - [`gate`]: the no-allocation gate of RT code.
 //!
 //! `docs/concepts/scheduler.md` describes the threads and rings.
 
+#![cfg_attr(mfdk_rtsan, feature(sanitize))]
+
 pub mod clock;
 pub mod fpenv;
+pub mod gate;
 pub mod hard;
 pub mod host;
 pub mod lane;

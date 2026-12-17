@@ -53,6 +53,38 @@ jobs:
           CARGO_TARGET_DIR: target/loom
         run: cargo test -p mfdk-rt --lib --release --locked loom
 
+  # RealtimeSanitizer over the RT entry points the no-allocation tests
+  # drive: it aborts on an allocation, a lock, a sleep or another blocking
+  # call inside them. It needs a nightly rustc, pinned here, and --target
+  # so the proc macros are built without it.
+  rtsan:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      NIGHTLY: nightly-2026-12-16
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: rustup toolchain install "$NIGHTLY" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rtsan
+
+      - name: RTSan
+        env:
+          RUSTFLAGS: -Zsanitizer=realtime --cfg mfdk_rtsan
+        run: >-
+          cargo "+$NIGHTLY" test --locked
+          --target "$(rustc "+$NIGHTLY" -vV | sed -n 's/^host: //p')"
+          -p mfdk-rt -p mfdk-example-timecode --test no_alloc
+
   repository:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -237,7 +269,7 @@ jobs:
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, repository, domain-runtime, chart]
+    needs: [rust, rtsan, repository, domain-runtime, chart]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
