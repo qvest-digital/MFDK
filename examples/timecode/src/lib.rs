@@ -81,3 +81,15 @@ impl Component for TcGen {
             .anc(&[(0x60, 0x60)]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TcGen;
+    use mfdk::Function;
+
+    #[test]
+    fn the_function_attribute_names_the_function() {
+        assert_eq!(<TcGen as Function>::NAME, "tcgen");
+        assert_eq!(<TcGen as Function>::COMPUTE_VERSION, 1);
+    }
+}

@@ -136,7 +136,9 @@ pub fn derive_state(input: TokenStream) -> TokenStream {
 }
 
 /// Names the function, `#[mfdk::function(name = "..", compute_version =
-/// N)]`, on its component type.
+/// N)]`, on its component type, which implements `Component`. Emits the
+/// test `mfdk_descriptor_is_current`, which checks the descriptor and
+/// lock committed in the crate's directory.
 #[proc_macro_attribute]
 pub fn function(args: TokenStream, item: TokenStream) -> TokenStream {
     into(expand::function(args.into(), item.into()))
