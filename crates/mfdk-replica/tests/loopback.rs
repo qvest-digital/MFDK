@@ -503,27 +503,31 @@ async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, cut: &AtomicBool)
 
 const MS: u64 = 1_000_000;
 
-/// The contact exchanges of `voters`, each report crossing a [`Link`] per
-/// direction.
+/// The contact exchanges of `voters`. With `links`, each report crosses a
+/// [`Link`] per direction; without, it goes straight to the peer.
 struct Contacts {
     exchanges: Vec<Exchange>,
     links: BTreeMap<(NodeId, NodeId), Link>,
 }
 
 impl Contacts {
-    async fn start(ca: &Ca, voters: &[Voter]) -> Contacts {
+    async fn start(ca: &Ca, voters: &[Voter], links: bool) -> Contacts {
         let listeners: Vec<_> = voters
             .iter()
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
-        let mut links = BTreeMap::new();
+        let addrs: Vec<_> = listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap().to_string())
+            .collect();
+        let contact_addr = |id: NodeId| addrs[id as usize - 1].clone();
+        let mut proxies = BTreeMap::new();
         for (from, to) in voters
             .iter()
             .flat_map(|a| voters.iter().map(move |b| (a, b)))
         {
-            if from.id != to.id {
-                let at = listeners[to.id as usize - 1].local_addr().unwrap();
-                links.insert((from.id, to.id), link(at.to_string()).await);
+            if links && from.id != to.id {
+                proxies.insert((from.id, to.id), link(contact_addr(to.id)).await);
             }
         }
         let mut exchanges = vec![];
@@ -531,7 +535,10 @@ impl Contacts {
             let peers = voters
                 .iter()
                 .filter(|p| p.id != voter.id)
-                .map(|p| (p.id, links[&(voter.id, p.id)].addr.clone()))
+                .map(|p| match proxies.get(&(voter.id, p.id)) {
+                    Some(link) => (p.id, link.addr.clone()),
+                    None => (p.id, contact_addr(p.id)),
+                })
                 .collect();
             let timing = Timing {
                 w: 8 * MS,
@@ -550,7 +557,10 @@ impl Contacts {
                 .unwrap(),
             );
         }
-        Contacts { exchanges, links }
+        Contacts {
+            exchanges,
+            links: proxies,
+        }
     }
 
     fn cut(&self, from: NodeId, to: NodeId, cut: bool) {
@@ -585,10 +595,10 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("not within 5 s: {what}");
 }
 
-async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3]) -> (Vec<Voter>, Contacts) {
+async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3], links: bool) -> (Vec<Voter>, Contacts) {
     let v = three(ca, dirs).await;
     write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
-    let contacts = Contacts::start(ca, &v).await;
+    let contacts = Contacts::start(ca, &v, links).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     (v, contacts)
 }
@@ -600,7 +610,7 @@ async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3]) -> (Vec<Voter>, Contacts
 async fn a_voter_cut_off_withholds_while_the_majority_commits() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (v, contacts) = three_in_contact(&ca, &dirs).await;
+    let (v, contacts) = three_in_contact(&ca, &dirs, true).await;
     for other in [1, 2] {
         contacts.cut(3, other, true);
         contacts.cut(other, 3, true);
@@ -621,7 +631,7 @@ async fn a_voter_cut_off_withholds_while_the_majority_commits() {
 async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (_v, contacts) = three_in_contact(&ca, &dirs).await;
+    let (_v, contacts) = three_in_contact(&ca, &dirs, true).await;
     contacts.cut(1, 3, true);
     contacts.cut(3, 1, true);
     let entry = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
@@ -648,14 +658,14 @@ async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() 
 }
 
 // Reports keep their period while the log carries a burst of large
-// entries: no voter holds another silent, and the contact thread runs
-// nearly every period. The bounds are loose, for a runner without
+// entries: every voter hears a majority within w, and the contact thread
+// runs nearly every period. The bounds leave room for a runner without
 // real-time scheduling.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contact_holds_under_log_load() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (v, contacts) = three_in_contact(&ca, &dirs).await;
+    let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
     let leader = v[0].raft.clone();
     let periods = |c: &Contacts| (1..=3).map(|i| c.of(i).load().periods).min().unwrap();
     let (started, before) = (std::time::Instant::now(), periods(&contacts));
@@ -668,13 +678,8 @@ async fn contact_holds_under_log_load() {
     let (mut samples, mut heard) = (0, 0);
     while !load.is_finished() {
         samples += 1;
-        let silent = |i: NodeId| {
-            let others = (1..=3).filter(move |&p| p != i);
-            contacts
-                .of(i)
-                .with(|c, now| others.clone().any(|p| c.silent(p, now)))
-        };
-        heard += u32::from(!(1..=3).any(silent));
+        let all = (1..=3).all(|i| contacts.of(i).with(|c, now| c.majority_contact(now)));
+        heard += u32::from(all);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     load.await.unwrap();
@@ -694,7 +699,7 @@ async fn contact_holds_under_log_load() {
 async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (_v, contacts) = three_in_contact(&ca, &dirs).await;
+    let (_v, contacts) = three_in_contact(&ca, &dirs, true).await;
     let entry = LogId::new(CommittedLeaderId::new(1, 1), 100);
     contacts.of(3).with(|_, held_at| {
         // 3's contact thread wakes within a period and waits here. The

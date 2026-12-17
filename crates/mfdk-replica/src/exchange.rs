@@ -273,10 +273,20 @@ fn newest_config(raft: &Raft, seen: &mut Option<Config>, contact: &mut Contact) 
         id: *stored.log_id(),
         ..Config::default()
     };
-    for set in stored.membership().get_joint_config() {
-        let _ = config.sets.push(set.iter().copied().collect());
+    // A configuration past a report's capacity passes no fence.
+    let fits = stored.membership().get_joint_config().iter().all(|set| {
+        let mut members = heapless::Vec::new();
+        set.iter().all(|&id| members.push(id).is_ok()) && config.sets.push(members).is_ok()
+    });
+    if !fits {
+        config.sets.clear();
     }
-    let learners: Ids = stored.membership().learner_ids().collect();
+    let mut learners = Ids::new();
+    for id in stored.membership().learner_ids() {
+        if learners.push(id).is_err() {
+            break;
+        }
+    }
     contact.set_config(config.clone(), &learners);
     *seen = Some(config);
 }

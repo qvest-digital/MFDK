@@ -34,8 +34,11 @@ ends before the exchange is dropped, the process aborts.
 
 The contact I/O thread runs the reports over TLS with client
 certificates and the same `Hello` as the log's channels, on a listener
-of its own. A write that does not drain within w drops the connection,
-which is dialed again after 100 ms. A peer that refused this voter's
+of its own. The peers and their contact addresses are fixed when the
+exchange starts; reports from any other node are dropped. A write that
+does not drain within the w in force drops the connection, and the next
+report dials again; a peer is dialed at most every 100 ms. A failed
+accept is tried again after 100 ms. A peer that refused this voter's
 wire version is not dialed until its backoff passed, on these
 connections and the log's alike.
 
@@ -158,8 +161,10 @@ bound.
 
 `crates/mfdk-sim` runs the real contact core of each voter on one seeded
 clock and network, so every schedule replays exactly. Voter 0 leads the
-log for the whole run, stamping entries at or above a floor that only
-grows; there is no election. The cases cover clock offsets up to 2g,
-stalls of the contact, the log, the commit path or the whole process
-from below w to 2 s, raises of w and g at the floor, and a witness. Each
-asserts that no two voters commit one tick with different content.
+log, stamping entries at or above a floor that only grows, until a case
+scripts a leader change. The cases cover clock offsets up to 2g, stalls
+of the contact, the log, the commit path or the whole process from below
+w to 2 s, a follower cut off from both the reports and the log while it
+still decides ticks, a new term that overwrites an entry on the old
+leader, raises of w and g at the floor, and a witness. Each asserts that
+no two voters commit one tick with different content.
