@@ -1,5 +1,6 @@
-//! The derives that declare a function's parameters, commands and state,
-//! and the attribute that names the function and emits its entry points.
+//! The derives that declare a function's parameters, commands, state and
+//! signal state, and the attribute that names the function and emits its
+//! entry points.
 //! The `mfdk` crate re-exports them; the code they emit names it, so a
 //! function depends on `mfdk` alone.
 //!
@@ -154,6 +155,46 @@ pub fn derive_commands(input: TokenStream) -> TokenStream {
 pub fn derive_state(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     into(expand::state(&input))
+}
+
+/// Declares a signal state, the `self` of `process`, on a struct that
+/// implements `Default`, which a joiner builds the state with and a list of
+/// the struct grows by. `Snapshot` copies the raw bytes of every field in
+/// declaration order, leaving out a field marked `#[mfdk(skip)]`, which a
+/// joiner takes from `Default`. A field copied is an integer, a float, a
+/// `bool`, an array, a `Vec` or a `Box<[T]>` of one, or a type deriving
+/// `Snapshot`.
+///
+/// The core carries each list's capacity and each boxed slice's length, so
+/// a joiner holds the donor's even where the tick thread moved an
+/// allocation between fields, with `mem::swap` for one. The lists and
+/// boxed slices of one state hold at most 256 MiB of items in all.
+///
+/// A run of integers, floats or `bool`s copies in one `memcpy`, at the
+/// 2 GB/s admission takes for the copy. A list of a type deriving
+/// `Snapshot` copies field by field for each item, slower than that, and
+/// admission does not see it.
+///
+/// ```
+/// #[derive(mfdk::Snapshot, Default)]
+/// pub struct Delay {
+///     pub gain: f32,
+///     pub line: Vec<f32>,
+///     #[mfdk(skip)]
+///     pub scratch: String,
+/// }
+/// ```
+///
+/// Any other field type does not compile:
+///
+/// ```compile_fail,E0277
+/// #[derive(mfdk::Snapshot, Default)]
+/// pub struct Named { pub name: String }
+/// ```
+#[proc_macro_derive(Snapshot, attributes(mfdk))]
+pub fn derive_snapshot(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    into(expand::snapshot(&input))
 }
 
 /// Names the function, `#[mfdk::function(name = "..", compute_version =

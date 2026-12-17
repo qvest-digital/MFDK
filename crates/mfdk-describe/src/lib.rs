@@ -16,6 +16,8 @@
 //! - [`key`]: the command digests, the compatibility key and the config
 //!   hash.
 //! - [`reduce`]: how a committed command changes a function's state.
+//! - [`signal`]: the raw copy of a function's signal state, the core a
+//!   class-3 donor hands a joiner.
 //! - [`tick`]: what `process` reads and returns for one tick.
 //!
 //! The crate links nothing native, so the declaration and its encodings are
@@ -30,5 +32,6 @@ pub mod family;
 pub mod jcs;
 pub mod key;
 pub mod reduce;
+pub mod signal;
 pub mod tick;
 pub mod vocab;

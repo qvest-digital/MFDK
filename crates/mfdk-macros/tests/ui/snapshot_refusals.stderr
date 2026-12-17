@@ -1,0 +1,77 @@
+error: Snapshot derives on a struct
+ --> tests/ui/snapshot_refusals.rs:4:10
+  |
+4 | pub enum OnAnEnum {
+  |          ^^^^^^^^
+
+error: a declared type takes no generic parameters
+ --> tests/ui/snapshot_refusals.rs:9:19
+  |
+9 | pub struct Generic<T> {
+  |                   ^
+
+error: Snapshot takes `#[mfdk(skip)]` on a field only
+  --> tests/ui/snapshot_refusals.rs:14:1
+   |
+14 | #[mfdk(skip)]
+   | ^^^^^^^^^^^^^
+
+error: unknown key; expected one of `skip`
+  --> tests/ui/snapshot_refusals.rs:21:12
+   |
+21 |     #[mfdk(view = skip)]
+   |            ^^^^
+
+error: expected `,`
+  --> tests/ui/snapshot_refusals.rs:27:17
+   |
+27 |     #[mfdk(skip = true)]
+   |                 ^
+
+error[E0277]: `HashMap<u8, u8>` is not a signal state field
+  --> tests/ui/snapshot_refusals.rs:33:16
+   |
+33 |     pub names: HashMap<u8, u8>,
+   |                ^^^^^^^^^^^^^^^ the trait `Snapshot` is not implemented for `HashMap<u8, u8>`
+   |
+   = note: a signal state field is an integer, a float, a `bool`, an array, a `Vec` or a `Box<[T]>` of one, or a type deriving `Snapshot`; `#[mfdk(skip)]` leaves a field out
+   = help: the following other types implement trait `Snapshot`:
+             Box<[T]>
+             NoDefault
+             NoSnapshotField
+             Vec<T>
+             [T; N]
+             bool
+             f32
+             f64
+           and $N others
+
+error[E0277]: `(u8, u8)` is not a signal state field
+  --> tests/ui/snapshot_refusals.rs:34:16
+   |
+34 |     pub label: (u8, u8),
+   |                ^^^^^^^^ the trait `Snapshot` is not implemented for `(u8, u8)`
+   |
+   = note: a signal state field is an integer, a float, a `bool`, an array, a `Vec` or a `Box<[T]>` of one, or a type deriving `Snapshot`; `#[mfdk(skip)]` leaves a field out
+   = help: the following other types implement trait `Snapshot`:
+             Box<[T]>
+             NoDefault
+             NoSnapshotField
+             Vec<T>
+             [T; N]
+             bool
+             f32
+             f64
+           and $N others
+
+error[E0277]: the trait bound `NoDefault: Default` is not satisfied
+  --> tests/ui/snapshot_refusals.rs:38:12
+   |
+38 | pub struct NoDefault {
+   |            ^^^^^^^^^ the trait `Default` is not implemented for `NoDefault`
+   |
+help: consider annotating `NoDefault` with `#[derive(Default)]`
+   |
+38 + #[derive(Default)]
+39 | pub struct NoDefault {
+   |
