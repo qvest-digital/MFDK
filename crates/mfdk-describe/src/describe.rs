@@ -364,7 +364,7 @@ pub const DEFAULT_PARAMS_POOL_BYTES: u64 = 16 << 20;
 pub struct DomainDecl {
     name: &'static str,
     pub(crate) rate: Option<Rate>,
-    pub(crate) block: u32,
+    pub(crate) block: Expr,
     execution: Option<Exec>,
     depth: u8,
     pub(crate) compute_us: Option<u32>,
@@ -377,9 +377,10 @@ impl DomainDecl {
         self
     }
 
-    /// Grains or samples per tick; 1 unless given.
-    pub fn block(&mut self, block: u32) -> &mut Self {
-        self.block = block;
+    /// Grains or samples per tick; 1 unless given. A parameter's range
+    /// gives the block sizes the function accepts.
+    pub fn block(&mut self, block: impl Into<Expr>) -> &mut Self {
+        self.block = block.into();
         self
     }
 
@@ -395,7 +396,8 @@ impl DomainDecl {
         self
     }
 
-    /// The mean compute per tick at the largest block, in microseconds.
+    /// The mean compute per tick at the largest accepted block, in
+    /// microseconds; a smaller block takes it scaled linearly.
     pub fn compute_us(&mut self, us: u32) -> &mut Self {
         self.compute_us = Some(us);
         self
@@ -408,9 +410,9 @@ impl DomainDecl {
         self
     }
 
-    /// The domain's entry; `rate` is the rate the default execution class
-    /// is taken at.
-    pub(crate) fn render(&self, rate: Rational) -> Result<Value, DescribeError> {
+    /// The domain's entry; `rate` and `block` are what the default
+    /// execution class is taken at.
+    pub(crate) fn render(&self, rate: Rational, block: u64) -> Result<Value, DescribeError> {
         let at = self.at();
         name(&at, self.name)?;
         let declared = self
@@ -420,9 +422,6 @@ impl DomainDecl {
         let compute = self
             .compute_us
             .ok_or_else(|| DescribeError::new(&at, "a domain needs compute_us"))?;
-        if self.block == 0 {
-            return Err(DescribeError::new(&at, "a block of zero"));
-        }
         if !(1..=3).contains(&self.depth) {
             return Err(DescribeError::new(&at, "depth is 1 to 3"));
         }
@@ -433,8 +432,8 @@ impl DomainDecl {
             ));
         }
         // A tick of block / rate seconds is 10 ms or more.
-        let long_tick = 100 * i128::from(self.block) * i128::from(rate.denominator)
-            >= i128::from(rate.numerator);
+        let long_tick =
+            100 * i128::from(block) * i128::from(rate.denominator) >= i128::from(rate.numerator);
         let exec = self.execution.unwrap_or(if long_tick {
             Exec::SoftRtPull
         } else {
@@ -446,7 +445,7 @@ impl DomainDecl {
         };
         Ok(json!({
             "rate": rate,
-            "block": self.block,
+            "block": self.block.render(),
             "execution": exec.name(),
             "depth": self.depth,
             "computeUs": compute,
@@ -458,9 +457,9 @@ impl DomainDecl {
         self.name
     }
 
-    pub(crate) fn exec_hard_rt(&self, rate: Rational) -> bool {
-        self.render(rate)
-            .is_ok_and(|v| v["execution"] == Exec::HardRt.name())
+    /// The domain's entry as a JSON Pointer.
+    pub(crate) fn at(&self) -> String {
+        format!("/components/0/domains/{}", escape_pointer(self.name))
     }
 }
 
@@ -611,6 +610,12 @@ pub enum Expr {
     Param(&'static str),
 }
 
+impl From<u32> for Expr {
+    fn from(n: u32) -> Self {
+        Expr::Lit(n)
+    }
+}
+
 impl Expr {
     pub const fn lit(n: u32) -> Self {
         Expr::Lit(n)
@@ -620,7 +625,7 @@ impl Expr {
         Expr::Param(p.name())
     }
 
-    fn render(&self) -> Value {
+    pub(crate) fn render(&self) -> Value {
         match self {
             Expr::Lit(n) => (*n).into(),
             Expr::Param(p) => json!({"param": p}),
@@ -1557,7 +1562,7 @@ impl Describe {
                 self.domains.push(DomainDecl {
                     name: domain.0,
                     rate: None,
-                    block: 1,
+                    block: Expr::Lit(1),
                     execution: None,
                     depth: 1,
                     compute_us: None,
@@ -2074,10 +2079,10 @@ mod tests {
             .domain(Domain::new("a"))
             .rate(Rate::lit(48_000, 1))
             .block(48);
-        assert!(audio.render(Rational::new(48_000, 1)).is_err());
+        assert!(audio.render(Rational::new(48_000, 1), 48).is_err());
         audio.compute_us(1_000);
         assert_eq!(
-            audio.render(Rational::new(48_000, 1)).unwrap(),
+            audio.render(Rational::new(48_000, 1), 48).unwrap(),
             json!({
                 "rate": {"lit": [48000, 1]}, "block": 48, "execution": "hard-rt",
                 "depth": 1, "computeUs": 1000, "paramsPool": {"maxBytes": 16777216},
@@ -2085,11 +2090,35 @@ mod tests {
         );
         audio.block(480);
         assert_eq!(
-            audio.render(Rational::new(48_000, 1)).unwrap()["execution"],
+            audio.render(Rational::new(48_000, 1), 480).unwrap()["execution"],
             "soft-rt-pull"
         );
-        audio.depth(4);
-        assert!(audio.render(Rational::new(48_000, 1)).is_err());
+        // 100100/1001 is 100 Hz, a 10 ms tick; one more numerator unit is
+        // under 10 ms.
+        for (numerator, execution) in [(100_100, "soft-rt-pull"), (100_101, "hard-rt")] {
+            let rate = Rational::new(numerator, 1001);
+            assert_eq!(audio.render(rate, 1).unwrap()["execution"], execution);
+        }
+        audio.params_pool_max_bytes(0);
+        assert_eq!(
+            audio.render(Rational::new(48_000, 1), 480).unwrap_err().at,
+            "/components/0/domains/a/paramsPool/maxBytes"
+        );
+        audio.params_pool_max_bytes(1 << 20).depth(4);
+        assert!(audio.render(Rational::new(48_000, 1), 480).is_err());
+    }
+
+    /// A parameter set with `channels`, an integer of 1 to 16, and `gain`,
+    /// one of -16 to 16.
+    fn params() -> Type {
+        let int = |name: &str, range| {
+            Field::new(name, Type::int_in(crate::vocab::IntKind::I16, range))
+                .with_default(json!(2))
+                .with_change(Change::Breaking)
+        };
+        Type::Struct {
+            fields: vec![int("channels", 1..=16), int("gain", -16..=16)],
+        }
     }
 
     const SRC: In<Video> = In::new("src");

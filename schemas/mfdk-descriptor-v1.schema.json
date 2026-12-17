@@ -374,7 +374,17 @@
             }
           ]
         },
-        "block": {"type": "integer", "minimum": 1},
+        "block": {
+          "oneOf": [
+            {"type": "integer", "minimum": 1},
+            {
+              "type": "object",
+              "required": ["param"],
+              "additionalProperties": false,
+              "properties": {"param": {"$ref": "#/$defs/name"}}
+            }
+          ]
+        },
         "execution": {"enum": ["hard-rt", "soft-rt-pull", "control"]},
         "depth": {"enum": [1, 2, 3]},
         "computeUs": {"$ref": "#/$defs/count"},

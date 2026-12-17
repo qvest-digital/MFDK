@@ -12,7 +12,7 @@
 
 use crate::codec::escape_pointer;
 use crate::declare::{AsValue, Commands, Rational, State, Vocabulary};
-use crate::describe::{Component, Describe, DescribeError, Rate, StateClass};
+use crate::describe::{self, Component, Describe, DescribeError, Rate, StateClass};
 use crate::jcs;
 use crate::vocab::{Docs, Refs, Type, VocabError};
 use serde_json::{Map, Value, json};
@@ -89,16 +89,21 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         ));
     }
     for domain in &d.domains {
-        let rate = rate_of(domain.rate.as_ref(), &params, domain.name())?;
-        domains.insert(domain.name().to_owned(), domain.render(rate)?);
-        hard_rt |= domain.exec_hard_rt(rate);
+        let at = domain.at();
+        let rate = rate_of(domain.rate.as_ref(), &params, &at)?;
+        let (block, largest) = domain.block.bounds(&params, &format!("{at}/block"))?;
+        let entry = domain.render(rate, block)?;
+        hard_rt |= entry["execution"] == "hard-rt";
+        domains.insert(domain.name().to_owned(), entry);
         if d.state_class == StateClass::Unbounded && d.profile_decl().redundant() {
-            half_tick(
-                domain.compute_us.unwrap_or(0),
-                domain.block,
-                rate,
-                domain.name(),
-            )?;
+            let Some(Rate::Lit(rate)) = domain.rate else {
+                return Err(DescribeError::new(
+                    format!("{at}/rate"),
+                    "a rate parameter has no fastest rate, so an unbounded component offering \
+                     lockstep or 2 + W takes a literal rate",
+                ));
+            };
+            half_tick(domain.compute_us.unwrap_or(0), largest, rate, &at)?;
         }
     }
 
@@ -195,11 +200,14 @@ fn rate_of(rate: Option<&Rate>, params: &Type, domain: &str) -> Result<Rational,
 }
 
 /// A joiner of an `unbounded` component replays at twice real time, so in
-/// a redundant mode its mean compute per tick is at most half the tick:
-/// `computeUs <= 1_000_000 * block / rate / 2`.
+/// a redundant mode its mean compute per tick is at most half the tick.
+/// Compute is declared at the largest accepted block and scales linearly
+/// with the block, as the tick does, so `2 * computeUs * rate <= 1000000 *
+/// largest` is the bound at every accepted block. `domain` is the domain's
+/// entry.
 fn half_tick(
     compute_us: u32,
-    block: u32,
+    block: u64,
     rate: Rational,
     domain: &str,
 ) -> Result<(), DescribeError> {

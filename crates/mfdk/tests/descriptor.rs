@@ -21,6 +21,12 @@ const TICK: Domain = Domain::new("tick");
 pub struct Config {
     #[mfdk(change = breaking, default = "50/1")]
     pub rate: Rational,
+    #[mfdk(change = breaking, default = 48, range = 48..=1024)]
+    pub block_samples: u16,
+    #[mfdk(change = key, default = 0)]
+    pub level: u8,
+    #[mfdk(change = breaking, default = 2, range = 1..=16)]
+    pub channels: u16,
 }
 
 #[derive(mfdk::Commands, Clone)]
@@ -570,8 +576,7 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
         schema("mfdk-descriptor-v1.schema.json"),
         schema("mfdk-lock-v1.schema.json"),
     );
-    let full = descriptor::descriptor::<Full>().unwrap();
-    for d in [full, descriptor::descriptor::<Plain>().unwrap()] {
+    for d in generated() {
         let errors: Vec<_> = descriptors.iter_errors(&d).map(|e| e.to_string()).collect();
         assert!(errors.is_empty(), "{errors:#?}\n{d}");
         let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&d).unwrap();
@@ -737,4 +742,99 @@ fn a_default_written_as_an_expression_outside_its_range_is_refused() {
 fn a_command_names_a_key() {
     let e = descriptor::descriptor::<Commanded<KeylessCmd>>().unwrap_err();
     assert_eq!(e.at, "/components/0/commands/poke/keys");
+}
+
+/// A mixer at 48 kHz accepting blocks of 48 to 1024 samples, whose
+/// compute is declared at 1024: a tick of 21.3 ms, half of it 10666.7 us.
+fn mixer(d: &mut Describe, compute_us: u32) {
+    d.state_class(StateClass::Unbounded)
+        .profile(Profile::per_booking(Mode::Lockstep).witness());
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(Expr::param(Config::BLOCK_SAMPLES))
+        .compute_us(compute_us);
+    d.output(OUT).domain(TICK).format("video/smpte291");
+}
+
+component!(MixerWithin, St, |d: &mut Describe| mixer(d, 10_666));
+component!(MixerOver, St, |d: &mut Describe| mixer(d, 10_667));
+
+#[test]
+fn compute_is_checked_at_the_largest_block_and_holds_scaled_at_every_smaller_one() {
+    let d = descriptor::descriptor::<MixerWithin>().unwrap();
+    let domain = &d["components"][0]["domains"]["tick"];
+    assert_eq!(domain["block"], json!({"param": "block_samples"}));
+    assert_eq!(
+        domain["execution"], "hard-rt",
+        "a 1 ms tick at the default block"
+    );
+    let e = descriptor::descriptor::<MixerOver>().unwrap_err();
+    assert_eq!(e.at, "/components/0/domains/tick/computeUs");
+}
+
+component!(BlockNotAnInteger, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(Expr::param(Config::RATE));
+});
+component!(BlockFromZero, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(Expr::param(Config::LEVEL));
+});
+component!(BlockZero, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).block(0);
+});
+
+#[test]
+fn a_block_is_at_least_one_and_a_parameter_block_an_integer() {
+    for e in [
+        descriptor::descriptor::<BlockNotAnInteger>(),
+        descriptor::descriptor::<BlockFromZero>(),
+        descriptor::descriptor::<BlockZero>(),
+    ] {
+        assert_eq!(e.unwrap_err().at, "/components/0/domains/tick/block");
+    }
+}
+
+/// Runs `assert_current` on [`Plain`] in the directory `MFDK_BLESS_DIR`
+/// names. Only `bless_comes_from_the_environment` sets it, in a child it
+/// runs this test in; elsewhere there is nothing to check.
+#[test]
+fn assert_current_in_the_bless_dir() {
+    if let Some(dir) = std::env::var_os("MFDK_BLESS_DIR") {
+        descriptor::assert_current::<Plain>(dir.to_str().unwrap());
+    }
+}
+
+/// `MFDK_BLESS=1` in the environment rewrites the files, and no other
+/// value does. Each run is a child process, so no other test sees the
+/// variable.
+#[test]
+fn bless_comes_from_the_environment() {
+    let dir = scratch("bless-env");
+    let run = |bless: Option<&str>| {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["assert_current_in_the_bless_dir", "--exact", "--nocapture"])
+            .env("MFDK_BLESS_DIR", &dir);
+        match bless {
+            Some(value) => child.env("MFDK_BLESS", value),
+            None => child.env_remove("MFDK_BLESS"),
+        };
+        let out = child.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    };
+    let file = dir.join(descriptor::DESCRIPTOR_FILE);
+    for bless in [None, Some("0"), Some("true")] {
+        let (ok, text) = run(bless);
+        assert!(!ok && text.contains("MFDK_BLESS=1"), "{bless:?}: {text}");
+        assert!(!file.exists(), "{bless:?}");
+    }
+    let (ok, text) = run(Some("1"));
+    assert!(ok, "{text}");
+    assert!(file.exists() && dir.join(descriptor::LOCK_FILE).exists());
+    let (ok, text) = run(None);
+    assert!(ok, "{text}");
 }

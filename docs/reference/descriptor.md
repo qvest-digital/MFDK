@@ -186,8 +186,14 @@ two files.
 | telemetry maxHz | 25 |
 | image flavour | `base` |
 
-A rate given as a parameter is taken at the parameter's default for the
-execution default and for the checks below.
+A rate given as a parameter is taken at its default for the execution
+default. A block given as a parameter is taken at its default for the
+execution default, and its range gives the block sizes the function
+accepts.
+
+A telemetry topic's `type` is a scalar, `bool`, `u8` to `u64`, `i8` to
+`i64`, `f32` or `f64`, or a fixed array of one, such as `f32[2]`;
+`maxHz` is 1 to 60.
 
 ### Checks
 
@@ -200,10 +206,16 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   without lockstep;
 - a state type without `#[mfdk(version = N)]`, or whose `{}` decodes to
   something other than its `Default`;
-- more than one clock domain, a domain without rate or `computeUs`, a
-  depth outside 1 to 3, or a rate parameter that is not a `Rational`;
-- an input without formats, a cardinality on a single port, or a fill
-  default outside its options;
+- no clock domain or more than one, a domain without rate or
+  `computeUs`, a depth outside 1 to 3, a rate parameter that is not a
+  `Rational`, or a params pool or state bound of zero bytes;
+- a block, a geometry dimension, a channel count or a cardinality
+  maximum of zero, or one naming no integer parameter whose values are
+  all at least 1, or a cardinality whose minimum exceeds its maximum;
+- an input without formats, caps of another kind or without formats, a
+  frame on caps not a video input's or channels on caps not an audio
+  input's, a cardinality on a single port, a repeated fill option, or a
+  fill default outside its options;
 - an output without a domain or format, naming an undeclared domain, an
   audio or video output without a geometry, a geometry, `verify`,
   `maxBytes`, `anc` or capacity on a kind that has none, `verify` on an
@@ -221,8 +233,18 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   than five fields, a telemetry array of no items or rate outside 1 to
   60, or a reference essence that names no output;
 - an `unbounded` component that offers lockstep or 2 + W and declares a
-  compute per tick above half a tick: `2 * computeUs * rate <= 1000000
-  * block`. A joiner replays the log at twice real time.
+  rate parameter, or a compute per tick above half a tick. A joiner
+  replays the log at twice real time. A rate parameter admits rates
+  without bound, so it has no fastest rate to hold the bound at.
+  `computeUs` is the compute at the largest accepted block, and a
+  smaller block takes it scaled linearly, as its tick is, so the bound
+  `2 * computeUs * rate <= 1000000 * largest block` holds at every
+  accepted block or at none.
+
+A refusal of a field of the state points at the field's entry under
+`/components/0/state/type/struct`, and one of a command argument under
+the command's `args`; a field of a nested struct is named by its path
+of field names below that entry.
 
 ### Profile and mode keys
 
