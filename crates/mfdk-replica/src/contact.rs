@@ -283,7 +283,9 @@ impl Contact {
 
     /// The newest configuration in this voter's log, and its learners. The
     /// voter reports to every other member and learner; excluded from
-    /// both, it stops reporting.
+    /// both, it stops reporting. A peer that is neither leaves, with what
+    /// was heard of it, so a replaced member's slot goes to its
+    /// replacement.
     pub fn set_config(&mut self, config: Config, learners: &[NodeId]) {
         let mut to = Ids::new();
         let members = config.sets.iter().flatten().chain(learners);
@@ -295,6 +297,7 @@ impl Contact {
         if !config.contains(self.me) && !learners.contains(&self.me) {
             to.clear();
         }
+        self.peers.retain(|p| to.contains(&p.id));
         for &id in &to {
             self.peer_mut(id);
         }
@@ -1774,6 +1777,23 @@ mod tests {
         c.set_config(config(&[&[1, 2, 3]]), &[4]);
         c.period(PERIOD, |_, _| sent += 1);
         assert_eq!(sent, 3);
+    }
+
+    // Every configuration change that replaces a member frees its slot:
+    // without that, the slots run out after as many replacements as a
+    // report relays and the newest member is never heard.
+    #[test]
+    fn a_replaced_member_leaves_its_slot_to_the_replacement() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        for round in 0..2 * crate::report::HEARD as u64 {
+            let (two, three) = (2 + 2 * round, 3 + 2 * round);
+            c.set_config(config(&[&[1, two, three]]), &[]);
+            for (seq, from) in [(1, two), (2, three)] {
+                c.fold(&report(from, seq, &[], None), MS, MS);
+                assert!(c.heard(from).is_some(), "member {from} heard");
+            }
+        }
+        assert_eq!(c.peers.len(), 2);
     }
 
     #[test]
