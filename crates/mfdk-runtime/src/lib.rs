@@ -67,7 +67,6 @@ use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::Value;
 
-use crate::arrivals::{Arrivals, Input};
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::start::Booked;
@@ -87,8 +86,8 @@ const POLL: Duration = Duration::from_millis(10);
 /// counted from the signal: the exit and its termination message land
 /// before the kubelet's SIGKILL.
 const GRACE_LEFT: Duration = Duration::from_secs(1);
-/// How often the arrival observer polls the inputs' heads.
-const ARRIVAL_POLL: Duration = Duration::from_millis(1);
+/// The name of the arrival observer's thread.
+const ARRIVALS: &str = "arrivals";
 
 /// The pull thread's handle on the lane, with the clock libmxl gives.
 pub type Pull<'a, 'd, 'l, F> =
@@ -547,19 +546,32 @@ fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<C
 /// step of a departure `left` unfinished before it. `_exit` runs neither
 /// atexit handlers nor libmxl's static destructors, which a thread still
 /// inside libmxl could crash in.
-fn drained_out(execution: &str, joined: bool, bound: Duration, left: Option<Unfinished>) -> ! {
-    let _ = Exit::new(CLEAN, drained_message(execution, joined, bound, left)).finish();
+fn drained_out(
+    execution: &str,
+    joined: bool,
+    released: bool,
+    bound: Duration,
+    left: Option<Unfinished>,
+) -> ! {
+    let message = drained_message(execution, joined, released, bound, left);
+    let _ = Exit::new(CLEAN, message).finish();
     // SAFETY: _exit takes an integer and ends the process.
     unsafe { libc::_exit(0) }
 }
 
+/// The step left: the `execution` thread's end until it `joined`, the
+/// release of the lane's writers until they were `released`, then the
+/// arrival observer's end.
 fn drained_message(
     execution: &str,
     joined: bool,
+    released: bool,
     bound: Duration,
     left: Option<Unfinished>,
 ) -> String {
-    let step = if joined {
+    let step = if released {
+        format!("the {ARRIVALS} thread did not stop")
+    } else if joined {
         "the lane did not release its writers".to_owned()
     } else {
         format!("the {execution} thread did not stop")
@@ -667,13 +679,7 @@ where
         constant,
     )?;
     // What the arrival observer polls, the lane's order.
-    let watched: Vec<Input> = inputs
-        .iter()
-        .map(|spec| Input {
-            flow: spec.flow.clone(),
-            format: spec.format,
-        })
-        .collect();
+    let watched = inputs.clone();
     let continuous = outputs
         .iter()
         .any(|o| matches!(o.def.essence, Essence::Audio { .. }));
@@ -883,14 +889,15 @@ where
         // The arrival observer measures how late each input becomes
         // readable, for the margin the replica reports it needs.
         if let Some((r, _)) = &replica {
-            let (stop, domain, watched) = (&stop, &domain, &watched);
-            let spawned = control.spawn(s, "arrivals", move || {
-                let mut arrivals = Arrivals::new(domain, watched, math, (rate, block));
-                while !stop.load(Ordering::Acquire) {
-                    arrivals.poll(math.now(), |input, late| {
+            let (stop, libmxl, watched) = (&stop, &libmxl, &watched);
+            let path = booking.domain.as_path();
+            let spawned = control.spawn(s, ARRIVALS, move || {
+                let observed =
+                    arrivals::observe(libmxl, path, watched, (rate, block), stop, |input, late| {
                         r.exchange.with(|c, now| c.record_arrival(input, late, now))
                     });
-                    thread::sleep(ARRIVAL_POLL);
+                if let Err(e) = observed {
+                    eprintln!("mfdk: the arrival observer's MXL domain: {e}");
                 }
             });
             if let Err(e) = spawned {
@@ -944,11 +951,14 @@ where
         let mut told_late = 0;
         let mut draining: Option<(Drain, Instant)> = None;
         let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
-        while !lane_end.is_finished() {
+        // Once the lane was asked to stop, the arrival observer ends within
+        // the same bound.
+        while !lane_end.is_finished() || term.is_some() && control.runs(ARRIVALS) {
             if let Some((at, bound)) = term {
                 if Instant::now().duration_since(at) > bound {
                     let joined = joined.load(Ordering::Acquire);
-                    drained_out(execution, joined, bound, unfinished);
+                    let released = lane_end.is_finished();
+                    drained_out(execution, joined, released, bound, unfinished);
                 }
                 thread::sleep(POLL);
                 continue;
@@ -1065,9 +1075,10 @@ where
     Ok(ended)
 }
 
-/// A replica's control threads, each running until the stop. Dropped, it
-/// joins them, so the scope raises no panic of theirs again and the
-/// process keeps its exit code.
+/// A replica's control threads, each running until the stop: one that
+/// ends before it stops the replica, as `the <name> thread ended`.
+/// Dropped, it joins them, so the scope raises no panic of theirs again
+/// and the process keeps its exit code.
 struct Control<'s>(Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>);
 
 impl<'s> Control<'s> {
@@ -1084,6 +1095,11 @@ impl<'s> Control<'s> {
             .map_err(|e| Exit::error(format!("the {name} thread: {e}")))?;
         self.0.push((name, h));
         Ok(())
+    }
+
+    /// Whether the thread named `name` runs.
+    fn runs(&self, name: &str) -> bool {
+        self.0.iter().any(|(n, h)| *n == name && !h.is_finished())
     }
 
     /// The exit `replica`'s log stopped with, or else, joined, the first
@@ -1376,11 +1392,12 @@ mod tests {
     }
 
     // A release past its bound names the step of the departure a
-    // deadline cut short before it, too.
+    // deadline cut short before it, too, and once the lane released its
+    // writers, the arrival observer.
     #[test]
     fn a_release_past_its_bound_names_the_unfinished_departure() {
         let s = Duration::from_secs;
-        let m = drained_message("tick", true, s(9), Some(Unfinished::Write));
+        let m = drained_message("tick", true, false, s(9), Some(Unfinished::Write));
         let write = "the writes until A and the skew budget past it";
         assert_eq!(
             m,
@@ -1389,8 +1406,10 @@ mod tests {
                  drain: the lane did not release its writers within 9s"
             )
         );
-        let m = drained_message("tick", false, s(20), None);
+        let m = drained_message("tick", false, false, s(20), None);
         assert_eq!(m, "drain: the tick thread did not stop within 20s");
+        let m = drained_message("tick", true, true, s(10), None);
+        assert_eq!(m, "drain: the arrivals thread did not stop within 10s");
     }
 
     // A singleton is ready while the tick after its newest written one has

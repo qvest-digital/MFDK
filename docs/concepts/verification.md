@@ -176,18 +176,24 @@ buckets per doubling from there, up to 4.096 s; an input later than that
 requires a margin no timing meets.
 
 A replica's arrival observer (`mfdk-runtime`'s `arrivals`) polls the
-heads of its inputs every millisecond, off RT. libmxl records the time
-of a discrete flow's newest write, so a grain's `readable_at` is that
-time, read by the poll that first finds the grain at the head. libmxl
-records no write time for a continuous flow, so an audio input's
-`readable_at` is the time of the poll that first finds the samples
-readable, at most a millisecond late. Indices the head passed between
-two polls are timed by the newest alone.
+heads of its inputs about every millisecond, off RT, on a libmxl
+instance of its own. An index arrives when it first meets the policy
+the lane reads its input by: a video grain once all its slices are
+valid, a data grain once one is, samples once the head has passed them.
+libmxl records the time of a discrete flow's newest write after it
+stores the head and the grain's header, so a grain is timed by that
+record as the poll after the one that found it arrived reads it: the
+time of the commit that completed the grain, or of a later one. libmxl
+records no write time for a continuous flow, so each tick end an audio
+input's head passed is timed by a clock read after the poll read the
+head, late by at most the poll period: a 1 ms sleep, the poll, and the
+thread's wake-up. Every index the head passed between two polls is
+timed, each by the newest write or the clock read.
 
 ```text
-poll --head moved to h--> discrete: newest write - T(h + 1)
-                          audio:    poll time    - T(h), h exclusive
-     --> Contact::record_arrival --> M required, in the reports
+poll p --grain i arrived---------> poll p + 1: newest write - T(i + 1)
+poll p --head passed tick end e--> clock after the head read - T(e)
+       --> Contact::record_arrival --> M required, in the reports
 ```
 
 The leader enters the first timing from the floor, w from the table and
