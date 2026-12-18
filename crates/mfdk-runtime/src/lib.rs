@@ -92,7 +92,7 @@ where
     F::Params: Send,
 {
     main::<F>(args, "hard-rt", |lane, clock, stop, signal, _| {
-        Ok(hard::run(lane, |t, p| signal.process(t, p), clock, stop))
+        Ok(hard::run(lane, |_, t, p| signal.process(t, p), clock, stop))
     })
 }
 

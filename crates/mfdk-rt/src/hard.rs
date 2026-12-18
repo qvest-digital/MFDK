@@ -18,14 +18,15 @@ use crate::fpenv;
 use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs, TickOutputs};
 use crate::schedule::{Next, Profile};
 
-/// Runs `lane`'s ticks through `process`, a [`crate::host::Signal`]'s
-/// as a rule, until `stop` is set or the lane cannot go on, such as once
-/// an output found another writer. Ticks computed and not yet committed
+/// Runs `lane`'s ticks through `process`, which takes each tick's number
+/// beside the tick: a [`crate::host::Signal`]'s, or a class-3 replica's
+/// [`crate::host::Class3::step`], as a rule, until `stop` is set or the
+/// lane cannot go on, such as once an output found another writer. Ticks computed and not yet committed
 /// when it returns are not written.
 #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
 pub fn run<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
-    mut process: impl FnMut(&mut Tick<'_>, &P) -> Outcome,
+    mut process: impl FnMut(u64, &mut Tick<'_>, &P) -> Outcome,
     clock: &impl Clock,
     stop: &AtomicBool,
 ) -> Stop {
@@ -113,7 +114,7 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
 /// computed into scratch once they do; `Ok(false)` while it waits.
 fn compute<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
-    process: &mut impl FnMut(&mut Tick<'_>, &P) -> Outcome,
+    process: &mut impl FnMut(u64, &mut Tick<'_>, &P) -> Outcome,
     clock: &impl Clock,
     tick: u64,
     now: u64,
@@ -156,7 +157,7 @@ fn compute<P, M: IndexMath>(
     };
     let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
     let mode = fpenv::is_set();
-    let outcome = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)))
+    let outcome = catch_unwind(AssertUnwindSafe(|| process(tick, &mut t, params)))
         .map_err(|_| Stop::Fault { tick })?;
     let mode = mode && fpenv::is_set();
     lane.next = tick + 1;
