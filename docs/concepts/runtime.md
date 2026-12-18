@@ -13,8 +13,11 @@ main thread                         other threads
   block SIGTERM, SIGINT, SIGHUP
   start checks             exit 78
   RT process set-up
+  rt.strict: a degraded step exit 78
   open the MXL domain      exit 75
   collect its stale flows, build the lane: the member flows exist
+  prefault the lane, lock memory
+  rt.strict: a degraded lock exit 78
                                     opener thread
                                     tick thread: process every tick
                                     or pull thread: body(pull, signal)
@@ -81,12 +84,33 @@ block SIGTERM, SIGINT and SIGHUP only.
 The signal state, the `self` of `process`, is built with `Default` on
 the main thread before the RT process set-up.
 
+## RT set-up
+
+The process steps run before the MXL domain is opened. Once the lane is
+built, its slots and fills are prefaulted and then the memory is locked,
+so the lock holds what the build mapped; each thread locks its own
+stack. `docs/concepts/rt-setup.md` lists the steps.
+
+| descriptor | effect |
+|---|---|
+| `rt.strict: true` | a degraded step of the process or of a thread refuses the start, exit 78, naming each such step |
+| `rt.require: fifo` | the process is not ready while a thread that asked for SCHED_FIFO runs without it |
+
+`Describe::rt_strict` and `Describe::rt_require_fifo` declare them.
+
+The domain step counts the MXL domain as held in memory on tmpfs, ramfs
+or hugetlbfs, and on the file system types `MFDK_MEMORY_FS` lists, in
+decimal and comma separated, as `statfs` gives them in `f_type`. The
+chart renders it from the value `mxl.memoryFsTypes`; a value that is not
+such a list exits 78.
+
 ## Readiness
 
 A singleton is ready while the tick after its newest written one has not
-passed its last instant, past which the lane writes its fill. A tick
-counts as written once it was computed or filled and every output's
-write of it succeeded. The process writes `mfdk: ready` and
+passed its last instant, past which the lane writes its fill, and under
+`rt.require: fifo` only while every thread that asked for SCHED_FIFO
+runs it. A tick counts as written once it was computed or filled and
+every output's write of it succeeded. The process writes `mfdk: ready` and
 `mfdk: not ready` to stderr as it changes, and is not ready from a
 SIGTERM on. It also writes a line for the first failed write of a run of
 them and for ticks a singleton beyond its catch-up budget did not
@@ -114,7 +138,7 @@ collects them.
 | 70 | a second writer of a flow within the process |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start |
-| 78 | a start check refused the booking, or the lane cannot be built for it |
+| 78 | a start check refused the booking, the lane cannot be built for it, or `rt.strict` met a degraded set-up step |
 
 The message of every exit but a clean one goes to stderr and to
 `/dev/termination-log`, which Kubernetes shows as the container's last

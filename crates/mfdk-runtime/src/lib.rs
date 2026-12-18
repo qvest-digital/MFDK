@@ -8,7 +8,8 @@
 //!   --mfdk-describe: print, exit 0
 //!   block SIGTERM, SIGINT, SIGHUP
 //!   start checks           (exit 78)
-//!   RT set-up, open the MXL domain (exit 75), build the lane
+//!   RT set-up, open the MXL domain (exit 75), build the lane,
+//!   lock memory
 //!                                   opener thread
 //!                                   tick thread: process each tick, or
 //!                                   pull thread: the function's loop
@@ -27,6 +28,7 @@ pub mod exit;
 pub mod start;
 
 use std::io::Write;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
@@ -93,11 +95,11 @@ where
     main::<F>(
         args,
         "soft-rt-pull",
-        move |lane, clock, stop, signal, clock_thread| {
+        move |lane, clock, stop, signal, threads| {
             let class = || {
-                let mut report = setup::Report::default();
-                setup::thread(clock_thread, &mut report);
-                eprint!("{report}");
+                if threads.set_up(&threads.clock).is_some() {
+                    stop.store(true, Ordering::Release);
+                }
             };
             match pull::run(lane, clock, stop, class, |puller| body(puller, signal)) {
                 Ok(Ok(())) => Ok(Stop::Stopped),
@@ -115,7 +117,7 @@ type Host<'s, F> = dyn for<'d, 'l> FnOnce(
         &Mxl<'l>,
         &AtomicBool,
         &mut Signal<F>,
-        &Thread,
+        &Threads,
     ) -> Result<Stop, Exit>
     + Send
     + 's;
@@ -128,7 +130,7 @@ fn main<'s, F>(
         &Mxl<'l>,
         &AtomicBool,
         &mut Signal<F>,
-        &Thread,
+        &Threads,
     ) -> Result<Stop, Exit>
     + Send
     + 's,
@@ -227,6 +229,76 @@ impl Settled {
             _ => None,
         }
     }
+}
+
+/// The set-up of the lane's threads, and what it found.
+struct Threads {
+    /// `rt.strict`: a degraded step refuses the start.
+    strict: bool,
+    /// `rt.require: fifo`: not ready while a thread runs without the
+    /// SCHED_FIFO it asked for.
+    require_fifo: bool,
+    /// The pull host's clock thread.
+    clock: Thread,
+    /// A thread asked for SCHED_FIFO and runs without it.
+    fifo_lost: AtomicBool,
+    /// The first refusal under `rt.strict`.
+    refused: OnceLock<Exit>,
+}
+
+impl Threads {
+    /// Runs `t`'s set-up on the calling thread and writes its report; the
+    /// refusal under `rt.strict` of a degraded step.
+    fn set_up(&self, t: &Thread) -> Option<Exit> {
+        let mut report = setup::Report::default();
+        setup::thread(t, &mut report);
+        eprint!("{report}");
+        if !report.fifo_held() {
+            self.fifo_lost.store(true, Ordering::Release);
+        }
+        let refused = strict(self.strict, &report)?;
+        Some(self.refused.get_or_init(|| refused).clone())
+    }
+
+    /// False under `rt.require: fifo` once a thread runs without the
+    /// SCHED_FIFO it asked for.
+    fn fifo(&self) -> bool {
+        !(self.require_fifo && self.fifo_lost.load(Ordering::Acquire))
+    }
+}
+
+/// The refusal of a start whose set-up `report` has a degraded step, under
+/// `rt.strict`.
+fn strict(strict: bool, report: &setup::Report) -> Option<Exit> {
+    let degraded: Vec<String> = report
+        .degraded()
+        .map(|(step, why)| format!("{step}: {why}"))
+        .collect();
+    (strict && !degraded.is_empty()).then(|| {
+        Exit::refused(format!(
+            "rt.strict: a set-up step degraded: {}",
+            degraded.join("; ")
+        ))
+    })
+}
+
+/// The file system types `MFDK_MEMORY_FS` lists, as `statfs` gives them in
+/// `f_type`, in decimal and comma separated, that hold their files in
+/// memory beside the kernel's own.
+fn memory_fs(listed: Option<&str>) -> Result<Vec<u64>, Exit> {
+    listed
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.parse::<u64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| {
+            Exit::refused(format!(
+                "MFDK_MEMORY_FS {}: not a list of file system types",
+                listed.unwrap_or_default()
+            ))
+        })
 }
 
 /// The exit of a lane whose host returned `ended` and whose output
@@ -387,7 +459,19 @@ where
     } = clock_domain(&booking.descriptor, &booking.values, execution)?;
     let hard_rt = execution == "hard-rt";
     let capabilities = component["rt"]["mode"] == "capabilities";
+    let memory_fs = memory_fs(env::var("MFDK_MEMORY_FS").ok().as_deref())?;
     let priority = if hard_rt { tick_priority(0) } else { BAND_LOW };
+    let threads = Threads {
+        strict: component["rt"]["strict"] == true,
+        require_fifo: component["rt"]["require"] == "fifo",
+        clock: Thread {
+            denormal: false,
+            cpu: None,
+            priority: capabilities.then_some(BAND_LOW),
+        },
+        fifo_lost: AtomicBool::new(false),
+        refused: OnceLock::new(),
+    };
     // Built before RT set-up, so that the memory lock holds what it
     // allocates.
     let mut signal = Signal::<F>::default();
@@ -396,9 +480,13 @@ where
         priority,
         hard_rt: usize::from(hard_rt),
         domain: &booking.domain,
-        memory_fs: &[],
+        memory_fs: &memory_fs,
     });
     eprint!("{report}");
+    // Before the build, which creates the member flows.
+    if let Some(refused) = strict(threads.strict, &report) {
+        return Err(refused);
+    }
 
     // SAFETY: the path holds the domain runtime's libmxl, whose
     // initialisers need nothing from the caller.
@@ -480,6 +568,14 @@ where
         None,
     )
     .map_err(lane_refused)?;
+    // The lane's own buffers are written, then locked.
+    lane.prefault();
+    let mut locked = setup::Report::default();
+    setup::lock(&mut locked);
+    eprint!("{locked}");
+    if let Some(refused) = strict(threads.strict, &locked) {
+        return Err(refused);
+    }
 
     let stop = AtomicBool::new(false);
     let joined = AtomicBool::new(false);
@@ -491,11 +587,6 @@ where
             .filter(|_| hard_rt),
         priority: hard_rt.then_some(priority),
     };
-    let clock_thread = Thread {
-        denormal: false,
-        cpu: None,
-        priority: capabilities.then_some(BAND_LOW),
-    };
     let ended = thread::scope(|s| {
         // The lane's threads, then the release of its writers: from a
         // signal on, all of it within T_drain.
@@ -504,11 +595,12 @@ where
                 s.spawn(|| opener::run(opener_end, &stop));
                 let ended = s
                     .spawn(|| {
-                        let mut report = setup::Report::default();
-                        setup::thread(&function_thread, &mut report);
-                        eprint!("{report}");
-                        let ended = host(&mut lane, &math, &stop, &mut signal, &clock_thread);
-                        exit(ended, lane.found(), |output| lane.foreign_writer(output))
+                        if let Some(refused) = threads.set_up(&function_thread) {
+                            return refused;
+                        }
+                        let ended = host(&mut lane, &math, &stop, &mut signal, &threads);
+                        let ended = exit(ended, lane.found(), |output| lane.foreign_writer(output));
+                        threads.refused.get().cloned().unwrap_or(ended)
                     })
                     .join()
                     .unwrap_or_else(|_| Exit::error(format!("the {execution} thread panicked")));
@@ -549,7 +641,7 @@ where
                     eprintln!("mfdk: {line}");
                 }
             }
-            let is_ready = ready(&schedule, settled.newest, now);
+            let is_ready = threads.fifo() && ready(&schedule, settled.newest, now);
             if is_ready != was_ready {
                 eprintln!("mfdk: {}", if is_ready { "ready" } else { "not ready" });
                 was_ready = is_ready;
@@ -769,6 +861,121 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(refused.code, exit::REFUSED);
+    }
+
+    fn threads(strict: bool, require_fifo: bool) -> Threads {
+        Threads {
+            strict,
+            require_fifo,
+            clock: Thread {
+                denormal: false,
+                cpu: None,
+                priority: None,
+            },
+            fifo_lost: AtomicBool::new(false),
+            refused: OnceLock::new(),
+        }
+    }
+
+    // rt.strict refuses a start whose set-up degraded a step, naming each;
+    // without it a degraded step only reports.
+    #[test]
+    fn strict_refuses_a_degraded_set_up() {
+        use mfdk_rt::setup::{Report, Step};
+        let report = Report {
+            steps: vec![
+                ("stack", Step::Active("512 KiB".into())),
+                ("swap", Step::Degraded("1 swap areas on".into())),
+                ("cpus", Step::Off("auto".into())),
+                ("mlock", Step::Degraded("EPERM".into())),
+            ],
+        };
+        let refused = strict(true, &report).unwrap();
+        assert_eq!(refused.code, exit::REFUSED);
+        assert_eq!(
+            refused.message,
+            "rt.strict: a set-up step degraded: swap: 1 swap areas on; mlock: EPERM"
+        );
+        assert_eq!(strict(false, &report), None);
+        let fine = Report {
+            steps: vec![("stack", Step::Active("512 KiB".into()))],
+        };
+        assert_eq!(strict(true, &fine), None);
+    }
+
+    // A thread's own set-up is refused under rt.strict once a step of it
+    // degrades, and the first refusal is the one the process exits with.
+    #[test]
+    fn a_strict_thread_set_up_keeps_its_first_refusal() {
+        let t = threads(true, false);
+        let pinned = Thread {
+            denormal: false,
+            cpu: Some(usize::MAX),
+            priority: None,
+        };
+        let refused = thread::scope(|s| s.spawn(|| t.set_up(&pinned)).join().unwrap()).unwrap();
+        assert!(refused.message.contains("pin: cpu"), "{}", refused.message);
+        assert_eq!(t.refused.get(), Some(&refused));
+        let lax = threads(false, false);
+        assert_eq!(
+            thread::scope(|s| s.spawn(|| lax.set_up(&pinned)).join().unwrap()),
+            None
+        );
+    }
+
+    // A thread's set-up records whether it holds the SCHED_FIFO it asked
+    // for, which rt.require: fifo reads. Priority 99 lies above the
+    // RLIMIT_RTPRIO CI grants, so there it runs without.
+    #[test]
+    fn a_thread_set_up_records_a_refused_fifo() {
+        let t = threads(false, true);
+        let fifo = Thread {
+            denormal: false,
+            cpu: None,
+            priority: Some(99),
+        };
+        let held = thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(t.set_up(&fifo), None);
+                // SAFETY: sched_getscheduler reads the calling thread's
+                // policy.
+                unsafe { libc::sched_getscheduler(0) == libc::SCHED_FIFO }
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(t.fifo(), held);
+    }
+
+    // Under rt.require: fifo a thread without the SCHED_FIFO it asked for
+    // leaves the function unready; without it, it only reports.
+    #[test]
+    fn require_fifo_keeps_a_thread_without_fifo_unready() {
+        for (require, ready) in [(true, false), (false, true)] {
+            let t = threads(false, require);
+            assert!(t.fifo());
+            t.fifo_lost.store(true, Ordering::Release);
+            assert_eq!(t.fifo(), ready);
+        }
+    }
+
+    // MFDK_MEMORY_FS lists further memory file system types in decimal;
+    // anything else refuses the start.
+    #[test]
+    fn memory_fs_types_are_read_from_the_chart() {
+        assert_eq!(memory_fs(None).unwrap(), Vec::<u64>::new());
+        assert_eq!(memory_fs(Some("")).unwrap(), Vec::<u64>::new());
+        assert_eq!(
+            memory_fs(Some("305419896, 16914836")).unwrap(),
+            [305_419_896, 16_914_836]
+        );
+        let e = memory_fs(Some("0x1234")).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(
+            e.message.starts_with("MFDK_MEMORY_FS 0x1234"),
+            "{}",
+            e.message
+        );
     }
 
     // The pull host's clock thread can find another writer after the loop
