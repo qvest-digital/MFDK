@@ -14,6 +14,7 @@
 //! store_full --> empty the store, exit 70
 //! joined (caught up, timing known, clock verified), then healthy within
 //! T_UNREADY --> ready
+//! SIGTERM --> classify, hand over if it leads, its Departure, leave
 //! ```
 
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::contact::{Contact, Timing};
+use crate::depart::{self, Api, Set, Step, Unfinished};
 use crate::entry::{Body, Entry};
 use crate::exchange::{Exchange, tai_now};
 use crate::net::{Endpoint, Network, serve};
@@ -399,6 +401,31 @@ impl Witness {
         loop {
             if let Err(e) = self.turn(tai_now()).await {
                 return e;
+            }
+            tokio::time::sleep(TURN).await;
+        }
+    }
+
+    /// Departs at SIGTERM, now: classifies from `api`, the witness's own
+    /// StatefulSet, then takes its turns and steps the departure every
+    /// 100 ms until it leaves. It writes nothing, so it leaves once its
+    /// Departure committed. Returns the step a deadline cut short, or the
+    /// error it exits with.
+    pub async fn depart(
+        &mut self,
+        api: impl Future<Output = Option<Api>>,
+    ) -> Result<Option<Unfinished>, Error> {
+        let set = Set {
+            role: Role::Witness,
+            two_plus_w: true,
+            grace: depart::grace(true),
+            skew: 0,
+        };
+        let mut drain = depart::begin(&self.exchange, api, set).await;
+        loop {
+            self.turn(tai_now()).await?;
+            if let Step::Leave(left) = depart::drive(&mut drain, &self.raft, &self.exchange) {
+                return Ok(left);
             }
             tokio::time::sleep(TURN).await;
         }

@@ -491,6 +491,19 @@ impl Contact {
             })
     }
 
+    /// Whether a voter of the newest configuration in the other
+    /// StatefulSet of a 2 + W set, of the other role, is in contact: the
+    /// witness for an engine, an engine for the witness.
+    pub fn other_set(&self, now: u64) -> bool {
+        self.voters().iter().any(|&v| {
+            self.in_contact(v, now)
+                && self
+                    .peer(v)
+                    .and_then(|p| p.last.as_ref())
+                    .is_some_and(|r| r.own.role != self.own.role)
+        })
+    }
+
     /// Whether any voter may take the leadership over
     /// ([`Contact::successor`]).
     pub fn has_successor(&self, now: u64) -> bool {
@@ -4537,6 +4550,21 @@ mod departures {
         config.sets.push(Fixed::from_slice(&[1]).unwrap()).unwrap();
         one.set_config(config, &[]);
         assert!(!one.all_departing());
+    }
+
+    // At 2 + W an engine's other set is the witness and the witness's an
+    // engine; one heard within w counts. At N no voter has another role.
+    #[test]
+    fn the_other_set_is_a_voter_of_the_other_role_in_contact() {
+        let mut cs = mesh(Some(3));
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].other_set(20 * MS) && cs[2].other_set(20 * MS));
+        rounds(&mut cs, 22 * MS, 40 * MS, &[3]);
+        assert!(!cs[0].other_set(40 * MS), "the witness out of contact");
+        assert!(cs[2].other_set(40 * MS), "the engines still heard");
+        let mut n = mesh(None);
+        rounds(&mut n, 0, 20 * MS, &[]);
+        assert!(!n[0].other_set(20 * MS));
     }
 
     #[test]
