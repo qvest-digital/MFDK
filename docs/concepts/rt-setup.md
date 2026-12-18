@@ -65,17 +65,20 @@ none of the input flows' mappings:
 |---|---|---|
 | `mlock` | `mlockall(MCL_CURRENT)` | neither CAP_IPC_LOCK nor the memlock limit admits it |
 
-`setup::prefault` writes every page of a buffer once, keeping its bytes;
-a fresh allocation's page is mapped only when first written. An input
-flow's mapping is prefaulted, not locked: a lock would count the
-upstream's ring into this process's locked memory. Where an input
-opens, at `Lane::open_inputs` or later on the opener thread, its
-readable history is read once through `Reader::history` and its held
-slot written, so the tick thread's first lap over that history takes no
+`setup::prefault` writes every page a buffer spans once, its last
+included, keeping its bytes; a fresh allocation's page is mapped only
+when first written. An input flow's mapping is prefaulted, not locked: a
+lock would count the upstream's ring into this process's locked memory.
+Where an input opens, at `Lane::open_inputs` or later on the opener
+thread, its readable history is read once through `Reader::history`,
+and its held slot and silence, allocated after the lock, are written and
+locked by `setup::prefault_and_lock`; `Reports::unlocked` counts a lock
+refused. The tick thread's first lap over that history then takes no
 page fault. libmxl maps a flow's files unpopulated and hands out a slot
-only through a read or a write, so the slot past the head at the open,
-and each slot of an output's member flow on its first lap, still fault
-on the tick thread.
+only through a read or a write, so the grain slot past the head at the
+open, the unread half of each channel ring of an audio input, and each
+slot of an output's member flow on its first lap, still fault on the
+tick thread.
 
 `setup::thread` runs on each thread before its loop:
 

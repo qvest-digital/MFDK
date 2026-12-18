@@ -20,9 +20,10 @@
 //!            <- detach --------------
 //!   reader handed back ------------->
 //!   no reader -- (input, 0, free) --->   takes it, releases the reader,
-//!                                        opens the flow, sizes the slot
-//!            <- reader, held slot ----
-//!   swaps them in, hands back the old slot
+//!                                        opens the flow at its rate,
+//!                                        sizes the slot and the silence
+//!            <- reader, slot, silence -
+//!   swaps them in, hands back the old ones
 //! ```
 
 // The opener thread runs off RT: it opens flows and sleeps between polls.
@@ -36,8 +37,10 @@ use crate::ring::Consumer;
 /// How long the opener sleeps when there is nothing to do.
 const IDLE: Duration = Duration::from_millis(10);
 
-/// Serves `end` until `stop` is set.
+/// Serves `end` until `stop` is set. An open refused is reported once per
+/// input and cause, until the input opens a flow.
 pub fn run(mut end: OpenerEnd<'_, '_>, stop: &AtomicBool) {
+    let mut reported = vec![None; end.inputs.len()];
     while !stop.load(Ordering::Acquire) {
         let Some((input, inode, held)) = take(|| end.requests.pop(), &mut end.spent, release)
         else {
@@ -51,9 +54,19 @@ pub fn run(mut end: OpenerEnd<'_, '_>, stop: &AtomicBool) {
         } else if held {
             Answer::Detach
         } else {
-            match open(end.domain, spec, end.rate) {
-                Ok((reader, slot, own)) => Answer::Opened(reader, found, slot, own),
-                Err(_) => Answer::Unchanged,
+            match open(end.domain, spec, end.rate, end.block, found, &end.unlocked) {
+                Ok(opened) => {
+                    reported[input] = None;
+                    Answer::Opened(opened)
+                }
+                Err(absent) => {
+                    if reported[input].as_ref() != Some(&absent)
+                        && end.refused.push((input, absent.clone())).is_ok()
+                    {
+                        reported[input] = Some(absent);
+                    }
+                    Answer::Unchanged
+                }
             }
         };
         // One request per input is unanswered at a time, and the ring

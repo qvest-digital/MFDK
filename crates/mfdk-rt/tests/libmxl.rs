@@ -19,7 +19,7 @@ use std::{env, fs, process, ptr, thread};
 use mfdk_describe::describe::{Audio, In, Out, Video};
 use mfdk_describe::describe::{Fill, Refuse};
 use mfdk_describe::tick::{InputState, Outcome, Read, Tick};
-use mfdk_mxl::domain::{Domain, Error as DomainError};
+use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, black, digest};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Failure;
@@ -163,6 +163,7 @@ fn input(fill: Fill) -> InputSpec {
         events: false,
         rate: rate(),
         offset: 0,
+        floor: None,
         fill,
         constant: vec![],
         channels: 0,
@@ -1577,6 +1578,170 @@ fn the_opener_opens_a_late_flow_once() {
     });
     assert_eq!(reopened.load(Ordering::Relaxed), 1);
     assert_eq!(reports.dropped(), 0);
+}
+
+/// An audio input on the 50/1 domain, filled with silence.
+fn audio_input() -> InputSpec {
+    InputSpec {
+        format: Format::Audio,
+        fill: Fill::Silence,
+        channels: 2,
+        ..input(Fill::None)
+    }
+}
+
+/// The input's audio flow, two channels at `rate`.
+fn audio_flow(rate: Rate) -> FlowDef {
+    FlowDef {
+        rate,
+        essence: Essence::Audio { channels: 2 },
+        ..video(INPUT.into(), 64, 4)
+    }
+}
+
+// An audio input on a 50/1 domain whose flow is absent at start opens at
+// the flow's own 48 kHz once it appears, and reads 960 samples a tick.
+// The margin it needs there, 12 ms, is raised above the lane's 10 ms
+// before its first read. Read at the domain's rate, the flow would be
+// refused and the input filled on every tick.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_absent_audio_input_opens_at_its_flows_rate() {
+    const MIC: In<Audio> = In::new("in");
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "rate");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, mut reports, end) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![audio_input()],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    // The flow appears after the build, with nine ticks written ahead,
+    // within the half of its ring a reader reaches.
+    let mut w = upstream
+        .sample_writer(&audio_flow(Rate::new(48000, 1).unwrap()))
+        .unwrap();
+    let last = first + 9;
+    for k in first..last {
+        w.write_zeros(960 * k..960 * (k + 1)).unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    let mut read = vec![];
+    thread::scope(|s| {
+        s.spawn(|| opener::run(end, &stop));
+        let step = |t: &mut Tick<'_>, _: &u8| {
+            if t.index() + 1 >= last {
+                stop.store(true, Ordering::Release);
+            }
+            let (ins, mut outs) = t.split();
+            if let Read::Ready(view) = ins.samples(MIC) {
+                let [a, b] = view.channel(1);
+                read.push(a.len() + b.len());
+            }
+            outs.get_mut(OUT).fill(0);
+            Outcome::Write
+        };
+        assert_eq!(hard::run(&mut lane, step, &math, &stop), Stop::Stopped);
+    });
+    assert!(!read.is_empty(), "the input never read its flow");
+    assert!(read.iter().all(|bytes| *bytes == 960 * 4), "{read:?}");
+    let mut seen = vec![];
+    while let Some(report) = reports.pop() {
+        if matches!(report, Report::Reopen { .. } | Report::Margin { .. }) {
+            seen.push(report);
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            Report::Margin {
+                input: 0,
+                margin: 12 * MS
+            },
+            Report::Reopen { input: 0 }
+        ]
+    );
+    assert_eq!(reports.refused(), None);
+}
+
+// A flow at a rate the input cannot take is not opened and is reported,
+// once, whatever the times the opener is asked again: at 25 Hz a tick of
+// the 50/1 domain can hold no sample.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_flow_at_a_rate_no_tick_can_hold_is_reported_once() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "slow");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, mut reports, end) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![audio_input()],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let _input = domain
+        .sample_writer(&audio_flow(Rate::new(25, 1).unwrap()))
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let (ticks, reopened) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let deadline = Instant::now() + Duration::from_millis(300);
+    thread::scope(|s| {
+        s.spawn(|| opener::run(end, &stop));
+        // Virtual time: the stall time between two asks, 100 ticks, passes
+        // many times.
+        let clock = Virtual::new(start, |_| {
+            while let Some(report) = reports.pop() {
+                match report {
+                    Report::Tick { .. } => ticks.fetch_add(1, Ordering::Relaxed),
+                    Report::Reopen { .. } => reopened.fetch_add(1, Ordering::Relaxed),
+                    _ => 0,
+                };
+            }
+            if Instant::now() >= deadline {
+                stop.store(true, Ordering::Release);
+            }
+        });
+        let step = |t: &mut Tick<'_>, _: &u8| {
+            t.split().1.get_mut(OUT).fill(0);
+            Outcome::Write
+        };
+        assert_eq!(hard::run(&mut lane, step, &clock, &stop), Stop::Stopped);
+    });
+    assert!(
+        ticks.into_inner() > 300,
+        "the opener was asked once at most"
+    );
+    assert_eq!(reopened.into_inner(), 0, "the flow was opened");
+    let Some((0, Absent::Mismatch(m))) = reports.refused() else {
+        panic!("the refused flow was not reported");
+    };
+    assert_eq!(
+        (m.field, m.expected.as_str(), m.found.as_str()),
+        ("sample_rate", "at least 50/1", "25/1")
+    );
+    assert_eq!(reports.refused(), None);
 }
 
 // An input that stops is read as its last good grain, whole, and an input

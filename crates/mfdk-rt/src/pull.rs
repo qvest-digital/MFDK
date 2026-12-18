@@ -29,7 +29,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use mfdk_describe::tick::{Outcome, Tick};
@@ -67,11 +67,12 @@ where
     }
     let done = AtomicBool::new(false);
     let schedule = lane.schedule;
+    let margin = Arc::clone(&lane.margin);
     let outputs = Arc::clone(&lane.outputs);
     Ok(thread::scope(|s| {
         s.spawn(|| {
             class();
-            guard(&schedule, &outputs, clock, &done)
+            guard(&schedule, &margin, &outputs, clock, &done)
         });
         // Set however `body` ends, so the clock thread stops and the scope
         // joins it, and re-raises a panic of `body`.
@@ -94,15 +95,19 @@ impl Drop for Done<'_> {
 }
 
 /// The clock thread: withholds each output's tick once its last instant
-/// passed and nobody claimed it.
-fn guard<M: IndexMath>(
+/// passed and nobody claimed it, at the `margin` the lane has in force.
+fn guard<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
+    margin: &AtomicU64,
     outputs: &[Output<'_, '_>],
     clock: &impl Clock,
     done: &AtomicBool,
 ) {
     let singleton = schedule.profile() == Profile::Singleton;
     while !done.load(Ordering::Acquire) {
+        let mut schedule = *schedule;
+        // Raised as far as the lane raised it, which a lane checked.
+        let _ = schedule.raise_margin(margin.load(Ordering::Acquire));
         let now = clock.now();
         let mut wake = now.saturating_add(schedule.tick_ns());
         for output in outputs {

@@ -136,6 +136,7 @@ mod tests {
             events: false,
             rate: Rate::new(50, 1).unwrap(),
             offset: 0,
+            floor: None,
             fill,
             constant: vec![],
             channels: 0,

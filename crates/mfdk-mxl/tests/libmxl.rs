@@ -422,7 +422,7 @@ fn an_audio_ring_file_of_another_length_is_never_mapped() {
     let d = def(0, rate(48000, 1), Essence::Audio { channels: 2 });
     let _upstream = Upstream::new(&libmxl, &dir, &d);
     let domain = Domain::open(&libmxl, &dir).unwrap();
-    assert!(domain.reader(&d.id, Format::Audio, rate(50, 1)).is_ok());
+    assert!(domain.reader(&d.id, Format::Audio, rate(48000, 1)).is_ok());
     // libmxl derives the sample size of a flow it opens from the file's
     // length, so a file shorter than the rings puts them past its end, and
     // a longer one makes its samples wider than 32 bits.
@@ -435,7 +435,7 @@ fn an_audio_ring_file_of_another_length_is_never_mapped() {
             .unwrap()
             .set_len(len)
             .unwrap();
-        let Err(Absent::Mismatch(m)) = domain.reader(&d.id, Format::Audio, rate(50, 1)) else {
+        let Err(Absent::Mismatch(m)) = domain.reader(&d.id, Format::Audio, rate(48000, 1)) else {
             panic!("a ring file of {len} bytes opened for reading");
         };
         assert_eq!(
@@ -486,7 +486,7 @@ fn an_audio_ring_whose_samples_overflow_32_bits_is_never_mapped() {
         .unwrap()
         .set_len(4)
         .unwrap();
-    let Err(Absent::Mismatch(m)) = domain.reader(&d.id, Format::Audio, rate(50, 1)) else {
+    let Err(Absent::Mismatch(m)) = domain.reader(&d.id, Format::Audio, rate(48000, 1)) else {
         panic!("a ring of 2^62 + 1 samples opened for reading");
     };
     assert_eq!(
@@ -672,7 +672,7 @@ fn a_withheld_audio_block_reads_back_as_zeros() {
         })
     );
 
-    let r = domain.reader(&d.id, Format::Audio, rate(50, 1)).unwrap();
+    let r = domain.reader(&d.id, Format::Audio, rate(48000, 1)).unwrap();
     let held = r.samples(z..z + 48).unwrap();
     assert_eq!(held.channels(), 2);
     for channel in 0..2 {
@@ -695,7 +695,7 @@ fn a_sample_range_libmxl_cannot_place_is_never_read() {
     let d = def(0, rate(48000, 1), Essence::Audio { channels: 2 });
     let mut w = domain.sample_writer(&d).unwrap();
     w.write_zeros(Z..Z + 48).unwrap();
-    let r = domain.reader(&d.id, Format::Audio, rate(50, 1)).unwrap();
+    let r = domain.reader(&d.id, Format::Audio, rate(48000, 1)).unwrap();
     // libmxl answers an empty range at the head with a first fragment from
     // there to the ring's end and a second of a wrapped length.
     for range in [Z + 48..Z + 48, Z + 48..Z] {
@@ -715,7 +715,7 @@ fn a_sample_range_libmxl_cannot_place_is_never_read() {
     let upstream = Upstream::new(&libmxl, &dir, &near_max);
     upstream.commit_samples(u64::MAX - 1, 1);
     let r = domain
-        .reader(&near_max.id, Format::Audio, rate(50, 1))
+        .reader(&near_max.id, Format::Audio, rate(48000, 1))
         .unwrap();
     assert_eq!(r.head(), Ok(u64::MAX - 1));
     assert_eq!(
@@ -813,7 +813,7 @@ fn the_sample_api_never_hands_libmxl_a_range_it_cannot_place() {
             slot.set(slot.get() + 1);
             let d = def(slot.get(), rate(hz, 1), Essence::Audio { channels });
             let mut w = domain.sample_writer(&d).unwrap();
-            let r = domain.reader(&d.id, Format::Audio, rate(50, 1)).unwrap();
+            let r = domain.reader(&d.id, Format::Audio, d.rate).unwrap();
             // SAFETY: both variants of the union are plain integers, so any
             // bytes are a valid value; an audio flow's hold the continuous
             // one.
