@@ -481,7 +481,7 @@ mod tests {
         assert!(store.is_full());
         let err = store.stopped().unwrap_err();
         assert_eq!(err.exit_code(), 70);
-        assert!(store.is_empty() && store.held());
+        assert!(store.is_empty() && store.held().unwrap());
         assert!(!dir.path().join("incarnation").exists());
 
         let dir = tempfile::tempdir().unwrap();

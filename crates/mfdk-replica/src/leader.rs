@@ -461,7 +461,7 @@ impl Leader {
             stalled: *stalled,
         });
         let candidates = contact.candidates(now);
-        let named = self.naming.name(&candidates, current, target, now)?;
+        let named = self.naming.name(&candidates, current, target, floor, now)?;
         contact.raise_floor(floor);
         Some(Entry {
             e_ns: e,
@@ -800,6 +800,66 @@ mod tests {
         assert_eq!(apply_ns, entry.floor_ns);
         assert!(apply_ns > entry.e_ns);
         assert!(l.name(&Harness, &mut cs[0], &[video], None, at).is_none());
+    }
+
+    // A naming whose lead is longer than INFLIGHT, here the 4.004 s of a
+    // timing of w 2 s and g 1 s, is in flight until it is in force: the
+    // leader names nothing before its apply point, so the contact core,
+    // which keeps the newest four orders, still holds it there.
+    #[test]
+    fn a_naming_with_a_long_lead_is_in_force_at_its_apply_point() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::store::Change;
+
+        let commit = |c: &mut Contact, index, entry: &Entry, now| {
+            let entry = openraft::Entry::<crate::TypeConfig> {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+                payload: EntryPayload::Normal(entry.encode().unwrap()),
+            };
+            c.follow(Change::Committed(&entry), now);
+        };
+        let rate = Rate::new(50, 1).unwrap();
+        let mut l = Leader::new(Lead::new(&Harness, rate, 4 * S + 4 * MS));
+        let video = Splice {
+            output: 0,
+            rate,
+            ticks: 1,
+        };
+        // Each engine processes up to `now` and hears the others.
+        let exchange = |cs: &mut Vec<Contact>, now| {
+            let mut sent = Vec::new();
+            for c in cs.iter_mut() {
+                c.set_processed(Some(now), None);
+                c.period(now, |to, r| sent.push((to, r.clone())));
+            }
+            for (to, r) in sent {
+                cs[to as usize - 1].fold(&r, now, now);
+            }
+        };
+        let mut cs = three_hashes([7; 32]);
+        let mut now = NOW + 10 * MS;
+        let first = l.name(&Harness, &mut cs[0], &[video], None, now).unwrap();
+        commit(&mut cs[0], 1, &first, now);
+        let Body::Baseline {
+            order, apply_ns, ..
+        } = first.body
+        else {
+            panic!("{first:?}");
+        };
+        let mut namings = 1;
+        while now < apply_ns {
+            exchange(&mut cs, now);
+            if let Some(again) = l.name(&Harness, &mut cs[0], &[video], None, now) {
+                namings += 1;
+                commit(&mut cs[0], namings, &again, now);
+            }
+            now += 100 * MS;
+        }
+        let lead = l.lead().ns(&Harness);
+        let current = cs[0].current(&Harness, &[video], lead, apply_ns);
+        assert_eq!(current.map(|(n, ..)| n.order), Some(order));
+        assert_eq!(namings, 1, "named again in flight");
     }
 
     // A digest every voter announces is enabled in an entry before the

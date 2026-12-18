@@ -1,6 +1,7 @@
 //! A lockstep or 2 + W replica's control plane: its store, log, peer
 //! channels and contact exchange, the leader's turn that forms the set,
-//! and the fence its lane commits through.
+//! the leader's namings and decisions, and the fence its lane commits
+//! through.
 //!
 //! ```text
 //! store (bound to the config hash, exit 78 on another)
@@ -10,9 +11,13 @@
 //! leader, every 100 ms: the first timing entry, every peer a learner,
 //!                       promotions by membership::next of learners that
 //!                       report the set's config hash
+//! leader thread, every 100 ms, once an entry of the leader's term
+//!   committed: a baseline when the rank order or the key changes, a
+//!   decision for each entry an engine holds unresolved
 //! tick thread: ContactFence --ring--> Decider (fence thread)
 //!              ContactFence <--ring-- withhold::step per output on the
-//!                                     contact core
+//!                                     contact core, the tick's end
+//!                                     recorded as processed
 //! store refused a write: emptied when full, exit 70; else its code
 //! ```
 //!
@@ -33,18 +38,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mfdk_replica::baseline::Splice;
 use mfdk_replica::contact::{Contact, Tick, Timing};
-use mfdk_replica::entry::{Body, CommandDigest, Entry};
-use mfdk_replica::exchange::Exchange;
+use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
+use mfdk_replica::exchange::{Exchange, tai_now};
+use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{Endpoint, Network, Refusal, serve};
 use mfdk_replica::observe::{Requirement, derive as timing_for};
 use mfdk_replica::report::Role;
+use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::{self, Commands};
@@ -53,8 +60,8 @@ use mfdk_replica::withhold::{self, Computed, Decision};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
 use mfdk_rt::lane::{Fence, Held};
 use mfdk_rt::ring::{Consumer, Producer, ring};
-use mfdk_time::IndexMath;
-use openraft::{BasicNode, LogId, ServerState};
+use mfdk_time::{IndexMath, Rate};
+use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -174,8 +181,13 @@ pub struct Replica {
     /// their member flows hold INVALID: the fence took each answer once it
     /// had moved on to a later tick.
     pub committed_late: Arc<AtomicU64>,
-    refusals: UnboundedReceiver<Refusal>,
+    refusals: Mutex<UnboundedReceiver<Refusal>>,
     runtime: Runtime,
+    /// The keys each command writes, by name, from the descriptor.
+    keys: BTreeMap<String, Vec<String>>,
+    /// The leader's write path and the term it leads in, built anew in
+    /// each term this replica leads.
+    leader: Mutex<Option<(u64, Leader)>>,
 }
 
 impl Replica {
@@ -189,6 +201,7 @@ impl Replica {
         let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
         let component = &s.descriptor["components"][0];
         let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
+        let keys = command_keys(component);
         let known: BTreeMap<String, CommandDigest> = component["commands"]
             .as_object()
             .into_iter()
@@ -199,9 +212,6 @@ impl Replica {
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
         timeline::guard(&store, known.clone()).map_err(exit)?;
-        let fresh = store.is_empty();
-        let emptied = fresh && s.replica.slot == 0 && store.held();
-        let starts = fresh && s.replica.slot == 0 && !emptied;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
         let id = node_id(
@@ -209,6 +219,11 @@ impl Replica {
             &slot,
             store.incarnation(mfdk_replica::draw).map_err(exit)?,
         );
+        // Read after the incarnation, which empties a store that holds
+        // records but no incarnation.
+        let fresh = store.is_empty();
+        let emptied = fresh && s.replica.slot == 0 && store.held().map_err(exit)?;
+        let starts = fresh && s.replica.slot == 0 && !emptied;
         let peers = peers(&need("MFDK_PEERS")?)?;
         // ring builds with a C compiler alone; its provider has no
         // post-quantum key exchange.
@@ -273,8 +288,15 @@ impl Replica {
             raft.clone(),
             endpoint.clone(),
         ));
+        let unbounded = component["state"]["class"] == "unbounded";
+        let state_missing = unbounded && !starts;
         let mut contact = Contact::new(id, Role::Engine, s.timing);
         contact.set_config_hash(s.replica.config_hash);
+        // Interim, until state is handed over to a joiner: no command
+        // enters the log yet, so every state but an unbounded set's is the
+        // Default and every engine reports itself built from its start,
+        // but for one that misses the set's state.
+        contact.set_built(!state_missing, false);
         contact.restore(commands.get().observed());
         let exchange = Arc::new(
             Exchange::start(
@@ -299,7 +321,7 @@ impl Replica {
                 .map_err(|e| Exit::error(format!("initialise the set: {e}")))?;
         }
         let target = s.replica.engines as usize + usize::from(s.replica.witness);
-        let mut lead = Lead {
+        let mut lead = Form {
             raft: raft.clone(),
             endpoint: joining.then(|| endpoint.clone()),
             exchange: exchange.clone(),
@@ -315,29 +337,118 @@ impl Replica {
             }
         });
         drop(entered);
-        let unbounded = component["state"]["class"] == "unbounded";
         Ok(Replica {
             id,
             raft,
             store,
             exchange,
             commands,
-            state_missing: unbounded && !starts,
+            state_missing,
             emptied,
             committed_late: Arc::default(),
-            refusals,
+            keys,
+            refusals: Mutex::new(refusals),
             runtime,
+            leader: Mutex::new(None),
         })
+    }
+
+    /// The leader's write path, every [`TURN`] until `stop`: while this
+    /// replica leads within its quorum, the first timing entry is in the
+    /// log and an entry of its term committed, it names a baseline when
+    /// the rank order or the key changes, so a withdrawn engine resumes,
+    /// and decides each entry an engine holds unresolved. `splices` place
+    /// each output's switch points; `tick_rate` and `lead_min`,
+    /// `c + w + 2g + M`, set the stamping lead. It checks `stop` before
+    /// each write, and a write waits at most [`TURN`].
+    pub fn lead(
+        &self,
+        math: &impl IndexMath,
+        splices: &[Splice],
+        (tick_rate, lead_min): (Rate, u64),
+        stop: &AtomicBool,
+    ) {
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(TURN);
+            let m = self.raft.metrics().borrow().clone();
+            let term = m.current_term;
+            let timing_known = !self.commands.get().observed().timing.is_empty();
+            // An entry of this term committed: every naming an earlier
+            // leader got committed is known before this one names.
+            let own_term = self
+                .exchange
+                .with(|c, _| c.last_committed().is_some_and(|l| l.leader_id.term == term));
+            if m.state != ServerState::Leader
+                || !self.exchange.may_lead()
+                || !timing_known
+                || !own_term
+            {
+                continue;
+            }
+            let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
+            if leader.as_ref().is_none_or(|(t, _)| *t != term) {
+                *leader = Some((term, Leader::new(Lead::new(math, tick_rate, lead_min))));
+            }
+            let Some((_, leader)) = leader.as_mut() else {
+                continue;
+            };
+            let mut entries: Vec<Entry> = self
+                .exchange
+                .with(|c, now| leader.name(math, c, splices, None, now))
+                .into_iter()
+                .collect();
+            let unresolved = self
+                .exchange
+                .with(|c, now| !c.unresolved_anywhere(now).is_empty());
+            if unresolved {
+                // The whole retained log: an entry reported unresolved
+                // after this read, or a command a later decision
+                // restamped, may lie below the lowest index held now.
+                let mut store = self.store.clone();
+                let read = self.runtime.block_on(store.try_get_log_entries(..));
+                let log: Vec<(u64, Entry)> = read
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|e| match e.payload {
+                        EntryPayload::Normal(body) => {
+                            Some((e.log_id.index, Entry::decode(&body).ok()?))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                // The contact core before the commands, as the store's
+                // observer takes them.
+                entries.extend(self.exchange.with(|c, now| {
+                    let commands = self.commands.get();
+                    let keys = |e: &Envelope| self.keys.get(&e.name).cloned().unwrap_or_default();
+                    leader.decide(math, c, &commands, &log, keys, term, now)
+                }));
+            }
+            for entry in entries {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(bytes) = entry.encode() else { continue };
+                // Bounded, so a set that lost its quorum, as at a SIGTERM of
+                // every engine, does not hold the thread past `stop`.
+                let write =
+                    async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
+                if let Ok(Ok(written)) = self.runtime.block_on(write) {
+                    leader.written(math, written.log_id.index, &entry, tai_now());
+                }
+            }
+        }
     }
 
     /// The exit the replica's log stopped with, if it did: a write the
     /// store refused, a full store emptied first, or no wire version in
     /// common with a peer while joining.
-    pub fn stopped(&mut self) -> Option<Exit> {
+    pub fn stopped(&self) -> Option<Exit> {
         if let Err(e) = self.store.stopped() {
             return Some(exit(e));
         }
-        while let Ok(refusal) = self.refusals.try_recv() {
+        let mut refusals = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
+        while let Ok(refusal) = refusals.try_recv() {
             if let Some(e) = refusal.exit() {
                 return Some(exit(e));
             }
@@ -352,6 +463,17 @@ impl Replica {
     }
 }
 
+/// The keys each command of `component` writes, by name: a command
+/// restamped late never reverts a newer one on an overlapping key.
+fn command_keys(component: &Value) -> BTreeMap<String, Vec<String>> {
+    let keys = |c: &Value| {
+        let keys = c["keys"].as_array().into_iter().flatten();
+        keys.filter_map(|k| Some(k.as_str()?.to_owned())).collect()
+    };
+    let commands = component["commands"].as_object().into_iter().flatten();
+    commands.map(|(name, c)| (name.clone(), keys(c))).collect()
+}
+
 /// The 32 bytes of a `sha256:<hex>` digest.
 pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
     let hex = s.strip_prefix("sha256:")?;
@@ -363,7 +485,7 @@ pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
 }
 
 /// The replica's turn, and the leader's: what forms the set.
-struct Lead {
+struct Form {
     raft: Raft,
     /// A joiner's endpoint, until it joined.
     endpoint: Option<Endpoint>,
@@ -375,7 +497,7 @@ struct Lead {
     timing: Timing,
 }
 
-impl Lead {
+impl Form {
     /// A joiner has joined once its log holds the known commit and it
     /// knows the timing in force: a peer of no common wire version is
     /// then declined, no longer a refusal it exits on. A leader within its
@@ -398,7 +520,7 @@ impl Lead {
             return;
         }
         if !timing_known {
-            let now = mfdk_replica::exchange::tai_now();
+            let now = tai_now();
             // Off the reference grid: the leader's turn runs on the log's
             // runtime, which has no index math, and the entry carries the
             // values every engine holds from its start, so where it applies
@@ -551,6 +673,9 @@ impl Decider {
         };
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
         self.exchange.with(|contact, now| {
+            // E, the estimate the leader stamps and names from, is the
+            // most advanced processed end of the set.
+            contact.set_processed(Some(t.end), None);
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
                 let switch = splices[output].switch_at(held.tick);
                 let computed = Computed {
@@ -602,6 +727,21 @@ fn verdict(decided: &[Option<bool>]) -> Option<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // The leader reads the keys of each command from the descriptor, so
+    // a late command restamped never reverts a newer one on a key both
+    // write.
+    #[test]
+    fn each_command_writes_the_keys_its_descriptor_lists() {
+        let component = json!({"commands": {
+            "cut": {"digest": "00", "keys": ["program", "preview"]},
+            "fade": {"digest": "01", "keys": ["program"]},
+        }});
+        let keys = command_keys(&component);
+        assert_eq!(keys["cut"], ["program", "preview"]);
+        assert_eq!(keys["fade"], ["program"]);
+        assert!(command_keys(&json!({})).is_empty());
+    }
 
     // MFDK_PEERS lists every other voter by node id, with its log and its
     // contact address; anything else refuses the start.

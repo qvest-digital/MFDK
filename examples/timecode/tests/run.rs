@@ -426,7 +426,8 @@ impl Set {
     }
 
     /// Runs every engine until each writes its member flow, the set forms
-    /// and slot 0 commits ticks, then ends each with a SIGTERM, exit 0.
+    /// and every engine commits ticks alike, then ends each with a
+    /// SIGTERM, exit 0.
     fn run(&self) {
         let mut children = Engines(
             self.engines
@@ -447,12 +448,12 @@ impl Set {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        // The set forms within a few of the leader's 100 ms turns.
-        thread::sleep(Duration::from_secs(2));
-        // Slot 0 started the set and commits. Every other engine starts
-        // later, withdraws, and resumes only once a baseline names it,
-        // which no leader does yet.
-        self.commit_alike(1);
+        // Once the set formed, the leader names a baseline, and every
+        // engine commits ticks, each the same grains.
+        for (_, lines) in &children.0 {
+            wait_for(lines, "mfdk: ready");
+        }
+        self.commit_alike(self.engines.len());
         for (child, _) in &mut children.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
@@ -461,7 +462,9 @@ impl Set {
             assert_eq!(wait(child, Duration::from_secs(25)), Some(0));
         }
         // Each engine's store holds the log the leader replicated to it,
-        // which ends in a configuration of every voter of the set.
+        // whose last configuration names every engine. An engine turns
+        // ready on a committed tick, so once the leader added it, while
+        // its promotion may still be in flight at the SIGTERM.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -470,11 +473,16 @@ impl Set {
                 Store::open(&self.dir.join(k.to_string()), store_bound(1 << 20)).unwrap();
             assert!(!store.is_empty(), "engine {k} holds no log");
             let log = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
-            let voters = log.iter().rev().find_map(|e| match &e.payload {
-                EntryPayload::Membership(m) => Some(m.voter_ids().count()),
+            let named = log.iter().rev().find_map(|e| match &e.payload {
+                EntryPayload::Membership(m) => Some(m.nodes().map(|(id, _)| *id).collect()),
                 _ => None,
             });
-            assert_eq!(voters, Some(self.voters.len()), "engine {k}");
+            let engines = self.voters[..self.engines.len()].iter().map(|v| v.0);
+            let engines: BTreeSet<u64> = engines.collect();
+            assert!(
+                named.is_some_and(|n: BTreeSet<u64>| n.is_superset(&engines)),
+                "engine {k}"
+            );
         }
     }
 
@@ -565,8 +573,9 @@ fn pki(dir: &Path) {
 }
 
 // Three lockstep engines form a set: slot 0 initialises it, adds the
-// other two and promotes them; each engine writes the member flow of its
-// slot, slot 0 commits ticks to it, and each ends clean on a SIGTERM.
+// other two and promotes them; each engine commits ticks to the member
+// flow of its slot, the same grains as every other engine, and ends clean
+// on a SIGTERM.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_lockstep_set_of_three_runs() {
