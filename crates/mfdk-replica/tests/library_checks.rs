@@ -404,14 +404,14 @@ impl RaftStateMachine<TypeConfig> for NoSnapshot {
 
     async fn begin_receiving_snapshot(
         &mut self,
-    ) -> Result<Box<std::io::Cursor<Vec<u8>>>, StorageError<NodeId>> {
+    ) -> Result<Box<mfdk_replica::state::SnapshotBytes>, StorageError<NodeId>> {
         self.0.begin_receiving_snapshot().await
     }
 
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<NodeId, BasicNode>,
-        s: Box<std::io::Cursor<Vec<u8>>>,
+        s: Box<mfdk_replica::state::SnapshotBytes>,
     ) -> Result<(), StorageError<NodeId>> {
         self.0.install_snapshot(meta, s).await
     }

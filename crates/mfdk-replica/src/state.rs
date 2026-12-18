@@ -1,15 +1,19 @@
 //! openraft's state machine over a [`State`]: applies committed entries in
 //! log order, and builds, keeps and installs snapshots in the [`Store`].
 
-use std::io::Cursor;
+use std::io::{self, Cursor, SeekFrom};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use openraft::storage::{RaftStateMachine, Snapshot};
 use openraft::{
     AnyError, BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend,
     RaftSnapshotBuilder, SnapshotMeta, StorageError, StorageIOError, StoredMembership,
 };
+use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
 use crate::store::Store;
+use crate::timeline::Skim;
 use crate::{Error, NodeId, TypeConfig};
 
 /// The replicated state above the log.
@@ -23,6 +27,96 @@ pub trait State: Send + Sync + 'static {
     fn encode(&self) -> Vec<u8>;
     /// Replaces the state with the one `bytes` encodes.
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error>;
+    /// Whether a leader's snapshot is received whole and the store keeps
+    /// it as sent. When not, as for the witness, the snapshot is a
+    /// [`Commands`](crate::timeline::Commands) one and streams in without
+    /// its function state ([`Skim`]), and the store keeps the state's own
+    /// encoding of what it took from it.
+    const KEEPS_SNAPSHOT: bool = true;
+}
+
+/// A snapshot's bytes as openraft writes, seeks and reads them.
+pub enum SnapshotBytes {
+    /// Every byte, in memory: a snapshot built, held or received whole.
+    Whole(Cursor<Vec<u8>>),
+    /// A snapshot received without its function state; it is never read.
+    Skimmed(Skim),
+}
+
+impl SnapshotBytes {
+    fn into_bytes(self) -> Result<Vec<u8>, Error> {
+        match self {
+            SnapshotBytes::Whole(c) => Ok(c.into_inner()),
+            SnapshotBytes::Skimmed(s) => s.finish(),
+        }
+    }
+}
+
+impl AsyncRead for SnapshotBytes {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            SnapshotBytes::Whole(c) => Pin::new(c).poll_read(cx, buf),
+            SnapshotBytes::Skimmed(_) => {
+                Poll::Ready(Err(io::Error::other("a skimmed snapshot is not read")))
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SnapshotBytes {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            SnapshotBytes::Whole(c) => Pin::new(c).poll_write(cx, buf),
+            SnapshotBytes::Skimmed(s) => {
+                s.write(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            SnapshotBytes::Whole(c) => Pin::new(c).poll_flush(cx),
+            SnapshotBytes::Skimmed(_) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            SnapshotBytes::Whole(c) => Pin::new(c).poll_shutdown(cx),
+            SnapshotBytes::Skimmed(_) => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl AsyncSeek for SnapshotBytes {
+    fn start_seek(self: Pin<&mut Self>, to: SeekFrom) -> io::Result<()> {
+        match (self.get_mut(), to) {
+            (SnapshotBytes::Whole(c), to) => Pin::new(c).start_seek(to),
+            (SnapshotBytes::Skimmed(s), SeekFrom::Start(to)) => {
+                s.seek(to);
+                Ok(())
+            }
+            (SnapshotBytes::Skimmed(_), _) => Err(io::Error::other(
+                "a skimmed snapshot seeks from its start only",
+            )),
+        }
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        match self.get_mut() {
+            SnapshotBytes::Whole(c) => Pin::new(c).poll_complete(cx),
+            SnapshotBytes::Skimmed(s) => Poll::Ready(Ok(s.position())),
+        }
+    }
 }
 
 /// openraft's state machine: a [`State`] and the store its snapshots go to.
@@ -74,7 +168,9 @@ impl RaftSnapshotBuilder<TypeConfig> for Builder {
             .map_err(|e| snapshot_error(ErrorVerb::Write, e))?;
         Ok(Snapshot {
             meta: self.meta.clone(),
-            snapshot: Box::new(Cursor::new(std::mem::take(&mut self.data))),
+            snapshot: Box::new(SnapshotBytes::Whole(Cursor::new(std::mem::take(
+                &mut self.data,
+            )))),
         })
     }
 }
@@ -137,8 +233,12 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
 
     async fn begin_receiving_snapshot(
         &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
+    ) -> Result<Box<SnapshotBytes>, StorageError<NodeId>> {
+        Ok(Box::new(if S::KEEPS_SNAPSHOT {
+            SnapshotBytes::Whole(Cursor::default())
+        } else {
+            SnapshotBytes::Skimmed(Skim::default())
+        }))
     }
 
     /// Decodes the state before it writes anything, so a snapshot this
@@ -146,15 +246,26 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
+        snapshot: Box<SnapshotBytes>,
     ) -> Result<(), StorageError<NodeId>> {
-        let data = snapshot.into_inner();
-        if let Err(e) = self.state.decode(&data) {
-            self.store.refuse();
-            return Err(snapshot_error(ErrorVerb::Read, e));
-        }
+        let decoded = snapshot.into_bytes().and_then(|data| {
+            self.state.decode(&data)?;
+            Ok(data)
+        });
+        let data = match decoded {
+            Ok(data) => data,
+            Err(e) => {
+                self.store.refuse();
+                return Err(snapshot_error(ErrorVerb::Read, e));
+            }
+        };
+        let kept = if S::KEEPS_SNAPSHOT {
+            data
+        } else {
+            self.state.encode()
+        };
         self.store
-            .save_snapshot(meta, &data)
+            .save_snapshot(meta, &kept)
             .map_err(|e| snapshot_error(ErrorVerb::Write, e))?;
         self.applied = meta.last_log_id;
         self.membership = meta.last_membership.clone();
@@ -169,7 +280,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
         Ok(self.store.snapshot().map(|(meta, data)| Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(data)),
+            snapshot: Box::new(SnapshotBytes::Whole(Cursor::new(data))),
         }))
     }
 }
@@ -254,7 +365,9 @@ mod tests {
         sm.apply([entry]).await.unwrap();
         let mut late = sm.get_snapshot_builder().await;
 
-        let installed = Box::new(Cursor::new(50u64.to_le_bytes().to_vec()));
+        let installed = Box::new(SnapshotBytes::Whole(Cursor::new(
+            50u64.to_le_bytes().to_vec(),
+        )));
         sm.install_snapshot(&meta(50), installed).await.unwrap();
         late.build_snapshot().await.unwrap();
 
@@ -287,11 +400,13 @@ mod tests {
             }
         });
         let mut sm = StateMachine::new(store, Count::default()).unwrap();
-        let state = Box::new(Cursor::new(50u64.to_le_bytes().to_vec()));
+        let state = Box::new(SnapshotBytes::Whole(Cursor::new(
+            50u64.to_le_bytes().to_vec(),
+        )));
         sm.install_snapshot(&meta(50), state).await.unwrap();
         assert_eq!(*installed.lock().unwrap(), [at(50)]);
 
-        let undecodable = Box::new(Cursor::new(b"short".to_vec()));
+        let undecodable = Box::new(SnapshotBytes::Whole(Cursor::new(b"short".to_vec())));
         assert!(sm.install_snapshot(&meta(60), undecodable).await.is_err());
         assert_eq!(*installed.lock().unwrap(), [at(50)]);
     }
@@ -329,7 +444,7 @@ mod tests {
         let mut sm = StateMachine::new(store.clone(), Count::default()).unwrap();
         let before = files(dir.path());
 
-        let undecodable = Box::new(Cursor::new(b"short".to_vec()));
+        let undecodable = Box::new(SnapshotBytes::Whole(Cursor::new(b"short".to_vec())));
         assert!(sm.install_snapshot(&meta(9), undecodable).await.is_err());
         assert!(store.is_refused());
         assert_eq!(files(dir.path()), before);

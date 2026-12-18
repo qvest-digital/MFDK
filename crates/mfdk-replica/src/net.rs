@@ -322,7 +322,12 @@ pub struct Network {
     tls: TlsConnector,
     endpoint: Endpoint,
     links: Arc<Mutex<HashMap<NodeId, Arc<Link>>>>,
+    /// The witness's: the peers it declined to send a snapshot since
+    /// [`Network::take_declined`]. `None` on an engine, which sends them.
+    declined: Option<Declined>,
 }
+
+type Declined = Arc<Mutex<BTreeSet<NodeId>>>;
 
 impl Network {
     pub fn new(tls: TlsConnector, endpoint: Endpoint) -> Network {
@@ -330,7 +335,27 @@ impl Network {
             tls,
             endpoint,
             links: Default::default(),
+            declined: None,
         }
+    }
+
+    /// The witness's network: it declines every snapshot send, so no
+    /// engine is ever sent the witness's metadata-only snapshot. A member
+    /// below the witness's log start waits for an engine leader.
+    pub fn witness(tls: TlsConnector, endpoint: Endpoint) -> Network {
+        Network {
+            declined: Some(Declined::default()),
+            ..Network::new(tls, endpoint)
+        }
+    }
+
+    /// The peers openraft asked this witness to send a snapshot since the
+    /// last call: each needs entries below its log start.
+    pub fn take_declined(&self) -> BTreeSet<NodeId> {
+        self.declined
+            .as_ref()
+            .map(|d| std::mem::take(&mut *lock(d)))
+            .unwrap_or_default()
     }
 
     /// Asks the voter `target` at `addr` for its core, on the transfer
@@ -396,6 +421,7 @@ impl RaftNetworkFactory<TypeConfig> for Network {
             tls: self.tls.clone(),
             endpoint: self.endpoint.clone(),
             budget: Budget::default(),
+            declined: self.declined.clone(),
         }
     }
 }
@@ -414,6 +440,7 @@ pub struct Peer {
     tls: TlsConnector,
     endpoint: Endpoint,
     budget: Budget,
+    declined: Option<Declined>,
 }
 
 /// The entry bytes an append carries. openraft gives up on an append after
@@ -571,6 +598,11 @@ impl RaftNetwork<TypeConfig> for Peer {
         InstallSnapshotResponse<NodeId>,
         RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
     > {
+        if let Some(declined) = &self.declined {
+            lock(declined).insert(self.target);
+            let e = io::Error::other("a witness sends no snapshot");
+            return Err(RPCError::Unreachable(Unreachable::new(&e)));
+        }
         match self.call(Call::Snapshot(rpc)).await.map_err(Fail::rpc)? {
             Answer::Snapshot(r) => r.map_err(|e| self.remote(e)),
             other => Err(mismatch(other)),
@@ -867,6 +899,7 @@ mod tests {
             tls: tls(),
             endpoint: Endpoint::new(hello(1, WIRE), false).0,
             budget: Budget::default(),
+            declined: None,
         }
     }
 
@@ -1143,6 +1176,32 @@ mod tests {
         let (answer, ()) = tokio::join!(conn.call(vote_call(1)), hang_up);
         assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
         assert!(!conn.is_open());
+    }
+
+    // The witness's network declines a snapshot send before it dials, so
+    // an engine never receives its metadata-only snapshot.
+    #[tokio::test]
+    async fn a_witness_sends_no_snapshot() {
+        let (link, _control, _transfer) = open_link();
+        let declined = Declined::default();
+        let mut witness = Peer {
+            declined: Some(declined.clone()),
+            ..peer(&link)
+        };
+        let chunk = InstallSnapshotRequest {
+            vote: Default::default(),
+            meta: Default::default(),
+            offset: 0,
+            data: vec![1],
+            done: true,
+        };
+        let sent = witness.install_snapshot(chunk, opt());
+        let sent = tokio::time::timeout(Duration::from_secs(1), sent).await;
+        assert!(
+            matches!(sent, Ok(Err(RPCError::Unreachable(_)))),
+            "{sent:?}"
+        );
+        assert_eq!(*lock(&declined), BTreeSet::from([2]));
     }
 
     // A snapshot chunk the peer is still taking holds up no vote or append.

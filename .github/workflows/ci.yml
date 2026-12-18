@@ -349,11 +349,67 @@ jobs:
           path: target/mfdk/golden/${{ matrix.triple }}/
           if-no-files-found: ignore
 
+  # The witness as it ships: one static binary per arch, built for musl
+  # natively on each, which runs with no libc beside it.
+  witness:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install
+          target="$(uname -m)-unknown-linux-musl"
+          rustup target add "$target"
+          echo "TARGET=$target" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: witness-musl
+
+      - name: Build
+        run: cargo build -p mfdk-witness --release --locked --target "$TARGET"
+
+      # Statically linked, and it starts with nothing beside it: without its
+      # configuration it refuses with exit 78.
+      - name: Static and runs alone
+        run: |
+          set -u
+          bin="target/$TARGET/release/mfdk-witness"
+          file "$bin"
+          file "$bin" | grep -E 'static(-pie)? linked|statically linked'
+          if readelf -d "$bin" | grep -q NEEDED; then
+            readelf -d "$bin"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/root"
+          cp "$bin" "$RUNNER_TEMP/root/mfdk-witness"
+          code=0
+          sudo env -i "$(command -v chroot)" "$RUNNER_TEMP/root" /mfdk-witness 2> refused.log || code=$?
+          cat refused.log
+          test "$code" -eq 78
+          grep -F 'MFDK_TLS_CERT is not set' refused.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mfdk-witness-${{ runner.arch }}
+          path: target/${{ env.TARGET }}/release/mfdk-witness
+          if-no-files-found: error
+
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
