@@ -213,7 +213,7 @@ where
         let kept = Cell::new(false);
         let failed = match attempt(j, requested, &kept, clock, stop) {
             Ok(Attempted::Handed(at)) => {
-                j.replica.exchange.with(|c, _| c.set_built(true, false));
+                j.replica.exchange.with(|c, _| c.took_state());
                 eprintln!("mfdk: joined, the replayed state taken at tick {at}");
                 return Ok(());
             }

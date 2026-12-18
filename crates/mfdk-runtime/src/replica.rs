@@ -964,7 +964,6 @@ pub struct ContactFence {
 pub struct Decider {
     exchange: Arc<Exchange>,
     commands: Live,
-    built: Arc<AtomicBool>,
     /// Where each output may switch keys.
     splices: Vec<Splice>,
     /// Whether each output's units are grains, each completed at its own
@@ -1030,7 +1029,6 @@ pub fn fence(
     let decider = Decider {
         exchange: replica.exchange.clone(),
         commands: replica.commands.clone(),
-        built: replica.built.clone(),
         decided: vec![None; splices.len()],
         splices,
         discrete,
@@ -1180,8 +1178,7 @@ impl Decider {
             if let (Some((held, _)), Some(false)) = (open, halted) {
                 c.processed(held.times.start);
             }
-            let missing = !self.built.load(Ordering::Acquire);
-            (c.fault(), halted, c.diverged() || missing)
+            (c.fault(), halted, c.diverged())
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
@@ -1201,6 +1198,10 @@ impl Decider {
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
         let (block, clock) = (self.block, &self.clock);
         let now = self.exchange.with(|contact, now| {
+            // A replica missing its state diverges on every tick it
+            // decides. It is read under the lock `took_state` takes, so a
+            // hand-off that came after the commands were read counts.
+            let diverged = diverged || !contact.built();
             clock.set_g(contact.timing(now).g);
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.

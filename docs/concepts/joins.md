@@ -261,9 +261,6 @@ sequenceDiagram
 - **Denormal mode.** A tick run without the mode, or one `process` left
   changed, ends the attempt: its state would differ from the other
   replicas'.
-- **Fault.** A panic in `process` is caught and ends the attempt as a
-  fault at that tick (`End::Fault`). The signal state is dropped on the
-  replay thread; no offer is out while `process` runs.
 
 A stop ends the attempt (`End::Stopped`), and names the tick of an
 offer still out: the tick thread may still take it, so the next attempt
@@ -295,27 +292,37 @@ flowchart LR
 ```
 
 - **Built.** A replica that starts the set is built from its start: its
-  tick thread copies the signal state into the donor buffer before
-  every tick, and the donor thread answers core requests from it. A
+  tick thread copies the signal state into the donor buffer once a
+  tick settled that no fault or command halted, while a core request
+  waits whose horizon the tick's boundary reaches, and the donor thread
+  answers the request with it. While its last tick halted, the donor
+  refuses a request as not built, and the joiner asks again later. A
   joiner starts unbuilt. Its tick thread takes each tick's params but
   runs no `process`, and withholds the tick as suspect (`no state
   before the hand-off`) until it takes the replay's offer; from that
   tick on it is built like any other.
-- **Replay.** The replay thread runs the attempts: it seeds a replay
-  of its own store, asks the donor `Contact::donor` names for a core,
-  installs it on a fresh `Default` and runs `mfdk_rt::replay::run`.
-  The copy of the command log applies no command yet: it derives every
-  tick's params from the default state and takes every tick, without
-  the live reducer's horizon. The history reads the inputs
-  through a libmxl instance of the replay's own, since an instance
-  holds one reader per flow, and the outputs go to scratch.
+- **Replay.** The replay thread runs the attempts: it seeds a replay of
+  its own store, asks the donor `Contact::donor` names for a core,
+  installs it on a fresh `Default` and runs `mfdk_rt::replay::run`. The
+  copy of the command log applies no command yet: it derives every
+  tick's params from the default state and takes every tick, without the
+  live reducer's horizon, so a replay across a command runs its ticks
+  with other params than the set. The history reads the inputs through a
+  libmxl instance of the replay's own, since an instance holds one
+  reader per flow, and the outputs go to scratch.
 - **Ends.** A hand-off marks the replica built and reports it to the
-  peers. A stop ends the join. Every other end fails the attempt into
-  `Attempts`. A seed or a replayed entry this binary cannot read, a
-  snapshot of another config hash, an entry or a stored state that does
-  not decode, or a command digest it does not carry, exits the process
-  with that error's code, 78, as a start on the same store does. A core
-  refused for good leaves the replica running unbuilt.
+  peers (`Contact::took_state`). Missing its state, the joiner counted
+  as diverged on every tick it decided; the hand-off ends that
+  divergence, as a snapshot install ends one, and withdraws the voter
+  until a unit it committed matches the set's. The decider reads the
+  missing state under the lock the hand-off takes, so a tick decided
+  across the hand-off does not diverge the joiner again. A stop ends the
+  join. Every other end fails the attempt into `Attempts`. A seed or a
+  replayed entry this binary cannot read, a snapshot of another config
+  hash, an entry or a stored state that does not decode, or a command
+  digest it does not carry, exits the process with that error's code,
+  78, as a start on the same store does. A core refused for good leaves
+  the replica running unbuilt.
 - **History.** No engine reports an input's readable history into the
   log, so `Observed::join_history` has no input to bound the budget by.
   The joiner takes it from its own rings: the least span an input ring

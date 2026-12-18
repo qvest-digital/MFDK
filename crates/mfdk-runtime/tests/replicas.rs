@@ -687,6 +687,27 @@ fn a_turn_decides_every_tick_due_by_it() {
     }
 }
 
+// A decider turn that read the commands before a joiner's hand-off and
+// steps after `took_state` must not diverge the joiner again: nothing
+// would end that divergence. The replica's own flag reads unbuilt here,
+// as such a turn read it; the decider takes the missing state from the
+// contact, under the lock `took_state` takes.
+#[test]
+fn a_turn_straddling_the_hand_off_leaves_the_joiner_undiverged() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    replicas[2].built.store(false, Ordering::Release);
+    replicas[2].exchange.with(|c, _| c.took_state());
+    leading(&replicas, || decide(&mut fences, 0, [0; 3]));
+    assert!(!replicas[2].exchange.with(|c, _| c.diverged()));
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
 /// Runs `f` with each replica's leader thread taking its turns.
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
