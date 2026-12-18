@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{KEY, Lane, MS, Set, TIMING, decide, decide_hashed, fences, formed};
+use common::{KEY, Lane, MS, Set, TIMING, decide, decide_from, decide_hashed, fences, formed};
+use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
 use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
@@ -894,4 +895,50 @@ fn a_panic_in_process_withholds_the_engines_ticks_from_its_tick_on() {
     for tick in tick + 1..tick + 4 {
         assert!(!decide(&mut fences, tick, [5, 5, 5]).0[0], "tick {tick}");
     }
+}
+
+// A tick the catch skipped is withheld and not processed even where the
+// replica's commands no longer halt it, as when the view the tick thread
+// reads lags them. A second lane of the same replica faults at a later
+// tick, which moves the commands' halt past a tick the first lane's view
+// still halts. The first fault, at boundary 0, falls on no command, so a
+// tick processed after it would end it.
+#[test]
+fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let splice = mfdk_replica::baseline::Splice::new(0, rate, 1, false);
+    let mut catches = Vec::new();
+    let mut fences: Vec<Lane> = replicas
+        .iter()
+        .map(|r| {
+            let (fence, decider, catch) =
+                mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
+            catches.push(catch);
+            (fence, decider, r.exchange.clone())
+        })
+        .collect();
+    let (_, mut second, mut other) =
+        mfdk_runtime::replica::fence(&replicas[0], vec![splice], vec![true], 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    while decide(&mut fences, tick, [5, 5, 5]).0 != [true; 3] {
+        assert!(Instant::now() < deadline, "no tick committed");
+        tick += 1;
+    }
+    let mut armed = catches[0].arm().unwrap();
+    let panics = || -> Outcome { panic!("the function's own panic") };
+    assert_eq!(catches[0].call(&mut armed, 0, panics), HALTED);
+    fences[0].1.turn(&mfdk_time::Harness);
+    let start = tai_now() + 20 * MS;
+    assert_eq!(other.call(&mut armed, start + 1, panics), HALTED);
+    second.turn(&mfdk_time::Harness);
+    let skipped = catches[0].call(&mut armed, start, || Outcome::Write);
+    assert_eq!(skipped, HALTED);
+    let (committed, _) = decide_from(&mut fences, tick + 1, start, [5; 3], [5; 3]);
+    assert!(!committed[0], "{committed:?}");
+    let faults = replicas[0].exchange.with(|c, now| c.faults(now));
+    assert!(faults.iter().any(|(_, f)| f.at == 0), "{faults:?}");
 }
