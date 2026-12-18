@@ -770,6 +770,22 @@ impl Outputs for Slots {
         let (capacity, max) = self.events[i].unwrap_or((0, 0));
         EnvelopeWriter::start(self.grains[i].bytes_mut(), capacity, max)
     }
+
+    fn grains<'s>(&'s mut self, ports: &[&str], out: &mut [&'s mut [u8]]) {
+        let slots = self.names.iter().zip(&self.events).zip(&mut self.taken);
+        for (((name, events), taken), grain) in slots.zip(&mut self.grains) {
+            let Some(p) = ports.iter().position(|port| port == name) else {
+                continue;
+            };
+            *taken = true;
+            let bytes = grain.bytes_mut();
+            bytes.fill(0);
+            if let Some((capacity, max)) = *events {
+                EnvelopeWriter::start(bytes, capacity, max);
+            }
+            out[p] = bytes;
+        }
+    }
 }
 
 /// The canonical value of the parameter set `value`, every parameter not
@@ -782,6 +798,29 @@ pub(crate) fn config_of<F: Component>(value: &Value) -> Result<F::Config, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The golden harness lends several outputs at once: each is that
+    // output's zeroed grain, counted as taken, an event output's with its
+    // envelope started; an output not named stays untaken.
+    #[test]
+    fn the_harness_lends_outputs_at_once() {
+        let port = |name: &str, events| OutPort {
+            name: name.into(),
+            events,
+            hashed: 4,
+        };
+        let outputs = [port("a", None), port("b", None), port("cues", Some((2, 4)))];
+        let mut slots = Slots::new(&outputs, 0);
+        slots.grains[1].bytes_mut().fill(9);
+        let mut out: [&mut [u8]; 2] = Default::default();
+        slots.grains(&["cues", "b"], &mut out);
+        let [cues, b] = out;
+        assert_eq!(Envelope::read(cues).unwrap().events().count(), 0);
+        assert!(b.iter().all(|&x| x == 0));
+        b[0] = 7;
+        assert_eq!(slots.taken, [false, true, true]);
+        assert_eq!(slots.written(1).map(|g| g[0]), Some(7));
+    }
     use xxhash_rust::xxh3::xxh3_128;
 
     fn grain(synth: Synth, index: u64, events: bool) -> Vec<u8> {

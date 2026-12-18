@@ -21,6 +21,7 @@ use crate::schedule::{Next, Profile};
 /// as a rule, until `stop` is set or the lane cannot go on, such as once
 /// an output found another writer. Ticks computed and not yet committed
 /// when it returns are not written.
+#[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
 pub fn run<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
     mut process: impl FnMut(&mut Tick<'_>, &P) -> Outcome,

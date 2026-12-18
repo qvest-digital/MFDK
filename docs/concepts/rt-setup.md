@@ -152,9 +152,13 @@ changed it, is withheld with reason `Fpenv`; a singleton commits.
   the params feed and the writer token, and a function's `process`.
 - RealtimeSanitizer: built on nightly with
   `RUSTFLAGS="-Zsanitizer=realtime --cfg mfdk_rtsan"` and `--target`,
-  `gate::rt` is a nonblocking function, and a blocking call inside it
-  aborts with the call named. CI runs the no-allocation tests so on both
-  arches.
+  `gate::rt`, the hard-rt host's loop and the pull host's clock thread
+  are nonblocking functions, and a blocking call inside them aborts
+  with the call named. `mfdk_time::rtsan::allow` takes these libmxl
+  calls out of the check, by call site: the sleep until an instant, the
+  two commits, which wake the flow's readers, and the two non-blocking
+  reads. CI runs the no-allocation tests so on both arches, the hard-rt
+  loop and the clock thread on libmxl among them.
 - Deny lists: clippy configurations whose entries carry a lint id.
 
 | id | what fails | where |

@@ -45,6 +45,11 @@
 //!     fn events(&mut self, _: &str) -> EnvelopeWriter<'_> {
 //!         unimplemented!("no event output")
 //!     }
+//!     fn grains<'s>(&'s mut self, ports: &[&str], out: &mut [&'s mut [u8]]) {
+//!         if let Some(first) = out.first_mut().filter(|_| ports == ["dst"]) {
+//!             *first = &mut self.0;
+//!         }
+//!     }
 //! }
 //!
 //! let mut outs = Outs([0; 2]);
@@ -157,12 +162,20 @@ pub trait Outputs {
     /// output's declared capacity and event length. Starting it again in
     /// the same tick empties it.
     fn events(&mut self, port: &str) -> EnvelopeWriter<'_>;
+    /// The grains of the outputs `ports`, each as [`Outputs::grain`] gives
+    /// it, all lent at once: into `out`, in the order of `ports`. A port
+    /// the host does not know keeps the slice `out` holds.
+    fn grains<'s>(&'s mut self, ports: &[&str], out: &mut [&'s mut [u8]]);
 }
 
 /// Port kinds whose ticks are whole grains.
 pub trait Grains {}
 impl Grains for Video {}
 impl Grains for Data {}
+
+/// An output whose ticks are whole grains: a video or data port.
+pub trait GrainPort: PortRef {}
+impl<K: Grains> GrainPort for Out<K> where Out<K>: PortRef {}
 
 /// One tick of a clock domain.
 pub struct Tick<'a> {
@@ -255,6 +268,34 @@ impl Outs<'_> {
         Out<K>: PortRef,
     {
         self.0.grain(port.port().0)
+    }
+
+    /// The grains of several video or data outputs at once, in the order
+    /// of `ports`, each as [`Outs::get_mut`] gives it. Panics when `ports`
+    /// names an output twice.
+    ///
+    /// ```
+    /// # use mfdk_describe::describe::{Data, Out, Video};
+    /// # use mfdk_describe::tick::Outs;
+    /// const PICTURE: Out<Video> = Out::new("picture");
+    /// const ANC: Out<Data> = Out::new("anc");
+    /// fn write(outs: &mut Outs<'_>) {
+    ///     let [picture, anc] = outs.get_disjoint_mut([&PICTURE, &ANC]);
+    ///     picture.fill(0x10);
+    ///     anc.fill(0);
+    /// }
+    /// ```
+    pub fn get_disjoint_mut<const N: usize>(
+        &mut self,
+        ports: [&dyn GrainPort; N],
+    ) -> [&mut [u8]; N] {
+        let names = ports.map(|p| p.port().0);
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[..i].contains(name), "output {name} is named twice");
+        }
+        let mut out = std::array::from_fn(|_| <&mut [u8]>::default());
+        self.0.grains(&names, &mut out);
+        out
     }
 
     pub fn samples(&mut self, port: Out<Audio>) -> &mut dyn SamplesMut {
@@ -358,6 +399,13 @@ mod tests {
             self.0.push(port.into());
             EnvelopeWriter::start(&mut self.3, 1, 4)
         }
+        fn grains<'s>(&'s mut self, ports: &[&str], out: &mut [&'s mut [u8]]) {
+            self.0.extend(ports.iter().map(|p| p.to_string()));
+            let (a, b) = self.1.split_at_mut(2);
+            for (slot, grain) in out.iter_mut().zip([a, b]) {
+                *slot = grain;
+            }
+        }
     }
 
     fn two() -> Two {
@@ -389,6 +437,28 @@ mod tests {
         assert_eq!((ins.source(A), ins.source(B)), (Some(source), None));
         o.get_mut(X)[0] = 1;
         assert_eq!((outs.0, outs.1), (vec!["x".to_string()], [1, 0, 0, 0]));
+    }
+
+    // Several outputs are held at once, each the host's slot of its port,
+    // and an output named twice is refused before the host lends any.
+    #[test]
+    fn outputs_are_lent_at_once_and_each_once() {
+        const Y: Out<Video> = Out::new("y");
+        let mut outs = One::default();
+        let two = two();
+        let mut t = Tick::new(0..1, 0, &two, &mut outs);
+        let (_, mut o) = t.split();
+        let [x, y] = o.get_disjoint_mut([&X, &Y]);
+        x.fill(1);
+        y.fill(2);
+        let twice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            o.get_disjoint_mut([&X, &X]);
+        }));
+        assert!(twice.is_err());
+        assert_eq!(
+            (outs.0, outs.1),
+            (vec!["x".into(), "y".into()], [1, 1, 2, 2])
+        );
     }
 
     // Audio and event ports reach the host's blocks and envelopes by name.

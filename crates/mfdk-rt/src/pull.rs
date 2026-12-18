@@ -23,7 +23,19 @@
 //! ```
 //!
 //! A video or data commit sleeps until the tick is committed or withheld.
-//! An audio output is refused: its commit would wait for the fence too.
+//! In a lane whose outputs are all audio the step claims no token: it
+//! renders each tick into the outputs' hold rings and hands it over at
+//! its commit, which returns at once, and the clock thread commits it
+//! once its verdict is in, the fence's for a replica, by its last instant.
+//!
+//! ```text
+//! function thread               clock thread
+//!   next_tick() -> k
+//!   run: process into ring k
+//!   commit: hand k over  ---->
+//!   next_tick() -> k+1            verdict for k: claim, commit, release
+//! ```
+//!
 //! Once an output found another writer, by either thread, the next tick
 //! is refused with [`Stop::Foreign`].
 
@@ -38,8 +50,8 @@ use mfdk_time::IndexMath;
 use crate::clock::Clock;
 use crate::fpenv;
 use crate::lane::{
-    Error, Fate, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs,
-    TickOutputs,
+    self, Commits, Fate, Fence, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop,
+    TickInputs, TickOutputs, Verdict,
 };
 use crate::schedule::{Next, Profile, Schedule};
 use crate::token::Holder;
@@ -47,32 +59,39 @@ use crate::token::Holder;
 /// Runs `body` on this thread with a [`Puller`] over `lane`, and a clock
 /// thread beside it until `body` returns or unwinds. The clock thread runs
 /// `class` first, to take its scheduling class: SCHED_FIFO at
-/// [`crate::host::BAND_LOW`] where granted. A lane with an audio output is
-/// refused.
+/// [`crate::host::BAND_LOW`] where granted. In a lane whose outputs are
+/// all audio the clock thread commits the ticks, and takes the lane's fence
+/// while it runs.
 pub fn run<'d, 'l, P, M, C, R>(
     lane: &mut Lane<'d, 'l, P, M>,
     clock: &C,
     stop: &AtomicBool,
     class: impl FnOnce() + Send,
     body: impl FnOnce(&mut Puller<'_, 'd, 'l, P, M, C>) -> R,
-) -> Result<R, Error>
+) -> R
 where
     M: IndexMath + Copy + Send + Sync,
     C: Clock,
 {
-    if let Some(output) = lane.outputs.iter().find(|o| o.audio) {
-        return Err(Error::PullAudio {
-            port: output.name.clone(),
-        });
-    }
     let done = AtomicBool::new(false);
     let schedule = lane.schedule;
     let margin = Arc::clone(&lane.margin);
     let outputs = Arc::clone(&lane.outputs);
-    Ok(thread::scope(|s| {
+    let mut commits = if lane.audio {
+        lane.commits.take()
+    } else {
+        None
+    };
+    let mut fence = commits.as_ref().and(lane.fence.take());
+    let ended = thread::scope(|s| {
         s.spawn(|| {
             class();
-            guard(&schedule, &margin, &outputs, clock, &done)
+            match commits.as_mut() {
+                Some(commits) => commit(
+                    &schedule, &margin, &outputs, commits, &mut fence, clock, &done,
+                ),
+                None => guard(&schedule, &margin, &outputs, clock, &done),
+            }
         });
         // Set however `body` ends, so the clock thread stops and the scope
         // joins it, and re-raises a panic of `body`.
@@ -83,7 +102,10 @@ where
             stop,
             fault: None,
         })
-    }))
+    });
+    lane.commits = lane.commits.take().or(commits);
+    lane.fence = lane.fence.take().or(fence);
+    ended
 }
 
 struct Done<'a>(&'a AtomicBool);
@@ -96,6 +118,7 @@ impl Drop for Done<'_> {
 
 /// The clock thread: withholds each output's tick once its last instant
 /// passed and nobody claimed it, at the `margin` the lane has in force.
+#[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
 fn guard<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
     margin: &AtomicU64,
@@ -132,6 +155,86 @@ fn guard<M: IndexMath + Copy>(
             }
         }
         clock.sleep_until(wake);
+    }
+}
+
+/// The clock thread of a lane whose outputs are all audio, at the `margin`
+/// the lane has in force: it commits each tick the step handed over once
+/// its verdict is in, withholds each tick nobody handed over by its last
+/// instant, and reports what became of every tick handed over.
+#[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
+fn commit<M: IndexMath + Copy>(
+    schedule: &Schedule<M>,
+    margin: &AtomicU64,
+    outputs: &[Output<'_, '_>],
+    commits: &mut Commits,
+    fence: &mut Option<Box<dyn Fence + Send>>,
+    clock: &impl Clock,
+    done: &AtomicBool,
+) {
+    let singleton = schedule.profile() == Profile::Singleton;
+    let mut front: Option<Pending> = None;
+    while !done.load(Ordering::Acquire) {
+        let mut schedule = *schedule;
+        // Raised as far as the lane raised it, which a lane checked.
+        let _ = schedule.raise_margin(margin.load(Ordering::Acquire));
+        let now = clock.now();
+        // Every output's token passes on this thread alone, together.
+        let k = outputs[0].token.turn();
+        front = front.or_else(|| commits.handed.pop());
+        let (Some(times), Some(range)) = (schedule.times(k), schedule.range(k)) else {
+            clock.sleep_until(now.saturating_add(schedule.tick_ns()));
+            continue;
+        };
+        let verdict = match front {
+            // Withheld here before the step handed it over.
+            Some(p) if p.tick < k => {
+                commits.report(Report::Tick {
+                    tick: p.tick,
+                    fate: withheld(&schedule, Reason::Late),
+                    digest: p.digest,
+                });
+                front = None;
+                continue;
+            }
+            Some(p) if p.tick == k => {
+                let fence = fence.as_deref_mut().map(|f| f as &mut dyn Fence);
+                lane::verdict(schedule.profile(), schedule.allowance(), fence, &p, now)
+            }
+            _ => (now >= times.withhold).then_some(Verdict::Withhold(Reason::Late)),
+        };
+        let Some(verdict) = verdict else {
+            clock.sleep_until(match front {
+                Some(p) if p.tick == k => lane::wake(&p, now),
+                Some(_) => times.withhold,
+                None if now < times.earliest => times.earliest,
+                None => now.saturating_add(POLL_NS).min(times.withhold),
+            });
+            continue;
+        };
+        for (i, output) in outputs.iter().enumerate() {
+            if !output.token.claim(k, Holder::Clock) {
+                continue;
+            }
+            // SAFETY: this thread holds the output's token for k, and with
+            // it tick k's block, which the step handed over or never took.
+            let w = unsafe { output.writing() };
+            // On the ring of the tick's own report, ahead of it.
+            if lane::write(output, w, k, range.clone(), &verdict, singleton).is_err() {
+                commits.report(Report::WriteFailed { output: i, tick: k });
+            }
+            if w.foreign_found() {
+                output.foreign.store(k, Ordering::Relaxed);
+            }
+            output.token.release(k, Holder::Clock);
+        }
+        if let Some(p) = front.take_if(|p| p.tick == k) {
+            commits.report(Report::Tick {
+                tick: k,
+                fate: lane::fate(&verdict, singleton),
+                digest: p.digest,
+            });
+        }
     }
 }
 
@@ -254,6 +357,12 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             });
             if !self.await_params()? {
                 return Ok(());
+            }
+        } else if withheld.is_none() && self.lane.audio {
+            // Ring k is free once every output's ring passed tick k - len.
+            let free = |o: &Output<'_, '_>| tick < o.token.turn().saturating_add(o.ring());
+            if !self.lane.outputs.iter().all(free) {
+                withheld = Some(Reason::Late);
             }
         } else if withheld.is_none() {
             self.held = self.claim();
@@ -382,35 +491,52 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
 
     /// Sleeps until the tick's commit is decided, writes it and releases
     /// its outputs, and returns what became of it. A tick the step does not
-    /// hold, late or never run, is the clock thread's to withhold.
-    pub fn commit(mut self) -> Fate {
+    /// hold, late or never run, is the clock thread's to withhold. A tick
+    /// rendered into an audio lane's hold rings is handed to the clock
+    /// thread at once, `None`: its fate is reported once it is written.
+    pub fn commit(mut self) -> Option<Fate> {
         self.finish()
     }
 
-    fn finish(&mut self) -> Fate {
+    fn finish(&mut self) -> Option<Fate> {
         self.finished = true;
         let lane = &mut *self.lane;
-        let (fate, digest) = match self.pending.take() {
+        let mut pending = self.pending.take();
+        let mut handed = false;
+        // Rendered into the hold rings: the clock thread commits it.
+        if let Some(p) = pending.filter(|p| lane.audio && p.withheld.is_none()) {
+            match lane.handed.push(p) {
+                Ok(()) => (pending, handed) = (None, true),
+                Err(p) => {
+                    pending = Some(Pending {
+                        withheld: Some(Reason::Late),
+                        ..p
+                    })
+                }
+            }
+        }
+        let settled = match pending {
+            None if handed => None,
             Some(p) if self.held => {
                 let verdict = loop {
                     let now = self.clock.now();
                     if let Some(verdict) = lane.verdict(&p, now) {
                         break verdict;
                     }
-                    self.clock.sleep_until(lane.wake(&p, now));
+                    self.clock.sleep_until(lane::wake(&p, now));
                 };
                 // SAFETY: the step holds every output's token for the tick.
                 let fate = lane.apply(&p, &verdict, |o| unsafe { o.writing() });
                 for output in lane.outputs.iter() {
                     output.token.release(p.tick, Holder::Step);
                 }
-                (fate, p.digest)
+                Some((fate, p.digest))
             }
-            Some(p) => (
+            Some(p) => Some((
                 withheld(&lane.schedule, p.withheld.unwrap_or(Reason::Late)),
                 p.digest,
-            ),
-            None => (withheld(&lane.schedule, Reason::Late), 0),
+            )),
+            None => Some((withheld(&lane.schedule, Reason::Late), 0)),
         };
         let outputs = Arc::clone(&lane.outputs);
         for (output, o) in outputs.iter().enumerate() {
@@ -423,12 +549,13 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 lane.found_foreign(output, tick);
             }
         }
+        let (fate, digest) = settled?;
         lane.report(Report::Tick {
             tick: self.tick,
             fate,
             digest,
         });
-        fate
+        Some(fate)
     }
 }
 

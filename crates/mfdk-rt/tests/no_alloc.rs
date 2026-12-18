@@ -1,8 +1,9 @@
 //! The RT halves of the rings, the params feed with its input changes, the
-//! hand-off slot, the donor's copy and the writer token make no allocation
-//! and no free. Under
-//! RealtimeSanitizer (`--cfg mfdk_rtsan`) the same code also makes no
-//! blocking call, and an allocation aborts.
+//! hand-off slot, the donor's copy, the writer token, and the hard-rt
+//! host's loop on libmxl make no allocation and no free. Under
+//! RealtimeSanitizer (`--cfg mfdk_rtsan`) the same code, and the pull
+//! host's clock thread on libmxl, also make no blocking call, and an
+//! allocation aborts.
 
 // Tests run off RT; clippy.toml is for the library.
 #![allow(
@@ -12,6 +13,9 @@
 )]
 
 use std::hint::black_box;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{env, fs, process};
 
 use mfdk_describe::signal::restore;
 use mfdk_describe::tick::InputState;
@@ -22,6 +26,22 @@ use mfdk_rt::handoff::{Answer, slot};
 use mfdk_rt::params::{Change, Flow, Slot, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
+use mfdk_rt::{hard, pull};
+
+use mfdk_describe::describe::{Audio, Fill, In, Out, Video};
+use mfdk_describe::tick::{Outcome, Read};
+use mfdk_mxl::domain::Domain;
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
+use mfdk_mxl::member_flow_id;
+use mfdk_rt::clock::Clock;
+use mfdk_rt::lane::{Fate, Fence, Held, InputSpec, Lane, OutputSpec, Report, Reports, Stop};
+use mfdk_rt::schedule::{Profile, Schedule, Timing};
+use mfdk_time::{Mxl, Rate};
+use mxl_sys::Libmxl;
+
+use common::{Leave, Lockstep};
+
+mod common;
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -182,4 +202,353 @@ fn an_allocation_is_caught() {
         let ((), n) = rt(|| drop(black_box(vec![1u8; 64])));
         assert_eq!(n, 2);
     }
+}
+
+const MS: u64 = 1_000_000;
+
+/// libmxl from the domain runtime MFDK_DOMAIN_RUNTIME names.
+fn libmxl() -> Libmxl {
+    let runtime = PathBuf::from(env::var_os("MFDK_DOMAIN_RUNTIME").expect("a runtime prefix"));
+    // SAFETY: the path names libmxl, whose initialisers need nothing from
+    // the caller.
+    unsafe { Libmxl::new(runtime.join("lib/libmxl.so.1")) }.expect("libmxl loads")
+}
+
+/// A fresh domain directory on tmpfs, removed when the test ends.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let dir = PathBuf::from(format!("/dev/shm/mfdk-rt-gate-{}-{name}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn timing() -> Timing {
+    Timing {
+        margin: 10 * MS,
+        hold: 10 * MS,
+        window: 8 * MS,
+        compute: 2 * MS,
+        jitter: 0,
+    }
+}
+
+fn committed(reports: &mut Reports) -> usize {
+    let mut n = 0;
+    while let Some(report) = reports.pop() {
+        n += usize::from(matches!(
+            report,
+            Report::Tick {
+                fate: Fate::Committed,
+                ..
+            }
+        ));
+    }
+    n
+}
+
+fn def(id: String, essence: Essence, rate: Rate) -> FlowDef {
+    FlowDef {
+        id,
+        label: "test".into(),
+        group_hint: "test:out".into(),
+        lateness: Some((48 * MS, 30 * MS)),
+        rate,
+        essence,
+    }
+}
+
+/// A 64 x 4 v210 picture.
+fn video() -> Essence {
+    Essence::Video {
+        media_type: "video/v210".into(),
+        width: 64,
+        height: 4,
+        scan: Scan::Progressive,
+        colorspace: "BT709".into(),
+        transfer: "SDR".into(),
+    }
+}
+
+// The hard-rt host's loop on libmxl, on a virtual clock: each tick waits
+// for its instant, reads an input whose flow was written ahead, live but
+// on the last tick, and one whose flow is absent, so its repeat fill, and
+// writes and commits an output grain. The loop neither allocates nor,
+// under RealtimeSanitizer, blocks but in the libmxl calls allowed by call
+// site.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
+    const LIVE: In<Video> = In::new("live");
+    const IN: In<Video> = In::new("in");
+    const OUT: Out<Video> = Out::new("out");
+    const LIVE_FLOW: &str = "5c3d2e1f-0a9b-4c8d-9e7f-6a5b4c3d2e1f";
+    let libmxl = libmxl();
+    let dir = TempDir::new("hard");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(50, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 1, 1, false, Profile::Singleton, timing()).unwrap();
+    let now = math.now();
+    let first = schedule.first_tick(now, 20 * MS).unwrap();
+    let (mut feeder, taker) = feed::<u8>();
+    let start = schedule.times(first).unwrap().start;
+    let slot = Slot {
+        from: first,
+        params: Box::new(1),
+    };
+    assert!(feeder.push(slot, start, now).is_ok());
+    feeder.cover(u64::MAX);
+    // Nine ticks' grains, as many as libmxl keeps readable at the default
+    // history of 200 ms: those ticks' reads find their grain at once, and
+    // the tenth tick's finds none yet.
+    let mut source = domain
+        .grain_writer(&def(LIVE_FLOW.into(), video(), rate))
+        .unwrap();
+    for k in first..first + 9 {
+        let mut grain = source.open(k).unwrap();
+        grain.payload().fill(0x3f);
+        grain.commit().unwrap();
+    }
+    let input = |name: &str, flow: &str| InputSpec {
+        name: name.into(),
+        flow: flow.into(),
+        format: Format::Video,
+        events: false,
+        rate,
+        offset: 0,
+        floor: None,
+        fill: Fill::Repeat,
+        constant: vec![],
+        channels: 0,
+        frame: None,
+    };
+    let output = OutputSpec {
+        name: "out".into(),
+        def: def(
+            member_flow_id("6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b", 0),
+            video(),
+            rate,
+        ),
+        fill: Fill::Repeat,
+        constant: vec![],
+        events: None,
+    };
+    let inputs = vec![
+        input("live", LIVE_FLOW),
+        input("in", "0b9e8d7c-6f5a-4b3c-9d2e-1f0a9b8c7d6e"),
+    ];
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        inputs,
+        vec![output],
+        None,
+    )
+    .unwrap();
+    lane.prefault();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(now, 1);
+    let (mut ticks, mut live) = (0, 0);
+    let (stopped, n) = rt(|| {
+        hard::run(
+            &mut lane,
+            |t, _| {
+                let (ins, mut outs) = t.split();
+                live += usize::from(matches!(ins.get(LIVE), Read::Ready(g) if g[0] == 0x3f));
+                let filled = matches!(ins.get(IN), Read::Filled(_));
+                outs.get_mut(OUT).fill(u8::from(filled));
+                ticks += 1;
+                stop.store(ticks == 10, Ordering::Release);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        )
+    });
+    assert_eq!(n, 0);
+    assert_eq!(stopped, Stop::Stopped);
+    assert_eq!(live, 9);
+    assert!(committed(&mut reports) >= 8);
+}
+
+// The pull host's clock thread of a video lane on libmxl withholds each
+// tick the function's thread is away for, once its last instant passed,
+// and writes the repeat fill: the last good grain, read back from the
+// output's own flow. It is a nonblocking function for RealtimeSanitizer,
+// which aborts on a blocking call in it but in the libmxl calls allowed by
+// call site.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_pull_guard_on_libmxl_does_not_block() {
+    const OUT: Out<Video> = Out::new("out");
+    let libmxl = libmxl();
+    let dir = TempDir::new("guard");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(50, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 1, 1, false, Profile::Singleton, timing()).unwrap();
+    let now = math.now();
+    let first = schedule.first_tick(now, 20 * MS).unwrap();
+    let (mut feeder, taker) = feed::<u8>();
+    let start = schedule.times(first).unwrap().start;
+    let slot = Slot {
+        from: first,
+        params: Box::new(1),
+    };
+    assert!(feeder.push(slot, start, now).is_ok());
+    feeder.cover(u64::MAX);
+    let id = member_flow_id("6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b", 0);
+    let output = OutputSpec {
+        name: "out".into(),
+        def: def(id.clone(), video(), rate),
+        fill: Fill::Repeat,
+        constant: vec![],
+        events: None,
+    };
+    let (mut lane, _reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output],
+        None,
+    )
+    .unwrap();
+    lane.prefault();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(now, 2);
+    let ended = pull::run(
+        &mut lane,
+        &clock,
+        &stop,
+        || {},
+        |puller| {
+            let _leave = Leave(&clock);
+            let mut tick = puller.next_tick()?;
+            let k = tick.index();
+            tick.run(|t, _| {
+                let (_, mut outs) = t.split();
+                outs.get_mut(OUT).fill(0x3f);
+                Outcome::Write
+            })?;
+            let fate = tick.commit();
+            // Away past the next tick's last instant, 42 ms after this
+            // one's due time.
+            clock.sleep_until(clock.now() + 60 * MS);
+            Ok::<_, Stop>((k, fate))
+        },
+    );
+    let (good, fate) = ended.unwrap();
+    assert_eq!(fate, Some(Fate::Committed));
+    let reader = domain.reader(&id, Format::Video, rate).unwrap();
+    for k in [good, good + 1] {
+        let grain = reader.grain(k).unwrap();
+        assert!(grain.payload.iter().all(|&x| x == 0x3f), "tick {k}");
+    }
+}
+
+/// Passes a replica's tick a millisecond past its earliest commit.
+struct After;
+
+impl Fence for After {
+    fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
+        (now >= held.times.earliest + MS).then_some(true)
+    }
+}
+
+// The pull host's clock thread on libmxl commits an audio replica's ticks
+// the function's thread hands over, once the fence passes each, on a
+// virtual clock. It is a nonblocking function for RealtimeSanitizer, the
+// fence's decision among it, which aborts on a blocking call in it but in
+// the libmxl calls allowed by call site.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_pull_clock_thread_on_libmxl_does_not_block() {
+    const OUT: Out<Audio> = Out::new("out");
+    let libmxl = libmxl();
+    let dir = TempDir::new("pull");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 480, 1, true, Profile::Replicated, timing()).unwrap();
+    let now = math.now();
+    let first = schedule.first_tick(now, 20 * MS).unwrap();
+    let (mut feeder, taker) = feed::<u8>();
+    let start = schedule.times(first).unwrap().start;
+    let slot = Slot {
+        from: first,
+        params: Box::new(1),
+    };
+    assert!(feeder.push(slot, start, now).is_ok());
+    feeder.cover(u64::MAX);
+    let output = OutputSpec {
+        name: "out".into(),
+        def: def(
+            member_flow_id("6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b", 0),
+            Essence::Audio { channels: 2 },
+            rate,
+        ),
+        fill: Fill::None,
+        constant: vec![],
+        events: None,
+    };
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output],
+        Some(Box::new(After)),
+    )
+    .unwrap();
+    lane.prefault();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(now, 2);
+    let ended = pull::run(
+        &mut lane,
+        &clock,
+        &stop,
+        || {},
+        |puller| {
+            let _leave = Leave(&clock);
+            // A replica's step computes under the denormal mode.
+            assert!(mfdk_rt::fpenv::set());
+            for _ in 0..10 {
+                let mut tick = puller.next_tick()?;
+                tick.run(|t, _| {
+                    let (_, mut outs) = t.split();
+                    let block = outs.samples(OUT);
+                    for channel in 0..block.channels() {
+                        for part in block.channel(channel) {
+                            part.fill(0x3f);
+                        }
+                    }
+                    Outcome::Write
+                })?;
+                tick.commit();
+            }
+            // The clock thread commits the last tick handed over.
+            clock.sleep_until(clock.now() + 30 * MS);
+            Ok::<_, Stop>(())
+        },
+    );
+    assert_eq!(ended, Ok(()));
+    assert_eq!(committed(&mut reports), 10);
 }

@@ -277,9 +277,6 @@ pub enum Error {
     Frame { port: String },
     /// A replicated profile without a fence, which could commit nothing.
     NoFence,
-    /// An audio output on the pull host, whose commit there would wait for
-    /// the tick's fence; the hard-rt host runs it.
-    PullAudio { port: String },
 }
 
 #[derive(Clone, Copy)]
@@ -810,6 +807,8 @@ pub(crate) fn open<'d, 'l>(
 pub(crate) struct Block {
     bytes: Vec<u8>,
     channels: usize,
+    /// The tick `process` last opened the block for, or `u64::MAX`.
+    tick: u64,
 }
 
 impl Samples for Block {
@@ -836,7 +835,7 @@ impl SamplesMut for Block {
 
 enum Writer<'d, 'l> {
     Grains(Box<GrainWriter<'d, 'l>>),
-    Samples(Box<SampleWriter<'d, 'l>>, Vec<Block>),
+    Samples(Box<SampleWriter<'d, 'l>>),
 }
 
 /// An event output's capacity and longest event, in bytes.
@@ -867,10 +866,11 @@ pub(crate) struct Writing<'d, 'l> {
     /// The grain a singleton's black or constant fill writes; empty for
     /// any other fill.
     template: Vec<u8>,
-    scratch_block: Block,
     last_valid: Option<u64>,
-    /// The tick whose slot `process` opened.
-    opened: Option<u64>,
+    /// Per staging slot, tick k's at `k % len`, the tick `process` last
+    /// opened the grain for, or `u64::MAX`: the grain twin of
+    /// [`Block::tick`]. One slot at depth 1.
+    opened: Box<[u64]>,
 }
 
 /// An output of a running lane.
@@ -878,22 +878,25 @@ pub(crate) struct Output<'d, 'l> {
     pub(crate) name: String,
     pub(crate) fill: Fill,
     pub(crate) events: Events,
-    pub(crate) audio: bool,
     pub(crate) token: Token,
-    /// The last tick the pull host's clock thread failed to write, or
-    /// `u64::MAX`; the step reports it.
+    /// The last tick the pull host's clock thread failed to withhold in a
+    /// lane with a video or data output, or `u64::MAX`; the step reports
+    /// it.
     pub(crate) failed: AtomicU64,
     /// The tick at which the pull host's clock thread found another
     /// writer, or `u64::MAX`; the step reports it.
     pub(crate) foreign: AtomicU64,
     /// The member flow id.
     flow: String,
+    /// An audio output's hold ring: tick k's block is `k % len`.
+    blocks: Box<[UnsafeCell<Block>]>,
     cell: UnsafeCell<Writing<'d, 'l>>,
 }
 
 // SAFETY: `cell` is used by one thread at a time: the hard-rt host's only
 // thread, or in the pull host the holder of `token`, whose claim acquires
-// and whose release releases the writer state.
+// and whose release releases the writer state. A block is used by one
+// thread at a time, as `Output::block` states.
 unsafe impl Sync for Output<'_, '_> {}
 // SAFETY: as for Sync; the libmxl writer and readers are Send.
 unsafe impl Send for Output<'_, '_> {}
@@ -909,6 +912,28 @@ impl<'d, 'l> Output<'d, 'l> {
     pub(crate) unsafe fn writing(&self) -> &mut Writing<'d, 'l> {
         // SAFETY: the caller's contract.
         unsafe { &mut *self.cell.get() }
+    }
+
+    /// Tick `k`'s block of an audio output's hold ring; `None` for another
+    /// output.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the one thread using the block: the thread computing
+    /// tick k until the tick is committed or handed over, then the thread
+    /// that commits it, holding the token. The pull host's step takes a
+    /// block for tick k only once every output's token passed tick k - len,
+    /// so the clock thread no longer reads it.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn block(&self, k: u64) -> Option<&mut Block> {
+        let n = self.blocks.len() as u64;
+        // SAFETY: the caller's contract.
+        (n > 0).then(|| unsafe { &mut *self.blocks[(k % n) as usize].get() })
+    }
+
+    /// The ticks the hold ring holds: 0 for a video or data output.
+    pub(crate) fn ring(&self) -> u64 {
+        self.blocks.len() as u64
     }
 }
 
@@ -940,7 +965,8 @@ impl Writing<'_, '_> {
     /// The grain `process` writes for tick `k`: staged or in place, or
     /// scratch when the flow cannot take it.
     fn grain(&mut self, k: u64, staged: bool) -> &mut [u8] {
-        self.opened = Some(k);
+        let n = self.opened.len() as u64;
+        self.opened[(k % n) as usize] = k;
         let Writer::Grains(w) = &mut self.writer else {
             return &mut [];
         };
@@ -962,44 +988,33 @@ impl Writing<'_, '_> {
         }
     }
 
-    /// The hold-ring block `process` writes for tick `k`.
-    fn block(&mut self, k: u64) -> &mut Block {
-        self.opened = Some(k);
-        let block = match &mut self.writer {
-            Writer::Samples(_, blocks) if !self.foreign => {
-                let n = blocks.len() as u64;
-                &mut blocks[(k % n) as usize]
-            }
-            _ => &mut self.scratch_block,
-        };
-        block.bytes.fill(0);
-        block
-    }
-
-    /// Commits tick `k` as `process` left it: valid content, or INVALID by
-    /// the function's rule. An output `process` did not open is withheld.
+    /// Commits tick `k` as `process` left it, an audio output's from its
+    /// `block`: valid content, or INVALID by the function's rule. An output
+    /// `process` did not open is withheld.
     pub(crate) fn commit(
         &mut self,
         k: u64,
         range: Range<u64>,
         valid: bool,
+        block: Option<&Block>,
     ) -> Result<(), WriteError> {
         self.check_foreign();
         if self.foreign {
             return Ok(());
         }
         self.arm(k, &range);
-        let opened = self.opened == Some(k);
+        let n = self.opened.len() as u64;
+        let opened = self.opened[(k % n) as usize] == k;
         let result = match &mut self.writer {
             Writer::Grains(w) if w.held() == Some(k) => w.finish(valid && opened),
             Writer::Grains(w) if opened && valid && w.staged() => w.commit_staged(k),
             Writer::Grains(w) => w.write_invalid(k),
-            Writer::Samples(w, blocks) if opened && valid => {
-                let n = blocks.len() as u64;
-                w.write(range.clone(), &blocks[(k % n) as usize])
-            }
-            Writer::Samples(w, _) => w.write_zeros(range.clone()),
+            Writer::Samples(w) => match block.filter(|b| valid && b.tick == k) {
+                Some(block) => w.write(range.clone(), block),
+                None => w.write_zeros(range.clone()),
+            },
         };
+        let opened = opened || block.is_some_and(|b| b.tick == k);
         self.committed(k, result, valid && opened)
     }
 
@@ -1057,7 +1072,7 @@ impl Writing<'_, '_> {
                 })
             }
             (Writer::Grains(w), _) => invalid(w, k),
-            (Writer::Samples(w, _), _) => w.write_zeros(range.clone()),
+            (Writer::Samples(w), _) => w.write_zeros(range.clone()),
         };
         self.committed(k, result, valid)
     }
@@ -1170,32 +1185,41 @@ impl<'d, 'l> TickOutputs<'_, 'd, 'l> {
         self.outputs.iter().position(|o| o.name == port)
     }
 
-    /// Output `i`'s writer state.
-    fn writing(&mut self, i: usize) -> &mut Writing<'d, 'l> {
-        // SAFETY: the hard-rt host's one thread, or the pull host's step,
-        // which holds every output's token for a tick it does not compute
-        // into scratch.
-        unsafe { self.outputs[i].writing() }
-    }
-
     /// Output `port`'s grain for the tick, with an envelope started in it
     /// for an event output.
     fn slot(&mut self, port: &str) -> Option<(&mut [u8], Events)> {
         let i = self.find(port)?;
-        let events = self.outputs[i].events;
-        let (tick, place) = (self.tick, self.place);
-        let bytes = if place == Place::Scratch {
-            let grain = &mut self.scratch[i].grain[..];
-            grain.fill(0);
-            grain
-        } else {
-            self.writing(i).grain(tick, place == Place::Staged)
-        };
-        if let Some((capacity, max)) = events {
-            EnvelopeWriter::start(bytes, capacity, max);
-        }
-        Some((bytes, events))
+        let output = &self.outputs[i];
+        Some((
+            lend(output, &mut self.scratch[i], self.tick, self.place),
+            output.events,
+        ))
     }
+}
+
+/// Output `output`'s grain for tick `tick` at `place`, with an envelope
+/// started in it for an event output.
+fn lend<'s>(
+    output: &'s Output<'_, '_>,
+    scratch: &'s mut Scratch,
+    tick: u64,
+    place: Place,
+) -> &'s mut [u8] {
+    let bytes = if place == Place::Scratch {
+        let grain = &mut scratch.grain[..];
+        grain.fill(0);
+        grain
+    } else {
+        // SAFETY: the hard-rt host's one thread, or the pull host's step,
+        // which holds every output's token for a tick it does not compute
+        // into scratch; `&mut` on the tick's outputs lends each output's
+        // writer state once at a time.
+        unsafe { output.writing() }.grain(tick, place == Place::Staged)
+    };
+    if let Some((capacity, max)) = output.events {
+        EnvelopeWriter::start(bytes, capacity, max);
+    }
+    bytes
 }
 
 impl Outputs for TickOutputs<'_, '_, '_> {
@@ -1209,19 +1233,31 @@ impl Outputs for TickOutputs<'_, '_, '_> {
     fn samples(&mut self, port: &str) -> &mut dyn SamplesMut {
         let i = self.find(port).expect("an audio output of the domain");
         let tick = self.tick;
-        if self.place == Place::Scratch {
-            let block = &mut self.scratch[i].block;
-            block.bytes.fill(0);
-            block
-        } else {
-            self.writing(i).block(tick)
-        }
+        let block = match self.place {
+            Place::Scratch => &mut self.scratch[i].block,
+            // SAFETY: the computing thread holds tick `tick`'s block: the
+            // hard-rt host's one thread, or the pull host's step, which
+            // took the tick into the ring only once the ring passed it.
+            _ => unsafe { self.outputs[i].block(tick) }.expect("an audio output"),
+        };
+        block.tick = tick;
+        block.bytes.fill(0);
+        block
     }
 
     fn events(&mut self, port: &str) -> EnvelopeWriter<'_> {
         let (bytes, events) = self.slot(port).expect("an event output of the domain");
         let (capacity, max) = events.unwrap_or((0, 0));
         EnvelopeWriter::start(bytes, capacity, max)
+    }
+
+    fn grains<'s>(&'s mut self, ports: &[&str], out: &mut [&'s mut [u8]]) {
+        let (tick, place) = (self.tick, self.place);
+        for (output, scratch) in self.outputs.iter().zip(self.scratch.iter_mut()) {
+            if let Some(p) = ports.iter().position(|&port| port == output.name) {
+                out[p] = lend(output, scratch, tick, place);
+            }
+        }
     }
 }
 
@@ -1298,6 +1334,13 @@ pub struct Lane<'d, 'l, P, M> {
     /// The most ticks pending: the depth while an output holds grains,
     /// the hold ring's blocks when every output is audio.
     gate: usize,
+    /// Every output is audio: the pull host's clock thread commits them.
+    pub(crate) audio: bool,
+    /// The pull host's step hands an audio lane's ticks to the clock
+    /// thread on this ring.
+    pub(crate) handed: Producer<Pending>,
+    /// The clock thread's end of the hand-over, while no host runs.
+    pub(crate) commits: Option<Commits>,
     /// The next tick, queued withheld because its params did not cover it
     /// at its due time, and computed once they do.
     pub(crate) unprepared: Option<u64>,
@@ -1314,9 +1357,27 @@ pub struct Lane<'d, 'l, P, M> {
     unlocked: Arc<AtomicU64>,
 }
 
+/// The pull host's clock thread's end of an audio lane's commits: the
+/// ticks the step handed over, and the reports of what became of them.
+pub(crate) struct Commits {
+    pub(crate) handed: Consumer<Pending>,
+    reports: Producer<Report>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Commits {
+    pub(crate) fn report(&mut self, report: Report) {
+        if self.reports.push(report).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The control side's end of a lane's reports.
 pub struct Reports {
     ring: Consumer<Report>,
+    /// What the pull host's clock thread reports of the ticks it commits.
+    clock: Consumer<Report>,
     refused: Consumer<(usize, Absent)>,
     dropped: Arc<AtomicU64>,
     leaked: Arc<AtomicU64>,
@@ -1324,8 +1385,9 @@ pub struct Reports {
 }
 
 impl Reports {
+    /// The next report: the lane's, then the pull host's clock thread's.
     pub fn pop(&mut self) -> Option<Report> {
-        self.ring.pop()
+        self.ring.pop().or_else(|| self.clock.pop())
     }
 
     /// An input whose flow the opener could not open, and why: once per
@@ -1450,9 +1512,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             .into_iter()
             .map(|spec| Input::new(spec, Vec::new()))
             .collect::<Vec<_>>();
-        let audio = outputs
-            .iter()
-            .all(|o| matches!(o.def.essence, Essence::Audio { .. }));
+        let audio = !outputs.is_empty()
+            && outputs
+                .iter()
+                .all(|o| matches!(o.def.essence, Essence::Audio { .. }));
         let mut lane_outputs = Vec::with_capacity(outputs.len());
         let mut scratch = Vec::with_capacity(outputs.len());
         for spec in outputs {
@@ -1461,6 +1524,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             scratch.push(slots);
         }
         let (reports, ring_rx) = ring(REPORTS);
+        let (clock_reports, clock_rx) = ring(REPORTS);
+        let (handed, handed_rx) = ring(capacity);
         let dropped = Arc::new(AtomicU64::new(0));
         let leaked = Arc::new(AtomicU64::new(0));
         let n = lanes_inputs.len().max(1);
@@ -1495,6 +1560,13 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             next: first,
             pending: VecDeque::with_capacity(capacity),
             gate: if audio { capacity } else { usize::from(depth) },
+            audio,
+            handed,
+            commits: Some(Commits {
+                handed: handed_rx,
+                reports: clock_reports,
+                dropped: dropped.clone(),
+            }),
             unprepared: None,
             fence,
             foreign: None,
@@ -1511,6 +1583,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             lane,
             Reports {
                 ring: ring_rx,
+                clock: clock_rx,
                 refused: refused_rx,
                 dropped,
                 leaked,
@@ -1572,10 +1645,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
 
     /// Writes every page of the lane's own slots and fills once, off RT,
     /// before the memory lock, so their first use on the tick thread takes
-    /// no page fault: each input's held slot and silence, each output's
-    /// scratch slots and fill grain, and the slots of the ticks the runtime
-    /// withholds. The flows' mappings are libmxl's: [`open`] maps an input's
-    /// readable history.
+    /// no page fault: each input's constant, each output's scratch slots,
+    /// fill grain and audio hold ring, and the slots of the ticks the
+    /// runtime withholds. [`open`] writes the held slot and silence of an
+    /// input it opens, and maps its readable history.
     pub fn prefault(&mut self) {
         use crate::setup::prefault;
         for input in &mut self.inputs {
@@ -1589,7 +1662,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             let w = unsafe { output.writing() };
             prefault(&mut w.scratch);
             prefault(&mut w.template);
-            prefault(&mut w.scratch_block.bytes);
+            for block in &output.blocks {
+                // SAFETY: as above.
+                prefault(&mut unsafe { &mut *block.get() }.bytes);
+            }
         }
         for slots in &mut self.scratch {
             prefault(&mut slots.grain);
@@ -1794,13 +1870,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let outputs = Arc::clone(&self.outputs);
         for (i, output) in outputs.iter().enumerate() {
             let w = writing(output);
-            let result = match verdict {
-                Verdict::Commit(fate) => w.commit(p.tick, range.clone(), *fate != Fate::Invalid),
-                Verdict::Withhold(_) => {
-                    let fill = singleton.then_some((output.fill, output.events));
-                    w.withhold(p.tick, range.clone(), fill)
-                }
-            };
+            let result = write(output, w, p.tick, range.clone(), verdict, singleton);
             if result.is_err() {
                 self.report(Report::WriteFailed {
                     output: i,
@@ -1811,27 +1881,54 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 self.found_foreign(i, p.tick);
             }
         }
-        match verdict {
-            Verdict::Commit(fate) => *fate,
-            Verdict::Withhold(reason) if singleton => Fate::Filled(*reason),
-            Verdict::Withhold(reason) => Fate::Withheld(*reason),
-        }
+        fate(verdict, singleton)
     }
 
     /// The next instant a pending tick needs this thread, if any.
     pub(crate) fn pending_wake(&self, now: u64) -> Option<u64> {
-        self.pending.front().map(|p| self.wake(p, now))
+        self.pending.front().map(|p| wake(p, now))
     }
+}
 
-    /// The next instant pending tick `p` needs its thread.
-    pub(crate) fn wake(&self, p: &Pending, now: u64) -> u64 {
-        if p.withheld.is_some() {
-            p.times.withhold
-        } else if now < p.times.earliest {
-            p.times.earliest
-        } else {
-            now.saturating_add(POLL_NS).min(p.times.withhold)
+/// The next instant pending tick `p` needs its thread.
+pub(crate) fn wake(p: &Pending, now: u64) -> u64 {
+    if p.withheld.is_some() {
+        p.times.withhold
+    } else if now < p.times.earliest {
+        p.times.earliest
+    } else {
+        now.saturating_add(POLL_NS).min(p.times.withhold)
+    }
+}
+
+/// Writes tick `k` over `range` on `output`, whose writer state is `w`,
+/// as `verdict` says: committed, or withheld with a singleton's fill.
+pub(crate) fn write(
+    output: &Output<'_, '_>,
+    w: &mut Writing<'_, '_>,
+    k: u64,
+    range: Range<u64>,
+    verdict: &Verdict,
+    singleton: bool,
+) -> Result<(), WriteError> {
+    match verdict {
+        Verdict::Commit(fate) => {
+            // SAFETY: the committing thread holds tick k's block.
+            let block = unsafe { output.block(k) };
+            w.commit(k, range, *fate != Fate::Invalid, block.map(|b| &*b))
         }
+        Verdict::Withhold(_) => {
+            w.withhold(k, range, singleton.then_some((output.fill, output.events)))
+        }
+    }
+}
+
+/// What a tick written as `verdict` says became.
+pub(crate) fn fate(verdict: &Verdict, singleton: bool) -> Fate {
+    match verdict {
+        Verdict::Commit(fate) => *fate,
+        Verdict::Withhold(reason) if singleton => Fate::Filled(*reason),
+        Verdict::Withhold(reason) => Fate::Withheld(*reason),
     }
 }
 
@@ -1941,12 +2038,12 @@ fn output<'d, 'l>(
                 .saturating_mul(SAMPLE_BYTES)
         ],
         channels,
+        tick: u64::MAX,
     };
-    let writer = match spec.def.essence {
+    let (writer, channels) = match spec.def.essence {
         Essence::Audio { channels } => {
             let w = domain.sample_writer(&spec.def).map_err(Error::Output)?;
-            let blocks = (0..capacity).map(|_| block(channels as usize)).collect();
-            Writer::Samples(Box::new(w), blocks)
+            (Writer::Samples(Box::new(w)), channels as usize)
         }
         _ => {
             let mut w = domain.grain_writer(&spec.def).map_err(Error::Output)?;
@@ -1954,9 +2051,13 @@ fn output<'d, 'l>(
                 // One tick in flight: at most `depth` ticks are pending.
                 w.stage_depth(usize::from(depth));
             }
-            Writer::Grains(Box::new(w))
+            (Writer::Grains(Box::new(w)), 0)
         }
     };
+    let blocks = (0..capacity)
+        .filter(|_| format == Format::Audio)
+        .map(|_| UnsafeCell::new(block(channels)))
+        .collect();
     let own = domain
         .reader(&spec.def.id, format, spec.def.rate)
         .map_err(|_| {
@@ -1965,9 +2066,9 @@ fn output<'d, 'l>(
                 status: mxl_sys::MXL_ERR_FLOW_NOT_FOUND,
             })
         })?;
-    let (grain, channels) = match &writer {
-        Writer::Grains(w) => (w.size() as usize, 0),
-        Writer::Samples(_, blocks) => (0, blocks[0].channels),
+    let grain = match &writer {
+        Writer::Grains(w) => w.size() as usize,
+        Writer::Samples(_) => 0,
     };
     let template = match spec.fill {
         Fill::Black => black(&spec.def.to_json()),
@@ -1984,11 +2085,11 @@ fn output<'d, 'l>(
         name: spec.name,
         fill: spec.fill,
         events: spec.events,
-        audio: format == Format::Audio,
         token: Token::new(first),
         failed: AtomicU64::new(u64::MAX),
         foreign: AtomicU64::new(u64::MAX),
         flow: spec.def.id,
+        blocks,
         cell: UnsafeCell::new(Writing {
             writer,
             own,
@@ -1998,9 +2099,8 @@ fn output<'d, 'l>(
             reported: false,
             scratch: vec![0; grain],
             template,
-            scratch_block: block(channels),
             last_valid: None,
-            opened: None,
+            opened: vec![u64::MAX; usize::from(depth).max(1)].into(),
         }),
     };
     let scratch = Scratch {

@@ -6,6 +6,7 @@
 //! cannot prove is committed as a grain flagged INVALID, or for audio as a
 //! block of zeros, at its index: never left absent.
 
+use mfdk_time::rtsan;
 use std::ops::Range;
 use std::ptr;
 
@@ -177,9 +178,13 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
             info.validSlices = 0;
         }
         // SAFETY: the writer is live and holds grain info.index open.
-        check("mxlFlowWriterCommitGrain", unsafe {
-            self.domain.libmxl.mxlFlowWriterCommitGrain(self.raw, &info)
-        })?;
+        // The commit wakes the flow's waiting readers.
+        check(
+            "mxlFlowWriterCommitGrain",
+            rtsan::allow(|| unsafe {
+                self.domain.libmxl.mxlFlowWriterCommitGrain(self.raw, &info)
+            }),
+        )?;
         self.last = Some(info.index);
         Ok(())
     }
@@ -399,9 +404,11 @@ impl Samples<'_, '_, '_> {
     pub fn commit(self) -> Result<(), WriteError> {
         let w = self.writer;
         // SAFETY: the writer is live and holds the range open.
-        check("mxlFlowWriterCommitSamples", unsafe {
-            w.domain.libmxl.mxlFlowWriterCommitSamples(w.raw)
-        })?;
+        // The commit wakes the flow's waiting readers.
+        check(
+            "mxlFlowWriterCommitSamples",
+            rtsan::allow(|| unsafe { w.domain.libmxl.mxlFlowWriterCommitSamples(w.raw) }),
+        )?;
         w.last = Some(self.end);
         Ok(())
     }
