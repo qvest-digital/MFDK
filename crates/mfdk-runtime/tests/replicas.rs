@@ -502,6 +502,7 @@ fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
 
 /// The replica that leads the set, by its index in `replicas`.
 fn leader(replicas: &[Replica]) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let led = replicas.iter().position(|r| {
             let m = r.raft.metrics().borrow().clone();
@@ -510,6 +511,7 @@ fn leader(replicas: &[Replica]) -> usize {
         if let Some(k) = led {
             return k;
         }
+        assert!(Instant::now() < deadline, "no replica leads");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -517,7 +519,8 @@ fn leader(replicas: &[Replica]) -> usize {
 /// Decides ticks past `tick` on every fence until every engine committed
 /// one.
 fn committing(fences: &mut [(ContactFence, Decider)], tick: &mut u64) {
-    for _ in 0..1000 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         *tick += 1;
         if !decide(fences, *tick, [0; 3]).0.contains(&false) {
             return;
@@ -548,7 +551,10 @@ fn depart(
     let mut drain = r.depart(|_| None, set);
     let mut steps: Vec<Step> = Vec::new();
     // The Drain bounds the departure: it leaves by T_gate and T_drain.
+    // The deadline only ends a departure that never leaves.
+    let deadline = Instant::now() + Duration::from_secs(300);
     let a = loop {
+        assert!(Instant::now() < deadline, "never left: {steps:?}");
         let step = r.drain(&mut drain);
         if steps.last() != Some(&step) {
             steps.push(step);
@@ -568,7 +574,8 @@ fn depart(
     };
     // A tick that starts past A is withheld by the departed replica's
     // fence, while the others commit on.
-    for _ in 0..1000 {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
         *tick += 1;
         let past = tai_now() > a;
         let (decided, _) = decide(fences, *tick, [0; 3]);
@@ -629,7 +636,9 @@ fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
         let k = leader(&replicas);
         // An unknown departure hands over only while another engine
         // produces: once a baseline names the withdrawn engines.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !replicas[k].exchange.with(|c, now| c.peer_produces(now)) {
+            assert!(Instant::now() < deadline, "no other engine produces");
             tick += 1;
             decide(&mut fences, tick, [0; 3]);
         }
@@ -678,16 +687,15 @@ fn engines_scaled_in_are_removed_from_the_voters() {
             (voters, learners)
         };
         let alone = (BTreeSet::from([replicas[l].id]), BTreeSet::new());
-        let mut removed = false;
-        for _ in 0..3000 {
-            if members().0 == alone.0 {
-                removed = true;
-                break;
-            }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while members().0 != alone.0 {
+            assert!(
+                Instant::now() < deadline,
+                "the engines scaled in are still voters"
+            );
             tick += 1;
             decide(&mut fences, tick, [0; 3]);
         }
-        assert!(removed, "the engines scaled in are still voters");
         // Held for 50 ticks, and for 20 of the leader's turns at least:
         // a turn would add them back at once.
         let held = Instant::now();
