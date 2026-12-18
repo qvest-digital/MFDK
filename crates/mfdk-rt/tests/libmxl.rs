@@ -286,7 +286,7 @@ fn a_black_fill_is_the_black_picture_of_the_flow() {
         let mut seen = Vec::new();
         let stopped = hard::run(
             &mut lane,
-            |t, _| {
+            |_, t, _| {
                 let (ins, mut outs) = t.split();
                 let Read::Filled(view) = ins.get(IN) else {
                     panic!("the input is filled");
@@ -405,7 +405,7 @@ fn two_replicas_read_one_input_alike() {
         assert!(mfdk_rt::fpenv::set());
         let stopped = hard::run(
             &mut lane,
-            |t, _| {
+            |_, t, _| {
                 let tick = t.index() - first;
                 if tick > 8 {
                     return Outcome::Write;
@@ -582,7 +582,7 @@ fn replicas_refuse_one_flow_alike_and_read_it_absent() {
         assert!(mfdk_rt::fpenv::set());
         let stopped = hard::run(
             &mut lane,
-            |t, _| {
+            |_, t, _| {
                 let tick = t.index() - first;
                 let (ins, mut outs) = t.split();
                 let state = ins.input_state(IN);
@@ -737,7 +737,7 @@ fn replicas_on_the_old_reader_and_on_none_fail_alike() {
         assert!(mfdk_rt::fpenv::set());
         let stopped = hard::run(
             &mut lane,
-            |t, _| {
+            |_, t, _| {
                 let tick = t.index() - first;
                 let (ins, mut outs) = t.split();
                 let read = match ins.get(IN) {
@@ -1032,7 +1032,7 @@ fn an_opened_input_reads_its_history_without_faults() {
     let (mut faults, mut read) = (0, 0);
     thread::scope(|s| {
         s.spawn(|| opener::run(end, &stop));
-        let step = |t: &mut Tick<'_>, _: &u8| {
+        let mut step = |t: &mut Tick<'_>, _: &u8| {
             if t.index() >= last {
                 stop.store(true, Ordering::Release);
             }
@@ -1049,7 +1049,10 @@ fn an_opened_input_reads_its_history_without_faults() {
             outs.get_mut(OUT).fill(0);
             Outcome::Write
         };
-        assert_eq!(hard::run(&mut lane, step, &math, &stop), Stop::Stopped);
+        assert_eq!(
+            hard::run(&mut lane, |_, t, p| step(t, p), &math, &stop),
+            Stop::Stopped
+        );
     });
     assert!(read > 0, "no tick read the input's history");
     assert!(faults < read, "{faults} faults over {read} grains read");
@@ -1092,7 +1095,7 @@ fn every_tick_is_computed_and_one_without_params_is_filled() {
     let mut computed = Vec::with_capacity(64);
     let stopped = hard::run(
         &mut lane,
-        |t, p| {
+        |_, t, p| {
             computed.push(t.index());
             copy(t, p)
         },
@@ -1152,7 +1155,7 @@ fn a_singleton_fills_the_ticks_it_skipped_after_a_gap() {
     let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
     let stopped = hard::run(
         &mut lane,
-        |t, p| {
+        |_, t, p| {
             if t.index() == first + 5 {
                 clock.sleep_until(away, u64::MAX);
             }
@@ -1253,7 +1256,7 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
     assert!(mfdk_rt::fpenv::set());
     let stopped = hard::run(
         &mut lane,
-        |t, _| {
+        |_, t, _| {
             computed.push(t.index() / 48);
             let (_, mut outs) = t.split();
             let block = outs.samples(AUDIO);
@@ -1669,7 +1672,7 @@ fn two_outputs_lent_at_once_are_written_to_their_flows() {
     let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
     let stopped = hard::run(
         &mut lane,
-        |t, _| {
+        |_, t, _| {
             let (_, mut outs) = t.split();
             let [out, other] = outs.get_disjoint_mut([&OUT, &OTHER]);
             out.fill(0x11);
@@ -1739,7 +1742,7 @@ fn a_staged_grain_is_committed_after_later_ticks_ran() {
         assert!(mfdk_rt::fpenv::set());
         let stopped = hard::run(
             &mut lane,
-            |t, _| {
+            |_, t, _| {
                 let b = byte(t.index());
                 let (_, mut outs) = t.split();
                 outs.get_mut(OUT).fill(b);
@@ -1805,7 +1808,7 @@ fn a_replica_withholds_a_tick_computed_without_the_denormal_mode() {
                 assert!(mfdk_rt::fpenv::set());
                 let stopped = hard::run(
                     &mut lane,
-                    |t, p| {
+                    |_, t, p| {
                         // Unset by process at first + 4: that tick and the next,
                         // which starts without it, are computed without the mode.
                         if t.index() == first + 4 {
@@ -2216,7 +2219,10 @@ fn the_opener_opens_a_late_flow_once() {
                 stop.store(true, Ordering::Release);
             }
         });
-        assert_eq!(hard::run(&mut lane, copy, &clock, &stop), Stop::Stopped);
+        assert_eq!(
+            hard::run(&mut lane, |_, t, p| copy(t, p), &clock, &stop),
+            Stop::Stopped
+        );
     });
     assert_eq!(reopened.load(Ordering::Relaxed), 1);
     assert_eq!(reports.dropped(), 0);
@@ -2283,7 +2289,7 @@ fn an_absent_audio_input_opens_at_its_flows_rate() {
     let mut read = vec![];
     thread::scope(|s| {
         s.spawn(|| opener::run(end, &stop));
-        let step = |t: &mut Tick<'_>, _: &u8| {
+        let mut step = |t: &mut Tick<'_>, _: &u8| {
             if t.index() + 1 >= last {
                 stop.store(true, Ordering::Release);
             }
@@ -2295,7 +2301,10 @@ fn an_absent_audio_input_opens_at_its_flows_rate() {
             outs.get_mut(OUT).fill(0);
             Outcome::Write
         };
-        assert_eq!(hard::run(&mut lane, step, &math, &stop), Stop::Stopped);
+        assert_eq!(
+            hard::run(&mut lane, |_, t, p| step(t, p), &math, &stop),
+            Stop::Stopped
+        );
     });
     assert!(!read.is_empty(), "the input never read its flow");
     assert!(read.iter().all(|bytes| *bytes == 960 * 4), "{read:?}");
@@ -2369,7 +2378,10 @@ fn a_flow_at_a_rate_no_tick_can_hold_is_reported_once() {
             t.split().1.get_mut(OUT).fill(0);
             Outcome::Write
         };
-        assert_eq!(hard::run(&mut lane, step, &clock, &stop), Stop::Stopped);
+        assert_eq!(
+            hard::run(&mut lane, |_, t, p| step(t, p), &clock, &stop),
+            Stop::Stopped
+        );
     });
     assert!(
         ticks.into_inner() > 300,
@@ -2445,7 +2457,7 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
         let run = s.spawn(|| {
             hard::run(
                 &mut lane,
-                |t, p| {
+                |_, t, p| {
                     let outcome = copy(t, p);
                     let tick = t.index();
                     let (_, mut outs) = t.split();
@@ -2799,7 +2811,10 @@ fn a_held_member_flow_is_taken_over_and_its_earlier_commits_are_not_foreign() {
     let end = schedule.times(first + 10).unwrap().due;
     let stop = AtomicBool::new(false);
     let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
-    assert_eq!(hard::run(&mut lane, copy, &clock, &stop), Stop::Stopped);
+    assert_eq!(
+        hard::run(&mut lane, |_, t, p| copy(t, p), &clock, &stop),
+        Stop::Stopped
+    );
     drop(holder);
     let (mut committed, mut foreign) = (vec![], vec![]);
     while let Some(report) = reports.pop() {
@@ -2845,7 +2860,7 @@ fn a_foreign_commit_stops_a_hard_rt_lane_for_exit_73() {
         // At tick first + 5 the lane's head is first + 4, its own commit.
         let stopped = hard::run(
             &mut lane,
-            |t, p| {
+            |_, t, p| {
                 if t.index() == first + 5 {
                     Holder::new(&libmxl, &dir.0, &def).commit(first + 5 - behind);
                 }
@@ -3132,7 +3147,10 @@ fn a_replicas_scheduler_hands_over_the_clock_steps_it_detects() {
     let clock = Virtual::new(start, |now| {
         stop.store(now >= start + 100 * MS, Ordering::Release)
     });
-    assert_eq!(hard::run(&mut lane, write, &clock, &stop), Stop::Stopped);
+    assert_eq!(
+        hard::run(&mut lane, |_, t, p| write(t, p), &clock, &stop),
+        Stop::Stopped
+    );
     assert!(steps.take().is_some(), "the tick thread on a virtual clock");
 
     let (mut lane, steps, _) = watched(1, false);
@@ -3140,7 +3158,7 @@ fn a_replicas_scheduler_hands_over_the_clock_steps_it_detects() {
     let mut ticks = 0;
     let stopped = hard::run(
         &mut lane,
-        |t, p| {
+        |_, t, p| {
             ticks += 1;
             stop.store(ticks == 5, Ordering::Release);
             write(t, p)

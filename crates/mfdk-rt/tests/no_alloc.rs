@@ -381,7 +381,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     let (stopped, n) = rt(|| {
         hard::run(
             &mut lane,
-            |t, _| {
+            |_, t, _| {
                 let (ins, mut outs) = t.split();
                 live += usize::from(matches!(ins.get(LIVE), Read::Ready(g) if g[0] == 0x3f));
                 let filled = matches!(ins.get(IN), Read::Filled(_));

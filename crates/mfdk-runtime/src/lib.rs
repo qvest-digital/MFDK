@@ -107,12 +107,12 @@ where
 {
     main::<F>(args, "hard-rt", |lane, clock, stop, signal, _, catch| {
         let Some(mut catch) = catch else {
-            return Ok(hard::run(lane, |t, p| signal.process(t, p), clock, stop));
+            return Ok(hard::run(lane, |_, t, p| signal.process(t, p), clock, stop));
         };
         let mut armed = catch
             .arm()
             .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        let process = |t: &mut Tick<'_>, p: &F::Params| {
+        let process = |_: u64, t: &mut Tick<'_>, p: &F::Params| {
             let start = t.time();
             catch.call(&mut armed, start, || signal.process(t, p))
         };
