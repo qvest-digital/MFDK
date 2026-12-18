@@ -172,7 +172,7 @@ impl<'d, 'l> Watched<'d, 'l> {
         }
         self.open = reader(domain, &self.spec, rate, block)
             .ok()
-            .map(|(reader, rate, _, _)| Open {
+            .map(|(reader, rate, _)| Open {
                 reader,
                 rate,
                 inode,

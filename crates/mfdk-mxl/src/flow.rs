@@ -563,6 +563,28 @@ const KEY_OPAQUE: u32 = 0x3fff_ffff;
 /// assert_eq!([word & 0x3ff, word >> 10 & 0x3ff, word >> 20], [512, 64, 512]);
 /// ```
 pub fn black(def: &str) -> Option<Vec<u8>> {
+    let (fill, key) = black_planes(def)?;
+    let mut grain = Vec::with_capacity(fill + key);
+    for word in V210_BLACK.iter().cycle().take(fill / 4) {
+        grain.extend_from_slice(&word.to_le_bytes());
+    }
+    for _ in 0..key / 4 {
+        grain.extend_from_slice(&KEY_OPAQUE.to_le_bytes());
+    }
+    Some(grain)
+}
+
+/// The bytes of the fill plane and of the key plane of the grain [`black`]
+/// renders of `def`, without rendering it; `None` where it renders none.
+///
+/// ```
+/// use mfdk_mxl::flow::black_planes;
+///
+/// let def = r#"{"media_type": "video/v210a", "frame_width": 48, "frame_height": 2,
+///     "interlace_mode": "progressive"}"#;
+/// assert_eq!(black_planes(def), Some((2 * 128, 2 * 64)));
+/// ```
+pub fn black_planes(def: &str) -> Option<(usize, usize)> {
     let def: Value = serde_json::from_str(def).ok()?;
     let key = match def["media_type"].as_str()? {
         "video/v210" => false,
@@ -580,15 +602,8 @@ pub fn black(def: &str) -> Option<Vec<u8>> {
     } else {
         0
     };
-    let fill_bytes = fill.checked_mul(lines)?;
-    let mut grain = Vec::with_capacity(fill_bytes.checked_add(alpha.checked_mul(lines)?)?);
-    for word in V210_BLACK.iter().cycle().take(fill_bytes / 4) {
-        grain.extend_from_slice(&word.to_le_bytes());
-    }
-    for _ in 0..alpha * lines / 4 {
-        grain.extend_from_slice(&KEY_OPAQUE.to_le_bytes());
-    }
-    Some(grain)
+    let (fill, key) = (fill.checked_mul(lines)?, alpha.checked_mul(lines)?);
+    fill.checked_add(key).map(|_| (fill, key))
 }
 
 #[cfg(test)]
@@ -865,6 +880,11 @@ mod tests {
             5120 * 1080
         );
         assert_eq!(black(&def("video/smpte291", "progressive")), None);
+        assert_eq!(
+            black_planes(&def("video/v210a", "interlaced_bff")),
+            Some((fill.len(), key.len()))
+        );
+        assert_eq!(black_planes(&def("video/smpte291", "progressive")), None);
     }
 
     #[test]
