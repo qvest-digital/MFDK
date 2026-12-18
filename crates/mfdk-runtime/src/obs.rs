@@ -659,6 +659,42 @@ mod tests {
         }
     }
 
+    // Every label takes values from a closed set or the booking's ports,
+    // so a process's series grow by a fixed count per input and per
+    // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
+    // stays within 242 series and 66 per output and 11 per input.
+    #[test]
+    fn the_series_grow_by_a_fixed_count_per_port() {
+        let count = |profile: &str, inputs: usize, outputs: usize| {
+            let names = |p: &str, n: usize| (0..n).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
+            let (ins, outs) = (names("in", inputs), names("out", outputs));
+            let d = descriptor();
+            let b = Booking {
+                descriptor: &d,
+                profile,
+                slot: 0,
+                key: String::new(),
+                inputs: ins.iter().map(String::as_str).collect(),
+                outputs: outs.iter().map(String::as_str).collect(),
+            };
+            let text = Obs::new(&b, Default::default()).registry.render();
+            text.lines().filter(|l| !l.starts_with('#')).count()
+        };
+        for profile in ["singleton", "lockstep", "2w"] {
+            let base = count(profile, 0, 0);
+            let per_input = count(profile, 1, 0) - base;
+            let per_output = count(profile, 0, 1) - base;
+            for (i, o) in [(64, 4), (24, 9)] {
+                let n = count(profile, i, o);
+                assert_eq!(n, base + i * per_input + o * per_output);
+                assert!(
+                    n <= 242 + 66 * o + 11 * i,
+                    "{profile}, {i} in, {o} out: {n}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn build_info_names_the_build_and_the_libmxl() {
         let text = obs("singleton").registry.render();
