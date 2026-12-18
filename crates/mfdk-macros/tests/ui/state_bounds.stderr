@@ -121,6 +121,7 @@ error[E0277]: `max_len` does not bound a `u8`
    |                ^^ the trait `mfdk::__private::mfdk_describe::declare::Bounded` is not implemented for `u8`
    |
    = note: `max_len` bounds a String, a Vec, the strings of a BTreeSet or the keys of a BTreeMap, through an Option
+   = note: `u8` implements similarly named trait `num_traits::bounds::Bounded`, but not `mfdk::__private::mfdk_describe::declare::Bounded`
    = help: the following other types implement trait `mfdk::__private::mfdk_describe::declare::Bounded`:
              BTreeMap<String, V>
              BTreeSet<String>
