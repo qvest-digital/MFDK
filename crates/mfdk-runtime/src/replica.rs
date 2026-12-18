@@ -58,7 +58,7 @@ use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::wire::{Hello, WIRE};
-use mfdk_replica::withhold::{self, Computed, Decision};
+use mfdk_replica::withhold::{self, Computed, Decision, Unit};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::lane::{Fence, Held};
@@ -716,7 +716,7 @@ impl Decider {
                     halted,
                     diverged,
                     clock_verified: contact.clock_verified(now),
-                    unit_start: discrete[output].then_some(t.start),
+                    unit: discrete[output].then_some(Unit::at(held.tick, t.start)),
                     boundary: if switch == held.tick {
                         t.start
                     } else {

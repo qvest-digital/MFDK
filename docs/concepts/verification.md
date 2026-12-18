@@ -81,8 +81,10 @@ applied.
 | data, events | the header and the first `maxBytes` (default 4096) of the slot, which the writer zeroes before each write |
 
 A divergence on lines never drawn shows on the next whole grain, within
-a second. A unit is numbered by the tick that completes it: a grain's
-own tick, or the tick that holds an audio page's last sample.
+a second. A grain is numbered by its tick and an audio page by its page
+index, so a tick longer than a page that completes two reports two
+units. A peer's hash of a unit counts once the peer committed the tick
+that completes it, the tick that holds the unit's last sample.
 
 ### Verdicts
 

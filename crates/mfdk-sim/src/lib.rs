@@ -1074,7 +1074,7 @@ impl Sim<'_> {
                 } else {
                     !voter.starting
                 },
-                unit_start: (units && !joining).then_some(start),
+                unit: (units && !joining).then_some(withhold::Unit::at(i, start)),
                 boundary: start,
             };
             let Some(decision) = withhold::step(&mut voter.contact, &computed, now) else {

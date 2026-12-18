@@ -86,15 +86,30 @@ pub struct Computed {
     /// reads at the call: within g of a majority, and not fenced by a
     /// clock step since.
     pub clock_verified: bool,
-    /// When the tick completes a unit of its output, the start of the
-    /// unit: the tick's own start for a grain, the start of the tick that
-    /// holds an audio page's first sample for a page. `None` when the tick
+    /// The newest unit of its output the tick completes, `None` when it
     /// completes none.
-    pub unit_start: Option<u64>,
+    pub unit: Option<Unit>,
     /// The start of the latest tick of its output, this one or an earlier
     /// one, where the output may switch keys
     /// ([`crate::baseline::Splice`]): the tick's own start for a grain.
     pub boundary: u64,
+}
+
+/// A unit of an output: a grain, numbered by its tick, or an audio page of
+/// 1024 samples, numbered by its page index, so a tick that completes two
+/// pages completes two units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unit {
+    pub index: u64,
+    /// The start of the tick that holds the unit's first sample: the
+    /// grain's own tick for a grain.
+    pub start: u64,
+}
+
+impl Unit {
+    pub fn at(index: u64, start: u64) -> Unit {
+        Unit { index, start }
+    }
 }
 
 /// What became of a tick.
@@ -149,11 +164,11 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     // the next unit's boundary; different, its content is not the set's.
     let shadow = contact.shadow();
     let mismatch = contact.version_mismatch(c.boundary);
-    let unit = match c.unit_start {
-        Some(s)
+    let unit = match c.unit {
+        Some(u)
             if (contact.withdrawn().is_some() || shadow) && !contact.diverged() && !mismatch =>
         {
-            Some((s, contact.unit_resume(t, s)))
+            Some((u, contact.unit_resume(t, u)))
         }
         _ => None,
     };
@@ -215,7 +230,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     if shadow || decision != Decision::Withheld {
         match unit {
             Some((_, Resume::Resume)) => contact.resume(),
-            Some((s, Resume::Wait)) => contact.await_unit(t, s),
+            Some((u, Resume::Wait)) => contact.await_unit(t, u),
             _ => {}
         }
     }
@@ -289,7 +304,7 @@ mod tests {
             halted: false,
             diverged: false,
             clock_verified: true,
-            unit_start: None,
+            unit: None,
             boundary: TICK.start,
         }
     }
@@ -485,7 +500,7 @@ mod tests {
                     due: 50 * MS,
                     ..TICK
                 },
-                unit_start: Some(unit_start),
+                unit: Some(Unit::at(1, unit_start)),
                 ..computed(0)
             };
             let record = |hash| UnitRecord {
@@ -535,7 +550,7 @@ mod tests {
         };
         let next = Computed {
             tick: tick(1),
-            unit_start: Some(20 * MS),
+            unit: Some(Unit::at(1, 20 * MS)),
             ..computed(0)
         };
         for c in cs.iter_mut() {
@@ -601,7 +616,7 @@ mod tests {
                 round(&mut cs, now, &[]);
             }
             let next = Computed {
-                unit_start: Some(unit_start),
+                unit: Some(Unit::at(1, unit_start)),
                 ..at_tick(1)
             };
             assert_eq!(step(&mut cs[0], &next, 50 * MS), Some(Decision::Withheld));
@@ -652,7 +667,7 @@ mod tests {
         let cut: [(NodeId, NodeId); 2] = [(2, 1), (3, 1)];
         for (index, cut) in [(1, &cut[..]), (2, &[][..])] {
             let tick = Computed {
-                unit_start: Some(index * 20 * MS),
+                unit: Some(Unit::at(index, index * 20 * MS)),
                 ..at_tick(index)
             };
             let due = tick.tick.due;
@@ -845,7 +860,7 @@ mod tests {
         let mut decided = std::vec::Vec::new();
         for i in 5..=7 {
             let k = Computed {
-                unit_start: Some(i * 20 * MS),
+                unit: Some(Unit::at(i, i * 20 * MS)),
                 ..at_tick(i)
             };
             for now in (done..=k.tick.due).step_by(PERIOD as usize) {
