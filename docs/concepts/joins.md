@@ -138,16 +138,23 @@ sequenceDiagram
 
 The core is the signal state's raw bytes as `Snapshot` copies them
 ([Declarations](../reference/declarations.md#field-types)). The donor's
-tick thread takes the copy between two ticks, and the control side
-encodes the core from it off RT (`mfdk_rt::donor`):
+tick thread takes the copy once tick k0 has settled, committed or
+withheld, and before tick k0 + 1 computes, so the copy delays no commit
+of k0 and counts in no tick's compute; k0 + 1 computes from its end
+(`hard::Step::settled`, `host::Class3Step`). A video or data lane
+computes the next tick only once this one settled; an audio lane
+computes it at its due, so the copy waits for a tick that settled by
+then. The donor runs at depth 1, where a tick can settle before the
+next one's due. The control side encodes the core from it off RT
+(`mfdk_rt::donor`):
 
 ```mermaid
 sequenceDiagram
     participant C as donor's control side
     participant T as donor's tick thread
     C->>T: request(horizon), with the buffer
-    T->>T: boundary after k0, next tick before the horizon: nothing
-    T->>T: boundary after k0, next tick at or after it: copy
+    T->>T: tick k0 settled, next tick before the horizon: nothing
+    T->>T: tick k0 settled, next tick at or after it: copy
     T-->>C: k0, next, the bytes or too large, with the buffer
     C->>C: Core { k0, next, COMPUTE_VERSION, bytes }, sent in chunks
 ```
@@ -157,8 +164,9 @@ sequenceDiagram
   the copy allocates nothing and takes no page fault. It travels with
   the request and back with the copy: one core at a time.
 - **No late tick.** The tick thread never waits for a request.
-  Admission bounds the declared size so that its copy at 2 GB/s fits
-  the tick's slack ([Descriptor](../reference/descriptor.md#admission)).
+  Admission bounds the declared size so that the tick after its copy at
+  2 GB/s keeps its bound
+  ([Descriptor](../reference/descriptor.md#admission)).
 - **Too large.** A state whose copy needs more than the buffer is not
   copied; the answer carries its size, and the donor refuses the core.
 - **Install.** The joiner checks the version (`Core::check`) and reads

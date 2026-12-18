@@ -19,17 +19,59 @@ use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInput
 use crate::params::Take;
 use crate::schedule::{Next, Profile};
 
-/// Runs `lane`'s ticks through `process`, a [`crate::host::Signal`]'s
-/// as a rule, until `stop` is set or the lane cannot go on, such as once
-/// an output found another writer. Ticks computed and not yet committed
-/// when it returns are not written.
+/// What [`run_step`] runs on the tick thread.
+pub trait Step<P> {
+    /// Runs tick `tick` on `t` with the tick's params.
+    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome;
+
+    /// Runs when tick `tick`, the last tick computed, has settled,
+    /// committed or withheld, before the thread computes another, `next`
+    /// being the start of the tick after it, TAI ns. It delays no commit
+    /// and counts in no tick's compute, but the next tick computes once it
+    /// returns. A lane holding one tick, at depth 1 with a video, data or
+    /// event output, computes no tick before the one before it settled, so
+    /// this runs after every tick. An audio lane computes the next tick at
+    /// its due whether this one settled or not, so this runs after a tick
+    /// that settled by then; above depth 1 a tick settles at the earliest
+    /// at the next one's due. A tick the reducer halted is not computed,
+    /// and this does not run for it. A class-3 donor copies its state here
+    /// ([`crate::host::Class3Step`]), at depth 1.
+    fn settled(&mut self, tick: u64, next: u64) {
+        let _ = (tick, next);
+    }
+}
+
+/// Runs `lane`'s ticks through `process`, which takes each tick's number
+/// beside the tick, a [`crate::host::Signal`]'s as a rule: [`run_step`]
+/// with nothing to run between ticks.
 #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
 pub fn run<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
-    mut process: impl FnMut(&mut Tick<'_>, &P) -> Outcome,
+    process: impl FnMut(u64, &mut Tick<'_>, &P) -> Outcome,
     clock: &impl Clock,
     stop: &AtomicBool,
 ) -> Stop {
+    struct Each<F>(F);
+    impl<P, F: FnMut(u64, &mut Tick<'_>, &P) -> Outcome> Step<P> for Each<F> {
+        fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
+            (self.0)(tick, t, p)
+        }
+    }
+    run_step(lane, &mut Each(process), clock, stop)
+}
+
+/// Runs `lane`'s ticks through `step` until `stop` is set or the lane
+/// cannot go on, such as once an output found another writer. Ticks
+/// computed and not yet committed when it returns are not written.
+#[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
+pub fn run_step<P, M: IndexMath>(
+    lane: &mut Lane<'_, '_, P, M>,
+    step: &mut impl Step<P>,
+    clock: &impl Clock,
+    stop: &AtomicBool,
+) -> Stop {
+    // The last tick computed and the next tick's start, until it settles.
+    let mut computed = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return Stop::Stopped;
@@ -42,6 +84,13 @@ pub fn run<P, M: IndexMath>(
         settle(lane, now);
         if let Some(stop) = lane.foreign {
             return stop;
+        }
+        if let Some((tick, next)) = computed
+            && lane.pending.front().is_none_or(|p| p.tick > tick)
+        {
+            computed = None;
+            step.settled(tick, next);
+            continue;
         }
         let next = match lane.schedule.next(lane.next, now) {
             None => return Stop::Timeline,
@@ -77,8 +126,11 @@ pub fn run<P, M: IndexMath>(
             }
             continue;
         }
-        match compute(lane, &mut process, clock, tick, now) {
-            Ok(true) => {}
+        match compute(lane, step, clock, tick, now) {
+            // A tick the reducer halted was not processed: no settle
+            // follows it, so a donor copies no state after it.
+            Ok(true) if matches!(lane.params.take(tick), Take::Halted) => {}
+            Ok(true) => computed = lane.schedule.times(tick).map(|t| (tick, t.end)),
             Ok(false) => {
                 let poll = now.saturating_add(POLL_NS);
                 let wake = lane.pending_wake(now).map_or(poll, |w| w.min(poll));
@@ -115,13 +167,13 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
     }
 }
 
-/// Runs `process` for due tick `tick` and queues it for its commit. A tick
+/// Runs `step` for due tick `tick` and queues it for its commit. A tick
 /// whose params do not cover it at its first wake is queued withheld, and
 /// computed into scratch once they do; `Ok(false)` while it waits. A tick
 /// the reducer halted is queued withheld and not computed.
 fn compute<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
-    process: &mut impl FnMut(&mut Tick<'_>, &P) -> Outcome,
+    step: &mut impl Step<P>,
     clock: &impl Clock,
     tick: u64,
     now: u64,
@@ -180,7 +232,7 @@ fn compute<P, M: IndexMath>(
     };
     let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
     let mode = fpenv::is_set();
-    let outcome = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)))
+    let outcome = catch_unwind(AssertUnwindSafe(|| step.process(tick, &mut t, params)))
         .map_err(|_| Stop::Fault { tick })?;
     let mode = mode && fpenv::is_set();
     lane.next = tick + 1;

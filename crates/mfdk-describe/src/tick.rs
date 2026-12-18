@@ -312,6 +312,13 @@ impl Outs<'_> {
 #[doc(hidden)]
 pub trait Entry: crate::describe::Component {
     fn mfdk_process(&mut self, t: &mut Tick<'_>, p: &Self::Params) -> Outcome;
+
+    /// The signal state as a [`Snapshot`](crate::signal::Snapshot), when
+    /// the function's type derives it: a class-3 donor copies it, and a
+    /// joiner restores the core over it.
+    fn mfdk_signal(&mut self) -> Option<&mut dyn crate::signal::Snapshot> {
+        None
+    }
 }
 
 #[cfg(test)]

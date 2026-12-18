@@ -9,7 +9,7 @@ use mfdk::__private::mfdk_describe::descriptor::{lock, sha256};
 use mfdk::__private::mfdk_describe::jcs;
 use mfdk::{
     Audio, Caps, Component, Data, Describe, Domain, Function, Identity, In, InFamily, InputFlows,
-    Mode, Out, OutFamily, Plan, Profile, Rate, Refuse,
+    Mode, Out, OutFamily, Plan, Profile, Rate, Refuse, StateClass,
 };
 use mfdk_runtime::exit::{Exit, REFUSED};
 use mfdk_runtime::start::{Booked, Booking, CONTRACT, MXL_DOMAIN, check, descriptor_bytes};
@@ -177,6 +177,48 @@ fn refused<F: Component>(checked: Result<Booking<F>, Exit>, why: &str) {
     let e = checked.err().expect("the start is refused");
     assert_eq!(e.code, REFUSED, "{}", e.message);
     assert!(e.message.contains(why), "{}", e.message);
+}
+
+/// An unbounded component whose type does not derive `Snapshot`.
+pub struct Unsnapshotted;
+impl Function for Unsnapshotted {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl Component for Unsnapshotted {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    type Params = ();
+    fn reduce(
+        _: &mut Self::State,
+        _: &Self::Command,
+        _: &mfdk::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), mfdk::Reject> {
+        Ok(())
+    }
+    fn derive(_: &Self::State, _: &Self::Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
+    fn describe(d: &mut Describe) {
+        d.domain(TICK).rate(Rate::lit(50, 1)).compute_us(1_000);
+        d.output(OUT)
+            .domain(TICK)
+            .format("video/smpte291")
+            .identity(Identity::L3);
+        d.state_class(StateClass::Unbounded)
+            .signal_state_max_bytes(1 << 10);
+    }
+}
+
+// A binary whose descriptor describe refuses, here an unbounded component
+// that does not derive `Snapshot`, matches no chart: its start is refused
+// before anything else is read.
+#[test]
+fn a_descriptor_describe_refuses_is_refused_at_start() {
+    let pod = Pod::of::<Singleton>();
+    refused(pod.check::<Unsnapshotted>(), "mfdk::Snapshot");
 }
 
 // The singleton booking the chart renders passes: the mode keys left out,

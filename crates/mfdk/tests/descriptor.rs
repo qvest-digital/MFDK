@@ -33,6 +33,8 @@ pub struct Config {
     pub free_block: u16,
     #[mfdk(change = breaking, default = 8, range = 0..=8)]
     pub zero_block: u16,
+    #[mfdk(change = breaking, default = 1024, range = 512..=1024)]
+    pub long_block: u16,
     #[mfdk(change = key, default = 0)]
     pub level: u8,
     #[mfdk(change = breaking, default = 2, range = 1..=16, provisional)]
@@ -72,10 +74,14 @@ macro_rules! component {
         ));
     };
     ($name:ident, $state:ty, $describe:expr, $plan:expr) => {
+        #[derive(Default, mfdk::Snapshot)]
         pub struct $name;
         impl Function for $name {
             const NAME: &'static str = "fixture";
             const COMPUTE_VERSION: u32 = 1;
+            fn mfdk_snapshot() -> bool {
+                true
+            }
         }
         impl Component for $name {
             type Config = Config;
@@ -205,43 +211,33 @@ fn a_state_whose_default_is_not_its_declared_default_is_refused() {
 const SIGNAL: u64 = 64 << 10;
 
 /// An `unbounded` component of `profile` on a hard-rt domain at `rate`,
-/// one grain per tick, computing `compute_us` per tick, two ticks in
-/// flight at 25/1 so the latency bound lies above half a tick.
+/// one grain per tick, computing `compute_us` per tick.
 fn replay(d: &mut Describe, profile: Profile, rate: Rate, compute_us: u32) {
     base(d);
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(SIGNAL)
         .profile(profile);
-    let depth = if rate == Rate::lit(25, 1) { 2 } else { 1 };
     d.domain(TICK)
         .rate(rate)
         .execution(Exec::HardRt)
-        .depth(depth)
         .compute_us(compute_us);
 }
 
 const LOCKSTEP: Profile = Profile::per_booking(Mode::Lockstep);
 
-// At 25/1 half a tick is 20000 us; the latency bound at depth 2 is 32 ms.
-component!(Replay, St, |d: &mut Describe| replay(
-    d,
-    LOCKSTEP,
-    Rate::lit(25, 1),
-    20_001
-));
+// At 60000/1001 half a tick is 8341.7 us, below the 8.68 ms hold there.
 component!(ReplayWithin, St, |d: &mut Describe| replay(
     d,
     Profile::lockstep().witness(),
-    Rate::lit(25, 1),
-    20_000
+    Rate::lit(60_000, 1001),
+    8_341
 ));
 component!(ReplayWitness, St, |d: &mut Describe| replay(
     d,
     Profile::per_booking(Mode::TwoPlusWitness),
-    Rate::lit(25, 1),
-    20_001
+    Rate::lit(60_000, 1001),
+    8_342
 ));
-// At 60000/1001 half a tick is 8341.7 us.
 component!(Replay5994Within, St, |d: &mut Describe| replay(
     d,
     LOCKSTEP,
@@ -287,7 +283,6 @@ component!(StatelessReplicated, St, |d: &mut Describe| {
 fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
     let at = "/components/0/domains/tick/computeUs";
     for e in [
-        descriptor::descriptor::<Replay>(),
         descriptor::descriptor::<ReplayWitness>(),
         descriptor::descriptor::<Replay5994Over>(),
         descriptor::descriptor::<ReplayAtRates>(),
@@ -302,10 +297,43 @@ fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
     descriptor::descriptor::<StatelessReplicated>().unwrap();
 }
 
+/// An `unbounded` component of `profile` at 25/1 with two ticks in flight.
+fn deep(d: &mut Describe, profile: Profile) {
+    replay(d, profile, Rate::lit(25, 1), 1_000);
+    d.domain(TICK).depth(2);
+}
+component!(DeepLockstep, St, |d: &mut Describe| deep(d, LOCKSTEP));
+component!(DeepWitness, St, |d: &mut Describe| deep(
+    d,
+    Profile::per_booking(Mode::TwoPlusWitness)
+));
+component!(DeepSingleton, St, |d: &mut Describe| deep(
+    d,
+    Profile::singleton()
+));
+
+// A donor copies once a tick settled and before the next one computes,
+// and above depth 1 a tick settles at the earliest at the next one's due,
+// so an unbounded component offering lockstep or 2 + W runs at depth 1. A
+// singleton has no donor, and a stateless component copies nothing.
+#[test]
+fn an_unbounded_component_offering_redundancy_runs_at_depth_1() {
+    for e in [
+        descriptor::descriptor::<DeepLockstep>(),
+        descriptor::descriptor::<DeepWitness>(),
+    ] {
+        let e = e.unwrap_err();
+        assert_eq!(e.at, "/components/0/domains/tick/depth");
+        assert!(e.reason.contains("runs at depth 1"), "{e}");
+    }
+    descriptor::descriptor::<DeepSingleton>().unwrap();
+    descriptor::descriptor::<StatelessReplicated>().unwrap();
+}
+
 /// An `unbounded` 48 kHz component of `profile` in blocks of 16 samples,
 /// a tick of 333 us computing 100 us, with `signal` bytes of signal state.
-/// The donor's copy has `3 tau - C`, 899_999 ns, of slack: 1_799_998
-/// bytes at 2 GB/s.
+/// The donor's copy has `tau - C`, 233_333 ns, of slack: 466_666 bytes
+/// at 2 GB/s.
 fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(signal)
@@ -318,7 +346,7 @@ fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
 }
 
 component!(CopyWithin, St, |d: &mut Describe| short_tick(
-    d, LOCKSTEP, 1_799_998
+    d, LOCKSTEP, 466_666
 ));
 component!(CopyOver, St, |d: &mut Describe| short_tick(
     d,
@@ -340,6 +368,29 @@ component!(SingletonAboveTheCeiling, St, |d: &mut Describe| short_tick(
     Profile::singleton(),
     1 << 30
 ));
+/// An `unbounded` 48 kHz lockstep component in blocks of 512 to 1024
+/// samples computing 9 ms at 1024, with `signal` bytes of signal state.
+/// The donor's copy has 5.5 ms of slack at 512 and 4.33 ms at 1024, but
+/// 2_406_250 ns at 864, an 18 ms tick: 4_812_500 bytes at 2 GB/s.
+fn long_tick(d: &mut Describe, signal: u64) {
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(signal)
+        .profile(LOCKSTEP);
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(Expr::param(Config::LONG_BLOCK))
+        .execution(Exec::HardRt)
+        .compute_us(9_000);
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .identity(Identity::L3)
+        .geometry(Geometry::audio(Expr::lit(2)));
+}
+component!(LongCopyWithin, St, |d: &mut Describe| long_tick(
+    d, 4_812_500
+));
+component!(LongCopyOver, St, |d: &mut Describe| long_tick(d, 4_812_501));
 component!(UnboundedUndeclared, St, |d: &mut Describe| {
     base(d);
     d.state_class(StateClass::Unbounded);
@@ -349,22 +400,30 @@ component!(StatelessDeclared, St, |d: &mut Describe| {
     d.signal_state_max_bytes(SIGNAL);
 });
 
-// A donor's tick thread copies its signal state between two ticks, so a
-// redundant profile declares no more than the shortest tick's slack lets
-// it copy at 2 GB/s, and no more than 256 MiB. A singleton has no donor.
+// A donor's tick thread copies its signal state once a tick settled and
+// before the next one computes, so a redundant profile declares no more
+// than the least slack lets it copy at 2 GB/s, and no more than 256 MiB.
+// A singleton has no donor.
 #[test]
 fn the_largest_signal_state_fits_the_donors_copy() {
     let at = "/components/0/state/signalMaxBytes";
     let d = descriptor::descriptor::<CopyWithin>().unwrap();
-    assert_eq!(d["components"][0]["state"]["signalMaxBytes"], 1_799_998);
+    assert_eq!(d["components"][0]["state"]["signalMaxBytes"], 466_666);
     let e = descriptor::descriptor::<CopyOver>().unwrap_err();
     assert_eq!(e.at, at);
-    assert!(e.reason.contains("slack of 899999 ns"), "{e}");
+    assert!(e.reason.contains("slack of 233333 ns"), "{e}");
     let e = descriptor::descriptor::<CopyAboveTheCeiling>().unwrap_err();
     assert_eq!(e.at, at);
     assert!(e.reason.contains("256 MiB"), "{e}");
     descriptor::descriptor::<CopyOverSingleton>().unwrap();
     descriptor::descriptor::<SingletonAboveTheCeiling>().unwrap();
+    // An audio tick settles by the next one's due or by its own withhold
+    // instant, b + w after its due, so the slack is least between the
+    // smallest and the largest block, where the tick is b + w long.
+    descriptor::descriptor::<LongCopyWithin>().unwrap();
+    let e = descriptor::descriptor::<LongCopyOver>().unwrap_err();
+    assert_eq!(e.at, at);
+    assert!(e.reason.contains("block 864"), "{e}");
     for e in [
         descriptor::descriptor::<UnboundedUndeclared>(),
         descriptor::descriptor::<StatelessDeclared>(),
@@ -491,6 +550,47 @@ impl Component for Nameless {
     fn describe(d: &mut Describe) {
         base(d);
     }
+}
+
+/// An unbounded component whose type does not derive `Snapshot`.
+pub struct Unsnapshotted;
+impl Function for Unsnapshotted {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl Component for Unsnapshotted {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    type Params = ();
+    fn reduce(
+        _: &mut Self::State,
+        _: &Self::Command,
+        _: &mfdk::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), mfdk::Reject> {
+        Ok(())
+    }
+    fn derive(_: &Self::State, _: &Self::Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
+    fn describe(d: &mut Describe) {
+        base(d);
+        d.state_class(StateClass::Unbounded)
+            .signal_state_max_bytes(SIGNAL);
+    }
+}
+
+// A donor copies an unbounded component's signal state to a joiner by
+// `Snapshot`: a type that does not derive it would leave every joiner
+// waiting for a core that never comes.
+#[test]
+fn an_unbounded_component_without_a_snapshot_is_refused() {
+    let e = descriptor::descriptor::<Unsnapshotted>().unwrap_err();
+    assert_eq!(e.at, "/components/0/state/class");
+    assert!(e.reason.contains("mfdk::Snapshot"), "{e}");
+    // The same declaration on a type that derives it.
+    descriptor::descriptor::<CopyWithin>().unwrap();
 }
 
 component!(UnboundedPull, St, |d: &mut Describe| {

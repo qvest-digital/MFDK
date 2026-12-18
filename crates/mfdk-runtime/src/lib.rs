@@ -107,12 +107,12 @@ where
 {
     main::<F>(args, "hard-rt", |lane, clock, stop, signal, _, catch| {
         let Some(mut catch) = catch else {
-            return Ok(hard::run(lane, |t, p| signal.process(t, p), clock, stop));
+            return Ok(hard::run(lane, |_, t, p| signal.process(t, p), clock, stop));
         };
         let mut armed = catch
             .arm()
             .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        let process = |t: &mut Tick<'_>, p: &F::Params| {
+        let process = |_: u64, t: &mut Tick<'_>, p: &F::Params| {
             let start = t.time();
             catch.call(&mut armed, start, || signal.process(t, p))
         };
@@ -623,11 +623,10 @@ where
         compute_us,
         block_max,
     } = clock_domain(&booking.descriptor, &booking.values, execution)?;
-    half_tick(
+    redundant_unbounded(
         &booking.descriptor,
         booking.replica.as_ref(),
-        rate,
-        block,
+        (rate, block, depth),
         (compute_us, block_max),
     )?;
     let hard_rt = execution == "hard-rt";
@@ -1243,25 +1242,33 @@ fn tick_ns(rate: Rate, block: u64) -> u64 {
     u64::try_from(ns / u128::from(rate.numerator().unsigned_abs().max(1))).unwrap_or(u64::MAX)
 }
 
-/// Refuses a redundant booking of an `unbounded` component whose compute
-/// at the booked block exceeds half its tick, by the check `mfdk check`
-/// runs ([`within_half_tick`]), `declared` being `computeUs` and the
-/// largest block: a joiner replays the log at twice real time or more on
-/// a thread that is not RT. A singleton is never refused for it.
-fn half_tick(
+/// Refuses a redundant booking of an `unbounded` component as `mfdk check`
+/// does: one whose domain is above depth 1, where a donor's copy would
+/// wait for a tick to settle before the next one computes, which comes
+/// at the earliest at the next one's due; and one whose compute at the
+/// booked block exceeds half its tick ([`within_half_tick`]), `declared`
+/// being `computeUs` and the largest block: a joiner replays the log at
+/// twice real time or more on a thread that is not RT. A singleton is
+/// never refused for either.
+fn redundant_unbounded(
     descriptor: &Value,
     replica: Option<&start::Replica>,
-    rate: Rate,
-    block: u64,
+    (rate, block, depth): (Rate, u64, u8),
     declared: (u32, u64),
 ) -> Result<(), Exit> {
     let unbounded = descriptor["components"][0]["state"]["class"] == "unbounded";
+    if replica.is_none() || !unbounded {
+        return Ok(());
+    }
+    if depth > 1 {
+        return Err(Exit::refused(format!(
+            "depth_exceeds_one: an unbounded component in lockstep or 2 + W runs at depth 1, \
+             not {depth}"
+        )));
+    }
     let (compute_us, block_max) = declared;
     let rational = Rational::new(rate.numerator(), rate.denominator());
-    if replica.is_some()
-        && unbounded
-        && within_half_tick(compute_us, block_max, rational, block) != Some(true)
-    {
+    if within_half_tick(compute_us, block_max, rational, block) != Some(true) {
         return Err(Exit::refused(format!(
             "compute_exceeds_half_tick: {compute_us} us at block {block_max} exceeds half \
              the tick at block {block} and rate {}/{}",
@@ -2120,7 +2127,8 @@ mod tests {
                 versions: Default::default(),
             };
             let d = json!({"components": [{"state": {"class": class}}]});
-            let e = half_tick(&d, Some(&replica), rate, block, declared).err();
+            let booked = (rate, block, 1);
+            let e = redundant_unbounded(&d, Some(&replica), booked, declared).err();
             assert_eq!(e.is_some(), refused, "{class} {witness} {declared:?}");
             if let Some(e) = e {
                 assert_eq!(e.code, exit::REFUSED);
@@ -2130,7 +2138,40 @@ mod tests {
                     e.message
                 );
             }
-            assert!(half_tick(&d, None, rate, block, declared).is_ok());
+            assert!(redundant_unbounded(&d, None, booked, declared).is_ok());
+        }
+    }
+
+    // A donor copies once a tick settled and before the next one computes,
+    // and above depth 1 a tick settles at the earliest at the next one's
+    // due: an unbounded component is refused there in lockstep and 2 + W
+    // alike, never as a singleton, and a bounded one never.
+    #[test]
+    fn a_redundant_unbounded_booking_runs_at_depth_1() {
+        let fifty = Rate::new(50, 1).unwrap();
+        for (class, witness, depth, refused) in [
+            ("unbounded", false, 2, true),
+            ("unbounded", true, 3, true),
+            ("unbounded", false, 1, false),
+            ("bounded", true, 2, false),
+        ] {
+            let replica = start::Replica {
+                witness,
+                engines: if witness { 2 } else { 3 },
+                slot: 0,
+                config_hash: [0; 32],
+                key: [0; 32],
+                versions: Default::default(),
+            };
+            let d = json!({"components": [{"state": {"class": class}}]});
+            let booked = (fifty, 1, depth);
+            let e = redundant_unbounded(&d, Some(&replica), booked, (1_000, 1)).err();
+            assert_eq!(e.is_some(), refused, "{class} {witness} {depth}");
+            if let Some(e) = e {
+                assert_eq!(e.code, exit::REFUSED);
+                assert!(e.message.starts_with("depth_exceeds_one"), "{}", e.message);
+            }
+            assert!(redundant_unbounded(&d, None, booked, (1_000, 1)).is_ok());
         }
     }
 
