@@ -260,7 +260,8 @@ written. A later Void with an A_v no later than the hold's end therefore
 commits before the take reaches into the hold, and finds the hold's
 commands pending, as on a replica that applied the Voids together. One
 with a later A_v commits before every replica takes the tick at its own
-A_v.
+A_v. A replica whose narrower fault resumed before such a Void, and which
+has applied the command it voids, is marked diverged and resyncs.
 
 A Void takes effect at the `Commands::record` of a take that reaches
 A_v, unless the replica holds it unresolved: it learned the Void's

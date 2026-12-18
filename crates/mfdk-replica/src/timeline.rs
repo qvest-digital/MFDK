@@ -1832,6 +1832,33 @@ pub(crate) mod tests {
         assert_eq!(resumed(true), resumed(false));
     }
 
+    // A replica learned command 3's entry late and held it unresolved, so
+    // its process fault at 2 S falls on command 2 alone, where the other
+    // voters' fell on both. The Void of command 2 resumes it at A_v 4 S;
+    // command 3's entry stands, and the take at A_v applies it. The
+    // leader's later Void of command 3 then finds it applied: the replica
+    // is diverged, and resyncs.
+    #[test]
+    fn a_later_void_of_a_command_a_resumed_replica_applied_diverges_it() {
+        let mut c = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        let late = body(Body::Commands(vec![command(3, None, 2 * S)]));
+        c.apply(at(3), Some(&late)).unwrap();
+        reduce_to(&mut c, S);
+        c.processed(S);
+        reduce_holding(&mut c, 2 * S, &[3]);
+        c.halt(Stage::Process, 2 * S, None);
+        fault_verdict(&mut c, 4, (2 * S, 2, 1), Some((Stage::Process, 4 * S)));
+        reduce_to(&mut c, 4 * S);
+        assert_eq!((c.product().1, c.diverged()), (&[1, 3][..], false));
+        fault_verdict(&mut c, 5, (2 * S, 3, 0), Some((Stage::Process, 6 * S)));
+        assert!(c.diverged());
+    }
+
     // The hold of a resumed fault ends at A_v: the take there reaches
     // every command in the hold in one step and the tick at A_v is
     // processed, as is every tick after it.
