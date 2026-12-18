@@ -622,9 +622,15 @@ fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
         }
         let steps = depart(&replicas, k, &mut fences, &mut tick);
         assert_eq!(steps[0], Step::HandOver, "{steps:?}");
-        assert_eq!(steps[1], Step::Wait { gated: true }, "{steps:?}");
-        assert!(matches!(steps[2], Step::Write { .. }), "{steps:?}");
-        assert_eq!(steps[3..], [Step::Leave(None)]);
+        // The successor may stamp the Departure before the next step.
+        let write = steps.iter().position(|s| matches!(s, Step::Write { .. }));
+        let write = write.unwrap();
+        let waits = &steps[1..write];
+        assert!(
+            waits.iter().all(|s| *s == Step::Wait { gated: true }),
+            "{steps:?}"
+        );
+        assert_eq!(steps[write + 1..], [Step::Leave(None)]);
         assert_ne!(leader(&replicas), k);
     });
     for r in replicas {
