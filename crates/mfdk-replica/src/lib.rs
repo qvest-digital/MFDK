@@ -62,6 +62,23 @@ pub fn node_id(cluster: &str, slot: &str, incarnation: u64) -> NodeId {
     NodeId::from_le_bytes(digest[..8].try_into().expect("8 bytes"))
 }
 
+/// A random incarnation from the kernel, for a store that records none.
+/// Before the kernel's pool is initialised, getrandom blocks and a signal
+/// can interrupt it.
+pub fn draw() -> u64 {
+    let mut buf = [0u8; 8];
+    loop {
+        // SAFETY: `buf` is valid for writes of its length, and getrandom
+        // writes at most that many bytes into it.
+        let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n == buf.len() as isize {
+            return u64::from_le_bytes(buf);
+        }
+        let e = std::io::Error::last_os_error();
+        assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "getrandom: {e}");
+    }
+}
+
 openraft::declare_raft_types!(
     /// openraft's types for the log. An entry's body is bytes the layer
     /// above encodes.

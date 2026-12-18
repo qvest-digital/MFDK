@@ -322,6 +322,21 @@ impl Store {
         }
     }
 
+    /// The error the replica exits with once openraft stopped on a write or
+    /// apply this store refused. A full store is emptied first, as a
+    /// stranded one is: started again on it, the replica would have its
+    /// first append refused before any purge could run, so it comes back
+    /// as a fresh incarnation with room to append.
+    pub fn stopped(&self) -> Result<(), Error> {
+        let Some(code) = self.exit_code() else {
+            return Ok(());
+        };
+        if self.is_full() {
+            self.empty()?;
+        }
+        Err(Error::Stopped(code))
+    }
+
     /// The bytes the store's files hold.
     pub fn bytes(&self) -> u64 {
         let g = self.lock();
