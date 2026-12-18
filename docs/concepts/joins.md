@@ -120,10 +120,13 @@ sequenceDiagram
   speed rule holds one attempt to. From then on it reports
   `replay_too_slow`, as a replay that cannot catch up does
   (`Attempts::too_slow`).
-- **Backoff once too slow.** A joiner judged too slow either way backs
-  off before every later attempt until the hand-off, whatever ended
-  the last one, so it costs its donor at most one core copy per 30 s.
-  A snapshot that ends such an attempt also waits for the save.
+- **Backoff while too slow.** A joiner that reports `replay_too_slow`
+  backs off before every attempt, whatever ended the last one, so it
+  costs its donor at most one core copy a wait, one per 30 s once the
+  backoff reached its cap. A snapshot that ends such an attempt also
+  waits for the save. Once a replay keeps its budget, a snapshot end
+  seeds again at once, and the next attempt has the whole snapshot
+  period.
 - **Failures.** A snapshot install, an entry the store lacks, a donor
   without a core, a transfer that failed, a decision against the copy,
   and a replayed tick that read apart, ran without the denormal mode or
