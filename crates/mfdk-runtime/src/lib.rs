@@ -60,8 +60,9 @@ use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
     Reports, Stop, continuous_rate,
 };
-use mfdk_rt::params::{Slot, Taker, feed};
+use mfdk_rt::params::{PENDING, Slot, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
+use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{hard, opener};
@@ -734,15 +735,22 @@ where
         Some(_) => Profile::Replicated,
         None => Profile::Singleton,
     };
-    let mut schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)
-        .map_err(|e| {
-            Exit::refused(match e {
-                ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
-                ScheduleError::Overflow => {
-                    format!("domain {name}: a tick of block {block} does not fit the timeline")
-                }
-            })
-        })?;
+    // The leader's copy of the schedule has the margin its hold cap counts.
+    let (mut schedule, held) = schedules(
+        math,
+        (rate, block, depth),
+        (continuous, profile),
+        timing,
+        &inputs,
+    )
+    .map_err(|e| {
+        Exit::refused(match e {
+            ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
+            ScheduleError::Overflow => {
+                format!("domain {name}: a tick of block {block} does not fit the timeline")
+            }
+        })
+    })?;
     let lateness = schedule.lateness();
     let outputs: Vec<OutputSpec> = outputs
         .into_iter()
@@ -756,6 +764,9 @@ where
         .first_tick(now, LEAD_NS)
         .ok_or_else(|| Exit::error("no tick on the timeline"))?;
     let (feeder, taker) = feed();
+    // The commands each tick applies, from a replica's reducer to the
+    // fault record its tick thread enters each call in.
+    let (told, applied) = ring(PENDING);
     // A replica's reducer pushes the params of each tick from the live
     // state; a singleton, which has no log in this version, runs every
     // tick with the params of the default state.
@@ -766,14 +777,14 @@ where
                 .and_then(|b| usize::try_from(b).ok())
                 .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
             let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
-            let at = (max_bytes, domain, rate);
+            let at = (max_bytes, domain, rate, block);
             let commands = r.commands.get();
             Some(Reducer::<F>::new(
                 &commands,
                 &booking.config,
                 at,
                 &math,
-                feeder,
+                (feeder, told),
             )?)
         }
         None => {
@@ -823,7 +834,8 @@ where
         .collect();
     let (fence, mut decider, catch) = match &replica {
         Some((r, _)) => {
-            let (fence, decider, catch) = replica::fence(r, splices.clone(), discrete, block);
+            let (fence, decider, catch) =
+                replica::fence(r, splices.clone(), discrete, block, applied);
             (
                 Some(Box::new(fence) as Box<dyn Fence + Send>),
                 Some(decider),
@@ -935,8 +947,6 @@ where
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
             let (stop, splices) = (&stop, &splices);
-            // A copy: the lane's schedule gives every tick's instants.
-            let held = schedule;
             let spawned = control.spawn(s, "leader", move || {
                 r.lead(&held, splices, (tick_rate, lead_min), stop)
             });
@@ -1237,7 +1247,7 @@ fn lead_min(t: &mfdk_replica::contact::Timing) -> u64 {
 }
 
 /// The length of a tick of `block` indices at `rate`, in ns.
-fn tick_ns(rate: Rate, block: u64) -> u64 {
+pub(crate) fn tick_ns(rate: Rate, block: u64) -> u64 {
     let ns = u128::from(block) * 1_000_000_000 * u128::from(rate.denominator().unsigned_abs());
     u64::try_from(ns / u128::from(rate.numerator().unsigned_abs().max(1))).unwrap_or(u64::MAX)
 }
@@ -1440,6 +1450,19 @@ fn margin(inputs: &[InputSpec], flow_rate: impl Fn(&str) -> Option<Rate>) -> u64
         })
         .max()
         .unwrap_or(0)
+}
+
+/// The lane's schedule at `timing`, and a replicated leader's copy of it at
+/// the margin its hold cap counts ([`replica::Capped`]).
+fn schedules<M: IndexMath + Copy>(
+    math: M,
+    (rate, block, depth): (Rate, u64, u8),
+    (continuous, profile): (bool, Profile),
+    timing: Timing,
+    inputs: &[InputSpec],
+) -> Result<(Schedule<M>, replica::Capped<M>), ScheduleError> {
+    let schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)?;
+    Ok((schedule, replica::Capped::new(schedule, inputs, block)?))
 }
 
 #[cfg(test)]
@@ -2081,6 +2104,64 @@ mod tests {
         assert_eq!(at(&d, fifty, &[]), 0);
         let mic = inputs(&ported(), &[booked("mic-0", 2)], fifty, planned, content).unwrap();
         assert_eq!(margin(&mic, |_| None), 0);
+    }
+
+    // A replicated leader's hold cap counts each audio input at the largest
+    // margin any flow rate gives it, two 20 ms ticks here: a replica whose
+    // flow is absent at start, and which starts with a smaller M, caps
+    // where one with the flow caps, and neither before its own due.
+    #[test]
+    fn the_hold_cap_does_not_move_when_a_flow_is_absent_at_start() {
+        let fifty = Rate::new(50, 1).unwrap();
+        let mic = inputs(&ported(), &[booked("mic-0", 2)], fifty, planned, content).unwrap();
+        let dues = |m: u64| {
+            let timing = Timing {
+                margin: m,
+                hold: 0,
+                window: 0,
+                compute: 0,
+                jitter: 0,
+            };
+            let shape = (false, Profile::Replicated);
+            let (lane, leader) = schedules(Harness, (fifty, 1, 1), shape, timing, &mic).unwrap();
+            (
+                lane.times(10).unwrap().due,
+                leader.schedule().times(10).unwrap().due,
+            )
+        };
+        let (absent, present) = (margin(&mic, |_| None), margin(&mic, khz48));
+        assert_eq!((absent, present), (0, 12_000_000));
+        assert_eq!(dues(absent).1, dues(present).1);
+        assert_eq!(dues(present).1, dues(present).0 + 28_000_000);
+    }
+
+    // The cap counts two ticks in one division, as the lane counts two
+    // periods: at 30000/1001 a tick is 33 366 666.67 ns, and twice the
+    // tick rounded down would cap a leader without the flow 1 ns before
+    // the due of a voter whose flow runs at the domain's rate.
+    #[test]
+    fn the_hold_cap_counts_two_ticks_as_the_lane_does() {
+        let rate = Rate::new(30000, 1001).unwrap();
+        let mic = inputs(&ported(), &[booked("mic-0", 2)], rate, planned, content).unwrap();
+        let schedules = |m: u64| {
+            let timing = Timing {
+                margin: m,
+                hold: 0,
+                window: 0,
+                compute: 0,
+                jitter: 0,
+            };
+            let shape = (false, Profile::Replicated);
+            schedules(Harness, (rate, 1, 1), shape, timing, &mic).unwrap()
+        };
+        let with_flow = mic[0].margin(rate);
+        assert_eq!(with_flow, 66_733_333);
+        let (_, leader) = schedules(0);
+        let (voter, _) = schedules(with_flow);
+        assert_eq!(
+            leader.schedule().times(10).unwrap().due,
+            voter.times(10).unwrap().due
+        );
     }
 
     // A replica's withheld tick is written INVALID, so it does not count as

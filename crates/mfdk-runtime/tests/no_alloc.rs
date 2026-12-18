@@ -54,9 +54,16 @@ fn the_tick_thread_takes_the_reducers_params_without_allocating() {
     commit(&mut c, 1, &enable());
     let (feeder, mut taker) = feed::<u64>();
     let config = Config { level: 0 };
-    let at = (1 << 20, Domain::new("tick"), rate);
+    let at = (1 << 20, Domain::new("tick"), rate, 1);
     let c = std::sync::Mutex::new(c);
-    let mut r = Reducer::<Counter>::new(&c.lock().unwrap(), &config, at, &Harness, feeder).unwrap();
+    let mut r = Reducer::<Counter>::new(
+        &c.lock().unwrap(),
+        &config,
+        at,
+        &Harness,
+        (feeder, mfdk_rt::ring::ring(1).0),
+    )
+    .unwrap();
     let mut allocations = 0;
     for k in 0..ticks {
         let add = commands(0, 1, &[(Cmd::Add { by: 1 }, t(k))]);

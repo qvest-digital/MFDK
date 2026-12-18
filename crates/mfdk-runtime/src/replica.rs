@@ -67,11 +67,11 @@ use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
-use mfdk_rt::fault::{self, Record};
+use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
-use mfdk_rt::lane::{Fence, Held};
+use mfdk_rt::lane::{Fence, Held, InputSpec};
 use mfdk_rt::ring::{Consumer, Producer, ring};
-use mfdk_rt::schedule::Schedule;
+use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
 use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
 use serde_json::Value;
@@ -79,7 +79,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_rustls::rustls::crypto::ring;
 
-use crate::catch::{Catch, Payload};
+use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::start;
 
@@ -136,7 +136,7 @@ impl Live {
 
     /// The timeline itself, which the reducer locks only to take commands
     /// out and to record what they led to.
-    pub(crate) fn timeline(&self) -> &Mutex<Commands> {
+    pub fn timeline(&self) -> &Mutex<Commands> {
         &self.0
     }
 }
@@ -232,6 +232,10 @@ pub struct Replica {
     /// The fault record beside the store, which a fatal signal in the
     /// function's code writes before the process exits.
     pub record: &'static Record,
+    /// The fault the record held at start: the reducer halts the restarted
+    /// state on it, and the decider clears the record once a tick at or
+    /// after it is processed.
+    pub recorded: Option<Recorded>,
     refusals: Mutex<UnboundedReceiver<Refusal>>,
     runtime: Runtime,
     /// The keys each command writes, by name, from the descriptor.
@@ -275,9 +279,10 @@ impl Replica {
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
         let (record, recorded) = Record::open(&PathBuf::from(need("MFDK_STORE")?).join("fault"))
             .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        // A fault an earlier run recorded: a restart does not halt on it yet.
-        if let Some(r) = recorded {
-            let call = r.call.map_or("outside a call".to_owned(), |c| {
+        // A fault an earlier run recorded, which the reducer halts the
+        // restarted state on.
+        if let Some(r) = &recorded {
+            let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
                 format!("in {:?} at tick {}", c.stage, c.tick)
             });
             eprintln!("mfdk: fault record: {:?} {call}", r.cause);
@@ -426,6 +431,7 @@ impl Replica {
             },
             committed_late: Arc::default(),
             record,
+            recorded,
             keys,
             refusals: Mutex::new(refusals),
             runtime,
@@ -438,18 +444,19 @@ impl Replica {
     /// log and an entry of its term committed, it names a baseline when
     /// the rank order or the key changes, so a withdrawn engine resumes,
     /// and decides each entry an engine holds unresolved and each command
-    /// an engine's fault falls on. `schedule` is the lane's, which gives
-    /// each tick's instants; `splices` place each output's switch points;
+    /// an engine's fault falls on. `schedule` is the lane's at the margin
+    /// the hold cap counts, which gives each tick's instants; `splices` place each output's switch points;
     /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead.
     /// It checks `stop` before each write, and a write waits at most
     /// [`TURN`].
     pub fn lead<M: IndexMath>(
         &self,
-        schedule: &Schedule<M>,
+        schedule: &Capped<M>,
         splices: &[Splice],
         (tick_rate, lead_min): (Rate, u64),
         stop: &AtomicBool,
     ) {
+        let schedule = schedule.schedule();
         let math = schedule.math();
         let mut unattributed = None;
         while !stop.load(Ordering::Acquire) {
@@ -655,11 +662,57 @@ impl Replica {
     }
 }
 
+/// A lane's schedule at the margin a replicated leader's hold cap counts,
+/// the only schedule [`Replica::lead`] takes: each discrete input at its
+/// margin, and each continuous one at the largest margin any flow rate
+/// gives it, its floor if set, else 12 ms or two ticks, whichever is
+/// longer. A flow rate holds a sample in every tick, so its period is at
+/// most one tick. It needs no flow, so every replica counts the same M, at
+/// least the one it starts with: the cap is never early, and up to that
+/// bound late.
+#[derive(Debug, Clone, Copy)]
+pub struct Capped<M>(Schedule<M>);
+
+impl<M: IndexMath + Copy> Capped<M> {
+    /// `schedule`, of ticks of `block` indices, at the margin the hold cap
+    /// counts for `inputs`.
+    pub fn new(
+        schedule: Schedule<M>,
+        inputs: &[InputSpec],
+        block: u64,
+    ) -> Result<Capped<M>, ScheduleError> {
+        // Two ticks in one division, as the lane counts two periods.
+        let two_ticks = crate::tick_ns(schedule.rate(), block.saturating_mul(2));
+        let margin = inputs
+            .iter()
+            .map(|spec| {
+                if spec.format.discrete() {
+                    spec.margin(spec.rate)
+                } else {
+                    spec.floor.unwrap_or(two_ticks.max(12_000_000))
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let mut capped = schedule;
+        capped.raise_margin(margin)?;
+        Ok(Capped(capped))
+    }
+}
+
+impl<M> Capped<M> {
+    /// Every tick's instants at that margin.
+    pub fn schedule(&self) -> &Schedule<M> {
+        &self.0
+    }
+}
+
 /// The hold cap of the tick a command with apply point `a` applies in, the
 /// first tick of `schedule` that starts at or after `a`: its due and K from
 /// the lane's schedule, and D, w and g from `timing` in force at its start
-/// ([`withhold::hold_cap`]). A replicated lane keeps the margin it starts
-/// with, so its schedule gives every tick's due. `None` past the timeline.
+/// ([`withhold::hold_cap`]). The leader's schedule counts each input's
+/// margin from its spec alone, so every replica's leader caps a tick alike
+/// and never before any voter's due. `None` past the timeline.
 fn hold_cap<M: IndexMath>(
     schedule: &Schedule<M>,
     timing: impl Fn(u64) -> Timing,
@@ -868,17 +921,24 @@ pub struct Decider {
     view: Arc<HaltView>,
     /// The Voids of commands this state had applied, as last logged.
     reversals: u64,
+    record: &'static Record,
+    /// The tick of the fault the record held at start, until a tick at or
+    /// after it is processed: that fault has ended, and the record is
+    /// cleared. 0 for a fault in no call.
+    recorded: Option<u64>,
 }
 
 /// The fence of `replica`'s lane, its decider and its tick thread's
 /// [`Catch`], for outputs that switch keys at `splices` and whose units
 /// are grains where `discrete` says, each in output order, else audio
-/// pages of ticks of `block` samples.
+/// pages of ticks of `block` samples. The catch reads the commands each
+/// tick applies from `applied`, which the reducer feeds.
 pub fn fence(
     replica: &Replica,
     splices: Vec<Splice>,
     discrete: Vec<bool>,
     block: u64,
+    applied: Consumer<Applied>,
 ) -> (ContactFence, Decider, Catch) {
     let (ask, asks) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
@@ -911,12 +971,14 @@ pub fn fence(
         faults,
         view: view.clone(),
         reversals: 0,
+        record: replica.record,
+        recorded: replica
+            .recorded
+            .as_ref()
+            .map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
     };
-    (
-        fence,
-        decider,
-        Catch::new(replica.record, view, fault, skip),
-    )
+    let catch = Catch::new(replica.record, view, (fault, skip), applied);
+    (fence, decider, catch)
 }
 
 impl Fence for ContactFence {
@@ -1021,6 +1083,16 @@ impl Decider {
             }
             (c.fault(), halted, c.diverged() || self.state_missing)
         };
+        // A tick at or after the recorded fault ran `process`: the state
+        // moved past it, so a restart no longer halts on it.
+        if let (Some(at), Some((held, _)), Some(false)) = (self.recorded, self.open, halted)
+            && held.times.start >= at
+        {
+            self.recorded = None;
+            if let Err(e) = self.record.clear() {
+                eprintln!("mfdk: fault record not cleared: {e}");
+            }
+        }
         self.exchange.with(|c, _| c.set_fault(fault));
         let (Some((held, _)), Some(halted)) = (self.open, halted) else {
             return;
@@ -1364,7 +1436,8 @@ mod tests {
         view.publish(Halts::new([Some((20, 40)), None]), None);
         let (fault, _faults) = ring(4);
         let (skip, skips) = ring(IN_FLIGHT);
-        let mut catch = Catch::new(record, view, fault, skip);
+        let (_applied, applied) = ring(1);
+        let mut catch = Catch::new(record, view, (fault, skip), applied);
         let (ask, mut asks) = ring(IN_FLIGHT);
         let (_answer, answers) = ring(IN_FLIGHT);
         let mut fence = ContactFence {

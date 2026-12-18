@@ -180,20 +180,32 @@ before it:
 
 ```text
 restore the snapshot, replay the log
-advance up to the tick boundary before the record's tick
+  (the reducer waits until the log follows a leader and applied the
+   newest commit a voter it heard reported)
+advance up to the tick boundary before the record's tick, one tick
+  boundary at a time (Reducer::restart)
 Recorded::halts(Commands::last()) names the tick
   -> Commands::halt(stage, tick, the record's first command)
      the tick is reduced to first, then halted on
 otherwise -> no halt: the state differs from the one that faulted
 ```
 
+The record names the command applied last before the faulted tick: the
+reducer captures `Commands::last()` before it takes each tick's
+commands, and hands it to the tick thread with the commands the tick
+applies, which the thread enters with each call. The record is cleared
+once a tick at or after its fault ran `process` without a fault: the
+state has moved past it. While the restart halts at the fault, the
+record stays, and a restart then halts again.
+
 The reducer runs ahead of processing, so the snapshot can also sit past
 that boundary, and a state restored from it cannot be reduced back to
 it. Unless no command applied from the faulted tick up to the
 snapshot's boundary, `Commands::last()` is then not the record's, and
 the replica restarts unhalted with the commands the fault fell on
-applied. That is bounded and does not crash-loop: a Void of one of them
-diverges the replica.
+applied. That is bounded and does not crash-loop: if the restored state
+faults again, that fault is recorded on it, and the next restart halts
+on it. A Void of one of the commands diverges the replica.
 
 A record whose first command is no longer pending, because a verdict
 voiding it committed before the restart, halts nothing: the tick no
@@ -239,6 +251,24 @@ at the latest A_v of every Void in force, and past it while any of them
 is held unresolved. A fault that falls on no command ends once a later
 tick is processed.
 
+Until processing resumes, the reducer's take reaches into the hold only
+at its end, the latest A_v among the Voids applied so far, and then
+takes the hold's commands in one step. The hold is the replica's own,
+from its own fault, so a snapshot does not carry it, and the snapshots
+of a replica in a hold and of one that never faulted are equal at the
+same log index from A_v on. A replica that installs a snapshot or
+restarts during a hold takes the hold's commands at their ticks, and a
+later Void of one of them marks it diverged: loud and bounded, it
+diverges and resyncs once. The leader writes one entry per Void, so a
+replica can take between two Voids of one fault. Each Void has its own
+A_v, stamped at least the lead past the estimate, or it is not written.
+A later Void with an A_v no later than the hold's end therefore commits
+before the take reaches into the hold, and finds the hold's commands
+pending, as on a replica that applied the Voids together. One with a
+later A_v commits before every replica takes the tick at its own A_v. A
+replica whose narrower fault resumed before such a Void, and which has
+applied the command it voids, is marked diverged and resyncs.
+
 A Void takes effect at the `Commands::record` of a take that reaches
 A_v, unless the replica holds it unresolved: it learned the Void's
 commit past its apply deadline, as every voter does when the commit
@@ -267,10 +297,10 @@ Every replica opens the record at `fault` in its store directory,
 `MFDK_STORE`, and installs the handler at start; a fault the record
 holds then is written to stderr as one line, `mfdk: fault record:`, with
 its cause and call. The tick thread of a hard-rt domain arms a slot and
-enters each `process` call with the tick's start, so a fatal signal in
-it is recorded. The call names no commands yet, and a restart does not
-yet halt on the record. A panic in `process` does not end the process,
-and writes no record:
+enters each `process` call with the tick's start, the command applied
+last before the tick and the first 64 the tick applies, so a fatal
+signal in it is recorded with them. A panic in `process` does not end
+the process, and writes no record:
 
 ```text
 tick thread                             decider thread, off RT

@@ -25,7 +25,7 @@ use crate::admission::{Admission, to_enable, too_old};
 use crate::baseline::{Current, Naming, Splice};
 use crate::contact::Contact;
 use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
-use crate::entry::{Batch, Body, CommandDigest, CommandId, Entry, Envelope, Verdict, When};
+use crate::entry::{Batch, Body, CommandDigest, CommandId, Entry, Envelope, Stamp, Verdict, When};
 use crate::stamp::Lead;
 use crate::timeline::{Commands, Slot};
 
@@ -238,10 +238,11 @@ impl Leader {
         let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
         contact.raise_floor(floor);
         let build = contact.build_lead(now);
-        let restamp_at = self
+        let stamp = self
             .lead
-            .stamp(math, floor, build, When::Immediate, true, term)
-            .apply_at;
+            .stamp(math, floor, build, When::Immediate, true, term);
+        let restamp_at = stamp.apply_at;
+        let void_at = void_stamp(stamp, e);
         let faults = contact.faults(now);
         let placed = placed(log);
         let mut entries = Vec::new();
@@ -253,9 +254,11 @@ impl Leader {
             if let Some((a_v, count)) = commands.void_at(index) {
                 let verdict = if contact.applied_by_some(index, a_v, now) || a_v >= restamp_at {
                     Verdict::Stands
-                } else if contact.processed_or_holding(index, a_v, now) {
+                } else if let Some(apply_ns) = void_at
+                    && contact.processed_or_holding(index, a_v, now)
+                {
                     Verdict::Restamp {
-                        apply_ns: restamp_at,
+                        apply_ns,
                         count: count.saturating_add(1),
                     }
                 } else {
@@ -371,10 +374,11 @@ impl Leader {
         let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
         contact.raise_floor(floor);
         let build = contact.build_lead(now);
-        let apply_ns = self
+        let stamp = self
             .lead
-            .stamp(math, floor, build, When::Immediate, true, self.term)
-            .apply_at;
+            .stamp(math, floor, build, When::Immediate, true, self.term);
+        // A short stamp holds back this call's Voids only.
+        let void_at = void_stamp(stamp, e);
         let mut entries = Vec::new();
         for slot in covered {
             let id = (slot.1, slot.2);
@@ -383,7 +387,10 @@ impl Leader {
             }
             let void = match on_fault(engines, &contact.seen(&slot, now), capped(contact, slot.0)) {
                 FaultVerdict::Wait => continue,
-                FaultVerdict::Void(stage) => Some((stage, apply_ns)),
+                FaultVerdict::Void(stage) => match void_at {
+                    Some(apply_ns) => Some((stage, apply_ns)),
+                    None => continue,
+                },
                 FaultVerdict::Stands | FaultVerdict::Resync(_) => None,
             };
             self.faulted.insert(id);
@@ -592,6 +599,18 @@ fn placed(log: &[(u64, Entry)]) -> BTreeMap<Slot, &Envelope> {
         .collect()
 }
 
+/// A fault Void's apply point A_v from `stamp`, `None` when it lies short
+/// of the stamp's lead past the estimate `e`: a replica that resumed on an
+/// earlier verdict of the fault takes no tick of its hold before the
+/// latest A_v it applied, so a later verdict must commit before the tick
+/// at its own A_v on every replica. Such a Void is not written. The index
+/// math rounds each instant to the nearest ns, so a stamp counted from the
+/// estimate's tick can lie 1 ns short of `e` plus the lead counted apart;
+/// that rounding is not short.
+fn void_stamp(stamp: Stamp, e: u64) -> Option<u64> {
+    (stamp.apply_at.saturating_add(1) >= e.saturating_add(stamp.lead)).then_some(stamp.apply_at)
+}
+
 #[cfg(test)]
 mod tests {
     use mfdk_time::{Harness, Rate};
@@ -605,6 +624,22 @@ mod tests {
     const MS: u64 = 1_000_000;
     const S: u64 = 1_000 * MS;
     const NOW: u64 = 3_600 * S;
+
+    // A fault Void is written only with an A_v at least its stamp's lead
+    // past the estimate, less the 1 ns the index math rounds by, so every
+    // replica applies it before it takes the tick at A_v.
+    #[test]
+    fn a_void_short_of_its_lead_is_not_stamped() {
+        let stamp = |apply_at| Stamp {
+            apply_at,
+            floor: 0,
+            lead: 30,
+            late_by: 0,
+            term: 1,
+        };
+        assert_eq!(void_stamp(stamp(129), 100), Some(129));
+        assert_eq!(void_stamp(stamp(128), 100), None);
+    }
 
     fn leader() -> Leader {
         let rate = Rate::new(50, 1).unwrap();
@@ -1112,6 +1147,41 @@ mod tests {
         c.set_processed(Some(NOW), None);
         let (entries, _) = l.faults(&Harness, &mut c, &log, |_, _| true, 1, NOW);
         assert_eq!(entries.len(), 1, "decided once E is known");
+    }
+
+    // At 48000/1024 a tick is no whole number of ns, and the index math
+    // rounds each instant to the nearest one: a stamp the lead past an
+    // estimate on the grid can lie 1 ns short of the estimate plus the
+    // lead counted apart. A fault's Void is written at every estimate.
+    #[test]
+    fn a_void_is_stamped_at_every_estimate_on_a_rounding_grid() {
+        use mfdk_time::IndexMath;
+        let rate = Rate::new(48000, 1024).unwrap();
+        let first = Harness.first_index_from(rate, NOW);
+        for i in first..first + 3 {
+            let e = Harness.time_of(rate, i);
+            let mut c = contact();
+            c.set_processed(Some(e), None);
+            let slot = (e, 2, 0);
+            c.set_fault(Some(crate::report::Fault {
+                stage: crate::decide::Stage::Process,
+                at: e,
+                commands: Some((slot, slot)),
+            }));
+            let mut batch = Batch::new(e, e);
+            let stamp = crate::entry::Stamp {
+                apply_at: e,
+                floor: e,
+                lead: 0,
+                late_by: 0,
+                term: 1,
+            };
+            batch.push(envelope(1, None, e, 0), stamp).unwrap();
+            let log = [(2, batch.finish())];
+            let mut l = Leader::new(Lead::new(&Harness, rate, 30 * MS));
+            let (entries, _) = l.faults(&Harness, &mut c, &log, |_, _| true, 1, e);
+            assert_eq!(entries.len(), 1, "estimate at index {i}");
+        }
     }
 
     // A leader whose first call in a new term decides faults enters that
