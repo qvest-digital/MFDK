@@ -249,6 +249,17 @@ impl Replica {
     /// empty store that never held the set's records initialises the set;
     /// every other voter waits to be added.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
+        Replica::start_on(tai_now, s, var)
+    }
+
+    /// As [`Replica::start`], its contact exchange on the TAI clock `tai`
+    /// ([`Exchange::start_on`]): a test offsets it.
+    #[doc(hidden)]
+    pub fn start_on(
+        tai: fn() -> u64,
+        s: Setup<'_>,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Replica, Exit> {
         let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
         let component = &s.descriptor["components"][0];
         let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
@@ -361,13 +372,13 @@ impl Replica {
         contact.set_built(!state_missing, false);
         contact.restore(commands.get().observed());
         let exchange = Arc::new(
-            Exchange::start(
+            Exchange::start_on(
+                tai,
                 contact,
                 raft.clone(),
                 peers.iter().map(|p| (p.id, p.contact.clone())).collect(),
                 contact_listener,
-                acceptor,
-                connector,
+                (acceptor, connector),
                 endpoint.clone(),
             )
             .map_err(|e| Exit::error(format!("contact: {e}")))?,

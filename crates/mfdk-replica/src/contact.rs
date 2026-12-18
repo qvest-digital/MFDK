@@ -3282,6 +3282,33 @@ mod tests {
         assert!(cs[1].clock_verified(end + 4 * PERIOD));
     }
 
+    // A step that leaves a voter's clock more than g from every peer, ahead
+    // or behind, keeps it unverified for as long as the offset lasts, far
+    // past the 64 exchanges an estimate draws on: each fresh exchange
+    // places it outside g. Back within g after a second step, it verifies.
+    #[test]
+    fn a_step_past_g_keeps_the_voter_unverified_while_it_lasts() {
+        let past = (T.g + MS) as i64;
+        for off in [past, -past] {
+            let mut cs = mesh(3);
+            let end = START + 10 * PERIOD;
+            skewed(&mut cs, &[0, 0, 0], START, end, 100_000);
+            assert!(cs[1].clock_verified(end));
+            let local = |t: u64| t.checked_add_signed(off).unwrap();
+            cs[1].clock_step(local(end));
+            let back = end + 200 * PERIOD;
+            for t in (end..back).step_by(PERIOD as usize) {
+                skewed(&mut cs, &[0, off, 0], t, t + PERIOD, 100_000);
+                let at = local(t + PERIOD);
+                assert!(!cs[1].clock_verified(at), "{off} ns off at {t}");
+            }
+            assert!(cs[1].clock_offset(1).is_some(), "fresh exchanges");
+            cs[1].clock_step(back);
+            skewed(&mut cs, &[0, 0, 0], back, back + 4 * PERIOD, 100_000);
+            assert!(cs[1].clock_verified(back + 4 * PERIOD), "{off} ns back");
+        }
+    }
+
     // The witness's contact thread runs the step detector at each wake:
     // TAI moving 10 ms against the monotonic clock between two wakes is a
     // step, which drops the exchanges; the same advance on both clocks is

@@ -34,8 +34,9 @@ fn stepping_tai() -> u64 {
 
 // A witness alone in its set, on a TAI clock the test steps 50 ms ahead of
 // the monotonic clock, well past g/2 of 3 ms: its contact thread detects
-// the step. A wake whose bracket is wider than the step hides it, so the
-// clock steps again until one is seen.
+// the step. A step before the thread's first wake has no reading to be
+// compared with, and a wake whose bracket is wider than the step hides
+// it, so the clock steps again until one is seen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_witness_contact_thread_detects_a_clock_step() {
     let ca = Ca::new();

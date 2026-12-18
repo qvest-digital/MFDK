@@ -121,6 +121,16 @@ impl Set {
         k: u32,
         config_hash: [u8; 32],
     ) -> Result<Replica, mfdk_runtime::exit::Exit> {
+        self.engine_on(k, config_hash, tai_now)
+    }
+
+    /// As [`Set::engine`], its contact exchange on the TAI clock `tai`.
+    pub fn engine_on(
+        &self,
+        k: u32,
+        config_hash: [u8; 32],
+        tai: fn() -> u64,
+    ) -> Result<Replica, mfdk_runtime::exit::Exit> {
         let replica = start::Replica {
             witness: self.witness,
             engines: self.engines,
@@ -150,7 +160,7 @@ impl Set {
             descriptor: &descriptor,
             timing: TIMING,
         };
-        Replica::start(setup, var)
+        Replica::start_on(tai, setup, var)
     }
 
     /// Starts the witness on `runtime`.

@@ -192,6 +192,7 @@ impl Exchange {
     /// As [`Exchange::start`], on the TAI clock `tai` in place of
     /// [`tai_now`]: a test steps it. The contact thread still sleeps on the
     /// kernel's.
+    #[doc(hidden)]
     pub fn start_on(
         tai: fn() -> u64,
         contact: Contact,
