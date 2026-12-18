@@ -10,7 +10,11 @@ publish = false
 [dependencies]
 # sigtimedwait for SIGTERM, SIGINT and SIGHUP.
 libc = "0.2"
+mfdk-obs = { path = "../mfdk-obs" }
 mfdk-replica = { path = "../mfdk-replica" }
+# The witness's raft state, for its series.
+openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # ring builds with a C compiler alone, musl's included.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

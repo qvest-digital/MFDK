@@ -13,6 +13,7 @@
 
 pub mod build_info;
 pub mod cgroup;
+pub mod health;
 pub mod log;
 pub mod metrics;
 pub mod ops;

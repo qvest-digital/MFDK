@@ -57,6 +57,7 @@ use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::UNITS;
+use mfdk_replica::witness::Readiness;
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::Armed;
 use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
@@ -90,6 +91,9 @@ pub const T_DRAIN: Duration = Duration::from_nanos(mfdk_replica::depart::T_DRAIN
 const LEAD_NS: u64 = 50_000_000;
 /// How often the main thread looks at the lane between signals.
 const POLL: Duration = Duration::from_millis(10);
+/// How often the supervisor publishes `/status`, `/delivering` and
+/// `/replicas`.
+const PUBLISH: Duration = Duration::from_millis(100);
 /// What a replica's release after its departure leaves of the grace,
 /// counted from the signal: the exit and its termination message land
 /// before the kubelet's SIGKILL.
@@ -1202,6 +1206,11 @@ where
         let mut told_steps = 0;
         let mut draining: Option<(Drain, Instant)> = None;
         let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
+        // An established replica's probe stays ready through T_unready
+        // unhealthy.
+        let mut probe = Readiness::default();
+        let mut published: Option<Instant> = None;
+        obs.health.start((8 * tau).max(1_000_000_000));
         // Once the lane was asked to stop, the arrival observer ends within
         // the same bound.
         while !lane_end.is_finished() || term.is_some() && control.runs(ARRIVALS) {
@@ -1232,12 +1241,16 @@ where
                 }
                 match step {
                     Step::HandOver => {}
-                    Step::Wait { .. } | Step::Write { .. } => unready = true,
+                    Step::Wait { .. } | Step::Write { .. } => {
+                        unready = true;
+                        obs.health.drain();
+                    }
                     Step::Leave(left) => {
                         if d.timed_out() {
                             obs.gate_timed_out();
                         }
                         report_ready(false);
+                        obs.health.drain();
                         unfinished = left;
                         stop.store(true, Ordering::Release);
                         let now = Instant::now();
@@ -1268,6 +1281,7 @@ where
                     }
                     None => {
                         report_ready(false);
+                        obs.health.drain();
                         stop.store(true, Ordering::Release);
                         term = Some((Instant::now(), T_DRAIN));
                     }
@@ -1345,6 +1359,7 @@ where
             // The lane raised it, and the report saying so may be dropped.
             let _ = schedule.raise_margin(margin_in_force.load(Ordering::Acquire));
             let mut verified = true;
+            let mut voters = Vec::new();
             if let Some((r, _)) = &replica {
                 let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
                 if withdrawn != was_withdrawn {
@@ -1357,6 +1372,11 @@ where
                     was_withdrawn = withdrawn;
                 }
                 let m = r.raft.metrics().borrow().clone();
+                voters = m
+                    .membership_config
+                    .membership()
+                    .voter_ids()
+                    .collect::<Vec<_>>();
                 let sample = r.exchange.with(|c, at| obs::ReplicaSample {
                     role: role_name(m.state),
                     term: m.current_term,
@@ -1370,15 +1390,24 @@ where
                 verified = sample.verified;
                 obs.replica(sample);
             }
+            let clock = ClockStatus::read(&math).ok();
             obs.sample(obs::Sample {
                 steps: stepped,
                 dropped: reports.dropped(),
                 unlocked: reports.unlocked(),
                 leaked: reports.leaked(),
-                kernel_tai: ClockStatus::read(&math).ok().map(|c| c.kernel_tai_offset_s),
+                kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
             });
             let is_ready = !unready && threads.fifo() && ready(&schedule, settled.newest, now);
             report_ready(is_ready);
+            let probed = match &replica {
+                None => is_ready,
+                Some((r, _)) => {
+                    let majority = r.exchange.with(|c, at| c.majority_contact(at));
+                    probed(&mut probe, is_ready, majority, now)
+                }
+            };
+            obs.health.set_ready(probed);
             if !matches!(obs.lifecycle(), Some("draining" | "restart_wait")) {
                 obs.set_lifecycle(match () {
                     _ if is_ready => "producing",
@@ -1386,6 +1415,39 @@ where
                     _ if !verified => "clock_unverified",
                     _ => "starting",
                 });
+            }
+            if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
+                published = Some(Instant::now());
+                let rt = (threads.strict, threads.require_fifo);
+                obs.publish_status(probed, clock, stepped, rt);
+                let outputs: Vec<Value> = booking
+                    .outputs
+                    .iter()
+                    .map(|o| json!({"name": o.name, "newestWritten": settled.newest, "atClock": is_ready}))
+                    .collect();
+                obs.health
+                    .publish("/delivering", json!({ "outputs": outputs }));
+                if let Some((r, _)) = &replica {
+                    let set = r.exchange.with(|c, at| {
+                        voters
+                            .iter()
+                            .map(|&id| {
+                                let heard = c.heard(id).map(|(sent, own)| {
+                                    json!({
+                                        "agoNs": at.saturating_sub(sent),
+                                        "role": format!("{:?}", own.role).to_lowercase(),
+                                        "ready": own.ready,
+                                        "withdrawn": own.withdrawn.is_some(),
+                                        "clockVerified": own.clock_verified,
+                                        "diverged": own.diverged,
+                                    })
+                                });
+                                json!({"id": id.to_string(), "self": id == r.id, "heard": heard})
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    obs.health.publish("/replicas", json!({ "voters": set }));
+                }
             }
         }
         let ended = lane_end
@@ -1727,6 +1789,12 @@ fn schedules<M: IndexMath + Copy>(
     Ok((schedule, replica::Capped::new(schedule, inputs, block)?))
 }
 
+/// A replica's `/readyz`: ready once it was ready, and from then on until
+/// it was unhealthy, not ready or out of majority contact, for T_unready.
+fn probed(probe: &mut Readiness, ready: bool, majority: bool, now: u64) -> bool {
+    probe.observe(ready, ready && majority, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1737,6 +1805,28 @@ mod tests {
     use mfdk_rt::ring::ring;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    // A replica's /readyz is held through T_unready once established: a
+    // lost majority or a not ready turn shorter than that keeps it in the
+    // Service, a longer one takes it out, and one healthy turn restarts
+    // the count. A singleton's is its readiness as it stands.
+    #[test]
+    fn a_replicas_readiness_holds_through_t_unready() {
+        let t = mfdk_replica::witness::T_UNREADY_NS;
+        let mut p = Readiness::default();
+        assert!(
+            !probed(&mut p, false, true, 0),
+            "not ready before its first ready"
+        );
+        assert!(!probed(&mut p, false, false, 1));
+        assert!(probed(&mut p, true, true, 2));
+        assert!(probed(&mut p, true, false, 3), "majority lost at 3");
+        assert!(probed(&mut p, false, false, 3 + t - 1));
+        assert!(!probed(&mut p, true, false, 3 + t), "T_unready unhealthy");
+        assert!(probed(&mut p, true, true, 4 + t), "healthy again");
+        assert!(probed(&mut p, false, true, 5 + t), "not ready at 5 + t");
+        assert!(!probed(&mut p, true, false, 5 + 2 * t));
+    }
 
     fn singleton(compute: u64) -> Schedule<Harness> {
         let timing = Timing {

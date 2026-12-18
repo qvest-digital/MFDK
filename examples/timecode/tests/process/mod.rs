@@ -112,6 +112,17 @@ pub fn refused(out: &Output, why: &str) {
     assert!(msg.is_some_and(|m| m.contains(why)), "{stdout}");
 }
 
+/// The body of a GET of `path` on the ops listener at `addr`.
+pub fn ops_get(addr: &str, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out.split_once("\r\n\r\n").unwrap().1.to_owned()
+}
+
 /// A log line: one JSON object with the fields every record carries.
 fn record(line: &str) -> serde_json::Value {
     let r: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
@@ -352,6 +363,32 @@ impl Set {
             .map(|(_, lines)| wait_for(lines, "mfdk: ready"))
             .collect();
         self.commit_alike(self.engines.len());
+        // Each engine's /replicas names every engine of the set, itself
+        // among them once.
+        for s in &said {
+            let addr = s
+                .lines()
+                .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let voters = loop {
+                let page = ops_get(addr, "/replicas");
+                if let Some(v) = serde_json::from_str::<serde_json::Value>(&page)
+                    .ok()
+                    .and_then(|p| p["voters"].as_array().cloned())
+                    .filter(|v| v.len() >= self.engines.len())
+                {
+                    break v;
+                }
+                assert!(Instant::now() < deadline, "{page}");
+                thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(
+                voters.iter().filter(|v| v["self"] == true).count(),
+                1,
+                "{voters:?}"
+            );
+        }
         (children, said)
     }
 

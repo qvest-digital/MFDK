@@ -4,7 +4,7 @@
     "info": "any value; only in info series",
     "input": "an input port name of the descriptor",
     "output": "an output port name of the descriptor",
-    "slot": "a replica slot: its ordinal"
+    "slot": "a replica slot: its ordinal, or w for the witness"
   },
   "series": [
     {
@@ -20,7 +20,7 @@
         "domain_runtime": "info",
         "libmxl_sha256": "info"
       },
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -30,10 +30,10 @@
       "unit": "",
       "help": "1, labelled with the profile and the replica slot",
       "labels": {
-        "profile": ["singleton", "lockstep", "2w"],
+        "profile": ["singleton", "lockstep", "2w", "witness"],
         "replica": "slot"
       },
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -55,7 +55,7 @@
       "unit": "seconds",
       "help": "Time the container's cgroup was throttled by its CPU limit",
       "labels": {},
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -65,7 +65,7 @@
       "unit": "ratio",
       "help": "Share of the last 10 s in which a task of the container's cgroup waited for a CPU",
       "labels": {},
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -90,7 +90,7 @@
       "labels": {
         "thread": ["tick", "supervisor"]
       },
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -209,7 +209,7 @@
       "labels": {
         "role": ["leader", "follower", "candidate", "learner", "shutdown"]
       },
-      "profiles": ["lockstep", "2w"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -219,7 +219,7 @@
       "unit": "",
       "help": "The log's current term",
       "labels": {},
-      "profiles": ["lockstep", "2w"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -229,7 +229,7 @@
       "unit": "",
       "help": "The newest log index this voter knows committed",
       "labels": {},
-      "profiles": ["lockstep", "2w"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -239,7 +239,7 @@
       "unit": "",
       "help": "The newest log index this voter applied",
       "labels": {},
-      "profiles": ["lockstep", "2w"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -322,7 +322,7 @@
       "unit": "",
       "help": "1 while the voter's clock is verified against its peers",
       "labels": {},
-      "profiles": ["lockstep", "2w"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -332,7 +332,7 @@
       "unit": "seconds",
       "help": "The clock guard g in force",
       "labels": {},
-      "profiles": ["lockstep", "2w"],
+      "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -384,7 +384,7 @@
       "labels": {
         "thread_class": ["rt", "control"]
       },
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -394,7 +394,7 @@
       "unit": "",
       "help": "Log records over their event's rate limit",
       "labels": {},
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },
@@ -405,6 +405,36 @@
       "help": "Reports of the tick thread lost because their ring was full",
       "labels": {},
       "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_witness_log_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "Bytes the witness's store holds, purged entries not yet compacted included",
+      "labels": {},
+      "profiles": ["witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_witness_log_cap_bytes",
+      "type": "gauge",
+      "unit": "bytes",
+      "help": "The witness's log cap, past which only engines in contact keep the log",
+      "labels": {},
+      "profiles": ["witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_witness_late",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the witness's measured w over its engine peers is above the w in force",
+      "labels": {},
+      "profiles": ["witness"],
       "stability": "stable",
       "since": "0.1.0"
     }

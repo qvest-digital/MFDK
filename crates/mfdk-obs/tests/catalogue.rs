@@ -29,11 +29,17 @@ fn the_reference_documents_each_event() {
     }
 }
 
-// The runtime and the replica write their log through the catalogue
-// only: a line on stderr would be neither JSON nor rate limited.
+// The runtime, the replica and the witness write their log through the
+// catalogue only: a line on stderr would be neither JSON nor rate
+// limited.
 #[test]
 fn the_runtime_writes_no_line_of_its_own() {
-    for dir in ["crates/mfdk-runtime/src", "crates/mfdk-replica/src"] {
+    let dirs = [
+        "crates/mfdk-runtime/src",
+        "crates/mfdk-replica/src",
+        "crates/mfdk-witness/src",
+    ];
+    for dir in dirs {
         for entry in std::fs::read_dir(Path::new(ROOT).join(dir)).unwrap() {
             let path = entry.unwrap().path();
             let text = std::fs::read_to_string(&path).unwrap();
@@ -60,5 +66,39 @@ fn describe_reserves_every_subsystem_of_the_catalogue() {
     for event in events::ALL {
         let subsystem = event.id.split('.').next().unwrap();
         assert!(RESERVED_FUNCTION_NAMES.contains(&subsystem), "{}", event.id);
+    }
+}
+
+// The shipped alert rules and dashboard name only series of the schema,
+// so a renamed or removed series cannot leave a rule that never fires.
+#[test]
+fn the_rules_and_the_dashboard_name_series_of_the_schema() {
+    let schema = mfdk_obs::metrics::schema();
+    let known = |name: &str| {
+        let base = ["_bucket", "_sum", "_count"]
+            .iter()
+            .find_map(|s| name.strip_suffix(s))
+            .unwrap_or(name);
+        schema
+            .series
+            .iter()
+            .any(|s| s.name == name || s.name == base)
+    };
+    for file in [
+        "alerts/mfdk.rules.yaml",
+        "alerts/mfdk.rules.test.yaml",
+        "dashboards/mfdk-function.json",
+    ] {
+        let text = std::fs::read_to_string(Path::new(ROOT).join(file)).unwrap();
+        let mut named = 0;
+        for (i, _) in text.match_indices("mfdk_") {
+            let name: String = text[i..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            assert!(known(&name), "{file}: {name} is not in the schema");
+            named += 1;
+        }
+        assert!(named > 0, "{file} names no series");
     }
 }

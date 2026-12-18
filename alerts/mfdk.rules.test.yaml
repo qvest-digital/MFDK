@@ -1,0 +1,103 @@
+# promtool test rules alerts/mfdk.rules.test.yaml: each alert fires on
+# the fault it names, for its booking only, and not without the fault.
+rule_files: [mfdk.rules.yaml]
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'up{namespace="a", release="r", function="f", pod="r-0"}'
+        values: '1 0x12'
+      - series: 'up{namespace="a", release="q", function="f", pod="q-0"}'
+        values: '1x12'
+      - series: 'mfdk_tick_total{namespace="a", release="r", output="o"}'
+        values: '0+1000x40'
+      - series: 'mfdk_tick_deadline_misses_total{namespace="a", release="r", output="o"}'
+        values: '0+2x40'
+      - series: 'mfdk_tick_total{namespace="a", release="q", output="o"}'
+        values: '0+1000x40'
+      - series: 'mfdk_tick_deadline_misses_total{namespace="a", release="q", output="o"}'
+        values: '0x40'
+      - series: 'mfdk_output_member_state{namespace="a", release="r", output="o", state="withheld"}'
+        values: '0 1x8'
+      - series: 'mfdk_replica_diverged{namespace="a", release="r", pod="r-1", output="o"}'
+        values: '0 1'
+      - series: 'mfdk_replica_departure_gate_timeouts_total{namespace="a", release="r", pod="r-1"}'
+        values: '0 1x4'
+      - series: 'mfdk_replica_process_fault_unattributed{namespace="a", release="r", pod="r-0"}'
+        values: '0 1'
+      - series: 'mfdk_clock_verified{namespace="a", release="r", pod="r-0"}'
+        values: '1 0x8'
+      - series: 'mfdk_clock_verified{namespace="a", release="r", pod="r-1"}'
+        values: '1x8'
+      - series: 'mfdk_process_cpu_throttled_seconds_total{namespace="a", release="r", pod="r-0"}'
+        values: '0+1x40'
+      - series: 'mfdk_rt_setup{namespace="a", release="r", step="fifo", outcome="degraded"}'
+        values: '0 1'
+      - series: 'mfdk_log_records_dropped_total{namespace="a", release="r", thread_class="rt"}'
+        values: '0+1x40'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="r", state="restart_wait"}'
+        values: '0 1'
+      - series: 'mfdk_witness_late{namespace="a", release="r", pod="r-w-0"}'
+        values: '0 1x2'
+      - series: 'mfdk_witness_log_bytes{namespace="a", release="r", pod="r-w-0"}'
+        values: '0 8000000x60'
+      - series: 'mfdk_witness_log_cap_bytes{namespace="a", release="r", pod="r-w-0"}'
+        values: '9437184x60'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: MfdkDown, exp_alerts: []}
+      - eval_time: 3m
+        alertname: MfdkDown
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: r}
+      - eval_time: 10m
+        alertname: MfdkDeadlineMisses
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 30s, alertname: MfdkOutputWithholding, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MfdkOutputWithholding
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 0s, alertname: MfdkReplicaDiverged, exp_alerts: []}
+      - eval_time: 15s
+        alertname: MfdkReplicaDiverged
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: r}
+      - eval_time: 1m
+        alertname: MfdkRollStuck
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - eval_time: 15s
+        alertname: MfdkProcessFaultUnattributed
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: r}
+      - {eval_time: 30s, alertname: MfdkClockUnverified, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MfdkClockUnverified
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - eval_time: 10m
+        alertname: MfdkCpuThrottled
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - eval_time: 15s
+        alertname: MfdkRtDegraded
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - eval_time: 10m
+        alertname: MfdkTelemetryDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - eval_time: 15s
+        alertname: MfdkRestartWaiting
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: r}
+      - eval_time: 30s
+        alertname: MfdkWitnessLate
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 5m, alertname: MfdkWitnessLogNearCap, exp_alerts: []}
+      - eval_time: 12m
+        alertname: MfdkWitnessLogNearCap
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}

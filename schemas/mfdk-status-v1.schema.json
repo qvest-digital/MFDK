@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/qvest-digital/MFDK/schemas/mfdk-status-v1.schema.json",
+  "title": "mfdk-status/v1",
+  "type": "object",
+  "required": ["build", "lifecycle", "ready", "rtSteps", "rt", "clock", "outputs", "replica"],
+  "additionalProperties": false,
+  "properties": {
+    "build": {
+      "type": "object",
+      "required": ["mfdkVersion", "function", "computeVersion", "compatKey", "profile", "slot", "domainRuntime", "libmxlSha256"],
+      "additionalProperties": false,
+      "properties": {
+        "mfdkVersion": {"type": "string"},
+        "function": {"type": "string"},
+        "computeVersion": {"type": "integer", "minimum": 0},
+        "compatKey": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "profile": {"enum": ["singleton", "lockstep", "2w"]},
+        "slot": {"type": "integer", "minimum": 0},
+        "domainRuntime": {"type": "string"},
+        "libmxlSha256": {"type": "string", "pattern": "^([0-9a-f]{64})?$"}
+      }
+    },
+    "lifecycle": {"enum": ["starting", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]},
+    "ready": {"type": "boolean"},
+    "rtSteps": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["outcome", "detail"],
+        "additionalProperties": false,
+        "properties": {
+          "outcome": {"enum": ["ok", "degraded", "off"]},
+          "detail": {"type": "string"}
+        }
+      }
+    },
+    "rt": {
+      "type": "object",
+      "required": ["strict", "requireFifo"],
+      "additionalProperties": false,
+      "properties": {
+        "strict": {"type": "boolean"},
+        "requireFifo": {"type": "boolean"}
+      }
+    },
+    "clock": {
+      "type": "object",
+      "required": ["kernelTaiOffsetS", "clockOffsetS", "steps"],
+      "additionalProperties": false,
+      "properties": {
+        "kernelTaiOffsetS": {"type": ["integer", "null"]},
+        "clockOffsetS": {"type": ["integer", "null"]},
+        "steps": {"type": "integer", "minimum": 0}
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "member", "ticks"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string"},
+          "member": {"enum": ["committing", "withheld", "fenced", "stopped"]},
+          "ticks": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "replica": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["role", "term", "commitIndex", "appliedIndex", "clockVerified", "guardNs", "diverged", "committedLate"],
+          "additionalProperties": false,
+          "properties": {
+            "role": {"enum": ["leader", "follower", "candidate", "learner", "shutdown"]},
+            "term": {"type": "integer", "minimum": 0},
+            "commitIndex": {"type": "integer", "minimum": 0},
+            "appliedIndex": {"type": "integer", "minimum": 0},
+            "clockVerified": {"type": "boolean"},
+            "guardNs": {"type": "integer", "minimum": 0},
+            "diverged": {"type": "boolean"},
+            "committedLate": {"type": "integer", "minimum": 0}
+          }
+        }
+      ]
+    }
+  }
+}

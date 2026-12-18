@@ -59,7 +59,7 @@ pub struct Spec {
     pub labels: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub buckets: Vec<f64>,
-    /// The profiles whose processes export it.
+    /// The profiles whose processes export it, and `witness`.
     pub profiles: Vec<String>,
     pub stability: String,
     pub since: String,
@@ -521,7 +521,7 @@ mod tests {
             }
             for p in &spec.profiles {
                 assert!(
-                    ["singleton", "lockstep", "2w"].contains(&p.as_str()),
+                    ["singleton", "lockstep", "2w", "witness"].contains(&p.as_str()),
                     "{}: {p}",
                     spec.name
                 );

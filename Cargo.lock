@@ -1054,6 +1054,7 @@ dependencies = [
 name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
  "mfdk",
  "mfdk-mxl",
@@ -1165,6 +1166,7 @@ dependencies = [
 name = "mfdk-runtime"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
  "mfdk",
  "mfdk-describe",
@@ -1205,7 +1207,10 @@ name = "mfdk-witness"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "mfdk-obs",
  "mfdk-replica",
+ "openraft",
+ "serde_json",
  "tokio",
  "tokio-rustls",
 ]
