@@ -49,11 +49,15 @@ macro_rules! fixture {
         mod $m {
             use super::*;
 
+            #[derive(Default, mfdk::Snapshot)]
             pub struct $ty;
 
             impl mfdk::Function for $ty {
                 const NAME: &'static str = $name;
                 const COMPUTE_VERSION: u32 = 1;
+                fn mfdk_snapshot() -> bool {
+                    true
+                }
             }
 
             impl Component for $ty {

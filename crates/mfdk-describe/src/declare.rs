@@ -138,6 +138,15 @@ pub trait Function {
     const NAME: &'static str;
     /// The version of its content computation.
     const COMPUTE_VERSION: u32;
+
+    /// Whether the function's type derives
+    /// [`Snapshot`](crate::signal::Snapshot), as `#[mfdk::function]` finds
+    /// out ([`crate::signal::probe`]): the signal state of an `unbounded`
+    /// component is copied to a joiner by it.
+    #[doc(hidden)]
+    fn mfdk_snapshot() -> bool {
+        false
+    }
 }
 
 /// A top-level parameter, as the const `#[derive(Parameters)]` emits for

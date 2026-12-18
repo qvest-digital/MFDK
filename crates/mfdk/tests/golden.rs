@@ -82,12 +82,15 @@ macro_rules! function {
     ($name:ident, $quirk:expr) => {
         // `#[mfdk::function]` would add a test of a committed descriptor,
         // which this crate has none of, so the entry points are spelled out.
-        #[derive(Default)]
+        #[derive(Default, mfdk::Snapshot)]
         pub struct $name(u8);
 
         impl Function for $name {
             const NAME: &'static str = "copy";
             const COMPUTE_VERSION: u32 = 2;
+            fn mfdk_snapshot() -> bool {
+                true
+            }
         }
 
         impl Entry for $name {

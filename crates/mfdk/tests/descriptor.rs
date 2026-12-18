@@ -72,10 +72,14 @@ macro_rules! component {
         ));
     };
     ($name:ident, $state:ty, $describe:expr, $plan:expr) => {
+        #[derive(Default, mfdk::Snapshot)]
         pub struct $name;
         impl Function for $name {
             const NAME: &'static str = "fixture";
             const COMPUTE_VERSION: u32 = 1;
+            fn mfdk_snapshot() -> bool {
+                true
+            }
         }
         impl Component for $name {
             type Config = Config;
@@ -491,6 +495,47 @@ impl Component for Nameless {
     fn describe(d: &mut Describe) {
         base(d);
     }
+}
+
+/// An unbounded component whose type does not derive `Snapshot`.
+pub struct Unsnapshotted;
+impl Function for Unsnapshotted {
+    const NAME: &'static str = "fixture";
+    const COMPUTE_VERSION: u32 = 1;
+}
+impl Component for Unsnapshotted {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    type Params = ();
+    fn reduce(
+        _: &mut Self::State,
+        _: &Self::Command,
+        _: &mfdk::ApplyCtx<'_, Self::Config>,
+    ) -> Result<(), mfdk::Reject> {
+        Ok(())
+    }
+    fn derive(_: &Self::State, _: &Self::Config) {}
+    fn process(&mut self, _: &mut mfdk::Tick<'_>, _: &()) -> mfdk::Outcome {
+        mfdk::Outcome::Write
+    }
+    fn describe(d: &mut Describe) {
+        base(d);
+        d.state_class(StateClass::Unbounded)
+            .signal_state_max_bytes(SIGNAL);
+    }
+}
+
+// A donor copies an unbounded component's signal state to a joiner by
+// `Snapshot`: a type that does not derive it would leave every joiner
+// waiting for a core that never comes.
+#[test]
+fn an_unbounded_component_without_a_snapshot_is_refused() {
+    let e = descriptor::descriptor::<Unsnapshotted>().unwrap_err();
+    assert_eq!(e.at, "/components/0/state/class");
+    assert!(e.reason.contains("mfdk::Snapshot"), "{e}");
+    // The same declaration on a type that derives it.
+    descriptor::descriptor::<CopyWithin>().unwrap();
 }
 
 component!(UnboundedPull, St, |d: &mut Describe| {

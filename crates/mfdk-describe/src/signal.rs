@@ -200,7 +200,7 @@ pub fn restore<S: Snapshot + ?Sized>(state: &mut S, bytes: &[u8]) -> Result<(), 
 }
 
 /// How `#[mfdk::function]` finds out whether the function's type derives
-/// [`Snapshot`]: `(&Probe::<T>::new()).signal()` resolves to [`Found`]
+/// [`Snapshot`]: `(&Probe::<T>::new()).mfdk_probe()` resolves to [`Found`]
 /// for a type that does and to [`Missing`] for one that does not, since
 /// the method on `Probe<T>` itself is tried before the one on its
 /// reference. The type is concrete where the macro expands.
@@ -223,21 +223,21 @@ pub mod probe {
     }
 
     pub trait Found<T> {
-        fn signal(&self) -> Option<Get<T>>;
+        fn mfdk_probe(&self) -> Option<Get<T>>;
     }
 
     impl<T: Snapshot> Found<T> for Probe<T> {
-        fn signal(&self) -> Option<Get<T>> {
+        fn mfdk_probe(&self) -> Option<Get<T>> {
             Some(|t| t)
         }
     }
 
     pub trait Missing<T> {
-        fn signal(&self) -> Option<Get<T>>;
+        fn mfdk_probe(&self) -> Option<Get<T>>;
     }
 
     impl<T> Missing<T> for &Probe<T> {
-        fn signal(&self) -> Option<Get<T>> {
+        fn mfdk_probe(&self) -> Option<Get<T>> {
             None
         }
     }
@@ -411,11 +411,13 @@ mod tests {
     fn the_probe_finds_a_snapshot_only_on_a_type_that_has_one() {
         use probe::{Found as _, Missing as _, Probe};
         struct Plain;
-        let get = (&Probe::<Vec<f32>>::new()).signal().expect("a list is one");
+        let get = (&Probe::<Vec<f32>>::new())
+            .mfdk_probe()
+            .expect("a list is one");
         let mut line = vec![0.5f32];
         let mut buf = [0; 20];
         assert_eq!(copy(get(&mut line), &mut buf), Ok(20));
-        assert!((&Probe::<Plain>::new()).signal().is_none());
+        assert!((&Probe::<Plain>::new()).mfdk_probe().is_none());
     }
 
     fn copied<S: Snapshot + ?Sized>(state: &S) -> Vec<u8> {

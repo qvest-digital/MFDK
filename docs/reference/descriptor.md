@@ -243,6 +243,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   60, or a reference essence that names no output;
 - an `unbounded` component on a `soft-rt-pull` domain, which has no
   tick boundary to snapshot its signal state at;
+- an `unbounded` component whose type does not derive
+  `mfdk::Snapshot`, by which a donor copies its signal state, refused at
+  start with exit 78 as well;
 - an `unbounded` component without `signal_state_max_bytes`, a
   `stateless` one with it, or a value of zero; on a profile offering
   lockstep or 2 + W, a value above 256 MiB, the largest core a donor
