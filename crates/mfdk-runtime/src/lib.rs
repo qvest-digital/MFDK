@@ -36,6 +36,7 @@ pub mod verifier;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
@@ -47,9 +48,10 @@ use mfdk_describe::tick::{Entry, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
-use mfdk_replica::baseline::Splice;
+use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
+use mfdk_replica::report::UNITS;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
@@ -711,12 +713,13 @@ where
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
     // What the verifier reads back of each member flow, the lane's order.
-    let hashed: Vec<(String, Hashed)> = outputs
+    let verified: Vec<verifier::Output> = outputs
         .iter()
         .zip(&booking.outputs)
-        .map(|(o, b)| {
-            let full = component["outputs"][b.entry]["verify"] == "full";
-            (o.def.id.clone(), Hashed::of(&o.def.essence, full))
+        .map(|(o, b)| verifier::Output {
+            flow: o.def.id.clone(),
+            hashed: Hashed::of(&o.def.essence, &component["outputs"][b.entry]),
+            foreign: AtomicBool::new(false),
         })
         .collect();
     let seed = booking.replica.as_ref().map_or(0, |r| {
@@ -792,20 +795,22 @@ where
             }
         }
         // The verifier hashes each unit the lane committed, read back
-        // from the member flows, for the contact core's reports.
-        let (committed, ticks) = std::sync::mpsc::channel();
+        // from the member flows, for the contact core's reports. The
+        // hand-off holds the ticks of as many units as a report carries,
+        // an audio page spanning PAGE / block ticks; a tick committed while
+        // it is full is not hashed, and counted.
+        let span = if continuous { PAGE.div_ceil(block) } else { 1 };
+        let (committed, ticks) = std::sync::mpsc::sync_channel(UNITS * span as usize);
         let committed = replica.as_ref().map(|_| committed);
         if let Some((r, _)) = &replica {
-            let (stop, domain, hashed) = (&stop, &domain, &hashed);
+            let (stop, domain, verified) = (&stop, &domain, &verified);
             let spawned = control.spawn(s, "verifier", move || {
-                let opened = Verifier::open(domain, hashed, math, (rate, block), seed);
-                let mut verifier = match opened {
-                    Ok(v) => v,
-                    Err((flow, absent)) => {
-                        let why = not_opened(&absent);
-                        return eprintln!("mfdk: member flow {flow} does not read back: {why}");
-                    }
-                };
+                let opened = Verifier::open(domain, verified, math, (rate, block), seed);
+                let (mut verifier, absent) = opened;
+                for (flow, absent) in absent {
+                    let why = not_opened(&absent);
+                    eprintln!("mfdk: member flow {flow} does not read back, not hashed: {why}");
+                }
                 while !stop.load(Ordering::Acquire) {
                     if let Ok(tick) = ticks.recv_timeout(POLL) {
                         verifier.committed(tick, |u| r.exchange.with(|c, _| c.record_unit(u)));
@@ -870,6 +875,7 @@ where
         // release of its writers may take from then.
         let mut term: Option<(Instant, Duration)> = None;
         let mut was_withdrawn = false;
+        let (mut unhashed, mut told_unhashed) = (0u64, 0);
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
         let mut draining: Option<(Drain, Instant)> = None;
@@ -938,8 +944,12 @@ where
                         ..
                     },
                 ) = (&committed, report)
+                    && let Err(TrySendError::Full(_)) = c.try_send(tick)
                 {
-                    let _ = c.send(tick);
+                    unhashed += 1;
+                }
+                if let Report::Foreign { output, .. } = report {
+                    verified[output].foreign.store(true, Ordering::Release);
                 }
                 if let Report::Margin { input, margin } = report {
                     // The lane raised it, past no overflow.
@@ -953,6 +963,10 @@ where
                 if let Some(line) = settled.take(report, &booking.outputs) {
                     eprintln!("mfdk: {line}");
                 }
+            }
+            if unhashed > told_unhashed {
+                eprintln!("mfdk: {unhashed} committed ticks not hashed: the verifier fell behind");
+                told_unhashed = unhashed;
             }
             if let Some(n) = late.as_ref().map(|l| l.load(Ordering::Relaxed))
                 && n > told_late
