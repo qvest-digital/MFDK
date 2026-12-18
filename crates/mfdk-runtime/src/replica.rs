@@ -1054,12 +1054,14 @@ impl Decider {
     /// oldest not decided yet, and answers it once it is decided, then
     /// the next, until one waits: a turn decides every tick handed over
     /// that can be decided by then, however many ticks a turn spans. One
-    /// unanswered at its last instant, which the lane withheld then, is
-    /// dropped, and the voter withdraws. A clock step the scheduler
-    /// detected before it handed a tick over is taken first, and fences
-    /// every tick whose earliest commit comes before the clock is verified
-    /// again: each is withheld. Once verified, the fence is released.
-    /// `math` gives the time of an audio output's switch point.
+    /// unanswered at its last instant is dropped: the lane withheld it
+    /// then, so its member flows hold INVALID, the voter withdraws from
+    /// it on, and it counts in [`Replica::committed_late`] when an output
+    /// of it was committed. A clock step the scheduler detected before it
+    /// handed a tick over is taken first, and fences every tick whose
+    /// earliest commit comes before the clock is verified again: each is
+    /// withheld. Once verified, the fence is released. `math` gives the
+    /// time of an audio output's switch point.
     pub fn turn(&mut self, math: &impl IndexMath) {
         while self.open.len() < IN_FLIGHT
             && let Some(ask) = self.asks.pop()

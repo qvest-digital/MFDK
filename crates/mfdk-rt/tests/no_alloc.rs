@@ -15,7 +15,7 @@
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{env, fs, process};
 
 use mfdk_describe::signal::restore;
@@ -516,13 +516,19 @@ fn the_pull_guard_on_libmxl_does_not_block() {
 }
 
 /// Passes a replica's tick a millisecond past its earliest commit, takes
-/// the clock steps the lane's scheduler detects, and reads its clock fence
-/// from steps nobody counts, so every tick commits.
-struct After(ClockSteps);
+/// every tick handed over before it is asked to decide it and counts
+/// them, takes the clock steps the lane's scheduler detects, and reads its
+/// clock fence from steps nobody counts, so every tick commits.
+struct After(ClockSteps, Arc<AtomicU64>);
 
 impl Fence for After {
     fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
         (now >= held.times.earliest + MS).then_some(true)
+    }
+
+    fn ask(&mut self, _: &Held) -> bool {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     fn clock(&self) -> Option<Arc<ClockSteps>> {
@@ -537,9 +543,9 @@ impl Fence for After {
 // The pull host's clock thread on libmxl commits an audio replica's ticks
 // the function's thread hands over, once the fence passes each, on a
 // virtual clock. It is a nonblocking function for RealtimeSanitizer, the
-// fence's decision and the watch of the clock at each wake among it,
-// which aborts on a blocking call in it but in the libmxl calls allowed
-// by call site.
+// fence's decision, its hand-over of the ticks waiting and the watch of
+// the clock at each wake among it, which aborts on a blocking call in it
+// but in the libmxl calls allowed by call site.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn the_pull_clock_thread_on_libmxl_does_not_block() {
@@ -560,6 +566,7 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
     };
     assert!(feeder.push(slot, start, now).is_ok());
     feeder.cover(u64::MAX);
+    let asked = Arc::new(AtomicU64::new(0));
     let output = OutputSpec {
         name: "out".into(),
         def: def(
@@ -579,7 +586,7 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
         taker,
         vec![],
         vec![output],
-        Some(Box::new(After(ClockSteps::new(6 * MS)))),
+        Some(Box::new(After(ClockSteps::new(6 * MS), asked.clone()))),
     )
     .unwrap();
     lane.prefault();
@@ -615,4 +622,81 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
     );
     assert_eq!(ended, Ok(()));
     assert_eq!(committed(&mut reports), 10);
+    assert!(asked.load(Ordering::Relaxed) > 0);
+}
+
+// The hard-rt host's loop on libmxl settles an audio replica's ticks of
+// 16 samples at 48 kHz, on a virtual clock, through a fence that takes
+// every tick handed over: settling hands each one over as it waits. The
+// loop neither allocates nor, under RealtimeSanitizer, blocks but in the
+// libmxl calls allowed by call site.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn handing_ticks_to_the_fence_on_libmxl_neither_allocates_nor_blocks() {
+    const OUT: Out<Audio> = Out::new("out");
+    let libmxl = libmxl();
+    let dir = TempDir::new("asked");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 16, 1, true, Profile::Replicated, timing()).unwrap();
+    let now = math.now();
+    let first = schedule.first_tick(now, 20 * MS).unwrap();
+    let (mut feeder, taker) = feed::<u8>();
+    let start = schedule.times(first).unwrap().start;
+    let slot = Slot {
+        from: first,
+        params: Some(Box::new(1)),
+    };
+    assert!(feeder.push(slot, start, now).is_ok());
+    feeder.cover(u64::MAX);
+    let asked = Arc::new(AtomicU64::new(0));
+    let output = OutputSpec {
+        name: "out".into(),
+        def: def(
+            member_flow_id("6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b", 0),
+            Essence::Audio { channels: 1 },
+            rate,
+        ),
+        fill: Fill::None,
+        constant: vec![],
+        events: None,
+    };
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output],
+        Some(Box::new(After(ClockSteps::new(6 * MS), asked.clone()))),
+    )
+    .unwrap();
+    lane.prefault();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(now, 1);
+    let mut ticks = 0;
+    // A replica's tick thread computes under the denormal mode.
+    assert!(mfdk_rt::fpenv::set());
+    let (stopped, n) = rt(|| {
+        hard::run(
+            &mut lane,
+            |_, t, _| {
+                let (_, mut outs) = t.split();
+                for part in outs.samples(OUT).channel(0) {
+                    part.fill(0x3f);
+                }
+                ticks += 1;
+                stop.store(ticks == 60, Ordering::Release);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        )
+    });
+    assert_eq!(n, 0);
+    assert_eq!(stopped, Stop::Stopped);
+    assert!(committed(&mut reports) >= 40);
+    assert!(asked.load(Ordering::Relaxed) >= 40);
 }
