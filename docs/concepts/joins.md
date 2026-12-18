@@ -138,16 +138,19 @@ sequenceDiagram
 
 The core is the signal state's raw bytes as `Snapshot` copies them
 ([Declarations](../reference/declarations.md#field-types)). The donor's
-tick thread takes the copy between two ticks, and the control side
-encodes the core from it off RT (`mfdk_rt::donor`):
+tick thread takes the copy right after computing tick k0, before it
+waits for anything, so the copy uses the idle time after that tick and
+no tick's compute includes it (`hard::Step::computed`,
+`host::Class3Step`). The control side encodes the core from it off RT
+(`mfdk_rt::donor`):
 
 ```mermaid
 sequenceDiagram
     participant C as donor's control side
     participant T as donor's tick thread
     C->>T: request(horizon), with the buffer
-    T->>T: boundary after k0, next tick before the horizon: nothing
-    T->>T: boundary after k0, next tick at or after it: copy
+    T->>T: tick k0 computed, next tick before the horizon: nothing
+    T->>T: tick k0 computed, next tick at or after it: copy
     T-->>C: k0, next, the bytes or too large, with the buffer
     C->>C: Core { k0, next, COMPUTE_VERSION, bytes }, sent in chunks
 ```

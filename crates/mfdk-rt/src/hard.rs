@@ -19,15 +19,47 @@ use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInput
 use crate::params::Take;
 use crate::schedule::{Next, Profile};
 
+/// What [`run_step`] runs on the tick thread.
+pub trait Step<P> {
+    /// Runs tick `tick` on `t` with the tick's params.
+    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome;
+
+    /// Runs once tick `tick` is computed and queued for its commit, before
+    /// the thread waits for anything, `next` being the start of the tick
+    /// after it, TAI ns: in the idle time after the tick, counted in no
+    /// tick's compute. A class-3 donor copies its state here
+    /// ([`crate::host::Class3Step`]).
+    fn computed(&mut self, tick: u64, next: u64) {
+        let _ = (tick, next);
+    }
+}
+
 /// Runs `lane`'s ticks through `process`, which takes each tick's number
-/// beside the tick: a [`crate::host::Signal`]'s, or a class-3 replica's
-/// [`crate::host::Class3::step`], as a rule, until `stop` is set or the
-/// lane cannot go on, such as once an output found another writer. Ticks computed and not yet committed
-/// when it returns are not written.
+/// beside the tick, a [`crate::host::Signal`]'s as a rule: [`run_step`]
+/// with nothing to run between ticks.
 #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
 pub fn run<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
-    mut process: impl FnMut(u64, &mut Tick<'_>, &P) -> Outcome,
+    process: impl FnMut(u64, &mut Tick<'_>, &P) -> Outcome,
+    clock: &impl Clock,
+    stop: &AtomicBool,
+) -> Stop {
+    struct Each<F>(F);
+    impl<P, F: FnMut(u64, &mut Tick<'_>, &P) -> Outcome> Step<P> for Each<F> {
+        fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
+            (self.0)(tick, t, p)
+        }
+    }
+    run_step(lane, &mut Each(process), clock, stop)
+}
+
+/// Runs `lane`'s ticks through `step` until `stop` is set or the lane
+/// cannot go on, such as once an output found another writer. Ticks
+/// computed and not yet committed when it returns are not written.
+#[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
+pub fn run_step<P, M: IndexMath>(
+    lane: &mut Lane<'_, '_, P, M>,
+    step: &mut impl Step<P>,
     clock: &impl Clock,
     stop: &AtomicBool,
 ) -> Stop {
@@ -78,8 +110,12 @@ pub fn run<P, M: IndexMath>(
             }
             continue;
         }
-        match compute(lane, &mut process, clock, tick, now) {
-            Ok(true) => {}
+        match compute(lane, step, clock, tick, now) {
+            Ok(true) => {
+                if let Some(times) = lane.schedule.times(tick) {
+                    step.computed(tick, times.end);
+                }
+            }
             Ok(false) => {
                 let poll = now.saturating_add(POLL_NS);
                 let wake = lane.pending_wake(now).map_or(poll, |w| w.min(poll));
@@ -116,13 +152,13 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
     }
 }
 
-/// Runs `process` for due tick `tick` and queues it for its commit. A tick
+/// Runs `step` for due tick `tick` and queues it for its commit. A tick
 /// whose params do not cover it at its first wake is queued withheld, and
 /// computed into scratch once they do; `Ok(false)` while it waits. A tick
 /// the reducer halted is queued withheld and not computed.
 fn compute<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
-    process: &mut impl FnMut(u64, &mut Tick<'_>, &P) -> Outcome,
+    step: &mut impl Step<P>,
     clock: &impl Clock,
     tick: u64,
     now: u64,
@@ -181,7 +217,7 @@ fn compute<P, M: IndexMath>(
     };
     let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
     let mode = fpenv::is_set();
-    let outcome = catch_unwind(AssertUnwindSafe(|| process(tick, &mut t, params)))
+    let outcome = catch_unwind(AssertUnwindSafe(|| step.process(tick, &mut t, params)))
         .map_err(|_| Stop::Fault { tick })?;
     let mode = mode && fpenv::is_set();
     lane.next = tick + 1;

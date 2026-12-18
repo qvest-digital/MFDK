@@ -284,7 +284,8 @@ accepted block; a smaller block takes it scaled linearly.
 | donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack `min(tau + b - 2C, (1 + budget) tau - C)` | `state/signalMaxBytes` |
 
 The copy check is `Admission::check_copy`. A donor's tick thread copies
-its signal state between two ticks and no tick is withheld for it: b is
+its signal state right after a tick is computed, before the next is due,
+and no tick is withheld for it: b is
 the latency bound below, so the tick after the copy keeps it, and the
 catch-up budget is 1 tick for a discrete domain and 2 for audio, which
 the donor keeps. At 48 kHz with 1 ms blocks and half a tick of compute

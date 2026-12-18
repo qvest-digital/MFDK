@@ -28,13 +28,14 @@ use mfdk_mxl::read::Failure;
 use mfdk_mxl::write::GrainWriter;
 use mfdk_rt::accept::{Refusal, judge};
 use mfdk_rt::clock::{Clock, ClockSteps};
+use mfdk_rt::host::{Class3, Class3Step};
 use mfdk_rt::lane::{
     Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
 };
 use mfdk_rt::params::{Change, Feeder, Slot, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::setup;
-use mfdk_rt::{hard, opener, pull};
+use mfdk_rt::{donor, handoff, hard, opener, pull};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo, mxlInstance};
 
@@ -3195,6 +3196,122 @@ fn a_replicas_scheduler_hands_over_the_clock_steps_it_detects() {
         );
         assert_eq!(ended, Ok(()));
         assert!(steps.take().is_some(), "the clock thread, audio {audio}");
+    }
+}
+
+/// A step that runs `step` and records each tick's number beside the
+/// tick's first index, and each computed tick with the next one's start;
+/// after tick `copying` is computed, `copy` ns pass on `clock`, as a
+/// donor's copy of that tick's state takes.
+struct Copying<'c, S, C> {
+    step: S,
+    clock: &'c C,
+    copying: u64,
+    copy: u64,
+    ticks: Vec<(u64, u64)>,
+    computed: Vec<(u64, u64)>,
+}
+
+impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
+    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
+        self.ticks.push((tick, t.index()));
+        self.step.process(tick, t, p)
+    }
+
+    fn computed(&mut self, tick: u64, next: u64) {
+        self.computed.push((tick, next));
+        self.step.computed(tick, next);
+        if tick == self.copying {
+            self.clock.sleep_until(self.clock.now() + self.copy);
+        }
+    }
+}
+
+// A class-3 donor copies the state after tick k0 right after computing
+// it, in the idle time before tick k0 + 1 is due: a copy of 15 ms, past
+// the 10 ms hold of a 20 ms tick, leaves every tick committed, where
+// copying at tick k0 + 1's release would make that tick late. The tick
+// thread passes each tick's number and, once computed, the next tick's
+// start.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_donor_copies_its_state_in_the_idle_time_after_the_tick() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "class3-copy");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        Some(Box::new(After(0))),
+    )
+    .unwrap();
+    let k0 = first + 4;
+    let next = schedule.times(k0 + 1).unwrap().start;
+    let (mut donor, copier) = donor::donor(64);
+    assert!(donor.request(next));
+    let (_giver, handoff) = handoff::slot();
+    let class3 = Class3 {
+        copier,
+        taker: handoff,
+        snapshot: |s| Some(s),
+        built: Arc::new(AtomicBool::new(true)),
+    };
+    let end = schedule.times(first + 12).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let mut step = Copying {
+        step: Class3Step {
+            class3,
+            state: Box::new(Vec::<u8>::new()),
+            process: |s: &mut Vec<u8>, t: &mut Tick<'_>, p: &u8| {
+                s.push(t.index() as u8);
+                copy(t, p)
+            },
+        },
+        clock: &clock,
+        copying: k0,
+        copy: 15 * MS,
+        ticks: vec![],
+        computed: vec![],
+    };
+    // A replica's tick thread computes under the denormal mode.
+    assert!(mfdk_rt::fpenv::set());
+    assert_eq!(
+        hard::run_step(&mut lane, &mut step, &clock, &stop),
+        Stop::Stopped
+    );
+    let ticks: Vec<u64> = step.ticks.iter().map(|&(tick, _)| tick).collect();
+    assert!(ticks.len() >= 10, "{ticks:?}");
+    assert_eq!(ticks, every(first, ticks.len()));
+    for &(tick, index) in &step.ticks {
+        assert_eq!(tick, index, "a tick of one index is numbered by it");
+    }
+    for &(tick, start) in &step.computed {
+        assert_eq!(
+            start,
+            schedule.times(tick + 1).unwrap().start,
+            "tick {tick}"
+        );
+    }
+    let copied = donor.copied().unwrap().unwrap();
+    let mut held: Vec<u8> = vec![];
+    mfdk_describe::signal::restore(&mut held, copied.bytes).unwrap();
+    let after_k0: Vec<u8> = (first..=k0).map(|k| k as u8).collect();
+    assert_eq!((copied.k0, copied.next, held), (k0, next, after_k0));
+    let fates = fates(&mut reports);
+    assert!(fates.len() >= 8, "{fates:?}");
+    for &(tick, fate) in &fates {
+        assert_eq!(fate, Fate::Committed, "tick {tick}");
     }
 }
 
