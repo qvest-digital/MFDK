@@ -102,6 +102,8 @@ struct Copy<'a, P> {
     kept: &'a Cell<bool>,
     /// Whether the commands halt the tick advanced to last.
     halts: bool,
+    /// The boundary of the tick advanced to last.
+    start: u64,
 }
 
 /// The bound a replay takes no tick past ([`Replay::advance`]'s `live`):
@@ -129,6 +131,7 @@ impl<P> Log for Copy<'_, P> {
         // The tick thread's own test, over the same commands state.
         let halts = Halts::new(self.replay.halt_intervals());
         self.halts = taken.is_some() && halts.halts(start);
+        self.start = start;
         Ok(taken.is_some())
     }
 
@@ -138,6 +141,10 @@ impl<P> Log for Copy<'_, P> {
 
     fn halts(&self) -> bool {
         self.halts
+    }
+
+    fn ran(&mut self, faulted: bool) {
+        self.replay.ran(self.start, faulted);
     }
 
     fn change(&mut self, _: u64) -> Option<Change> {
@@ -319,6 +326,7 @@ where
             budget,
             kept,
             halts: false,
+            start: 0,
         },
         history: replayed,
         started,
@@ -366,7 +374,6 @@ fn ended(end: End<Failed>) -> Result<Attempted, Failed> {
         End::Failed(failed) => Err(failed),
         End::Apart { tick, input } => Err(Failed::Apart { tick, input }),
         End::Fpenv { tick } => Err(Failed::Fpenv { tick }),
-        End::Fault { tick } => Err(Failed::Fault { tick }),
         End::Timeline => Ok(Attempted::Timeline),
     }
 }
@@ -533,10 +540,6 @@ mod tests {
         assert!(matches!(
             ended(End::Fpenv { tick: 4 }),
             Err(Failed::Fpenv { tick: 4 })
-        ));
-        assert!(matches!(
-            ended(End::Fault { tick: 5 }),
-            Err(Failed::Fault { tick: 5 })
         ));
     }
 

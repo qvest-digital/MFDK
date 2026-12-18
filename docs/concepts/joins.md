@@ -129,8 +129,8 @@ sequenceDiagram
   period.
 - **Failures.** A snapshot install, an entry the store lacks, a donor
   without a core, a transfer that failed, a decision against the copy,
-  and a replayed tick that read apart, ran without the denormal mode or
-  panicked fail the attempt too. Each of these retries on a fresh seed and
+  and a replayed tick that read apart or ran without the denormal mode
+  fail the attempt too. Each of these retries on a fresh seed and
   core after the backoff; a refused core and an error the live state
   refuses as well do not.
 
@@ -209,15 +209,20 @@ sequenceDiagram
         R->>H: read tick k's inputs
         R->>R: process, unless the commands halt k
         alt process panicked
-            R-->>R: a fault at k
+            R->>R: halt the copy's commands at k
         end
         R->>R: judge the pace
     end
 ```
 
+- **Faults.** A panic in `process` is taken as the tick thread takes
+  it: the copy's commands halt at that tick, as the decider halts the
+  set's (`Replay::ran`), and the state goes on as the panic left it.
 - **Halts.** A tick the commands halt is not processed on the tick
   thread, so the replay reads its inputs but runs no `process` on it
   either (`replay::Log::halts`), and hands on the state the set holds.
+  It asks the same test the tick thread asks, over the copy's commands
+  (`Commands::halt_intervals`).
 - **Prefault.** Before each offer the replay thread writes once every
   page of the state that `restore` left unwritten, a list's spare
   capacity included (`Snapshot::prefault`), so the tick thread takes no
