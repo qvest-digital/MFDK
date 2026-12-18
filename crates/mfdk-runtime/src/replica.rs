@@ -67,7 +67,7 @@ use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
-use mfdk_rt::fault::{self, Record};
+use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
 use mfdk_rt::lane::{Fence, Held};
 use mfdk_rt::ring::{Consumer, Producer, ring};
@@ -79,7 +79,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_rustls::rustls::crypto::ring;
 
-use crate::catch::{Catch, Payload};
+use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::start;
 
@@ -136,7 +136,7 @@ impl Live {
 
     /// The timeline itself, which the reducer locks only to take commands
     /// out and to record what they led to.
-    pub(crate) fn timeline(&self) -> &Mutex<Commands> {
+    pub fn timeline(&self) -> &Mutex<Commands> {
         &self.0
     }
 }
@@ -232,6 +232,10 @@ pub struct Replica {
     /// The fault record beside the store, which a fatal signal in the
     /// function's code writes before the process exits.
     pub record: &'static Record,
+    /// The fault the record held at start: the reducer halts the restarted
+    /// state on it, and the decider clears the record once a tick at or
+    /// after it is processed.
+    pub recorded: Option<Recorded>,
     refusals: Mutex<UnboundedReceiver<Refusal>>,
     runtime: Runtime,
     /// The keys each command writes, by name, from the descriptor.
@@ -275,9 +279,10 @@ impl Replica {
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
         let (record, recorded) = Record::open(&PathBuf::from(need("MFDK_STORE")?).join("fault"))
             .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        // A fault an earlier run recorded: a restart does not halt on it yet.
-        if let Some(r) = recorded {
-            let call = r.call.map_or("outside a call".to_owned(), |c| {
+        // A fault an earlier run recorded, which the reducer halts the
+        // restarted state on.
+        if let Some(r) = &recorded {
+            let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
                 format!("in {:?} at tick {}", c.stage, c.tick)
             });
             eprintln!("mfdk: fault record: {:?} {call}", r.cause);
@@ -426,6 +431,7 @@ impl Replica {
             },
             committed_late: Arc::default(),
             record,
+            recorded,
             keys,
             refusals: Mutex::new(refusals),
             runtime,
@@ -868,17 +874,24 @@ pub struct Decider {
     view: Arc<HaltView>,
     /// The Voids of commands this state had applied, as last logged.
     reversals: u64,
+    record: &'static Record,
+    /// The tick of the fault the record held at start, until a tick at or
+    /// after it is processed: that fault has ended, and the record is
+    /// cleared. 0 for a fault in no call.
+    recorded: Option<u64>,
 }
 
 /// The fence of `replica`'s lane, its decider and its tick thread's
 /// [`Catch`], for outputs that switch keys at `splices` and whose units
 /// are grains where `discrete` says, each in output order, else audio
-/// pages of ticks of `block` samples.
+/// pages of ticks of `block` samples. The catch reads the commands each
+/// tick applies from `applied`, which the reducer feeds.
 pub fn fence(
     replica: &Replica,
     splices: Vec<Splice>,
     discrete: Vec<bool>,
     block: u64,
+    applied: Consumer<Applied>,
 ) -> (ContactFence, Decider, Catch) {
     let (ask, asks) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
@@ -911,12 +924,14 @@ pub fn fence(
         faults,
         view: view.clone(),
         reversals: 0,
+        record: replica.record,
+        recorded: replica
+            .recorded
+            .as_ref()
+            .map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
     };
-    (
-        fence,
-        decider,
-        Catch::new(replica.record, view, fault, skip),
-    )
+    let catch = Catch::new(replica.record, view, (fault, skip), applied);
+    (fence, decider, catch)
 }
 
 impl Fence for ContactFence {
@@ -1021,6 +1036,16 @@ impl Decider {
             }
             (c.fault(), halted, c.diverged() || self.state_missing)
         };
+        // A tick at or after the recorded fault ran `process`: the state
+        // moved past it, so a restart no longer halts on it.
+        if let (Some(at), Some((held, _)), Some(false)) = (self.recorded, self.open, halted)
+            && held.times.start >= at
+        {
+            self.recorded = None;
+            if let Err(e) = self.record.clear() {
+                eprintln!("mfdk: fault record not cleared: {e}");
+            }
+        }
         self.exchange.with(|c, _| c.set_fault(fault));
         let (Some((held, _)), Some(halted)) = (self.open, halted) else {
             return;
@@ -1364,7 +1389,8 @@ mod tests {
         view.publish(Halts::new([Some((20, 40)), None]), None);
         let (fault, _faults) = ring(4);
         let (skip, skips) = ring(IN_FLIGHT);
-        let mut catch = Catch::new(record, view, fault, skip);
+        let (_applied, applied) = ring(1);
+        let mut catch = Catch::new(record, view, (fault, skip), applied);
         let (ask, mut asks) = ring(IN_FLIGHT);
         let (_answer, answers) = ring(IN_FLIGHT);
         let mut fence = ContactFence {

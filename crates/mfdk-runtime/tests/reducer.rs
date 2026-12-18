@@ -14,6 +14,7 @@ use common::function::{
 };
 use common::{MS, Set, TIMING, fences, formed};
 use mfdk_describe::describe::Domain;
+use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{Body, Entry, Verdict};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::state::State;
@@ -37,8 +38,15 @@ fn t(k: u64) -> u64 {
 
 fn reducer(c: &Mutex<Commands>) -> (Reducer<'static, Counter>, Taker<u64>) {
     let (feeder, taker) = feed();
-    let at = (1 << 20, Domain::new("tick"), rate());
-    let r = Reducer::new(&c.lock().unwrap(), &CONFIG, at, &Harness, feeder).unwrap();
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let r = Reducer::new(
+        &c.lock().unwrap(),
+        &CONFIG,
+        at,
+        &Harness,
+        (feeder, mfdk_rt::ring::ring(1).0),
+    )
+    .unwrap();
     (r, taker)
 }
 
@@ -122,6 +130,32 @@ fn the_live_state_starts_from_the_snapshot_product() {
     let (mut r, mut rx) = reducer(&restored);
     let params = run(&mut r, &mut rx, &restored, 4..8, |_| false);
     assert_eq!(params, [4, 4, 5, 5].map(Some));
+}
+
+// A state restored to an older tick boundary is reduced again one
+// boundary at a time up to the tick the reducer reduces next, so a fault
+// at a tick in between falls on the commands that tick applied alone: at
+// tick 7 the add of 4, not the adds of ticks 5 and 6 as well.
+#[test]
+fn a_restored_state_is_reduced_again_one_tick_boundary_at_a_time() {
+    let cmds = [
+        (Cmd::Set { to: 1 }, t(2)),
+        (Cmd::Add { by: 1 }, t(5)),
+        (Cmd::Add { by: 2 }, t(6)),
+        (Cmd::Add { by: 4 }, t(7)),
+    ];
+    let c = holding(&[commands(0, 1, &cmds)]);
+    let (mut r, mut rx) = reducer(&c);
+    run(&mut r, &mut rx, &c, 0..4, |_| false);
+    let snapshot = c.lock().unwrap().encode();
+    run(&mut r, &mut rx, &c, 4..6, |_| false);
+    c.lock().unwrap().decode(&snapshot).unwrap();
+    let params = run(&mut r, &mut rx, &c, 9..10, |_| false);
+    assert_eq!(params, [Some(8)]);
+    let mut c = c.lock().unwrap();
+    c.halt(Stage::Process, t(7), None);
+    let add = (t(7), 2, 3);
+    assert_eq!(c.fault().unwrap().commands, Some((add, add)));
 }
 
 // A snapshot installed on a running engine replaces its live state: the
@@ -295,9 +329,16 @@ fn start<'s>(
     stop: &'s AtomicBool,
 ) -> Taker<u64> {
     let (feeder, taker) = feed();
-    let at = (1 << 20, Domain::new("tick"), rate());
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
     // A set just formed: its timeline holds no state yet.
-    let r = Reducer::<Counter>::new(&timeline(), &CONFIG, at, &Harness, feeder).unwrap();
+    let r = Reducer::<Counter>::new(
+        &timeline(),
+        &CONFIG,
+        at,
+        &Harness,
+        (feeder, mfdk_rt::ring::ring(1).0),
+    )
+    .unwrap();
     let timing = Timing {
         margin: 0,
         hold: TIMING.d,

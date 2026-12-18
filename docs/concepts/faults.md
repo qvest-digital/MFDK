@@ -180,20 +180,32 @@ before it:
 
 ```text
 restore the snapshot, replay the log
-advance up to the tick boundary before the record's tick
+  (the reducer waits until the log follows a leader and applied the
+   newest commit a voter it heard reported)
+advance up to the tick boundary before the record's tick, one tick
+  boundary at a time (Reducer::restart)
 Recorded::halts(Commands::last()) names the tick
   -> Commands::halt(stage, tick, the record's first command)
      the tick is reduced to first, then halted on
 otherwise -> no halt: the state differs from the one that faulted
 ```
 
+The record names the command applied last before the faulted tick: the
+reducer captures `Commands::last()` before it takes each tick's
+commands, and hands it to the tick thread with the commands the tick
+applies, which the thread enters with each call. The record is cleared
+once a tick at or after its fault ran `process` without a fault: the
+state has moved past it. While the restart halts at the fault, the
+record stays, and a restart then halts again.
+
 The reducer runs ahead of processing, so the snapshot can also sit past
 that boundary, and a state restored from it cannot be reduced back to
 it. Unless no command applied from the faulted tick up to the
 snapshot's boundary, `Commands::last()` is then not the record's, and
 the replica restarts unhalted with the commands the fault fell on
-applied. That is bounded and does not crash-loop: a Void of one of them
-diverges the replica.
+applied. That is bounded and does not crash-loop: if the restored state
+faults again, that fault is recorded on it, and the next restart halts
+on it. A Void of one of the commands diverges the replica.
 
 A record whose first command is no longer pending, because a verdict
 voiding it committed before the restart, halts nothing: the tick no
@@ -267,10 +279,10 @@ Every replica opens the record at `fault` in its store directory,
 `MFDK_STORE`, and installs the handler at start; a fault the record
 holds then is written to stderr as one line, `mfdk: fault record:`, with
 its cause and call. The tick thread of a hard-rt domain arms a slot and
-enters each `process` call with the tick's start, so a fatal signal in
-it is recorded. The call names no commands yet, and a restart does not
-yet halt on the record. A panic in `process` does not end the process,
-and writes no record:
+enters each `process` call with the tick's start, the command applied
+last before the tick and the first 64 the tick applies, so a fatal
+signal in it is recorded with them. A panic in `process` does not end
+the process, and writes no record:
 
 ```text
 tick thread                             decider thread, off RT

@@ -604,6 +604,15 @@ impl Commands {
         self.through.max(flight.unwrap_or(0))
     }
 
+    /// The earliest apply point after `t` of a pending command or of a
+    /// fault Void still to take effect: a take through a tick boundary
+    /// before it changes nothing.
+    pub fn next_due(&self, t: u64) -> Option<u64> {
+        let command = self.pending.range((t.saturating_add(1), 0, 0)..).next();
+        let void = self.voids.values().map(|(a_v, _)| *a_v).filter(|a| *a > t);
+        command.map(|(s, _)| s.0).into_iter().chain(void).min()
+    }
+
     /// How often the function's state was replaced other than by
     /// [`Commands::record`]. A reducer that loaded its live state at
     /// another count reloads it from [`Commands::product`].

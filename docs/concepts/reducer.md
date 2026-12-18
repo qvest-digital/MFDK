@@ -75,9 +75,29 @@ refuses the start, exit 78.
 
 A snapshot install on a running engine, and the restore after a fault
 Void, replace the timeline's state and pending commands. The reducer
-then loads that state, takes the tick it was reducing again, and goes
-on from there. A tick that starts before the boundary of the state it
-loaded gets no params and is withheld.
+then loads that state and reduces it again one tick boundary at a time,
+each at which a command or a Void applies, up to the tick it was
+reducing, which it takes again. A fault at a tick in between then falls
+on the commands of that tick alone. A tick that starts before the
+boundary of the state it loaded gets no params and is withheld. After a
+fault Void the timeline halts every tick up to the Void's apply point
+A_v, so the params derived from the restored state take over at A_v's
+tick.
+
+```text
+state replaced (Commands::resets changed)
+  load Commands::product
+  for each tick boundary b before the tick, at which something applies:
+    Commands::take(b), reduce, Commands::record
+  Commands::last(), then take, reduce and record the tick
+```
+
+A replica that restarts with a fault record runs the same reset up to
+the tick boundary before the faulted tick before its first step, and
+halts there when the state is the one the fault was raised on
+([Common-mode faults](faults.md)). Before each tick the reducer hands
+the tick thread the command applied last and the commands the tick
+applies, for the fault record.
 
 ## What other threads read
 

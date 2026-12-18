@@ -60,8 +60,9 @@ use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
     Reports, Stop, continuous_rate,
 };
-use mfdk_rt::params::{Slot, Taker, feed};
+use mfdk_rt::params::{PENDING, Slot, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
+use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{hard, opener};
@@ -756,6 +757,9 @@ where
         .first_tick(now, LEAD_NS)
         .ok_or_else(|| Exit::error("no tick on the timeline"))?;
     let (feeder, taker) = feed();
+    // The commands each tick applies, from a replica's reducer to the
+    // fault record its tick thread enters each call in.
+    let (told, applied) = ring(PENDING);
     // A replica's reducer pushes the params of each tick from the live
     // state; a singleton, which has no log in this version, runs every
     // tick with the params of the default state.
@@ -766,14 +770,14 @@ where
                 .and_then(|b| usize::try_from(b).ok())
                 .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
             let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
-            let at = (max_bytes, domain, rate);
+            let at = (max_bytes, domain, rate, block);
             let commands = r.commands.get();
             Some(Reducer::<F>::new(
                 &commands,
                 &booking.config,
                 at,
                 &math,
-                feeder,
+                (feeder, told),
             )?)
         }
         None => {
@@ -823,7 +827,8 @@ where
         .collect();
     let (fence, mut decider, catch) = match &replica {
         Some((r, _)) => {
-            let (fence, decider, catch) = replica::fence(r, splices.clone(), discrete, block);
+            let (fence, decider, catch) =
+                replica::fence(r, splices.clone(), discrete, block, applied);
             (
                 Some(Box::new(fence) as Box<dyn Fence + Send>),
                 Some(decider),

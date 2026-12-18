@@ -32,9 +32,22 @@
 //! recorded, or from `Default` when the store holds none, and is advanced
 //! once per tick boundary from there. A snapshot install, or the restore
 //! after a fault Void, replaces the timeline's state; the reducer then
-//! loads it and goes on from the tick it reduces next. A tick the timeline
-//! halts, or one that starts before the boundary of a state just loaded,
-//! gets no params: the tick thread withholds it without processing it.
+//! loads it and reduces it again one tick boundary at a time, each at
+//! which a command or a Void applies, up to the tick it reduces next, so a
+//! fault at a later tick falls on the commands of that tick alone. A tick
+//! the timeline halts, or one that starts before the boundary of a state
+//! just loaded, gets no params: the tick thread withholds it without
+//! processing it. After a fault Void the timeline halts every tick up to
+//! the Void's apply point A_v, so the params derived from the restored
+//! state take over at A_v's tick.
+//!
+//! A replica that restarts with a fault record a fatal signal wrote runs
+//! the same reset first, up to the tick boundary before the faulted
+//! tick, and halts there when its state applied the command the record
+//! names as applied last: only then is it the state the fault was raised
+//! on. Before each tick the reducer captures the command applied last and
+//! hands it to the tick thread with the commands the tick applies, which
+//! the record names for a fatal signal in `process`.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,13 +60,16 @@ use mfdk_describe::describe::{Component, Domain};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, apply, derive};
 use mfdk_describe::vocab::Type;
 use mfdk_replica::decide::Stage;
-use mfdk_replica::entry::{Envelope, When};
+use mfdk_replica::entry::{CommandId, Envelope, When};
 use mfdk_replica::exchange::tai_now;
-use mfdk_replica::timeline::{Commands, Reduced};
+use mfdk_replica::timeline::{Commands, Reduced, Slot as SlotOf};
+use mfdk_rt::fault::{self, APPLIED, Id, Recorded};
 use mfdk_rt::params::{Feeder, Refused, Slot, W_ARM_NS};
+use mfdk_rt::ring::Producer;
 use mfdk_rt::schedule::Schedule;
 use mfdk_time::{IndexMath, Rate};
 
+use crate::catch::Applied;
 use crate::exit::Exit;
 use crate::replica::Replica;
 
@@ -73,6 +89,8 @@ pub struct Reducer<'a, F: Component> {
     /// refused with `state_too_large`.
     max_bytes: usize,
     rates: [(Domain, Rate); 1],
+    /// The samples of a tick: a tick boundary is the start of a block.
+    block: u64,
     math: &'a (dyn IndexMath + Sync),
     /// The argument type of each command, by name.
     args: BTreeMap<String, Type>,
@@ -83,6 +101,11 @@ pub struct Reducer<'a, F: Component> {
     derived: bool,
     /// The slot pushed last halts processing.
     halted: bool,
+    /// The commands each tick applies, to the tick thread.
+    applied: Producer<Applied>,
+    /// The command the tick thread takes as applied last after what it
+    /// was handed.
+    told: Option<Id>,
 }
 
 fn lock(commands: &Mutex<Commands>) -> MutexGuard<'_, Commands> {
@@ -96,14 +119,16 @@ where
 {
     /// The reducer of a live state restored from `commands`' product, the
     /// state the store's newest snapshot recorded, or `Default` when it is
-    /// empty. A stored state that does not decode refuses the start, exit
-    /// 78. Its first step derives the params of its first tick.
+    /// empty, for ticks of `block` samples at `rate`. A stored state that
+    /// does not decode refuses the start, exit 78. Its first step derives
+    /// the params of its first tick. The commands each tick applies go on
+    /// `applied`; a tick whose push finds it full is told with the next.
     pub fn new(
         commands: &Commands,
         config: &'a F::Config,
-        (max_bytes, domain, rate): (usize, Domain, Rate),
+        (max_bytes, domain, rate, block): (usize, Domain, Rate, u64),
         math: &'a (dyn IndexMath + Sync),
-        feeder: Feeder<F::Params>,
+        (feeder, applied): (Feeder<F::Params>, Producer<Applied>),
     ) -> Result<Self, Exit> {
         let args = F::Command::commands()
             .into_iter()
@@ -116,12 +141,15 @@ where
             config,
             max_bytes,
             rates: [(domain, rate)],
+            block,
             math,
             args,
             feeder,
             next: None,
             derived: false,
             halted: false,
+            applied,
+            told: None,
         };
         reducer.load(commands)?;
         Ok(reducer)
@@ -147,8 +175,9 @@ where
     /// params from tick `k` on when the state changed. A tick the timeline
     /// halts gets a slot without params; so does one whose `derive`
     /// faults, which halts the timeline at `k`. A state the timeline
-    /// replaced meanwhile is loaded, and the tick taken again; one that
-    /// does not decode stops the reducer, exit 78.
+    /// replaced is loaded and reduced again one tick boundary at a time
+    /// before the tick is taken; one that does not decode stops the
+    /// reducer, exit 78.
     pub fn step(
         &mut self,
         commands: &Mutex<Commands>,
@@ -156,20 +185,22 @@ where
         start: u64,
         held: impl Fn(u64) -> bool,
     ) -> Result<(), Exit> {
-        let (applied, halts) = loop {
-            let due = {
+        let (last, applied, halts) = loop {
+            self.reset(commands, start, &held)?;
+            let (last, due) = {
                 let mut c = lock(commands);
                 if c.resets() != self.resets {
-                    self.load(&c)?;
+                    continue;
                 }
-                c.take(start, &held)
+                (c.last(), c.take(start, &held))
             };
             let reduced = self.reduce(&due);
             let mut c = lock(commands);
             if let Some(applied) = c.record(reduced) {
-                break (applied, c.halts(start) || start < self.loaded_at);
+                break (last, applied, c.halts(start) || start < self.loaded_at);
             }
         };
+        self.tell(start, last, &applied);
         let params = if halts {
             None
         } else if self.derived && !self.halted {
@@ -218,9 +249,104 @@ where
         self.feeder.leaked()
     }
 
+    /// Halts the state restored at start on `fault`, which a fatal signal
+    /// recorded before the process exited, when it is the state the fault
+    /// was raised on: reduced up to the tick boundary before the faulted
+    /// tick, one boundary at a time, it applied the command the record
+    /// names as applied last ([`Recorded::halts`]). The halt falls on the
+    /// record's stage and tick and the first command the tick applied, so
+    /// a restart while the fault awaits its verdict does not fault again.
+    /// A state restored from a snapshot past that boundary cannot be
+    /// reduced back to it: it halts only if no command applied from the
+    /// faulted tick up to the snapshot. Run before the first step, with
+    /// the entries `held` names held back.
+    pub fn restart(
+        &mut self,
+        commands: &Mutex<Commands>,
+        fault: &Recorded,
+        held: impl Fn(u64) -> bool,
+    ) -> Result<(), Exit> {
+        let Some(call) = &fault.call else {
+            return Ok(());
+        };
+        self.reset(commands, call.tick, &held)?;
+        let mut c = lock(commands);
+        if fault.halts(c.last().map(|id| id.0)) == Some(call.tick) {
+            let stage = match call.stage {
+                fault::Stage::Reduce => Stage::Reduce,
+                fault::Stage::Derive => Stage::Derive,
+                fault::Stage::Process => Stage::Process,
+            };
+            let first = call.applied.first().map(|id| CommandId(*id));
+            c.halt(stage, call.tick, first);
+        }
+        Ok(())
+    }
+
+    /// Loads the timeline's state if it was replaced since, and reduces it
+    /// one tick boundary at a time, each at which a command or a fault Void
+    /// applies, up to the last boundary before `until`. A take a fault
+    /// ahead of the state stops short ends it there.
+    fn reset(
+        &mut self,
+        commands: &Mutex<Commands>,
+        until: u64,
+        held: &impl Fn(u64) -> bool,
+    ) -> Result<(), Exit> {
+        loop {
+            let (at, due) = {
+                let mut c = lock(commands);
+                if c.resets() != self.resets {
+                    self.load(&c)?;
+                }
+                let next = c.next_due(c.product().0).map(|t| self.boundary(t));
+                let Some(at) = next.filter(|at| *at < until) else {
+                    return Ok(());
+                };
+                (at, c.take(at, held))
+            };
+            let reduced = self.reduce(&due);
+            let mut c = lock(commands);
+            if c.record(reduced).is_some() && c.product().0 < at {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The tick boundary the commands that apply at `t` are taken through:
+    /// the start of the first tick that starts at or after it.
+    fn boundary(&self, t: u64) -> u64 {
+        let rate = self.rates[0].1;
+        let first = self.math.first_index_from(rate, t).div_ceil(self.block);
+        self.math.time_of(rate, first * self.block)
+    }
+
+    /// Hands the tick thread the command applied last before the tick at
+    /// `start` and those `applied` there, unless it applied none and the
+    /// thread already takes `last` as the one applied last.
+    fn tell(&mut self, start: u64, last: Option<CommandId>, applied: &[(SlotOf, Envelope)]) {
+        let last = last.map(|id| id.0);
+        if applied.is_empty() && last == self.told {
+            return;
+        }
+        let mut told = Applied {
+            start,
+            last,
+            after: applied.last().map(|(_, e)| e.id.0).or(last),
+            count: applied.len(),
+            ..Applied::default()
+        };
+        for (id, (_, e)) in told.ids.iter_mut().zip(applied.iter().take(APPLIED)) {
+            *id = e.id.0;
+        }
+        if self.applied.push(told).is_ok() {
+            self.told = told.after;
+        }
+    }
+
     /// Applies `due` in order to the live state; a fault stops it at the
     /// command it was raised on.
-    fn reduce(&mut self, due: &[(mfdk_replica::timeline::Slot, Envelope)]) -> Reduced {
+    fn reduce(&mut self, due: &[(SlotOf, Envelope)]) -> Reduced {
         let mut reduced = Reduced::default();
         let mut changed = false;
         for (i, ((apply_at, _, _), envelope)) in due.iter().enumerate() {
@@ -273,6 +399,11 @@ where
 /// deadline, which the contact core will hold unresolved. Stops with the
 /// exit of a state it could not load.
 ///
+/// A replica that started with a fault record first waits until its log
+/// follows a leader and applied the newest commit a voter it heard
+/// reported, so the commands the faulted tick applied are in its timeline,
+/// and then halts on the record ([`Reducer::restart`]).
+///
 /// Timing entries change the contact core's timing, and so each later
 /// deadline; the lane's schedule does not follow them here.
 pub fn run<F, M>(
@@ -287,6 +418,33 @@ where
     F::State: Clone + PartialEq,
     M: IndexMath,
 {
+    if let Some(fault) = &replica.recorded {
+        let (committed, unresolved) = loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let (leader, applied) = {
+                let m = replica.raft.metrics();
+                let m = m.borrow();
+                (m.current_leader.is_some(), m.last_applied)
+            };
+            let caught_up = replica.exchange.with(|c, _| {
+                let caught_up = c.known_commit().is_some_and(|k| applied >= Some(k));
+                (leader && caught_up).then(|| {
+                    (
+                        c.last_committed().map_or(0, |l| l.index),
+                        c.unresolved_here().collect::<Vec<_>>(),
+                    )
+                })
+            });
+            match caught_up {
+                Some(caught_up) => break caught_up,
+                None => std::thread::sleep(POLL),
+            }
+        };
+        let held = |index: u64| index > committed || unresolved.contains(&index);
+        reducer.restart(replica.commands.timeline(), fault, held)?;
+    }
     for k in first.. {
         let Some(start) = schedule.times(k).map(|t| t.start) else {
             return Ok(());

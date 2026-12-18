@@ -251,7 +251,13 @@ pub fn fences(replicas: &[Replica]) -> Vec<Lane> {
     replicas
         .iter()
         .map(|r| {
-            let (fence, decider, _) = mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
+            let (fence, decider, _) = mfdk_runtime::replica::fence(
+                r,
+                vec![splice],
+                vec![true],
+                1,
+                mfdk_rt::ring::ring(1).1,
+            );
             (fence, decider, r.exchange.clone())
         })
         .collect()

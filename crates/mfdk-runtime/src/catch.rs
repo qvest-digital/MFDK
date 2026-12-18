@@ -1,9 +1,15 @@
 //! A replica's tick thread under a fault in `process`: a panic halts its
 //! processing at that tick, with no exit and no fault record, and the
 //! thread runs `process` again only where the replica's commands no longer
-//! halt it.
+//! halt it. A fatal signal in `process` is recorded with the call it was
+//! raised in: the tick, the command applied last before it and those the
+//! tick applied, which the reducer hands the thread over a ring.
 //!
 //! ```text
+//! reducer                                tick thread
+//!   last command, then the tick's -->      the latest at or before the
+//!   commands, on a change                    tick
+//!
 //! tick thread                            decider, off RT
 //!   halted at the tick? -> skip it         faults ring -> Commands::halt,
 //!   enter the call in the fault record       drops the panic's payload
@@ -25,9 +31,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use mfdk_describe::tick::Outcome;
-use mfdk_rt::fault::{Armed, Record, Stage};
+use mfdk_rt::fault::{APPLIED, Armed, Id, Record, Stage};
 use mfdk_rt::halt::{HaltView, Halts};
-use mfdk_rt::ring::Producer;
+use mfdk_rt::ring::{Consumer, Producer};
 
 /// What `process` is taken to have returned for a tick the thread skipped
 /// or that panicked.
@@ -35,6 +41,43 @@ pub const HALTED: Outcome = Outcome::Suspect("halted at a fault");
 
 /// A panic's payload, dropped by the decider off RT.
 pub type Payload = Box<dyn Any + Send>;
+
+/// The commands the tick at boundary `start` applies, from the reducer to
+/// the tick thread: the one applied last before it, the first [`APPLIED`]
+/// it applies and the one it applies last. A later tick that applies none
+/// runs after `after`.
+#[derive(Clone, Copy)]
+pub struct Applied {
+    pub start: u64,
+    pub last: Option<Id>,
+    pub after: Option<Id>,
+    pub ids: [Id; APPLIED],
+    pub count: usize,
+}
+
+impl Default for Applied {
+    fn default() -> Applied {
+        Applied {
+            start: 0,
+            last: None,
+            after: None,
+            ids: [[0; 16]; APPLIED],
+            count: 0,
+        }
+    }
+}
+
+impl Applied {
+    /// The command applied last before the tick at `start`, at or after
+    /// this one's, and those it applies.
+    fn at(&self, start: u64) -> (Option<Id>, &[Id]) {
+        if start == self.start {
+            (self.last, &self.ids[..self.count.min(APPLIED)])
+        } else {
+            (self.after, &[])
+        }
+    }
+}
 
 /// The tick thread's side of a fault in `process`.
 pub struct Catch {
@@ -44,17 +87,24 @@ pub struct Catch {
     last: Halts,
     faults: Producer<(u64, Payload)>,
     skips: Producer<u64>,
+    applied: Consumer<Applied>,
+    /// The latest of `applied` at or before the tick, and the next one.
+    told: Applied,
+    next: Option<Applied>,
     /// The tick this thread faulted at, halted here until the decider has
     /// the commands halted there.
     faulted: Option<u64>,
 }
 
 impl Catch {
-    pub(crate) fn new(
+    /// The catch of a tick thread that enters its calls in `record`, reads
+    /// the halt from `view` and the commands each tick applies from
+    /// `applied`, and hands its faults and skipped ticks to the decider.
+    pub fn new(
         record: &'static Record,
         view: Arc<HaltView>,
-        faults: Producer<(u64, Payload)>,
-        skips: Producer<u64>,
+        (faults, skips): (Producer<(u64, Payload)>, Producer<u64>),
+        applied: Consumer<Applied>,
     ) -> Catch {
         Catch {
             record,
@@ -62,6 +112,9 @@ impl Catch {
             last: Halts::default(),
             faults,
             skips,
+            applied,
+            told: Applied::default(),
+            next: None,
             faulted: None,
         }
     }
@@ -84,8 +137,16 @@ impl Catch {
         start: u64,
         process: impl FnOnce() -> Outcome,
     ) -> Outcome {
+        while let Some(applied) = self.next.take().or_else(|| self.applied.pop()) {
+            if applied.start > start {
+                self.next = Some(applied);
+                break;
+            }
+            self.told = applied;
+        }
         if !self.halts(start) {
-            let in_call = armed.enter(Stage::Process, start, None, &[]);
+            let (last, ids) = self.told.at(start);
+            let in_call = armed.enter(Stage::Process, start, last, ids);
             let caught = catch_unwind(AssertUnwindSafe(process));
             drop(in_call);
             match caught {
@@ -151,7 +212,8 @@ mod tests {
         let view = Arc::new(HaltView::default());
         let (tx, mut rx) = ring(4);
         let (skip, mut skips) = ring(8);
-        let mut catch = Catch::new(record, view.clone(), tx, skip);
+        let (_applied, applied) = ring(1);
+        let mut catch = Catch::new(record, view.clone(), (tx, skip), applied);
         let mut armed = catch.arm().unwrap();
         let ran = std::cell::Cell::new(0);
         let mut tick = |catch: &mut Catch, start: u64, panics: bool| {

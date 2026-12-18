@@ -880,8 +880,13 @@ fn a_panic_in_process_withholds_the_engines_ticks_from_its_tick_on() {
     let mut fences: Vec<_> = replicas
         .iter()
         .map(|r| {
-            let (fence, decider, catch) =
-                mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
+            let (fence, decider, catch) = mfdk_runtime::replica::fence(
+                r,
+                vec![splice],
+                vec![true],
+                1,
+                mfdk_rt::ring::ring(1).1,
+            );
             catches.push(catch);
             (fence, decider, r.exchange.clone())
         })
@@ -917,14 +922,24 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
     let mut fences: Vec<Lane> = replicas
         .iter()
         .map(|r| {
-            let (fence, decider, catch) =
-                mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
+            let (fence, decider, catch) = mfdk_runtime::replica::fence(
+                r,
+                vec![splice],
+                vec![true],
+                1,
+                mfdk_rt::ring::ring(1).1,
+            );
             catches.push(catch);
             (fence, decider, r.exchange.clone())
         })
         .collect();
-    let (_, mut second, mut other) =
-        mfdk_runtime::replica::fence(&replicas[0], vec![splice], vec![true], 1);
+    let (_, mut second, mut other) = mfdk_runtime::replica::fence(
+        &replicas[0],
+        vec![splice],
+        vec![true],
+        1,
+        mfdk_rt::ring::ring(1).1,
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut tick = 0;
     while decide(&mut fences, tick, [5, 5, 5]).0 != [true; 3] {
@@ -1069,4 +1084,57 @@ fn a_step_past_g_fences_the_ticks_while_it_lasts() {
     for r in replicas {
         r.stop();
     }
+}
+
+// A replica that started with a fault record clears it once a tick at or
+// after the recorded fault ran `process`: its state moved past the fault.
+// Replica 0's state is not the one its record names, so it runs on and
+// clears it. Replica 1's restart halts at its fault, so it keeps the
+// record while the halt lasts, and a restart during it halts again.
+#[test]
+fn a_fault_record_is_cleared_once_a_tick_past_its_fault_ran() {
+    use common::function::{Config, Counter};
+    use mfdk_describe::describe::Domain;
+    use mfdk_rt::fault::{Record, Stage};
+    use mfdk_runtime::reducer::Reducer;
+
+    let set = Set::new(3, false);
+    let at = tai_now();
+    let record = |k: usize| set.path(&k.to_string()).join("fault");
+    for (k, last) in [(0, Some([9; 16])), (1, None)] {
+        std::fs::create_dir_all(set.path(&k.to_string())).unwrap();
+        let (r, _) = Record::open(&record(k)).unwrap();
+        let mut armed = r.arm().unwrap();
+        armed.enter(Stage::Process, at, last, &[]).write().unwrap();
+    }
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let (feeder, _taker) = mfdk_rt::params::feed::<u64>();
+    let at_rate = (
+        1 << 20,
+        Domain::new("tick"),
+        mfdk_time::Rate::new(50, 1).unwrap(),
+        1,
+    );
+    let told = mfdk_rt::ring::ring(1).0;
+    let config = Config { level: 0 };
+    let math = mfdk_time::Harness;
+    let timeline = replicas[1].commands.timeline();
+    let commands = timeline.lock().unwrap();
+    let reducer = Reducer::<Counter>::new(&commands, &config, at_rate, &math, (feeder, told));
+    drop(commands);
+    let fault = replicas[1].recorded.as_ref().unwrap();
+    reducer
+        .unwrap()
+        .restart(timeline, fault, |_| false)
+        .unwrap();
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    while !decide(&mut fences, tick, [5, 5, 5]).0[0] {
+        assert!(Instant::now() < deadline, "replica 0 committed no tick");
+        tick += 1;
+    }
+    assert_eq!(Record::open(&record(0)).unwrap().1, None);
+    assert!(Record::open(&record(1)).unwrap().1.is_some());
 }
