@@ -34,7 +34,9 @@ use crate::replica::Replica;
 const POLL: Duration = Duration::from_millis(1);
 
 /// Answers the core requests `calls` brings, one at a time, until `stop`:
-/// refused as not built while `built` is false, else with the copy the
+/// refused as not built while `built` is false or the tick thread's last
+/// tick `halted`, which the joiner retries later or at another donor, else
+/// with the copy the
 /// tick thread makes through `donor` at the first tick boundary the
 /// request's horizon admits, encoded under `compute_version`, or refused
 /// as too large for a state above the declared size. A copy asked for is
@@ -44,7 +46,7 @@ pub fn donate(
     calls: &mut Receiver<CoreCall>,
     donor: &mut Donor,
     compute_version: u32,
-    built: &AtomicBool,
+    (built, halted): (&AtomicBool, &AtomicBool),
     stop: &AtomicBool,
 ) {
     while !stop.load(Ordering::Acquire) {
@@ -56,7 +58,9 @@ pub fn donate(
             }
             Err(TryRecvError::Disconnected) => return,
         };
-        if !built.load(Ordering::Acquire) {
+        // A donor halted at a fault copies only once a tick settles
+        // unhalted, which may take until a command applies.
+        if !built.load(Ordering::Acquire) || halted.load(Ordering::Acquire) {
             let _ = call.answer.send(Err(CoreRefused::NotBuilt));
             continue;
         }
@@ -390,15 +394,20 @@ mod tests {
 
     /// A donor thread over `max` bytes, `built` or not, with the tick
     /// thread's end of its copies.
-    fn running(max: usize, built: bool, test: impl FnOnce(&mpsc::Sender<CoreCall>, &mut Copier)) {
+    fn running(
+        max: usize,
+        built: bool,
+        test: impl FnOnce(&mpsc::Sender<CoreCall>, &mut Copier, &AtomicBool),
+    ) {
         let (mut d, mut copier) = donor(max);
         let (cores, mut calls) = mpsc::channel(1);
         let (built, stop) = (AtomicBool::new(built), AtomicBool::new(false));
+        let halted = AtomicBool::new(false);
         thread::scope(|s| {
-            s.spawn(|| donate(&mut calls, &mut d, 7, &built, &stop));
+            s.spawn(|| donate(&mut calls, &mut d, 7, (&built, &halted), &stop));
             // Set on the way out, also of a failed test, so the scope ends.
             let _stop = Stopping(&stop);
-            test(&cores, &mut copier);
+            test(&cores, &mut copier, &halted);
         });
     }
 
@@ -440,7 +449,7 @@ mod tests {
     // answered again, on the same buffer.
     #[test]
     fn a_core_is_the_copy_at_the_requested_horizon() {
-        running(64, true, |cores, copier| {
+        running(64, true, |cores, copier, _| {
             let state = vec![3, 1, 4];
             let core = ask(cores, copier, 2, &state).unwrap();
             assert_eq!((core.k0, core.next, core.compute_version), (2, 30, 7));
@@ -459,12 +468,16 @@ mod tests {
         let (mut d, _copier) = donor(64);
         assert!(d.request(10));
         let (cores, mut calls) = mpsc::channel(1);
-        let (built, stop) = (AtomicBool::new(true), AtomicBool::new(false));
+        let (built, halted, stop) = (
+            AtomicBool::new(true),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
         let (answer, _answered) = oneshot::channel();
         let request = CoreRequest { horizon: 10 };
         cores.blocking_send(CoreCall { request, answer }).unwrap();
         let ended = thread::scope(|s| {
-            let h = s.spawn(|| donate(&mut calls, &mut d, 7, &built, &stop));
+            let h = s.spawn(|| donate(&mut calls, &mut d, 7, (&built, &halted), &stop));
             // The deadline only ends a stuck test.
             let deadline = Instant::now() + Duration::from_secs(30);
             while !h.is_finished() && Instant::now() < deadline {
@@ -477,10 +490,24 @@ mod tests {
         assert_eq!(exit.code, exit::INVARIANT);
     }
 
+    // A donor whose last tick halted at a fault refuses for now rather
+    // than hold the joiner until a tick settles unhalted; it answers
+    // again once one does.
+    #[test]
+    fn a_donor_halted_at_a_fault_refuses_until_a_tick_settles_unhalted() {
+        running(64, true, |cores, copier, halted| {
+            halted.store(true, Ordering::Release);
+            let refused = ask(cores, copier, 0, &vec![1]);
+            assert!(matches!(refused, Err(CoreRefused::NotBuilt)), "{refused:?}");
+            halted.store(false, Ordering::Release);
+            assert!(ask(cores, copier, 0, &vec![1]).is_ok());
+        });
+    }
+
     // A replica whose state is not the set's has no core to give.
     #[test]
     fn a_replica_not_built_refuses() {
-        running(64, false, |cores, copier| {
+        running(64, false, |cores, copier, _| {
             let refused = ask(cores, copier, 0, &vec![1]);
             assert!(matches!(refused, Err(CoreRefused::NotBuilt)), "{refused:?}");
         });
@@ -490,7 +517,7 @@ mod tests {
     // donor answers the next request.
     #[test]
     fn a_state_above_the_declared_size_is_refused_as_too_large() {
-        running(32, true, |cores, copier| {
+        running(32, true, |cores, copier, _| {
             let large = vec![0u32; 64];
             let refused = ask(cores, copier, 0, &large);
             assert!(matches!(refused, Err(CoreRefused::TooLarge { bytes }) if bytes > 32));

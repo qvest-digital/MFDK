@@ -136,8 +136,9 @@ where
     })
 }
 
-/// A step whose `process` runs under the fault record's catch, its
-/// settling as it is.
+/// A step whose `process` runs under the fault record's catch, and which
+/// settles, a class-3 donor's copy among it, only after a tick the catch
+/// did not halt.
 struct Caught<'a, S> {
     step: &'a mut S,
     catch: Catch,
@@ -152,7 +153,9 @@ impl<P, S: hard::Step<P>> hard::Step<P> for Caught<'_, S> {
     }
 
     fn settled(&mut self, tick: u64, next: u64) {
-        self.step.settled(tick, next);
+        if !self.catch.halted() {
+            self.step.settled(tick, next);
+        }
     }
 }
 
@@ -898,6 +901,7 @@ where
         }
         None => (None, None, None),
     };
+    let halted = catch.as_ref().map(Catch::halted_flag);
     // A replica's fence counts the steps its scheduler detects; a
     // singleton's lane counts them here.
     let steps = fence
@@ -1020,10 +1024,12 @@ where
                 return e;
             }
         }
-        if let (Some((d, calls)), Some((r, _))) = (donation.as_mut(), &replica) {
+        if let (Some((d, calls)), Some((r, _)), Some(halted)) =
+            (donation.as_mut(), &replica, &halted)
+        {
             let (stop, built) = (&stop, &r.built);
             let spawned = control.spawn(s, "donor", move || {
-                class3::donate(calls, d, F::COMPUTE_VERSION, built, stop)
+                class3::donate(calls, d, F::COMPUTE_VERSION, (built, halted), stop)
             });
             if let Err(e) = spawned {
                 return e;
@@ -1587,6 +1593,11 @@ fn schedules<M: IndexMath + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use mfdk_rt::fault::Record;
+    use mfdk_rt::halt::{HaltView, Halts};
+    use mfdk_rt::ring::ring;
     use mfdk_time::Harness;
     use serde_json::json;
 
@@ -1785,6 +1796,45 @@ mod tests {
             }
         });
         assert_eq!((exit.code, exit.message.as_str()), (70, "broken"));
+    }
+
+    // A donor copies its state once a tick has settled. Inside a halt
+    // after a panic the state is not the one the set goes on with, and a
+    // joiner's replay could not see the halt, so the donor copies nothing
+    // until a tick settles the catch did not halt.
+    #[test]
+    fn a_donor_inside_a_halt_copies_only_once_a_tick_settles_unhalted() {
+        struct Settles(Vec<u64>);
+        impl hard::Step<()> for Settles {
+            fn process(&mut self, _: u64, _: &mut Tick<'_>, _: &()) -> Outcome {
+                Outcome::Write
+            }
+            fn settled(&mut self, tick: u64, _: u64) {
+                self.0.push(tick);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
+        let record: &'static Record = Box::leak(Box::new(record));
+        let view = Arc::new(HaltView::default());
+        let (faults, _faults) = ring(4);
+        let (skips, _skips) = ring(8);
+        let (_applied, applied) = ring(1);
+        let catch = Catch::new(record, view.clone(), (faults, skips), applied);
+        let armed = catch.arm().unwrap();
+        let mut step = Settles(Vec::new());
+        let mut caught = Caught {
+            step: &mut step,
+            catch,
+            armed,
+        };
+        view.publish(Halts::new([Some((20, 40)), None]), None);
+        for (tick, start) in (1..).zip([10, 20, 30, 40]) {
+            let Caught { catch, armed, .. } = &mut caught;
+            catch.call(armed, start, || Outcome::Write);
+            hard::Step::<()>::settled(&mut caught, tick, tick + 1);
+        }
+        assert_eq!(step.0, [1, 4]);
     }
 
     // The lane sets the stop when it exits on its own, as past its
