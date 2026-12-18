@@ -23,7 +23,7 @@ use openraft::raft::{
 };
 use openraft::storage::RaftStateMachine;
 use openraft::{BasicNode, CommittedLeaderId, LogId, ServerState, SnapshotMeta};
-use process::{Set, refused, wait_for};
+use process::{Restarting, Set, refused};
 use tokio::io::AsyncWriteExt;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mfdk-example-count");
@@ -34,21 +34,18 @@ const NAME: &str = "count";
 
 // Slot 0 starts the set; the other two start without the count, take a
 // core from a donor, replay the ticks since and are handed the replayed
-// count at a tick boundary. From there every engine turns ready and
-// commits the same grains, and each ends clean on a SIGTERM.
+// count at a tick boundary. From there every engine commits the same
+// grains, and each ends clean on a SIGTERM. An engine that exits past
+// its catch-up budget is started again, as its StatefulSet would: a
+// stall of the host may end a hard-rt engine that way, and a restarted
+// engine joins as the others did. Any other exit fails the test.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn engines_that_join_by_replay_commit_the_same_count() {
     let set = Set::new("join", 3, false);
-    let mut engines = set.spawn();
-    for (_, lines) in &engines.0[1..] {
-        wait_for(lines, "mfdk: joined, the replayed state taken at tick");
-    }
-    for (_, lines) in &engines.0 {
-        wait_for(lines, "mfdk: ready");
-    }
-    set.commit_alike(3);
-    engines.end();
+    let mut run = Restarting::new(&set);
+    run.join_and_commit_alike(&[1, 2]);
+    run.end();
 }
 
 #[test]

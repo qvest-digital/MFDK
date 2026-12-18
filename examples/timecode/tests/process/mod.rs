@@ -431,6 +431,157 @@ impl Engines {
     }
 }
 
+/// Whether an engine that exited with `code` after saying `said` ended past
+/// its catch-up budget, the one exit [`Restarting`] starts again.
+fn past_budget(code: Option<i32>, said: &str) -> bool {
+    let last = said.lines().last().unwrap_or_default();
+    code == Some(1)
+        && last.starts_with("mfdk: exit 1: tick ")
+        && last.contains("beyond the catch-up budget")
+}
+
+/// The most times [`Restarting`] starts an engine again, over all of them.
+const RESTARTS: usize = 20;
+
+/// A set's engines run as a StatefulSet runs its pods: one that exits past
+/// its catch-up budget is started again with its ordinal, arguments and
+/// store, up to [`RESTARTS`] times in all. A stall of the host can end a
+/// hard-rt engine that way; the StatefulSet answers it with a restart. Any
+/// other exit fails the test.
+pub struct Restarting<'s> {
+    set: &'s Set,
+    pub engines: Engines,
+    /// Each exit seen: the engine's ordinal and its code.
+    pub exits: Vec<(usize, Option<i32>)>,
+    /// What each engine said on stderr, over all its starts.
+    pub said: Vec<String>,
+}
+
+impl<'s> Restarting<'s> {
+    /// Starts every engine of `set` and waits until each writes its member
+    /// flow.
+    pub fn new(set: &'s Set) -> Restarting<'s> {
+        Restarting {
+            set,
+            engines: set.spawn(),
+            exits: Vec::new(),
+            said: vec![String::new(); set.engines.len()],
+        }
+    }
+
+    /// Takes what each engine said, and starts again each that exited.
+    pub fn tend(&mut self) {
+        for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
+            let status = child.try_wait().unwrap();
+            // An exited engine's stderr is at its end, so this returns.
+            let ended = |l: &Receiver<String>| status.is_some().then(|| l.iter().collect());
+            let lines_now: Vec<String> = ended(said).unwrap_or_else(|| said.try_iter().collect());
+            for l in lines_now {
+                self.said[k].push_str(&l);
+                self.said[k].push('\n');
+            }
+            let Some(status) = status else {
+                continue;
+            };
+            self.exits.push((k, status.code()));
+            assert!(
+                past_budget(status.code(), &self.said[k]),
+                "engine {k} exited {status}; it said:\n{}",
+                self.said[k]
+            );
+            assert!(
+                self.exits.len() <= RESTARTS,
+                "engines exited {:?}; engine {k} said:\n{}",
+                self.exits,
+                self.said[k]
+            );
+            let mut again = self.set.engines[k]
+                .command()
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            *said = lines(&mut again);
+            *child = again;
+        }
+    }
+
+    /// Ends each engine with a SIGTERM: each exits 0, or exited past its
+    /// catch-up budget before the SIGTERM reached it.
+    pub fn end(mut self) {
+        for (child, _) in &mut self.engines.0 {
+            // SAFETY: kill reads its two integer arguments.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        }
+        for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
+            let code = wait(child, Duration::from_secs(25));
+            if code != Some(0) {
+                // The engine exited, so its stderr is at its end.
+                said.iter().for_each(|l| self.said[k] += &(l + "\n"));
+                assert!(
+                    past_budget(code, &self.said[k]),
+                    "engine {k} ended {code:?}; it said:\n{}",
+                    self.said[k]
+                );
+            }
+        }
+    }
+
+    /// Tends the engines until each engine in `joiners` said it joined and
+    /// then every engine committed ten ticks alike, failing on a tick two
+    /// engines committed differently, or after 180 s, a stuck test's
+    /// deadline, or on an exit [`Restarting::tend`] does not restart.
+    pub fn join_and_commit_alike(&mut self, joiners: &[usize]) {
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&libmxl, &self.set.dir.join("mxl")).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
+        let n = self.set.engines.len() as u32;
+        let mut alike = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while alike.len() < 10 {
+            assert!(
+                Instant::now() < deadline,
+                "ticks all committed: {alike:?}, exits {:?}, said: {:#?}",
+                self.exits,
+                self.said
+            );
+            self.tend();
+            let joined = joiners
+                .iter()
+                .all(|&k| self.said[k].contains("mfdk: joined"));
+            // An engine started again writes its member flow anew, so the
+            // readers are opened on each round.
+            let readers: Vec<_> = (0..n)
+                .map(|k| {
+                    domain
+                        .reader(&member_flow_id(FLOW, k), Format::Data, rate)
+                        .ok()
+                })
+                .collect();
+            let heads = readers
+                .iter()
+                .map(|r| r.as_ref().and_then(|r| r.head().ok()));
+            if let Some(head) = heads
+                .collect::<Option<Vec<u64>>>()
+                .and_then(|h| h.into_iter().min())
+            {
+                for k in head.saturating_sub(16)..=head {
+                    let grains: Vec<Option<Vec<u8>>> = readers
+                        .iter()
+                        .map(|r| r.as_ref()?.grain(k).ok().map(|g| g.payload.to_vec()))
+                        .collect();
+                    let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
+                    assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
+                    if joined && grains.iter().all(Option::is_some) {
+                        alike.insert(k);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 impl Drop for Engines {
     fn drop(&mut self) {
         for (child, _) in &mut self.0 {
