@@ -4054,6 +4054,9 @@ mod tests {
         assert_eq!(judged((Held, 9, 2), (Withheld, 9, 2)), none);
         // Held with another digest at a higher rank: no evidence yet.
         assert_eq!(judged((Held, 9, 0), (Withheld, 0, 0)), Evidence::Wait);
+        // Nor at the same rank: a voter gives evidence only to one it
+        // ranks before.
+        assert_eq!(judged((Held, 9, 1), (Withheld, 0, 0)), Evidence::Wait);
         // Committed with another digest withholds that tick.
         assert_eq!(
             judged((Committed, 0, 0), (Withheld, 0, 0)),

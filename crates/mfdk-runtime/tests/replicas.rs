@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    KEY, Lane, MS, Set, TIMING, decide, decide_at, decide_from, decide_hashed, fences, formed,
+    KEY, Lane, MS, STUCK, Set, TIMING, decide, decide_at, decide_from, decide_hashed, fences,
+    formed,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
@@ -93,17 +94,67 @@ fn three_lockstep_engines_form_a_set() {
     assert!(first.iter().position(timing) < first.iter().position(voters));
     // Once the set is in contact, a tick every engine computed alike
     // commits on each. Ticks before that are withheld: a peer that held
-    // this voter silent within g voids its echoes. With no rank order
-    // committed every engine holds rank 0, so a digest one engine alone
-    // differs in leaves each without evidence, and every engine withholds.
+    // this voter silent within g voids its echoes. Under the leader's
+    // naming, an engine holding a tick gives evidence to one of a lower
+    // rank. On a tick the first engine of the highest rank alone computed
+    // another digest, that engine withholds, the engine ranked before
+    // every other commits, and an engine between them commits on the
+    // first's digest, so only while it holds the same entries unresolved
+    // at the tick. Where every engine ranks the same, as when each learned
+    // the naming late and so ranks itself last, none gives evidence to
+    // another and every engine withholds. Ranks and holds are read at the
+    // tick's start before and after its decide; a tick across which they
+    // changed is decided again. The engines hash the tick's grain alike,
+    // so the leader diverges none of them for it.
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    while decide(&mut fences, tick, [5, 5, 5]).0 != [true, true, true] {
-        assert!(Instant::now() < deadline, "no tick committed");
-        tick += 1;
-    }
-    assert_eq!(decide(&mut fences, tick + 1, [5, 5, 6]).0, [false; 3]);
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        let named = || {
+            let baseline = |r: &Replica| r.exchange.with(|c, now| c.baseline(now));
+            replicas.iter().all(|r| baseline(r).is_some())
+        };
+        while decide(&mut fences, tick, [5, 5, 5]).0 != [true, true, true] || !named() {
+            assert!(
+                Instant::now() < deadline,
+                "no tick committed under a naming"
+            );
+            tick += 1;
+        }
+        let held = |start: u64| -> Vec<(u8, u64)> {
+            let at = |r: &Replica| {
+                r.exchange
+                    .with(|c, now| (c.rank(start), c.unresolved_digest(start, now)))
+            };
+            replicas.iter().map(at).collect()
+        };
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "ranks or holds changed across every tick"
+            );
+            tick += 1;
+            let start = tai_now() + 20 * MS;
+            let before = held(start);
+            let top = before.iter().map(|h| h.0).max().unwrap();
+            let low = before.iter().map(|h| h.0).min().unwrap();
+            let odd = before.iter().position(|h| h.0 == top).unwrap();
+            let mut digests = [5; 3];
+            digests[odd] = 6;
+            let (decided, _) = decide_from(&mut fences, tick, start, digests, [5; 3]);
+            if held(start) != before {
+                continue;
+            }
+            let expected: Vec<bool> = match before.iter().position(|h| h.0 == low) {
+                Some(first) if low < top => (0..3)
+                    .map(|k| k == first || k != odd && before[k].1 == before[first].1)
+                    .collect(),
+                _ => vec![false; 3],
+            };
+            assert_eq!(decided, expected, "ranks and holds {before:?}");
+            break;
+        }
+    });
     // Each engine reports the key it computes under, which the leader
     // names a baseline by.
     for r in &replicas {
@@ -137,7 +188,7 @@ fn a_learner_of_another_config_hash_is_not_promoted() {
         .collect();
     let ids: Vec<NodeId> = replicas.iter().map(|r| r.id).collect();
     let leader = &replicas[0];
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + STUCK;
     loop {
         let m = leader.raft.metrics().borrow().clone();
         let learners: BTreeSet<NodeId> = m.membership_config.membership().learner_ids().collect();
@@ -173,17 +224,19 @@ fn only_the_engine_that_started_an_unbounded_set_commits() {
     assert_eq!(missing, [false, true, true]);
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    loop {
-        let (decided, _) = decide(&mut fences, tick, [0, 0, 0]);
-        assert_eq!(decided[1..], [false, false], "tick {tick}");
-        if decided[0] {
-            break;
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        loop {
+            let (decided, _) = decide(&mut fences, tick, [0, 0, 0]);
+            assert_eq!(decided[1..], [false, false], "tick {tick}");
+            if decided[0] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "slot 0 committed no tick");
+            tick += 1;
         }
-        assert!(Instant::now() < deadline, "slot 0 committed no tick");
-        tick += 1;
-    }
+    });
     drop(fences);
     for r in replicas {
         r.stop();
@@ -203,13 +256,12 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     let first = set.engine(0, [7; 32]).unwrap();
     let mut lane = fences(std::slice::from_ref(&first));
     let mut tick = 0;
-    while !decide(&mut lane, tick, [0; 3]).0[0] {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "no tick committed"
-        );
-        tick += 1;
-    }
+    leading(std::slice::from_ref(&first), || {
+        while !decide(&mut lane, tick, [0; 3]).0[0] {
+            assert!(started.elapsed() < STUCK, "no tick committed");
+            tick += 1;
+        }
+    });
     let took = started.elapsed();
     drop(lane);
 
@@ -246,7 +298,7 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     first.stop();
 
     // The listeners close as the stopped runtime's tasks drop.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let again = loop {
         match set.engine(0, [7; 32]) {
             Ok(r) => break r,
@@ -256,13 +308,15 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     };
     let mut lane = fences(std::slice::from_ref(&again));
     let restarted = Instant::now();
-    while restarted.elapsed() < (10 * took).max(Duration::from_secs(2)) {
-        tick += 1;
-        assert!(
-            !decide(&mut lane, tick, [0; 3]).0[0],
-            "tick {tick} committed"
-        );
-    }
+    leading(std::slice::from_ref(&again), || {
+        while restarted.elapsed() < (10 * took).max(Duration::from_secs(2)) {
+            tick += 1;
+            assert!(
+                !decide(&mut lane, tick, [0; 3]).0[0],
+                "tick {tick} committed"
+            );
+        }
+    });
     let m = again.raft.metrics().borrow().clone();
     assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
     assert_ne!(m.current_leader, Some(again.id));
@@ -291,7 +345,7 @@ fn slot_0_with_an_unreadable_held_record_is_refused() {
 fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
     let set = Set::new(3, false);
     let first = set.engine(0, [7; 32]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while first.store.is_empty() {
         assert!(Instant::now() < deadline, "slot 0 wrote no record");
         std::thread::sleep(Duration::from_millis(10));
@@ -299,7 +353,7 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
     first.stop();
     std::fs::remove_file(set.path("0").join("incarnation")).unwrap();
     // The listeners close as the stopped runtime's tasks drop.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     let again = loop {
         match set.engine(0, [7; 32]) {
             Ok(r) => break r,
@@ -314,71 +368,50 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
 }
 
 // The leader's order of baselines ranks a ready engine before one that
-// is not: with every engine committing, the engine of the highest id,
-// alone ready, is named first, and one that turns ready moves ahead of
-// one that is not. By id the order would be low, mid, high both times.
+// is not. Behind the first, which a naming keeps while it commits, the
+// order runs by readiness, then by id: with no engine ready the two
+// behind the first run by id, and the one of the higher id moves ahead
+// of the other once it turns ready. The test reads the order in force,
+// not the engines' ranks: an engine that learned a naming late ranks
+// itself last under it.
 #[test]
-fn the_leader_names_a_ready_engine_first() {
+fn the_leader_ranks_a_ready_engine_before_one_that_is_not() {
     let set = Set::new(3, false);
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
-    let mut by_id: Vec<usize> = (0..3).collect();
-    by_id.sort_by_key(|&k| replicas[k].id);
-    let [low, mid, high] = by_id[..] else {
-        unreachable!()
-    };
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    let lead_min = COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
-    let stop = AtomicBool::new(false);
-    let ready = |k: usize, ready: bool| replicas[k].exchange.with(|c, _| c.set_ready(ready));
-    let rank = |k: usize| replicas[k].exchange.with(|c, now| c.rank(now));
-    let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    // The first naming puts first the highest-ranked engine that commits,
-    // and a withdrawn engine does not. The engines withdraw on the ticks
-    // they withhold at the start and resume on an equal unit, so the
-    // leaders start once every engine sees all three committing.
-    let all_commit = || {
-        replicas.iter().all(|r| {
-            let candidates = r.exchange.with(|c, now| c.candidates(now));
-            candidates.iter().filter(|c| c.committing).count() == 3
-        })
+    // The order of the naming in force, as engine 0 learned it.
+    let order = || {
+        let current = replicas[0]
+            .exchange
+            .with(|c, now| c.current(&mfdk_time::Harness, &splices, 0, now));
+        current.map(|(named, ..)| named.order).unwrap_or_default()
     };
-    while !all_commit() {
-        assert!(Instant::now() < deadline, "not every engine commits");
-        tick += 1;
-        decide(&mut fences, tick, [0, 0, 0]);
-    }
-    ready(high, true);
-    std::thread::scope(|s| {
-        // Ends the leader threads also when a check fails, so the scope
-        // can join them.
-        let _stop = Stop(&stop);
-        for r in &replicas {
-            let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&capped(), splices, (rate, lead_min), stop));
-        }
-        // Every rank is 0 until a naming applies.
-        let mut until = |what: &str, done: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !done() {
-                assert!(
-                    Instant::now() < deadline,
-                    "{what}: ranks of low, mid, high {:?}",
-                    [rank(low), rank(mid), rank(high)]
-                );
+    let mut fences = fences(&replicas);
+    leading(&replicas, || {
+        let mut tick = 0;
+        let mut until = |what: &str, done: &dyn Fn(&[NodeId]) -> bool| {
+            let deadline = Instant::now() + STUCK;
+            loop {
+                let o = order();
+                if done(&o) {
+                    return o;
+                }
+                assert!(Instant::now() < deadline, "{what}: order {o:?}");
                 tick += 1;
                 decide(&mut fences, tick, [0, 0, 0]);
             }
         };
-        until("the ready engine was not named first", &|| {
-            rank(high) == 0 && rank(low) == 1 && rank(mid) == 2
-        });
-        ready(mid, true);
-        until("a ready engine stayed behind one that is not", &|| {
-            rank(mid) == 1 && rank(low) == 2
+        let named = until("no naming of every engine", &|o| o.len() == 3);
+        let [_, low, high] = named[..] else {
+            unreachable!()
+        };
+        assert!(low < high, "order {named:?}");
+        let k = replicas.iter().position(|r| r.id == high).unwrap();
+        replicas[k].exchange.with(|c, _| c.set_ready(true));
+        until("a ready engine stayed behind one that is not", &|o| {
+            o.len() == 3 && o[..2].contains(&high)
         });
     });
     for r in replicas {
@@ -399,13 +432,9 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
     let set = Set::new(3, false);
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
-    let rate = mfdk_time::Rate::new(50, 1).unwrap();
-    let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    let lead_min = COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
-    let stop = AtomicBool::new(false);
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within 120 s");
+    let deadline = Instant::now() + STUCK;
+    let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within {STUCK:?}");
     // Each engine hashes the grain of each tick before deciding it; the
     // tick and whether each engine committed it.
     let mut tick = 0;
@@ -413,20 +442,15 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
         tick += 1;
         (tick, decide_hashed(fences, tick, [0, 0, 0], hashes).0)
     };
-    while next(&mut fences, [0, 0, 0]).1 != [true; 3] {
-        alive("a tick every engine committed");
-    }
     let state = |k: usize| {
         replicas[k]
             .exchange
             .with(|c, now| (c.baseline(now), c.withdrawn(), c.diverged()))
     };
     let ids: Vec<NodeId> = replicas.iter().map(|r| r.id).collect();
-    std::thread::scope(|s| {
-        let _stop = Stop(&stop);
-        for r in &replicas {
-            let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&capped(), splices, (rate, lead_min), stop));
+    leading(&replicas, || {
+        while next(&mut fences, [0, 0, 0]).1 != [true; 3] {
+            alive("a tick every engine committed");
         }
         while (0..3).any(|k| matches!(state(k), (None, ..) | (_, Some(_), _))) {
             alive("a baseline with every engine in");
@@ -490,12 +514,14 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
     let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
-        assert!(Instant::now() < deadline, "no tick committed");
-        tick += 1;
-    }
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
+            assert!(Instant::now() < deadline, "no tick committed");
+            tick += 1;
+        }
+    });
     let (fence, mut decider, _) = fences.remove(0);
     drop(fences);
     for r in replicas.drain(1..) {
@@ -662,7 +688,9 @@ fn a_turn_decides_every_tick_due_by_it() {
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    let lead_min = COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
+    // c times 100 like TIMING, so a naming is known committed before its
+    // apply deadline also when a runner stalls the leader.
+    let lead_min = 100 * COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         // Ends the leader threads also when a check fails, so the scope
@@ -678,7 +706,7 @@ fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
 
 /// The replica that leads the set, by its index in `replicas`.
 fn leader(replicas: &[Replica]) -> usize {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + STUCK;
     loop {
         let led = replicas.iter().position(|r| {
             let m = r.raft.metrics().borrow().clone();
@@ -695,7 +723,7 @@ fn leader(replicas: &[Replica]) -> usize {
 /// Decides ticks past `tick` on every fence until every engine committed
 /// one.
 fn committing(fences: &mut [Lane], tick: &mut u64) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + STUCK;
     while Instant::now() < deadline {
         *tick += 1;
         if !decide(fences, *tick, [0; 3]).0.contains(&false) {
@@ -721,8 +749,9 @@ fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -
     };
     let mut drain = r.depart(|_| None, set);
     let mut steps: Vec<Step> = Vec::new();
-    // The Drain bounds the departure: it leaves by T_gate and T_drain.
-    // The deadline only ends a departure that never leaves.
+    // The Drain bounds the departure: it leaves by T_gate and T_drain,
+    // together 140 s, longer than STUCK. The deadline, about twice that,
+    // only ends a departure that never leaves.
     let deadline = Instant::now() + Duration::from_secs(300);
     let a = loop {
         assert!(Instant::now() < deadline, "never left: {steps:?}");
@@ -745,7 +774,7 @@ fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -
     };
     // A tick that starts past A is withheld by the departed replica's
     // fence, while the others commit on.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + STUCK;
     while Instant::now() < deadline {
         *tick += 1;
         let past = tai_now() > a;
@@ -771,8 +800,8 @@ fn a_follower_departs_through_the_gate_and_the_set_commits_on() {
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    committing(&mut fences, &mut tick);
     leading(&replicas, || {
+        committing(&mut fences, &mut tick);
         let k = (leader(&replicas) + 1) % 3;
         let steps = depart(&replicas, k, &mut fences, &mut tick);
         // The leader may stamp the Departure before the first step.
@@ -802,12 +831,12 @@ fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    committing(&mut fences, &mut tick);
     leading(&replicas, || {
+        committing(&mut fences, &mut tick);
         let k = leader(&replicas);
         // An unknown departure hands over only while another engine
         // produces: once a baseline names the withdrawn engines.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + STUCK;
         while !replicas[k].exchange.with(|c, now| c.peer_produces(now)) {
             assert!(Instant::now() < deadline, "no other engine produces");
             tick += 1;
@@ -843,8 +872,8 @@ fn engines_scaled_in_are_removed_from_the_voters() {
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    committing(&mut fences, &mut tick);
     leading(&replicas, || {
+        committing(&mut fences, &mut tick);
         let l = leader(&replicas);
         for (_, r) in replicas.iter().enumerate().filter(|&(k, _)| k != l) {
             r.exchange
@@ -858,7 +887,7 @@ fn engines_scaled_in_are_removed_from_the_voters() {
             (voters, learners)
         };
         let alone = (BTreeSet::from([replicas[l].id]), BTreeSet::new());
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + STUCK;
         while members().0 != alone.0 {
             assert!(
                 Instant::now() < deadline,
@@ -898,7 +927,6 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    committing(&mut fences, &mut tick);
     let roll = Api {
         current: false,
         replicas: 2,
@@ -907,7 +935,11 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
     };
     let stop = AtomicBool::new(false);
     leading(&replicas, || {
+        committing(&mut fences, &mut tick);
         std::thread::scope(|s| {
+            // Ends the deciding thread also when a check fails, so the
+            // scope can join it.
+            let _stop = Stop(&stop);
             let deciding = s.spawn(|| {
                 while !stop.load(Ordering::Acquire) {
                     tick += 1;
@@ -915,9 +947,12 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
                 }
                 committing(&mut fences, &mut tick);
             });
-            let left = runtime.block_on(witness.depart(async { Some(roll) }));
+            // Only a hang reaches the bound.
+            let departing = witness.depart(async { Some(roll) });
+            let bound = STUCK;
+            let left = runtime.block_on(async { tokio::time::timeout(bound, departing).await });
             stop.store(true, Ordering::Release);
-            assert_eq!(left.unwrap(), None);
+            assert_eq!(left.expect("the witness left").unwrap(), None);
             deciding.join().unwrap();
         });
     });
@@ -995,7 +1030,7 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
         deletes.cloned().collect::<Vec<_>>()
     };
     // Only a hang reaches the bound.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + STUCK;
     while deletes().is_empty() {
         assert!(Instant::now() < deadline, "no pod deleted");
         std::thread::sleep(turn / 2);
@@ -1042,18 +1077,20 @@ fn a_panic_in_process_withholds_the_engines_ticks_from_its_tick_on() {
             (fence, decider, r.exchange.clone())
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    while decide(&mut fences, tick, [5, 5, 5]).0 != [true; 3] {
-        assert!(Instant::now() < deadline, "no tick committed");
-        tick += 1;
-    }
-    let mut armed = catches[0].arm().unwrap();
-    let outcome = catches[0].call(&mut armed, tai_now(), || panic!("the function's own panic"));
-    assert_eq!(outcome, HALTED);
-    for tick in tick + 1..tick + 4 {
-        assert!(!decide(&mut fences, tick, [5, 5, 5]).0[0], "tick {tick}");
-    }
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while decide(&mut fences, tick, [5, 5, 5]).0 != [true; 3] {
+            assert!(Instant::now() < deadline, "no tick committed");
+            tick += 1;
+        }
+        let mut armed = catches[0].arm().unwrap();
+        let outcome = catches[0].call(&mut armed, tai_now(), || panic!("the function's own panic"));
+        assert_eq!(outcome, HALTED);
+        for tick in tick + 1..tick + 4 {
+            assert!(!decide(&mut fences, tick, [5, 5, 5]).0[0], "tick {tick}");
+        }
+    });
 }
 
 // A tick the catch skipped is withheld and not processed even where the
@@ -1091,25 +1128,27 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
         1,
         mfdk_rt::ring::ring(1).1,
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    while decide(&mut fences, tick, [5, 5, 5]).0 != [true; 3] {
-        assert!(Instant::now() < deadline, "no tick committed");
-        tick += 1;
-    }
-    let mut armed = catches[0].arm().unwrap();
-    let panics = || -> Outcome { panic!("the function's own panic") };
-    assert_eq!(catches[0].call(&mut armed, 0, panics), HALTED);
-    fences[0].1.turn(&mfdk_time::Harness);
-    let start = tai_now() + 20 * MS;
-    assert_eq!(other.call(&mut armed, start + 1, panics), HALTED);
-    second.turn(&mfdk_time::Harness);
-    let skipped = catches[0].call(&mut armed, start, || Outcome::Write);
-    assert_eq!(skipped, HALTED);
-    let (committed, _) = decide_from(&mut fences, tick + 1, start, [5; 3], [5; 3]);
-    assert!(!committed[0], "{committed:?}");
-    let faults = replicas[0].exchange.with(|c, now| c.faults(now));
-    assert!(faults.iter().any(|(_, f)| f.at == 0), "{faults:?}");
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while decide(&mut fences, tick, [5, 5, 5]).0 != [true; 3] {
+            assert!(Instant::now() < deadline, "no tick committed");
+            tick += 1;
+        }
+        let mut armed = catches[0].arm().unwrap();
+        let panics = || -> Outcome { panic!("the function's own panic") };
+        assert_eq!(catches[0].call(&mut armed, 0, panics), HALTED);
+        fences[0].1.turn(&mfdk_time::Harness);
+        let start = tai_now() + 20 * MS;
+        assert_eq!(other.call(&mut armed, start + 1, panics), HALTED);
+        second.turn(&mfdk_time::Harness);
+        let skipped = catches[0].call(&mut armed, start, || Outcome::Write);
+        assert_eq!(skipped, HALTED);
+        let (committed, _) = decide_from(&mut fences, tick + 1, start, [5; 3], [5; 3]);
+        assert!(!committed[0], "{committed:?}");
+        let faults = replicas[0].exchange.with(|c, now| c.faults(now));
+        assert!(faults.iter().any(|(_, f)| f.at == 0), "{faults:?}");
+    });
 }
 
 // A clock step fences the replica's ticks until its clock is verified
@@ -1123,45 +1162,47 @@ fn a_clock_step_fences_the_ticks_until_verified_again() {
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
-        assert!(Instant::now() < deadline, "no tick committed");
-        tick += 1;
-    }
-    let steps = fences[0].0.clock().expect("the fence takes clock steps");
-    let stepped = tai_now();
-    steps.step(stepped);
-    while steps.fences(u64::MAX) {
-        assert!(Instant::now() < deadline, "the fence was never released");
-        for (_, decider, _) in &mut fences {
-            decider.turn(&mfdk_time::Harness);
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
+            assert!(Instant::now() < deadline, "no tick committed");
+            tick += 1;
         }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(replicas[0].exchange.with(|c, now| c.clock_verified(now)));
-    assert!(fences[0].0.clock_fenced(stepped), "before the release");
-    // Committed or not by its earliest commit at the step, every bound
-    // well ahead.
-    let times = |earliest: u64| {
-        let ahead = tai_now() + 20 * MS;
-        mfdk_rt::schedule::Times {
-            start: earliest.saturating_sub(20 * MS),
-            end: earliest,
-            due: earliest,
-            earliest,
-            bound: ahead + TIMING.d,
-            withhold: ahead + TIMING.d + TIMING.w,
+        let steps = fences[0].0.clock().expect("the fence takes clock steps");
+        let stepped = tai_now();
+        steps.step(stepped);
+        while steps.fences(u64::MAX) {
+            assert!(Instant::now() < deadline, "the fence was never released");
+            for (_, decider, _) in &mut fences {
+                decider.turn(&mfdk_time::Harness);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-    };
-    let (decided, _) = decide_at(&mut fences, tick + 1, times(stepped), [0; 3]);
-    assert_eq!(
-        decided,
-        [false, true, true],
-        "earliest commit before the release"
-    );
-    let (decided, _) = decide(&mut fences, tick + 2, [0; 3]);
-    assert_eq!(decided, [true; 3], "earliest commit after the release");
+        assert!(replicas[0].exchange.with(|c, now| c.clock_verified(now)));
+        assert!(fences[0].0.clock_fenced(stepped), "before the release");
+        // Committed or not by its earliest commit at the step, every bound
+        // well ahead.
+        let times = |earliest: u64| {
+            let ahead = tai_now() + 20 * MS;
+            mfdk_rt::schedule::Times {
+                start: earliest.saturating_sub(20 * MS),
+                end: earliest,
+                due: earliest,
+                earliest,
+                bound: ahead + TIMING.d,
+                withhold: ahead + TIMING.d + TIMING.w,
+            }
+        };
+        let (decided, _) = decide_at(&mut fences, tick + 1, times(stepped), [0; 3]);
+        assert_eq!(
+            decided,
+            [false, true, true],
+            "earliest commit before the release"
+        );
+        let (decided, _) = decide(&mut fences, tick + 2, [0; 3]);
+        assert_eq!(decided, [true; 3], "earliest commit after the release");
+    });
     drop(fences);
     for r in replicas {
         r.stop();
@@ -1193,44 +1234,46 @@ fn a_step_past_g_fences_the_ticks_while_it_lasts() {
         .collect();
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
-        assert!(Instant::now() < deadline, "no tick committed");
-        tick += 1;
-    }
-    let steps = fences[2].0.clock().expect("the fence takes clock steps");
-    let verified = || replicas[2].exchange.with(|c, now| c.clock_verified(now));
-    for off in [2 * TIMING.g as i64, -2 * TIMING.g as i64] {
-        OFF.store(off, Ordering::Relaxed);
-        steps.step(offset_tai());
-        let lasts = Instant::now() + Duration::from_nanos(4 * 64 * PERIOD);
-        while Instant::now() < lasts {
-            for (_, decider, _) in &mut fences {
-                decider.turn(&mfdk_time::Harness);
-            }
-            assert!(steps.fences(u64::MAX), "released {off} ns off");
-            std::thread::sleep(Duration::from_millis(1));
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
+            assert!(Instant::now() < deadline, "no tick committed");
+            tick += 1;
         }
-        assert!(!verified(), "verified {off} ns off");
-        tick += 1;
-        let (decided, _) = decide(&mut fences, tick, [0; 3]);
-        assert_eq!(decided, [true, true, false], "{off} ns off");
-        assert!(fences[2].0.clock_fenced(tai_now() + 40 * MS));
-        OFF.store(0, Ordering::Relaxed);
-        steps.step(offset_tai());
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while steps.fences(u64::MAX) {
-            assert!(Instant::now() < deadline, "not released back from {off}");
-            for (_, decider, _) in &mut fences {
-                decider.turn(&mfdk_time::Harness);
+        let steps = fences[2].0.clock().expect("the fence takes clock steps");
+        let verified = || replicas[2].exchange.with(|c, now| c.clock_verified(now));
+        for off in [2 * TIMING.g as i64, -2 * TIMING.g as i64] {
+            OFF.store(off, Ordering::Relaxed);
+            steps.step(offset_tai());
+            let lasts = Instant::now() + Duration::from_nanos(4 * 64 * PERIOD);
+            while Instant::now() < lasts {
+                for (_, decider, _) in &mut fences {
+                    decider.turn(&mfdk_time::Harness);
+                }
+                assert!(steps.fences(u64::MAX), "released {off} ns off");
+                std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            assert!(!verified(), "verified {off} ns off");
+            tick += 1;
+            let (decided, _) = decide(&mut fences, tick, [0; 3]);
+            assert_eq!(decided, [true, true, false], "{off} ns off");
+            assert!(fences[2].0.clock_fenced(tai_now() + 40 * MS));
+            OFF.store(0, Ordering::Relaxed);
+            steps.step(offset_tai());
+            let deadline = Instant::now() + STUCK;
+            while steps.fences(u64::MAX) {
+                assert!(Instant::now() < deadline, "not released back from {off}");
+                for (_, decider, _) in &mut fences {
+                    decider.turn(&mfdk_time::Harness);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            tick += 1;
+            let (decided, _) = decide(&mut fences, tick, [0; 3]);
+            assert_eq!(decided, [true; 3], "back from {off} ns off");
         }
-        tick += 1;
-        let (decided, _) = decide(&mut fences, tick, [0; 3]);
-        assert_eq!(decided, [true; 3], "back from {off} ns off");
-    }
+    });
     drop(fences);
     for r in replicas {
         r.stop();
@@ -1280,12 +1323,14 @@ fn a_fault_record_is_cleared_once_a_tick_past_its_fault_ran() {
         .restart(timeline, fault, |_| false)
         .unwrap();
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut tick = 0;
-    while !decide(&mut fences, tick, [5, 5, 5]).0[0] {
-        assert!(Instant::now() < deadline, "replica 0 committed no tick");
-        tick += 1;
-    }
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = 0;
+        while !decide(&mut fences, tick, [5, 5, 5]).0[0] {
+            assert!(Instant::now() < deadline, "replica 0 committed no tick");
+            tick += 1;
+        }
+    });
     assert_eq!(Record::open(&record(0)).unwrap().1, None);
     assert!(Record::open(&record(1)).unwrap().1.is_some());
 }

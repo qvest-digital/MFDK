@@ -1783,7 +1783,9 @@ async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
 // matches its log, and one election makes another voter the leader. That
 // leader stamps the departure, and the departed voter learns its apply
 // point committed. Without the silence nobody campaigns while the leader's
-// heartbeats arrive.
+// heartbeats arrive. The voter that leads once the set is in contact
+// departs: on a loaded runner an election before then can move the
+// leadership off voter 1, which started the set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     use mfdk_replica::depart::Class;
@@ -1800,16 +1802,28 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
             .of(x.id)
             .with(|c, now| c.set_processed(Some(now), None));
     }
-    let term = v[0].raft.metrics().borrow().current_term;
+    // The leader of the newest term: one deposed may not know it yet.
+    let (mut old, mut term) = (0, 0);
+    until("a voter leads", || {
+        let leads = v.iter().map(|x| x.raft.metrics().borrow().clone());
+        let leads = leads.filter(|m| m.state == ServerState::Leader);
+        (old, term) = leads
+            .map(|m| (m.id, m.current_term))
+            .max_by_key(|l| l.1)
+            .unwrap_or((0, 0));
+        old != 0
+    })
+    .await;
     contacts
-        .of(1)
+        .of(old)
         .with(|c, _| c.depart(Some(Class::Roll), true));
-    contacts.of(1).hand_over();
-    let m = v[1]
+    contacts.of(old).hand_over();
+    let other = v.iter().find(|x| x.id != old).unwrap();
+    let m = other
         .raft
         .wait(WAIT)
         .metrics(
-            |m| m.current_leader.is_some_and(|l| l != 1),
+            |m| m.current_leader.is_some_and(|l| l != old),
             "another leads",
         )
         .await
@@ -1836,11 +1850,12 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
         panic!("{entries:?}");
     };
     raft.client_write(entry.encode().unwrap()).await.unwrap();
-    until("1 knows its departure committed", || {
-        contacts.of(1).with(|c, _| c.departure()) == Some((entry.floor_ns, true))
+    until("the departed voter knows its departure committed", || {
+        contacts.of(old).with(|c, _| c.departure()) == Some((entry.floor_ns, true))
     })
     .await;
-    assert_ne!(v[0].raft.metrics().borrow().state, ServerState::Leader);
+    let state = v[old as usize - 1].raft.metrics().borrow().state;
+    assert_ne!(state, ServerState::Leader);
 }
 
 // Voters 1 and 2 depart, 1 leading, and 3 is the sole successor. 2's
@@ -2749,8 +2764,9 @@ async fn a_fault_on_one_voter_spanning_unapplied_commands_resyncs_it() {
 /// Voters 1, 2 and 3 of five fault in process at A, on command 1, retry at
 /// U, where command 2 applies, and process on. With 4 and 5 down and 3
 /// taking no appends, the Void leader 1 stamps is stored on 1 and 2 only
-/// and cannot commit. 1 stops; 2 leads once 3 takes appends again and 4 is
-/// back, and commits the Void past its apply point A_v, after 2 and 3
+/// and cannot commit. 1 stops; 2 or 3 leads once 3 takes appends again
+/// and 4 is back, and commits the Void past its apply point A_v, after 2
+/// and 3
 /// processed the tick there. Both hold it unresolved, and neither diverges:
 /// the new leader restamps it, and both resume at the restamped tick on the
 /// state without command 1.
@@ -2903,12 +2919,18 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
         commands(),
     )
     .await;
+    // 2 calls the election, but on a loaded runner 3's own timeout can
+    // fire during it, and 3 is elected: the leader of the newest term.
     v[0].raft.trigger().elect().await.unwrap();
-    v[0].raft
-        .wait(WAIT)
-        .state(ServerState::Leader, "2 leads")
-        .await
-        .unwrap();
+    let mut led = 0;
+    until("2 or 3 leads", || {
+        let leads = v.iter().map(|x| x.raft.metrics().borrow().clone());
+        let leads = leads.filter(|m| m.state == ServerState::Leader);
+        led = leads.max_by_key(|m| m.current_term).map_or(0, |m| m.id);
+        led != 0
+    })
+    .await;
+    let leader = v.iter().find(|x| x.id == led).unwrap();
     for x in &v {
         let at = Some(index);
         x.raft
@@ -2922,19 +2944,19 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
         assert!(c.halts(a_v) && !c.diverged(), "{} holds it", x.id);
     }
 
-    let term = v[0].raft.metrics().borrow().current_term;
+    let term = leader.raft.metrics().borrow().current_term;
     let log = [(index, void.clone())];
     let mut new = lead();
     let mut decided = Vec::new();
-    until("2 decides the Void", || {
+    until("the leader decides the Void", || {
         for id in [1, 2, 3] {
             contacts
                 .of(id)
                 .with(|c, now| c.set_processed(Some(now), None));
         }
-        let state = v[0].log.get();
+        let state = leader.log.get();
         decided = contacts
-            .of(2)
+            .of(led)
             .with(|c, now| new.decide(&Harness, c, &state, &log, |_| vec![], term, now));
         !decided.is_empty()
     })
@@ -2954,7 +2976,7 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     };
     assert_eq!((*of, apply_ns > a_v), (index, true));
     let both: Vec<_> = v.iter().collect();
-    write(&v[0].raft, &both, &decision.encode().unwrap()).await;
+    write(&leader.raft, &both, &decision.encode().unwrap()).await;
     let mut states = Vec::new();
     for x in &v {
         let mut c = x.log.get();

@@ -38,6 +38,9 @@ pub const MAX_STATE: u64 = 1 << 20;
 pub const CLUSTER: &str = "set";
 /// The compatibility key every engine of a [`Set`] reports.
 pub const KEY: [u8; 32] = [3; 32];
+/// How long a test waits for a state before it fails as stuck: far past
+/// any wait a runner under load takes at [`TIMING`].
+pub const STUCK: Duration = Duration::from_secs(60);
 /// The design's start timing times 100, so a stall of a runner without
 /// real-time scheduling changes no outcome.
 pub const TIMING: Timing = Timing {
@@ -221,7 +224,7 @@ pub fn pki(dir: &Path) {
 
 /// Waits up to 20 s for `leader`'s log to hold `voters` as its voters.
 pub fn formed(replicas: &[Replica], voters: &std::collections::BTreeSet<NodeId>) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + STUCK;
     loop {
         let found = replicas.iter().any(|r| {
             let m = r.raft.metrics().borrow().clone();
@@ -276,11 +279,11 @@ pub fn decide(fences: &mut [Lane], tick: u64, digests: [u64; 3]) -> (Vec<bool>, 
 /// fences made on the calling thread, counted where the test binary's
 /// allocator is [`mfdk_rt::gate::Counting`].
 ///
-/// Each engine records its hash of the tick's grain, from `hashes`, as a
-/// whole unit before its decider steps the tick. An engine withdrawn on
-/// a withheld tick resumes on a unit equal to every peer's that committed
-/// it, and without the records it would stay withdrawn until a naming
-/// puts it first.
+/// Each engine that committed the tick then records its hash of the
+/// tick's grain, from `hashes`, as a whole unit, as its verifier records
+/// each unit it committed. An engine withdrawn on a withheld tick resumes
+/// on a unit equal to every peer's that committed it, and without the
+/// records it would stay withdrawn until a naming puts it first.
 pub fn decide_hashed(
     fences: &mut [Lane],
     tick: u64,
@@ -298,16 +301,6 @@ pub fn decide_from(
     digests: [u64; 3],
     hashes: [u64; 3],
 ) -> (Vec<bool>, u64) {
-    for ((_, _, exchange), hash) in fences.iter().zip(hashes) {
-        let record = UnitRecord {
-            output: 0,
-            unit: tick,
-            hash,
-            fingerprint: 1,
-            whole: true,
-        };
-        exchange.with(|c, _| c.record_unit(record));
-    }
     let end = start + 20 * MS;
     let times = Times {
         start,
@@ -317,7 +310,20 @@ pub fn decide_from(
         bound: end + TIMING.d,
         withhold: end + TIMING.d + TIMING.w,
     };
-    decide_at(fences, tick, times, digests)
+    let (decided, allocations) = decide_at(fences, tick, times, digests);
+    for (((_, _, exchange), hash), _) in
+        fences.iter().zip(hashes).zip(&decided).filter(|(_, c)| **c)
+    {
+        let record = UnitRecord {
+            output: 0,
+            unit: tick,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        };
+        exchange.with(|c, _| c.record_unit(record));
+    }
+    (decided, allocations)
 }
 
 /// As [`decide`], for a tick of `times`.
@@ -329,7 +335,7 @@ pub fn decide_at(
 ) -> (Vec<bool>, u64) {
     let mut decided = vec![None; fences.len()];
     let mut allocations = 0;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STUCK;
     while decided.contains(&None) {
         assert!(
             Instant::now() < deadline,
