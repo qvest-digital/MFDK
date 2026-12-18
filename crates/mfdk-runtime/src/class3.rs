@@ -2,6 +2,8 @@
 //! answers to core requests, and the joiner's replay
 //! (`docs/concepts/joins.md`).
 
+use mfdk_obs::log::{self, events};
+use serde_json::{Value, json};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -214,7 +216,11 @@ where
         let failed = match attempt(j, requested, &kept, clock, stop) {
             Ok(Attempted::Handed(at)) => {
                 j.replica.exchange.with(|c, _| c.took_state());
-                eprintln!("mfdk: joined, the replayed state taken at tick {at}");
+                log::log(
+                    events::REPLICA_JOINED,
+                    &format!("joined, the replayed state taken at tick {at}"),
+                    json!({"tick": at}),
+                );
                 return Ok(());
             }
             Ok(Attempted::Stopped) => return Ok(()),
@@ -231,7 +237,11 @@ where
         let retry = attempts.failed(&failed, requested, clock.now());
         if attempts.too_slow() != too_slow {
             too_slow = attempts.too_slow();
-            eprintln!("mfdk: replay_too_slow {too_slow}");
+            log::log(
+                events::REPLICA_REPLAY_TOO_SLOW,
+                &format!("replay_too_slow {too_slow}"),
+                json!({"too_slow": too_slow}),
+            );
         }
         match retry {
             Retry::Saved => {}
@@ -255,7 +265,11 @@ fn given_up(failed: Failed) -> Result<(), Exit> {
     match failed {
         Failed::Exit(e) => Err(Exit::new(e.exit_code(), e.to_string())),
         failed => {
-            eprintln!("mfdk: core refused for good ({failed:?}): not built");
+            log::log(
+                events::REPLICA_CORE_REFUSED,
+                &format!("core refused for good ({failed:?}): not built"),
+                Value::Null,
+            );
             Ok(())
         }
     }

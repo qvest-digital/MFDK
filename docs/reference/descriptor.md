@@ -238,6 +238,8 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 - an empty string where the descriptor writes a name, no role, no
   platform, a secret without keys, a command without keys, or a device
   count or memory of zero;
+- a metric name other than lower-case letters, digits and underscores,
+  not starting with a digit;
 - an NMOS sender or receiver while IS-04 is off, a log event of more
   than five fields, a telemetry array of no items or rate outside 1 to
   60, or a reference essence that names no output;

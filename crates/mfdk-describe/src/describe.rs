@@ -2397,6 +2397,18 @@ impl Describe {
         let mut metrics = Vec::new();
         for (i, (metric, kind)) in self.metrics.iter().enumerate() {
             name(&format!("/metrics/{i}/name"), metric)?;
+            // Exported as `<function>_<name>`, which Prometheus must accept.
+            let metric_name = |n: &str| {
+                n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                    && n.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            };
+            if !metric_name(metric) {
+                return Err(DescribeError::new(
+                    format!("/metrics/{i}/name"),
+                    "a metric name is lower-case letters, digits and underscores",
+                ));
+            }
             let kind = match kind {
                 MetricKind::Counter => "counter",
                 MetricKind::Gauge => "gauge",
@@ -3131,7 +3143,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 27] = [
+        let cases: [(Declare, &str); 29] = [
             (
                 |d| {
                     d.roles(&[]);
@@ -3229,6 +3241,18 @@ mod tests {
                         .metric("m", MetricKind::Counter);
                 },
                 "/metrics/1",
+            ),
+            (
+                |d| {
+                    d.metric("frames-total", MetricKind::Counter);
+                },
+                "/metrics/0/name",
+            ),
+            (
+                |d| {
+                    d.metric("Frames", MetricKind::Counter);
+                },
+                "/metrics/0/name",
             ),
             (
                 |d| {

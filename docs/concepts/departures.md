@@ -203,6 +203,6 @@ that does not lead within its quorum forgets what it judged, and a new
 leader starts its `T_DEL` anew; so does a StatefulSet whose reads failed
 in a turn, while the other set is still judged. Each request reads the
 service account token anew, as the kubelet rotates it, and has 10 s to
-answer; the errors go to stderr as they change. The chart grants the
+answer; the errors are logged as `remedy.api` as they change. The chart grants the
 pods get and delete only at 2 + W, for the engines' two pods and the
 witness's one.

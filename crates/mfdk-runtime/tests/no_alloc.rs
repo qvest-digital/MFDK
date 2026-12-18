@@ -80,3 +80,44 @@ fn the_tick_thread_takes_the_reducers_params_without_allocating() {
     assert_eq!(allocations, 0);
     assert_eq!(r.leaked(), 0, "the reducer frees what comes back");
 }
+
+// The function's metric writes and log records run on its tick thread:
+// each is taken without allocating, the record onto a ring the supervisor
+// drains.
+#[test]
+fn the_functions_records_take_no_allocation() {
+    use mfdk_rt::gate::rt;
+    use mfdk_runtime::obs::{Booking, Obs};
+    use serde_json::json;
+
+    let d = json!({
+        "function": {"name": "f", "computeVersion": 1},
+        "metrics": [
+            {"name": "n_total", "kind": "counter"},
+            {"name": "level", "kind": "gauge"},
+            {"name": "spread", "kind": "histogram"},
+        ],
+        "logEvents": [{"name": "seen", "fields": ["a"]}],
+    });
+    let b = Booking {
+        descriptor: &d,
+        profile: "singleton",
+        slot: 0,
+        key: String::new(),
+        inputs: vec![],
+        outputs: vec!["out"],
+    };
+    let obs = Obs::new(&b, Default::default());
+    let records = obs.records(&d);
+    let ((), n) = rt(|| {
+        for k in 0..2 * mfdk_runtime::obs::RECORDS as u64 {
+            records.add("n_total", 1);
+            records.set("level", 0.5);
+            records.observe("spread", k);
+            records.log("seen", k, &[k]);
+        }
+    });
+    assert_eq!(n, 0);
+    let text = obs.registry.render();
+    assert!(text.contains("\nf_n_total 2048\n"), "{text}");
+}

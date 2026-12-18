@@ -9,10 +9,14 @@
 //! | 75 | a dependency unreachable at start: the MXL domain |
 //! | 78 | configuration refused: the restart loop is the intended signal |
 //!
-//! The message goes to stderr and to the container's termination log,
-//! where Kubernetes shows it as the reason of the last termination.
+//! The message goes out as the `exit` log event and to the container's
+//! termination log, where Kubernetes shows it as the reason of the last
+//! termination.
 
 use std::process::ExitCode;
+
+use mfdk_obs::log::{events, log};
+use serde_json::json;
 
 /// Where Kubernetes reads a container's termination message.
 pub const TERMINATION_LOG: &str = "/dev/termination-log";
@@ -52,12 +56,20 @@ impl Exit {
         Exit::new(REFUSED, message)
     }
 
-    /// Writes the message, if any, to stderr and the termination log, and
+    /// Logs the message, if any, and writes it to the termination log, and
     /// gives the code to end `main` with.
     pub fn finish(self) -> ExitCode {
         if !self.message.is_empty() {
-            eprintln!("mfdk: exit {}: {}", self.code, self.message);
-            // Outside Kubernetes the file does not exist; stderr has it.
+            let event = match self.code {
+                CLEAN => events::EXIT,
+                _ => events::EXIT_FAILED,
+            };
+            log(
+                event,
+                &format!("exit {}: {}", self.code, self.message),
+                json!({"code": self.code, "reason": self.message}),
+            );
+            // Outside Kubernetes the file does not exist; the log has it.
             let _ = std::fs::OpenOptions::new()
                 .write(true)
                 .truncate(true)

@@ -232,6 +232,9 @@ fn compute<P, M: IndexMath>(
         place,
     };
     let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
+    if let Some(records) = lane.records.as_deref() {
+        t = t.with_records(records);
+    }
     let mode = fpenv::is_set();
     let outcome = catch_unwind(AssertUnwindSafe(|| step.process(tick, &mut t, params)))
         .map_err(|_| Stop::Fault { tick })?;

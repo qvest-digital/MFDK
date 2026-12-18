@@ -37,6 +37,9 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Commit and withhold](concepts/commit-and-withhold.md): one tick's
   commit, hold or withhold, the evidence for a commit through, the
   rank order, the leader's turn and decisions, and the answers.
+- [Observability](reference/observability.md): the ops listener, the
+  metrics and their schema, a function's metrics and log records, and
+  the JSON log and its events.
 - [The runtime process](concepts/runtime.md): `mfdk::run` and
   `mfdk::run_pull`, the start checks, readiness, SIGTERM and the exit
   codes.

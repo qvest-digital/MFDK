@@ -106,7 +106,7 @@
         "required": ["name", "kind"],
         "additionalProperties": false,
         "properties": {
-          "name": {"$ref": "#/$defs/name"},
+          "name": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
           "kind": {"enum": ["counter", "gauge", "histogram"]}
         }
       }

@@ -31,7 +31,7 @@ use mfdk_rt::token::{Holder, Token};
 use mfdk_rt::{hard, pull};
 
 use mfdk_describe::describe::{Audio, Fill, In, Out, Video};
-use mfdk_describe::tick::{Outcome, Read, Tick};
+use mfdk_describe::tick::{Counter, LogEvent, Metric, Outcome, Read, Records, Tick};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
 use mfdk_mxl::member_flow_id;
@@ -401,6 +401,25 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     .unwrap();
     // A singleton's scheduler watches its clock, as the runtime's does.
     lane.watch(Arc::new(ClockSteps::new(6 * MS)));
+    // `process` writes a metric and a log record each tick, which reach
+    // the records the host hands it.
+    #[derive(Default)]
+    struct Counted(AtomicU64, AtomicU64);
+    struct Shared(Arc<Counted>);
+    impl Records for Shared {
+        fn add(&self, _: &str, n: u64) {
+            self.0.0.fetch_add(n, Ordering::Relaxed);
+        }
+        fn set(&self, _: &str, _: f64) {}
+        fn observe(&self, _: &str, _: u64) {}
+        fn log(&self, _: &str, _: u64, fields: &[u64]) {
+            self.0.1.fetch_add(fields[0], Ordering::Relaxed);
+        }
+    }
+    const FRAMES: Metric<Counter> = Metric::new("frames_total");
+    const SEEN: LogEvent = LogEvent::new("seen");
+    let counted = Arc::new(Counted::default());
+    lane.records(Box::new(Shared(counted.clone())));
     lane.prefault();
     let stop = AtomicBool::new(false);
     let clock = Lockstep::new(now, 1);
@@ -410,7 +429,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     giver.offer(first + 1, Box::new([7u8; 8]));
     let (mut donor, copier) = donor(64);
     assert!(donor.request(schedule.times(first + 4).unwrap().start));
-    let (mut ticks, mut live) = (0, 0);
+    let (mut ticks, mut live) = (0u64, 0);
     let mut step = Class3Step {
         class3: Class3 {
             copier,
@@ -421,6 +440,8 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         state: Box::new([0u8; 8]),
         process: |s: &mut [u8; 8], t: &mut Tick<'_>, _: &u8| {
             s[0] += 1;
+            t.metric(FRAMES).inc();
+            t.log(SEEN, &[2]);
             let (ins, mut outs) = t.split();
             live += usize::from(matches!(ins.get(LIVE), Read::Ready(g) if g[0] == 0x3f));
             let filled = matches!(ins.get(IN), Read::Filled(_));
@@ -435,6 +456,12 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     assert_eq!(n, 0);
     assert_eq!(stopped, Stop::Stopped);
     assert_eq!(live, 8, "the first tick ran no process");
+    assert_eq!(
+        counted.0.load(Ordering::Relaxed),
+        ticks,
+        "a write each process"
+    );
+    assert_eq!(counted.1.load(Ordering::Relaxed), 2 * ticks);
     assert!(committed(&mut reports) >= 8);
     assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if *old == [0; 8]));
     let copied = donor.copied().unwrap().unwrap();

@@ -30,7 +30,8 @@ pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, Reject, ap
 pub use mfdk_describe::signal::{self, Snapshot};
 use mfdk_describe::tick::Entry;
 pub use mfdk_describe::tick::{
-    InputState, Inputs, Ins, Outcome, Outputs, Outs, Read, Samples, SamplesMut, Source, Tick,
+    Counter, Gauge, Histogram, InputState, Inputs, Ins, LogEvent, Metric, Outcome, Outputs, Outs,
+    Read, Samples, SamplesMut, Source, Tick,
 };
 pub use mfdk_macros::{Commands, Parameters, Snapshot, State, function};
 pub use mfdk_rt::host::Signal;

@@ -1,0 +1,823 @@
+//! The runtime's series and its ops listener: what the lane's reports,
+//! the RT set-up, the replica and the cgroup say, kept in the
+//! `metrics-schema.json` series, and the function's own metrics and log
+//! records from the tick thread.
+//!
+//! ```text
+//! tick thread --Report ring--> supervisor --> Obs::report --> Registry
+//!             --Record ring--> supervisor --> Obs::sample --> Logger
+//! main thread: Obs::start, the ops listener serves Registry::render
+//! ```
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use mfdk_describe::tick::Records;
+use mfdk_obs::log::{self, Record, events};
+use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
+use mfdk_obs::{build_info, cgroup};
+use mfdk_rt::lane::{Fate, Reason, Report};
+use mfdk_rt::ring::{Consumer, Producer, ring};
+use mfdk_rt::setup;
+use serde_json::{Value, json};
+
+/// The records of the tick thread its ring holds before it drops one.
+pub const RECORDS: usize = 1024;
+/// How often the cgroup files are read.
+const CGROUP_EVERY: Duration = Duration::from_secs(1);
+
+/// The process's [`Obs`], once [`start`] built it.
+pub fn get() -> Option<&'static Obs> {
+    OBS.get()
+}
+
+static OBS: OnceLock<Obs> = OnceLock::new();
+
+/// What [`Obs::new`] needs of the booking.
+pub struct Booking<'a> {
+    pub descriptor: &'a Value,
+    /// `singleton`, `lockstep` or `2w`.
+    pub profile: &'a str,
+    /// The replica slot; 0 for a singleton.
+    pub slot: u32,
+    /// The compatibility key, hex.
+    pub key: String,
+    pub inputs: Vec<&'a str>,
+    pub outputs: Vec<&'a str>,
+}
+
+struct Output {
+    ticks: Counter,
+    misses: Counter,
+    overrun: Counter,
+    outcomes: OneCounter,
+    member: OneOf,
+    write_failures: Counter,
+    withheld: Option<OneCounter>,
+}
+
+/// One counter per value of a closed label.
+struct OneCounter(Vec<(String, Counter)>);
+
+impl OneCounter {
+    fn new(r: &Registry, name: &str, labels: &[(&str, &str)], label: &str) -> OneCounter {
+        let values = metrics::closed(metrics::spec(name), label);
+        OneCounter(
+            values
+                .into_iter()
+                .map(|v| {
+                    let mut l = labels.to_vec();
+                    l.push((label, &v));
+                    let c = r.counter(name, &l);
+                    (v, c)
+                })
+                .collect(),
+        )
+    }
+
+    fn inc(&self, value: &str) {
+        if let Some((_, c)) = self.0.iter().find(|(v, _)| v == value) {
+            c.inc();
+        }
+    }
+}
+
+/// The replica's series.
+struct Replica {
+    role: OneOf,
+    term: Gauge,
+    commit: Gauge,
+    applied: Gauge,
+    reversals: Counter,
+    unattributed: Gauge,
+    gate_timeouts: Counter,
+    committed_late: Counter,
+    diverged: Gauge,
+    verified: Gauge,
+    guard: Gauge,
+    lateness: Vec<Histogram>,
+}
+
+/// The runtime's series and the function's.
+pub struct Obs {
+    pub registry: Arc<Registry>,
+    lifecycle: OneOf,
+    tick_beat: Counter,
+    supervisor_beat: Counter,
+    outputs: Vec<Output>,
+    reopens: Vec<Counter>,
+    replica: Option<Replica>,
+    steps: Counter,
+    telemetry_dropped: Counter,
+    unlocked: Counter,
+    leaked: Counter,
+    kernel_tai: Gauge,
+    setup: Mutex<BTreeMap<String, &'static str>>,
+    setup_series: BTreeMap<String, OneOf>,
+    throttled: Arc<AtomicU64>,
+    pressure: Gauge,
+    read_cgroup: Mutex<Option<Instant>>,
+    function: String,
+    events: Vec<(String, Vec<String>)>,
+    records: Mutex<Option<Consumer<Record>>>,
+    records_dropped: Arc<AtomicU64>,
+    told_dropped: AtomicU64,
+}
+
+impl Obs {
+    /// Registers every series the booking's process exports, and the
+    /// function's, with `libmxl`'s sha256 and domain runtime key.
+    pub fn new(b: &Booking<'_>, libmxl: (String, String)) -> Obs {
+        let r = Arc::new(Registry::new());
+        let function = b.descriptor["function"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let compute = b.descriptor["function"]["computeVersion"].to_string();
+        r.gauge(
+            "mfdk_build_info",
+            &[
+                ("mfdk_version", mfdk_obs::VERSION),
+                ("function", &function),
+                ("compute_version", &compute),
+                ("compat_key", &b.key),
+                ("domain_runtime", &libmxl.1),
+                ("libmxl_sha256", &libmxl.0),
+            ],
+        )
+        .set(1.0);
+        let slot = b.slot.to_string();
+        r.gauge(
+            "mfdk_instance_info",
+            &[("profile", b.profile), ("replica", &slot)],
+        )
+        .set(1.0);
+        let lifecycle = r.one_of("mfdk_lifecycle_state", &[], "state");
+        lifecycle.set("starting");
+        let beat = |thread| r.counter("mfdk_rt_heartbeat_total", &[("thread", thread)]);
+        let replicated = b.profile != "singleton";
+        let outputs = b
+            .outputs
+            .iter()
+            .map(|o| {
+                let l = [("output", *o)];
+                let member = r.one_of("mfdk_output_member_state", &l, "state");
+                member.set("committing");
+                Output {
+                    ticks: r.counter("mfdk_tick_total", &l),
+                    misses: r.counter("mfdk_tick_deadline_misses_total", &l),
+                    overrun: r.counter("mfdk_tick_overrun_withheld_total", &l),
+                    outcomes: OneCounter::new(&r, "mfdk_output_ticks_total", &l, "outcome"),
+                    member,
+                    write_failures: r.counter("mfdk_output_write_failures_total", &l),
+                    withheld: replicated.then(|| {
+                        OneCounter::new(&r, "mfdk_replica_withheld_ticks_total", &l, "reason")
+                    }),
+                }
+            })
+            .collect();
+        let reopens = b
+            .inputs
+            .iter()
+            .map(|i| r.counter("mfdk_input_reopens_total", &[("input", i)]))
+            .collect();
+        let replica = replicated.then(|| Replica {
+            role: r.one_of("mfdk_replica_role", &[], "role"),
+            term: r.gauge("mfdk_replica_term", &[]),
+            commit: r.gauge("mfdk_replica_commit_index", &[]),
+            applied: r.gauge("mfdk_replica_applied_index", &[]),
+            reversals: r.counter("mfdk_replica_void_reversal_total", &[]),
+            unattributed: r.gauge("mfdk_replica_process_fault_unattributed", &[]),
+            gate_timeouts: r.counter("mfdk_replica_departure_gate_timeouts_total", &[]),
+            committed_late: r.counter("mfdk_replica_committed_late_total", &[]),
+            diverged: r.gauge("mfdk_replica_diverged", &[]),
+            verified: r.gauge("mfdk_clock_verified", &[]),
+            guard: r.gauge("mfdk_clock_guard_seconds", &[]),
+            lateness: b
+                .inputs
+                .iter()
+                .map(|i| r.histogram("mfdk_input_lateness_ratio", &[("input", i)]))
+                .collect(),
+        });
+        let setup_series = metrics::closed(metrics::spec("mfdk_rt_setup"), "step")
+            .into_iter()
+            .map(|step| {
+                let s = r.one_of("mfdk_rt_setup", &[("step", &step)], "outcome");
+                (step, s)
+            })
+            .collect();
+        let throttled = Arc::new(AtomicU64::new(0));
+        r.counter_on(
+            "mfdk_process_cpu_throttled_seconds_total",
+            &[],
+            throttled.clone(),
+            1e-6,
+        );
+        let logger = log::logger();
+        r.counter_on(
+            "mfdk_log_records_suppressed_total",
+            &[],
+            logger.suppressed(),
+            1.0,
+        );
+        r.counter_on(
+            "mfdk_log_records_dropped_total",
+            &[("thread_class", "control")],
+            logger.dropped(),
+            1.0,
+        );
+        let records_dropped = Arc::new(AtomicU64::new(0));
+        r.counter_on(
+            "mfdk_log_records_dropped_total",
+            &[("thread_class", "rt")],
+            records_dropped.clone(),
+            1.0,
+        );
+        let events = b.descriptor["logEvents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                let name = e["name"].as_str().unwrap_or_default().to_owned();
+                let fields = e["fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f.as_str().map(str::to_owned))
+                    .collect();
+                (name, fields)
+            })
+            .collect();
+        Obs {
+            lifecycle,
+            tick_beat: beat("tick"),
+            supervisor_beat: beat("supervisor"),
+            outputs,
+            reopens,
+            replica,
+            steps: r.counter("mfdk_clock_steps_total", &[]),
+            telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
+            unlocked: r.counter("mfdk_rt_unlocked_buffers_total", &[]),
+            leaked: r.counter("mfdk_rt_leaked_buffers_total", &[]),
+            kernel_tai: r.gauge("mfdk_clock_kernel_tai_offset_seconds", &[]),
+            setup: Mutex::default(),
+            setup_series,
+            throttled,
+            pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
+            read_cgroup: Mutex::default(),
+            function,
+            events,
+            records: Mutex::default(),
+            records_dropped,
+            told_dropped: AtomicU64::new(0),
+            registry: r,
+        }
+    }
+
+    /// The function's records for its lane: its declared metrics, as
+    /// `<function>_<name>`, and the ring its log records go to, which
+    /// [`Obs::sample`] drains.
+    pub fn records(&self, descriptor: &Value) -> Box<dyn Records + Send> {
+        let metrics = descriptor["metrics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let name = m["name"].as_str()?;
+                let kind = match m["kind"].as_str()? {
+                    "counter" => Kind::Counter,
+                    "gauge" => Kind::Gauge,
+                    _ => Kind::Histogram,
+                };
+                let series = self.registry.function(&self.function, name, kind)?;
+                Some((name.to_owned(), series))
+            })
+            .collect();
+        let (producer, consumer) = ring(RECORDS);
+        *self.records.lock().unwrap_or_else(|e| e.into_inner()) = Some(consumer);
+        Box::new(RtRecords {
+            metrics,
+            events: self.events.iter().map(|(n, _)| n.clone()).collect(),
+            ring: RefCell::new(producer),
+            dropped: self.records_dropped.clone(),
+        })
+    }
+
+    pub fn set_lifecycle(&self, state: &str) {
+        self.lifecycle.set(state);
+    }
+
+    pub fn lifecycle(&self) -> Option<&str> {
+        self.lifecycle.get()
+    }
+
+    /// Takes one of the lane's reports.
+    pub fn report(&self, report: &Report) {
+        match *report {
+            Report::Tick { fate, .. } => {
+                self.tick_beat.inc();
+                let (outcome, member) = match fate {
+                    Fate::Committed => ("committed", "committing"),
+                    Fate::Late => ("late", "committing"),
+                    Fate::Invalid => ("invalid", "committing"),
+                    Fate::Filled(_) => ("filled", "withheld"),
+                    Fate::Withheld(Reason::Fence | Reason::Clock) => ("withheld", "fenced"),
+                    Fate::Withheld(_) => ("withheld", "withheld"),
+                };
+                let late = matches!(
+                    fate,
+                    Fate::Late | Fate::Filled(Reason::Late) | Fate::Withheld(Reason::Late)
+                );
+                let overrun = matches!(
+                    fate,
+                    Fate::Filled(Reason::Late) | Fate::Withheld(Reason::Late)
+                );
+                for o in &self.outputs {
+                    o.ticks.inc();
+                    o.outcomes.inc(outcome);
+                    if late {
+                        o.misses.inc();
+                    }
+                    if overrun {
+                        o.overrun.inc();
+                    }
+                    if o.member.get() != Some("stopped") {
+                        o.member.set(member);
+                    }
+                    if let (Some(w), Fate::Withheld(reason)) = (&o.withheld, fate) {
+                        w.inc(reason_name(reason));
+                    }
+                }
+            }
+            Report::WriteFailed { output, .. } => {
+                if let Some(o) = self.outputs.get(output) {
+                    o.write_failures.inc();
+                }
+            }
+            Report::Foreign { output, .. } => {
+                if let Some(o) = self.outputs.get(output) {
+                    o.member.set("stopped");
+                }
+            }
+            Report::Reopen { input } => {
+                if let Some(c) = self.reopens.get(input) {
+                    c.inc();
+                }
+            }
+            Report::Gap { .. } | Report::Margin { .. } => {}
+        }
+    }
+
+    /// A set-up report: each step's outcome, the worst over the threads
+    /// that ran it, and one record for the report.
+    pub fn setup(&self, report: &setup::Report) {
+        let mut worst = self.setup.lock().unwrap_or_else(|e| e.into_inner());
+        let mut steps = serde_json::Map::new();
+        let mut degraded = false;
+        for (step, s) in &report.steps {
+            let (outcome, detail) = match s {
+                setup::Step::Active(d) => ("ok", d),
+                setup::Step::Degraded(d) => ("degraded", d),
+                setup::Step::Off(d) => ("off", d),
+            };
+            degraded |= outcome == "degraded";
+            let rank = |o: &str| ["off", "ok", "degraded"].iter().position(|r| *r == o);
+            let held = worst.entry((*step).to_owned()).or_insert(outcome);
+            if rank(outcome) > rank(held) {
+                *held = outcome;
+            }
+            if let Some(series) = self.setup_series.get(*step) {
+                series.set(held);
+            }
+            steps.insert((*step).to_owned(), format!("{outcome}: {detail}").into());
+        }
+        let event = if degraded {
+            events::RT_DEGRADED
+        } else {
+            events::RT_SETUP
+        };
+        let msg = report.to_string().trim_end().replace('\n', "; ");
+        log::log(event, &msg, json!({ "steps": steps }));
+    }
+
+    /// One turn of the supervisor: its heartbeat, the counts kept
+    /// elsewhere, the cgroup once a second and the tick thread's log
+    /// records.
+    pub fn sample(&self, s: Sample) {
+        self.supervisor_beat.inc();
+        self.steps.raise(s.steps);
+        self.telemetry_dropped.raise(s.dropped);
+        self.unlocked.raise(s.unlocked);
+        self.leaked.raise(s.leaked);
+        if let Some(tai) = s.kernel_tai {
+            self.kernel_tai.set(f64::from(tai));
+        }
+        let mut read = self.read_cgroup.lock().unwrap_or_else(|e| e.into_inner());
+        if read.is_none_or(|at| at.elapsed() >= CGROUP_EVERY) {
+            *read = Some(Instant::now());
+            let (throttled, pressure) = cgroup::read(cgroup::ROOT);
+            if let Some(t) = throttled {
+                self.throttled.fetch_max(t, Ordering::Relaxed);
+            }
+            if let Some(p) = pressure {
+                self.pressure.set(p);
+            }
+        }
+        drop(read);
+        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ring) = records.as_mut() {
+            while let Some(record) = ring.pop() {
+                log::logger().record(&self.function, &self.events, &record);
+            }
+        }
+        let dropped = self.records_dropped.load(Ordering::Relaxed);
+        if dropped > self.told_dropped.swap(dropped, Ordering::Relaxed) {
+            log::log(
+                events::RT_RECORDS_DROPPED,
+                &format!("{dropped} log records of the tick thread dropped: the ring was full"),
+                json!({"dropped": dropped}),
+            );
+        }
+    }
+
+    /// The replica's state at a turn.
+    pub fn replica(&self, s: ReplicaSample) {
+        let Some(r) = &self.replica else { return };
+        r.role.set(s.role);
+        r.term.set(s.term as f64);
+        r.commit.set(s.commit as f64);
+        r.applied.set(s.applied as f64);
+        r.committed_late.raise(s.committed_late);
+        r.verified.set(f64::from(u8::from(s.verified)));
+        r.guard.set(s.guard_ns as f64 / 1e9);
+        r.diverged.set(f64::from(u8::from(s.diverged)));
+    }
+
+    /// How late input `input` became readable, in ticks.
+    pub fn arrival(&self, input: usize, ticks: f64) {
+        if let Some(h) = self.replica.as_ref().and_then(|r| r.lateness.get(input)) {
+            h.observe(ticks);
+        }
+    }
+
+    /// The commands voided after their ticks were on air, as the decider
+    /// counts them.
+    pub fn reversals(&self, total: u64) {
+        if let Some(r) = &self.replica {
+            r.reversals.raise(total);
+        }
+    }
+
+    /// The leader found a majority halted with no command to void.
+    pub fn unattributed(&self) {
+        if let Some(r) = &self.replica {
+            r.unattributed.set(1.0);
+        }
+    }
+
+    /// The departure's wait at the gate ran out.
+    pub fn gate_timed_out(&self) {
+        if let Some(r) = &self.replica {
+            r.gate_timeouts.inc();
+        }
+    }
+}
+
+/// What the supervisor reads at a turn.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Sample {
+    pub steps: u64,
+    pub dropped: u64,
+    pub unlocked: u64,
+    pub leaked: u64,
+    pub kernel_tai: Option<i32>,
+}
+
+/// What a replica's control plane says at a turn.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplicaSample {
+    pub role: &'static str,
+    pub term: u64,
+    pub commit: u64,
+    pub applied: u64,
+    pub verified: bool,
+    pub guard_ns: u64,
+    pub diverged: bool,
+    /// The ticks the contact core committed after the lane withheld them.
+    pub committed_late: u64,
+}
+
+fn reason_name(r: Reason) -> &'static str {
+    match r {
+        Reason::Late => "late",
+        Reason::Degraded => "degraded",
+        Reason::Suspect => "suspect",
+        Reason::Preparation => "preparation",
+        Reason::Halted => "halted",
+        Reason::Fence => "fence",
+        Reason::Fault => "fault",
+        Reason::Fpenv => "fpenv",
+        Reason::Clock => "clock",
+    }
+}
+
+/// The function's records on the tick thread: atomics for its metrics,
+/// and a wait-free ring for its log records.
+struct RtRecords {
+    metrics: Vec<(String, Function)>,
+    events: Vec<String>,
+    ring: RefCell<Producer<Record>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl RtRecords {
+    fn metric(&self, name: &str) -> Option<&Function> {
+        self.metrics.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+    }
+}
+
+impl Records for RtRecords {
+    fn add(&self, metric: &str, n: u64) {
+        if let Some(Function::Counter(c)) = self.metric(metric) {
+            c.add(n);
+        }
+    }
+
+    fn set(&self, metric: &str, v: f64) {
+        if let Some(Function::Gauge(g)) = self.metric(metric) {
+            g.set(v);
+        }
+    }
+
+    fn observe(&self, metric: &str, v: u64) {
+        if let Some(Function::Histogram(h)) = self.metric(metric) {
+            h.observe(v as f64);
+        }
+    }
+
+    fn log(&self, event: &str, index: u64, fields: &[u64]) {
+        let Some(at) = self.events.iter().position(|e| e == event) else {
+            return;
+        };
+        let mut r = Record {
+            event: u16::try_from(at).unwrap_or(u16::MAX),
+            index,
+            len: 0,
+            fields: [0; log::RT_FIELDS],
+        };
+        let n = fields.len().min(log::RT_FIELDS);
+        r.fields[..n].copy_from_slice(&fields[..n]);
+        r.len = n as u8;
+        // Never reentered: the tick thread alone holds the records.
+        if let Ok(mut ring) = self.ring.try_borrow_mut()
+            && ring.push(r).is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Builds the process's [`Obs`] for `b`, with the libmxl it mapped,
+/// and starts the ops listener on `MFDK_OPS_LISTEN`, else the chart's
+/// ops port. A listener it cannot bind refuses the start.
+pub fn start(b: &Booking<'_>, listen: Option<&str>) -> Result<&'static Obs, String> {
+    let obs = OBS.get_or_init(|| Obs::new(b, build_info::libmxl()));
+    let listener = mfdk_obs::ops::bind(listen).map_err(|e| {
+        format!(
+            "the ops listener {}: {e}",
+            listen.unwrap_or(mfdk_obs::ops::DEFAULT_LISTEN)
+        )
+    })?;
+    let registry = obs.registry.clone();
+    let routes: Arc<mfdk_obs::ops::Routes> = Arc::new(move |path| match path {
+        "/metrics" => Some(mfdk_obs::ops::Response {
+            status: 200,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body: registry.render().into_bytes(),
+        }),
+        _ => None,
+    });
+    let addr =
+        mfdk_obs::ops::serve(listener, routes).map_err(|e| format!("the ops listener: {e}"))?;
+    log::log(
+        events::OPS_LISTENING,
+        &format!("ops listener on {addr}"),
+        json!({"address": addr.to_string()}),
+    );
+    Ok(obs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn descriptor() -> Value {
+        json!({
+            "function": {"name": "tcgen", "computeVersion": 3},
+            "metrics": [{"name": "frames_total", "kind": "counter"}],
+            "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
+        })
+    }
+
+    fn obs(profile: &str) -> Obs {
+        let d = descriptor();
+        let b = Booking {
+            descriptor: &d,
+            profile,
+            slot: 1,
+            key: "ab".into(),
+            inputs: vec!["in"],
+            outputs: vec!["out"],
+        };
+        Obs::new(&b, ("5e".into(), "dr-1".into()))
+    }
+
+    /// The value of the series line starting `series` in `text`.
+    fn value(text: &str, series: &str) -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("no {series} in:\n{text}"))
+            .parse()
+            .unwrap()
+    }
+
+    // Every series the schema gives a profile is exported by a process of
+    // that profile, and no other: what dashboards and alerts may rely on.
+    #[test]
+    fn each_profile_exports_the_series_the_schema_gives_it() {
+        for profile in ["singleton", "lockstep", "2w"] {
+            let text = obs(profile).registry.render();
+            for spec in &metrics::schema().series {
+                let exported = text.contains(&format!("\n# TYPE {} ", spec.name))
+                    || text.starts_with(&format!("# HELP {} ", spec.name));
+                let given = spec.profiles.iter().any(|p| p == profile);
+                assert_eq!(exported, given, "{} in {profile}", spec.name);
+            }
+        }
+    }
+
+    #[test]
+    fn build_info_names_the_build_and_the_libmxl() {
+        let text = obs("singleton").registry.render();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("mfdk_build_info{"))
+            .unwrap();
+        for label in [
+            "function=\"tcgen\"",
+            "compute_version=\"3\"",
+            "compat_key=\"ab\"",
+            "domain_runtime=\"dr-1\"",
+            "libmxl_sha256=\"5e\"",
+        ] {
+            assert!(line.contains(label), "{line}");
+        }
+        assert!(line.ends_with("} 1"), "{line}");
+    }
+
+    // Each tick's fate counts once per output, under its outcome; a
+    // withheld tick also under its reason, and a late one as a miss.
+    #[test]
+    fn the_lanes_reports_count_by_fate() {
+        let o = obs("lockstep");
+        let tick = |fate| Report::Tick {
+            tick: 0,
+            fate,
+            digest: 0,
+        };
+        o.report(&tick(Fate::Committed));
+        o.report(&tick(Fate::Late));
+        o.report(&tick(Fate::Withheld(Reason::Halted)));
+        o.report(&tick(Fate::Filled(Reason::Late)));
+        o.report(&Report::Reopen { input: 0 });
+        o.report(&Report::WriteFailed { output: 0, tick: 3 });
+        let text = o.registry.render();
+        let v = |s: &str| value(&text, s);
+        assert_eq!(v("mfdk_tick_total{output=\"out\"}"), 4.0);
+        assert_eq!(v("mfdk_tick_deadline_misses_total{output=\"out\"}"), 2.0);
+        assert_eq!(v("mfdk_tick_overrun_withheld_total{output=\"out\"}"), 1.0);
+        for (outcome, n) in [
+            ("committed", 1.0),
+            ("late", 1.0),
+            ("withheld", 1.0),
+            ("filled", 1.0),
+        ] {
+            let s = format!("mfdk_output_ticks_total{{output=\"out\",outcome=\"{outcome}\"}}");
+            assert_eq!(v(&s), n, "{outcome}");
+        }
+        let withheld = "mfdk_replica_withheld_ticks_total{output=\"out\",reason=";
+        assert_eq!(v(&format!("{withheld}\"halted\"}}")), 1.0);
+        assert_eq!(v(&format!("{withheld}\"late\"}}")), 0.0);
+        assert_eq!(v("mfdk_input_reopens_total{input=\"in\"}"), 1.0);
+        assert_eq!(v("mfdk_output_write_failures_total{output=\"out\"}"), 1.0);
+        assert_eq!(
+            v("mfdk_output_member_state{output=\"out\",state=\"withheld\"}"),
+            1.0
+        );
+        assert_eq!(
+            v("mfdk_output_member_state{output=\"out\",state=\"committing\"}"),
+            0.0
+        );
+        assert_eq!(v("mfdk_rt_heartbeat_total{thread=\"tick\"}"), 4.0);
+    }
+
+    // A set-up step keeps its worst outcome over the threads that ran it.
+    #[test]
+    fn a_setup_step_keeps_its_worst_outcome() {
+        let o = obs("singleton");
+        let report = |step| setup::Report {
+            steps: vec![("fifo", step)],
+        };
+        o.setup(&report(setup::Step::Degraded("EPERM".into())));
+        o.setup(&report(setup::Step::Active("99".into())));
+        let text = o.registry.render();
+        let fifo = "mfdk_rt_setup{step=\"fifo\",outcome=";
+        assert_eq!(value(&text, &format!("{fifo}\"degraded\"}}")), 1.0);
+        assert_eq!(value(&text, &format!("{fifo}\"ok\"}}")), 0.0);
+    }
+
+    // The counts kept elsewhere are raised to their source, never lowered.
+    #[test]
+    fn a_sample_raises_the_counts_kept_elsewhere() {
+        let o = obs("singleton");
+        let sample = Sample {
+            steps: 2,
+            dropped: 5,
+            unlocked: 1,
+            leaked: 3,
+            kernel_tai: Some(37),
+        };
+        o.sample(sample);
+        o.sample(Sample { steps: 1, ..sample });
+        let text = o.registry.render();
+        assert_eq!(value(&text, "mfdk_clock_steps_total"), 2.0);
+        assert_eq!(value(&text, "mfdk_telemetry_dropped_total"), 5.0);
+        assert_eq!(value(&text, "mfdk_rt_unlocked_buffers_total"), 1.0);
+        assert_eq!(value(&text, "mfdk_rt_leaked_buffers_total"), 3.0);
+        assert_eq!(value(&text, "mfdk_clock_kernel_tai_offset_seconds"), 37.0);
+        assert_eq!(
+            value(&text, "mfdk_rt_heartbeat_total{thread=\"supervisor\"}"),
+            2.0
+        );
+    }
+
+    #[test]
+    fn the_replica_series_follow_its_control_plane() {
+        let o = obs("2w");
+        o.replica(ReplicaSample {
+            role: "leader",
+            term: 4,
+            commit: 90,
+            applied: 88,
+            verified: true,
+            guard_ns: 1_500_000,
+            diverged: true,
+            committed_late: 6,
+        });
+        o.arrival(0, 0.25);
+        o.reversals(2);
+        o.unattributed();
+        o.gate_timed_out();
+        let text = o.registry.render();
+        let v = |s: &str| value(&text, s);
+        assert_eq!(v("mfdk_replica_role{role=\"leader\"}"), 1.0);
+        assert_eq!(v("mfdk_replica_role{role=\"follower\"}"), 0.0);
+        assert_eq!(v("mfdk_replica_term"), 4.0);
+        assert_eq!(v("mfdk_replica_commit_index"), 90.0);
+        assert_eq!(v("mfdk_replica_applied_index"), 88.0);
+        assert_eq!(v("mfdk_clock_verified"), 1.0);
+        assert_eq!(v("mfdk_clock_guard_seconds"), 0.0015);
+        assert_eq!(v("mfdk_replica_void_reversal_total"), 2.0);
+        assert_eq!(v("mfdk_replica_process_fault_unattributed"), 1.0);
+        assert_eq!(v("mfdk_replica_departure_gate_timeouts_total"), 1.0);
+        assert_eq!(v("mfdk_replica_committed_late_total"), 6.0);
+        assert_eq!(v("mfdk_replica_diverged"), 1.0);
+        let lateness = "mfdk_input_lateness_ratio_bucket{input=\"in\",le=";
+        assert_eq!(v(&format!("{lateness}\"0.2\"}}")), 0.0);
+        assert_eq!(v(&format!("{lateness}\"0.3\"}}")), 1.0);
+    }
+
+    // The function's writes reach `<function>_<name>`; its log records
+    // reach the ring with their declared event's index and their fields,
+    // and a name it did not declare is dropped.
+    #[test]
+    fn the_functions_records_reach_its_series_and_the_ring() {
+        let o = obs("singleton");
+        let r = o.records(&descriptor());
+        r.add("frames_total", 2);
+        r.add("undeclared", 1);
+        r.log("wrapped", 25, &[1, 2, 3, 4, 5, 6]);
+        r.log("undeclared", 25, &[]);
+        assert_eq!(value(&o.registry.render(), "tcgen_frames_total"), 2.0);
+        let mut ring = o.records.lock().unwrap();
+        let record = ring.as_mut().unwrap().pop().unwrap();
+        assert_eq!(
+            (record.event, record.index, record.len, record.fields),
+            (0, 25, 5, [1, 2, 3, 4, 5])
+        );
+        assert!(ring.as_mut().unwrap().pop().is_none());
+    }
+}

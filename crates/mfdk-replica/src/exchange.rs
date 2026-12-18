@@ -157,7 +157,11 @@ impl Drop for Watch<'_> {
     fn drop(&mut self) {
         if !self.0.load(Ordering::Relaxed) {
             let name = std::thread::current().name().map(str::to_owned);
-            eprintln!("thread {name:?} of the contact exchange ended");
+            mfdk_obs::log::log(
+                mfdk_obs::log::events::CONTACT_THREAD_ENDED,
+                &format!("thread {name:?} of the contact exchange ended"),
+                serde_json::json!({"thread": name}),
+            );
             std::process::abort();
         }
     }

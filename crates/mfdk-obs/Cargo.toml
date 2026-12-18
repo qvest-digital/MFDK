@@ -1,0 +1,18 @@
+[package]
+name = "mfdk-obs"
+description = "Metrics, JSON logs and the ops listener of an MFDK process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The sha256 of the libmxl a process mapped.
+sha2 = "0.10"
+
+[dev-dependencies]
+# The counting allocator of the no-allocation gate.
+mfdk-rt = { path = "../mfdk-rt" }

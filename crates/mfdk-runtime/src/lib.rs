@@ -31,6 +31,7 @@ pub mod arrivals;
 pub mod catch;
 pub mod class3;
 pub mod exit;
+pub mod obs;
 pub mod reducer;
 pub mod replica;
 pub mod start;
@@ -51,6 +52,7 @@ use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
+use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
@@ -68,9 +70,9 @@ use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{donor, handoff, hard, opener};
-use mfdk_time::{IndexMath, Mxl, Rate};
+use mfdk_time::{ClockStatus, IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
@@ -237,6 +239,12 @@ where
         }
         .finish();
     }
+    let var = |n| env::var(n).unwrap_or_default();
+    mfdk_obs::log::context(&[
+        ("function", F::NAME),
+        ("namespace", &var("MFDK_NAMESPACE")),
+        ("pod", &var("MFDK_POD_NAME")),
+    ]);
     let signals = block_signals();
     let host: Box<Host<'s, F>> = Box::new(host);
     supervise::<F>(execution, host, &signals)
@@ -292,9 +300,9 @@ struct Settled {
 }
 
 impl Settled {
-    /// Takes one report, and returns the line it is due on stderr: the
-    /// first failed write of a run of them, or ticks not computed.
-    fn take(&mut self, report: Report, outputs: &[Booked]) -> Option<String> {
+    /// Takes one report, and returns the record it is due: the first
+    /// failed write of a run of them, or ticks not computed.
+    fn take(&mut self, report: Report, outputs: &[Booked]) -> Option<(Event, String)> {
         match report {
             // A tick's failed writes are reported before the tick.
             // The pull host's clock thread reports the ticks it commits
@@ -310,15 +318,14 @@ impl Settled {
                 let first = self.failed.is_none_or(|f| f.saturating_add(1) < tick);
                 self.failed = Some(tick);
                 first.then(|| {
-                    format!(
-                        "output {}: writing tick {tick} failed",
-                        outputs[output].name
-                    )
+                    let name = &outputs[output].name;
+                    let line = format!("output {name}: writing tick {tick} failed");
+                    (events::OUTPUT_WRITE_FAILED, line)
                 })
             }
-            Report::Gap { from, to } => Some(format!(
-                "ticks {from} to {} were not computed",
-                to.saturating_sub(1)
+            Report::Gap { from, to } => Some((
+                events::TICK_GAP,
+                format!("ticks {from} to {} were not computed", to.saturating_sub(1)),
             )),
             _ => None,
         }
@@ -382,7 +389,9 @@ impl Threads {
     fn set_up(&self, t: &Thread) -> Option<Exit> {
         let mut report = setup::Report::default();
         setup::thread(t, &mut report);
-        eprint!("{report}");
+        if let Some(o) = obs::get() {
+            o.setup(&report);
+        }
         if !report.fifo_held() {
             self.fifo_lost.store(true, Ordering::Release);
         }
@@ -652,6 +661,27 @@ where
     F::Params: Send,
 {
     let booking = start::check::<F>(|n| env::var(n).ok(), |p| fs::read(p))?;
+    let key = match &booking.replica {
+        Some(r) => r.key,
+        None => start::identity(&booking.descriptor, &booking.values)?.0,
+    };
+    let profile = match &booking.replica {
+        None => "singleton",
+        Some(r) if r.witness => "2w",
+        Some(_) => "lockstep",
+    };
+    let obs = obs::start(
+        &obs::Booking {
+            descriptor: &booking.descriptor,
+            profile,
+            slot: booking.replica.as_ref().map_or(0, |r| r.slot),
+            key: key.iter().map(|b| format!("{b:02x}")).collect(),
+            inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
+            outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
+        },
+        env::var("MFDK_OPS_LISTEN").ok().as_deref(),
+    )
+    .map_err(Exit::refused)?;
     let component = &booking.descriptor["components"][0];
     let ClockDomain {
         name,
@@ -693,7 +723,7 @@ where
         domain: &booking.domain,
         memory_fs: &memory_fs,
     });
-    eprint!("{report}");
+    obs.setup(&report);
     // Before the build, which creates the member flows.
     if let Some(refused) = strict(threads.strict, &report) {
         return Err(refused);
@@ -752,10 +782,13 @@ where
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
             r.remedy(|n| env::var(n).ok(), replica::REMEDY);
             if r.emptied {
-                eprintln!(
-                    "mfdk: slot 0's store was emptied after it held the set: \
+                obs.set_lifecycle("restart_wait");
+                log(
+                    events::REPLICA_RESTART_WAIT,
+                    "slot 0's store was emptied after it held the set: \
                      waiting for restart empty, which this version does not run, \
-                     every tick withheld"
+                     every tick withheld",
+                    Value::Null,
                 );
             }
             Some((r, timing))
@@ -922,10 +955,12 @@ where
     // after the lock, so it holds none of their flows' mappings, and each
     // input's readable history is mapped as it opens.
     lane.watch(steps.clone());
+    lane.records(obs.records(&booking.descriptor));
+    let margin_in_force = lane.margin_in_force();
     lane.prefault();
     let mut locked = setup::Report::default();
     setup::lock(&mut locked);
-    eprint!("{locked}");
+    obs.setup(&locked);
     if let Some(refused) = strict(threads.strict, &locked) {
         return Err(refused);
     }
@@ -992,7 +1027,11 @@ where
                 let (mut verifier, absent) = opened;
                 for (flow, absent) in absent {
                     let why = not_opened(&absent);
-                    eprintln!("mfdk: member flow {flow} does not read back, not hashed: {why}");
+                    log(
+                        events::VERIFIER_UNOPENED,
+                        &format!("member flow {flow} does not read back, not hashed: {why}"),
+                        json!({"flow": flow}),
+                    );
                 }
                 while !stop.load(Ordering::Acquire) {
                     if let Ok(tick) = ticks.recv_timeout(POLL) {
@@ -1089,10 +1128,15 @@ where
             let spawned = control.spawn(s, ARRIVALS, move || {
                 let observed =
                     arrivals::observe(libmxl, path, watched, (rate, block), stop, |input, late| {
+                        obs.arrival(usize::from(input), late as f64 / tau as f64);
                         r.exchange.with(|c, now| c.record_arrival(input, late, now))
                     });
                 if let Err(e) = observed {
-                    eprintln!("mfdk: the arrival observer's MXL domain: {e}");
+                    log(
+                        events::ARRIVALS_FAILED,
+                        &format!("the arrival observer's MXL domain: {e}"),
+                        Value::Null,
+                    );
                 }
             });
             if let Err(e) = spawned {
@@ -1130,7 +1174,8 @@ where
         // baselines ranks a ready replica first.
         let mut report_ready = |is_ready: bool| {
             if is_ready != was_ready {
-                eprintln!("mfdk: {}", if is_ready { "ready" } else { "not ready" });
+                let msg = if is_ready { "ready" } else { "not ready" };
+                log(events::READINESS, msg, json!({"ready": is_ready}));
                 was_ready = is_ready;
                 if let Some((r, _)) = &replica {
                     r.exchange.with(|c, _| c.set_ready(is_ready));
@@ -1168,13 +1213,20 @@ where
                 let step = r.drain(d);
                 let line = departure(&step, d.timed_out());
                 if line != told {
-                    eprintln!("mfdk: departure: {line}");
+                    log(
+                        events::DEPARTURE_STEP,
+                        &format!("departure: {line}"),
+                        Value::Null,
+                    );
                     told = line;
                 }
                 match step {
                     Step::HandOver => {}
                     Step::Wait { .. } | Step::Write { .. } => unready = true,
                     Step::Leave(left) => {
+                        if d.timed_out() {
+                            obs.gate_timed_out();
+                        }
                         report_ready(false);
                         unfinished = left;
                         stop.store(true, Ordering::Release);
@@ -1186,12 +1238,22 @@ where
                 thread::sleep(POLL);
             } else if let Some(signal) = wait_signal(signals, POLL) {
                 let signalled = Instant::now();
-                eprintln!("mfdk: signal {signal}, draining");
+                log(
+                    events::SIGNAL,
+                    &format!("signal {signal}, draining"),
+                    json!({"signal": signal}),
+                );
+                obs.set_lifecycle("draining");
                 match &replica {
                     Some((r, _)) => {
                         let d = r.depart(|n| env::var(n).ok(), r.departure);
                         let gate = if d.gated() { ", gated" } else { "" };
-                        eprintln!("mfdk: departing: {}{gate}", class_name(d.class()));
+                        let class = class_name(d.class());
+                        log(
+                            events::DEPARTURE_CLASS,
+                            &format!("departing: {class}{gate}"),
+                            json!({"class": class, "gated": d.gated()}),
+                        );
                         draining = Some((d, signalled));
                     }
                     None => {
@@ -1224,43 +1286,97 @@ where
                     // The lane raised it, past no overflow.
                     let _ = schedule.raise_margin(margin);
                     let name = &booking.inputs[input].name;
-                    eprintln!(
-                        "mfdk: input {name}: margin {} us at its flow's rate",
-                        margin / 1000
+                    log(
+                        events::INPUT_MARGIN,
+                        &format!(
+                            "input {name}: margin {} us at its flow's rate",
+                            margin / 1000
+                        ),
+                        json!({"input": name, "margin_ns": margin}),
                     );
                 }
-                if let Some(line) = settled.take(report, &booking.outputs) {
-                    eprintln!("mfdk: {line}");
+                obs.report(&report);
+                if let Some((event, line)) = settled.take(report, &booking.outputs) {
+                    log(event, &line, Value::Null);
                 }
             }
             if let Some(line) = unhashed.line(Instant::now()) {
-                eprintln!("mfdk: {line}");
+                log(events::VERIFIER_BEHIND, &line, Value::Null);
             }
             if let Some(n) = late.as_ref().map(|l| l.load(Ordering::Relaxed))
                 && n > told_late
             {
-                eprintln!(
-                    "mfdk: {n} ticks committed on the contact core after the lane withheld them"
+                log(
+                    events::REPLICA_COMMITTED_LATE,
+                    &format!(
+                        "{n} ticks committed on the contact core after the lane withheld them"
+                    ),
+                    json!({"ticks": n}),
                 );
                 told_late = n;
             }
             let stepped = steps.count();
             if stepped > told_steps {
-                eprintln!("mfdk: the clock stepped, {stepped} steps so far");
+                log(
+                    events::CLOCK_STEPPED,
+                    &format!("the clock stepped, {stepped} steps so far"),
+                    json!({"steps": stepped}),
+                );
                 told_steps = stepped;
             }
             while let Some((input, absent)) = reports.refused() {
                 let name = &booking.inputs[input].name;
-                eprintln!("mfdk: input {name}: {}", not_opened(&absent));
+                log(
+                    events::INPUT_UNOPENED,
+                    &format!("input {name}: {}", not_opened(&absent)),
+                    json!({"input": name}),
+                );
             }
+            // The lane raised it, and the report saying so may be dropped.
+            let _ = schedule.raise_margin(margin_in_force.load(Ordering::Acquire));
+            let mut verified = true;
             if let Some((r, _)) = &replica {
                 let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
                 if withdrawn != was_withdrawn {
-                    eprintln!("mfdk: {}", if withdrawn { "withdrawn" } else { "resumed" });
+                    let msg = if withdrawn { "withdrawn" } else { "resumed" };
+                    log(
+                        events::REPLICA_WITHDRAWAL,
+                        msg,
+                        json!({"withdrawn": withdrawn}),
+                    );
                     was_withdrawn = withdrawn;
                 }
+                let m = r.raft.metrics().borrow().clone();
+                let sample = r.exchange.with(|c, at| obs::ReplicaSample {
+                    role: role_name(m.state),
+                    term: m.current_term,
+                    commit: c.last_committed().map_or(0, |l| l.index),
+                    applied: m.last_applied.map_or(0, |l| l.index),
+                    verified: c.clock_verified(at),
+                    guard_ns: c.timing(at).g,
+                    diverged: c.diverged(),
+                    committed_late: r.committed_late.load(Ordering::Relaxed),
+                });
+                verified = sample.verified;
+                obs.replica(sample);
             }
-            report_ready(!unready && threads.fifo() && ready(&schedule, settled.newest, now));
+            obs.sample(obs::Sample {
+                steps: stepped,
+                dropped: reports.dropped(),
+                unlocked: reports.unlocked(),
+                leaked: reports.leaked(),
+                kernel_tai: ClockStatus::read(&math).ok().map(|c| c.kernel_tai_offset_s),
+            });
+            let is_ready = !unready && threads.fifo() && ready(&schedule, settled.newest, now);
+            report_ready(is_ready);
+            if !matches!(obs.lifecycle(), Some("draining" | "restart_wait")) {
+                obs.set_lifecycle(match () {
+                    _ if is_ready => "producing",
+                    _ if was_withdrawn => "fence_held",
+                    _ if !verified => "clock_unverified",
+                    _ => "starting",
+                });
+            }
         }
         let ended = lane_end
             .join()
@@ -1336,6 +1452,17 @@ impl Drop for Control<'_> {
 }
 
 /// A departure's class as its line on stderr names it.
+fn role_name(state: openraft::ServerState) -> &'static str {
+    use openraft::ServerState;
+    match state {
+        ServerState::Leader => "leader",
+        ServerState::Follower => "follower",
+        ServerState::Candidate => "candidate",
+        ServerState::Learner => "learner",
+        ServerState::Shutdown => "shutdown",
+    }
+}
+
 fn class_name(class: Class) -> &'static str {
     match class {
         Class::Roll => "roll",
@@ -1725,8 +1852,11 @@ mod tests {
         let failed = |tick| Report::WriteFailed { output: 0, tick };
         assert_eq!(settled.take(tick(5), &outputs), None);
         assert_eq!(
-            settled.take(failed(6), &outputs).as_deref(),
-            Some("output out: writing tick 6 failed")
+            settled.take(failed(6), &outputs),
+            Some((
+                events::OUTPUT_WRITE_FAILED,
+                "output out: writing tick 6 failed".into()
+            ))
         );
         assert_eq!(settled.take(tick(6), &outputs), None);
         assert_eq!(settled.newest, Some(5));
@@ -1736,10 +1866,8 @@ mod tests {
         assert_eq!(settled.newest, Some(8));
         assert!(settled.take(failed(10), &outputs).is_some());
         assert_eq!(
-            settled
-                .take(Report::Gap { from: 11, to: 14 }, &outputs)
-                .as_deref(),
-            Some("ticks 11 to 13 were not computed")
+            settled.take(Report::Gap { from: 11, to: 14 }, &outputs),
+            Some((events::TICK_GAP, "ticks 11 to 13 were not computed".into()))
         );
     }
 

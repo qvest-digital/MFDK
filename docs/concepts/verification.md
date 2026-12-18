@@ -145,8 +145,8 @@ hash of that output resumes the replica. The supervisor queues
 committed ticks for the verifier, at most the ticks of as many units as
 a report carries, and never waits on it. It counts each tick it could
 not queue and logs the count at most once a second, `<n>` the ticks
-since the line before:
-`mfdk: <n> committed ticks not hashed: the verifier fell behind`.
+since the record before, as `verifier.behind`:
+`<n> committed ticks not hashed: the verifier fell behind`.
 
 ### Verdicts
 
@@ -154,8 +154,8 @@ The leader judges a unit once every engine that has not withdrawn
 reported it. Among the replicas whose entry fingerprint equals the
 baseline's, a strict majority hash wins and the others are named in a
 `UnitVerdict`; without one, as always with two engines, the baseline's
-hash wins and the disagreement is alarmed, logged as
-`mfdk: output <o> unit <u>: no strict majority hash`. A replica named
+hash wins and the disagreement is alarmed, logged as `replica.no_majority_hash`,
+`output <o> unit <u>: no strict majority hash`. A replica named
 diverges on the commit and withholds until a resync. A withdrawn
 replica's hash takes no part, so it is not named again.
 
@@ -180,7 +180,7 @@ not hashed, so no hash of its own resumes it: it leaves shadow only
 when the leader names it first.
 
 Each time the supervisor looks at the lane, every 10 ms, it logs
-`mfdk: withdrawn` or `mfdk: resumed` when the replica withdrew or
+`replica.withdrawal`, `withdrawn` or `resumed`, when the replica withdrew or
 resumed since its last look; a withdrawal and a resume between two
 looks log nothing.
 

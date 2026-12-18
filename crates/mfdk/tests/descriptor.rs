@@ -1469,6 +1469,7 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
         ("/components/0/inputs/1/cardinality", Value::Null),
         ("/components/0/state/type/struct/at/u8", json!({})),
         ("/logEvents/0/fields", json!(["a", "b", "c", "d", "e", "f"])),
+        ("/metrics/0/name", json!("frames-total")),
         ("/unknown", json!(true)),
     ] {
         let mut d = full.clone();
