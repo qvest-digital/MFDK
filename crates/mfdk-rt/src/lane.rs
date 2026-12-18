@@ -196,6 +196,23 @@ pub trait Fence {
     fn clock_fenced(&self, _earliest: u64) -> bool {
         false
     }
+
+    /// Output `output`'s content of tick `tick` as `process` computed it,
+    /// shown before the lane withholds the tick as [`Reason::Fence`]: on
+    /// this fence's answer, or with none by the tick's last instant. Never
+    /// for a tick withheld for another reason, nor for an output `process`
+    /// left unopened.
+    fn withheld(&mut self, _tick: u64, _output: usize, _content: Content<'_>) {}
+}
+
+/// What `process` computed of one output of a tick.
+#[derive(Debug, Clone, Copy)]
+pub enum Content<'a> {
+    /// A grain's payload.
+    Grain(&'a [u8]),
+    /// An audio tick's samples: each channel's in turn, as 32-bit floats
+    /// in native byte order.
+    Samples { bytes: &'a [u8], channels: usize },
 }
 
 /// An input of the domain.
@@ -1043,6 +1060,23 @@ impl Writing<'_, '_> {
                 &mut self.scratch[..]
             }
         }
+    }
+
+    /// Tick `k`'s grain as `process` left it, before it is committed:
+    /// held open or staged. `None` when `process` did not open it, it went
+    /// to scratch, or another writer took the flow.
+    fn computed(&mut self, k: u64) -> Option<&[u8]> {
+        let n = self.opened.len() as u64;
+        if self.foreign || self.opened[(k % n) as usize] != k {
+            return None;
+        }
+        let Writer::Grains(w) = &mut self.writer else {
+            return None;
+        };
+        if w.held() == Some(k) {
+            return w.payload().map(|p| &*p);
+        }
+        w.staged().then(|| w.staging(k))
     }
 
     /// Commits tick `k` as `process` left it, an audio output's from its
@@ -2177,6 +2211,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let outputs = Arc::clone(&self.outputs);
         for (i, output) in outputs.iter().enumerate() {
             let w = writing(output);
+            let fence = self.fence.as_deref_mut().map(|f| f as &mut dyn Fence);
+            show_withheld(fence, i, output, w, p.tick, verdict);
             let result = write(output, w, p.tick, range.clone(), verdict, singleton);
             if result.is_err() {
                 self.report(Report::WriteFailed {
@@ -2234,6 +2270,38 @@ pub(crate) fn write(
         }
         Verdict::Withhold(_) => {
             w.withhold(k, range, singleton.then_some((output.fill, output.events)))
+        }
+    }
+}
+
+/// Shows `fence` output `i`'s content of tick `k`, which `verdict`
+/// withholds on the fence's answer, before it is written
+/// ([`Fence::withheld`]). `w` is the output's writer state.
+pub(crate) fn show_withheld(
+    fence: Option<&mut dyn Fence>,
+    i: usize,
+    output: &Output<'_, '_>,
+    w: &mut Writing<'_, '_>,
+    k: u64,
+    verdict: &Verdict,
+) {
+    let (Some(fence), Verdict::Withhold(Reason::Fence)) = (fence, verdict) else {
+        return;
+    };
+    // SAFETY: the committing thread holds tick k's block.
+    match unsafe { output.block(k) } {
+        Some(b) if b.tick == k && !w.foreign => {
+            let content = Content::Samples {
+                bytes: &b.bytes,
+                channels: b.channels,
+            };
+            fence.withheld(k, i, content);
+        }
+        Some(_) => {}
+        None => {
+            if let Some(grain) = w.computed(k) {
+                fence.withheld(k, i, Content::Grain(grain));
+            }
         }
     }
 }

@@ -141,6 +141,7 @@ and not written. A line stdout refuses is counted in
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |
 | `replica.restart_wait` | warn | slot 0 waits for restart empty |
 | `replica.no_majority_hash` | error | a unit without a strict majority hash |
+| `replica.shadow_unrecorded` | warn | units withheld in shadow not recorded, the ring to the decider full; `units` |
 | `fault.record`, `fault.record_not_cleared` | warn | the fault record at start; a record not cleared |
 | `fault.unattributed` | error | a majority halted at a tick that applied no command |
 | `fault.reversal` | warn | commands voided after their ticks were on air |

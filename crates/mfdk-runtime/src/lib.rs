@@ -934,8 +934,10 @@ where
         .collect();
     let (fence, mut decider, catch) = match &replica {
         Some((r, _)) => {
+            let hashed = verified.iter().map(|o| o.hashed).collect();
+            let shadow = verifier::Shadow::new(hashed, seed, rate);
             let (fence, decider, catch) =
-                replica::fence(r, splices.clone(), discrete, block, applied);
+                replica::fence(r, splices.clone(), discrete, block, applied, shadow);
             (
                 Some(Box::new(fence) as Box<dyn Fence + Send>),
                 Some(decider),

@@ -87,21 +87,51 @@ pub fn audio(channels: &[&[f32]]) -> Option<u64> {
     if channels.iter().any(|c| c.len() != len) {
         return None;
     }
-    let mut h = Xxh3::new();
-    let mut block = [0u8; 4096];
-    let mut at = 0;
+    let mut page = Page::default();
     for n in 0..len {
-        for c in channels {
-            if at == block.len() {
-                h.update(&block);
-                at = 0;
-            }
-            block[at..at + 4].copy_from_slice(&c[n].to_bits().to_le_bytes());
-            at += 4;
+        page.sample(channels.iter().map(|c| c[n]));
+    }
+    Some(page.digest())
+}
+
+/// An audio page's unit hash, [`audio`], fed one sample of every channel
+/// at a time: a page whose samples arrive tick by tick is hashed without
+/// holding them.
+#[derive(Clone)]
+pub struct Page {
+    h: Xxh3,
+    block: [u8; 4096],
+    at: usize,
+}
+
+impl Default for Page {
+    fn default() -> Page {
+        Page {
+            h: Xxh3::new(),
+            block: [0; 4096],
+            at: 0,
         }
     }
-    h.update(&block[..at]);
-    Some(h.digest())
+}
+
+impl Page {
+    /// Feeds the next sample of every channel, in channel order.
+    pub fn sample(&mut self, channels: impl IntoIterator<Item = f32>) {
+        for s in channels {
+            if self.at == self.block.len() {
+                self.h.update(&self.block);
+                self.at = 0;
+            }
+            self.block[self.at..self.at + 4].copy_from_slice(&s.to_bits().to_le_bytes());
+            self.at += 4;
+        }
+    }
+
+    /// The hash of every sample fed.
+    pub fn digest(mut self) -> u64 {
+        self.h.update(&self.block[..self.at]);
+        self.h.digest()
+    }
 }
 
 /// A data grain's unit hash: `header`, then the first `max_bytes` of

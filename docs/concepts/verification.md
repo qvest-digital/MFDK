@@ -139,13 +139,13 @@ bit, so it records no unit and no verdict judges it. Once the lane
 finds another writer of an output's member flow, no more units of that
 output are recorded. A member flow that does not read back is logged
 and not hashed, and the process runs on. The output then records no
-unit on this replica, so while the replica has not withdrawn the
-leader gives no unit verdict on that output for the whole set, and no
-hash of that output resumes the replica. The supervisor queues
-committed ticks for the verifier, at most the ticks of as many units as
-a report carries, and never waits on it. It counts each tick it could
-not queue and logs the count at most once a second, `<n>` the ticks
-since the record before, as `verifier.behind`:
+unit of a committed tick on this replica, so while the replica has not
+withdrawn the leader gives no unit verdict on that output for the whole
+set, and outside shadow no hash of that output resumes the replica. The
+supervisor queues committed ticks for the verifier, at most the ticks
+of as many units as a report carries, and never waits on it. It counts
+each tick it could not queue and logs the count at most once a second,
+`<n>` the ticks since the record before, as `verifier.behind`:
 `<n> committed ticks not hashed: the verifier fell behind`.
 
 ### Verdicts
@@ -175,9 +175,39 @@ reports by then. A unit the replica recorded sampled is dropped. A
 withdrawn replica commits a tick only through on evidence, which is
 what it then hashes.
 
-A replica in shadow withholds every tick, and its withheld ticks are
-not hashed, so no hash of its own resumes it: it leaves shadow only
-when the leader names it first.
+A replica in shadow withholds every tick, and a withheld tick is
+written INVALID or as zeros, so its bytes never reach the member flows
+the verifier reads back. While the replica is in shadow its unit hashes
+therefore run on the tick thread: the lane shows each such tick to the
+fence before it writes it, and the fence hashes what `process` computed
+with the verifier's sampling and units (`verifier::Shadow`), so a
+shadow unit's hash equals the one the verifier records for the same
+bytes committed. It does so only for a tick shadow alone withholds:
+not halted, departed, named at, diverged, degraded, suspect, held with
+a digest, mismatched, late or fenced by a clock step. The decider
+records each hash as the replica's own unit, which resumes it as above.
+
+```text
+lane --withheld in shadow--> Fence::withheld --> Shadow, tick thread
+  --UnitRecord--> decider --> Contact::record_shadow_unit --> compare
+```
+
+These hashes are the replica's own and in no report: a hash of a tick
+it withheld takes part in no verdict, before it resumes or after. Up
+to as many as a report carries are kept; one dropped before the reports
+of the replicas that committed its unit arrive leaves the resume to a
+later unit. Under `verify: full` every grain withheld in shadow is
+hashed whole on the tick thread. A unit the ring from the fence to the
+decider has no room for is not recorded, and is logged as
+`replica.shadow_unrecorded`:
+`<n> units withheld in shadow not recorded: ring full`.
+
+A replica whose outputs are all L2 has no hash to resume on. It leaves
+shadow unverified, as a naming that puts it first does, once a tick it
+withheld there completes, on every output, a unit computed whole in
+shadow after its state was established: its join done, its log applied
+through the known commit, and the naming in force naming its key. It
+commits from the next tick.
 
 Each time the supervisor looks at the lane, every 10 ms, it logs
 `replica.withdrawal`, `withdrawn` or `resumed`, when the replica withdrew or

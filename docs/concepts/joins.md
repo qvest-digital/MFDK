@@ -428,11 +428,22 @@ carry several such units at once: one whose hash differs from the
 committed one diverges the replica, even beside an older one that is
 equal.
 
+A tick withheld in shadow is written INVALID, or as zeros for audio, so
+its bytes never reach the member flows the verifier reads back. While
+the replica is in shadow its unit hashes therefore run on the tick
+thread: the lane shows the fence what `process` computed before it
+writes the tick, and the fence hashes it as the verifier hashes a
+committed tick (`verifier::Shadow`). A replica whose outputs are all L2
+hashes nothing: it leaves shadow unverified once a tick withheld there
+completes, on every output, a unit it computed whole in shadow after its
+state was established, its join done and its key the one in force
+(`Contact::leave_shadow_unverified`).
+
 ```mermaid
 sequenceDiagram
   participant S as replica in shadow
   participant P as committing peer
-  S->>S: tick k due: withheld, unit k awaited
+  S->>S: tick k due: withheld, unit k hashed on the tick thread
   P->>P: tick k due: committed
   P->>S: report: tick k committed, unit k
   S->>S: unit k equal: resumes, shadow ends

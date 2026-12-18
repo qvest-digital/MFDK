@@ -895,6 +895,53 @@ mod tests {
         assert_eq!(decided, [w, c.clone(), c]);
     }
 
+    // A voter with no hashed output, named second for its key, enters
+    // shadow when the naming commits, while its key is still not the one
+    // in force, and leaves it unverified at the first whole unit it
+    // computes once established: at the naming's apply point once its
+    // join is done, or at its join, whichever comes later. It commits
+    // from the next tick.
+    #[test]
+    fn an_unverified_voter_named_second_leaves_shadow_once_established() {
+        use crate::store::Change;
+        // The naming applies at tick 5; the join is done at tick 5 or 6.
+        for (joined, leaves) in [(0, 5), (6 * 20 * MS, 6)] {
+            let mut cs = mismatched();
+            cs[0].set_joined(joined);
+            for c in &mut cs {
+                c.follow(Change::Committed(&naming(&[3, 1], 1, 100 * MS, 8)), 0);
+            }
+            assert!(cs[0].shadow());
+            let mut done = TICK.due;
+            let mut decided = std::vec::Vec::new();
+            for i in 3..=leaves + 1 {
+                let k = at_tick(i);
+                for now in (done..=k.tick.due).step_by(PERIOD as usize) {
+                    round(&mut cs, now, &[]);
+                }
+                done = k.tick.due;
+                let baseline = step(&mut cs[2], &k, done);
+                assert_eq!(baseline, Some(Decision::Committed), "tick {i}");
+                round(&mut cs, done, &[]);
+                let d = step(&mut cs[0], &k, done);
+                if d == Some(Decision::Withheld) {
+                    let unit = Some(Unit::at(i, k.tick.start));
+                    cs[0].leave_shadow_unverified([(0, unit)].into_iter());
+                }
+                decided.push((i, d, cs[0].shadow()));
+            }
+            let (w, c) = (Some(Decision::Withheld), Some(Decision::Committed));
+            let want: std::vec::Vec<_> = (3..=leaves + 1)
+                .map(|i| match i {
+                    i if i < leaves => (i, w.clone(), true),
+                    i if i == leaves => (i, w.clone(), false),
+                    i => (i, c.clone(), false),
+                })
+                .collect();
+            assert_eq!(decided, want, "joined at {joined}");
+        }
+    }
+
     /// Three voters under a naming of key 1, the third of key 2 and at the
     /// roll's target revision: the leader names it at `now`, and every
     /// voter follows that naming. Returns the voters, the naming's apply

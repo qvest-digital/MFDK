@@ -262,6 +262,12 @@ pub struct Contact {
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     /// This voter's newest unit hashes, oldest first.
     units: Fixed<UnitRecord, UNITS>,
+    /// This voter's newest hashes of units of ticks it withheld in shadow,
+    /// oldest first: compared to resume it, and in no report.
+    shadow_units: Fixed<UnitRecord, UNITS>,
+    /// When this voter's join was seen done: its log applied through the
+    /// newest commit it knew.
+    joined: Option<u64>,
     /// Per output, the end of the latest tick this voter withheld outside
     /// shadow, or else the start of the first tick of that output it
     /// reported in shadow: a unit of the output that started before it is
@@ -346,6 +352,8 @@ impl Contact {
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
             units: Fixed::new(),
+            shadow_units: Fixed::new(),
+            joined: None,
             withheld_end: Vec::with_capacity(UNITS),
             awaited: Fixed::new(),
             shadow: false,
@@ -776,6 +784,34 @@ impl Contact {
         self.compare_awaited();
     }
 
+    /// Records this voter's hash of a unit of a tick it withheld in
+    /// shadow, and compares the units it awaits again. The record is in
+    /// no report, so it takes part in no verdict, and it is dropped once
+    /// this voter leaves shadow; out of shadow it is not taken. Past
+    /// [`UNITS`] the oldest is dropped: a unit dropped before the reports
+    /// of the peers that committed it arrive is not compared, which only
+    /// leaves the resume to a later unit.
+    pub fn record_shadow_unit(&mut self, record: UnitRecord) {
+        if !self.shadow {
+            return;
+        }
+        if self.shadow_units.is_full() {
+            self.shadow_units.remove(0);
+        }
+        let _ = self.shadow_units.push(record);
+        self.compare_awaited();
+    }
+
+    /// This voter's own record of `unit` of `output`, committed or
+    /// withheld in shadow.
+    fn own_unit(&self, output: u16, unit: u64) -> Option<&UnitRecord> {
+        let of = |u: &&UnitRecord| u.output == output && u.unit == unit;
+        self.units
+            .iter()
+            .find(of)
+            .or_else(|| self.shadow_units.iter().find(of))
+    }
+
     /// The record of unit `unit` of `output` from each engine counted at
     /// `now` that has not withdrawn and computes under the key of the
     /// naming in force at `now`, by voter; `None` while one of them has
@@ -874,11 +910,7 @@ impl Contact {
 
     /// [`Contact::unit_resume`] on the records of `committers`.
     fn resume_on(&self, output: u16, unit: Unit, committers: &[NodeId]) -> crate::verify::Resume {
-        let own = self
-            .units
-            .iter()
-            .find(|u| u.output == output && u.unit == unit.index);
-        match own {
+        match self.own_unit(output, unit.index) {
             Some(own)
                 if self
                     .withheld_end(output)
@@ -927,10 +959,9 @@ impl Contact {
     /// whole, never decides and is dropped.
     fn compare_awaited(&mut self) {
         use crate::verify::Resume;
-        let units = &self.units;
+        let own = self.units.iter().chain(&self.shadow_units);
         let sampled = |&(o, _, u, _): &(u16, u64, Unit, Ids)| {
-            units
-                .iter()
+            own.clone()
                 .any(|r| r.output == o && r.unit == u.index && !r.whole)
         };
         self.awaited.retain(|a| !sampled(a));
@@ -1846,11 +1877,46 @@ impl Contact {
         self.shadow = shadow;
         if !shadow {
             self.awaited.clear();
+            self.shadow_units.clear();
         }
     }
 
     pub fn shadow(&self) -> bool {
         self.shadow
+    }
+
+    /// The join of this voter is done at `now`: its log applied through
+    /// the newest commit it knew. The first call counts.
+    pub fn set_joined(&mut self, now: u64) {
+        self.joined.get_or_insert(now);
+    }
+
+    /// Whether this voter's state is established at `t`: its join was
+    /// done by then, and the naming in force at `t` names its key.
+    pub fn established(&self, t: u64) -> bool {
+        self.joined.is_some_and(|j| t >= j) && !self.version_mismatch(t)
+    }
+
+    /// Ends shadow unverified, as a naming that puts this voter first
+    /// does, for a voter none of whose outputs is hashed: once a tick it
+    /// withheld there completes `units`, a unit on every output, each
+    /// computed whole in shadow and after its state was established
+    /// ([`Contact::established`]). A unit is whole in shadow once it
+    /// started at or after [`Contact::withheld_end`]. Whether it left.
+    pub fn leave_shadow_unverified(
+        &mut self,
+        mut units: impl Iterator<Item = (u16, Option<Unit>)>,
+    ) -> bool {
+        let whole = |(o, u): (u16, Option<Unit>)| {
+            u.is_some_and(|u| {
+                self.withheld_end(o).is_some_and(|e| u.start >= e) && self.established(u.start)
+            })
+        };
+        let leave = self.shadow && units.all(whole);
+        if leave {
+            self.resume();
+        }
+        leave
     }
 
     /// Withdraws this voter from the tick starting at `from` on, every
@@ -1865,6 +1931,7 @@ impl Contact {
             self.own.withdrawn = None;
             self.shadow = false;
             self.awaited.clear();
+            self.shadow_units.clear();
         }
     }
 
@@ -1876,6 +1943,7 @@ impl Contact {
         self.diverged = true;
         self.own.diverged = true;
         self.awaited.clear();
+        self.shadow_units.clear();
     }
 
     pub fn diverged(&self) -> bool {
@@ -3810,6 +3878,68 @@ mod tests {
             cs[0].unit_resume(&TICK, Unit::at(TICK.index, TICK.start)),
             crate::verify::Resume::Wait
         );
+    }
+
+    // A voter in shadow with no hashed output leaves it at a unit that
+    // started at or after the first tick of its output reported there,
+    // once established: not before that tick is reported, not on a unit
+    // begun before it, not before its join is done, and not outside
+    // shadow.
+    #[test]
+    fn an_unverified_voter_leaves_shadow_at_a_unit_whole_there_once_joined() {
+        let mut cs = mesh(1);
+        let c = &mut cs[0];
+        let first = Tick {
+            start: 5 * MS,
+            ..TICK
+        };
+        let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
+        c.set_shadow(true);
+        assert!(!c.leave_shadow_unverified(at(first.start)), "none reported");
+        c.set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        assert!(
+            !c.leave_shadow_unverified(at(first.start - 1)),
+            "begun before"
+        );
+        assert!(!c.leave_shadow_unverified([(1, Some(Unit::at(0, first.start)))].into_iter()));
+        assert!(
+            !c.leave_shadow_unverified([(0, None)].into_iter()),
+            "no unit"
+        );
+        c.set_joined(first.start + 1);
+        assert!(
+            !c.leave_shadow_unverified(at(first.start)),
+            "before the join"
+        );
+        assert!(c.shadow());
+        assert!(c.leave_shadow_unverified(at(first.start + 1)));
+        assert!(!c.shadow());
+        assert!(
+            !c.leave_shadow_unverified(at(first.start + 1)),
+            "outside shadow"
+        );
+    }
+
+    // A hash of a tick withheld in shadow is compared to resume the voter
+    // and carried in no report, so once the voter resumes no verdict
+    // counts it: a unit of a tick it withheld, whose committers differ,
+    // waits for the voter's record rather than taking its hash as the
+    // majority.
+    #[test]
+    fn a_unit_withheld_in_shadow_counts_in_no_verdict() {
+        let mut cs = mesh(3);
+        for c in &mut cs[..2] {
+            status(c, Kind::Committed, 0, 0, &[]);
+        }
+        cs[0].record_unit(unit(TICK.index, 1));
+        cs[1].record_unit(unit(TICK.index, 2));
+        cs[2].set_shadow(true);
+        cs[2].record_shadow_unit(unit(TICK.index, 2));
+        cs[2].resume();
+        cs[2].record_shadow_unit(unit(TICK.index + 1, 2));
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].unit_records(0, TICK.index, 0), None);
+        assert!(cs[2].units_by(3, 0).is_empty());
     }
 
     // A joiner in shadow starts mid-unit: an audio page spans many ticks,

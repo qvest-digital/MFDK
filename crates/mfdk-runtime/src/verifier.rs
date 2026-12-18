@@ -27,6 +27,7 @@ use mfdk_mxl::read::Reader;
 use mfdk_replica::baseline::PAGE;
 use mfdk_replica::report::UnitRecord;
 use mfdk_replica::verify;
+use mfdk_rt::lane::Content;
 use mfdk_time::{IndexMath, Rate};
 use serde_json::Value;
 
@@ -68,6 +69,31 @@ impl Hashed {
                 max_bytes: max_bytes as usize,
             },
         })
+    }
+
+    /// The hash of grain `tick` of a video or data output from its
+    /// `payload`, and whether it covers the grain whole: a video grain
+    /// does under `verify: full` or when it is the first of its TAI
+    /// second, `whole_second`. `None` for audio, and for a video payload
+    /// shorter than its lines.
+    pub fn grain(
+        self,
+        seed: u64,
+        tick: u64,
+        whole_second: bool,
+        payload: &[u8],
+    ) -> Option<(u64, bool)> {
+        let header = header(tick, payload);
+        match self {
+            Hashed::Video { lines, full, .. } => {
+                let whole = full || whole_second;
+                let stride = payload.len() / lines.max(1);
+                let hash = verify::video(seed, tick, whole, &header, payload, stride, lines)?;
+                Some((hash, whole))
+            }
+            Hashed::Data { max_bytes } => Some((verify::data(&header, payload, max_bytes), true)),
+            Hashed::Audio => None,
+        }
     }
 
     fn format(self) -> Format {
@@ -170,29 +196,16 @@ impl<'d, 'l, M: IndexMath> Verifier<'d, 'l, M> {
                 })
             };
             match *hashed {
-                Hashed::Video { lines, full, .. } => {
+                Hashed::Video { .. } | Hashed::Data { .. } => {
                     let Ok(grain) = reader.grain(tick) else {
                         continue;
                     };
-                    let whole = full || verify::whole_second(&self.math, self.rate, tick);
-                    let header = header(tick, grain.payload);
-                    let stride = grain.payload.len() / lines.max(1);
-                    let seed = self.seed;
-                    let hash =
-                        verify::video(seed, tick, whole, &header, grain.payload, stride, lines);
-                    if let Some(hash) = hash
+                    let second = verify::whole_second(&self.math, self.rate, tick);
+                    if let Some((hash, whole)) =
+                        hashed.grain(self.seed, tick, second, grain.payload)
                         && still(|| reader.grain(tick))
                     {
                         put(tick, hash, whole);
-                    }
-                }
-                Hashed::Data { max_bytes } => {
-                    if let Ok(grain) = reader.grain(tick) {
-                        let header = header(tick, grain.payload);
-                        let hash = verify::data(&header, grain.payload, max_bytes);
-                        if still(|| reader.grain(tick)) {
-                            put(tick, hash, true);
-                        }
                     }
                 }
                 Hashed::Audio => {
@@ -209,6 +222,108 @@ impl<'d, 'l, M: IndexMath> Verifier<'d, 'l, M> {
         let span = PAGE.div_ceil(self.block) + 1;
         let newest = self.committed.last().copied().unwrap_or(tick);
         self.committed = self.committed.split_off(&newest.saturating_sub(span));
+    }
+}
+
+/// Hashes the units of the ticks a replica withholds in shadow, from what
+/// `process` computed ([`Fence::withheld`]), on the thread that withholds
+/// them: such a tick is written INVALID or as zeros, so its member flow
+/// holds nothing to read back. An audio page is hashed once a tick that
+/// holds its last sample is shown, and only when every tick that
+/// holds one of its samples was, in order. Nothing is allocated past
+/// [`Shadow::new`].
+///
+/// [`Fence::withheld`]: mfdk_rt::lane::Fence::withheld
+pub struct Shadow {
+    /// Each output's [`Hashed`], in the lane's order.
+    hashed: Vec<Option<Hashed>>,
+    seed: u64,
+    rate: Rate,
+    /// Per output, the audio page being hashed: the next sample it takes
+    /// and its hash so far.
+    pages: Vec<Option<(u64, verify::Page)>>,
+}
+
+impl Shadow {
+    /// The hasher of outputs that hash as `hashed` says, in the lane's
+    /// order, with the instance seed `seed` and the domain rate `rate`
+    /// ([`Verifier::open`]).
+    pub fn new(hashed: Vec<Option<Hashed>>, seed: u64, rate: Rate) -> Shadow {
+        let pages = hashed.iter().map(|_| None).collect();
+        Shadow {
+            hashed,
+            seed,
+            rate,
+            pages,
+        }
+    }
+
+    /// The domain rate: a grain at the first tick of a TAI second at it
+    /// is hashed whole ([`verify::whole_second`]).
+    pub fn rate(&self) -> Rate {
+        self.rate
+    }
+
+    /// Whether output `output` is hashed: not at L2.
+    pub fn hashes(&self, output: usize) -> bool {
+        self.hashed.get(output).is_some_and(Option::is_some)
+    }
+
+    /// Hands `record` the hash of each unit output `output`'s `content` of
+    /// tick `tick` completes. `whole_second` is whether the tick is the
+    /// first grain of its TAI second ([`Hashed::grain`]). An audio tick's
+    /// samples are numbered from `tick` times their count, as the lane
+    /// writes them.
+    pub fn unit(
+        &mut self,
+        tick: u64,
+        whole_second: bool,
+        output: usize,
+        content: Content<'_>,
+        mut record: impl FnMut(UnitRecord),
+    ) {
+        let Some(hashed) = self.hashed.get(output).copied().flatten() else {
+            return;
+        };
+        let put = |unit, hash, whole| UnitRecord {
+            output: output as u16,
+            unit,
+            hash,
+            fingerprint: 0,
+            whole,
+        };
+        match content {
+            Content::Grain(payload) => {
+                if let Some((hash, whole)) = hashed.grain(self.seed, tick, whole_second, payload) {
+                    record(put(tick, hash, whole));
+                }
+            }
+            Content::Samples { bytes, channels } if hashed == Hashed::Audio => {
+                let n = (bytes.len() / 4 / channels.max(1)) as u64;
+                let page = &mut self.pages[output];
+                for i in 0..n {
+                    let s = tick * n + i;
+                    if s.is_multiple_of(PAGE) {
+                        *page = Some((s, verify::Page::default()));
+                    }
+                    let Some((next, hash)) = page.as_mut().filter(|(next, _)| *next == s) else {
+                        *page = None;
+                        continue;
+                    };
+                    let at = |c: usize| (c * n as usize + i as usize) * 4;
+                    hash.sample((0..channels).map(|c| {
+                        f32::from_ne_bytes(bytes[at(c)..at(c) + 4].try_into().expect("four"))
+                    }));
+                    *next += 1;
+                    if next.is_multiple_of(PAGE)
+                        && let Some((_, hash)) = page.take()
+                    {
+                        record(put(s / PAGE, hash.digest(), true));
+                    }
+                }
+            }
+            Content::Samples { .. } => {}
+        }
     }
 }
 
@@ -317,6 +432,50 @@ mod tests {
             transfer: "SDR".into(),
         };
         def(slot, rate, essence)
+    }
+
+    // An audio page withheld in shadow hashes as the verifier hashes it
+    // committed, once every tick that holds one of its samples was shown
+    // in order: a page entered midway, or one with a tick missing,
+    // is not recorded.
+    #[test]
+    fn a_shadow_page_hashes_as_a_committed_one() {
+        let block = 256;
+        let sample = |c: u64, s: u64| (c * 10_000 + s) as f32;
+        let tick = |k: u64| -> Vec<u8> {
+            (0..2)
+                .flat_map(|c| (k * block..(k + 1) * block).map(move |s| sample(c, s)))
+                .flat_map(f32::to_ne_bytes)
+                .collect()
+        };
+        let mut shadow = Shadow::new(
+            vec![None, Some(Hashed::Audio)],
+            SEED,
+            Rate::new(48_000, 1).unwrap(),
+        );
+        let mut records = Vec::new();
+        let ticks = (2..12).filter(|&k| k != 9);
+        for k in ticks {
+            let bytes = tick(k);
+            let content = Content::Samples {
+                bytes: &bytes,
+                channels: 2,
+            };
+            shadow.unit(k, false, 0, content, |r| records.push(r));
+            shadow.unit(k, false, 1, content, |r| records.push(r));
+        }
+        let page: Vec<Vec<f32>> = (0..2)
+            .map(|c| (PAGE..2 * PAGE).map(|s| sample(c, s)).collect())
+            .collect();
+        let channels: Vec<&[f32]> = page.iter().map(Vec::as_slice).collect();
+        let expected = UnitRecord {
+            output: 1,
+            unit: 1,
+            hash: verify::audio(&channels).unwrap(),
+            fingerprint: 0,
+            whole: true,
+        };
+        assert_eq!(records, [expected]);
     }
 
     /// Each flow of `defs` as an output of the descriptor entry given.
@@ -454,6 +613,15 @@ mod tests {
             },
         ];
         assert_eq!(records(&mut v, tick), want);
+        // The same grains computed and withheld in shadow hash bit for bit
+        // as the verifier hashes them committed.
+        let mut shadow = Shadow::new(sampled.iter().map(|o| o.hashed).collect(), SEED, rate);
+        let mut shadowed = Vec::new();
+        for (output, payload) in [(0, &grain), (1, &slot)] {
+            let content = Content::Grain(payload);
+            shadow.unit(tick, whole, output, content, |r| shadowed.push(r));
+        }
+        assert_eq!(shadowed, want);
         assert_eq!(records(&mut v, first + 2), []);
         sampled[0].foreign.store(true, Ordering::Release);
         assert_eq!(records(&mut v, tick), want[1..]);
@@ -469,6 +637,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(hash.unwrap(), true)]
         );
+        let mut shadow = Shadow::new(full.iter().map(|o| o.hashed).collect(), SEED, rate);
+        let mut shadowed = Vec::new();
+        shadow.unit(tick, false, 0, Content::Grain(&grain), |r| shadowed.push(r));
+        assert_eq!(shadowed, recorded);
     }
 
     // An interlaced output's flow is created at the domain's rate, which
@@ -608,6 +780,22 @@ mod tests {
             whole: true,
         };
         assert_eq!(records(&mut v, first + 2), [want]);
+        // The same ticks computed and withheld in shadow, each block one
+        // channel after the other, hash the page bit for bit as committed.
+        let mut shadow = Shadow::new(vec![Some(Hashed::Audio)], SEED, rate);
+        let mut shadowed = Vec::new();
+        for tick in first..first + 3 {
+            let bytes: Vec<u8> = (0..2)
+                .flat_map(|c| (tick * BLOCK..(tick + 1) * BLOCK).map(move |s| value(c, s)))
+                .flat_map(f32::to_ne_bytes)
+                .collect();
+            let content = Content::Samples {
+                bytes: &bytes,
+                channels: 2,
+            };
+            shadow.unit(tick, false, 0, content, |r| shadowed.push(r));
+        }
+        assert_eq!(shadowed, [want]);
         // Page 1 starts in tick 2 and ends in tick 4; tick 3 was withheld.
         assert_eq!(records(&mut v, first + 4), []);
     }

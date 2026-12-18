@@ -249,6 +249,8 @@ fn commit<M: IndexMath + Copy>(
             // SAFETY: this thread holds the output's token for k, and with
             // it tick k's block, which the step handed over or never took.
             let w = unsafe { output.writing() };
+            let shown = fence.as_deref_mut().map(|f| f as &mut dyn Fence);
+            lane::show_withheld(shown, i, output, w, k, &verdict);
             // On the ring of the tick's own report, ahead of it.
             if lane::write(output, w, k, range.clone(), &verdict, singleton).is_err() {
                 commits.report(Report::WriteFailed { output: i, tick: k });
