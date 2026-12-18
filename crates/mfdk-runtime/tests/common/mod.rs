@@ -276,11 +276,11 @@ pub fn decide(fences: &mut [Lane], tick: u64, digests: [u64; 3]) -> (Vec<bool>, 
 /// fences made on the calling thread, counted where the test binary's
 /// allocator is [`mfdk_rt::gate::Counting`].
 ///
-/// Each engine records its hash of the tick's grain, from `hashes`, as a
-/// whole unit before its decider steps the tick. An engine withdrawn on
-/// a withheld tick resumes on a unit equal to every peer's that committed
-/// it, and without the records it would stay withdrawn until a naming
-/// puts it first.
+/// Each engine that committed the tick then records its hash of the
+/// tick's grain, from `hashes`, as a whole unit, as its verifier records
+/// each unit it committed. An engine withdrawn on a withheld tick resumes
+/// on a unit equal to every peer's that committed it, and without the
+/// records it would stay withdrawn until a naming puts it first.
 pub fn decide_hashed(
     fences: &mut [Lane],
     tick: u64,
@@ -298,16 +298,6 @@ pub fn decide_from(
     digests: [u64; 3],
     hashes: [u64; 3],
 ) -> (Vec<bool>, u64) {
-    for ((_, _, exchange), hash) in fences.iter().zip(hashes) {
-        let record = UnitRecord {
-            output: 0,
-            unit: tick,
-            hash,
-            fingerprint: 1,
-            whole: true,
-        };
-        exchange.with(|c, _| c.record_unit(record));
-    }
     let end = start + 20 * MS;
     let times = Times {
         start,
@@ -317,7 +307,20 @@ pub fn decide_from(
         bound: end + TIMING.d,
         withhold: end + TIMING.d + TIMING.w,
     };
-    decide_at(fences, tick, times, digests)
+    let (decided, allocations) = decide_at(fences, tick, times, digests);
+    for (((_, _, exchange), hash), _) in
+        fences.iter().zip(hashes).zip(&decided).filter(|(_, c)| **c)
+    {
+        let record = UnitRecord {
+            output: 0,
+            unit: tick,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        };
+        exchange.with(|c, _| c.record_unit(record));
+    }
+    (decided, allocations)
 }
 
 /// As [`decide`], for a tick of `times`.
