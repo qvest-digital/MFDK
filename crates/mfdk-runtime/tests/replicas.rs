@@ -96,14 +96,16 @@ fn three_lockstep_engines_form_a_set() {
     // commits on each. Ticks before that are withheld: a peer that held
     // this voter silent within g voids its echoes. Under the leader's
     // naming, an engine holding a tick gives evidence to one of a lower
-    // rank. On a tick one engine of the highest rank alone computed
-    // another digest, the engine ranked before every other commits and
-    // the odd one withholds. An engine between them commits only on the
-    // first's digest, which an entry it learned late and holds unresolved
-    // changes. Where every engine ranks the same, as when each learned the
-    // naming late and so ranks itself last, none gives evidence to
-    // another and every engine withholds. The engines hash the tick's
-    // grain alike, so the leader diverges none of them for it.
+    // rank. On a tick the first engine of the highest rank alone computed
+    // another digest, that engine withholds, the engine ranked before
+    // every other commits, and an engine between them commits on the
+    // first's digest, so only while it holds the same entries unresolved
+    // at the tick. Where every engine ranks the same, as when each learned
+    // the naming late and so ranks itself last, none gives evidence to
+    // another and every engine withholds. Ranks and holds are read at the
+    // tick's start before and after its decide; a tick across which they
+    // changed is decided again. The engines hash the tick's grain alike,
+    // so the leader diverges none of them for it.
     let mut fences = fences(&replicas);
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -112,35 +114,45 @@ fn three_lockstep_engines_form_a_set() {
             let baseline = |r: &Replica| r.exchange.with(|c, now| c.baseline(now));
             replicas.iter().all(|r| baseline(r).is_some())
         };
-        // Each engine's rank `ahead` from now. The leader stamps a naming
-        // w + 2g ahead or more, so equal ranks now and a second on hold
-        // for the next tick.
-        let ranks = |ahead: u64| -> Vec<u8> {
-            let rank = |r: &Replica| r.exchange.with(|c, now| c.rank(now + ahead));
-            replicas.iter().map(rank).collect()
-        };
-        while decide(&mut fences, tick, [5, 5, 5]).0 != [true, true, true]
-            || !named()
-            || ranks(0) != ranks(1000 * MS)
-        {
+        while decide(&mut fences, tick, [5, 5, 5]).0 != [true, true, true] || !named() {
             assert!(
                 Instant::now() < deadline,
                 "no tick committed under a naming"
             );
             tick += 1;
         }
-        let ranks = ranks(0);
-        let odd = (0..3).max_by_key(|&k| ranks[k]).unwrap();
-        let mut digests = [5; 3];
-        digests[odd] = 6;
-        let low = ranks.iter().min().unwrap();
-        let lowest: Vec<usize> = (0..3).filter(|&k| ranks[k] == *low).collect();
-        let first = (lowest.len() == 1).then(|| lowest[0]);
-        let (decided, _) = decide_hashed(&mut fences, tick + 1, digests, [5; 3]);
-        assert!(!decided[odd], "ranks {ranks:?}, decided {decided:?}");
-        match first {
-            Some(k) => assert!(decided[k], "ranks {ranks:?}, decided {decided:?}"),
-            None => assert_eq!(decided, [false; 3], "ranks {ranks:?}"),
+        let held = |start: u64| -> Vec<(u8, u64)> {
+            let at = |r: &Replica| {
+                r.exchange
+                    .with(|c, now| (c.rank(start), c.unresolved_digest(start, now)))
+            };
+            replicas.iter().map(at).collect()
+        };
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "ranks or holds changed across every tick"
+            );
+            tick += 1;
+            let start = tai_now() + 20 * MS;
+            let before = held(start);
+            let top = before.iter().map(|h| h.0).max().unwrap();
+            let low = before.iter().map(|h| h.0).min().unwrap();
+            let odd = before.iter().position(|h| h.0 == top).unwrap();
+            let mut digests = [5; 3];
+            digests[odd] = 6;
+            let (decided, _) = decide_from(&mut fences, tick, start, digests, [5; 3]);
+            if held(start) != before {
+                continue;
+            }
+            let expected: Vec<bool> = match before.iter().position(|h| h.0 == low) {
+                Some(first) if low < top => (0..3)
+                    .map(|k| k == first || k != odd && before[k].1 == before[first].1)
+                    .collect(),
+                _ => vec![false; 3],
+            };
+            assert_eq!(decided, expected, "ranks and holds {before:?}");
+            break;
         }
     });
     // Each engine reports the key it computes under, which the leader
