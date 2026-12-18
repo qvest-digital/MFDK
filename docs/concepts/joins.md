@@ -99,7 +99,9 @@ sequenceDiagram
   first inputs it read stay in the history less the read window:
   `prepared + lag / (speed - 1) <= history`. A replay that misses it,
   or reads an input index the history no longer holds, fails as
-  `replay_too_slow`: the joiner stays running and unready.
+  `replay_too_slow`: the joiner stays running and unready. A replay
+  judged to keep the budget ends the report (`Attempts::kept`); no
+  failure that ran no measurement does.
 - **Purge hold.** The replay holds the joiner's own purges while it
   lives, so its store keeps the entries above the seed. A snapshot of
   its own that comes due meanwhile ends the attempt: the store's log
@@ -113,13 +115,22 @@ sequenceDiagram
   than the backoff does not starve the join; only one shorter than an
   attempt does. A run of attempts in a row that each end this way
   reports join progress, the state not built and no reason, until the
-  run outlasts the history less the read window, counted from the
-  first attempt's core request: the bound the speed rule holds one
-  attempt to. From then on it reports `replay_too_slow`, as a replay
-  that cannot catch up does (`Attempts::too_slow`).
+  attempts of the run, each counted from its core request to its end,
+  together outlast the history less the read window: the bound the
+  speed rule holds one attempt to. From then on it reports
+  `replay_too_slow`, as a replay that cannot catch up does
+  (`Attempts::too_slow`).
+- **Backoff while too slow.** A joiner that reports `replay_too_slow`
+  backs off before every attempt, whatever ended the last one, so it
+  costs its donor at most one core copy a wait, one per 30 s once the
+  backoff reached its cap. A snapshot that ends such an attempt also
+  waits for the save. Once a replay keeps its budget, a snapshot end
+  seeds again at once, and the next attempt has the whole snapshot
+  period.
 - **Failures.** A snapshot install, an entry the store lacks, a donor
-  without a core, a transfer that failed and a decision against the
-  copy fail the attempt too. Each of these retries on a fresh seed and
+  without a core, a transfer that failed, a decision against the copy,
+  and a replayed tick that read apart, ran without the denormal mode or
+  panicked fail the attempt too. Each of these retries on a fresh seed and
   core after the backoff; a refused core and an error the live state
   refuses as well do not.
 
@@ -232,6 +243,11 @@ sequenceDiagram
 - **Fault.** A panic in `process` is caught and ends the attempt as a
   fault at that tick (`End::Fault`). The signal state is dropped on the
   replay thread; no offer is out while `process` runs.
+
+A stop ends the attempt (`End::Stopped`), and names the tick of an
+offer still out: the tick thread may still take it, so the next attempt
+on the same slot waits for its answer first, and a `Taken` there is a
+hand-off at that tick.
 
 The hand-off slot (`mfdk_rt::handoff`) holds one offer at a time and
 one answer. The tick thread asks for each tick's state from its first

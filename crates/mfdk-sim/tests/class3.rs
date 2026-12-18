@@ -102,8 +102,10 @@ fn a_snapshot_period_shorter_than_the_backoff_still_lets_the_join_complete() {
 }
 
 // Every 200 ms, shorter than one attempt, each attempt is cut short and
-// none hands off. Once the run of them outlasts the 600 ms history, the
-// joiner reports replay_too_slow, as for a replay that cannot catch up.
+// none hands off. Once the run of them outlasts the 600 ms history, at
+// the fourth, the joiner reports replay_too_slow, as for a replay that
+// cannot catch up, and backs off 1 s before its next attempt, so its
+// donor copies no core for the rest of the run.
 #[test]
 fn snapshots_due_more_often_than_an_attempt_lasts_report_replay_too_slow() {
     let out = run(&case(
@@ -114,8 +116,7 @@ fn snapshots_due_more_often_than_an_attempt_lasts_report_replay_too_slow() {
         },
     ));
     assert_eq!(out.handoffs, 0, "{out:?}");
-    assert!(out.cut >= 6, "{out:?}");
-    assert_eq!(out.too_slow, out.cut - 3, "{out:?}");
+    assert_eq!((out.cut, out.too_slow), (4, 1), "{out:?}");
 }
 
 const CUT: Class3 = Class3 {
