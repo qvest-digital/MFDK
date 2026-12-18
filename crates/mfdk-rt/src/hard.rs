@@ -23,12 +23,13 @@ pub trait Step<P> {
     /// Runs tick `tick` on `t` with the tick's params.
     fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome;
 
-    /// Runs once tick `tick` is computed and queued for its commit, before
-    /// the thread waits for anything, `next` being the start of the tick
-    /// after it, TAI ns: in the idle time after the tick, counted in no
+    /// Runs once tick `tick`, the last tick computed, has settled,
+    /// committed or withheld, before the thread computes another, `next`
+    /// being the start of the tick after it, TAI ns: in the idle time
+    /// before that tick, delaying no tick's commit and counted in no
     /// tick's compute. A class-3 donor copies its state here
     /// ([`crate::host::Class3Step`]).
-    fn computed(&mut self, tick: u64, next: u64) {
+    fn settled(&mut self, tick: u64, next: u64) {
         let _ = (tick, next);
     }
 }
@@ -62,6 +63,8 @@ pub fn run_step<P, M: IndexMath>(
     clock: &impl Clock,
     stop: &AtomicBool,
 ) -> Stop {
+    // The last tick computed and the next tick's start, until it settles.
+    let mut computed = None;
     loop {
         if stop.load(Ordering::Acquire) {
             return Stop::Stopped;
@@ -70,6 +73,13 @@ pub fn run_step<P, M: IndexMath>(
         settle(lane, now);
         if let Some(stop) = lane.foreign {
             return stop;
+        }
+        if let Some((tick, next)) = computed
+            && lane.pending.front().is_none_or(|p| p.tick > tick)
+        {
+            computed = None;
+            step.settled(tick, next);
+            continue;
         }
         let next = match lane.schedule.next(lane.next, now) {
             None => return Stop::Timeline,
@@ -105,11 +115,7 @@ pub fn run_step<P, M: IndexMath>(
             continue;
         }
         match compute(lane, step, clock, tick, now) {
-            Ok(true) => {
-                if let Some(times) = lane.schedule.times(tick) {
-                    step.computed(tick, times.end);
-                }
-            }
+            Ok(true) => computed = lane.schedule.times(tick).map(|t| (tick, t.end)),
             Ok(false) => {
                 let poll = now.saturating_add(POLL_NS);
                 clock.sleep_until(lane.pending_wake(now).map_or(poll, |w| w.min(poll)));
