@@ -462,7 +462,9 @@ impl Set {
             assert_eq!(wait(child, Duration::from_secs(25)), Some(0));
         }
         // Each engine's store holds the log the leader replicated to it,
-        // which ends in a configuration of every voter of the set.
+        // whose last configuration names every engine. An engine turns
+        // ready on a committed tick, so once the leader added it, while
+        // its promotion may still be in flight at the SIGTERM.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -471,11 +473,16 @@ impl Set {
                 Store::open(&self.dir.join(k.to_string()), store_bound(1 << 20)).unwrap();
             assert!(!store.is_empty(), "engine {k} holds no log");
             let log = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
-            let voters = log.iter().rev().find_map(|e| match &e.payload {
-                EntryPayload::Membership(m) => Some(m.voter_ids().count()),
+            let named = log.iter().rev().find_map(|e| match &e.payload {
+                EntryPayload::Membership(m) => Some(m.nodes().map(|(id, _)| *id).collect()),
                 _ => None,
             });
-            assert_eq!(voters, Some(self.voters.len()), "engine {k}");
+            let engines = self.voters[..self.engines.len()].iter().map(|v| v.0);
+            let engines: BTreeSet<u64> = engines.collect();
+            assert!(
+                named.is_some_and(|n: BTreeSet<u64>| n.is_superset(&engines)),
+                "engine {k}"
+            );
         }
     }
 
