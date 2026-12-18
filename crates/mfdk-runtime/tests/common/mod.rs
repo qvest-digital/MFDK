@@ -9,10 +9,12 @@ mod port;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mfdk_replica::contact::Timing;
-use mfdk_replica::exchange::tai_now;
+use mfdk_replica::exchange::{Exchange, tai_now};
+use mfdk_replica::report::UnitRecord;
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{NodeId, node_id};
@@ -218,15 +220,28 @@ pub fn formed(replicas: &[Replica], voters: &std::collections::BTreeSet<NodeId>)
     }
 }
 
-/// The fence and the decider of each replica's lane, with one grain
-/// output.
-pub fn fences(replicas: &[Replica]) -> Vec<(ContactFence, Decider)> {
+/// The fence and the decider of a replica's lane, with the exchange of
+/// its contact core, where the replica records its hash of each grain.
+pub type Lane = (ContactFence, Decider, Arc<Exchange>);
+
+/// The lane of each replica, with one grain output.
+pub fn fences(replicas: &[Replica]) -> Vec<Lane> {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splice = mfdk_replica::baseline::Splice::new(0, rate, 1, false);
     replicas
         .iter()
-        .map(|r| mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1))
+        .map(|r| {
+            let (fence, decider) = mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
+            (fence, decider, r.exchange.clone())
+        })
         .collect()
+}
+
+/// [`decide_hashed`] with each engine's hash of the grain equal to the
+/// digest it computed the tick under: engines that compute alike hash
+/// alike.
+pub fn decide(fences: &mut [Lane], tick: u64, digests: [u64; 3]) -> (Vec<bool>, u64) {
+    decide_hashed(fences, tick, digests, digests)
 }
 
 /// Decides tick `tick`, due 40 ms from now, on every fence with the
@@ -234,11 +249,28 @@ pub fn fences(replicas: &[Replica]) -> Vec<(ContactFence, Decider)> {
 /// polls, and returns whether each committed it and the allocations the
 /// fences made on the calling thread, counted where the test binary's
 /// allocator is [`mfdk_rt::gate::Counting`].
-pub fn decide(
-    fences: &mut [(ContactFence, Decider)],
+///
+/// Each engine records its hash of the tick's grain, from `hashes`, as a
+/// whole unit before its decider steps the tick. An engine withdrawn on
+/// a withheld tick resumes on a unit equal to every peer's that committed
+/// it, and without the records it would stay withdrawn until a naming
+/// puts it first.
+pub fn decide_hashed(
+    fences: &mut [Lane],
     tick: u64,
     digests: [u64; 3],
+    hashes: [u64; 3],
 ) -> (Vec<bool>, u64) {
+    for ((_, _, exchange), hash) in fences.iter().zip(hashes) {
+        let record = UnitRecord {
+            output: 0,
+            unit: tick,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        };
+        exchange.with(|c, _| c.record_unit(record));
+    }
     let start = tai_now() + 20 * MS;
     let end = start + 20 * MS;
     let times = Times {
@@ -257,7 +289,7 @@ pub fn decide(
             Instant::now() < deadline,
             "tick {tick} undecided: {decided:?}"
         );
-        for (k, (fence, decider)) in fences.iter_mut().enumerate() {
+        for (k, (fence, decider, _)) in fences.iter_mut().enumerate() {
             let held = Held {
                 tick,
                 times,

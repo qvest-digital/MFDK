@@ -7,16 +7,15 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{KEY, MS, Set, TIMING, decide, fences, formed};
+use common::{KEY, Lane, MS, Set, TIMING, decide, decide_hashed, fences, formed};
 use mfdk_replica::NodeId;
 use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::observe::COMMIT_NS;
-use mfdk_replica::report::UnitRecord;
 use mfdk_rt::lane::Fence;
 use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
-use mfdk_runtime::replica::{ContactFence, Decider, Replica};
+use mfdk_runtime::replica::Replica;
 use openraft::{EntryPayload, RaftLogReader};
 
 type LogEntry = openraft::Entry<mfdk_replica::TypeConfig>;
@@ -282,9 +281,9 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
 }
 
 // The leader's order of baselines ranks a ready engine before one that
-// is not: the engine of the highest id, alone ready, is named first, and
-// one that turns ready moves ahead of one that is not. By id the order
-// would be low, mid, high both times.
+// is not: with every engine committing, the engine of the highest id,
+// alone ready, is named first, and one that turns ready moves ahead of
+// one that is not. By id the order would be low, mid, high both times.
 #[test]
 fn the_leader_names_a_ready_engine_first() {
     let set = Set::new(3, false);
@@ -304,13 +303,20 @@ fn the_leader_names_a_ready_engine_first() {
     let mut fences = fences(&replicas);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut tick = 0;
-    // Each engine commits, so each is a candidate the naming may put first.
-    loop {
+    // The first naming puts first the highest-ranked engine that commits,
+    // and a withdrawn engine does not. The engines withdraw on the ticks
+    // they withhold at the start and resume on an equal unit, so the
+    // leaders start once every engine sees all three committing.
+    let all_commit = || {
+        replicas.iter().all(|r| {
+            let candidates = r.exchange.with(|c, now| c.candidates(now));
+            candidates.iter().filter(|c| c.committing).count() == 3
+        })
+    };
+    while !all_commit() {
+        assert!(Instant::now() < deadline, "not every engine commits");
         tick += 1;
-        if decide(&mut fences, tick, [0, 0, 0]).0 == [true; 3] {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no tick committed");
+        decide(&mut fences, tick, [0, 0, 0]);
     }
     ready(high, true);
     std::thread::scope(|s| {
@@ -372,17 +378,7 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
     let mut tick = 0;
     let mut next = |fences: &mut _, hashes: [u64; 3]| {
         tick += 1;
-        for (r, hash) in replicas.iter().zip(hashes) {
-            let record = UnitRecord {
-                output: 0,
-                unit: tick,
-                hash,
-                fingerprint: 1,
-                whole: true,
-            };
-            r.exchange.with(|c, _| c.record_unit(record));
-        }
-        (tick, decide(fences, tick, [0, 0, 0]).0)
+        (tick, decide_hashed(fences, tick, [0, 0, 0], hashes).0)
     };
     while next(&mut fences, [0, 0, 0]).1 != [true; 3] {
         alive("a tick every engine committed");
@@ -467,7 +463,7 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
         assert!(Instant::now() < deadline, "no tick committed");
         tick += 1;
     }
-    let (fence, mut decider) = fences.remove(0);
+    let (fence, mut decider, _) = fences.remove(0);
     drop(fences);
     for r in replicas.drain(1..) {
         r.stop();
@@ -518,7 +514,7 @@ fn leader(replicas: &[Replica]) -> usize {
 
 /// Decides ticks past `tick` on every fence until every engine committed
 /// one.
-fn committing(fences: &mut [(ContactFence, Decider)], tick: &mut u64) {
+fn committing(fences: &mut [Lane], tick: &mut u64) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         *tick += 1;
@@ -533,12 +529,7 @@ fn committing(fences: &mut [(ContactFence, Decider)], tick: &mut u64) {
 /// fence in `fences`, from SIGTERM until it leaves, deciding a tick on
 /// every fence between steps, and returns its steps, each once in the
 /// order first taken.
-fn depart(
-    replicas: &[Replica],
-    k: usize,
-    fences: &mut [(ContactFence, Decider)],
-    tick: &mut u64,
-) -> Vec<Step> {
+fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -> Vec<Step> {
     let r = &replicas[k];
     // A skew budget of 1 s, where the test's timing would give 100 times
     // the design's. Each step below is one decided tick apart, about
