@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, enable, entry, timeline,
 };
-use common::{Set, TIMING, fences, formed};
+use common::{MS, Set, TIMING, fences, formed};
 use mfdk_describe::describe::Domain;
 use mfdk_replica::entry::{Body, Entry, Verdict};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
-use mfdk_rt::params::{Take, Taker, feed};
+use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_runtime::reducer::{self, Reducer};
 use mfdk_runtime::replica::Replica;
@@ -396,6 +396,63 @@ fn a_committed_command_reaches_every_engines_params_at_its_apply_point() {
                     std::thread::sleep(Duration::from_millis(1));
                 };
                 assert_eq!(params, if k < apply { 0 } else { 9 }, "engine {e} tick {k}");
+            }
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Under a timing whose apply guard w + 2g is shorter than the arming
+// window, an engine reduces a tick only once its apply deadline, its
+// start less the guard, has passed: an entry committed before that is in
+// time, so a tick reduced sooner could miss it. No tick's params are on
+// the ring before its deadline, whenever the test looks.
+#[test]
+fn an_engine_reduces_no_tick_before_its_apply_deadline() {
+    let (_set, replicas, leader, _) = set();
+    let runtime = current_thread();
+    let short = mfdk_replica::contact::Timing {
+        w: 100 * MS,
+        g: 100 * MS,
+        ..TIMING
+    };
+    assert!(short.guard() < W_ARM_NS);
+    // Known on every engine long before its apply deadline under the
+    // timing before it, so each takes it.
+    let now = tai_now();
+    let from = now + TIMING.cap + TIMING.guard();
+    let body = Body::Timing {
+        timing: short,
+        apply_ns: from,
+    };
+    write(&runtime, &replicas[leader], &entry(now, body));
+    wait("every engine takes the timing", || {
+        replicas
+            .iter()
+            .all(|r| r.exchange.with(|c, _| c.timing(from)) == short)
+    });
+    let first = Harness.first_index_from(rate(), from);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for k in first..first + 10 {
+            for (e, rx) in takers.iter_mut().enumerate() {
+                while matches!(rx.take(k), Take::Uncovered) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "engine {e}: tick {k} not covered"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Read after the take saw the tick covered, so no sooner
+                // than the reducer read the clock to reduce it.
+                let seen = tai_now();
+                let early = (t(k) - short.guard()).saturating_sub(seen);
+                assert_eq!(early, 0, "engine {e}: tick {k} reduced {early} ns early");
             }
         }
     });
