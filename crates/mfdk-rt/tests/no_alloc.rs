@@ -19,7 +19,7 @@ use std::{env, fs, process};
 
 use mfdk_describe::signal::restore;
 use mfdk_describe::tick::InputState;
-use mfdk_rt::donor::donor;
+use mfdk_rt::donor::{Copier, donor};
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
@@ -135,9 +135,19 @@ fn minor_faults() -> i64 {
 // filling it to its last byte; every page the buffer spans was written
 // when it was made, which the allocator may place off a page boundary.
 // No allocation, no free and no page fault, so the copy costs only its
-// bytes.
+// bytes. The copy's code runs from pages of this binary that are mapped
+// at their first use, by whichever thread runs code near them first; a
+// process that locks its memory maps them at the lock. A copy through a
+// second donor runs that code first, so only the buffer's pages can
+// fault in the copy measured.
 #[test]
 fn the_donors_copy_allocates_nothing_and_takes_no_page_fault() {
+    let copy = |copier: &mut Copier, state: &Vec<u8>| {
+        rt(|| (copier.copy(0, 20, state), copier.copy(1, 40, state)))
+    };
+    let (mut first, mut first_copier) = donor(64);
+    assert!(first.request(40));
+    assert_eq!(copy(&mut first_copier, &vec![1; 8]), ((false, true), 0));
     // The list's length and capacity take 16 bytes of the core.
     let len = (8 << 20) - 16;
     let mut state: Vec<u8> = Vec::with_capacity(len);
@@ -145,7 +155,7 @@ fn the_donors_copy_allocates_nothing_and_takes_no_page_fault() {
     let (mut donor, mut copier) = donor(8 << 20);
     assert!(donor.request(40));
     let before = minor_faults();
-    let ((early, copied), n) = rt(|| (copier.copy(0, 20, &state), copier.copy(1, 40, &state)));
+    let ((early, copied), n) = copy(&mut copier, &state);
     let faults = minor_faults() - before;
     assert_eq!(n, 0);
     assert_eq!(faults, 0, "the copy faulted pages in");
