@@ -57,6 +57,9 @@ pub enum Quirk {
     Ignores,
     /// Writes the address of its input grain.
     Addresses,
+    /// Writes its input grain's address modulo 64, as content whose split
+    /// into aligned blocks follows the address would.
+    LowBits,
     /// Writes how many ticks its own value has seen: signal history.
     Counts,
     /// Counts, under the state class `unbounded`.
@@ -187,6 +190,7 @@ function!(PerThread, Quirk::PerThread);
 function!(ClearsMode, Quirk::ClearsMode);
 function!(Ignores, Quirk::Ignores);
 function!(Addresses, Quirk::Addresses);
+function!(LowBits, Quirk::LowBits);
 function!(Counts, Quirk::Counts);
 function!(CountsUnbounded, Quirk::CountsUnbounded);
 function!(Watches, Quirk::Watches);
@@ -242,6 +246,7 @@ fn process(t: &mut Tick<'_>, p: &St, quirk: Quirk, count: u8) -> Outcome {
         Quirk::PerThread => dst[12] = CALLS.replace(CALLS.get().wrapping_add(1)),
         Quirk::ClearsMode => mfdk_rt::fpenv::clear(),
         Quirk::Addresses => dst[..8].copy_from_slice(&(src.as_ptr() as u64).to_le_bytes()),
+        Quirk::LowBits => dst[12] = (src.as_ptr() as usize % 64) as u8,
         Quirk::Counts | Quirk::CountsUnbounded => dst[12] = count,
         _ => {}
     }
@@ -495,6 +500,17 @@ fn each_perturbation_changes_the_run_and_the_row_stays_equal() {
 #[test]
 fn content_that_depends_on_an_address_fails_the_perturbation_replay() {
     let err = row!(Addresses, SCENARIO).unwrap_err();
+    assert!(
+        matches!(&err, Error::Determinism(m) if m.contains("perturbed")),
+        "{err}"
+    );
+}
+
+// A grain is 16-byte aligned and no more, so content that depends only on
+// the address bits below 64 differs between replicas too.
+#[test]
+fn content_that_depends_on_an_address_below_64_bytes_fails_the_perturbation_replay() {
+    let err = row!(LowBits, SCENARIO).unwrap_err();
     assert!(
         matches!(&err, Error::Determinism(m) if m.contains("perturbed")),
         "{err}"
