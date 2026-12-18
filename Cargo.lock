@@ -993,6 +993,7 @@ dependencies = [
  "mfdk-golden",
  "mfdk-macros",
  "mfdk-rt",
+ "mfdk-runtime",
  "mfdk-time",
  "mxl-sys",
  "serde_json",
@@ -1036,9 +1037,12 @@ dependencies = [
 name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "mfdk",
+ "mfdk-mxl",
  "mfdk-rt",
  "mfdk-time",
+ "mxl-sys",
 ]
 
 [[package]]
@@ -1117,6 +1121,19 @@ dependencies = [
  "mxl-sys",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mfdk-runtime"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "mfdk-describe",
+ "mfdk-mxl",
+ "mfdk-rt",
+ "mfdk-time",
+ "mxl-sys",
+ "serde_json",
 ]
 
 [[package]]

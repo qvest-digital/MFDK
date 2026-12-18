@@ -368,7 +368,8 @@ impl Admission {
                 ),
             ));
         }
-        let compute_ns = (c_us * 1000 * b + b_max - 1) / b_max;
+        let compute_ns = i128::try_from(compute_at(self.compute_us, block, self.block_max))
+            .map_err(|_| overflow())?;
         let blocking = self.discrete && self.depth > 1;
         let (bound, latency) = self.latency_bound(tau_ns).ok_or_else(overflow)?;
         if compute_ns
@@ -458,13 +459,12 @@ impl Admission {
             return Err(format!("a rate above zero, at {at}"));
         }
         let overflow = || format!("the admission arithmetic overflows at {at}");
-        let b_max = i128::from(self.block_max);
         let tau_ns = i128::from(block)
             .checked_mul(1_000_000_000 * den)
             .ok_or_else(overflow)?
             / num;
-        let compute_ns =
-            (i128::from(self.compute_us) * 1000 * i128::from(block) + b_max - 1) / b_max;
+        let compute_ns = i128::try_from(compute_at(self.compute_us, block, self.block_max))
+            .map_err(|_| overflow())?;
         let budget = if self.discrete { 1 } else { 2 };
         let slack = self
             .latency_bound(tau_ns)
@@ -499,6 +499,19 @@ fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
         ));
     }
     Ok(())
+}
+
+/// C(B): the compute per tick at block `block`, in nanoseconds rounded up,
+/// of a domain declaring `compute_us` at its largest block `block_max`.
+///
+/// ```
+/// use mfdk_describe::descriptor::compute_at;
+/// assert_eq!(compute_at(10_000, 1024, 1024), 10_000_000);
+/// assert_eq!(compute_at(10_000, 48, 1024), 468_750);
+/// assert_eq!(compute_at(10_000, 100, 1024), 976_563);
+/// ```
+pub fn compute_at(compute_us: u32, block: u64, block_max: u64) -> u128 {
+    (u128::from(compute_us) * 1000 * u128::from(block)).div_ceil(u128::from(block_max))
 }
 
 /// `sha256:` and the lowercase hex digest of `bytes`.

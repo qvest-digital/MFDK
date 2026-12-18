@@ -16,6 +16,7 @@ mfdk-describe = { path = "../mfdk-describe" }
 mfdk-golden = { path = "../mfdk-golden" }
 mfdk-macros = { path = "../mfdk-macros" }
 mfdk-rt = { path = "../mfdk-rt" }
+mfdk-runtime = { path = "../mfdk-runtime" }
 mfdk-time = { path = "../mfdk-time" }
 mxl-sys = { path = "../mxl-sys" }
 serde_json = "1"

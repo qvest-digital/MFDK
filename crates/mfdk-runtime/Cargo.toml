@@ -1,0 +1,21 @@
+[package]
+name = "mfdk-runtime"
+description = "The process a function runs in: start checks, the supervisor, signals and exit codes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# sigtimedwait for SIGTERM, SIGINT and SIGHUP.
+libc = "0.2.191"
+mfdk-describe = { path = "../mfdk-describe" }
+mfdk-mxl = { path = "../mfdk-mxl" }
+mfdk-rt = { path = "../mfdk-rt" }
+mfdk-time = { path = "../mfdk-time" }
+mxl-sys = { path = "../mxl-sys" }
+serde_json = "1"
+
+[dev-dependencies]
+mfdk-time = { path = "../mfdk-time", features = ["harness"] }

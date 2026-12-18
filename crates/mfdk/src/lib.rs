@@ -7,6 +7,10 @@
 //! signal state, the `self` of `process`, which a class-3 donor hands a
 //! joiner.
 //!
+//! A function's `main` runs it with [`run`] for a hard-rt domain or
+//! [`run_pull`] for a soft-rt pull domain; both run golden mode when the
+//! first argument is `--mfdk-golden`.
+//!
 //! `mfdk::test::Harness`, with the `harness` feature that only tests turn
 //! on, runs a function offline for its tests; [`golden`] is the golden
 //! mode of a function's binary.
@@ -24,16 +28,65 @@ pub use mfdk_describe::describe::{
 pub use mfdk_describe::envelope::{Envelope, EnvelopeError, EnvelopeWriter};
 pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, Reject, apply, derive};
 pub use mfdk_describe::signal::{self, Snapshot};
+use mfdk_describe::tick::Entry;
 pub use mfdk_describe::tick::{
     InputState, Inputs, Ins, Outcome, Outputs, Outs, Read, Samples, SamplesMut, Source, Tick,
 };
 pub use mfdk_macros::{Commands, Parameters, Snapshot, State, function};
 pub use mfdk_rt::host::Signal;
+pub use mfdk_rt::lane::Stop;
+pub use mfdk_runtime::Pull;
 
 pub mod golden;
 mod offline;
 #[cfg(feature = "harness")]
 pub mod test;
+
+/// Runs `F`'s hard-rt domain in this process until a SIGTERM, or golden
+/// mode with `--mfdk-golden` (see [`mfdk_runtime::run`]).
+pub fn run<F>() -> std::process::ExitCode
+where
+    F: Entry + EntryPoints + Default + Send,
+    F::Config: Sync,
+    F::Command: Sync,
+    F::State: Clone + PartialEq + Send,
+    F::Params: Send,
+{
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--mfdk-golden") {
+        return golden::main::<F>(args);
+    }
+    mfdk_runtime::run::<F>(args)
+}
+
+/// Runs `F`'s soft-rt pull domain in this process, `body` being the
+/// function's loop, until a SIGTERM, or golden mode with `--mfdk-golden`
+/// (see [`mfdk_runtime::run_pull`]).
+///
+/// ```no_run
+/// fn main() -> std::process::ExitCode {
+///     mfdk::run_pull::<mfdk_example_timecode::TcGen, _>(|pull, signal| loop {
+///         let mut tick = pull.next_tick()?;
+///         tick.run(|t, p| signal.process(t, p))?;
+///         tick.commit();
+///     })
+/// }
+/// ```
+pub fn run_pull<F, B>(body: B) -> std::process::ExitCode
+where
+    F: Entry + EntryPoints + Default + Send,
+    F::Config: Sync,
+    F::Command: Sync,
+    F::State: Clone + PartialEq + Send,
+    F::Params: Send,
+    B: for<'a, 'd, 'l> FnOnce(&mut Pull<'a, 'd, 'l, F>, &mut Signal<F>) -> Result<(), Stop> + Send,
+{
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--mfdk-golden") {
+        return golden::main::<F>(args);
+    }
+    mfdk_runtime::run_pull::<F, B>(args, body)
+}
 
 #[doc(hidden)]
 pub mod __private {
