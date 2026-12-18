@@ -1,0 +1,529 @@
+//! The command HTTP API of a replica: its routes, the checks a request
+//! passes before it reaches the log, problem details, and the OpenAPI
+//! document built from the descriptor.
+//!
+//! ```text
+//! POST /api/v1/commands/<name>
+//!   -> body at most 64 KiB          413 too_large
+//!   -> JSON, Idempotency-Key        400 malformed
+//!   -> schema of its operation      404 not_found, 422 schema
+//!   -> 64 unanswered on the conn?   429 too_many_in_flight
+//!   -> Backend::submit -> record    202 scheduled, 200 applied or unchanged,
+//!                                   422 refused_at_apply or expired
+//!                    -> problem     its status
+//! ```
+//!
+//! [`Backend`] takes a checked request to the log and answers with its
+//! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener.
+
+pub mod activation;
+pub mod openapi;
+pub mod problem;
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Method, Request as HttpRequest, Response, header};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use mfdk_describe::codec;
+use mfdk_describe::vocab::{Type, from_vocabulary};
+use mfdk_replica::entry::{
+    CommandDigest, CommandId, Late, MAX_ENVELOPE, Principal, Request, Requested, Via,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+pub use problem::Problem;
+
+/// The most commands one connection may have unanswered.
+pub const IN_FLIGHT: usize = 64;
+
+/// The longest `Idempotency-Key`.
+pub const MAX_KEY: usize = 256;
+
+/// `id` as 32 lowercase hex digits.
+pub fn id_string(id: CommandId) -> String {
+    id.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 32 lowercase hex digits as an id.
+pub fn parse_id(s: &str) -> Option<CommandId> {
+    let s = s.as_bytes();
+    if s.len() != 32 || !s.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut id = [0; 16];
+    for (i, pair) in s.chunks(2).enumerate() {
+        id[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(CommandId(id))
+}
+
+/// Where a command is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Admitted, its apply point not yet passed.
+    Scheduled,
+    /// The reducer changed the state.
+    Applied,
+    /// The reducer left the state as it was.
+    Unchanged,
+    /// The reducer refused it.
+    Failed,
+    /// A cancel removed it.
+    Cancelled,
+    /// It would have applied after it expired.
+    Expired,
+    /// A decision voided it, for the record's reason.
+    Voided,
+}
+
+impl Status {
+    /// The status as records and queries write it.
+    pub fn name(self) -> &'static str {
+        openapi::STATUSES[self as usize]
+    }
+}
+
+/// What the API answers about a command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub id: CommandId,
+    pub name: String,
+    pub status: Status,
+    /// What the request asked for.
+    pub requested: Requested,
+    /// The apply point, once stamped, in TAI ns.
+    pub apply_at: Option<u64>,
+    /// How far past the requested instant the apply point lies, in ns.
+    pub late_by: u64,
+    pub restamps: u8,
+    /// Why it failed or was voided.
+    pub reason: Option<String>,
+}
+
+impl Record {
+    /// The record as the API answers it.
+    pub fn json(&self) -> Value {
+        let mut activation = activation::render(self.requested);
+        activation["activation_time"] = json!(self.apply_at.map(activation::format_time));
+        let mut record = json!({
+            "id": id_string(self.id),
+            "name": self.name,
+            "status": self.status.name(),
+            "activation": activation,
+            "late_by": self.late_by,
+            "restamps": self.restamps,
+        });
+        if let Some(reason) = &self.reason {
+            record["reason"] = json!(reason);
+        }
+        record
+    }
+}
+
+/// What the API serves from: the replica that received a request, which
+/// takes a command to the log and reads the state, the records, the
+/// clock and the set.
+pub trait Backend: Send + Sync + 'static {
+    /// Takes `request` to the log and answers with its record: at once
+    /// when it is scheduled, or `respond_async` asks so, and once the
+    /// reducer applied it otherwise.
+    fn submit(
+        &self,
+        request: Request,
+        respond_async: bool,
+    ) -> impl Future<Output = Result<Record, Problem>> + Send;
+
+    /// Cancels command `id`, sent by `principal`, and answers with the
+    /// target's record.
+    fn cancel(
+        &self,
+        id: CommandId,
+        principal: Principal,
+    ) -> impl Future<Output = Result<Record, Problem>> + Send;
+
+    /// The record of command `id`.
+    fn record(&self, id: CommandId) -> Option<Record>;
+
+    /// The records with `status`, of commands setting `key`.
+    fn records(&self, status: Option<&str>, key: Option<&str>) -> Vec<Record>;
+
+    /// The state once the replica applied the log up to `min_cursor`.
+    fn state(&self, min_cursor: Option<u64>)
+    -> impl Future<Output = Result<Value, Problem>> + Send;
+
+    /// The clock, the fence point, the stamping floor and the lead.
+    fn time(&self) -> Value;
+
+    /// The set, its leader and each replica's slack.
+    fn replicas(&self) -> Value;
+}
+
+/// A command as the API checks a request for it.
+struct Declared {
+    args: Type,
+    digest: CommandDigest,
+    schema: jsonschema::Validator,
+}
+
+/// The documents the API serves and the checks of each command, built
+/// once from the descriptor.
+pub struct Api {
+    openapi: Value,
+    describe: Value,
+    commands: BTreeMap<String, Declared>,
+}
+
+fn digest(s: &str) -> Option<CommandDigest> {
+    let hex = s.strip_prefix("sha256:")?;
+    let id = parse_id(hex.get(..32)?)?;
+    let rest = parse_id(hex.get(32..)?)?;
+    let mut d = [0; 32];
+    d[..16].copy_from_slice(&id.0);
+    d[16..].copy_from_slice(&rest.0);
+    Some(d)
+}
+
+impl Api {
+    /// The API of the component named `component` of `descriptor`, whose
+    /// digest is `digest`.
+    pub fn new(descriptor: &Value, component: &str, digest: &str) -> Result<Api, String> {
+        let c = descriptor["components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["name"] == component)
+            .ok_or_else(|| format!("no component {component}"))?;
+        let (openapi, schemas) = openapi::document(descriptor, c)?;
+        let types = descriptor["types"].as_object().cloned().unwrap_or_default();
+        let mut commands = BTreeMap::new();
+        for (name, entry) in c["commands"].as_object().into_iter().flatten() {
+            let args = from_vocabulary(&json!({"struct": entry["args"]}), &types)?;
+            let digest = entry["digest"]
+                .as_str()
+                .and_then(self::digest)
+                .ok_or_else(|| format!("command {name} has no digest"))?;
+            let schema = jsonschema::draft202012::new(&schemas[name])
+                .map_err(|e| format!("command {name}: {e}"))?;
+            commands.insert(
+                name.clone(),
+                Declared {
+                    args,
+                    digest,
+                    schema,
+                },
+            );
+        }
+        let describe = openapi::describe(c, digest, &schemas);
+        Ok(Api {
+            openapi,
+            describe,
+            commands,
+        })
+    }
+
+    /// The OpenAPI document.
+    pub fn openapi(&self) -> &Value {
+        &self.openapi
+    }
+
+    /// The request for the command `name` with JSON `body`, under the
+    /// idempotency key `key`.
+    pub fn request(
+        &self,
+        name: &str,
+        body: &[u8],
+        key: Option<String>,
+    ) -> Result<Request, Problem> {
+        let command = self
+            .commands
+            .get(name)
+            .ok_or_else(|| Problem::new("not_found").detail(format!("no command {name}")))?;
+        let body: Value = serde_json::from_slice(body)
+            .map_err(|e| Problem::new("malformed").detail(e.to_string()))?;
+        let errors: Vec<Value> = command
+            .schema
+            .iter_errors(&body)
+            .take(8)
+            .map(|e| json!({"pointer": e.instance_path().to_string(), "message": e.to_string()}))
+            .collect();
+        if !errors.is_empty() {
+            return Err(Problem::new("schema").with("errors", json!(errors)));
+        }
+        let schema = |detail: String| Problem::new("schema").detail(detail);
+        let args =
+            codec::encode(&command.args, &body["args"]).map_err(|e| schema(e.to_string()))?;
+        let requested = activation::requested(body.get("activation")).map_err(schema)?;
+        let expires = match body["expires"].as_str() {
+            Some(t) => Some(
+                activation::parse_time(t).ok_or_else(|| schema("expires is no instant".into()))?,
+            ),
+            None => None,
+        };
+        Ok(Request {
+            key,
+            principal: Principal {
+                via: Via::Http,
+                ..Principal::default()
+            },
+            name: name.to_owned(),
+            digest: command.digest,
+            args,
+            requested,
+            late: match body["late"].as_str() {
+                Some("reject") => Late::Reject,
+                _ => Late::Earliest,
+            },
+            expires,
+            preempt: body["preempt"].as_bool().unwrap_or(false),
+        })
+    }
+
+    async fn handle<B: Backend>(
+        &self,
+        backend: &B,
+        in_flight: &AtomicUsize,
+        req: HttpRequest<Incoming>,
+    ) -> Response<Full<Bytes>> {
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().unwrap_or_default().to_owned();
+        let Some(rest) = path.strip_prefix("/api/v1/") else {
+            return problem(&Problem::new("not_found"));
+        };
+        let method = req.method().clone();
+        let get = |allowed: bool, value: Value| match allowed {
+            true => json_response(200, &value),
+            false => not_allowed("GET"),
+        };
+        let is_get = method == Method::GET;
+        match rest {
+            "openapi.json" => get(is_get, self.openapi.clone()),
+            "describe" => get(is_get, self.describe.clone()),
+            "time" => get(is_get, backend.time()),
+            "replicas" => get(is_get, backend.replicas()),
+            "state" if is_get => {
+                let min_cursor = match param(&query, "min_cursor").map(|c| c.parse::<u64>()) {
+                    Some(Ok(c)) => Some(c),
+                    Some(Err(_)) => {
+                        return problem(&Problem::new("malformed").detail("min_cursor"));
+                    }
+                    None => None,
+                };
+                match backend.state(min_cursor).await {
+                    Ok(state) => json_response(200, &state),
+                    Err(p) => problem(&p),
+                }
+            }
+            "state" => not_allowed("GET"),
+            "commands" if is_get => {
+                let status = param(&query, "status");
+                let key = param(&query, "key");
+                let records: Vec<Value> = backend
+                    .records(status.as_deref(), key.as_deref())
+                    .iter()
+                    .map(Record::json)
+                    .collect();
+                json_response(200, &json!(records))
+            }
+            "commands" => not_allowed("GET"),
+            _ => match rest.strip_prefix("commands/") {
+                Some(target) => self.command(backend, in_flight, req, target).await,
+                None => problem(&Problem::new("not_found")),
+            },
+        }
+    }
+
+    /// `GET /commands/{id}`, `POST /commands/{id}:cancel` or `POST
+    /// /commands/{name}`.
+    async fn command<B: Backend>(
+        &self,
+        backend: &B,
+        in_flight: &AtomicUsize,
+        req: HttpRequest<Incoming>,
+        target: &str,
+    ) -> Response<Full<Bytes>> {
+        let method = req.method().clone();
+        if let Some(id) = target.strip_suffix(":cancel") {
+            if method != Method::POST {
+                return not_allowed("POST");
+            }
+            let Some(id) = parse_id(id) else {
+                return problem(&Problem::new("malformed").detail("no command id"));
+            };
+            let Some(_slot) = Slot::take(in_flight) else {
+                return problem(&Problem::new("too_many_in_flight"));
+            };
+            let principal = Principal {
+                via: Via::Http,
+                ..Principal::default()
+            };
+            return match backend.cancel(id, principal).await {
+                Ok(record) => json_response(200, &record.json()),
+                Err(p) => problem(&p),
+            };
+        }
+        if method == Method::GET {
+            return match parse_id(target).and_then(|id| backend.record(id)) {
+                Some(record) => json_response(200, &record.json()),
+                None => problem(&Problem::new("not_found")),
+            };
+        }
+        if method != Method::POST {
+            return not_allowed("GET, POST");
+        }
+        let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
+            None => None,
+            Some(Ok(k)) if !k.is_empty() && k.len() <= MAX_KEY => Some(k.to_owned()),
+            Some(_) => {
+                return problem(&Problem::new("malformed").detail("Idempotency-Key"));
+            }
+        };
+        let respond_async = req
+            .headers()
+            .get_all("prefer")
+            .iter()
+            .any(|p| p.to_str().is_ok_and(|p| p.contains("respond-async")));
+        let Some(_slot) = Slot::take(in_flight) else {
+            return problem(&Problem::new("too_many_in_flight"));
+        };
+        let body = match Limited::new(req.into_body(), MAX_ENVELOPE).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                return problem(&Problem::new("too_large"));
+            }
+            Err(e) => return problem(&Problem::new("malformed").detail(e.to_string())),
+        };
+        let request = match self.request(target, &body, key) {
+            Ok(request) => request,
+            Err(p) => return problem(&p),
+        };
+        let record = match backend.submit(request, respond_async).await {
+            Ok(record) => record,
+            Err(p) => return problem(&p),
+        };
+        let refused = |code| {
+            let mut p = Problem::new(code).with("record", record.json());
+            if let Some(reason) = &record.reason {
+                p = p.detail(reason.clone());
+            }
+            problem(&p)
+        };
+        let status = match record.status {
+            Status::Scheduled => 202,
+            Status::Failed => return refused("refused_at_apply"),
+            Status::Expired => return refused("expired"),
+            _ => 200,
+        };
+        let mut response = json_response(status, &record.json());
+        let location = format!("/api/v1/commands/{}", id_string(record.id));
+        if let Ok(location) = header::HeaderValue::from_str(&location) {
+            response.headers_mut().insert(header::LOCATION, location);
+        }
+        response
+    }
+}
+
+/// One unanswered command on a connection, released when dropped.
+struct Slot<'a>(&'a AtomicUsize);
+
+impl<'a> Slot<'a> {
+    fn take(in_flight: &'a AtomicUsize) -> Option<Slot<'a>> {
+        let taken = in_flight.fetch_add(1, Ordering::AcqRel);
+        let slot = Slot(in_flight);
+        (taken < IN_FLIGHT).then_some(slot)
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The value of the query parameter `name`, percent-decoded.
+fn param(query: &str, name: &str) -> Option<String> {
+    let raw = query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == name)?
+        .1;
+    let mut out = Vec::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'%' => {
+                let hex = [bytes.next()?, bytes.next()?];
+                out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn json_response(status: u16, body: &Value) -> Response<Full<Bytes>> {
+    respond(status, "application/json", body)
+}
+
+fn problem(p: &Problem) -> Response<Full<Bytes>> {
+    let mut response = respond(p.status(), "application/problem+json", &p.body());
+    if p.retryable() {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    }
+    response
+}
+
+fn not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
+    let mut response = problem(&Problem::new("method_not_allowed"));
+    response
+        .headers_mut()
+        .insert(header::ALLOW, header::HeaderValue::from_static(allow));
+    response
+}
+
+fn respond(status: u16, content_type: &'static str, body: &Value) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or_default();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    response
+}
+
+/// Answers the API on every connection `listener` accepts, HTTP/1.1 or
+/// HTTP/2, until accepting fails.
+pub async fn serve<B: Backend>(
+    listener: TcpListener,
+    api: Arc<Api>,
+    backend: Arc<B>,
+) -> std::io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let (api, backend) = (api.clone(), backend.clone());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req| {
+                let (api, backend, in_flight) = (api.clone(), backend.clone(), in_flight.clone());
+                async move { Ok::<_, Infallible>(api.handle(&*backend, &in_flight, req).await) }
+            });
+            let builder = auto::Builder::new(TokioExecutor::new());
+            let _ = builder
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;
