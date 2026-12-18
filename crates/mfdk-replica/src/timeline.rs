@@ -3,12 +3,14 @@
 //! [`Commands`] is the replicated [`State`] of a function's command log.
 //! At each commit it runs the admission layer and files every admitted
 //! command under (apply point, log index, position in entry). The
-//! replica takes commands out through [`Commands::advance`] as its apply
+//! replica takes commands out through [`Commands::take`] as its apply
 //! deadline passes their apply points, so a command scheduled far ahead
-//! holds back none stamped earlier, and records the function's state at
-//! that tick boundary in the same step. A snapshot therefore holds the
-//! function's state and the commands still to apply to it, both at one
-//! boundary.
+//! holds back none stamped earlier, applies them without holding the
+//! timeline, and records the function's state at that tick boundary
+//! through [`Commands::record`]. A snapshot taken between the two holds
+//! the commands taken as still pending, with the state before them, so it
+//! always holds the function's state and the commands still to apply to
+//! it, both at one boundary.
 //!
 //! ```text
 //! snapshot: SNAPSHOT_FORMAT | config hash | admission | pending |
@@ -67,8 +69,8 @@ pub const SNAPSHOT_FORMAT: u16 = 2;
 pub type Slot = (u64, u64, u32);
 
 /// The command log's state. A snapshot holds the admission state, the
-/// commands not yet taken out by [`Commands::advance`], and the function's
-/// state as that call left it.
+/// commands no [`Commands::record`] has taken out yet, and the function's
+/// state as the last one left it.
 pub struct Commands {
     /// The command digests of this build.
     known: BTreeMap<String, CommandDigest>,
@@ -76,7 +78,7 @@ pub struct Commands {
     config_hash: [u8; 32],
     admission: Admission,
     pending: BTreeMap<Slot, Envelope>,
-    /// The tick boundary the last [`Commands::advance`] reached, and the
+    /// The tick boundary the last [`Commands::record`] reached, and the
     /// function's state there, as the function encodes it.
     through: u64,
     product: Vec<u8>,
@@ -87,17 +89,26 @@ pub struct Commands {
     restamps: BTreeMap<(u64, u32), u8>,
     /// The fault Voids still to take effect, by the log index they apply
     /// under, at their apply point A_v, with how often they were
-    /// restamped. One takes effect once [`Commands::advance`] reaches A_v,
-    /// unless this replica holds it unresolved; the leader then restamps it
-    /// or lets it stand.
+    /// restamped. One takes effect at the [`Commands::record`] of a take
+    /// that reaches A_v, unless this replica holds it unresolved; the
+    /// leader then restamps it or lets it stand.
     voids: BTreeMap<u64, (u64, u8)>,
     /// A decision contradicted what this state already holds.
     diverged: bool,
     observed: Observed,
-    /// What admission did with each command since the last
-    /// [`Commands::take_outcomes`], by log index. Not part of a snapshot,
-    /// nor is anything below.
+    /// What became of each command since the last
+    /// [`Commands::take_outcomes`], by log index: admission's answer, and
+    /// a refusal by a decision or at the apply point. Not part of a
+    /// snapshot, nor is anything below.
     outcomes: Vec<(u64, CommandId, Admitted)>,
+    /// What [`Commands::take`] handed out and [`Commands::record`] has not
+    /// recorded yet.
+    flight: Option<Flight>,
+    /// How often the function's state was replaced other than by
+    /// [`Commands::record`]: by a snapshot install, or by the restore after
+    /// a fault Void. The reducer reloads its live state from
+    /// [`Commands::product`] when it changed.
+    resets: u64,
     /// The state from before each tick that applied commands, oldest
     /// first, until the tick is processed or a fault on it is decided.
     kept: Vec<Kept>,
@@ -116,6 +127,18 @@ pub struct Commands {
     processed: u64,
     /// The Voids for a fault of commands this replica had applied.
     reversals: u64,
+}
+
+/// The commands a take handed out, until they are recorded.
+struct Flight {
+    /// The tick boundary they were taken through.
+    through: u64,
+    due: Vec<(Slot, Envelope)>,
+    /// Those whose apply point lies past their `expires`: they leave
+    /// without applying.
+    expired: Vec<(Slot, Envelope)>,
+    /// The fault Voids whose apply point the take reached, by log index.
+    voids: Vec<u64>,
 }
 
 /// The state from before the commands of the tick at `through`.
@@ -165,18 +188,27 @@ impl Halt {
     }
 }
 
-/// What `reduce` made of the commands [`Commands::advance`] hands it: the
-/// function's state after them, as the function encodes it, and the
-/// position of the command it faulted on, if one did. A fault stops it
-/// there: the state holds the commands before it.
+/// What `reduce` made of the commands [`Commands::take`] handed out: the
+/// function's state after them, as the function encodes it, or `None`
+/// when none changed it; the position of the command it faulted on, if
+/// one did, where a fault stops it, so the state holds the commands before
+/// it; and the commands before that which every replica refuses alike,
+/// by position, with the code: refused by `reduce`, a result the state's
+/// bounds refuse, or arguments that do not decode as the command's
+/// declared type.
+#[derive(Default)]
 pub struct Reduced {
-    pub state: Vec<u8>,
+    pub state: Option<Vec<u8>>,
     pub fault: Option<usize>,
+    pub failed: Vec<(usize, &'static str)>,
 }
 
 impl From<Vec<u8>> for Reduced {
     fn from(state: Vec<u8>) -> Reduced {
-        Reduced { state, fault: None }
+        Reduced {
+            state: Some(state),
+            ..Reduced::default()
+        }
     }
 }
 
@@ -400,6 +432,8 @@ impl Commands {
             hold: None,
             processed: 0,
             reversals: 0,
+            flight: None,
+            resets: 0,
         }
     }
 
@@ -413,56 +447,97 @@ impl Commands {
     }
 
     /// Takes out the admitted commands whose apply point is at or before
-    /// `through`, in apply order, and hands them to `reduce`, which applies
-    /// them to the function's state and returns it encoded. Both happen in
-    /// one call, so a snapshot never holds a state without the commands
-    /// that led to it, or the commands twice. A command of an entry
-    /// `unresolved` names by log index stays until the leader decides it:
-    /// a tick from its apply point is computed without it. So does one
-    /// `reduce` faulted on, and a fault in `reduce` stops the call there:
-    /// the commands from it on stay, and processing halts at `through`.
-    /// While a fault on a tick ahead of the state awaits its verdict, the
-    /// call goes no further than that tick, so its state before it is kept.
-    /// A fault Void whose apply point the call reaches takes effect, unless
-    /// `unresolved` names it.
-    pub fn advance<R: Into<Reduced>>(
+    /// `through`, in apply order, for the reducer to apply off the lock;
+    /// [`Commands::record`] records the state they lead to. Until then a
+    /// snapshot holds them pending at the boundary before, with the state
+    /// there, so it never holds a state without the commands that led to
+    /// it, or the commands twice; and a decision or a fault verdict on one
+    /// finds it taken. A command of an entry `unresolved` names by log
+    /// index stays until the leader decides it: a tick from its apply point
+    /// is computed without it. So does one `reduce` faulted on. A command
+    /// whose apply point lies past its `expires` leaves without applying,
+    /// `expired`. While a fault on a tick ahead of the state awaits its
+    /// verdict, the take goes no further than that tick, so its state
+    /// before it is kept. A fault Void whose apply point the take reaches
+    /// takes effect at the record, unless `unresolved` names it.
+    pub fn take(
         &mut self,
         through: u64,
         unresolved: impl Fn(u64) -> bool,
-        reduce: impl FnOnce(&[(Slot, Envelope)]) -> R,
     ) -> Vec<(Slot, Envelope)> {
-        let mut took = Vec::new();
-        self.voids.retain(|index, (a_v, _)| {
-            let waits = *a_v > through || unresolved(*index);
-            if !waits {
-                took.push(*index);
-            }
-            waits
-        });
-        for index in took {
-            self.took(index);
-        }
+        self.cancel();
+        let voids = self
+            .voids
+            .iter()
+            .filter(|(index, (a_v, _))| *a_v <= through && !unresolved(**index));
+        let voids = voids.map(|(index, _)| *index).collect();
         let through = match &self.fault {
             Some(f) if f.stage != Stage::Reduce && self.through < f.at => through.min(f.at),
             _ => through,
         };
-        let mut later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
-        let mut due = Vec::new();
-        for (slot, envelope) in std::mem::take(&mut self.pending) {
+        let later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
+        let (mut due, mut expired) = (Vec::new(), Vec::new());
+        for (slot, envelope) in std::mem::replace(&mut self.pending, later) {
             if unresolved(slot.1) || self.held.contains(&slot) {
-                later.insert(slot, envelope);
+                self.pending.insert(slot, envelope);
+            } else if envelope.expires.is_some_and(|x| slot.0 > x) {
+                expired.push((slot, envelope));
             } else {
                 due.push((slot, envelope));
             }
         }
-        let Reduced { state, fault } = reduce(&due).into();
+        self.flight = Some(Flight {
+            through,
+            due: due.clone(),
+            expired,
+            voids,
+        });
+        due
+    }
+
+    /// Records what the reducer made of the commands the last
+    /// [`Commands::take`] handed out, as the state at the tick boundary
+    /// taken through, and a fault in `reduce` stops it there: the commands
+    /// from the faulted one on stay, and processing halts at that boundary.
+    /// Returns the commands applied, in order; `None`, recording nothing,
+    /// when a snapshot install or the restore after a fault Void replaced
+    /// the state since the take ([`Commands::resets`]).
+    pub fn record(&mut self, reduced: Reduced) -> Option<Vec<(Slot, Envelope)>> {
+        let Flight {
+            through,
+            mut due,
+            expired,
+            voids,
+        } = self.flight.take()?;
+        for index in voids {
+            if self.voids.remove(&index).is_some() {
+                self.took(index);
+            }
+        }
+        for (slot, envelope) in expired {
+            let outcome = (slot.1, envelope.id, Admitted::Refused("expired"));
+            self.outcomes.push(outcome);
+        }
+        let Reduced {
+            state,
+            fault,
+            failed,
+        } = reduced;
+        for (i, code) in failed {
+            let (slot, envelope) = &due[i];
+            self.outcomes
+                .push((slot.1, envelope.id, Admitted::Refused(code)));
+        }
         let faulted = fault.map(|k| {
             let slot = due[k].0;
-            later.extend(due.drain(k..));
+            self.pending.extend(due.drain(k..));
             slot
         });
-        self.pending = later;
-        let before = std::mem::replace(&mut self.product, state);
+        let before = match state {
+            Some(state) => std::mem::replace(&mut self.product, state),
+            None if due.is_empty() => Vec::new(),
+            None => self.product.clone(),
+        };
         if let Some((_, envelope)) = due.last() {
             let last = self.last.replace(envelope.id);
             // A Void of the fault awaiting its verdict restores the state
@@ -495,7 +570,45 @@ impl Commands {
         }
         self.through = self.through.max(through);
         self.observed.prune(self.through);
-        due
+        Some(due)
+    }
+
+    /// Takes out and records in one call, with `reduce` applying the
+    /// commands taken: [`Commands::take`], then [`Commands::record`].
+    pub fn advance<R: Into<Reduced>>(
+        &mut self,
+        through: u64,
+        unresolved: impl Fn(u64) -> bool,
+        reduce: impl FnOnce(&[(Slot, Envelope)]) -> R,
+    ) -> Vec<(Slot, Envelope)> {
+        let due = self.take(through, unresolved);
+        let reduced = reduce(&due).into();
+        self.record(reduced).unwrap_or_default()
+    }
+
+    /// Puts the commands of a take not recorded back pending; false when
+    /// there was none.
+    fn cancel(&mut self) -> bool {
+        let Some(f) = self.flight.take() else {
+            return false;
+        };
+        self.pending.extend(f.due.into_iter().chain(f.expired));
+        true
+    }
+
+    /// The tick boundary the state is reduced through once the take not
+    /// yet recorded is: a decision or fault verdict finds what it took
+    /// taken.
+    fn reached(&self) -> u64 {
+        let flight = self.flight.as_ref().map(|f| f.through);
+        self.through.max(flight.unwrap_or(0))
+    }
+
+    /// How often the function's state was replaced other than by
+    /// [`Commands::record`]. A reducer that loaded its live state at
+    /// another count reloads it from [`Commands::product`].
+    pub fn resets(&self) -> u64 {
+        self.resets
     }
 
     /// The id of the last command the function's state applied: a fault
@@ -717,7 +830,7 @@ impl Commands {
             let verdict = verdicts.get(slot.2 as usize).unwrap_or(&Verdict::Stands);
             let to = match *verdict {
                 Verdict::Stands => {
-                    self.diverged |= slot.0 <= self.through;
+                    self.diverged |= slot.0 <= self.reached();
                     continue;
                 }
                 Verdict::Restamp { apply_ns, count } => {
@@ -765,7 +878,7 @@ impl Commands {
     /// diverges none of them.
     ///
     /// The Void at log index `index` takes effect at its apply point A_v
-    /// ([`Commands::advance`]).
+    /// ([`Commands::record`]).
     fn fault_verdict(&mut self, index: u64, slot: Slot, void: Option<(Stage, u64)>) {
         if let Some((_, a_v)) = void {
             self.admission.decided(&slot, None);
@@ -795,8 +908,8 @@ impl Commands {
                 self.pending.remove(&slot);
                 self.void(slot, id, stage);
             }
-            (Some(_), None) => self.diverged |= slot.0 <= self.through,
-            (None, _) if spanned || slot.0 > self.through => {}
+            (Some(_), None) => self.diverged |= slot.0 <= self.reached(),
+            (None, _) if spanned || slot.0 > self.reached() => {}
             (None, Some(_)) => {
                 self.diverged = true;
                 self.reversals += u64::from(self.processed >= slot.0);
@@ -824,7 +937,9 @@ impl Commands {
         };
         let stage = f.stage;
         // The first kept tick at or after a fault that falls on commands
-        // holds the state from before it ([`Commands::advance`]).
+        // holds the state from before it ([`Commands::record`]).
+        // A take not recorded yet applies to the state replaced here, so
+        // its commands are pending again too.
         if stage != Stage::Reduce
             && let Some(i) = self.kept.iter().position(|k| k.through >= f.at)
             && let Some((through, product, last)) = self.kept[i].before.take()
@@ -832,7 +947,9 @@ impl Commands {
             for k in self.kept.drain(i..) {
                 self.pending.extend(k.taken);
             }
+            self.cancel();
             (self.through, self.product, self.last) = (through, product, last);
+            self.resets += 1;
         }
         let reversed = stage != Stage::Reduce && self.processed >= f.at;
         for slot in f.voided {
@@ -942,12 +1059,24 @@ impl State for Commands {
         Ok(())
     }
 
+    /// Commands taken and not recorded yet are written pending, with the
+    /// state from before them.
     fn encode(&self) -> Vec<u8> {
+        let taken;
+        let pending = match &self.flight {
+            Some(f) => {
+                let mut all = self.pending.clone();
+                all.extend(f.due.iter().chain(&f.expired).cloned());
+                taken = all;
+                &taken
+            }
+            None => &self.pending,
+        };
         let state = (
             SNAPSHOT_FORMAT,
             &self.config_hash,
             &self.admission,
-            &self.pending,
+            pending,
             self.through,
             &self.product,
             self.last,
@@ -989,6 +1118,8 @@ impl State for Commands {
         self.held.clear();
         self.halt = None;
         self.hold = None;
+        self.flight = None;
+        self.resets += 1;
         Ok(())
     }
 }
@@ -1078,6 +1209,75 @@ pub(crate) mod tests {
         );
         assert!(c.advance(3599 * S, |_| false, |_| vec![]).is_empty());
         assert_eq!(c.advance(3600 * S, |_| false, |_| vec![]).len(), 1);
+    }
+
+    // A snapshot taken while the reducer applies what it took holds those
+    // commands pending at the boundary before, with the state there; the
+    // record then moves both on.
+    #[test]
+    fn a_snapshot_between_take_and_record_holds_the_taken_commands_pending() {
+        let mut c = enabled();
+        c.apply(
+            at(2),
+            Some(&body(Body::Commands(vec![command(1, None, 2 * S)]))),
+        )
+        .unwrap();
+        assert_eq!(c.take(2 * S, |_| false).len(), 1);
+        let mut restored = known();
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(restored.pending_of(2).count(), 1);
+        assert_eq!(restored.product(), (0, &[][..]));
+        assert!(c.record(vec![7].into()).is_some());
+        assert_eq!(c.product(), (2 * S, &[7][..]));
+        assert_eq!(c.pending_of(2).count(), 0);
+    }
+
+    // An install while the reducer applies what it took replaces the
+    // timeline: the record records nothing, and the reducer reloads.
+    #[test]
+    fn an_install_between_take_and_record_drops_the_take() {
+        let mut c = enabled();
+        c.apply(
+            at(2),
+            Some(&body(Body::Commands(vec![command(1, None, 2 * S)]))),
+        )
+        .unwrap();
+        let donor = c.encode();
+        let resets = c.resets();
+        c.take(2 * S, |_| false);
+        c.decode(&donor).unwrap();
+        assert!(c.record(vec![7].into()).is_none());
+        assert_eq!(c.resets(), resets + 1);
+        assert_eq!(c.product(), (0, &[][..]));
+        assert_eq!(c.take(2 * S, |_| false).len(), 1);
+    }
+
+    // A command whose apply point lies past its expiry never reaches
+    // reduce, and every replica records it expired; one the reducer
+    // refuses records the code it refused it with.
+    #[test]
+    fn an_expired_or_refused_command_records_its_outcome() {
+        let mut c = enabled();
+        let (mut late, stamp) = command(1, None, 3 * S);
+        late.expires = Some(2 * S);
+        let entry = body(Body::Commands(vec![(late, stamp), command(2, None, 3 * S)]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        c.take_outcomes();
+        let refused = |due: &[(Slot, Envelope)]| {
+            assert_eq!(ids(due), [2]);
+            Reduced {
+                failed: vec![(0, "args_invalid")],
+                ..Reduced::default()
+            }
+        };
+        c.advance(3 * S, |_| false, refused);
+        assert_eq!(
+            c.take_outcomes(),
+            [
+                (2, CommandId([1; 16]), Admitted::Refused("expired")),
+                (2, CommandId([2; 16]), Admitted::Refused("args_invalid"))
+            ]
+        );
     }
 
     #[test]
@@ -1258,8 +1458,9 @@ pub(crate) mod tests {
         ]));
         c.apply(at(2), Some(&three)).unwrap();
         let reduced = |due: &[(Slot, Envelope)]| Reduced {
-            state: ids(&due[..1]),
+            state: Some(ids(&due[..1])),
             fault: Some(1),
+            failed: Vec::new(),
         };
         assert_eq!(ids(&c.advance(S, |_| false, reduced)), [1]);
         assert_eq!(c.last(), Some(CommandId([1; 16])));
@@ -1314,8 +1515,11 @@ pub(crate) mod tests {
         c.processed(3 * S);
         fault_verdict(&mut c, 3, (2 * S, 2, 0), Some((Stage::Process, 4 * S)));
         assert_eq!(c.product(), (3 * S, &b"three"[..]), "one of two voided");
+        // The reducer reloads its live state once the restore replaced it.
+        let resets = c.resets();
         fault_verdict(&mut c, 4, (2 * S, 2, 1), Some((Stage::Process, 4 * S)));
         assert_eq!(c.product(), (S, &b"before"[..]));
+        assert_eq!(c.resets(), resets + 1);
         assert_eq!(c.last(), None);
         assert_eq!(c.reversals(), 2);
         let due = c.advance(4 * S, |_| false, |_| vec![]);
@@ -1505,8 +1709,9 @@ pub(crate) mod tests {
     /// command due.
     fn faults_on_first(_: &[(Slot, Envelope)]) -> Reduced {
         Reduced {
-            state: vec![1],
+            state: Some(vec![1]),
             fault: Some(0),
+            failed: Vec::new(),
         }
     }
 

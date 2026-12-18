@@ -30,6 +30,7 @@
 pub mod arrivals;
 pub mod catch;
 pub mod exit;
+pub mod reducer;
 pub mod replica;
 pub mod start;
 pub mod verifier;
@@ -69,6 +70,7 @@ use serde_json::Value;
 
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
+use crate::reducer::Reducer;
 use crate::start::Booked;
 use crate::verifier::{Hashed, Verifier};
 
@@ -98,6 +100,8 @@ pub type Pull<'a, 'd, 'l, F> =
 pub fn run<F>(args: impl IntoIterator<Item = String>) -> std::process::ExitCode
 where
     F: Entry + EntryPoints + Default + Send,
+    F::Config: Sync,
+    F::State: Clone + PartialEq + Send,
     F::Params: Send,
 {
     main::<F>(args, "hard-rt", |lane, clock, stop, signal, _, catch| {
@@ -124,6 +128,8 @@ where
 pub fn run_pull<F, B>(args: impl IntoIterator<Item = String>, body: B) -> std::process::ExitCode
 where
     F: Entry + EntryPoints + Default + Send,
+    F::Config: Sync,
+    F::State: Clone + PartialEq + Send,
     F::Params: Send,
     B: for<'a, 'd, 'l> FnOnce(&mut Pull<'a, 'd, 'l, F>, &mut Signal<F>) -> Result<(), Stop> + Send,
 {
@@ -173,6 +179,8 @@ fn main<'s, F>(
 ) -> std::process::ExitCode
 where
     F: Entry + EntryPoints + Default + Send,
+    F::Config: Sync,
+    F::State: Clone + PartialEq + Send,
     F::Params: Send,
 {
     let args: Vec<String> = args.into_iter().collect();
@@ -323,7 +331,8 @@ struct Threads {
     clock: Thread,
     /// A thread asked for SCHED_FIFO and runs without it.
     fifo_lost: AtomicBool,
-    /// The first refusal under `rt.strict`.
+    /// The first refusal a thread stops the process with: a degraded step
+    /// under `rt.strict`, or a state the reducer cannot load.
     refused: OnceLock<Exit>,
 }
 
@@ -598,6 +607,8 @@ fn supervise<F>(
 ) -> Result<Exit, Exit>
 where
     F: Entry + EntryPoints + Default + Send,
+    F::Config: Sync,
+    F::State: Clone + PartialEq + Send,
     F::Params: Send,
 {
     let booking = start::check::<F>(|n| env::var(n).ok(), |p| fs::read(p))?;
@@ -744,25 +755,46 @@ where
     let first = schedule
         .first_tick(now, LEAD_NS)
         .ok_or_else(|| Exit::error("no tick on the timeline"))?;
-    let params = derive::<F>(&F::State::default(), &booking.config).map_err(|e| match e {
-        Fault::Panicked => Exit::error("derive panicked on the default state"),
-        Fault::Build(e) => Exit::error(format!("derive: {e}")),
-    })?;
-    let (mut feeder, taker) = feed();
-    let start = schedule.times(first).map_or(now, |t| t.start);
-    if feeder
-        .push(
-            Slot {
+    let (feeder, taker) = feed();
+    // A replica's reducer pushes the params of each tick from the live
+    // state; a singleton, which has no log in this version, runs every
+    // tick with the params of the default state.
+    let reducer = match &replica {
+        Some((r, _)) => {
+            let max_bytes = component["state"]["maxBytes"]
+                .as_u64()
+                .and_then(|b| usize::try_from(b).ok())
+                .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
+            let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
+            let at = (max_bytes, domain, rate);
+            let commands = r.commands.get();
+            Some(Reducer::<F>::new(
+                &commands,
+                &booking.config,
+                at,
+                &math,
+                feeder,
+            )?)
+        }
+        None => {
+            let mut feeder = feeder;
+            let params =
+                derive::<F>(&F::State::default(), &booking.config).map_err(|e| match e {
+                    Fault::Panicked => Exit::error("derive panicked on the default state"),
+                    Fault::Build(e) => Exit::error(format!("derive: {e}")),
+                })?;
+            let start = schedule.times(first).map_or(now, |t| t.start);
+            let slot = Slot {
                 from: first,
-                params: Box::new(params),
-            },
-            start,
-            now,
-        )
-        .is_err()
-    {
-        return Err(Exit::error("the first params were not armed"));
-    }
+                params: Some(Box::new(params)),
+            };
+            if feeder.push(slot, start, now).is_err() {
+                return Err(Exit::error("the first params were not armed"));
+            }
+            feeder.cover(u64::MAX);
+            None
+        }
+    };
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
     // What the verifier reads back of each member flow, the lane's order.
@@ -800,7 +832,6 @@ where
         }
         None => (None, None, None),
     };
-    feeder.cover(u64::MAX);
     let (mut lane, mut reports, opener_end) = lane(
         &domain,
         schedule,
@@ -868,6 +899,26 @@ where
                     if let Ok(tick) = ticks.recv_timeout(POLL) {
                         verifier.committed(tick, |u| r.exchange.with(|c, _| c.record_unit(u)));
                     }
+                }
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
+        if let (Some((r, _)), Some(reducer)) = (&replica, reducer) {
+            let (stop, threads, ticks) = (&stop, &threads, schedule);
+            let spawned = control.spawn(s, "reducer", move || {
+                let t = Thread {
+                    denormal: true,
+                    cpu: None,
+                    priority: None,
+                };
+                if threads.set_up(&t).is_some() {
+                    stop.store(true, Ordering::Release);
+                    return;
+                }
+                if let Err(refused) = reducer::run(reducer, r, &ticks, first, stop) {
+                    let _ = threads.refused.set(refused);
                 }
             });
             if let Err(e) = spawned {
@@ -977,7 +1028,7 @@ where
             if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
-                return stopped;
+                return threads.refused.get().cloned().unwrap_or(stopped);
             }
             if let (Some((d, signalled)), Some((r, _))) = (draining.as_mut(), &replica) {
                 let step = r.drain(d);

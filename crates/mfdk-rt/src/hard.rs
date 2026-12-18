@@ -16,6 +16,7 @@ use mfdk_time::IndexMath;
 use crate::clock::{self, Clock};
 use crate::fpenv;
 use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs, TickOutputs};
+use crate::params::Take;
 use crate::schedule::{Next, Profile};
 
 /// Runs `lane`'s ticks through `process`, a [`crate::host::Signal`]'s
@@ -110,7 +111,8 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
 
 /// Runs `process` for due tick `tick` and queues it for its commit. A tick
 /// whose params do not cover it at its first wake is queued withheld, and
-/// computed into scratch once they do; `Ok(false)` while it waits.
+/// computed into scratch once they do; `Ok(false)` while it waits. A tick
+/// the reducer halted is queued withheld and not computed.
 fn compute<P, M: IndexMath>(
     lane: &mut Lane<'_, '_, P, M>,
     process: &mut impl FnMut(&mut Tick<'_>, &P) -> Outcome,
@@ -131,22 +133,38 @@ fn compute<P, M: IndexMath>(
     } else {
         lane.place()
     };
-    if lane.params.take(tick).is_none() {
-        if !unprepared {
-            lane.unprepared = Some(tick);
-            lane.pending.push_back(Pending {
-                tick,
-                times,
-                outcome: Outcome::Invalid,
-                withheld: Some(Reason::Preparation),
-                digest: 0,
-                done: now,
-            });
+    let withheld = |reason| Pending {
+        tick,
+        times,
+        outcome: Outcome::Invalid,
+        withheld: Some(reason),
+        digest: 0,
+        done: now,
+    };
+    match lane.params.take(tick) {
+        Take::Uncovered => {
+            if !unprepared {
+                lane.unprepared = Some(tick);
+                lane.pending.push_back(withheld(Reason::Preparation));
+            }
+            return Ok(false);
         }
-        return Ok(false);
+        Take::Halted => {
+            lane.commit_inputs(tick);
+            lane.next = tick + 1;
+            if unprepared {
+                lane.unprepared = None;
+            } else {
+                lane.pending.push_back(withheld(Reason::Halted));
+            }
+            return Ok(true);
+        }
+        Take::Params(_) => {}
     }
     lane.commit_inputs(tick);
-    let params = lane.params.take(tick).expect("params covering the tick");
+    let Take::Params(params) = lane.params.take(tick) else {
+        unreachable!("params covering the tick");
+    };
     let inputs = TickInputs(&lane.inputs);
     let mut outputs = TickOutputs {
         outputs: &lane.outputs,

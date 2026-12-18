@@ -134,13 +134,14 @@ or uses the digest (`store::Store::guard`).
 
 Admitted commands wait in the timeline (`timeline::Commands`), ordered by
 apply point, then log index, then position in the entry. At a tick
-boundary `Commands::advance` takes out what the boundary has passed,
-hands it to the caller to reduce, and records the function's state the
-caller returns, in one call. A snapshot therefore holds the function's
-state and the commands still to apply to it at the same boundary. A
-command scheduled an hour ahead holds back nothing stamped after it. A
-command of an entry the replica holds unresolved stays until the
-leader's decision on it, described in
+boundary `Commands::take` takes out what the boundary has passed for
+the caller to reduce, and `Commands::record` records the function's
+state the caller returns. A snapshot taken in between holds the
+commands taken as pending, with the state from before them, so a
+snapshot always holds the function's state and the commands still to
+apply to it at the same boundary. A command scheduled an hour ahead
+holds back nothing stamped after it. A command of an entry the replica
+holds unresolved stays until the leader's decision on it, described in
 [Commit and withhold](commit-and-withhold.md).
 
 ## Applying

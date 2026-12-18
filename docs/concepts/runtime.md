@@ -75,9 +75,10 @@ range, or the literal block. The bound and the withhold of each tick,
 and the W the output flows publish, follow from it. Each output writes
 the flow id `io.json` gives its port, its geometry resolved from the
 booking's config, labelled `<function> <port>` with the group hint
-`<function>:<port>`. The params are `derive` of the default state and
-the booking's config, covering every tick from the first, which is due
-at least 50 ms after the start.
+`<function>:<port>`. The first tick is due at least 50 ms after the
+start. A singleton's params are `derive` of the default state and the
+booking's config, covering every tick from the first; an engine's come
+from its [live reducer](reducer.md).
 
 Each booked input reads the flow id `io.json` gives its port, a family
 member as its family declares: the kind, the initial content offset,

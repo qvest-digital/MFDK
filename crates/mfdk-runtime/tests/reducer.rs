@@ -1,0 +1,515 @@
+//! The live reducer: commands reach the params a tick reads from their
+//! apply point on, in apply order, from a restored state, with a late
+//! one held until the leader decides it; and on a running set, from the
+//! log to each engine's params.
+
+mod common;
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use common::function::{
+    Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, enable, entry, timeline,
+};
+use common::{MS, Set, TIMING, fences, formed};
+use mfdk_describe::describe::Domain;
+use mfdk_replica::entry::{Body, Entry, Verdict};
+use mfdk_replica::exchange::tai_now;
+use mfdk_replica::state::State;
+use mfdk_replica::timeline::Commands;
+use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
+use mfdk_rt::schedule::{Profile, Schedule, Timing};
+use mfdk_runtime::reducer::{self, Reducer};
+use mfdk_runtime::replica::Replica;
+use mfdk_time::{Harness, IndexMath, Rate};
+
+const CONFIG: Config = Config { level: 0 };
+
+fn rate() -> Rate {
+    Rate::new(50, 1).unwrap()
+}
+
+/// The start of tick `k`.
+fn t(k: u64) -> u64 {
+    Harness.time_of(rate(), k)
+}
+
+fn reducer(c: &Mutex<Commands>) -> (Reducer<'static, Counter>, Taker<u64>) {
+    let (feeder, taker) = feed();
+    let at = (1 << 20, Domain::new("tick"), rate());
+    let r = Reducer::new(&c.lock().unwrap(), &CONFIG, at, &Harness, feeder).unwrap();
+    (r, taker)
+}
+
+/// Reduces ticks `ticks` with the entries `held` names held back, and
+/// returns the params the tick thread takes for each, `None` for a tick
+/// halted.
+fn run(
+    r: &mut Reducer<'_, Counter>,
+    rx: &mut Taker<u64>,
+    c: &Mutex<Commands>,
+    ticks: std::ops::Range<u64>,
+    held: impl Fn(u64) -> bool,
+) -> Vec<Option<u64>> {
+    ticks
+        .map(|k| {
+            r.step(c, k, t(k), &held).unwrap();
+            assert!(r.push(k, t(k), t(k)));
+            match rx.take(k) {
+                Take::Params(p) => Some(*p),
+                Take::Halted => None,
+                Take::Uncovered => panic!("tick {k} not covered"),
+            }
+        })
+        .collect()
+}
+
+/// A timeline holding `entries` from log index 2 on, every command
+/// enabled.
+fn holding(entries: &[Entry]) -> Mutex<Commands> {
+    let mut c = timeline();
+    commit(&mut c, 1, &enable());
+    for (i, e) in (2..).zip(entries) {
+        commit(&mut c, i, e);
+    }
+    Mutex::new(c)
+}
+
+// A command at tick 5's start changes the params from tick 5 on; ticks
+// before it run with the params of the state before it.
+#[test]
+fn a_command_changes_the_params_from_its_apply_point_on() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 7 }, t(5))])]);
+    let (mut r, mut rx) = reducer(&c);
+    let params = run(&mut r, &mut rx, &c, 0..8, |_| false);
+    assert_eq!(params, [0, 0, 0, 0, 0, 7, 7, 7].map(Some));
+}
+
+// Commands due in one step apply by apply point, then log position, then
+// position in the entry, whatever order the log holds them in. Tick 4
+// takes the set at tick 4 and the add at tick 3 logged after it: the add
+// applies first. At tick 6 the add of the entry logged first applies
+// first, then the set and the add of the next entry in their order.
+#[test]
+fn commands_apply_in_apply_order_not_log_order() {
+    let c = holding(&[
+        commands(0, 1, &[(Cmd::Set { to: 10 }, t(4))]),
+        commands(0, 1, &[(Cmd::Add { by: 1 }, t(3))]),
+        commands(0, 1, &[(Cmd::Add { by: 2 }, t(6))]),
+        commands(
+            0,
+            1,
+            &[(Cmd::Set { to: 3 }, t(6)), (Cmd::Add { by: 4 }, t(6))],
+        ),
+    ]);
+    let (mut r, mut rx) = reducer(&c);
+    let params = run(&mut r, &mut rx, &c, 4..7, |_| false);
+    assert_eq!(params, [10, 10, 7].map(Some));
+}
+
+// A replica restored from a snapshot starts from the state it recorded,
+// and applies only the commands the snapshot still holds pending.
+#[test]
+fn the_live_state_starts_from_the_snapshot_product() {
+    let two = [(Cmd::Set { to: 4 }, t(2)), (Cmd::Add { by: 1 }, t(6))];
+    let c = holding(&[commands(0, 1, &two)]);
+    let (mut r, mut rx) = reducer(&c);
+    run(&mut r, &mut rx, &c, 0..4, |_| false);
+    let mut restored = timeline();
+    restored.decode(&c.lock().unwrap().encode()).unwrap();
+    let restored = Mutex::new(restored);
+    let (mut r, mut rx) = reducer(&restored);
+    let params = run(&mut r, &mut rx, &restored, 4..8, |_| false);
+    assert_eq!(params, [4, 4, 5, 5].map(Some));
+}
+
+// A snapshot installed on a running engine replaces its live state: the
+// reducer goes on from the installed state and the commands it holds
+// pending, not from what it had reduced itself.
+#[test]
+fn an_install_resets_the_live_state_to_the_snapshot() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 1 }, t(1))])]);
+    let (mut r, mut rx) = reducer(&c);
+    assert_eq!(
+        run(&mut r, &mut rx, &c, 0..3, |_| false),
+        [0, 1, 1].map(Some)
+    );
+    let donor = holding(&[commands(
+        0,
+        1,
+        &[(Cmd::Set { to: 5 }, t(1)), (Cmd::Add { by: 1 }, t(4))],
+    )]);
+    let (mut d, mut drx) = reducer(&donor);
+    run(&mut d, &mut drx, &donor, 0..3, |_| false);
+    let snapshot = donor.lock().unwrap().encode();
+    c.lock().unwrap().decode(&snapshot).unwrap();
+    let params = run(&mut r, &mut rx, &c, 3..6, |_| false);
+    assert_eq!(params, [5, 6, 6].map(Some));
+}
+
+// A snapshot from a replica that reduced further than this one holds a
+// state past the next ticks this one reduces. It cannot compute them: they
+// get no params, never the installed state's, and the tick at the
+// installed boundary and those after it run with the installed state.
+#[test]
+fn an_install_ahead_of_the_reducer_halts_the_ticks_before_it() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 1 }, t(1))])]);
+    let (mut r, mut rx) = reducer(&c);
+    assert_eq!(
+        run(&mut r, &mut rx, &c, 0..3, |_| false),
+        [0, 1, 1].map(Some)
+    );
+    let donor = holding(&[commands(
+        0,
+        1,
+        &[
+            (Cmd::Set { to: 5 }, t(1)),
+            (Cmd::Add { by: 1 }, t(4)),
+            (Cmd::Add { by: 2 }, t(7)),
+        ],
+    )]);
+    let (mut d, mut drx) = reducer(&donor);
+    run(&mut d, &mut drx, &donor, 0..6, |_| false);
+    let snapshot = donor.lock().unwrap().encode();
+    c.lock().unwrap().decode(&snapshot).unwrap();
+    assert_eq!(c.lock().unwrap().product().0, t(5));
+    let params = run(&mut r, &mut rx, &c, 3..8, |_| false);
+    assert_eq!(params, [None, None, Some(6), Some(6), Some(8)]);
+}
+
+// A snapshot installed while `reduce` runs replaces the state the
+// reducer took the tick's commands from: nothing of that take is
+// recorded, and the reducer loads the installed state and takes the tick
+// again from it. The reducer's own state is 1 and the installed one 0, so
+// the installed add gives 5 only on the installed state, 6 on its own.
+#[test]
+fn an_install_while_reduce_runs_makes_the_reducer_take_the_tick_again() {
+    let c = holding(&[commands(
+        0,
+        1,
+        &[(Cmd::Set { to: 1 }, t(0)), (Cmd::Park { at: 2 }, t(1))],
+    )]);
+    let (mut r, mut rx) = reducer(&c);
+    let donor = holding(&[commands(0, 1, &[(Cmd::Add { by: 5 }, t(1))])]);
+    let snapshot = donor.lock().unwrap().encode();
+    let params = std::thread::scope(|s| {
+        let open = RETAKE.opener();
+        let stepped = s.spawn(|| run(&mut r, &mut rx, &c, 0..2, |_| false));
+        wait("the reduce parks", || RETAKE.parked() >= 1);
+        c.lock().unwrap().decode(&snapshot).unwrap();
+        drop(open);
+        stepped.join().unwrap()
+    });
+    assert_eq!(params, [Some(1), Some(5)]);
+}
+
+// An entry this replica holds unresolved, its commit known only after
+// its apply deadline, is not applied at its apply point: the ticks from
+// there run without it until the leader restamps it, and from the new
+// apply point on with it.
+#[test]
+fn a_late_command_waits_for_the_leaders_decision() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 3 }, t(2))])]);
+    let (mut r, mut rx) = reducer(&c);
+    let held = run(&mut r, &mut rx, &c, 0..5, |index| index == 2);
+    assert_eq!(held, [Some(0); 5]);
+    let restamp = Verdict::Restamp {
+        apply_ns: t(7),
+        count: 1,
+    };
+    let decide = Body::Decide {
+        index: 2,
+        verdicts: vec![restamp],
+    };
+    commit(&mut c.lock().unwrap(), 3, &entry(0, decide));
+    let params = run(&mut r, &mut rx, &c, 5..9, |_| false);
+    assert_eq!(params, [0, 0, 3, 3].map(Some));
+}
+
+// A fault in derive halts the tick whose commands it derived from: the
+// tick thread withholds it and every later one without processing them,
+// never with the params from before, until a later command applies and
+// derive succeeds.
+#[test]
+fn a_fault_in_derive_halts_the_ticks_until_a_command_applies() {
+    let c = holding(&[
+        commands(0, 1, &[(Cmd::Set { to: u32::MAX }, t(2))]),
+        commands(0, 1, &[(Cmd::Set { to: 4 }, t(5))]),
+    ]);
+    let (mut r, mut rx) = reducer(&c);
+    let params = run(&mut r, &mut rx, &c, 0..6, |_| false);
+    assert_eq!(params, [Some(0), Some(0), None, None, None, Some(4)]);
+    let c = c.lock().unwrap();
+    assert!(!c.halts(t(1)) && c.halts(t(2)) && c.halts(t(4)) && !c.halts(t(5)));
+}
+
+// A replica restarting on a state whose derive faults does not exit: it
+// halts at its first tick and withholds, as at any derive fault.
+#[test]
+fn a_derive_fault_on_the_restored_state_halts_without_an_exit() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: u32::MAX }, t(2))])]);
+    let (mut r, mut rx) = reducer(&c);
+    run(&mut r, &mut rx, &c, 0..4, |_| false);
+    let mut restored = timeline();
+    restored.decode(&c.lock().unwrap().encode()).unwrap();
+    let restored = Mutex::new(restored);
+    let (mut r, mut rx) = reducer(&restored);
+    let params = run(&mut r, &mut rx, &restored, 4..6, |_| false);
+    assert_eq!(params, [None, None]);
+    assert!(restored.lock().unwrap().halts(t(4)));
+}
+
+// A command whose arguments do not decode as its declared type changes
+// nothing, and every replica records it failed.
+#[test]
+fn a_command_whose_arguments_do_not_decode_records_its_failure() {
+    let mut bad = commands(0, 1, &[(Cmd::Set { to: 2 }, t(1))]);
+    if let Body::Commands(cmds) = &mut bad.body {
+        cmds[0].0.args = vec![0xff; 3];
+    }
+    let c = holding(&[bad]);
+    c.lock().unwrap().take_outcomes();
+    let (mut r, mut rx) = reducer(&c);
+    assert_eq!(run(&mut r, &mut rx, &c, 0..3, |_| false), [Some(0); 3]);
+    let outcomes: Vec<_> = c.lock().unwrap().take_outcomes();
+    assert!(
+        matches!(
+            outcomes[..],
+            [(
+                2,
+                _,
+                mfdk_replica::admission::Admitted::Refused("args_invalid")
+            )]
+        ),
+        "{outcomes:?}"
+    );
+}
+
+/// Starts `replica`'s reducer from tick `first` on a thread of its own,
+/// and returns the tick thread's end of its params.
+fn start<'s>(
+    s: &'s std::thread::Scope<'s, '_>,
+    replica: &'s Replica,
+    first: u64,
+    stop: &'s AtomicBool,
+) -> Taker<u64> {
+    let (feeder, taker) = feed();
+    let at = (1 << 20, Domain::new("tick"), rate());
+    // A set just formed: its timeline holds no state yet.
+    let r = Reducer::<Counter>::new(&timeline(), &CONFIG, at, &Harness, feeder).unwrap();
+    let timing = Timing {
+        margin: 0,
+        hold: TIMING.d,
+        window: TIMING.w,
+        compute: 0,
+        jitter: 0,
+    };
+    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Replicated, timing);
+    let schedule = schedule.unwrap();
+    s.spawn(move || reducer::run(r, replica, &schedule, first, stop).unwrap());
+    taker
+}
+
+/// A three-engine set, formed, its leader and the leader's term.
+fn set() -> (Set, Vec<Replica>, usize, u64) {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let leader = replicas
+        .iter()
+        .position(|r| r.raft.metrics().borrow().current_leader == Some(r.id))
+        .unwrap();
+    let term = replicas[leader].raft.metrics().borrow().current_term;
+    (set, replicas, leader, term)
+}
+
+/// Commits `entry` through `leader`, within 10 s; its log index.
+fn write(runtime: &tokio::runtime::Runtime, leader: &Replica, entry: &Entry) -> u64 {
+    let bytes = entry.encode().unwrap();
+    let write = async {
+        let write = leader.raft.client_write(bytes);
+        tokio::time::timeout(Duration::from_secs(10), write).await
+    };
+    let written = runtime
+        .block_on(write)
+        .expect("the log commits within 10 s");
+    written.unwrap().log_id.index
+}
+
+/// Waits up to 30 s for `done`.
+fn wait(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Sets the stop once dropped, so a failed assertion ends every thread.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn current_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+// On a running set, a command the leader commits with an apply point at
+// a tick's start reaches each engine's params from that tick on, and not
+// before. A command whose commit every engine learned past its apply
+// deadline is held unresolved and never applied while no leader decides
+// it. Each engine reduces on a thread of its own from its apply
+// deadline; the test takes each tick's params as its tick thread would.
+#[test]
+fn a_committed_command_reaches_every_engines_params_at_its_apply_point() {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    // Far enough ahead that every engine knows the commit by its apply
+    // deadline, w + 2g before it.
+    let now = tai_now();
+    let first = Harness.first_index_from(rate(), now);
+    let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.w + 2 * TIMING.g);
+    let late = first + 10;
+    let set_9 = commands(now, term, &[(Cmd::Set { to: 9 }, t(apply))]);
+    let add_1 = commands(now, term, &[(Cmd::Add { by: 1 }, t(late))]);
+    for e in [enable(), set_9, add_1] {
+        write(&runtime, &replicas[leader], &e);
+    }
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for k in first..apply + 3 {
+            for (e, rx) in takers.iter_mut().enumerate() {
+                let params = loop {
+                    if let Take::Params(p) = rx.take(k) {
+                        break *p;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "engine {e}: tick {k} not covered"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert_eq!(params, if k < apply { 0 } else { 9 }, "engine {e} tick {k}");
+            }
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Under a timing whose apply guard w + 2g is shorter than the arming
+// window, an engine reduces a tick only once its apply deadline, its
+// start less the guard, has passed: an entry committed before that is in
+// time, so a tick reduced sooner could miss it. No tick's params are on
+// the ring before its deadline, whenever the test looks.
+#[test]
+fn an_engine_reduces_no_tick_before_its_apply_deadline() {
+    let (_set, replicas, leader, _) = set();
+    let runtime = current_thread();
+    let short = mfdk_replica::contact::Timing {
+        w: 100 * MS,
+        g: 100 * MS,
+        ..TIMING
+    };
+    assert!(short.guard() < W_ARM_NS);
+    // Known on every engine long before its apply deadline under the
+    // timing before it, so each takes it.
+    let now = tai_now();
+    let from = now + TIMING.cap + TIMING.guard();
+    let body = Body::Timing {
+        timing: short,
+        apply_ns: from,
+    };
+    write(&runtime, &replicas[leader], &entry(now, body));
+    wait("every engine takes the timing", || {
+        replicas
+            .iter()
+            .all(|r| r.exchange.with(|c, _| c.timing(from)) == short)
+    });
+    let first = Harness.first_index_from(rate(), from);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for k in first..first + 10 {
+            for (e, rx) in takers.iter_mut().enumerate() {
+                while matches!(rx.take(k), Take::Uncovered) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "engine {e}: tick {k} not covered"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Read after the take saw the tick covered, so no sooner
+                // than the reducer read the clock to reduce it.
+                let seen = tai_now();
+                let early = (t(k) - short.guard()).saturating_sub(seen);
+                assert_eq!(early, 0, "engine {e}: tick {k} reduced {early} ns early");
+            }
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// While every engine's reduce, then its derive, does not return, the log
+// still commits and applies an entry on every engine, and each fence's
+// decider still answers: the function's code runs with the timeline
+// unlocked.
+#[test]
+fn a_reduce_or_derive_that_blocks_holds_up_no_log_apply_and_no_fence_answer() {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    let now = tai_now();
+    let first = Harness.first_index_from(rate(), now);
+    let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.w + 2 * TIMING.g);
+    let parks = [
+        (Cmd::Park { at: 0 }, t(apply)),
+        (Cmd::Park { at: 1 }, t(apply + 1)),
+    ];
+    for e in [enable(), commands(now, term, &parks)] {
+        write(&runtime, &replicas[leader], &e);
+    }
+    let applied = |r: &Replica| {
+        r.raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map_or(0, |l| l.index)
+    };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let _takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        for (tick, gate) in [(0, &REDUCE), (1, &DERIVE)] {
+            let _open = gate.opener();
+            wait("every engine parks", || gate.parked() >= 3);
+            let far = tai_now() + 3600 * 1_000_000_000;
+            let add = commands(tai_now(), term, &[(Cmd::Add { by: 1 }, far)]);
+            let index = write(&runtime, &replicas[leader], &add);
+            wait("every engine applies", || {
+                replicas.iter().all(|r| applied(r) >= index)
+            });
+            let mut fences = fences(&replicas);
+            let decided = s.spawn(move || common::decide(&mut fences, tick, [0; 3]));
+            wait("every decider answers", || decided.is_finished());
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}

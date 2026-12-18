@@ -169,7 +169,7 @@ not its reducing. `timeline::Commands` holds the halt:
 
 | fault | how it reaches the timeline | the commands it falls on |
 |---|---|---|
-| `reduce` | `advance`'s `reduce` returns the position it faulted at | that command, held back from the state |
+| `reduce` | the reducer hands the position it faulted at to `Commands::record` as `Reduced::fault` | that command, held back from the state |
 | `derive` or `process` | `Commands::halt(stage, tick, None)` | those the tick applied |
 | a restart with a record | `Commands::halt` with the record's stage, tick and first command, see below | as above |
 
@@ -239,11 +239,12 @@ at the latest A_v of every Void in force, and past it while any of them
 is held unresolved. A fault that falls on no command ends once a later
 tick is processed.
 
-A Void takes effect once `Commands::advance` reaches A_v, unless the
-replica holds it unresolved: it learned the Void's commit past its apply
-deadline, as every voter does when the commit waits for a new leader
-longer than the lead. The replica then halts past A_v until the leader
-decides the Void, as it decides any entry held unresolved:
+A Void takes effect at the `Commands::record` of a take that reaches
+A_v, unless the replica holds it unresolved: it learned the Void's
+commit past its apply deadline, as every voter does when the commit
+waits for a new leader longer than the lead. The replica then halts
+past A_v until the leader decides the Void, as it decides any entry
+held unresolved:
 
 | some engine voter took the Void in time, or A_v is at or past the restamp point | none can take it in time any more |
 |---|---|
@@ -296,10 +297,16 @@ the commands halt are withheld as well (`withhold::Computed::halted`).
 The fault is in the replica's report once its state was reduced to the
 faulted tick.
 
-Without the live reducer the state is never reduced, so a panic reaches
-no report and no verdict: no retry and no Void ends the halt, and the
-replica withholds every tick from the faulted one until it restarts.
-`Leader::faults` and the hold cap then never run in the runtime.
+The reducer gives each tick it reduces while the commands halt it a
+slot without params ([The live reducer](reducer.md)), and the tick
+thread does not run such a tick: the lane withholds it with reason
+`halted`, without asking the fence. A tick whose params were on
+the ring before the commands halted it reaches the halt the tick thread
+reads, and is withheld with reason `suspect`. A panic in `process` thus
+shows `suspect` for the faulted tick and the ticks reduced before the
+decider halted the commands, and `halted` for those after. A fault in
+`reduce` or `derive` halts the commands before the reducer pushes the
+faulted tick's slot, so that tick and those after it show `halted`.
 
 The leader decides the commands the engine voters' faults fall on each
 turn (`Leader::faults`). A tick's hold cap is the instant

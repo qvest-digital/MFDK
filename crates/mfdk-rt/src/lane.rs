@@ -30,7 +30,8 @@
 //! A tick the runtime withholds is committed as such at its last instant:
 //! a replica's outputs INVALID or as zeros, a singleton's filled. Such a
 //! tick is still computed, into scratch slots: a late one, and one whose
-//! params did not cover it by its due time, once they do.
+//! params did not cover it by its due time, once they do. A tick the
+//! reducer halted is withheld and not computed.
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
@@ -76,6 +77,9 @@ pub enum Reason {
     Suspect,
     /// The params did not cover the tick by its due time.
     Preparation,
+    /// The reducer halted processing at or before the tick
+    /// ([`crate::params::Take::Halted`]), so it was not processed.
+    Halted,
     /// The fence did not pass the tick, or another writer was found.
     Fence,
     /// `process` panicked.

@@ -192,12 +192,11 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
     {
         let mut answers = Vec::new();
         for entry in entries {
-            self.store.committed(&entry);
-            let applied = match entry.payload {
+            let applied = match &entry.payload {
                 EntryPayload::Blank => self.state.apply(entry.log_id, None),
-                EntryPayload::Normal(body) => self.state.apply(entry.log_id, Some(&body)),
+                EntryPayload::Normal(body) => self.state.apply(entry.log_id, Some(body)),
                 EntryPayload::Membership(m) => {
-                    self.membership = StoredMembership::new(Some(entry.log_id), m);
+                    self.membership = StoredMembership::new(Some(entry.log_id), m.clone());
                     self.state.apply(entry.log_id, None)
                 }
             };
@@ -208,6 +207,9 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
                     StorageIOError::new(subject, ErrorVerb::Write, AnyError::new(&e)).into(),
                 );
             }
+            // Only once the state holds it: whoever learns of a commit
+            // from the observer finds it applied.
+            self.store.committed(&entry);
             self.applied = Some(entry.log_id);
             answers.push(());
         }
@@ -409,6 +411,72 @@ mod tests {
         let undecodable = Box::new(SnapshotBytes::Whole(Cursor::new(b"short".to_vec())));
         assert!(sm.install_snapshot(&meta(60), undecodable).await.is_err());
         assert_eq!(*installed.lock().unwrap(), [at(50)]);
+    }
+
+    // The observer learns of a commit only once the state holds it: the
+    // reducer, which reads the commit from the contact core, then finds
+    // the entry's commands filed, and a decision already applied to the
+    // commands it decides.
+    #[tokio::test]
+    async fn the_observer_learns_of_a_commit_after_the_state_applied_it() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::entry::{Body, Verdict};
+        use crate::store::Change;
+        use crate::timeline::Commands;
+        use crate::timeline::tests::{body, command, enabled};
+
+        struct Shared(Arc<Mutex<Commands>>);
+        impl State for Shared {
+            fn apply(&mut self, log_id: LogId<NodeId>, b: Option<&[u8]>) -> Result<(), Error> {
+                self.0.lock().unwrap().apply(log_id, b)
+            }
+            fn encode(&self) -> Vec<u8> {
+                self.0.lock().unwrap().encode()
+            }
+            fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
+                self.0.lock().unwrap().decode(bytes)
+            }
+        }
+
+        const S: u64 = 1_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let commands = Arc::new(Mutex::new(enabled()));
+        // What the timeline holds of entries 2 and 3 as each commit is told.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        store.observe({
+            let (commands, seen) = (commands.clone(), seen.clone());
+            move |change| {
+                if let Change::Committed(e) = change {
+                    let c = commands.lock().unwrap();
+                    let of = |i| c.pending_of(i).map(|(s, _)| *s).collect::<Vec<_>>();
+                    seen.lock().unwrap().push((e.log_id.index, of(2), of(3)));
+                }
+            }
+        });
+        let mut sm = StateMachine::new(store, Shared(commands)).unwrap();
+        let entry = |i, b: Vec<u8>| Entry::<TypeConfig> {
+            log_id: at(i),
+            payload: EntryPayload::Normal(b),
+        };
+        let cmds = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        let restamp = Verdict::Restamp {
+            apply_ns: 9 * S,
+            count: 1,
+        };
+        let decide = body(Body::Decide {
+            index: 2,
+            verdicts: vec![restamp],
+        });
+        sm.apply([entry(2, cmds), entry(3, decide)]).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (2, vec![(5 * S, 2, 0)], vec![]),
+                (3, vec![], vec![(9 * S, 3, 0)])
+            ]
+        );
     }
 
     #[tokio::test]

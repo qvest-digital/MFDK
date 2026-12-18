@@ -151,7 +151,7 @@ fn params<M: IndexMath>(
     let (mut feeder, taker) = feed::<u8>();
     let slot = Slot {
         from: first,
-        params: Box::new(1),
+        params: Some(Box::new(1)),
     };
     let start = schedule.times(first).unwrap().start;
     assert!(feeder.push(slot, start, now).is_ok());
@@ -1917,6 +1917,162 @@ fn a_pull_replica_withholds_a_tick_computed_without_the_denormal_mode() {
             }
             assert_ne!(fate, Fate::Withheld(Reason::Fence), "{name} tick {n}");
         }
+    }
+}
+
+/// Params from tick `first` that the reducer halts over `halted`, covering
+/// every tick.
+fn halting<M: IndexMath>(
+    schedule: &Schedule<M>,
+    first: u64,
+    halted: &Range<u64>,
+) -> (Feeder<u8>, mfdk_rt::params::Taker<u8>) {
+    let (mut feeder, taker) = feed::<u8>();
+    for (from, params) in [
+        (first, Some(Box::new(1))),
+        (halted.start, None),
+        (halted.end, Some(Box::new(1))),
+    ] {
+        let start = schedule.times(from).unwrap().start;
+        assert!(feeder.push(Slot { from, params }, start, start).is_ok());
+    }
+    feeder.cover(u64::MAX);
+    (feeder, taker)
+}
+
+// A replica's tick the reducer halted is withheld as Halted and never
+// processed, and the ticks after it run on: once the params follow again
+// they are processed and commit.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replica_withholds_the_ticks_its_reducer_halted_unprocessed() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "halted");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let halted = first + 3..first + 6;
+    let (_feeder, taker) = halting(&schedule, first, &halted);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        Some(Box::new(After(0))),
+    )
+    .unwrap();
+    let end = schedule.times(first + 12).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let (computed, fates) = thread::scope(|s| {
+        s.spawn(|| {
+            assert!(mfdk_rt::fpenv::set());
+            let mut computed = Vec::with_capacity(16);
+            let stopped = hard::run(
+                &mut lane,
+                |t, p| {
+                    computed.push(t.index());
+                    copy(t, p)
+                },
+                &clock,
+                &stop,
+            );
+            assert_eq!(stopped, Stop::Stopped);
+            (computed, fates(&mut reports))
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(fates.len() >= 8, "{fates:?}");
+    for (n, &(tick, fate)) in fates.iter().enumerate() {
+        assert_eq!(tick, first + n as u64);
+        let want = if halted.contains(&tick) {
+            Fate::Withheld(Reason::Halted)
+        } else {
+            Fate::Committed
+        };
+        assert_eq!(fate, want, "tick {tick}");
+    }
+    let processed: Vec<u64> = (first..)
+        .filter(|k| !halted.contains(k))
+        .take(computed.len())
+        .collect();
+    assert_eq!(computed, processed);
+}
+
+// The pull host withholds a tick the reducer halted as the hard-rt host
+// does: `run` does not call `process` on it, its commit reports it
+// withheld as Halted, and the next tick is handed out. Both threads run on
+// a virtual clock, so no tick is late.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_replica_withholds_the_ticks_its_reducer_halted_unprocessed() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull-halted");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let halted = first + 3..first + 6;
+    let (_feeder, taker) = halting(&schedule, first, &halted);
+    let (mut lane, _reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        Some(Box::new(After(0))),
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(start, 2);
+    let ticks = thread::scope(|s| {
+        s.spawn(|| {
+            assert!(mfdk_rt::fpenv::set());
+            pull::run(
+                &mut lane,
+                &clock,
+                &stop,
+                || clock.thread(),
+                |puller| {
+                    let _leave = Leave(&clock);
+                    let mut ticks = Vec::with_capacity(8);
+                    for _ in 0..8 {
+                        let mut tick = puller.next_tick().unwrap();
+                        let k = tick.index();
+                        let mut processed = false;
+                        tick.run(|t, p| {
+                            processed = true;
+                            copy(t, p)
+                        })
+                        .unwrap();
+                        ticks.push((k, processed, tick.commit().unwrap()));
+                    }
+                    ticks
+                },
+            )
+        })
+        .join()
+        .unwrap()
+    });
+    for (n, &(tick, processed, fate)) in ticks.iter().enumerate() {
+        assert_eq!(tick, first + n as u64);
+        let halts = halted.contains(&tick);
+        assert_eq!(processed, !halts, "tick {tick}");
+        let want = if halts {
+            Fate::Withheld(Reason::Halted)
+        } else {
+            Fate::Committed
+        };
+        assert_eq!(fate, want, "tick {tick}");
     }
 }
 

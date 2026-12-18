@@ -4,7 +4,9 @@
 //! the params as a slot naming the first tick it covers. Once every entry
 //! with an apply point at or before a tick's start is reduced, it covers
 //! that tick. The RT thread takes tick k's params only once they cover k,
-//! never older ones. Replaced params go back on a return ring, so the RT
+//! never older ones. A slot without params halts processing from its
+//! tick: each tick it covers is withheld and not processed, until a slot
+//! with params. Replaced params go back on a return ring, so the RT
 //! thread never frees one; when that ring is full they are leaked.
 //!
 //! The committed state of each input travels the same way: the reducer
@@ -26,10 +28,22 @@ pub const W_ARM_NS: u64 = 1_000_000_000;
 /// The slots the RT side holds pending.
 pub const PENDING: usize = 256;
 
-/// A change of the params from tick `from` on.
+/// A change of the params from tick `from` on; `None` halts processing
+/// from there.
 pub struct Slot<P> {
     pub from: u64,
-    pub params: Box<P>,
+    pub params: Option<Box<P>>,
+}
+
+/// What the RT side holds for a tick.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Take<'a, P> {
+    /// The params do not cover the tick yet.
+    Uncovered,
+    /// The reducer halted processing at or before the tick: it is
+    /// withheld, never processed with older params.
+    Halted,
+    Params(&'a P),
 }
 
 /// Input `input`'s committed state from tick `from` on.
@@ -100,6 +114,8 @@ pub struct Taker<P> {
     shared: Arc<Shared>,
     next: Option<Slot<P>>,
     current: Option<Box<P>>,
+    /// The slot in force halts processing.
+    halted: bool,
 }
 
 /// A feed of params with [`PENDING`] slots and as many returns.
@@ -125,6 +141,7 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
         shared,
         next: None,
         current: None,
+        halted: false,
     };
     (feeder, taker)
 }
@@ -168,19 +185,21 @@ impl<P> Feeder<P> {
 }
 
 impl<P> Taker<P> {
-    /// The params of tick `k`, or `None` while they do not cover it: tick
-    /// k is not covered yet, or no slot pushed starts at or before k.
-    pub fn take(&mut self, k: u64) -> Option<&P> {
+    /// What tick `k` runs with: [`Take::Uncovered`] while tick k is not
+    /// covered yet, or no slot pushed starts at or before k.
+    pub fn take(&mut self, k: u64) -> Take<'_, P> {
         if self.shared.covered.0.load(Ordering::Acquire) <= k {
-            return None;
+            return Take::Uncovered;
         }
         loop {
             if self.next.is_none() {
                 self.next = self.slots.pop();
             }
             match self.next.take() {
-                Some(slot) if slot.from <= k => {
-                    if let Some(old) = self.current.replace(slot.params)
+                Some(Slot { from, params }) if from <= k => {
+                    self.halted = params.is_none();
+                    if let Some(params) = params
+                        && let Some(old) = self.current.replace(params)
                         && let Err(old) = self.returns.push(old)
                     {
                         // Dropping it here would free on the RT thread;
@@ -195,7 +214,11 @@ impl<P> Taker<P> {
                 }
             }
         }
-        self.current.as_deref()
+        match self.current.as_deref() {
+            _ if self.halted => Take::Halted,
+            Some(p) => Take::Params(p),
+            None => Take::Uncovered,
+        }
     }
 
     /// The next input change in force at tick `k`, once the params cover
@@ -221,23 +244,46 @@ mod tests {
     fn slot(from: u64, value: u32) -> Slot<u32> {
         Slot {
             from,
-            params: Box::new(value),
+            params: Some(Box::new(value)),
         }
     }
 
     #[test]
     fn a_tick_runs_only_with_params_covering_it() {
         let (mut tx, mut rx) = feed();
-        assert!(rx.take(0).is_none());
+        assert_eq!(rx.take(0), Take::Uncovered);
         tx.push(slot(0, 10), 0, 0).ok().unwrap();
         tx.push(slot(5, 50), 0, 0).ok().unwrap();
-        assert!(rx.take(0).is_none(), "pushed but not covered");
+        assert_eq!(rx.take(0), Take::Uncovered, "pushed but not covered");
         tx.cover(5);
-        assert_eq!(rx.take(4), Some(&10));
-        assert!(rx.take(5).is_none(), "tick 5 is not covered yet");
+        assert_eq!(rx.take(4), Take::Params(&10));
+        assert_eq!(rx.take(5), Take::Uncovered, "tick 5 is not covered yet");
         tx.cover(6);
-        assert_eq!(rx.take(5), Some(&50));
+        assert_eq!(rx.take(5), Take::Params(&50));
         tx.reclaim();
+    }
+
+    // A slot without params halts every tick it covers, whatever params
+    // the RT side held before; the next slot with params resumes.
+    #[test]
+    fn a_halt_withholds_its_ticks_until_params_follow() {
+        let (mut tx, mut rx) = feed();
+        tx.push(slot(0, 10), 0, 0).ok().unwrap();
+        let halt = Slot {
+            from: 2,
+            params: None,
+        };
+        tx.push(halt, 0, 0).ok().unwrap();
+        tx.push(slot(4, 40), 0, 0).ok().unwrap();
+        tx.cover(5);
+        let taken: Vec<_> = (0..5)
+            .map(|k| match rx.take(k) {
+                Take::Params(p) => Some(*p),
+                Take::Halted => None,
+                Take::Uncovered => panic!("tick {k} is covered"),
+            })
+            .collect();
+        assert_eq!(taken, [Some(10), Some(10), None, None, Some(40)]);
     }
 
     // A change waits for the params to cover its tick, and one from a
@@ -294,11 +340,11 @@ mod tests {
         let mut step = |tx: &mut Feeder<Arc<()>>, i: u64| {
             let slot = Slot {
                 from: i,
-                params: Box::new(alive.clone()),
+                params: Some(Box::new(alive.clone())),
             };
             tx.push(slot, 0, 0).ok().unwrap();
             tx.cover(i + 1);
-            assert!(rx.take(i).is_some());
+            assert!(matches!(rx.take(i), Take::Params(_)));
             tx.leaked()
         };
         // The first slot replaces nothing; the next PENDING fill the
@@ -329,7 +375,7 @@ mod loom_tests {
             tx.push(
                 Slot {
                     from: 0,
-                    params: Box::new(0),
+                    params: Some(Box::new(0)),
                 },
                 0,
                 0,
@@ -341,7 +387,7 @@ mod loom_tests {
                 tx.push(
                     Slot {
                         from: 1,
-                        params: Box::new(1),
+                        params: Some(Box::new(1)),
                     },
                     0,
                     0,
@@ -350,12 +396,12 @@ mod loom_tests {
                 .unwrap();
                 tx.cover(2);
             });
-            assert_eq!(rx.take(0), Some(&0));
-            if let Some(p) = rx.take(1) {
+            assert_eq!(rx.take(0), Take::Params(&0));
+            if let Take::Params(p) = rx.take(1) {
                 assert_eq!(*p, 1);
             }
             reducer.join().unwrap();
-            assert_eq!(rx.take(1), Some(&1));
+            assert_eq!(rx.take(1), Take::Params(&1));
         });
     }
 
@@ -368,7 +414,7 @@ mod loom_tests {
             tx.push(
                 Slot {
                     from: 0,
-                    params: Box::new(0),
+                    params: Some(Box::new(0)),
                 },
                 0,
                 0,
@@ -388,7 +434,7 @@ mod loom_tests {
                 tx.cover(2);
             });
             assert_eq!(rx.change(0), None);
-            let covered = rx.take(1).is_some();
+            let covered = rx.take(1) != Take::Uncovered;
             let taken = rx.change(1);
             if covered {
                 assert_eq!(taken, Some(absent.clone()));

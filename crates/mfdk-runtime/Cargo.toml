@@ -25,6 +25,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
 
 [dev-dependencies]
+# The derives of a test function's declarations.
+mfdk = { path = "../mfdk" }
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }
 # A set's instance CA and voter certificates, and its stores.
 rcgen = "0.14"
