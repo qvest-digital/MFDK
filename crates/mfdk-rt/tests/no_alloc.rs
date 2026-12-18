@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{env, fs, process};
 
-use mfdk_describe::signal::restore;
+use mfdk_describe::signal::{Snapshot, restore};
 use mfdk_describe::tick::InputState;
 use mfdk_rt::donor::{Copier, donor};
 use mfdk_rt::fault::{Record, Stage};
@@ -122,6 +122,30 @@ fn handing_the_state_over_frees_nothing_on_the_tick_thread() {
     assert_eq!(n, 0);
     assert!(!taken);
     assert!(matches!(giver.answer(), Some(Answer::Missed(o)) if o.at == 4));
+}
+
+// A list restored with spare capacity leaves that capacity unwritten, so
+// the tick thread a replayed state is handed to would fault as the list
+// grows into it. Its prefault writes every page of it beforehand. 64 MiB
+// is above any threshold glibc serves from the heap, so each list maps
+// fresh pages.
+#[test]
+fn a_prefaulted_list_grows_without_page_faults() {
+    let grow = |prefault: bool| {
+        let mut list: Vec<u64> = Vec::with_capacity(64 << 20 >> 3);
+        if prefault {
+            Snapshot::prefault(&mut list);
+        }
+        let before = minor_faults();
+        for i in 0..list.capacity() as u64 {
+            list.push(black_box(i));
+        }
+        let faults = minor_faults() - before;
+        black_box(&list);
+        faults
+    };
+    assert!(grow(false) > 16, "growing into fresh pages took no faults");
+    assert_eq!(grow(true), 0);
 }
 
 /// The minor page faults the calling thread took so far.

@@ -238,3 +238,52 @@ fn tuple_unit_and_all_skipped_structs_derive() {
 fn the_function_attribute_finds_the_snapshot_a_type_derives() {
     trybuild::TestCases::new().pass("tests/pass/function_snapshot.rs");
 }
+
+/// A field that records whether its prefault ran.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Touched(bool);
+
+impl mfdk::signal::Snapshot for Touched {
+    fn copy(&self, _: &mut mfdk::signal::Writer<'_>) {}
+
+    fn restore(
+        &mut self,
+        _: &mut mfdk::signal::Reader<'_>,
+    ) -> Result<(), mfdk::signal::Undecodable> {
+        Ok(())
+    }
+
+    fn blank() -> Touched {
+        Touched(false)
+    }
+
+    fn prefault(&mut self) {
+        self.0 = true;
+    }
+}
+
+#[derive(mfdk::Snapshot, Default)]
+struct Prefaulted {
+    one: Touched,
+    #[mfdk(skip)]
+    skipped: Touched,
+    list: Vec<Touched>,
+    boxed: Box<[Touched]>,
+    array: [Touched; 2],
+}
+
+// A derived state's prefault reaches every field it copies, and through a
+// list, a boxed slice or an array every item, so the replay thread can
+// write a handed-off state's spare capacity wherever it lies. A skipped
+// field is no part of the copy and is left alone.
+#[test]
+fn a_prefault_reaches_every_copied_field_and_item() {
+    let mut p = Prefaulted {
+        list: vec![Touched(false); 3],
+        boxed: vec![Touched(false); 2].into_boxed_slice(),
+        ..Prefaulted::default()
+    };
+    mfdk::signal::Snapshot::prefault(&mut p);
+    assert!(p.one.0 && !p.skipped.0);
+    assert!(p.list.iter().chain(&*p.boxed).chain(&p.array).all(|t| t.0));
+}

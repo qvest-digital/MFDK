@@ -146,10 +146,14 @@ pub enum End<F> {
 /// offered for tick `k0 + 1`, through `process`, a
 /// [`crate::host::Signal`]'s as a rule, until the tick thread takes the
 /// state over `giver`, the attempt fails, or `stop` is set.
+/// `touch` runs on the state before each offer, off RT: a state's
+/// [`mfdk_describe::signal::Snapshot::prefault`] as a rule, so the tick
+/// thread that takes it over takes no page fault on it.
 pub fn run<M, L, H, S>(
     a: &mut Attempt<'_, M, L, H>,
     core: Offer<S>,
     mut process: impl FnMut(&mut S, &mut Tick<'_>, &L::Params) -> Outcome,
+    mut touch: impl FnMut(&mut S),
     giver: &mut Giver<S>,
     clock: &impl Clock,
     stop: &AtomicBool,
@@ -186,6 +190,7 @@ where
                 return End::Stopped { out: None };
             }
             if giver.asked().is_some_and(|asked| asked < k) {
+                touch(&mut state);
                 match hand(giver, k, state, clock, stop) {
                     Hand::Taken => return End::Handed { at: k },
                     Hand::Missed(back) => state = back,
@@ -625,6 +630,7 @@ mod tests {
             &mut a,
             core,
             process,
+            |_| {},
             &mut giver,
             clock,
             &AtomicBool::new(false),
@@ -767,7 +773,7 @@ mod tests {
             at: 11,
             state: Box::new(11),
         };
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Stopped { out: Some(11) });
         assert!(a.log.advanced.is_empty());
         assert!(giver.answer().is_none());
@@ -778,7 +784,7 @@ mod tests {
             at: 12,
             state: Box::new(12),
         };
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Stopped { out: None });
         assert!(!taker.take(12, &mut live), "nothing offered");
     }
@@ -818,7 +824,7 @@ mod tests {
             Outcome::Write
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Handed { at: 13 });
         assert_eq!(handed.load(Ordering::SeqCst), 13);
         assert_eq!(a.log.advanced, [11, 12]);
@@ -857,7 +863,7 @@ mod tests {
             Outcome::Write
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::TooSlow);
         let judged = a.log.judged.into_inner();
         assert_eq!(
@@ -897,10 +903,10 @@ mod tests {
             }
             Outcome::Write
         };
-        let end = run(&mut a, core(11), clears, &mut giver, &clock, &stop);
+        let end = run(&mut a, core(11), clears, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Fpenv { tick: 12 });
         let keeps = |_: &mut (), _: &mut Tick<'_>, _: &u64| Outcome::Write;
-        let end = run(&mut a, core(13), keeps, &mut giver, &clock, &stop);
+        let end = run(&mut a, core(13), keeps, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Fpenv { tick: 13 });
     }
 
@@ -929,7 +935,7 @@ mod tests {
             Outcome::Write
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, panics, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, panics, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Fault { tick: 13 });
         assert_eq!(a.log.advanced, [11, 12, 13]);
     }
@@ -967,7 +973,7 @@ mod tests {
                     state.push(seen(t));
                     Outcome::Write
                 };
-                run(&mut a, core, process, &mut giver, &clock, &stop)
+                run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop)
             });
             thread::sleep(Duration::from_millis(20));
             let mut k = 21;
@@ -1050,7 +1056,7 @@ mod tests {
             state: Box::new(()),
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Failed(16));
         assert_eq!(
             ran,

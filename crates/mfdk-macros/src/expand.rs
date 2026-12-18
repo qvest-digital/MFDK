@@ -772,7 +772,7 @@ pub fn snapshot(input: &DeriveInput) -> Result<TokenStream> {
     };
     let krate = krate();
     let k = quote!(#krate::signal);
-    let (mut copies, mut restores) = (Vec::new(), Vec::new());
+    let (mut copies, mut restores, mut prefaults) = (Vec::new(), Vec::new(), Vec::new());
     for (i, f) in data.fields.iter().enumerate() {
         let mut skip = false;
         attrs::each(&f.attrs, &["skip"], |_, _| {
@@ -794,6 +794,7 @@ pub fn snapshot(input: &DeriveInput) -> Result<TokenStream> {
         copies.push(quote_spanned!(ty.span()=> <#ty as #k::Snapshot>::copy(#field, out);));
         restores
             .push(quote_spanned!(ty.span()=> <#ty as #k::Snapshot>::restore(#field_mut, input)?;));
+        prefaults.push(quote_spanned!(ty.span()=> <#ty as #k::Snapshot>::prefault(#field_mut);));
     }
     let (out, input) = if copies.is_empty() {
         (quote!(_), quote!(_))
@@ -820,6 +821,10 @@ pub fn snapshot(input: &DeriveInput) -> Result<TokenStream> {
 
             fn blank() -> #name {
                 #blank
+            }
+
+            fn prefault(&mut self) {
+                #(#prefaults)*
             }
         }
     })

@@ -43,6 +43,7 @@
 //! ```
 
 use std::fmt;
+use std::mem::MaybeUninit;
 use std::slice;
 
 /// The largest core a donor sends, in bytes: 256 MiB, the transport
@@ -78,6 +79,13 @@ pub trait Snapshot {
     fn blank() -> Self
     where
         Self: Sized;
+
+    /// Writes once every page of the value's own memory that
+    /// [`Snapshot::restore`] leaves unwritten, a list's spare capacity
+    /// and that of the values in it, keeping its bytes, so the thread a
+    /// value is handed to takes no page fault when it grows into that
+    /// capacity. Allocates nothing.
+    fn prefault(&mut self) {}
 
     /// [`Snapshot::copy`] of each item in order: one `memcpy` for a slice
     /// of integers, floats or `bool`s.
@@ -331,6 +339,10 @@ impl<T: Snapshot, const N: usize> Snapshot for [T; N] {
         std::array::from_fn(|_| T::blank())
     }
 
+    fn prefault(&mut self) {
+        self.iter_mut().for_each(T::prefault);
+    }
+
     fn copy_all(items: &[[T; N]], out: &mut Writer<'_>) {
         T::copy_all(items.as_flattened(), out);
     }
@@ -376,6 +388,21 @@ impl<T: Snapshot> Snapshot for Vec<T> {
     fn blank() -> Vec<T> {
         Vec::new()
     }
+
+    fn prefault(&mut self) {
+        let spare = self.spare_capacity_mut();
+        let len = size_of_val(spare);
+        let bytes = spare.as_mut_ptr().cast::<MaybeUninit<u8>>();
+        // A byte every 4096, the least page size, and the last byte reach
+        // every page the spare capacity spans.
+        for i in (0..len).step_by(4096).chain(len.checked_sub(1)) {
+            // SAFETY: `i` lies within the spare capacity, valid for reads
+            // and writes of bytes in any state; the volatile pair keeps
+            // the write in place.
+            unsafe { bytes.add(i).write_volatile(bytes.add(i).read_volatile()) };
+        }
+        self.iter_mut().for_each(T::prefault);
+    }
 }
 
 impl<T: Snapshot> Snapshot for Box<[T]> {
@@ -395,6 +422,10 @@ impl<T: Snapshot> Snapshot for Box<[T]> {
 
     fn blank() -> Box<[T]> {
         Box::default()
+    }
+
+    fn prefault(&mut self) {
+        self.iter_mut().for_each(T::prefault);
     }
 }
 

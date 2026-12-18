@@ -196,6 +196,7 @@ sequenceDiagram
     end
     loop each tick k, holding the state after k - 1
         alt the tick thread last asked below k
+            R->>R: prefault the state
             R->>T: offer (k, state) over the hand-off slot
             alt T asks for k
                 T-->>R: taken: the state it replaced, dropped here
@@ -214,6 +215,10 @@ sequenceDiagram
     end
 ```
 
+- **Prefault.** Before each offer the replay thread writes once every
+  page of the state that `restore` left unwritten, a list's spare
+  capacity included (`Snapshot::prefault`), so the tick thread takes no
+  page fault when a list grows into it.
 - **Copy.** `replay::Log` is the replay's copy of the command log: the
   replica crate's `Replay`, which takes tick `k`'s commands, runs
   `reduce`, and whose product state `derive` turns into the params.

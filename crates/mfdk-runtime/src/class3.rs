@@ -321,6 +321,11 @@ where
         &mut a,
         offer,
         process,
+        |state| {
+            if let Some(s) = F::mfdk_signal(state) {
+                s.prefault();
+            }
+        },
         &mut j.giver,
         clock,
         stop,
