@@ -86,6 +86,25 @@ index, so a tick longer than a page that completes two reports two
 units. A peer's hash of a unit counts once the peer committed the tick
 that completes it, the tick that holds the unit's last sample.
 
+A replica's verifier thread hashes what it committed, off RT, read back
+from its own member flows (`mfdk-runtime`'s `verifier`):
+
+```text
+lane --committed tick--> supervisor --tick--> verifier
+verifier --reads its member flows--> verify::{video, audio, data}
+         --UnitRecord--> Contact::record_unit --> reports to peers
+```
+
+A grain is hashed once its tick is committed; one written INVALID does
+not read and records nothing. An audio page is hashed once the tick
+that holds its last sample is committed, and only when every tick that
+holds one of its samples was: a withheld tick wrote zeros. The header
+fields hashed are the grain's index and length, and the instance seed
+is the first eight bytes of the booking's config hash, alike on every
+replica of the set. The runtime applies no log entry to a tick's
+params, so each record's entry digest is 0. `verify: full` on a video
+output hashes every grain whole.
+
 ### Verdicts
 
 The leader judges a unit once every engine that has not withdrawn
@@ -104,7 +123,14 @@ after its last withheld tick ended, it compares its hash of that unit
 with those of the peers that committed the tick. Equal to every one on a
 whole unit, it commits the tick and resumes from the next unit's
 boundary; different from one, it diverges. A sampled video hash never
-decides.
+decides. The verifier hashes a unit only after its tick is committed,
+so a unit is compared again each time the replica records a hash or
+folds a report, until it decides. A withdrawn replica commits a tick
+only through on evidence, which is what it then hashes; one in shadow
+commits none, so no hash of its own resumes it.
+
+The replica logs `mfdk: withdrawn` when it withdraws and `mfdk: resumed`
+when it resumes.
 
 ## Timing
 

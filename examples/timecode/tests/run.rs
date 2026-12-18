@@ -214,6 +214,31 @@ fn wait_for(lines: &Receiver<String>, line: &str) -> String {
     }
 }
 
+/// Whether an engine withdrew by what it `said` and then says on `lines`;
+/// one that did is waited for up to 10 s to resume.
+fn resumed(lines: &Receiver<String>, said: &str) -> bool {
+    let mut said: Vec<String> = said.lines().map(String::from).collect();
+    let withdrawn = |said: &[String]| {
+        let state = said
+            .iter()
+            .rev()
+            .find(|l| *l == "mfdk: withdrawn" || *l == "mfdk: resumed");
+        state.is_some_and(|l| l == "mfdk: withdrawn")
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        said.extend(lines.try_iter());
+        if !withdrawn(&said) {
+            return said.iter().any(|l| l == "mfdk: withdrawn");
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(l) => said.push(l),
+            Err(e) => panic!("withdrawn, {e}, in:\n{}", said.join("\n")),
+        }
+    }
+}
+
 fn wait(child: &mut Child, within: Duration) -> Option<i32> {
     let start = Instant::now();
     while start.elapsed() < within {
@@ -448,8 +473,9 @@ impl Set {
     }
 
     /// Starts every engine and waits until each writes its member flow,
-    /// turns ready and commits ticks alike with the others.
-    fn start(&self) -> Engines {
+    /// turns ready and commits ticks alike with the others; with them, the
+    /// lines each said until it turned ready.
+    fn start(&self) -> (Engines, Vec<String>) {
         let children = Engines(
             self.engines
                 .iter()
@@ -471,19 +497,29 @@ impl Set {
         }
         // Once the set formed, the leader names a baseline, and every
         // engine commits ticks, each the same grains.
-        for (_, lines) in &children.0 {
-            wait_for(lines, "mfdk: ready");
-        }
+        let said: Vec<String> = children
+            .0
+            .iter()
+            .map(|(_, lines)| wait_for(lines, "mfdk: ready"))
+            .collect();
         self.commit_alike(self.engines.len());
-        children
+        (children, said)
     }
 
-    /// Runs every engine until each writes its member flow, the set forms
-    /// and every engine commits ticks alike, then ends each with a
-    /// SIGTERM, exit 0: with no API to read, each finds every other engine
-    /// departing.
+    /// Runs every engine until each writes its member flow, the set forms,
+    /// every engine commits ticks alike and each one that withdrew resumed,
+    /// then ends each with a SIGTERM, exit 0: with no API to read, each
+    /// finds every other engine departing.
     fn run(&self) {
-        let mut children = self.start();
+        let (mut children, said) = self.start();
+        // An engine withholds the ticks it computes before the set takes
+        // it in, and withdraws. A naming resumes the one it names first;
+        // every other resumes once a unit it hashed from what it committed
+        // equals the unit of every peer that committed it.
+        let withdrew = (children.0.iter().zip(&said))
+            .filter(|((_, lines), said)| resumed(lines, said))
+            .count();
+        assert!(withdrew > 0, "no engine withdrew");
         for (child, _) in &mut children.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
@@ -733,7 +769,7 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut set = Set::new("roll", 3, false);
     set.api(&runtime, "tc-2");
-    let mut children = set.start();
+    let (mut children, _) = set.start();
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();

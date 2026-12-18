@@ -31,6 +31,7 @@ pub mod catch;
 pub mod exit;
 pub mod replica;
 pub mod start;
+pub mod verifier;
 
 use std::io::Write;
 use std::sync::OnceLock;
@@ -66,6 +67,7 @@ use serde_json::Value;
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::start::Booked;
+use crate::verifier::{Hashed, Verifier};
 
 /// The argument that prints the descriptor and exits.
 pub const DESCRIBE: &str = "--mfdk-describe";
@@ -708,6 +710,18 @@ where
     }
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
+    // What the verifier reads back of each member flow, the lane's order.
+    let hashed: Vec<(String, Hashed)> = outputs
+        .iter()
+        .zip(&booking.outputs)
+        .map(|(o, b)| {
+            let full = component["outputs"][b.entry]["verify"] == "full";
+            (o.def.id.clone(), Hashed::of(&o.def.essence, full))
+        })
+        .collect();
+    let seed = booking.replica.as_ref().map_or(0, |r| {
+        u64::from_le_bytes(r.config_hash[..8].try_into().expect("eight bytes"))
+    });
     let discrete: Vec<bool> = outputs
         .iter()
         .map(|o| !matches!(o.def.essence, Essence::Audio { .. }))
@@ -777,6 +791,31 @@ where
                 return e;
             }
         }
+        // The verifier hashes each unit the lane committed, read back
+        // from the member flows, for the contact core's reports.
+        let (committed, ticks) = std::sync::mpsc::channel();
+        let committed = replica.as_ref().map(|_| committed);
+        if let Some((r, _)) = &replica {
+            let (stop, domain, hashed) = (&stop, &domain, &hashed);
+            let spawned = control.spawn(s, "verifier", move || {
+                let opened = Verifier::open(domain, hashed, math, (rate, block), seed);
+                let mut verifier = match opened {
+                    Ok(v) => v,
+                    Err((flow, absent)) => {
+                        let why = not_opened(&absent);
+                        return eprintln!("mfdk: member flow {flow} does not read back: {why}");
+                    }
+                };
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(tick) = ticks.recv_timeout(POLL) {
+                        verifier.committed(tick, |u| r.exchange.with(|c, _| c.record_unit(u)));
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
             let (stop, splices) = (&stop, &splices);
@@ -830,6 +869,7 @@ where
         // When the lane was asked to stop, and how long its thread and the
         // release of its writers may take from then.
         let mut term: Option<(Instant, Duration)> = None;
+        let mut was_withdrawn = false;
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
         let mut draining: Option<(Drain, Instant)> = None;
@@ -890,6 +930,17 @@ where
             // counts.
             let now = math.now();
             while let Some(report) = reports.pop() {
+                if let (
+                    Some(c),
+                    Report::Tick {
+                        tick,
+                        fate: Fate::Committed,
+                        ..
+                    },
+                ) = (&committed, report)
+                {
+                    let _ = c.send(tick);
+                }
                 if let Report::Margin { input, margin } = report {
                     // The lane raised it, past no overflow.
                     let _ = schedule.raise_margin(margin);
@@ -915,6 +966,13 @@ where
                 let name = &booking.inputs[input].name;
                 eprintln!("mfdk: input {name}: {}", not_opened(&absent));
             }
+            if let Some((r, _)) = &replica {
+                let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
+                if withdrawn != was_withdrawn {
+                    eprintln!("mfdk: {}", if withdrawn { "withdrawn" } else { "resumed" });
+                    was_withdrawn = withdrawn;
+                }
+            }
             report_ready(!unready && threads.fifo() && ready(&schedule, settled.newest, now));
         }
         let ended = lane_end
@@ -931,9 +989,9 @@ where
     Ok(ended)
 }
 
-/// A replica's control threads, the fence's decider and the leader, each
-/// running until the stop. Dropped, it joins them, so the scope raises no
-/// panic of theirs again and the process keeps its exit code.
+/// A replica's control threads, each running until the stop. Dropped, it
+/// joins them, so the scope raises no panic of theirs again and the
+/// process keeps its exit code.
 struct Control<'s>(Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>);
 
 impl<'s> Control<'s> {
