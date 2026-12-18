@@ -26,6 +26,10 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Commands in the log](concepts/commands.md): the envelope, stamping
   and the apply lead, admission and dedup, enabling commands, and the
   timeline.
+- [The live reducer](concepts/reducer.md): the thread that applies
+  committed commands to an engine's live state at their apply deadline,
+  in apply order, and pushes the params each tick reads; restore from a
+  snapshot and the reduced-through bound.
 - [MXL I/O](concepts/mxl-io.md): reading inputs by index, input state,
   source and fills, committed flows and `accept`, writing member flows
   with INVALID grains and zero blocks, member flow ids, the process's
