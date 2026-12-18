@@ -1923,7 +1923,18 @@ mod two_plus_w {
     use mfdk_replica::entry::{Body, Entry};
     use mfdk_replica::exchange::tai_now;
     use mfdk_replica::timeline::Commands;
-    use mfdk_replica::witness::{Params, Peer, Witness};
+    use mfdk_replica::witness::{Params, Peer, TURN, Witness};
+
+    /// Applies the witness's rules every [`TURN`] until one returns the
+    /// error the witness exits with.
+    async fn run(w: &mut Witness) -> Error {
+        loop {
+            if let Err(e) = w.turn(tai_now()).await {
+                return e;
+            }
+            tokio::time::sleep(TURN).await;
+        }
+    }
 
     fn draw() -> u64 {
         tai_now()
@@ -2198,7 +2209,7 @@ mod two_plus_w {
         s.exchanges[1] = Some(exchange(&ca, &e2, peers, c2));
         s.engines.push(e2);
 
-        let err = tokio::time::timeout(Duration::from_secs(60), s.witness.run())
+        let err = tokio::time::timeout(Duration::from_secs(60), run(&mut s.witness))
             .await
             .expect("the witness exits");
         assert!(matches!(err, Error::LogStranded), "{err}");
@@ -2305,8 +2316,8 @@ mod two_plus_w {
         let addr = membership.membership().get_node(&w).unwrap().addr.clone();
         let other = tempfile::tempdir().unwrap();
         let v = refuser(&ca, &other, w, addr).await;
-        let run = tokio::time::timeout(Duration::from_secs(2), s.witness.run()).await;
-        if let Ok(err) = run {
+        let ran = tokio::time::timeout(Duration::from_secs(2), run(&mut s.witness)).await;
+        if let Ok(err) = ran {
             panic!("the joined witness exited: {err}");
         }
         v.stop().await;
@@ -2333,7 +2344,7 @@ mod two_plus_w {
         assert!(w.store.is_empty());
         let other = tempfile::tempdir().unwrap();
         let v = refuser(&ca, &other, w.id, addr).await;
-        let err = tokio::time::timeout(Duration::from_secs(60), w.run())
+        let err = tokio::time::timeout(Duration::from_secs(60), run(&mut w))
             .await
             .expect("the witness exits");
         assert!(matches!(err, Error::NoCommonWire { .. }), "{err}");

@@ -59,8 +59,8 @@ pub const SLOT: &str = "w";
 /// How long a ready witness stays ready while it is not healthy.
 pub const T_UNREADY_NS: u64 = 5_000 * MS;
 
-/// How often [`Witness::run`] applies the rules.
-const TURN: Duration = Duration::from_millis(100);
+/// How often the witness applies its rules ([`Witness::turn`]).
+pub const TURN: Duration = Duration::from_millis(100);
 
 /// The leading value of the witness's own snapshot encoding. An engine
 /// snapshot's format is never 0.
@@ -395,20 +395,9 @@ impl Witness {
         Ok(ready)
     }
 
-    /// Applies the rules every 100 ms until one returns the error the
-    /// witness exits with.
-    pub async fn run(&mut self) -> Error {
-        loop {
-            if let Err(e) = self.turn(tai_now()).await {
-                return e;
-            }
-            tokio::time::sleep(TURN).await;
-        }
-    }
-
     /// Departs at SIGTERM, now: classifies from `api`, the witness's own
     /// StatefulSet, then takes its turns and steps the departure every
-    /// 100 ms until it leaves. It writes nothing, so it leaves once its
+    /// [`TURN`] until it leaves. It writes nothing, so it leaves once its
     /// Departure committed. Returns the step a deadline cut short, or the
     /// error it exits with.
     pub async fn depart(

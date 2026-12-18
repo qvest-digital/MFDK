@@ -30,19 +30,16 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 use std::{mem, ptr};
 
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Kube;
-use mfdk_replica::witness::{Params, Peer, Witness};
+use mfdk_replica::witness::{Params, Peer, TURN, Witness};
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MS: u64 = 1_000_000;
-/// How often the witness applies its rules.
-const TURN: Duration = Duration::from_millis(100);
 /// Where Kubernetes reads a container's termination message.
 const TERMINATION_LOG: &str = "/dev/termination-log";
 
