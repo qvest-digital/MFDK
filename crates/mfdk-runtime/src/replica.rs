@@ -250,8 +250,15 @@ impl Replica {
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
-        let (record, _) = Record::open(&PathBuf::from(need("MFDK_STORE")?).join("fault"))
+        let (record, recorded) = Record::open(&PathBuf::from(need("MFDK_STORE")?).join("fault"))
             .map_err(|e| Exit::error(format!("fault record: {e}")))?;
+        // A fault an earlier run recorded: a restart does not halt on it yet.
+        if let Some(r) = recorded {
+            let call = r.call.map_or("outside a call".to_owned(), |c| {
+                format!("in {:?} at tick {}", c.stage, c.tick)
+            });
+            eprintln!("mfdk: fault record: {:?} {call}", r.cause);
+        }
         let record: &'static Record = Box::leak(Box::new(record));
         fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
         timeline::guard(&store, known.clone()).map_err(exit)?;

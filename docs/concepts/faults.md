@@ -262,12 +262,14 @@ on by slot.
 
 ## On a replica's tick thread
 
-A replica of a hard-rt domain opens the record at `fault` in its store
-directory, `MFDK_STORE`, and installs the handler at start; its tick
-thread arms a slot and enters each `process` call with the tick's start,
-so a fatal signal in it is recorded. The call names no commands yet, and
-a restart does not yet halt on the record. A panic in `process` does not
-end the process, and writes no record:
+Every replica opens the record at `fault` in its store directory,
+`MFDK_STORE`, and installs the handler at start; a fault the record
+holds then is written to stderr as one line, `mfdk: fault record:`, with
+its cause and call. The tick thread of a hard-rt domain arms a slot and
+enters each `process` call with the tick's start, so a fatal signal in
+it is recorded. The call names no commands yet, and a restart does not
+yet halt on the record. A panic in `process` does not end the process,
+and writes no record:
 
 ```text
 tick thread                             decider thread, off RT
