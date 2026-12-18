@@ -29,6 +29,7 @@
 
 pub mod arrivals;
 pub mod catch;
+pub mod class3;
 pub mod exit;
 pub mod reducer;
 pub mod replica;
@@ -46,7 +47,7 @@ use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
 use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
-use mfdk_describe::tick::{Entry, Tick};
+use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
@@ -55,7 +56,8 @@ use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::UNITS;
 use mfdk_rt::clock::ClockSteps;
-use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
+use mfdk_rt::fault::Armed;
+use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
     Reports, Stop, continuous_rate,
@@ -65,7 +67,7 @@ use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
-use mfdk_rt::{hard, opener};
+use mfdk_rt::{donor, handoff, hard, opener};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::Value;
@@ -107,18 +109,39 @@ where
     F::Params: Send,
 {
     main::<F>(args, "hard-rt", |lane, clock, stop, signal, _, catch| {
-        let Some(mut catch) = catch else {
-            return Ok(hard::run(lane, |_, t, p| signal.process(t, p), clock, stop));
+        let Some(catch) = catch else {
+            return Ok(hard::run_step(lane, signal, clock, stop));
         };
-        let mut armed = catch
+        let armed = catch
             .arm()
             .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        let process = |_: u64, t: &mut Tick<'_>, p: &F::Params| {
-            let start = t.time();
-            catch.call(&mut armed, start, || signal.process(t, p))
+        let mut caught = Caught {
+            step: signal,
+            catch,
+            armed,
         };
-        Ok(hard::run(lane, process, clock, stop))
+        Ok(hard::run_step(lane, &mut caught, clock, stop))
     })
+}
+
+/// A step whose `process` runs under the fault record's catch, its
+/// settling as it is.
+struct Caught<'a, S> {
+    step: &'a mut S,
+    catch: Catch,
+    armed: Armed<'static>,
+}
+
+impl<P, S: hard::Step<P>> hard::Step<P> for Caught<'_, S> {
+    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
+        let (start, step) = (t.time(), &mut *self.step);
+        self.catch
+            .call(&mut self.armed, start, || step.process(tick, t, p))
+    }
+
+    fn settled(&mut self, tick: u64, next: u64) {
+        self.step.settled(tick, next);
+    }
 }
 
 /// Runs `F`'s soft-rt pull domain: `body` is the function's loop, on a
@@ -724,6 +747,27 @@ where
         }
         None => None,
     };
+    // A class-3 replica copies its state for a peer's core request, and a
+    // joiner takes the set's state over, both on the tick thread. The
+    // donor's buffer is made before the memory lock.
+    let mut donation = None;
+    if let Some((r, _)) = &replica
+        && component["state"]["class"] == "unbounded"
+    {
+        let max = component["state"]["signalMaxBytes"].as_u64().unwrap_or(0) as usize;
+        let (d, copier) = donor::donor(max);
+        // No replay offers a joiner the set's state yet.
+        let (_, taker) = handoff::slot();
+        signal = Signal::class3(Class3 {
+            copier,
+            taker,
+            snapshot: F::mfdk_signal,
+            built: r.built.clone(),
+        });
+        let (cores, calls) = tokio::sync::mpsc::channel(1);
+        r.donate(cores, max);
+        donation = Some((d, calls));
+    }
     let timing = Timing {
         margin: m,
         hold: replica.as_ref().map_or(0, |(_, t)| t.d),
@@ -939,6 +983,15 @@ where
                 if let Err(refused) = reducer::run(reducer, r, &ticks, first, stop) {
                     let _ = threads.refused.set(refused);
                 }
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
+        if let (Some((d, calls)), Some((r, _))) = (donation.as_mut(), &replica) {
+            let (stop, built) = (&stop, &r.built);
+            let spawned = control.spawn(s, "donor", move || {
+                class3::donate(calls, d, F::COMPUTE_VERSION, built, stop)
             });
             if let Err(e) = spawned {
                 return e;

@@ -16,17 +16,56 @@ use crate::hard::Step;
 /// with `Default` before the first tick. Its `process` calls the entry
 /// point `#[mfdk::function]` emits, so a pull loop runs the compiled
 /// `process` golden mode runs.
-#[derive(Debug, Default)]
-pub struct Signal<F>(F);
+/// On a class-3 replica each hard-rt tick runs through its [`Class3`]
+/// ([`Signal::class3`]).
+pub struct Signal<F> {
+    state: Box<F>,
+    class3: Option<Class3<F>>,
+}
+
+impl<F: Default> Default for Signal<F> {
+    fn default() -> Self {
+        Signal {
+            state: Box::default(),
+            class3: None,
+        }
+    }
+}
 
 impl<F: Entry> Signal<F> {
     pub fn process(&mut self, t: &mut Tick<'_>, p: &F::Params) -> Outcome {
-        self.0.mfdk_process(t, p)
+        self.state.mfdk_process(t, p)
     }
 
     /// The state as a [`Snapshot`], when the function's type derives it.
     pub fn snapshot(&mut self) -> Option<&mut dyn Snapshot> {
-        self.0.mfdk_signal()
+        self.state.mfdk_signal()
+    }
+}
+
+impl<F: Default> Signal<F> {
+    /// A class-3 replica's state, which runs each tick as
+    /// [`Class3Step`] does.
+    pub fn class3(class3: Class3<F>) -> Self {
+        Signal {
+            class3: Some(class3),
+            ..Signal::default()
+        }
+    }
+}
+
+impl<F: Entry> Step<F::Params> for Signal<F> {
+    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &F::Params) -> Outcome {
+        match &mut self.class3 {
+            Some(class3) => class3.step(&mut self.state, tick, |f| f.mfdk_process(t, p)),
+            None => self.state.mfdk_process(t, p),
+        }
+    }
+
+    fn settled(&mut self, tick: u64, next: u64) {
+        if let Some(class3) = &mut self.class3 {
+            class3.copy(&mut self.state, tick, next);
+        }
     }
 }
 
