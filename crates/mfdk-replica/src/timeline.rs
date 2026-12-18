@@ -1888,9 +1888,10 @@ pub(crate) mod tests {
     }
 
     // A replica that faulted at 2 S and one that never did, behind when
-    // the Void of command 2 committed, reach A_v on the same state. In the
-    // hold and past it, at the same log index and boundary, their
-    // snapshots are equal: the hold is the faulted replica's own and is
+    // the Void of command 2 committed, reach A_v on the same state. At the
+    // same log index and the same reduced boundary their snapshots are
+    // equal: in the hold, both at S, before either takes command 3, and
+    // past it, both at 6 S. The hold is the faulted replica's own and is
     // not in a snapshot.
     #[test]
     fn snapshots_of_a_faulted_and_an_unfaulted_replica_are_equal() {

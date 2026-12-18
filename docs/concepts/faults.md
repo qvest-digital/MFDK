@@ -255,18 +255,20 @@ Until processing resumes, the reducer's take reaches into the hold only
 at its end, the latest A_v among the Voids applied so far, and then
 takes the hold's commands in one step. The hold is the replica's own,
 from its own fault, so a snapshot does not carry it, and every replica
-encodes the same snapshot at the same log index. A replica that installs
-a snapshot or restarts during a hold takes the hold's commands at their
-ticks, and a later Void of one of them marks it diverged once more, and
-it resyncs. The leader writes one entry per Void, so a replica can take
-between two Voids of one fault. Each Void has its own A_v, stamped at
-least the lead past the estimate, or it is not written. A later Void
-with an A_v no later than the hold's end therefore commits before the
-take reaches into the hold, and finds the hold's commands pending, as on
-a replica that applied the Voids together. One with a later A_v commits
-before every replica takes the tick at its own A_v. A replica whose
-narrower fault resumed before such a Void, and which has applied the
-command it voids, is marked diverged and resyncs.
+encodes the same snapshot at the same log index and the same reduced
+boundary, which a replica in a hold reaches from A_v on. A replica that
+installs a snapshot or restarts during a hold takes the hold's commands
+at their ticks, and a later Void of one of them marks it diverged: loud
+and bounded, it diverges and resyncs once. The leader writes one entry
+per Void, so a replica can take between two Voids of one fault. Each
+Void has its own A_v, stamped at least the lead past the estimate, or it
+is not written. A later Void with an A_v no later than the hold's end
+therefore commits before the take reaches into the hold, and finds the
+hold's commands pending, as on a replica that applied the Voids
+together. One with a later A_v commits before every replica takes the
+tick at its own A_v. A replica whose narrower fault resumed before such
+a Void, and which has applied the command it voids, is marked diverged
+and resyncs.
 
 A Void takes effect at the `Commands::record` of a take that reaches
 A_v, unless the replica holds it unresolved: it learned the Void's
