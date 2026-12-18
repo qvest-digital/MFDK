@@ -1917,6 +1917,14 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     }
 
     /// What to do with pending tick `p` at `now`, or `None` to wait.
+    /// Whether a clock step fences a tick whose earliest commit is
+    /// `earliest` ([`Fence::clock_fenced`]).
+    pub(crate) fn clock_fenced(&self, earliest: u64) -> bool {
+        self.fence
+            .as_deref()
+            .is_some_and(|f| f.clock_fenced(earliest))
+    }
+
     pub(crate) fn verdict(&mut self, p: &Pending, now: u64) -> Option<Verdict> {
         let profile = self.schedule.profile();
         let allowance = self.schedule.allowance();
@@ -2002,6 +2010,17 @@ pub(crate) fn fate(verdict: &Verdict, singleton: bool) -> Fate {
     }
 }
 
+/// `reason` for a withheld tick of a replica, or [`Reason::Clock`] when
+/// `fenced`, a clock step fences the tick ([`Fence::clock_fenced`]): a
+/// tick withheld late, by the fence or degraded is then withheld for the
+/// clock. A forward step makes the ticks it jumps late.
+pub(crate) fn clocked(reason: Reason, fenced: bool) -> Reason {
+    match reason {
+        Reason::Late | Reason::Fence | Reason::Degraded if fenced => Reason::Clock,
+        reason => reason,
+    }
+}
+
 /// What to do with pending tick `p` at `now`, or `None` to wait.
 pub(crate) fn verdict(
     profile: Profile,
@@ -2011,7 +2030,11 @@ pub(crate) fn verdict(
     now: u64,
 ) -> Option<Verdict> {
     let t = &p.times;
+    let fenced = |fence: &Option<&mut dyn Fence>| {
+        fence.as_deref().is_some_and(|f| f.clock_fenced(t.earliest))
+    };
     if let Some(reason) = p.withheld {
+        let reason = clocked(reason, fenced(&fence));
         return (now >= t.withhold).then_some(Verdict::Withhold(reason));
     }
     if now < t.earliest {
@@ -2027,7 +2050,8 @@ pub(crate) fn verdict(
         }),
         Profile::Replicated => {
             if p.done > t.bound {
-                return (now >= t.withhold).then_some(Verdict::Withhold(Reason::Late));
+                let reason = clocked(Reason::Late, fenced(&fence));
+                return (now >= t.withhold).then_some(Verdict::Withhold(reason));
             }
             let suspect = matches!(p.outcome, Outcome::Suspect(_));
             let held = Held {
@@ -2041,17 +2065,18 @@ pub(crate) fn verdict(
                 Some(fence) => fence.decide(&held, now),
                 None => Some(false),
             };
-            let clock = fence.as_ref().is_some_and(|f| f.clock_fenced(t.earliest));
+            // Read after the decision: an answer given before a step
+            // counted since is not written.
+            let clock = fenced(&fence);
             let withhold = || {
-                Verdict::Withhold(match (suspect, clock, p.digest) {
-                    (true, ..) => Reason::Suspect,
-                    (false, true, _) => Reason::Clock,
-                    (false, false, 0) => Reason::Fence,
-                    _ => Reason::Degraded,
+                Verdict::Withhold(match (suspect, p.digest) {
+                    (true, _) => Reason::Suspect,
+                    (false, 0) => clocked(Reason::Fence, clock),
+                    _ => clocked(Reason::Degraded, clock),
                 })
             };
             match decision {
-                Some(true) if suspect => Some(withhold()),
+                Some(true) if suspect || clock => Some(withhold()),
                 Some(true) if p.outcome == Outcome::Invalid => Some(Verdict::Commit(Fate::Invalid)),
                 Some(true) => Some(Verdict::Commit(Fate::Committed)),
                 Some(false) => Some(withhold()),
@@ -2381,6 +2406,61 @@ mod tests {
             reason(T.earliest, Outcome::Suspect("x"), 0),
             withheld(Reason::Suspect)
         );
+    }
+
+    // A forward step makes the ticks it jumps late: a replica's tick past
+    // its bound that a step fences is withheld for the clock, and so is one
+    // queued withheld late. One withheld for another reason keeps it.
+    #[test]
+    fn a_late_tick_a_clock_step_fences_is_withheld_for_the_clock() {
+        let reason = |from: u64, queued: Option<Reason>| {
+            let p = Pending {
+                withheld: queued,
+                ..pending(Outcome::Write, T.bound + 1, 9)
+            };
+            let fence: &mut dyn Fence = &mut Stepped(from);
+            verdict(Profile::Replicated, 0, Some(fence), &p, T.withhold)
+        };
+        let withheld = |r| Some(Verdict::Withhold(r));
+        assert_eq!(reason(T.earliest, None), withheld(Reason::Clock));
+        let late = Some(Reason::Late);
+        assert_eq!(reason(T.earliest, late), withheld(Reason::Clock));
+        let fpenv = Some(Reason::Fpenv);
+        assert_eq!(reason(T.earliest, fpenv), withheld(Reason::Fpenv));
+        assert_eq!(reason(T.earliest + 1, None), withheld(Reason::Late));
+    }
+
+    /// Answers every tick committed, and fences by `steps`.
+    struct Answered(Arc<ClockSteps>);
+
+    impl Fence for Answered {
+        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+            Some(true)
+        }
+
+        fn clock_fenced(&self, earliest: u64) -> bool {
+            self.0.fences(earliest)
+        }
+    }
+
+    // A commit the decider answered before it took a step is not written
+    // once the scheduler counted the step: the tick is withheld for the
+    // clock until the release, and commits again once released before its
+    // earliest commit.
+    #[test]
+    fn a_commit_answered_before_a_counted_step_is_withheld() {
+        let steps = Arc::new(ClockSteps::new(6_000_000));
+        let p = pending(Outcome::Write, T.due, 9);
+        let decided = || {
+            let fence: &mut dyn Fence = &mut Answered(steps.clone());
+            verdict(Profile::Replicated, 0, Some(fence), &p, T.earliest)
+        };
+        let committed = Some(Verdict::Commit(Fate::Committed));
+        assert_eq!(decided(), committed);
+        steps.step(T.due);
+        assert_eq!(decided(), Some(Verdict::Withhold(Reason::Clock)));
+        steps.release(steps.count(), T.earliest);
+        assert_eq!(decided(), committed);
     }
 
     // A tick the runtime withheld waits for its last instant, so readers

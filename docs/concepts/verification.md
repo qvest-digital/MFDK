@@ -63,13 +63,18 @@ decides a tick, and withholds every tick whose earliest commit,
 `due + K`, comes before the voter is verified again, however late the
 tick is decided; once verified, it releases the fence, and a tick whose
 earliest commit is at or after the release commits as before. The lane
-reports such a tick withheld with the reason `Clock`. On a step,
-`Contact::clock_step` drops every exchange the voter holds, and its
-reports carry the step instant; each peer drops the exchanges measured
-across it. The voter stays unverified until fresh exchanges place it
-again. An echo of a report the voter sent before its step is no
-exchange, and neither is a peer's report sent before it received the
-report it echoes.
+reports such a tick withheld with the reason `Clock`, and writes no
+commit for it from the count on, also not one the decider answered
+before it took the step. A step counts from the scheduler's next wake
+after it; a pull host's function thread commits between its clock
+thread's wakes, so a tick it commits after the step and before that wake
+is not fenced. On a step, `Contact::clock_step` drops every exchange the
+voter holds, and its reports carry the step instant; each peer drops the
+exchanges measured across it. The voter stays unverified until fresh
+exchanges place it again, so a step that leaves its clock more than g
+from every peer keeps its ticks fenced for as long as the offset lasts.
+An echo of a report the voter sent before its step is no exchange, and
+neither is a peer's report sent before it received the report it echoes.
 
 After a backward step no tick is computed twice: the next tick to
 compute stays the next one, and each sleep of the hosts lasts a tick
@@ -77,11 +82,11 @@ period at most. A sleep reads TAI when it starts and sleeps the time
 left, at most a period, on `CLOCK_MONOTONIC`, which a step does not
 move, so a step before or during a sleep lengthens it past neither. The
 scheduler idles a period at a time until the clock reaches that tick's
-due time again. After a forward step the ticks it
-jumped are due at once and computed in order, each past its bound and
-withheld, within the catch-up budget; beyond it a replica stops as
-`Beyond` and a singleton resumes at the newest due tick
-([scheduler](scheduler.md)).
+due time again. After a forward step the ticks it jumped are due at once
+and computed in order, within the catch-up budget: a replica withholds
+each with the reason `Clock`, late or not, and a singleton writes each
+by its lateness. Beyond the budget a replica stops as `Beyond` and a
+singleton resumes at the newest due tick ([scheduler](scheduler.md)).
 
 ### Clock verdicts
 

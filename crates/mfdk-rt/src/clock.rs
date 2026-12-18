@@ -92,9 +92,10 @@ impl ClockSteps {
 
     /// Releases the fence of the first `count` steps at TAI `at`: the
     /// replica is verified again after them. A tick whose earliest commit
-    /// comes before `at` stays fenced.
+    /// comes before `at` stays fenced, and so does one before an earlier
+    /// release, which after a backward step can lie later than `at`.
     pub fn release(&self, count: u64, at: u64) {
-        self.released_at.store(at, Ordering::Relaxed);
+        self.released_at.fetch_max(at, Ordering::Relaxed);
         self.released.store(count, Ordering::Release);
     }
 
@@ -236,5 +237,19 @@ mod tests {
         watch.take(at(40 * MS, 148 * MS));
         assert_eq!(shared.take(), Some(148 * MS));
         assert_eq!(shared.take(), None);
+    }
+
+    // A release after a backward step reads an instant before the last
+    // one: a tick the last release fenced stays fenced.
+    #[test]
+    fn a_release_never_moves_back() {
+        let steps = ClockSteps::new(6 * MS);
+        steps.step(100 * MS);
+        steps.release(steps.count(), 150 * MS);
+        steps.step(50 * MS);
+        steps.release(steps.count(), 120 * MS);
+        assert!(!steps.fences(u64::MAX), "both steps released");
+        assert!(steps.fences(130 * MS));
+        assert!(!steps.fences(150 * MS));
     }
 }

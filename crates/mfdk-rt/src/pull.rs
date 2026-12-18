@@ -204,9 +204,12 @@ fn commit<M: IndexMath + Copy>(
         let verdict = match front {
             // Withheld here before the step handed it over.
             Some(p) if p.tick < k => {
+                let fenced = fence
+                    .as_deref()
+                    .is_some_and(|f| f.clock_fenced(p.times.earliest));
                 commits.report(Report::Tick {
                     tick: p.tick,
-                    fate: withheld(&schedule, p.withheld.unwrap_or(Reason::Late)),
+                    fate: withheld(&schedule, p.withheld.unwrap_or(Reason::Late), fenced),
                     digest: p.digest,
                 });
                 front = None;
@@ -216,7 +219,13 @@ fn commit<M: IndexMath + Copy>(
                 let fence = fence.as_deref_mut().map(|f| f as &mut dyn Fence);
                 lane::verdict(schedule.profile(), schedule.allowance(), fence, &p, now)
             }
-            _ => (now >= times.withhold).then_some(Verdict::Withhold(Reason::Late)),
+            _ => {
+                let fenced = fence
+                    .as_deref()
+                    .is_some_and(|f| f.clock_fenced(times.earliest));
+                let reason = lane::clocked(Reason::Late, fenced);
+                (now >= times.withhold).then_some(Verdict::Withhold(reason))
+            }
         };
         let Some(verdict) = verdict else {
             let wake = match front {
@@ -588,11 +597,16 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 }
                 Some((fate, p.digest))
             }
-            Some(p) => Some((
-                withheld(&lane.schedule, p.withheld.unwrap_or(Reason::Late)),
-                p.digest,
-            )),
-            None => Some((withheld(&lane.schedule, Reason::Late), 0)),
+            Some(p) => {
+                let fenced = lane.clock_fenced(p.times.earliest);
+                let reason = p.withheld.unwrap_or(Reason::Late);
+                Some((withheld(&lane.schedule, reason, fenced), p.digest))
+            }
+            None => {
+                let times = lane.schedule.times(self.tick);
+                let fenced = times.is_some_and(|t| lane.clock_fenced(t.earliest));
+                Some((withheld(&lane.schedule, Reason::Late, fenced), 0))
+            }
         };
         let outputs = Arc::clone(&lane.outputs);
         for (output, o) in outputs.iter().enumerate() {
@@ -625,10 +639,11 @@ impl<P, M: IndexMath, C: Clock> Drop for PullTick<'_, '_, '_, P, M, C> {
     }
 }
 
-/// The fate of a tick the runtime withheld for `reason`.
-fn withheld<M: IndexMath>(schedule: &Schedule<M>, reason: Reason) -> Fate {
+/// The fate of a tick the runtime withheld for `reason`, a replica's for
+/// the clock where `fenced` ([`lane::clocked`]).
+fn withheld<M: IndexMath>(schedule: &Schedule<M>, reason: Reason, fenced: bool) -> Fate {
     match schedule.profile() {
         Profile::Singleton => Fate::Filled(reason),
-        Profile::Replicated => Fate::Withheld(reason),
+        Profile::Replicated => Fate::Withheld(lane::clocked(reason, fenced)),
     }
 }
