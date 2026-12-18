@@ -104,9 +104,8 @@ where
                 }
             };
             match pull::run(lane, clock, stop, class, |puller| body(puller, signal)) {
-                Ok(Ok(())) => Ok(Stop::Stopped),
-                Ok(Err(stop)) => Ok(stop),
-                Err(e) => Err(lane_refused(e)),
+                Ok(()) => Ok(Stop::Stopped),
+                Err(stop) => Ok(stop),
             }
         },
     )
@@ -215,8 +214,10 @@ impl Settled {
     fn take(&mut self, report: Report, outputs: &[Booked]) -> Option<String> {
         match report {
             // A tick's failed writes are reported before the tick.
+            // The pull host's clock thread reports the ticks it commits
+            // apart from the lane's other reports, so they come out of order.
             Report::Tick { tick, .. } if self.failed != Some(tick) => {
-                self.newest = Some(tick);
+                self.newest = self.newest.max(Some(tick));
                 None
             }
             Report::WriteFailed { output, tick } => {
@@ -341,9 +342,6 @@ fn lane_refused(e: LaneError) -> Exit {
             "input {port}: a frame cap on an input that is not video"
         )),
         LaneError::NoFence => Exit::refused("a replicated profile without a fence"),
-        LaneError::PullAudio { port } => Exit::refused(format!(
-            "output {port}: an audio output, which the pull host does not run"
-        )),
     }
 }
 
@@ -915,6 +913,28 @@ mod tests {
                 .as_deref(),
             Some("ticks 11 to 13 were not computed")
         );
+    }
+
+    // The pull host's clock thread reports the ticks it commits on a ring
+    // of its own, drained after the lane's: an older tick reported after a
+    // newer one leaves the newest written tick where it is.
+    #[test]
+    fn a_tick_reported_late_does_not_move_the_head_back() {
+        let outputs = [Booked {
+            name: "out".into(),
+            id: "f".into(),
+            entry: 0,
+        }];
+        let mut settled = Settled::default();
+        for tick in [8, 7] {
+            let report = Report::Tick {
+                tick,
+                fate: mfdk_rt::lane::Fate::Committed,
+                digest: 0,
+            };
+            assert_eq!(settled.take(report, &outputs), None);
+        }
+        assert_eq!(settled.newest, Some(8));
     }
 
     /// A descriptor with one hard-rt domain at 48000/1 whose block is the

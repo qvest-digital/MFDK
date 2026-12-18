@@ -142,6 +142,9 @@ later tick. The gate on pending ticks is the depth while an output
 writes grains, whose grain in place stays open until its commit, and
 the hold ring's blocks when every output is audio, so an audio tick
 waiting for its fence or its params does not hold the next ones back.
+Above depth 1 `process` writes tick k's grain into staging buffer
+`k % depth`, which keeps the tick it was opened for, so a tick
+committed after later ones ran writes its own grain.
 A replicated profile without a fence is refused when the lane is
 built.
 
@@ -209,9 +212,34 @@ it, so the heads keep moving while the function's thread is elsewhere.
 into scratch. When the clock thread claimed one output first, the step
 withholds the tick on the outputs it claimed before it releases them.
 A panic in `process` withholds the tick and ends the run with a fault.
-A video or data commit sleeps until the tick is committed or withheld;
-the pull host refuses an audio output, whose commit would wait for the
-fence too.
+A video or data commit sleeps until the tick is committed or withheld.
+
+In a lane whose outputs are all audio the clock thread is the commit
+stage, and the step claims no token. `process` renders tick k into
+block `k % n` of each output's hold ring of n blocks, which the step
+takes only once every output's token passed tick `k - n`, else the tick
+is late and computed into scratch. The step's commit hands the tick to
+the clock thread on a ring and returns at once. The clock thread takes
+the lane's fence while it runs, commits a tick handed over once its
+verdict is in, withholds each tick nobody handed over by its last
+instant, and reports what became of every tick handed over, after any
+write of it that failed.
+
+```mermaid
+sequenceDiagram
+  participant S as step
+  participant C as clock thread
+  S->>S: process tick k into block k % n
+  S->>C: hand k over; commit returns
+  S->>S: process tick k+1
+  C->>C: verdict for k: claim, copy block, commit, release
+  C-->>S: token passed k: block k % n free for k + n
+```
+
+A tick handed over after the clock thread withheld it is reported as
+withheld late. Each output also keeps, per block, the tick `process`
+opened it for, so a tick committed while later ones were rendered
+writes its own block.
 
 ## Priorities
 

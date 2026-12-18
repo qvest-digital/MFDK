@@ -16,6 +16,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, ptr, thread};
 
+use common::{Leave, Lockstep};
+
 use mfdk_describe::describe::{Audio, In, Out, Video};
 use mfdk_describe::describe::{Fill, Refuse};
 use mfdk_describe::tick::{InputState, Outcome, Read, Tick};
@@ -35,6 +37,8 @@ use mfdk_rt::setup;
 use mfdk_rt::{hard, opener, pull};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo, mxlInstance};
+
+mod common;
 
 const MS: u64 = 1_000_000;
 const OUTPUT: &str = "6a1f0c2e-9d3b-4e5a-8f7c-1b2d3e4f5a6b";
@@ -1276,6 +1280,302 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
         };
         assert_eq!(fate, want, "tick {tick}");
     }
+    // Each committed tick is the block `process` rendered for it, though
+    // later ticks were rendered before its fence passed it.
+    let reader = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Audio, rate)
+        .unwrap();
+    for &(tick, _) in fates.iter().filter(|(_, f)| *f == Fate::Committed).take(30) {
+        let view = reader.samples(tick * 48..(tick + 1) * 48).unwrap();
+        let [a, b] = view.channel(0);
+        assert!(a.iter().chain(b).all(|&x| x == 0x3f), "tick {tick}");
+    }
+}
+
+/// An audio output of one channel on the 48 kHz domain.
+fn audio_output() -> OutputSpec {
+    OutputSpec {
+        name: "out".into(),
+        def: FlowDef {
+            id: member_flow_id(OUTPUT, 0),
+            label: "test".into(),
+            group_hint: "test:audio".into(),
+            lateness: Some((48 * MS, 30 * MS)),
+            rate: Rate::new(48000, 1).unwrap(),
+            essence: Essence::Audio { channels: 1 },
+        },
+        fill: Fill::None,
+        constant: vec![],
+        events: None,
+    }
+}
+
+// The pull host's clock thread commits an audio lane's ticks: the step's
+// commit hands each one over and returns at once, though the replica's
+// fence holds every tick longer than the catch-up budget of two ticks,
+// and each committed tick is the block `process` rendered for it. Both
+// threads run on a virtual clock, so a stalled runner cannot put the
+// replica beyond its budget.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_audio_replica_is_committed_by_the_clock_thread() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull-audio");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    // The fence answers within the tick's hold.
+    let timing = Timing {
+        hold: 60 * MS,
+        ..timing()
+    };
+    let schedule = Schedule::new(math, rate, 480, 1, true, Profile::Replicated, timing).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![audio_output()],
+        Some(Box::new(After(25 * MS))),
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(start, 2);
+    let ended = pull::run(
+        &mut lane,
+        &clock,
+        &stop,
+        || {},
+        |puller| {
+            let _leave = Leave(&clock);
+            assert!(mfdk_rt::fpenv::set());
+            for _ in 0..20 {
+                let mut tick = puller.next_tick()?;
+                let byte = 0x30 + (tick.index() % 8) as u8;
+                tick.run(|t, _| {
+                    let (_, mut outs) = t.split();
+                    let block = outs.samples(AUDIO);
+                    for part in block.channel(0) {
+                        part.fill(byte);
+                    }
+                    Outcome::Write
+                })?;
+                // The commit returns at once: the clock did not move.
+                let handed = clock.now();
+                assert_eq!(tick.commit(), None);
+                assert_eq!(clock.now(), handed);
+            }
+            // The fence passes the last tick handed over 25 ms after its
+            // earliest commit.
+            clock.sleep_until(clock.now() + 80 * MS);
+            Ok::<_, Stop>(())
+        },
+    );
+    assert_eq!(ended, Ok(()));
+    let fates = fates(&mut reports);
+    assert_eq!(
+        fates,
+        (first..first + 20)
+            .map(|t| (t, Fate::Committed))
+            .collect::<Vec<_>>()
+    );
+    let reader = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Audio, rate)
+        .unwrap();
+    // The last four ticks, which the flow's history still holds.
+    for tick in first + 16..first + 20 {
+        let view = reader.samples(tick * 480..(tick + 1) * 480).unwrap();
+        let [a, b] = view.channel(0);
+        let byte = 0x30 + (tick % 8) as u8;
+        assert!(a.iter().chain(b).all(|&x| x == byte), "tick {tick}");
+    }
+}
+
+// A singleton's audio tick handed over is committed while the function's
+// thread is away, and the ticks it is away for are written with the fill,
+// silence, by their last instant.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_audio_tick_is_committed_while_the_function_is_away() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull-away");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 480, 1, true, Profile::Singleton, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![audio_output()],
+        None,
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(start, 2);
+    let fill = |t: &mut Tick<'_>, _: &u8| {
+        let (_, mut outs) = t.split();
+        for part in outs.samples(AUDIO).channel(0) {
+            part.fill(0x3f);
+        }
+        Outcome::Write
+    };
+    let reported = pull::run(
+        &mut lane,
+        &clock,
+        &stop,
+        || {},
+        |puller| {
+            let _leave = Leave(&clock);
+            let mut tick = puller.next_tick().unwrap();
+            tick.run(fill).unwrap();
+            assert_eq!(tick.commit(), None);
+            // Away past the next two ticks' last instants: the clock thread
+            // commits the tick handed over and fills the two.
+            clock.sleep_until(clock.now() + 60 * MS);
+            fates(&mut reports)
+        },
+    );
+    assert_eq!(reported, [(first, Fate::Committed)]);
+    let reader = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Audio, rate)
+        .unwrap();
+    for (tick, byte) in [(first, 0x3f), (first + 1, 0), (first + 2, 0)] {
+        let view = reader.samples(tick * 480..(tick + 1) * 480).unwrap();
+        let [a, b] = view.channel(0);
+        assert!(a.iter().chain(b).all(|&x| x == byte), "tick {tick}");
+    }
+}
+
+// A step holds two outputs' grains at once: each is written to its own
+// member flow.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn two_outputs_lent_at_once_are_written_to_their_flows() {
+    const OTHER: Out<Video> = Out::new("other");
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "two");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let mut other = output(Fill::None);
+    other.name = "other".into();
+    other.def.id = member_flow_id(INPUT, 0);
+    let outputs = vec![output(Fill::None), other];
+    let (mut lane, _reports, _opener) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], outputs, None).unwrap();
+    let end = schedule.times(first + 3).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let stopped = hard::run(
+        &mut lane,
+        |t, _| {
+            let (_, mut outs) = t.split();
+            let [out, other] = outs.get_disjoint_mut([&OUT, &OTHER]);
+            out.fill(0x11);
+            other.fill(0x22);
+            Outcome::Write
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    for (id, byte) in [
+        (member_flow_id(OUTPUT, 0), 0x11),
+        (member_flow_id(INPUT, 0), 0x22),
+    ] {
+        let reader = domain.reader(&id, Format::Video, rate()).unwrap();
+        let grain = reader.grain(first).unwrap();
+        assert!(grain.payload.iter().all(|&x| x == byte), "{id}");
+    }
+}
+
+// Tick k + 1 runs before tick k commits: at depth 3 at any rate, since a
+// singleton's tick commits at its earliest instant two ticks after it is
+// due, and at depth 2 when a replica's fence passes a tick after the next
+// one is due. Each committed grain is the one `process` staged for its own
+// tick, not INVALID.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_staged_grain_is_committed_after_later_ticks_ran() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let fenced = Timing {
+        hold: 60 * MS,
+        ..timing()
+    };
+    for (depth, profile, timing, fence) in [
+        (3, Profile::Singleton, timing(), None),
+        (
+            2,
+            Profile::Replicated,
+            fenced,
+            Some(Box::new(After(5 * MS)) as Box<dyn Fence + Send>),
+        ),
+    ] {
+        let dir = domain_dir(&libmxl, &format!("staged-{depth}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule = Schedule::new(math, rate(), 1, depth, false, profile, timing).unwrap();
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+        let outputs = vec![output(Fill::None)];
+        let (mut lane, mut reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            depth,
+            first,
+            taker,
+            vec![],
+            outputs,
+            fence,
+        )
+        .unwrap();
+        let end = schedule.times(first + 6).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let byte = |k: u64| 0x10 + (k % 8) as u8;
+        // A replica's tick thread computes under the denormal mode.
+        assert!(mfdk_rt::fpenv::set());
+        let stopped = hard::run(
+            &mut lane,
+            |t, _| {
+                let b = byte(t.index());
+                let (_, mut outs) = t.split();
+                outs.get_mut(OUT).fill(b);
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(stopped, Stop::Stopped);
+        let fates = fates(&mut reports);
+        assert!(fates.len() >= 4, "depth {depth}: {fates:?}");
+        let reader = domain
+            .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
+            .unwrap();
+        for (k, fate) in fates {
+            assert_eq!(fate, Fate::Committed, "depth {depth}, tick {k}");
+            let grain = reader
+                .grain(k)
+                .map(|g| g.payload.iter().all(|&x| x == byte(k)));
+            assert_eq!(grain, Ok(true), "depth {depth}, tick {k}");
+        }
+    }
 }
 
 // A replica's tick computed with the denormal mode unset, or left unset
@@ -1406,12 +1706,11 @@ fn a_pull_replica_withholds_a_tick_computed_without_the_denormal_mode() {
                                 copy(t, p)
                             })
                             .unwrap();
-                            fates.push(tick.commit());
+                            fates.push(tick.commit().unwrap());
                         }
                         fates
                     },
                 )
-                .unwrap()
             })
             .join()
             .unwrap()
@@ -1507,15 +1806,14 @@ fn a_pull_singleton_takes_input_states_and_writes_its_constant() {
                     }
                 })
                 .unwrap();
-                let fate = tick.commit();
+                let fate = tick.commit().unwrap();
                 if n == 3 {
                     withheld = Some((k, fate));
                 }
             }
             (seen, withheld)
         },
-    )
-    .unwrap();
+    );
     let live = InputState::Live;
     assert_eq!(
         seen,
@@ -1914,8 +2212,7 @@ fn a_pull_host_computes_the_ticks_its_function_misses() {
             let stopped = puller.next_tick().err();
             (before, after, written, late, stopped)
         },
-    )
-    .unwrap();
+    );
     // Ten ticks at 50 Hz in 300 ms, less the last instant's lag.
     assert!(after >= before + 10, "{before} -> {after}");
     assert_eq!(stopped, Some(Stop::Stopped));
@@ -1992,10 +2289,10 @@ fn a_pull_tick_the_clock_took_is_computed_and_a_panic_ends_the_run() {
                 copy(t, p)
             })
             .unwrap();
-            let fate = tick.commit();
+            let fate = tick.commit().unwrap();
             let mut tick = puller.next_tick().unwrap();
             let fault = tick.run(|_, _| panic!("a fault in process"));
-            let faulted = tick.commit();
+            let faulted = tick.commit().unwrap();
             (
                 computed == Some(k),
                 fate,
@@ -2004,8 +2301,7 @@ fn a_pull_tick_the_clock_took_is_computed_and_a_panic_ends_the_run() {
                 puller.next_tick().err(),
             )
         },
-    )
-    .unwrap();
+    );
     assert!(computed);
     assert_eq!(fate, Fate::Filled(Reason::Late));
     assert!(matches!(fault, Err(Stop::Fault { .. })), "{fault:?}");
@@ -2267,8 +2563,7 @@ fn a_foreign_commit_stops_a_pull_lane_for_exit_73() {
             }
             puller.next_tick().err()
         },
-    )
-    .unwrap();
+    );
     assert_eq!(
         stopped,
         Some(Stop::Foreign {
@@ -2328,8 +2623,7 @@ fn the_clock_threads_find_of_a_foreign_commit_stops_a_pull_lane() {
             });
             (k, stopped)
         },
-    )
-    .unwrap();
+    );
     assert_eq!(
         stopped,
         Some(Stop::Foreign {
@@ -2408,8 +2702,7 @@ fn a_find_the_body_never_saw_is_found_after_it_returns() {
             }
             k
         },
-    )
-    .unwrap();
+    );
     assert_eq!(foreign(&mut reports), []);
     let found = Stop::Foreign {
         output: 0,
