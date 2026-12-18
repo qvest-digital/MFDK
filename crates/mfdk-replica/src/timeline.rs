@@ -60,6 +60,185 @@ pub struct Commands {
     outcomes: Vec<(u64, CommandId, Admitted)>,
 }
 
+/// A snapshot's fields after its format and config hash and before the
+/// function state, and those after the function state, in the order
+/// [`Commands::encode`] writes them. Every reader takes them from here.
+type Before = (Admission, BTreeMap<Slot, Envelope>, u64);
+type After = (BTreeMap<(u64, u32), u8>, bool, Observed);
+
+fn undecodable(e: postcard::Error) -> Error {
+    Error::StateUndecodable(e.to_string())
+}
+
+/// A snapshot read up to its function state.
+struct Head<'a> {
+    config_hash: [u8; 32],
+    before: Before,
+    /// The bytes from the function state's length on.
+    rest: &'a [u8],
+}
+
+/// Reads a snapshot up to its function state, refusing one of another
+/// format. `None` if `bytes` ends first.
+fn head(bytes: &[u8]) -> Result<Option<Head<'_>>, Error> {
+    let more = |e| match e {
+        postcard::Error::DeserializeUnexpectedEnd => Ok(None),
+        e => Err(undecodable(e)),
+    };
+    let ((format, config_hash), rest) = match postcard::take_from_bytes::<(u16, [u8; 32])>(bytes) {
+        Ok(read) => read,
+        Err(e) => return more(e),
+    };
+    if format != SNAPSHOT_FORMAT {
+        return Err(Error::StateUndecodable(format!(
+            "snapshot format {format}, this build reads {SNAPSHOT_FORMAT}"
+        )));
+    }
+    match postcard::take_from_bytes::<Before>(rest) {
+        Ok((before, rest)) => Ok(Some(Head {
+            config_hash,
+            before,
+            rest,
+        })),
+        Err(e) => more(e),
+    }
+}
+
+fn whole(bytes: &[u8]) -> Result<Head<'_>, Error> {
+    head(bytes)?.ok_or_else(|| undecodable(postcard::Error::DeserializeUnexpectedEnd))
+}
+
+/// The observations of a [`Commands`] snapshot of any config hash: what
+/// a witness takes from an engine leader's snapshot. The function state
+/// is read in place, never copied.
+pub fn observed(bytes: &[u8]) -> Result<Observed, Error> {
+    let (_, rest): (&[u8], _) =
+        postcard::take_from_bytes(whole(bytes)?.rest).map_err(undecodable)?;
+    let (_, _, observed): After = postcard::from_bytes(rest).map_err(undecodable)?;
+    Ok(observed)
+}
+
+/// The most bytes of a snapshot outside its function state a [`Skim`]
+/// keeps: as many as the witness's store holds. The admission caps hold
+/// them to [`MFDK_STATE_MAX`](crate::store::MFDK_STATE_MAX) while the
+/// sender's engine lags by at most one lead; each further lead of lag
+/// adds a pending set.
+pub const SKIM_MAX: u64 = crate::witness::BOUND;
+
+/// A [`Commands`] snapshot as it streams in, without its function state.
+/// It keeps the bytes before and after the function state, at most
+/// [`SKIM_MAX`], and drops the function state's as they arrive, so what
+/// it holds never depends on the function's state size. Once the stream
+/// is whole, [`Skim::finish`] gives the snapshot with an empty function
+/// state. The witness receives an engine leader's snapshot this way
+/// ([`State::KEEPS_SNAPSHOT`]).
+#[derive(Default)]
+pub struct Skim {
+    /// The bytes kept; once the function state's length is read, it reads
+    /// 0 here.
+    kept: Vec<u8>,
+    /// Where the function state lies in the stream, once its length is
+    /// read.
+    dropped: Option<std::ops::Range<u64>>,
+    /// How far into the stream the bytes taken reach, and where the next
+    /// write goes.
+    taken: u64,
+    at: u64,
+    /// Why the stream cannot be read, once it cannot.
+    failed: Option<String>,
+}
+
+impl Skim {
+    /// Moves where the next write goes. openraft sends a chunk again from
+    /// where it sent it before, so bytes below what was taken are passed
+    /// over; a position past it leaves a gap, which fails the stream.
+    pub fn seek(&mut self, to: u64) {
+        if to > self.taken {
+            self.fail(format!("a gap from {} to {to}", self.taken));
+        }
+        self.at = to;
+    }
+
+    /// Where the next write goes.
+    pub fn position(&self) -> u64 {
+        self.at
+    }
+
+    /// Takes `bytes` at the position. It never fails here: a stream it
+    /// cannot read fails at [`Skim::finish`], so the install is refused.
+    pub fn write(&mut self, bytes: &[u8]) {
+        let seen = self.taken.saturating_sub(self.at).min(bytes.len() as u64) as usize;
+        self.at += bytes.len() as u64;
+        if self.failed.is_none() {
+            self.take(&bytes[seen..]);
+        }
+    }
+
+    /// The snapshot with an empty function state, once the stream is whole.
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
+        if let Some(why) = self.failed {
+            return Err(Error::StateUndecodable(why));
+        }
+        match self.dropped {
+            Some(d) if self.taken >= d.end => Ok(self.kept),
+            _ => Err(Error::StateUndecodable(
+                "the snapshot ends before its function state does".into(),
+            )),
+        }
+    }
+
+    /// Takes the stream's next `bytes`.
+    fn take(&mut self, bytes: &[u8]) {
+        let from = self.taken;
+        self.taken += bytes.len() as u64;
+        match &self.dropped {
+            Some(d) => {
+                let inside = d.end.saturating_sub(from).min(bytes.len() as u64) as usize;
+                self.kept.extend_from_slice(&bytes[inside..]);
+            }
+            None => {
+                self.kept.extend_from_slice(bytes);
+                self.read_head();
+            }
+        }
+        if self.kept.len() as u64 > SKIM_MAX {
+            self.fail(format!(
+                "more than {SKIM_MAX} bytes outside the function state"
+            ));
+        }
+    }
+
+    /// Once the bytes before the function state and its length are in,
+    /// sets the length to 0 and takes what arrived past it again.
+    fn read_head(&mut self) {
+        let (len_at, state_at, len) = match head(&self.kept) {
+            Ok(None) => return,
+            Err(e) => return self.fail(e),
+            Ok(Some(Head { rest, .. })) => match postcard::take_from_bytes::<usize>(rest) {
+                Ok((len, past)) => (
+                    self.kept.len() - rest.len(),
+                    self.kept.len() - past.len(),
+                    len as u64,
+                ),
+                Err(postcard::Error::DeserializeUnexpectedEnd) => return,
+                Err(e) => return self.fail(undecodable(e)),
+            },
+        };
+        let past = self.kept.split_off(state_at);
+        self.kept.truncate(len_at);
+        self.kept.push(0);
+        let start = state_at as u64;
+        self.taken = start;
+        self.dropped = Some(start..start + len);
+        self.take(&past);
+    }
+
+    fn fail(&mut self, why: impl std::fmt::Display) {
+        self.failed.get_or_insert(why.to_string());
+        self.kept = Vec::new();
+    }
+}
+
 /// Refuses, with exit 78, every entry `store` holds or later stores that
 /// enables or uses a command digest outside `known`.
 pub fn guard(store: &Store, known: BTreeMap<String, CommandDigest>) -> Result<(), Error> {
@@ -258,26 +437,17 @@ impl State for Commands {
     }
 
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let undecodable = |e: postcard::Error| Error::StateUndecodable(e.to_string());
-        let ((format, config_hash), rest): ((u16, [u8; 32]), _) =
-            postcard::take_from_bytes(bytes).map_err(undecodable)?;
-        if format != SNAPSHOT_FORMAT {
-            return Err(Error::StateUndecodable(format!(
-                "snapshot format {format}, this build reads {SNAPSHOT_FORMAT}"
-            )));
-        }
+        let Head {
+            config_hash,
+            before: (admission, pending, through),
+            rest,
+        } = whole(bytes)?;
         if config_hash != self.config_hash {
             return Err(Error::ConfigHash { of: "snapshot" });
         }
-        let (admission, pending, through, product, restamps, diverged, observed): (
-            Admission,
-            _,
-            _,
-            _,
-            _,
-            _,
-            _,
-        ) = postcard::from_bytes(rest).map_err(undecodable)?;
+        let (product, rest): (Vec<u8>, _) = postcard::take_from_bytes(rest).map_err(undecodable)?;
+        let (restamps, diverged, observed): After =
+            postcard::from_bytes(rest).map_err(undecodable)?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
         }
@@ -701,5 +871,104 @@ pub(crate) mod tests {
         let err = other.apply(at(1), Some(&enable)).unwrap_err();
         assert_eq!(err.exit_code(), 78);
         assert!(other.admission().enabled().is_empty());
+    }
+
+    /// A command log with a timing change, a pending command and the
+    /// function state `product`.
+    fn with_product(product: &[u8]) -> Commands {
+        let mut c = enabled();
+        let timing = crate::contact::Timing {
+            w: 30_000_000,
+            g: 9_000_000,
+            d: 12_000_000,
+            m: 0,
+            cap: 70_000_000,
+        };
+        let change = body(Body::Timing {
+            timing,
+            apply_ns: 5 * S,
+        });
+        c.apply(at(2), Some(&change)).unwrap();
+        let later = body(Body::Commands(vec![command(1, Some("k"), 9 * S)]));
+        c.apply(at(3), Some(&later)).unwrap();
+        c.advance(2 * S, |_| false, |_| product.to_vec());
+        c
+    }
+
+    // A witness reads the timing of an engine snapshot without knowing
+    // its config hash; a field added to the snapshot breaks this read too.
+    #[test]
+    fn the_observations_read_from_a_snapshot_are_the_ones_it_was_built_with() {
+        let c = with_product(b"function state");
+        assert!(!c.observed().timing.is_empty());
+        assert_eq!(observed(&c.encode()).unwrap(), *c.observed());
+        let mut later = c.encode();
+        later[0] = SNAPSHOT_FORMAT as u8 + 1;
+        assert_eq!(observed(&later).unwrap_err().exit_code(), 78);
+    }
+
+    fn skim(writes: &[&[u8]]) -> Result<Vec<u8>, Error> {
+        let mut skim = Skim::default();
+        for w in writes {
+            skim.write(w);
+        }
+        skim.finish()
+    }
+
+    // However the stream is cut into writes, a skim keeps the snapshot
+    // with an empty function state, which decodes to the same state but
+    // for the function state.
+    #[test]
+    fn a_skim_keeps_the_snapshot_without_its_function_state_however_it_is_cut() {
+        let c = with_product(&[0x5a; 300]);
+        let stream = c.encode();
+        let stripped = with_product(&[]).encode();
+        assert!(stripped.len() + 300 < stream.len());
+        for cut in 0..=stream.len() {
+            let (a, b) = stream.split_at(cut);
+            assert_eq!(skim(&[a, b]).unwrap(), stripped, "cut at {cut}");
+        }
+        let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(skim(&bytes).unwrap(), stripped);
+        let mut restored = known();
+        restored.decode(&stripped).unwrap();
+        assert_eq!(restored.observed(), c.observed());
+        assert_eq!(restored.product(), (2 * S, &[][..]));
+    }
+
+    // openraft sends a chunk again from where it sent it before, after a
+    // lost answer or from the start after a mismatch; the skim takes each
+    // byte once. A write past what it took leaves a gap and fails it.
+    #[test]
+    fn a_skim_takes_a_chunk_sent_again_once_and_fails_on_a_gap() {
+        let stream = with_product(&[0x5a; 300]).encode();
+        let stripped = with_product(&[]).encode();
+        let (a, b) = stream.split_at(stream.len() / 2);
+
+        let mut again = Skim::default();
+        again.write(a);
+        again.seek(0);
+        again.write(a);
+        again.seek(10);
+        again.write(&stream[10..]);
+        assert_eq!(again.position(), stream.len() as u64);
+        assert_eq!(again.finish().unwrap(), stripped);
+
+        let mut gap = Skim::default();
+        gap.write(a);
+        gap.seek(a.len() as u64 + 1);
+        gap.write(&b[1..]);
+        assert_eq!(gap.finish().unwrap_err().exit_code(), 78);
+    }
+
+    #[test]
+    fn a_skim_refuses_a_stream_it_cannot_read_whole() {
+        let stream = with_product(&[0x5a; 300]).encode();
+        let inside = stream.len() - 200;
+        assert_eq!(skim(&[&stream[..inside]]).unwrap_err().exit_code(), 78);
+        let mut later = stream.clone();
+        later[0] = SNAPSHOT_FORMAT as u8 + 1;
+        assert_eq!(skim(&[&later]).unwrap_err().exit_code(), 78);
+        assert_eq!(skim(&[b"\xff\xff\xff\xff"]).unwrap_err().exit_code(), 78);
     }
 }

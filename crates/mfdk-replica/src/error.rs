@@ -33,6 +33,13 @@ pub enum Error {
     /// hash: another `breaking` value or family member. Nothing is
     /// written, and the store is left as it is.
     ConfigHash { of: &'static str },
+    /// The witness leads, an engine voter in contact needs entries below
+    /// its log start, and no other engine voter is left to send it a
+    /// snapshot: no engine holds the state at that log start.
+    LogStranded,
+    /// openraft stopped on a write or apply the store refused, which
+    /// recorded the code to exit with ([`crate::store::Store::exit_code`]).
+    Stopped(u8),
     /// A file or socket operation failed.
     Io(io::Error),
 }
@@ -56,7 +63,8 @@ impl Error {
             | Error::UnknownDigest { .. }
             | Error::ConfigHash { .. } => 78,
             Error::Admission(_) => 70,
-            Error::StoreFull { .. } => 70,
+            Error::StoreFull { .. } | Error::LogStranded => 70,
+            Error::Stopped(code) => *code,
             Error::Io(_) => 1,
         }
     }
@@ -72,6 +80,8 @@ impl fmt::Display for Error {
             Error::StoreFull { bound, needed } => {
                 write!(f, "store_full: {needed} bytes needed, bound {bound}")
             }
+            Error::LogStranded => write!(f, "log_stranded: no engine holds the log start"),
+            Error::Stopped(code) => write!(f, "the log stopped on a refused write, exit {code}"),
             Error::NoCommonWire { ours, theirs } => write!(
                 f,
                 "no common wire version: ours {}..={}, theirs {}..={}",

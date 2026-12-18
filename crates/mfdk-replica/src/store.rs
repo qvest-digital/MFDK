@@ -12,6 +12,7 @@
 //! <dir>/config      the config hash the store is bound to, written once
 //! <dir>/log         frames: votes, entries, truncations, the purge point
 //! <dir>/snapshot    one frame of snapshot metadata, then the state bytes
+//! <dir>/incarnation the voter's incarnation, once drawn
 //! ```
 
 use std::collections::BTreeMap;
@@ -41,6 +42,7 @@ const FORMAT_FILE: &str = "format";
 const CONFIG_FILE: &str = "config";
 const LOG_FILE: &str = "log";
 const SNAPSHOT_FILE: &str = "snapshot";
+const INCARNATION_FILE: &str = "incarnation";
 
 /// A function's maximum state size when it declares none: the product
 /// state as the state codec encodes it.
@@ -108,6 +110,9 @@ pub enum Change<'a> {
     /// Every entry at or below it is applied in the snapshot's state or
     /// was overwritten, and the store no longer needs it.
     Installed(LogId<NodeId>),
+    /// The store holds a snapshot through this entry now, built or
+    /// installed.
+    Saved(LogId<NodeId>),
 }
 
 type Observer = Box<dyn Fn(Change<'_>) + Send>;
@@ -148,6 +153,8 @@ struct Inner {
     observer: Option<Observer>,
     /// Log bytes and entries above the last snapshot's last entry.
     since: (u64, u64),
+    /// The log bytes past which the next snapshot is due.
+    every: u64,
     /// The [`PurgeHold`]s alive, and whether a snapshot came due while
     /// one was.
     holds: u32,
@@ -212,6 +219,7 @@ impl Store {
             guard: None,
             observer: None,
             since: (0, 0),
+            every: SNAPSHOT_BYTES,
             holds: 0,
             deferred: false,
         };
@@ -235,7 +243,7 @@ impl Store {
                 .open(dir.join(LOG_FILE))?
                 .set_len(whole)?;
         }
-        for name in [LOG_FILE, SNAPSHOT_FILE, CONFIG_FILE] {
+        for name in [LOG_FILE, SNAPSHOT_FILE, CONFIG_FILE, INCARNATION_FILE] {
             match fs::remove_file(dir.join(format!("{name}.tmp"))) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -358,11 +366,78 @@ impl Store {
         g.snapshot_bytes = bytes.len() as u64;
         g.snapshot = Some((meta.clone(), data.to_vec()));
         g.since = since;
+        if let (Some(last), Some(f)) = (meta.last_log_id, &g.observer) {
+            f(Change::Saved(last));
+        }
         Ok(())
     }
 
-    /// Whether the next snapshot is due: [`SNAPSHOT_BYTES`] of log or
-    /// [`SNAPSHOT_ENTRIES`] entries above the last one's last entry.
+    /// Makes the next snapshot due every `bytes` of log instead of
+    /// [`SNAPSHOT_BYTES`].
+    pub fn snapshot_every(&self, bytes: u64) {
+        self.lock().every = bytes;
+    }
+
+    /// This voter's incarnation: the one the store records, or else
+    /// `draw()`, recorded before it is returned. A store that records none
+    /// is emptied first ([`Store::empty`]): nothing tells which voter acked
+    /// what it holds.
+    ///
+    /// ```
+    /// use mfdk_replica::store::Store;
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let store = Store::open(dir.path(), 1 << 20).unwrap();
+    /// assert_eq!(store.incarnation(|| 7).unwrap(), 7);
+    /// assert_eq!(store.incarnation(|| 8).unwrap(), 7);
+    /// store.empty().unwrap();
+    /// assert_eq!(store.incarnation(|| 8).unwrap(), 8);
+    /// ```
+    pub fn incarnation(&self, draw: impl FnOnce() -> u64) -> Result<u64, Error> {
+        let dir = self.lock().dir.clone();
+        match fs::read(dir.join(INCARNATION_FILE)) {
+            Ok(found) => {
+                let bytes = found.try_into().map_err(|_| Error::StoreUnreadable {
+                    file: INCARNATION_FILE,
+                    offset: 0,
+                })?;
+                Ok(u64::from_le_bytes(bytes))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.empty()?;
+                let drawn = draw();
+                write_by_rename(&dir, INCARNATION_FILE, &drawn.to_le_bytes())?;
+                Ok(drawn)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Empties the store in place: its incarnation, snapshot, log and vote
+    /// go, in that order, its format and config hash stay. The voter exits
+    /// next, and its next start draws a fresh incarnation, so it never
+    /// answers as the voter that acked what the store held.
+    pub fn empty(&self) -> Result<(), Error> {
+        let mut g = self.lock();
+        for name in [INCARNATION_FILE, SNAPSHOT_FILE] {
+            match fs::remove_file(g.dir.join(name)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        g.log.set_len(0)?;
+        g.log_bytes = 0;
+        g.snapshot_bytes = 0;
+        g.vote = None;
+        g.purged = None;
+        g.entries.clear();
+        g.snapshot = None;
+        g.since = (0, 0);
+        Ok(())
+    }
+
+    /// Whether the next snapshot is due: [`SNAPSHOT_BYTES`] of log, or
+    /// what [`Store::snapshot_every`] set, or [`SNAPSHOT_ENTRIES`] entries
+    /// above the last one's last entry.
     pub fn snapshot_due(&self) -> bool {
         self.lock().due()
     }
@@ -398,6 +473,12 @@ impl Store {
         self.lock().entries.get(&index).map(|(e, _)| e.clone())
     }
 
+    /// The last entry of the snapshot the store holds.
+    pub fn snapshot_index(&self) -> Option<u64> {
+        let g = self.lock();
+        g.snapshot.as_ref()?.0.last_log_id.map(|l| l.index)
+    }
+
     /// The last entry purged from the log; `None` while the log still
     /// starts at index 1.
     pub fn purged(&self) -> Option<LogId<NodeId>> {
@@ -422,15 +503,20 @@ impl Store {
         Ok(())
     }
 
-    /// Calls `f` with every entry the store holds, as [`Change::Held`] up
-    /// to its snapshot's last entry and as [`Change::Restored`] above it,
-    /// then with every later change to the log once it is written: a
-    /// truncation before any entry that replaces what it dropped, each
-    /// commit as the state machine applies it, and each snapshot it
-    /// installs.
+    /// Calls `f` with the snapshot the store holds, as [`Change::Saved`],
+    /// and every entry it holds, as [`Change::Held`] up to the snapshot's
+    /// last entry and as [`Change::Restored`] above it, then with every
+    /// later change to the log once it is written: a truncation before any
+    /// entry that replaces what it dropped, each commit as the state
+    /// machine applies it, and each snapshot it saves or installs. A voter
+    /// restarted on its store so reports its newest snapshot from the
+    /// start, not only after its next one.
     pub fn observe(&self, f: impl Fn(Change<'_>) + Send + 'static) {
         let mut g = self.lock();
         let applied = g.snapshot.as_ref().and_then(|(m, _)| m.last_log_id);
+        if let Some(last) = applied {
+            f(Change::Saved(last));
+        }
         for (entry, _) in g.entries.values() {
             if applied.is_some_and(|a| entry.log_id.index <= a.index) {
                 f(Change::Held(entry));
@@ -530,7 +616,7 @@ impl Drop for PurgeHold {
 impl Inner {
     fn due(&self) -> bool {
         let (bytes, entries) = self.since;
-        bytes >= SNAPSHOT_BYTES || entries >= SNAPSHOT_ENTRIES
+        bytes >= self.every || entries >= SNAPSHOT_ENTRIES
     }
 
     fn check(&mut self, needed: u64) -> Result<(), Error> {
@@ -1025,6 +1111,7 @@ mod tests {
                     }
                     Change::Committed(e) => (e.log_id.index, Some(u64::MAX)),
                     Change::Installed(l) => (l.index, Some(u64::MAX - 1)),
+                    Change::Saved(l) => (l.index, Some(u64::MAX - 2)),
                 })
             }
         });
@@ -1041,18 +1128,23 @@ mod tests {
 
     // After a restart an entry above the snapshot may still be
     // uncommitted, so the contact core must list it as stored; one at or
-    // below it is applied already.
+    // below it is applied already. The snapshot the store kept is
+    // reported from the start: a witness purges only below the snapshot
+    // each engine reports, and one reporting none holds every purge.
     #[test]
-    fn entries_above_the_snapshot_are_observed_as_restored_at_start() {
+    fn a_restart_observes_the_kept_snapshot_and_the_entries_above_it_as_restored() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 1 << 20).unwrap();
         store.keep(vec![entry(1, b"a"), entry(2, b"b")]).unwrap();
         store.save_snapshot(&snapshot_meta(1), b"state").unwrap();
+        drop(store);
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         store.observe({
             let seen = seen.clone();
             move |c| {
                 seen.lock().unwrap().push(match c {
+                    Change::Saved(l) => (l.index, "saved"),
                     Change::Held(e) => (e.log_id.index, "held"),
                     Change::Restored(e) => (e.log_id.index, "restored"),
                     _ => (0, "other"),
@@ -1061,7 +1153,10 @@ mod tests {
         });
         store.committed(&entry(2, b"b"));
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen, [(1, "held"), (2, "restored"), (0, "other")]);
+        assert_eq!(
+            seen,
+            [(1, "saved"), (1, "held"), (2, "restored"), (0, "other")]
+        );
     }
 
     #[test]
@@ -1284,5 +1379,39 @@ mod tests {
             store.lock().entries.keys().copied().collect::<Vec<_>>(),
             [1]
         );
+    }
+
+    // A store emptied in place keeps no record of what it acked and draws
+    // a fresh incarnation; one of a witness snapshots at its own trigger
+    // and tells the observer each snapshot it saved.
+    #[test]
+    fn an_emptied_store_draws_a_fresh_incarnation_and_saves_report_their_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 4 << 20).unwrap();
+        assert_eq!(store.incarnation(|| 1).unwrap(), 1);
+        store.snapshot_every(1 << 10);
+        store.keep(vec![entry(1, &[0; 600])]).unwrap();
+        assert!(!store.snapshot_due());
+        store.keep(vec![entry(2, &[0; 600])]).unwrap();
+        assert!(store.snapshot_due(), "past 1 KiB of log");
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        store.observe({
+            let saved = saved.clone();
+            move |c| {
+                if let Change::Saved(l) = c {
+                    saved.lock().unwrap().push(l.index);
+                }
+            }
+        });
+        store.save_snapshot(&snapshot_meta(2), b"").unwrap();
+        assert_eq!(*saved.lock().unwrap(), [2]);
+        assert_eq!(store.snapshot_index(), Some(2));
+
+        store.empty().unwrap();
+        assert!(store.is_empty());
+        drop(store);
+        let store = Store::open(dir.path(), 4 << 20).unwrap();
+        assert!(store.is_empty(), "nothing comes back after a restart");
+        assert_eq!(store.incarnation(|| 2).unwrap(), 2);
     }
 }

@@ -10,8 +10,6 @@
 //! apply deadline, and the [`quorum`] gate stops a leader no quorum
 //! acknowledges.
 
-use std::io::Cursor;
-
 pub mod admission;
 pub mod answer;
 pub mod baseline;
@@ -35,11 +33,34 @@ pub mod timeline;
 pub mod verify;
 pub mod wire;
 pub mod withhold;
+pub mod witness;
 
 pub use error::Error;
 
 /// A voter's id in the log.
 pub type NodeId = u64;
+
+/// The id of the voter of slot `slot` in its `incarnation`, in the
+/// instance whose cluster id is `cluster`. A fresh incarnation draws a
+/// fresh id, so it never answers as a voter that acked what it forgot.
+///
+/// ```
+/// use mfdk_replica::node_id;
+/// assert_eq!(node_id("c", "w", 1), node_id("c", "w", 1));
+/// assert_ne!(node_id("c", "w", 1), node_id("c", "w", 2));
+/// assert_ne!(node_id("c", "w", 1), node_id("c", "0", 1));
+/// ```
+pub fn node_id(cluster: &str, slot: &str, incarnation: u64) -> NodeId {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [cluster.as_bytes(), slot.as_bytes()] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.update(incarnation.to_le_bytes());
+    let digest = h.finalize();
+    NodeId::from_le_bytes(digest[..8].try_into().expect("8 bytes"))
+}
 
 openraft::declare_raft_types!(
     /// openraft's types for the log. An entry's body is bytes the layer
@@ -47,6 +68,7 @@ openraft::declare_raft_types!(
     pub TypeConfig:
         D = Vec<u8>,
         R = (),
+        SnapshotData = state::SnapshotBytes,
 );
 
 /// One voter's handle on the log.

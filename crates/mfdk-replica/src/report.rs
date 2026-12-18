@@ -84,6 +84,10 @@ pub struct Report {
     pub units: Vec<UnitRecord, UNITS>,
     /// What the sender reads of each input.
     pub inputs: Vec<InputRecord, INPUTS>,
+    /// The last entry of the newest snapshot the sender's store holds. A
+    /// witness purges its log only below the lowest an engine voter
+    /// reports, so either engine can catch up from it.
+    pub snapshot_index: Option<u64>,
 }
 
 /// One engine's view of one input.
@@ -370,6 +374,7 @@ pub(crate) fn full() -> Report {
             })
             .unwrap();
     }
+    r.snapshot_index = Some(u64::MAX);
     for _ in 0..UNITS {
         r.units
             .push(UnitRecord {
@@ -404,7 +409,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_096, 192));
+        assert_eq!((len, MAX_REPORT - len), (12_107, 181));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

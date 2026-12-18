@@ -287,6 +287,8 @@ pub struct Contact {
     /// The `Departure` entries this voter's log holds for voters of its
     /// newest configuration, and whether each committed.
     departures: Fixed<(LogId<NodeId>, Departure, bool), DEPARTURES>,
+    /// The last entry of the newest snapshot this voter's store holds.
+    snapshot_index: Option<u64>,
     out: Box<Report>,
 }
 
@@ -338,6 +340,7 @@ impl Contact {
             revision: None,
             departing: None,
             departures: Fixed::new(),
+            snapshot_index: None,
             out: Box::default(),
         }
     }
@@ -1176,6 +1179,7 @@ impl Contact {
         match change {
             Change::Truncated(from) => self.truncated(from),
             Change::Installed(last) => self.installed(last),
+            Change::Saved(last) => self.snapshot_index = Some(last.index),
             Change::Held(entry) => {
                 self.decode(entry);
             }
@@ -2028,6 +2032,42 @@ impl Contact {
         self.committed
     }
 
+    /// The newest commit this voter knows: its own, or one a voter it
+    /// heard directly reported.
+    pub fn known_commit(&self) -> Option<LogId<NodeId>> {
+        let reported = self.peers.iter().filter_map(|p| p.last.as_ref()?.committed);
+        reported.chain(self.committed).max()
+    }
+
+    /// The last entry of the newest snapshot `voter` reported holding,
+    /// read from its own report.
+    pub fn snapshot_index(&self, voter: NodeId) -> Option<u64> {
+        self.peer(voter)?.last.as_ref()?.snapshot_index
+    }
+
+    /// The engine voters of this voter's newest configuration, in either
+    /// half of a joint one: every other voter but one whose last report
+    /// named [`Role::Witness`]. A voter not heard yet counts as an engine,
+    /// as after this voter's restart or before a new incarnation reports.
+    pub fn engine_voters(&self) -> std::vec::Vec<NodeId> {
+        let mut voters: std::vec::Vec<NodeId> = self
+            .config
+            .sets
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&v| v != self.me)
+            .filter(|&v| {
+                self.peer(v)
+                    .and_then(|p| p.last.as_ref())
+                    .is_none_or(|r| r.own.role != Role::Witness)
+            })
+            .collect();
+        voters.sort_unstable();
+        voters.dedup();
+        voters
+    }
+
     /// Drops the entries held in time with an apply point up to `t`, once
     /// they are applied and every voter of the configurations counted at
     /// `now`, this one included, reported a commit index at or above them.
@@ -2059,6 +2099,13 @@ impl Contact {
         if self.own.role == Role::Witness {
             return None;
         }
+        self.measured_w(now)
+    }
+
+    /// The w this voter's measurements would require by the rule of
+    /// [`Contact::required_w`], whatever its role: a witness is late while
+    /// it is above the w in force. `None` until measured.
+    pub fn measured_w(&self, now: u64) -> Option<u64> {
         let rtt = self
             .peers
             .iter()
@@ -2124,6 +2171,7 @@ impl Contact {
         out.own = self.own;
         out.revision = self.revision;
         out.departing = self.departing;
+        out.snapshot_index = self.snapshot_index;
         out.unresolved.clear();
         for k in self.known.iter().filter(|k| k.held == Held::Unresolved) {
             if out.unresolved.push(k.log_id.index).is_err() {
