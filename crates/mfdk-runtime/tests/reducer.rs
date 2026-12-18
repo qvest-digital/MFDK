@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::function::{
-    Cmd, Config, Counter, DERIVE, REDUCE, commands, commit, enable, entry, timeline,
+    Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, enable, entry, timeline,
 };
 use common::{Set, TIMING, fences, formed};
 use mfdk_describe::describe::Domain;
@@ -176,6 +176,27 @@ fn an_install_ahead_of_the_reducer_halts_the_ticks_before_it() {
     assert_eq!(c.lock().unwrap().product().0, t(5));
     let params = run(&mut r, &mut rx, &c, 3..8, |_| false);
     assert_eq!(params, [None, None, Some(6), Some(6), Some(8)]);
+}
+
+// A snapshot installed while `reduce` runs replaces the state the
+// reducer took the tick's commands from: nothing of that take is
+// recorded, and the reducer loads the installed state and takes the tick
+// again from it.
+#[test]
+fn an_install_while_reduce_runs_makes_the_reducer_take_the_tick_again() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Park { at: 2 }, t(1))])]);
+    let (mut r, mut rx) = reducer(&c);
+    let donor = holding(&[commands(0, 1, &[(Cmd::Set { to: 5 }, t(1))])]);
+    let snapshot = donor.lock().unwrap().encode();
+    let params = std::thread::scope(|s| {
+        let open = RETAKE.opener();
+        let stepped = s.spawn(|| run(&mut r, &mut rx, &c, 1..2, |_| false));
+        wait("the reduce parks", || RETAKE.parked() >= 1);
+        c.lock().unwrap().decode(&snapshot).unwrap();
+        drop(open);
+        stepped.join().unwrap()
+    });
+    assert_eq!(params, [Some(5)]);
 }
 
 // An entry this replica holds unresolved, its commit known only after

@@ -30,8 +30,8 @@ pub enum Cmd {
     Set { to: u32 },
     #[mfdk(name = "add", keys = ["/value"], affects = [OUT])]
     Add { by: u32 },
-    /// Waits at [`REDUCE`] in `reduce` for `at` 0; else leaves a state
-    /// whose `derive` waits at [`DERIVE`].
+    /// Waits in `reduce` at [`REDUCE`] for `at` 0 and at [`RETAKE`] for
+    /// 2; for 1 leaves a state whose `derive` waits at [`DERIVE`].
     #[mfdk(name = "park", keys = ["/value"], affects = [OUT])]
     Park { at: u32 },
 }
@@ -47,6 +47,7 @@ pub struct Gate {
 
 pub static REDUCE: Gate = Gate::new();
 pub static DERIVE: Gate = Gate::new();
+pub static RETAKE: Gate = Gate::new();
 
 impl Gate {
     const fn new() -> Gate {
@@ -110,6 +111,7 @@ impl Component for Counter {
             Cmd::Set { to } => s.value = u64::from(*to),
             Cmd::Add { by } => s.value += u64::from(*by),
             Cmd::Park { at: 0 } => REDUCE.wait(),
+            Cmd::Park { at: 2 } => RETAKE.wait(),
             Cmd::Park { .. } => s.value = PARKED,
         }
         Ok(())
