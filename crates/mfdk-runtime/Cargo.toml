@@ -29,3 +29,5 @@ mfdk-time = { path = "../mfdk-time", features = ["harness"] }
 # A set's instance CA and voter certificates, and its stores.
 rcgen = "0.14"
 tempfile = "3"
+# The API server a remedy test reads.
+tokio = { version = "1", features = ["io-util"] }

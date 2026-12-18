@@ -52,7 +52,7 @@ use mfdk_replica::contact::{Contact, Tick, Timing};
 use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
-use mfdk_replica::kube::Kube;
+use mfdk_replica::kube::{Kube, Remedy};
 use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{Endpoint, Network, Refusal, serve};
@@ -78,6 +78,8 @@ use tokio_rustls::rustls::crypto::ring;
 use crate::exit::Exit;
 use crate::start;
 
+/// How often the leader's remedy reads the API.
+pub const REMEDY_TURN: Duration = Duration::from_secs(5);
 const MS: u64 = 1_000_000;
 
 /// The contact window w a set starts with, before measurements raise it.
@@ -501,6 +503,52 @@ impl Replica {
         };
         self.runtime
             .block_on(depart::begin(&self.exchange, api, set))
+    }
+
+    /// At 2 + W, runs the remedy for a pod a revert left behind
+    /// ([`Remedy`]) over both StatefulSets every [`REMEDY_TURN`] while this
+    /// engine leads. Outside a cluster or 2 + W it runs nothing. Each pod
+    /// it deletes, and each API error as it changes, goes to stderr.
+    pub fn remedy(&self, var: impl Fn(&str) -> Option<String>) {
+        let (true, Some(set), Some(witness)) = (
+            self.departure.two_plus_w,
+            var("MFDK_STATEFULSET"),
+            var("MFDK_WITNESS_STATEFULSET"),
+        ) else {
+            return;
+        };
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let kube = match Kube::from_env(var, provider) {
+            Ok(Some(kube)) => kube,
+            Ok(None) => return,
+            Err(e) => return eprintln!("mfdk: remedy: the API: {e}"),
+        };
+        let mut remedy = Remedy::new(vec![set, witness]);
+        let raft = self.raft.clone();
+        self.runtime.spawn(async move {
+            let mut told = String::new();
+            loop {
+                tokio::time::sleep(REMEDY_TURN).await;
+                if raft.metrics().borrow().state != ServerState::Leader {
+                    remedy.forget();
+                    continue;
+                }
+                match remedy.turn(&kube, tai_now()).await {
+                    Ok(deleted) => {
+                        for pod in deleted {
+                            eprintln!("mfdk: remedy: deleted pod {pod}, left behind by a revert");
+                        }
+                        told.clear();
+                    }
+                    Err(e) if e.to_string() != told => {
+                        told = e.to_string();
+                        eprintln!("mfdk: remedy: the API: {told}");
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
     }
 
     /// The step of `drain` now, taken ([`depart::drive`]).
