@@ -779,6 +779,9 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
     leading(&replicas, || {
         committing(&mut fences, &mut tick);
         std::thread::scope(|s| {
+            // Ends the deciding thread also when a check fails, so the
+            // scope can join it.
+            let _stop = Stop(&stop);
             let deciding = s.spawn(|| {
                 while !stop.load(Ordering::Acquire) {
                     tick += 1;
