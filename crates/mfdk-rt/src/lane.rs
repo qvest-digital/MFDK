@@ -173,6 +173,17 @@ pub trait Fence {
     /// instant.
     fn decide(&mut self, held: &Held, now: u64) -> Option<bool>;
 
+    /// Hands over `held`, a tick past its earliest commit that waits
+    /// behind an older one, so the fence can decide it before it is asked
+    /// to [`Fence::decide`] it. Ticks are handed over in tick order, the
+    /// one the lane asks to decide included, each until this returns true;
+    /// false holds back every later tick. The default takes none, and the
+    /// fence decides a tick once it is asked to.
+    fn ask(&mut self, held: &Held) -> bool {
+        let _ = held;
+        false
+    }
+
     /// Where the lane's scheduler hands over the steps of the replica's
     /// clock it detects ([`Watch`]); `None` for no detection.
     fn clock(&self) -> Option<Arc<ClockSteps>> {
@@ -1406,11 +1417,24 @@ pub struct Lane<'d, 'l, P, M> {
 /// ticks the step handed over, and the reports of what became of them.
 pub(crate) struct Commits {
     pub(crate) handed: Consumer<Pending>,
+    /// The ticks taken off `handed` and not reported yet, oldest first, so
+    /// the fence is handed every one of them ([`ask`]).
+    pub(crate) taken: VecDeque<Pending>,
     reports: Producer<Report>,
     dropped: Arc<AtomicU64>,
 }
 
 impl Commits {
+    /// Takes the ticks handed over into `taken`, as many as it has room
+    /// for without growing.
+    pub(crate) fn take(&mut self) {
+        while self.taken.len() < self.taken.capacity()
+            && let Some(p) = self.handed.pop()
+        {
+            self.taken.push_back(p);
+        }
+    }
+
     pub(crate) fn report(&mut self, report: Report) {
         if self.reports.push(report).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1614,6 +1638,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             handed,
             commits: Some(Commits {
                 handed: handed_rx,
+                taken: VecDeque::with_capacity(capacity),
                 reports: clock_reports,
                 dropped: dropped.clone(),
             }),
@@ -1962,6 +1987,13 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         fate(verdict, singleton)
     }
 
+    /// Hands the pending ticks to the fence ([`ask`]).
+    pub(crate) fn ask(&mut self, now: u64) {
+        if let Some(fence) = self.fence.as_deref_mut() {
+            ask(self.schedule.allowance(), fence, &self.pending, now);
+        }
+    }
+
     /// The next instant a pending tick needs this thread, if any.
     pub(crate) fn pending_wake(&self, now: u64) -> Option<u64> {
         self.pending.front().map(|p| wake(p, now))
@@ -2054,15 +2086,8 @@ pub(crate) fn verdict(
                 return (now >= t.withhold).then_some(Verdict::Withhold(reason));
             }
             let suspect = matches!(p.outcome, Outcome::Suspect(_));
-            let held = Held {
-                tick: p.tick,
-                times: *t,
-                allowance,
-                digest: p.digest,
-                may_commit_through: !suspect,
-            };
             let decision = match fence.as_deref_mut() {
-                Some(fence) => fence.decide(&held, now),
+                Some(fence) => fence.decide(&held(p, allowance), now),
                 None => Some(false),
             };
             // Read after the decision: an answer given before a step
@@ -2083,6 +2108,38 @@ pub(crate) fn verdict(
                 None if now >= t.withhold => Some(withhold()),
                 None => None,
             }
+        }
+    }
+}
+
+/// Pending tick `p` as a replica's fence sees it, at allowance K.
+fn held(p: &Pending, allowance: u64) -> Held {
+    Held {
+        tick: p.tick,
+        times: p.times,
+        allowance,
+        digest: p.digest,
+        may_commit_through: !matches!(p.outcome, Outcome::Suspect(_)),
+    }
+}
+
+/// Hands `fence` every tick of `pending`, oldest first, that it decides
+/// once [`verdict`] asks it: one computed by its bound and not withheld by
+/// the runtime, once past its earliest commit. A fence that decides every
+/// tick handed over thus keeps up with ticks shorter than its own turn,
+/// where one asked only for the oldest tick would decide one a turn.
+pub(crate) fn ask<'p>(
+    allowance: u64,
+    fence: &mut dyn Fence,
+    pending: impl IntoIterator<Item = &'p Pending>,
+    now: u64,
+) {
+    for p in pending {
+        if now < p.times.earliest {
+            return;
+        }
+        if p.withheld.is_none() && p.done <= p.times.bound && !fence.ask(&held(p, allowance)) {
+            return;
         }
     }
 }
@@ -2505,6 +2562,58 @@ mod tests {
             verdict(Profile::Replicated, 0, None, &p, T.earliest),
             Some(Verdict::Withhold(Reason::Fence))
         );
+    }
+
+    /// Takes the ticks handed over, as long as it has room.
+    struct Asked(Vec<u64>, usize);
+
+    impl Fence for Asked {
+        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+            None
+        }
+
+        fn ask(&mut self, held: &Held) -> bool {
+            let room = self.0.len() < self.1;
+            if room {
+                self.0.push(held.tick);
+            }
+            room
+        }
+    }
+
+    // The fence is handed every pending tick past its earliest commit,
+    // oldest first, but those it never decides: one computed past its
+    // bound, and one the runtime withheld. A tick it did not take holds
+    // back every later one, so it takes them in tick order.
+    #[test]
+    fn the_fence_is_handed_every_tick_it_decides_in_order() {
+        let queued = |tick, done, withheld| Pending {
+            tick,
+            withheld,
+            ..pending(Outcome::Write, done, 0)
+        };
+        let later = Times {
+            earliest: T.earliest + 1,
+            ..T
+        };
+        let queue = [
+            queued(1, T.due, None),
+            queued(2, T.bound + 1, None),
+            queued(3, T.due, Some(Reason::Halted)),
+            queued(4, T.due, None),
+            queued(5, T.due, None),
+            Pending {
+                times: later,
+                ..queued(6, T.due, None)
+            },
+        ];
+        let handed = |room| {
+            let mut fence = Asked(Vec::new(), room);
+            ask(0, &mut fence, &queue, T.earliest);
+            fence.0
+        };
+        assert_eq!(handed(9), [1, 4, 5]);
+        assert_eq!(handed(1), [1]);
     }
 
     // A suspect tick fails only this replica, so it never commits through,

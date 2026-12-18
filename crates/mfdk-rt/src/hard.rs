@@ -142,7 +142,7 @@ pub fn run_step<P, M: IndexMath>(
 }
 
 /// Commits or withholds every pending tick whose verdict is in, in order,
-/// and checks each output for another writer.
+/// hands the rest to the fence, and checks each output for another writer.
 pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
     while let Some(p) = lane.pending.front().copied() {
         let Some(verdict) = lane.verdict(&p, now) else {
@@ -157,6 +157,7 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
             digest: p.digest,
         });
     }
+    lane.ask(now);
     for output in 0..lane.outputs.len() {
         // SAFETY: as above.
         let w = unsafe { lane.outputs[output].writing() };

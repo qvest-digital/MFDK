@@ -151,7 +151,12 @@ leader from the engines' observations, is not done.
 
 The fence on the tick thread hands each tick to the fence thread and
 takes its answer, over two wait-free rings, so it neither allocates nor
-locks. The fence thread decides each output of the tick on the contact
+locks. It hands over every pending tick past its earliest commit,
+oldest first, and the fence thread decides them in that order at each
+turn, every one it can decide by then: a turn of 500 us keeps up with
+ticks shorter than itself, such as 16 samples at 48 kHz. A tick still
+undecided at its last instant, which the lane withholds then, is
+dropped. The fence thread decides each output of the tick on the contact
 core: the tick commits once every output commits and is withheld once
 any withholds; a withheld tick is written INVALID. An answer that comes
 after the lane withheld its tick is counted when it commits, and the

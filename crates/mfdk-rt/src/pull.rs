@@ -188,7 +188,6 @@ fn commit<M: IndexMath + Copy>(
     done: &AtomicBool,
 ) {
     let singleton = schedule.profile() == Profile::Singleton;
-    let mut front: Option<Pending> = None;
     while !done.load(Ordering::Acquire) {
         let mut schedule = *schedule;
         // Raised as far as the lane raised it, which a lane checked.
@@ -196,7 +195,8 @@ fn commit<M: IndexMath + Copy>(
         let now = clock::wake(watch.as_deref_mut(), clock);
         // Every output's token passes on this thread alone, together.
         let k = outputs[0].token.turn();
-        front = front.or_else(|| commits.handed.pop());
+        commits.take();
+        let front = commits.taken.front().copied();
         let (Some(times), Some(range)) = (schedule.times(k), schedule.range(k)) else {
             clock.sleep(schedule.tick_ns());
             continue;
@@ -212,7 +212,7 @@ fn commit<M: IndexMath + Copy>(
                     fate: withheld(&schedule, p.withheld.unwrap_or(Reason::Late), fenced),
                     digest: p.digest,
                 });
-                front = None;
+                commits.taken.pop_front();
                 continue;
             }
             Some(p) if p.tick == k => {
@@ -228,6 +228,9 @@ fn commit<M: IndexMath + Copy>(
             }
         };
         let Some(verdict) = verdict else {
+            if let Some(fence) = fence.as_deref_mut() {
+                lane::ask(schedule.allowance(), fence, &commits.taken, now);
+            }
             let wake = match front {
                 Some(p) if p.tick == k => lane::wake(&p, now),
                 Some(_) => times.withhold,
@@ -254,7 +257,8 @@ fn commit<M: IndexMath + Copy>(
             }
             output.token.release(k, Holder::Clock);
         }
-        if let Some(p) = front.take_if(|p| p.tick == k) {
+        if let Some(p) = front.filter(|p| p.tick == k) {
+            commits.taken.pop_front();
             commits.report(Report::Tick {
                 tick: k,
                 fate: lane::fate(&verdict, singleton),
