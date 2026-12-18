@@ -65,8 +65,14 @@ pub struct Reading {
 
 impl Reading {
     pub fn read(mxl: &Mxl) -> io::Result<Reading> {
+        Reading::around(|| mxl.now())
+    }
+
+    /// `now`, the TAI clock as the caller reads it, called once between two
+    /// reads of `CLOCK_MONOTONIC`.
+    pub fn around(now: impl FnOnce() -> u64) -> io::Result<Reading> {
         let monotonic_before = monotonic()?;
-        let tai = mxl.now();
+        let tai = now();
         let monotonic_after = monotonic()?;
         Ok(Reading {
             monotonic_before,
@@ -116,8 +122,8 @@ pub struct Steps {
 }
 
 impl Steps {
-    /// Takes the reading of a wake. `allowance` is `min(tau, g/2)` for a
-    /// tick thread and `g/2` for a thread that runs no tick.
+    /// Takes the reading of a wake. `allowance` is `min(tau, g/2)` on an
+    /// engine's scheduler and `g/2` on the witness, which runs no tick.
     ///
     /// ```
     /// use mfdk_time::{Reading, Step, Steps};

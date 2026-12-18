@@ -281,6 +281,8 @@ pub struct Contact {
     /// How late each of this voter's inputs became readable after its
     /// tick, by input.
     arrivals: Vec<(u16, Window)>,
+    /// The step detector of this voter's clock, [`Contact::wake`].
+    steps: mfdk_time::Steps,
     /// The voters the log judged with a clock off the others'.
     clock_out: Ids,
     /// A digest of the revision this voter's pod runs.
@@ -341,6 +343,7 @@ impl Contact {
             shadow: false,
             inputs: Fixed::new(),
             arrivals: Vec::with_capacity(INPUTS),
+            steps: mfdk_time::Steps::default(),
             clock_out: Ids::new(),
             revision: None,
             departing: None,
@@ -903,6 +906,17 @@ impl Contact {
         self.own.clock_verified = false;
         for p in &mut self.peers {
             p.exchanges.clear();
+        }
+    }
+
+    /// Takes the clock reading of a wake of the witness's contact thread:
+    /// the witness runs no tick, so a step of TAI against the monotonic
+    /// clock past `g/2` is a [`Contact::clock_step`] at the reading's TAI
+    /// instant. An engine's scheduler detects its steps.
+    pub fn wake(&mut self, reading: mfdk_time::Reading) {
+        let g = self.timing(reading.tai).g;
+        if self.steps.wake(reading, g / 2).is_some() {
+            self.clock_step(reading.tai);
         }
     }
 
@@ -3160,6 +3174,28 @@ mod tests {
         skewed(&mut cs, &[0, 0], end + PERIOD, end + 4 * PERIOD, 100_000);
         assert!(cs[0].clock_verified(end + 4 * PERIOD));
         assert!(cs[1].clock_verified(end + 4 * PERIOD));
+    }
+
+    // The witness's contact thread runs the step detector at each wake:
+    // TAI moving 10 ms against the monotonic clock between two wakes is a
+    // step, which drops the exchanges; the same advance on both clocks is
+    // none.
+    #[test]
+    fn a_wake_across_a_clock_step_drops_the_exchanges() {
+        let at = |mono: u64, tai: u64| mfdk_time::Reading {
+            monotonic_before: mono,
+            tai,
+            monotonic_after: mono + 1_000,
+        };
+        let end = START + 10 * PERIOD;
+        for (jump, stepped) in [(0, false), (10 * MS, true)] {
+            let mut cs = mesh(2);
+            skewed(&mut cs, &[0, 0], START, end, 100_000);
+            cs[1].wake(at(0, end - PERIOD));
+            cs[1].wake(at(PERIOD, end + jump));
+            assert_eq!(cs[1].clock_offset(1).is_none(), stepped, "{jump}");
+            assert_eq!(cs[1].clock_verified(end), !stepped, "{jump}");
+        }
     }
 
     // A clock steps back while a report is in flight: the stepped voter's

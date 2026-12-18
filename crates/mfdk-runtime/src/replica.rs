@@ -18,6 +18,8 @@
 //!              ContactFence <--ring-- withhold::step per output on the
 //!                                     contact core, the tick's end
 //!                                     recorded as processed
+//! scheduler:   Watch --ClockSteps--> Decider: Contact::clock_step before
+//!                                    the next tick is decided
 //! store refused a write: emptied when full, exit 70; else its code
 //! ```
 //!
@@ -58,6 +60,7 @@ use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
+use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::lane::{Fence, Held};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_time::{IndexMath, Rate};
@@ -583,6 +586,8 @@ pub struct ContactFence {
     asked: Option<u64>,
     /// [`Replica::committed_late`].
     late: Arc<AtomicU64>,
+    /// Where the lane's scheduler hands over the clock steps it detects.
+    clock: Arc<ClockSteps>,
 }
 
 /// The decider of a replica's lane, off RT: each [`Decider::turn`] steps
@@ -601,6 +606,9 @@ pub struct Decider {
     discrete: Vec<bool>,
     asks: Consumer<Held>,
     answers: Producer<(u64, bool)>,
+    /// The clock steps the lane's scheduler detects, and the clock guard g
+    /// it detects them by.
+    clock: Arc<ClockSteps>,
     /// The tick being decided, and each output's decision so far.
     open: Option<Held>,
     decided: Vec<Option<bool>>,
@@ -616,11 +624,14 @@ pub fn fence(
 ) -> (ContactFence, Decider) {
     let (ask, asks) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
+    let g = replica.exchange.with(|c, now| c.timing(now).g);
+    let clock = Arc::new(ClockSteps::new(g));
     let fence = ContactFence {
         asks: ask,
         answers,
         asked: None,
         late: replica.committed_late.clone(),
+        clock: clock.clone(),
     };
     let decider = Decider {
         exchange: replica.exchange.clone(),
@@ -631,6 +642,7 @@ pub fn fence(
         discrete,
         asks,
         answers: answer,
+        clock,
         open: None,
     };
     (fence, decider)
@@ -651,17 +663,26 @@ impl Fence for ContactFence {
         }
         None
     }
+
+    fn clock(&self) -> Option<Arc<ClockSteps>> {
+        Some(self.clock.clone())
+    }
 }
 
 impl Decider {
     /// Takes the tick the fence handed over last, steps each output of it
     /// not decided yet, and answers once the tick is decided. A tick the
     /// fence moved on from is dropped undecided, as the lane withheld it.
+    /// A clock step the scheduler detected before it handed the tick over
+    /// is taken first, so the clock is unverified when the tick is decided.
     /// `math` gives the time of an audio output's switch point.
     pub fn turn(&mut self, math: &impl IndexMath) {
         while let Some(held) = self.asks.pop() {
             self.open = Some(held);
             self.decided.fill(None);
+        }
+        if let Some(at) = self.clock.take() {
+            self.exchange.with(|c, _| c.clock_step(at));
         }
         let Some(held) = self.open else {
             return;
@@ -672,7 +693,9 @@ impl Decider {
             (c.halts(t.start), c.diverged() || self.state_missing)
         };
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
+        let clock = &self.clock;
         self.exchange.with(|contact, now| {
+            clock.set_g(contact.timing(now).g);
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.
             contact.set_processed(Some(t.end), None);
@@ -806,6 +829,7 @@ mod tests {
             answers,
             asked: Some(4),
             late: late.clone(),
+            clock: Arc::new(ClockSteps::new(0)),
         };
         let held = |tick| Held {
             tick,

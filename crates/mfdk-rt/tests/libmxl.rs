@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, ptr, thread};
 
@@ -27,7 +27,7 @@ use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Failure;
 use mfdk_mxl::write::GrainWriter;
 use mfdk_rt::accept::{Refusal, judge};
-use mfdk_rt::clock::Clock;
+use mfdk_rt::clock::{Clock, ClockSteps};
 use mfdk_rt::lane::{
     Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
 };
@@ -2893,4 +2893,128 @@ fn a_find_the_body_never_saw_is_found_after_it_returns() {
     };
     assert_eq!(lane.found(), Some(found));
     assert_eq!(foreign(&mut reports), [(0, k + 1)]);
+}
+
+/// Commits every tick, and takes the clock steps its lane's scheduler
+/// detects.
+struct Stepping(Arc<ClockSteps>);
+
+impl Fence for Stepping {
+    fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+        Some(true)
+    }
+
+    fn clock(&self) -> Option<Arc<ClockSteps>> {
+        Some(self.0.clone())
+    }
+}
+
+// A replica's scheduler reads the clock between two reads of the
+// monotonic clock at each wake and hands over the steps it detects: the
+// hard-rt tick thread, and the pull host's clock thread in a video lane
+// and in an audio lane, where the function's thread watches nothing. A
+// virtual clock jumps to each instant a thread sleeps until while the
+// monotonic clock barely moves, a step at nearly every wake; libmxl's
+// clock moves with the monotonic clock and steps nowhere.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replicas_scheduler_hands_over_the_clock_steps_it_detects() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "steps");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    // A replica's lane of one output on its own member flow, video at 50p
+    // or audio at 48 kHz in ticks of 480 samples, under a clock guard of
+    // 6 ms, and the steps its scheduler hands over.
+    let watched = |slot: u32, audio: bool| {
+        let (rate, block) = if audio {
+            (Rate::new(48000, 1).unwrap(), 480)
+        } else {
+            (rate(), 1)
+        };
+        let schedule =
+            Schedule::new(math, rate, block, 1, audio, Profile::Replicated, timing()).unwrap();
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (_, taker) = params(&schedule, first, u64::MAX, start);
+        let mut out = if audio {
+            audio_output()
+        } else {
+            output(Fill::None)
+        };
+        out.def.id = member_flow_id(OUTPUT, slot);
+        let steps = Arc::new(ClockSteps::new(6 * MS));
+        let fence = Box::new(Stepping(steps.clone()));
+        let (lane, _, _) = Lane::new(
+            &domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![],
+            vec![out],
+            Some(fence),
+        )
+        .unwrap();
+        (lane, steps, start)
+    };
+    let write = |t: &mut Tick<'_>, _: &u8| {
+        let (_, mut outs) = t.split();
+        outs.get_mut(OUT).fill(0x11);
+        Outcome::Write
+    };
+    // A replica's step computes under the denormal mode.
+    assert!(mfdk_rt::fpenv::set());
+
+    let (mut lane, steps, start) = watched(0, false);
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| {
+        stop.store(now >= start + 100 * MS, Ordering::Release)
+    });
+    assert_eq!(hard::run(&mut lane, write, &clock, &stop), Stop::Stopped);
+    assert!(steps.take().is_some(), "the tick thread on a virtual clock");
+
+    let (mut lane, steps, _) = watched(1, false);
+    let stop = AtomicBool::new(false);
+    let mut ticks = 0;
+    let stopped = hard::run(
+        &mut lane,
+        |t, p| {
+            ticks += 1;
+            stop.store(ticks == 5, Ordering::Release);
+            write(t, p)
+        },
+        &math,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    assert_eq!(steps.take(), None, "the tick thread on libmxl's clock");
+
+    for (slot, audio) in [(2, false), (3, true)] {
+        let (mut lane, steps, start) = watched(slot, audio);
+        let stop = AtomicBool::new(false);
+        let clock = Lockstep::new(start, 2);
+        let ended = pull::run(
+            &mut lane,
+            &clock,
+            &stop,
+            || clock.thread(),
+            |puller| {
+                let _leave = Leave(&clock);
+                for _ in 0..5 {
+                    let mut tick = puller.next_tick()?;
+                    if audio {
+                        tick.run(render)?;
+                    } else {
+                        tick.run(write)?;
+                    }
+                    tick.commit();
+                }
+                clock.sleep_until(clock.now() + 100 * MS);
+                Ok::<_, Stop>(())
+            },
+        );
+        assert_eq!(ended, Ok(()));
+        assert!(steps.take().is_some(), "the clock thread, audio {audio}");
+    }
 }

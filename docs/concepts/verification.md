@@ -40,14 +40,25 @@ reports its clock verified.
 
 ### Steps
 
-`Reading::read` takes the TAI clock between two reads of
-`CLOCK_MONOTONIC`, and `Steps::wake` compares each reading with the
-previous one. A step is a jump of TAI against the monotonic clock past
-the allowance, `min(tau, g/2)` (`g/2` for a witness), plus the wider of
-the two brackets. On a step, `Contact::clock_step` drops every exchange
-the voter holds, and its reports carry the step instant;
-each peer drops the exchanges measured across it. The voter stays
-unverified until fresh exchanges place it again. An echo of a report the
+An engine's scheduler, the tick thread in hard-rt and the clock thread
+in soft-rt, reads the TAI clock between two reads of `CLOCK_MONOTONIC`
+at each wake, and `Watch` compares each reading with the previous one
+(`Steps::wake`). A step is a jump of TAI against the monotonic clock
+past the allowance, `min(tau, g/2)`, plus the wider of the two
+brackets. The witness runs no tick: its contact thread reads the clock
+at each wake, once per report period, against `g/2` (`Contact::wake`).
+
+```text
+scheduler wake --step--> ClockSteps --> decider: Contact::clock_step
+                                        -> next tick decided unverified
+```
+
+An engine's decider takes a step before it decides a tick, so each tick
+it decides from then on is withheld until the voter is verified again.
+On a step, `Contact::clock_step` drops every exchange the voter holds,
+and its reports carry the step instant; each peer drops the exchanges
+measured across it. The voter stays unverified until fresh exchanges
+place it again. An echo of a report the
 voter sent before its step is no exchange, and neither is a peer's
 report sent before it received the report it echoes.
 

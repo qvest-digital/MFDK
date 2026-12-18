@@ -14,6 +14,7 @@
 
 use std::hint::black_box;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, process};
 
@@ -33,7 +34,7 @@ use mfdk_describe::tick::{Outcome, Read};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
 use mfdk_mxl::member_flow_id;
-use mfdk_rt::clock::Clock;
+use mfdk_rt::clock::{Clock, ClockSteps};
 use mfdk_rt::lane::{Fate, Fence, Held, InputSpec, Lane, OutputSpec, Report, Reports, Stop};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_time::{Mxl, Rate};
@@ -490,20 +491,26 @@ fn the_pull_guard_on_libmxl_does_not_block() {
     }
 }
 
-/// Passes a replica's tick a millisecond past its earliest commit.
+/// Passes a replica's tick a millisecond past its earliest commit, and
+/// takes the clock steps the lane's scheduler detects.
 struct After;
 
 impl Fence for After {
     fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
         (now >= held.times.earliest + MS).then_some(true)
     }
+
+    fn clock(&self) -> Option<Arc<ClockSteps>> {
+        Some(Arc::new(ClockSteps::new(6 * MS)))
+    }
 }
 
 // The pull host's clock thread on libmxl commits an audio replica's ticks
 // the function's thread hands over, once the fence passes each, on a
 // virtual clock. It is a nonblocking function for RealtimeSanitizer, the
-// fence's decision among it, which aborts on a blocking call in it but in
-// the libmxl calls allowed by call site.
+// fence's decision and the watch of the clock at each wake among it,
+// which aborts on a blocking call in it but in the libmxl calls allowed
+// by call site.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn the_pull_clock_thread_on_libmxl_does_not_block() {

@@ -51,7 +51,7 @@ use std::thread;
 use mfdk_describe::tick::{Outcome, Tick};
 use mfdk_time::IndexMath;
 
-use crate::clock::Clock;
+use crate::clock::{self, Clock, Watch};
 use crate::fpenv;
 use crate::lane::{
     self, Commits, Fate, Fence, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop,
@@ -65,7 +65,8 @@ use crate::token::Holder;
 /// `class` first, to take its scheduling class: SCHED_FIFO at
 /// [`crate::host::BAND_LOW`] where granted. In a lane whose outputs are
 /// all audio the clock thread commits the ticks, and takes the lane's fence
-/// while it runs.
+/// while it runs. A replica's clock thread watches the clock for steps at
+/// each wake ([`Watch`]).
 pub fn run<'d, 'l, P, M, C, R>(
     lane: &mut Lane<'d, 'l, P, M>,
     clock: &C,
@@ -89,14 +90,17 @@ where
     // Taken only for the clock thread's commits: in a lane with a video or
     // data output the step asks the fence.
     let mut fence = commits.as_ref().and_then(|_| lane.fence.take());
+    // The clock thread is the scheduler: its wakes watch the clock.
+    let mut watch = lane.watch.take();
     let ended = thread::scope(|s| {
         s.spawn(|| {
             class();
+            let watch = watch.as_mut();
             match commits.as_mut() {
                 Some(commits) => commit(
-                    &schedule, &margin, &outputs, commits, &mut fence, clock, &done,
+                    &schedule, &margin, &outputs, commits, &mut fence, watch, clock, &done,
                 ),
-                None => guard(&schedule, &margin, &outputs, clock, &done),
+                None => guard(&schedule, &margin, &outputs, watch, clock, &done),
             }
         });
         // Set however `body` ends, so the clock thread stops and the scope
@@ -111,6 +115,7 @@ where
     });
     lane.commits = lane.commits.take().or(commits);
     lane.fence = lane.fence.take().or(fence);
+    lane.watch = lane.watch.take().or(watch);
     ended
 }
 
@@ -129,6 +134,7 @@ fn guard<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
     margin: &AtomicU64,
     outputs: &[Output<'_, '_>],
+    mut watch: Option<&mut Watch>,
     clock: &impl Clock,
     done: &AtomicBool,
 ) {
@@ -137,7 +143,7 @@ fn guard<M: IndexMath + Copy>(
         let mut schedule = *schedule;
         // Raised as far as the lane raised it, which a lane checked.
         let _ = schedule.raise_margin(margin.load(Ordering::Acquire));
-        let now = clock.now();
+        let now = clock::wake(watch.as_deref_mut(), clock);
         let mut wake = now.saturating_add(schedule.tick_ns());
         for output in outputs {
             let k = output.token.turn();
@@ -169,12 +175,14 @@ fn guard<M: IndexMath + Copy>(
 /// its verdict is in, withholds each tick nobody handed over by its last
 /// instant, and reports what became of every tick handed over.
 #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
+#[allow(clippy::too_many_arguments)]
 fn commit<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
     margin: &AtomicU64,
     outputs: &[Output<'_, '_>],
     commits: &mut Commits,
     fence: &mut Option<Box<dyn Fence + Send>>,
+    mut watch: Option<&mut Watch>,
     clock: &impl Clock,
     done: &AtomicBool,
 ) {
@@ -184,7 +192,7 @@ fn commit<M: IndexMath + Copy>(
         let mut schedule = *schedule;
         // Raised as far as the lane raised it, which a lane checked.
         let _ = schedule.raise_margin(margin.load(Ordering::Acquire));
-        let now = clock.now();
+        let now = clock::wake(watch.as_deref_mut(), clock);
         // Every output's token passes on this thread alone, together.
         let k = outputs[0].token.turn();
         front = front.or_else(|| commits.handed.pop());
