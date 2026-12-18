@@ -696,7 +696,9 @@ where
             let (stop, math, splices) = (&stop, &math, &splices);
             let spawned = thread::Builder::new()
                 .name("leader".into())
-                .spawn_scoped(s, move || r.lead(math, splices, (tick_rate, lead_min), stop));
+                .spawn_scoped(s, move || {
+                    r.lead(math, splices, (tick_rate, lead_min), stop)
+                });
             if let Err(e) = spawned {
                 return Exit::error(format!("the leader thread: {e}"));
             }
@@ -728,6 +730,17 @@ where
         });
         let mut settled = Settled::default();
         let mut was_ready = false;
+        // Logged on a change, and told to the set's peers, whose order of
+        // baselines ranks a ready replica first.
+        let mut report_ready = |is_ready: bool| {
+            if is_ready != was_ready {
+                eprintln!("mfdk: {}", if is_ready { "ready" } else { "not ready" });
+                was_ready = is_ready;
+                if let Some((r, _)) = &replica {
+                    r.exchange.with(|c, _| c.set_ready(is_ready));
+                }
+            }
+        };
         let mut term = None;
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
@@ -746,9 +759,7 @@ where
             }
             if let Some(signal) = wait_signal(signals, POLL) {
                 eprintln!("mfdk: signal {signal}, draining");
-                if was_ready {
-                    eprintln!("mfdk: not ready");
-                }
+                report_ready(false);
                 stop.store(true, Ordering::Release);
                 term = Some(Instant::now());
                 continue;
@@ -782,14 +793,7 @@ where
                 let name = &booking.inputs[input].name;
                 eprintln!("mfdk: input {name}: {}", not_opened(&absent));
             }
-            let is_ready = threads.fifo() && ready(&schedule, settled.newest, now);
-            if is_ready != was_ready {
-                eprintln!("mfdk: {}", if is_ready { "ready" } else { "not ready" });
-                was_ready = is_ready;
-                if let Some((r, _)) = &replica {
-                    r.exchange.with(|c, _| c.set_ready(is_ready));
-                }
-            }
+            report_ready(threads.fifo() && ready(&schedule, settled.newest, now));
         }
         lane_end
             .join()
@@ -1034,6 +1038,21 @@ mod tests {
         assert!(ready(&s, Some(10), last));
         assert!(!ready(&s, Some(10), last + 1));
         assert!(ready(&s, Some(11), last + 1));
+    }
+
+    // The leader stamps a lead that covers its own commit, 4 ms, whatever
+    // the function's compute time: a function declaring 500 us still
+    // gets c + w + 2g + M.
+    #[test]
+    fn the_leader_stamps_its_commit_time_not_the_compute_time() {
+        let t = mfdk_replica::contact::Timing {
+            w: 8_000_000,
+            g: 6_000_000,
+            d: 20_000_000,
+            m: 1_000_000,
+            cap: 30_000_000,
+        };
+        assert_eq!(lead_min(&t), 25_000_000);
     }
 
     // A tick counts once every output wrote it: a failed write leaves the

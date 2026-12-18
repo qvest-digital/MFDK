@@ -4,11 +4,13 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Set, TIMING, decide, fences, formed};
 use mfdk_replica::NodeId;
 use mfdk_replica::entry::{Body, Entry};
+use mfdk_replica::observe::COMMIT_NS;
 use mfdk_runtime::exit::{INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
 use openraft::{EntryPayload, RaftLogReader};
@@ -221,6 +223,81 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     assert!(again.state_missing && again.emptied);
     drop(lane);
     again.stop();
+}
+
+// The leader's order of baselines ranks a ready engine before one that
+// is not: the engine of the highest id, alone ready, is named first, and
+// one that turns ready moves ahead of one that is not. By id the order
+// would be low, mid, high both times.
+#[test]
+fn the_leader_names_a_ready_engine_first() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut by_id: Vec<usize> = (0..3).collect();
+    by_id.sort_by_key(|&k| replicas[k].id);
+    let [low, mid, high] = by_id[..] else {
+        unreachable!()
+    };
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
+    let lead_min = COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
+    let stop = AtomicBool::new(false);
+    let ready = |k: usize, ready: bool| replicas[k].exchange.with(|c, _| c.set_ready(ready));
+    let rank = |k: usize| replicas[k].exchange.with(|c, now| c.rank(now));
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    // Each engine commits, so each is a candidate the naming may put first.
+    loop {
+        tick += 1;
+        if decide(&mut fences, tick, [0, 0, 0]).0 == [true; 3] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no tick committed");
+    }
+    ready(high, true);
+    std::thread::scope(|s| {
+        // Ends the leader threads also when a check fails, so the scope
+        // can join them.
+        let _stop = Stop(&stop);
+        for r in &replicas {
+            let (splices, stop) = (&splices, &stop);
+            s.spawn(move || r.lead(&mfdk_time::Harness, splices, (rate, lead_min), stop));
+        }
+        // Every rank is 0 until a naming applies.
+        let mut until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: ranks of low, mid, high {:?}",
+                    [rank(low), rank(mid), rank(high)]
+                );
+                tick += 1;
+                decide(&mut fences, tick, [0, 0, 0]);
+            }
+        };
+        until("the ready engine was not named first", &|| {
+            rank(high) == 0 && rank(low) == 1 && rank(mid) == 2
+        });
+        ready(mid, true);
+        until("a ready engine stayed behind one that is not", &|| {
+            rank(mid) == 1 && rank(low) == 2
+        });
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+/// Sets its flag when dropped.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 // Two engines and the witness form a set of three voters.

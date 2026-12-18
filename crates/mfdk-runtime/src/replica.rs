@@ -1,6 +1,7 @@
 //! A lockstep or 2 + W replica's control plane: its store, log, peer
 //! channels and contact exchange, the leader's turn that forms the set,
-//! and the fence its lane commits through.
+//! the leader's namings and decisions, and the fence its lane commits
+//! through.
 //!
 //! ```text
 //! store (bound to the config hash, exit 78 on another)
@@ -10,9 +11,13 @@
 //! leader, every 100 ms: the first timing entry, every peer a learner,
 //!                       promotions by membership::next of learners that
 //!                       report the set's config hash
+//! leader thread, every 100 ms, once an entry of the leader's term
+//!   committed: a baseline when the rank order or the key changes, a
+//!   decision for each entry an engine holds unresolved
 //! tick thread: ContactFence --ring--> Decider (fence thread)
 //!              ContactFence <--ring-- withhold::step per output on the
-//!                                     contact core
+//!                                     contact core, the tick's end
+//!                                     recorded as processed
 //! store refused a write: emptied when full, exit 70; else its code
 //! ```
 //!
@@ -39,7 +44,7 @@ use std::time::Duration;
 
 use mfdk_replica::baseline::Splice;
 use mfdk_replica::contact::{Contact, Tick, Timing};
-use mfdk_replica::entry::{Body, CommandDigest, Entry};
+use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
@@ -178,8 +183,11 @@ pub struct Replica {
     pub committed_late: Arc<AtomicU64>,
     refusals: Mutex<UnboundedReceiver<Refusal>>,
     runtime: Runtime,
-    /// The leader's write path, built when this replica first leads.
-    leader: Mutex<Option<Leader>>,
+    /// The keys each command writes, by name, from the descriptor.
+    keys: BTreeMap<String, Vec<String>>,
+    /// The leader's write path and the term it leads in, built anew in
+    /// each term this replica leads.
+    leader: Mutex<Option<(u64, Leader)>>,
 }
 
 impl Replica {
@@ -193,6 +201,7 @@ impl Replica {
         let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
         let component = &s.descriptor["components"][0];
         let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
+        let keys = command_keys(component);
         let known: BTreeMap<String, CommandDigest> = component["commands"]
             .as_object()
             .into_iter()
@@ -281,9 +290,10 @@ impl Replica {
         let state_missing = unbounded && !starts;
         let mut contact = Contact::new(id, Role::Engine, s.timing);
         contact.set_config_hash(s.replica.config_hash);
-        // No state is handed over yet: each engine builds its own from the
-        // log it applies, so it reports itself built, but for one that
-        // misses the set's signal state.
+        // Interim, until state is handed over to a joiner: no command
+        // enters the log yet, so every state but an unbounded set's is the
+        // Default and every engine reports itself built from its start,
+        // but for one that misses the set's state.
         contact.set_built(!state_missing, false);
         contact.restore(commands.get().observed());
         let exchange = Arc::new(
@@ -334,6 +344,7 @@ impl Replica {
             state_missing,
             emptied,
             committed_late: Arc::default(),
+            keys,
             refusals: Mutex::new(refusals),
             runtime,
             leader: Mutex::new(None),
@@ -341,12 +352,13 @@ impl Replica {
     }
 
     /// The leader's write path, every [`TURN`] until `stop`: while this
-    /// replica leads within its quorum and the first timing entry is in
-    /// the log, it names a baseline when the rank order or the key
-    /// changes, so a withdrawn engine resumes, and decides each entry an
-    /// engine holds unresolved. `splices` place each output's switch
-    /// points; `tick_rate` and `lead_min`, `c + w + 2g + M`, set the
-    /// stamping lead.
+    /// replica leads within its quorum, the first timing entry is in the
+    /// log and an entry of its term committed, it names a baseline when
+    /// the rank order or the key changes, so a withdrawn engine resumes,
+    /// and decides each entry an engine holds unresolved. `splices` place
+    /// each output's switch points; `tick_rate` and `lead_min`,
+    /// `c + w + 2g + M`, set the stamping lead. It checks `stop` before
+    /// each write, and a write waits at most [`TURN`].
     pub fn lead(
         &self,
         math: &impl IndexMath,
@@ -357,13 +369,27 @@ impl Replica {
         while !stop.load(Ordering::Acquire) {
             std::thread::sleep(TURN);
             let m = self.raft.metrics().borrow().clone();
+            let term = m.current_term;
             let timing_known = !self.commands.get().observed().timing.is_empty();
-            if m.state != ServerState::Leader || !self.exchange.may_lead() || !timing_known {
+            // An entry of this term committed: every naming an earlier
+            // leader got committed is known before this one names.
+            let own_term = self
+                .exchange
+                .with(|c, _| c.last_committed().is_some_and(|l| l.leader_id.term == term));
+            if m.state != ServerState::Leader
+                || !self.exchange.may_lead()
+                || !timing_known
+                || !own_term
+            {
                 continue;
             }
             let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
-            let leader =
-                leader.get_or_insert_with(|| Leader::new(Lead::new(math, tick_rate, lead_min)));
+            if leader.as_ref().is_none_or(|(t, _)| *t != term) {
+                *leader = Some((term, Leader::new(Lead::new(math, tick_rate, lead_min))));
+            }
+            let Some((_, leader)) = leader.as_mut() else {
+                continue;
+            };
             let mut entries: Vec<Entry> = self
                 .exchange
                 .with(|c, now| leader.name(math, c, splices, None, now))
@@ -371,10 +397,13 @@ impl Replica {
                 .collect();
             let unresolved = self
                 .exchange
-                .with(|c, now| c.unresolved_anywhere(now).first().copied());
-            if let Some(from) = unresolved {
+                .with(|c, now| !c.unresolved_anywhere(now).is_empty());
+            if unresolved {
+                // The whole retained log: an entry reported unresolved
+                // after this read, or a command a later decision
+                // restamped, may lie below the lowest index held now.
                 let mut store = self.store.clone();
-                let read = self.runtime.block_on(store.try_get_log_entries(from..));
+                let read = self.runtime.block_on(store.try_get_log_entries(..));
                 let log: Vec<(u64, Entry)> = read
                     .unwrap_or_default()
                     .into_iter()
@@ -385,15 +414,18 @@ impl Replica {
                         _ => None,
                     })
                     .collect();
-                let term = m.current_term;
                 // The contact core before the commands, as the store's
                 // observer takes them.
                 entries.extend(self.exchange.with(|c, now| {
                     let commands = self.commands.get();
-                    leader.decide(math, c, &commands, &log, |_| Vec::new(), term, now)
+                    let keys = |e: &Envelope| self.keys.get(&e.name).cloned().unwrap_or_default();
+                    leader.decide(math, c, &commands, &log, keys, term, now)
                 }));
             }
             for entry in entries {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
                 let Ok(bytes) = entry.encode() else { continue };
                 // Bounded, so a set that lost its quorum, as at a SIGTERM of
                 // every engine, does not hold the thread past `stop`.
@@ -427,6 +459,17 @@ impl Replica {
         let _ = self.runtime.block_on(self.raft.shutdown());
         self.runtime.shutdown_background();
     }
+}
+
+/// The keys each command of `component` writes, by name: a command
+/// restamped late never reverts a newer one on an overlapping key.
+fn command_keys(component: &Value) -> BTreeMap<String, Vec<String>> {
+    let keys = |c: &Value| {
+        let keys = c["keys"].as_array().into_iter().flatten();
+        keys.filter_map(|k| Some(k.as_str()?.to_owned())).collect()
+    };
+    let commands = component["commands"].as_object().into_iter().flatten();
+    commands.map(|(name, c)| (name.clone(), keys(c))).collect()
 }
 
 /// The 32 bytes of a `sha256:<hex>` digest.
@@ -682,6 +725,21 @@ fn verdict(decided: &[Option<bool>]) -> Option<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // The leader reads the keys of each command from the descriptor, so
+    // a late command restamped never reverts a newer one on a key both
+    // write.
+    #[test]
+    fn each_command_writes_the_keys_its_descriptor_lists() {
+        let component = json!({"commands": {
+            "cut": {"digest": "00", "keys": ["program", "preview"]},
+            "fade": {"digest": "01", "keys": ["program"]},
+        }});
+        let keys = command_keys(&component);
+        assert_eq!(keys["cut"], ["program", "preview"]);
+        assert_eq!(keys["fade"], ["program"]);
+        assert!(command_keys(&json!({})).is_empty());
+    }
 
     // MFDK_PEERS lists every other voter by node id, with its log and its
     // contact address; anything else refuses the start.

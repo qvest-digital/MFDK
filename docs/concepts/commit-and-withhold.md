@@ -120,7 +120,8 @@ start:     the end of the first whole unit from P on every output,
 stalled:   withheld for a cause from the apply point, or the start
            bound processed by a counted replica while the baseline
            did not process its first unit from P
-naming:    on a change of order or key, one in flight for at most 1 s
+naming:    on a change of order or key, one in flight until it is in
+           force, or 1 s past its apply point, when it is known lost
 ```
 
 A committed run counts as committed through on the baseline's silence
@@ -128,7 +129,9 @@ only once it reaches P, and only from a peer not held silent, so a
 departed voter's last report renames nothing.
 
 A sole voter commits unnamed. A replica that learned an order past its
-apply deadline ranks after every named one.
+apply deadline ranks after every named one. A replica that reports no
+compatibility key differs from none: it is named, and commits, under a
+naming of any key.
 
 ### Version mismatch
 
