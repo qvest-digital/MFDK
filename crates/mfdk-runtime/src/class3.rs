@@ -8,6 +8,8 @@ use std::time::Duration;
 use mfdk_replica::join::{Core, CoreRefused};
 use mfdk_replica::net::CoreCall;
 use mfdk_rt::donor::Donor;
+
+use crate::exit::{self, Exit};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
@@ -43,9 +45,12 @@ pub fn donate(
             continue;
         }
         // The last call's copy was taken before it was answered, so the
-        // buffer is back.
-        let asked = donor.request(call.request.horizon);
-        assert!(asked, "a donor copies one core at a time");
+        // buffer is back. A donor that finds it out broke that invariant:
+        // its thread ends with exit 70, which the process ends with.
+        if !donor.request(call.request.horizon) {
+            let broken = Exit::new(exit::INVARIANT, "a donor copies one core at a time");
+            std::panic::panic_any(broken);
+        }
         let answer = loop {
             if stop.load(Ordering::Acquire) {
                 return;
@@ -138,6 +143,32 @@ mod tests {
             assert_eq!(restored, state);
             assert!(ask(cores, copier, 0, &state).is_ok());
         });
+    }
+
+    // A donor copies one core at a time, and the last call's copy was
+    // taken before it was answered. A donor that finds its buffer out on a
+    // request broke that invariant, and its thread ends with exit 70.
+    #[test]
+    fn a_donor_whose_buffer_is_out_ends_with_exit_70() {
+        let (mut d, _copier) = donor(64);
+        assert!(d.request(10));
+        let (cores, mut calls) = mpsc::channel(1);
+        let (built, stop) = (AtomicBool::new(true), AtomicBool::new(false));
+        let (answer, _answered) = oneshot::channel();
+        let request = CoreRequest { horizon: 10 };
+        cores.blocking_send(CoreCall { request, answer }).unwrap();
+        let ended = thread::scope(|s| {
+            let h = s.spawn(|| donate(&mut calls, &mut d, 7, &built, &stop));
+            // The deadline only ends a stuck test.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(POLL);
+            }
+            stop.store(true, Ordering::Release);
+            h.join()
+        });
+        let exit = ended.unwrap_err().downcast::<Exit>().unwrap();
+        assert_eq!(exit.code, exit::INVARIANT);
     }
 
     // A replica whose state is not the set's has no core to give.

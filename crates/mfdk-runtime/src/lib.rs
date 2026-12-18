@@ -1096,7 +1096,7 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
+            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r), &stop) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return threads.refused.get().cloned().unwrap_or(stopped);
@@ -1241,17 +1241,26 @@ impl<'s> Control<'s> {
     }
 
     /// The exit `replica`'s log stopped with, or else, joined, the first
-    /// control thread that ended: each runs until the stop, so one that
-    /// ended before it panicked, and its ticks would otherwise be
-    /// withheld unseen.
-    fn stopped(&mut self, replica: Option<&replica::Replica>) -> Option<Exit> {
+    /// control thread that ended before `stop` was set: each runs until
+    /// the stop, so one that ended before it panicked, and its ticks would
+    /// otherwise be withheld unseen. The exit is the one it panicked with,
+    /// if any, else `the <name> thread ended`, 1. Once the lane or a
+    /// thread that refused set the stop, the threads end on it, and the
+    /// lane's exit names the cause instead. The stop is read after the
+    /// threads are looked at, so a thread seen ended with the stop still
+    /// unset ended before it.
+    fn stopped(&mut self, replica: Option<&replica::Replica>, stop: &AtomicBool) -> Option<Exit> {
         if let Some(exit) = replica.and_then(replica::Replica::stopped) {
             return Some(exit);
         }
         let at = self.0.iter().position(|(_, h)| h.is_finished())?;
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let (name, h) = self.0.swap_remove(at);
-        let _ = h.join();
-        Some(Exit::error(format!("the {name} thread ended")))
+        // A thread that found an invariant broken panics with its exit.
+        let exit = h.join().err().and_then(|p| p.downcast::<Exit>().ok());
+        Some(exit.map_or_else(|| Exit::error(format!("the {name} thread ended")), |e| *e))
     }
 }
 
@@ -1687,7 +1696,7 @@ mod tests {
             control.spawn(s, "leader", leader).unwrap();
             control.spawn(s, "fence", || panic!("the decider")).unwrap();
             let exit = loop {
-                if let Some(exit) = control.stopped(None) {
+                if let Some(exit) = control.stopped(None, &stop) {
                     break exit;
                 }
                 thread::yield_now();
@@ -1697,6 +1706,53 @@ mod tests {
         });
         assert_eq!(exit.code, crate::exit::ERROR);
         assert_eq!(exit.message, "the fence thread ended");
+    }
+
+    // A control thread that finds an invariant broken panics with its
+    // exit, which the process ends with.
+    #[test]
+    fn a_control_thread_that_panics_with_an_exit_ends_the_process_with_it() {
+        let stop = AtomicBool::new(false);
+        let exit = thread::scope(|s| {
+            let mut control = Control(Vec::new());
+            let broken = || std::panic::panic_any(Exit::new(crate::exit::INVARIANT, "broken"));
+            control.spawn(s, "donor", broken).unwrap();
+            // The deadline only ends a stuck test.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(exit) = control.stopped(None, &stop) {
+                    break exit;
+                }
+                assert!(Instant::now() < deadline, "the thread runs on");
+                thread::yield_now();
+            }
+        });
+        assert_eq!((exit.code, exit.message.as_str()), (70, "broken"));
+    }
+
+    // The lane sets the stop when it exits on its own, as past its
+    // catch-up budget, and the control threads end on it. None of them is
+    // named, so the process exits with the lane's reason.
+    #[test]
+    fn a_control_thread_that_ends_on_the_lanes_stop_is_not_the_cause() {
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            let mut control = Control(Vec::new());
+            let fence = || {
+                while !stop.load(Ordering::Acquire) {
+                    thread::yield_now()
+                }
+            };
+            control.spawn(s, "fence", fence).unwrap();
+            stop.store(true, Ordering::Release);
+            // The deadline only ends a stuck test.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !control.0.iter().all(|(_, h)| h.is_finished()) {
+                assert!(Instant::now() < deadline, "the thread runs on");
+                thread::yield_now();
+            }
+            assert!(control.stopped(None, &stop).is_none());
+        });
     }
 
     // The lane a booking runs on refuses an audio block longer than half
