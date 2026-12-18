@@ -218,4 +218,72 @@ mod loom_tests {
             assert!(giver.answer().is_none());
         });
     }
+
+    // The replay's side as `replay::run` drives it: it offers the state
+    // for tick `at` only while the tick thread last asked below `at`, and
+    // a missed offer comes back with the ask already at or past its tick,
+    // since the tick thread stores the ask before it answers. The replay
+    // then holds the state for the tick after the ask. Whatever the
+    // interleaving, the state is taken once at most, at the tick offered.
+    #[test]
+    fn a_missed_offer_comes_back_behind_the_ask() {
+        loom::model(|| {
+            let (mut giver, mut taker) = slot::<u32>();
+            let tick = loom::thread::spawn(move || {
+                let mut live = Box::new(0);
+                let handed: Vec<u64> = (0..3).filter(|&k| taker.take(k, &mut live)).collect();
+                (handed, live, taker)
+            });
+            let mut held = Some((1, Box::new(1)));
+            let mut offered = Vec::new();
+            let mut out = false;
+            let answered = |answer: Answer<u32>, asked: Option<u64>| match answer {
+                Answer::Missed(offer) => {
+                    let asked = asked.expect("asked before it answered");
+                    assert!(asked >= offer.at, "{} missed at ask {asked}", offer.at);
+                    Some((asked + 1, offer.state))
+                }
+                Answer::Taken(old) => {
+                    assert_eq!(*old, 0);
+                    None
+                }
+            };
+            for _ in 0..3 {
+                match held.take() {
+                    Some((at, state)) if giver.asked().is_some_and(|a| a < at) => {
+                        giver.offer(at, state);
+                        offered.push(at);
+                        out = true;
+                    }
+                    Some(back) => held = Some(back),
+                    None if out => {
+                        if let Some(answer) = giver.answer() {
+                            held = answered(answer, giver.asked());
+                            out = false;
+                        }
+                    }
+                    None => {}
+                }
+                loom::thread::yield_now();
+            }
+            let (mut handed, mut live, mut taker) = tick.join().unwrap();
+            // Every offer is for a tick past an ask, so at most 3: the ask
+            // for 3 answers the one still out.
+            if taker.take(3, &mut live) {
+                handed.push(3);
+            }
+            if out {
+                let answer = giver.answer().expect("the ask for 3 answers it");
+                answered(answer, giver.asked());
+            }
+            assert!(giver.answer().is_none());
+            assert!(handed.len() <= 1);
+            if let [at] = handed[..] {
+                assert!(offered.contains(&at));
+                assert_eq!(*live, 1);
+            } else {
+                assert_eq!(*live, 0);
+            }
+        });
+    }
 }
