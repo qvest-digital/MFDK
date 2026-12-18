@@ -140,9 +140,14 @@ action. A signal sent with `kill` or `tgkill` carries `SI_USER` or
 `SI_TKILL` and the sender's pid, which the kernel sets. A queued signal
 carries `SI_QUEUE` and the pid its sender wrote, which any process may
 set to the receiver's own; such a signal is recorded. Every other code
-is recorded: the kernel raises a fault with a positive one, and a timer
-or another source the process armed itself sets a negative one with no
-sender's pid.
+is recorded. The kernel raises a fault with a positive one, and a source
+the process armed itself, such as a timer, sets a negative one. Any
+process allowed to signal this one can also queue a negative code other
+than `SI_TKILL`, such as `SI_TIMER`, with any pid. No pid is compared
+for these codes. A timer's `SI_TIMER` holds none. `SI_ASYNCIO` holds
+the pid of the process that started the I/O, and `SI_MESGQ` that of the
+process that sent the message to the queue, often another one:
+comparing it would drop a notification the process armed.
 
 A record holds the cause (a panic, a signal by number, or a stack
 overflow) and the call, if one was entered: the stage, the tick, the

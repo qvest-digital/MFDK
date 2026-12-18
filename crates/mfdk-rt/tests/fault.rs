@@ -308,7 +308,9 @@ fn queue_segv_at(code: libc::c_int, addr: usize) {
 // Only a SIGSEGV the kernel raised for an access is a stack overflow: one
 // a process queued carries an address of its choosing, here one in the
 // guard page. The code is SI_ASYNCIO, as glibc's AIO queues to its own
-// process, which carries no sender's pid, so the signal is recorded.
+// process. Its pid, which here holds part of the address, names the
+// process that started the I/O and is not compared, so the signal is
+// recorded.
 #[test]
 fn a_queued_sigsegv_at_a_guard_address_is_no_stack_overflow() {
     if child(|r| in_call(r, || queue_segv_at(libc::SI_ASYNCIO, guard_address()))) {

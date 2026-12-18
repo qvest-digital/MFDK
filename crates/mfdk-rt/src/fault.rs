@@ -1014,10 +1014,16 @@ fn record_fault(record: &Record, slot: &Slot, sig: libc::c_int, info: *mut libc:
 }
 
 /// Whether another process sent the signal, with `kill`, `tgkill` or
-/// `sigqueue`: only these codes carry a sender's pid, and a signal the
-/// process sends itself, by `raise` and `abort` as well, carries its own.
-/// Every other code, a fault the kernel raised or a timer the process
-/// armed, is the process's. Async-signal-safe.
+/// `sigqueue`: these codes carry the pid of the process that sent the
+/// signal, and a signal the process sends itself, by `raise` and `abort`
+/// as well, carries its own. Every other code reads as the process's
+/// own: a fault the kernel raised, a source the process armed, or a
+/// negative code other than `SI_TKILL`, such as `SI_TIMER`, that any
+/// process allowed to signal this one queued with a pid of its choosing.
+/// No pid is compared for these: `SI_ASYNCIO` holds the pid of the
+/// process that started the I/O, and `SI_MESGQ` that of the process that
+/// sent the message, often another one, so comparing it would drop a
+/// notification the process armed. Async-signal-safe.
 fn sent_from_outside(info: *mut libc::siginfo_t) -> bool {
     // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t, which
     // holds a pid for these three codes; getpid cannot fail.
