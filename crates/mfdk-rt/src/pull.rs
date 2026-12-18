@@ -229,7 +229,8 @@ fn commit<M: IndexMath + Copy>(
         };
         let Some(verdict) = verdict else {
             if let Some(fence) = fence.as_deref_mut() {
-                lane::ask(schedule.allowance(), fence, &commits.taken, now);
+                let asked = &mut commits.asked;
+                lane::ask(schedule.allowance(), fence, &commits.taken, asked, now);
             }
             let wake = match front {
                 Some(p) if p.tick == k => lane::wake(&p, now),

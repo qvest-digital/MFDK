@@ -520,8 +520,9 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
 // earliest commit and well within its bound. No engine is withdrawn,
 // so each commits a tick the fence passed at its first step, and how
 // many ticks a turn decides depends on no clock speed. A tick still
-// undecided at its last instant, which the lane withheld then, is
-// dropped and holds back none behind it.
+// unanswered at its last instant, which the lane withheld then, is
+// dropped: the voter withdraws, a commit counts as late, and the answer
+// for the tick behind it waits for the lane to ask about that one.
 #[test]
 fn a_turn_decides_every_tick_due_by_it() {
     let set = Set::new(3, false);
@@ -598,34 +599,59 @@ fn a_turn_decides_every_tick_due_by_it() {
         }
         next += due.len() as u64;
     }
-    // Due a second from now, so the contact core waits for it, though its
-    // last instant has passed.
-    let now = tai_now();
-    let waiting = Held {
-        tick: first + next,
-        times: Times {
-            start: now + 1000 * MS,
-            end: now + 1000 * MS,
-            due: now + 1000 * MS,
-            earliest: now + 1000 * MS,
-            bound: now,
-            withhold: now,
-        },
-        ..held(next)
+    // The contact core's w, raised past the lane's window, leaves a tick
+    // unanswered at the lane's last instant. Engine 0 holds one computed
+    // under a digest no peer holds, so it waits on their evidence until
+    // the contact core's hold end. Engine 1 commits 65 ticks while the
+    // lane reads no answer, so the 64 before the last fill the ring.
+    const WINDOW: u64 = 10 * MS;
+    let short = |j: u64, digest: u64| {
+        let held = held(j);
+        let times = Times {
+            withhold: held.times.bound + WINDOW,
+            ..held.times
+        };
+        Held {
+            times,
+            digest,
+            ..held
+        }
     };
-    for (fence, decider, _) in &mut fences {
-        fence.decide(&waiting, tai_now());
-        fence.decide(&held(next + 1), tai_now());
-        decider.turn(&mfdk_time::Harness);
+    let flooded: Vec<u64> = (next + 2..next + 67).collect();
+    let last = flooded[flooded.len() - 1];
+    while tai_now() < short(last, 0).times.due {
+        std::thread::sleep(Duration::from_millis(1));
     }
-    for (k, (fence, _, _)) in fences.iter_mut().enumerate() {
-        let decided = fence.decide(&held(next + 1), tai_now());
-        assert_eq!(
-            decided,
-            Some(true),
-            "engine {k}, behind a tick past its last instant"
-        );
+    let late = replicas[1].committed_late.load(Ordering::Relaxed);
+    let [engine, flood, _] = &mut fences[..] else {
+        unreachable!()
+    };
+    assert!(engine.0.ask(&short(next, 1)));
+    assert!(engine.0.ask(&short(next + 1, 0)));
+    engine.1.turn(&mfdk_time::Harness);
+    for &j in &flooded[..64] {
+        assert!(flood.0.ask(&short(j, 0)));
     }
+    flood.1.turn(&mfdk_time::Harness);
+    assert!(flood.0.ask(&short(last, 0)));
+    flood.1.turn(&mfdk_time::Harness);
+    while tai_now() < short(last, 0).times.withhold {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    engine.1.turn(&mfdk_time::Harness);
+    flood.1.turn(&mfdk_time::Harness);
+    // Withheld at its last instant, the waiting tick leaves the answer for
+    // the tick after it to the lane's next ask; the voter withdraws from
+    // the tick it dropped.
+    let (now, waiting) = (tai_now(), short(next, 1));
+    assert_eq!(engine.0.decide(&waiting, now), None);
+    assert_eq!(engine.0.decide(&short(next + 1, 0), now), Some(false));
+    let withdrawn = |lane: &Lane| lane.2.with(|c, _| c.withdrawn());
+    assert_eq!(withdrawn(engine), Some(waiting.times.start));
+    // The commit the full ring held back is late.
+    let late = replicas[1].committed_late.load(Ordering::Relaxed) - late;
+    assert_eq!(late, 1);
+    assert_eq!(withdrawn(flood), Some(short(last, 0).times.start));
     drop(fences);
     for r in replicas {
         r.stop();

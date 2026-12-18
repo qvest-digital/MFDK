@@ -1382,6 +1382,8 @@ pub struct Lane<'d, 'l, P, M> {
     /// The next tick to compute.
     pub(crate) next: u64,
     pub(crate) pending: VecDeque<Pending>,
+    /// The last pending tick [`ask`] passed.
+    asked: Option<u64>,
     /// The most ticks pending: the depth while an output holds grains,
     /// the hold ring's blocks when every output is audio.
     gate: usize,
@@ -1420,6 +1422,8 @@ pub(crate) struct Commits {
     /// The ticks taken off `handed` and not reported yet, oldest first, so
     /// the fence is handed every one of them ([`ask`]).
     pub(crate) taken: VecDeque<Pending>,
+    /// The last tick of `taken` [`ask`] passed.
+    pub(crate) asked: Option<u64>,
     reports: Producer<Report>,
     dropped: Arc<AtomicU64>,
 }
@@ -1632,6 +1636,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             scratch,
             next: first,
             pending: VecDeque::with_capacity(capacity),
+            asked: None,
             gate: if audio { capacity } else { usize::from(depth) },
             audio,
             overlong,
@@ -1639,6 +1644,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             commits: Some(Commits {
                 handed: handed_rx,
                 taken: VecDeque::with_capacity(capacity),
+                asked: None,
                 reports: clock_reports,
                 dropped: dropped.clone(),
             }),
@@ -1990,7 +1996,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// Hands the pending ticks to the fence ([`ask`]).
     pub(crate) fn ask(&mut self, now: u64) {
         if let Some(fence) = self.fence.as_deref_mut() {
-            ask(self.schedule.allowance(), fence, &self.pending, now);
+            let allowance = self.schedule.allowance();
+            ask(allowance, fence, &self.pending, &mut self.asked, now);
         }
     }
 
@@ -2128,19 +2135,24 @@ fn held(p: &Pending, allowance: u64) -> Held {
 /// the runtime, once past its earliest commit. A fence that decides every
 /// tick handed over thus keeps up with ticks shorter than its own turn,
 /// where one asked only for the oldest tick would decide one a turn.
-pub(crate) fn ask<'p>(
+/// `asked` is the last tick passed, handed over or not, and the walk
+/// starts after it, so each tick is looked at once.
+pub(crate) fn ask(
     allowance: u64,
     fence: &mut dyn Fence,
-    pending: impl IntoIterator<Item = &'p Pending>,
+    pending: &VecDeque<Pending>,
+    asked: &mut Option<u64>,
     now: u64,
 ) {
-    for p in pending {
+    let from = pending.partition_point(|p| asked.is_some_and(|a| p.tick <= a));
+    for p in pending.range(from..) {
         if now < p.times.earliest {
             return;
         }
         if p.withheld.is_none() && p.done <= p.times.bound && !fence.ask(&held(p, allowance)) {
             return;
         }
+        *asked = Some(p.tick);
     }
 }
 
@@ -2596,7 +2608,7 @@ mod tests {
             earliest: T.earliest + 1,
             ..T
         };
-        let queue = [
+        let mut queue = VecDeque::from([
             queued(1, T.due, None),
             queued(2, T.bound + 1, None),
             queued(3, T.due, Some(Reason::Halted)),
@@ -2606,14 +2618,23 @@ mod tests {
                 times: later,
                 ..queued(6, T.due, None)
             },
-        ];
-        let handed = |room| {
+        ]);
+        let handed = |room, queue: &VecDeque<Pending>, asked: &mut Option<u64>| {
             let mut fence = Asked(Vec::new(), room);
-            ask(0, &mut fence, &queue, T.earliest);
+            ask(0, &mut fence, queue, asked, T.earliest);
             fence.0
         };
-        assert_eq!(handed(9), [1, 4, 5]);
-        assert_eq!(handed(1), [1]);
+        assert_eq!(handed(9, &queue, &mut None), [1, 4, 5]);
+        // A tick the fence takes none of stays to be handed over next.
+        let mut asked = None;
+        assert_eq!(handed(1, &queue, &mut asked), [1]);
+        assert_eq!(asked, Some(3));
+        // Each tick is handed over once, and one past the last follows.
+        assert_eq!(handed(9, &queue, &mut asked), [4, 5]);
+        queue.pop_front();
+        queue[4].times = T;
+        assert_eq!(handed(9, &queue, &mut asked), [6]);
+        assert!(handed(9, &queue, &mut asked).is_empty());
     }
 
     // A suspect tick fails only this replica, so it never commits through,

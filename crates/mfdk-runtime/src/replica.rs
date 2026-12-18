@@ -227,7 +227,8 @@ pub struct Replica {
     pub departure: Set,
     /// Ticks the contact core committed after the lane withheld them, so
     /// their member flows hold INVALID: the fence took each answer once it
-    /// had moved on to a later tick.
+    /// had moved on to a later tick, or the decider dropped the tick at its
+    /// last instant with an output committed.
     pub committed_late: Arc<AtomicU64>,
     /// The fault record beside the store, which a fatal signal in the
     /// function's code writes before the process exits.
@@ -878,6 +879,9 @@ pub struct ContactFence {
     /// Each tick, and whether the tick thread's [`Catch`] skipped it.
     asks: Producer<(Held, bool)>,
     answers: Consumer<(u64, bool)>,
+    /// An answer for a tick after the one asked about last, kept until
+    /// the lane asks about that tick.
+    ahead: Option<(u64, bool)>,
     /// The tick handed over last.
     asked: Option<u64>,
     /// The starts of the ticks the catch skipped, in order, and the one
@@ -891,9 +895,9 @@ pub struct ContactFence {
 }
 
 /// The decider of a replica's lane, off RT: each [`Decider::turn`] steps
-/// the tick the fence handed over last on the contact core, per output,
-/// and answers it committed once [`withhold::step`] commits every output
-/// of it, withheld once it withholds any.
+/// the ticks the fence handed over on the contact core, oldest first, per
+/// output, and answers each committed once [`withhold::step`] commits
+/// every output of it, withheld once it withholds any.
 pub struct Decider {
     exchange: Arc<Exchange>,
     commands: Live,
@@ -923,6 +927,8 @@ pub struct Decider {
     /// The Voids of commands this state had applied, as last logged.
     reversals: u64,
     record: &'static Record,
+    /// [`Replica::committed_late`].
+    late: Arc<AtomicU64>,
     /// The tick of the fault the record held at start, until a tick at or
     /// after it is processed: that fault has ended, and the record is
     /// cleared. 0 for a fault in no call.
@@ -951,6 +957,7 @@ pub fn fence(
     let fence = ContactFence {
         asks: ask,
         answers,
+        ahead: None,
         asked: None,
         skips,
         skip: None,
@@ -972,6 +979,7 @@ pub fn fence(
         faults,
         view: view.clone(),
         reversals: 0,
+        late: replica.committed_late.clone(),
         record: replica.record,
         recorded: replica
             .recorded
@@ -985,9 +993,15 @@ pub fn fence(
 impl Fence for ContactFence {
     fn decide(&mut self, held: &Held, _now: u64) -> Option<bool> {
         self.ask(held);
-        while let Some((tick, commit)) = self.answers.pop() {
+        while let Some((tick, commit)) = self.ahead.take().or_else(|| self.answers.pop()) {
             if tick == held.tick {
                 return Some(commit);
+            }
+            // The decider answers ahead of the lane: an answer for a later
+            // tick waits until the lane asks about it.
+            if tick > held.tick {
+                self.ahead = Some((tick, commit));
+                return None;
             }
             if commit {
                 self.late.fetch_add(1, Ordering::Relaxed);
@@ -1040,12 +1054,12 @@ impl Decider {
     /// oldest not decided yet, and answers it once it is decided, then
     /// the next, until one waits: a turn decides every tick handed over
     /// that can be decided by then, however many ticks a turn spans. One
-    /// still undecided at its last instant is dropped undecided, as the
-    /// lane withheld it then. A clock step the scheduler detected before it handed a tick over
-    /// is taken first, and fences every tick whose earliest commit comes
-    /// before the clock is verified again: each is withheld. Once verified,
-    /// the fence is released. `math` gives the time of an audio output's
-    /// switch point.
+    /// unanswered at its last instant, which the lane withheld then, is
+    /// dropped, and the voter withdraws. A clock step the scheduler
+    /// detected before it handed a tick over is taken first, and fences
+    /// every tick whose earliest commit comes before the clock is verified
+    /// again: each is withheld. Once verified, the fence is released.
+    /// `math` gives the time of an audio output's switch point.
     pub fn turn(&mut self, math: &impl IndexMath) {
         while self.open.len() < IN_FLIGHT
             && let Some(ask) = self.asks.pop()
@@ -1153,9 +1167,19 @@ impl Decider {
             }
             now
         });
-        let answered = verdict(&self.decided)
-            .is_some_and(|commit| self.answers.push((held.tick, commit)).is_ok());
-        let done = answered || now >= t.withhold;
+        let commit = verdict(&self.decided);
+        let answered = commit.is_some_and(|commit| self.answers.push((held.tick, commit)).is_ok());
+        let dropped = !answered && now >= t.withhold;
+        if dropped {
+            // The lane withheld it unanswered, so its member flows hold
+            // INVALID: the voter withdraws, as for any tick it withholds,
+            // and an output the contact core committed is late.
+            if self.decided.contains(&Some(true)) {
+                self.late.fetch_add(1, Ordering::Relaxed);
+            }
+            self.exchange.with(|c, _| c.withdraw(t.start));
+        }
+        let done = answered || dropped;
         if done {
             self.open.pop_front();
             self.decided.fill(None);
@@ -1374,6 +1398,7 @@ mod tests {
         let mut fence = ContactFence {
             asks: ask,
             answers,
+            ahead: None,
             asked: Some(4),
             skips,
             skip: None,
@@ -1413,6 +1438,7 @@ mod tests {
         let mut fence = ContactFence {
             asks: ask,
             answers,
+            ahead: None,
             asked: None,
             skips,
             skip: None,
@@ -1512,6 +1538,7 @@ mod tests {
         let mut fence = ContactFence {
             asks: ask,
             answers,
+            ahead: None,
             asked: None,
             skips,
             skip: None,
