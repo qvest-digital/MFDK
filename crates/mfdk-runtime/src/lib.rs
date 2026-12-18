@@ -700,7 +700,6 @@ where
         continuous_rate(&def, rate, block).ok()
     });
     let tau = tick_ns(rate, block);
-    let cap_m = cap_margin(&inputs, tau);
     // The replica's control plane, before the lane: its timing is the
     // schedule's hold and window.
     let replica = match &booking.replica {
@@ -745,6 +744,10 @@ where
                 }
             })
         })?;
+    // The leader's copy of the schedule, with the margin its hold cap
+    // counts.
+    let held = cap_schedule(schedule, &inputs, tau)
+        .map_err(|e| Exit::refused(format!("domain {name}: hold cap: {e:?}")))?;
     let lateness = schedule.lateness();
     let outputs: Vec<OutputSpec> = outputs
         .into_iter()
@@ -866,11 +869,6 @@ where
     }
     lane.open_inputs(&domain);
 
-    // The leader's copy: the lane's schedule gives every tick's instants,
-    // at the margin the hold cap counts.
-    let mut held = schedule;
-    held.raise_margin(cap_m)
-        .map_err(|e| Exit::refused(format!("domain {name}: hold cap: {e:?}")))?;
     let stop = AtomicBool::new(false);
     let joined = AtomicBool::new(false);
     let function_thread = Thread {
@@ -946,7 +944,6 @@ where
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
             let (stop, splices) = (&stop, &splices);
-            let held = held;
             let spawned = control.spawn(s, "leader", move || {
                 r.lead(&held, splices, (tick_rate, lead_min), stop)
             });
@@ -1470,6 +1467,18 @@ fn cap_margin(inputs: &[InputSpec], tau: u64) -> u64 {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// A replicated leader's copy of the lane's `schedule`: every tick's
+/// instants, at the margin its hold cap counts ([`cap_margin`]).
+fn cap_schedule<M: IndexMath>(
+    schedule: Schedule<M>,
+    inputs: &[InputSpec],
+    tau: u64,
+) -> Result<Schedule<M>, ScheduleError> {
+    let mut held = schedule;
+    held.raise_margin(cap_margin(inputs, tau))?;
+    Ok(held)
 }
 
 #[cfg(test)]
@@ -2121,7 +2130,6 @@ mod tests {
     fn the_hold_cap_does_not_move_when_a_flow_is_absent_at_start() {
         let fifty = Rate::new(50, 1).unwrap();
         let mic = inputs(&ported(), &[booked("mic-0", 2)], fifty, planned, content).unwrap();
-        let cap = cap_margin(&mic, tick_ns(fifty, 1));
         let due = |m: u64, leader: bool| {
             let timing = Timing {
                 margin: m,
@@ -2130,17 +2138,19 @@ mod tests {
                 compute: 0,
                 jitter: 0,
             };
-            let mut s =
+            let s =
                 Schedule::new(Harness, fifty, 1, 1, false, Profile::Replicated, timing).unwrap();
-            if leader {
-                s.raise_margin(cap).unwrap();
-            }
+            let s = if leader {
+                cap_schedule(s, &mic, tick_ns(fifty, 1)).unwrap()
+            } else {
+                s
+            };
             s.times(10).unwrap().due
         };
         let (absent, present) = (margin(&mic, |_| None), margin(&mic, khz48));
-        assert_eq!((absent, present, cap), (0, 12_000_000, 40_000_000));
+        assert_eq!((absent, present), (0, 12_000_000));
         assert_eq!(due(absent, true), due(present, true));
-        assert!(due(present, true) >= due(present, false));
+        assert_eq!(due(present, true), due(present, false) + 28_000_000);
     }
 
     // A replica's withheld tick is written INVALID, so it does not count as
