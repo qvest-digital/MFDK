@@ -33,7 +33,8 @@ pub trait Step<P> {
     /// this runs after every tick. An audio lane computes the next tick at
     /// its due whether this one settled or not, so this runs after a tick
     /// that settled by then; above depth 1 a tick settles at the earliest
-    /// at the next one's due. A class-3 donor copies its state here
+    /// at the next one's due. A tick the reducer halted is not computed,
+    /// and this does not run for it. A class-3 donor copies its state here
     /// ([`crate::host::Class3Step`]), at depth 1.
     fn settled(&mut self, tick: u64, next: u64) {
         let _ = (tick, next);
@@ -126,6 +127,9 @@ pub fn run_step<P, M: IndexMath>(
             continue;
         }
         match compute(lane, step, clock, tick, now) {
+            // A tick the reducer halted was not processed: no settle
+            // follows it, so a donor copies no state after it.
+            Ok(true) if matches!(lane.params.take(tick), Take::Halted) => {}
             Ok(true) => computed = lane.schedule.times(tick).map(|t| (tick, t.end)),
             Ok(false) => {
                 let poll = now.saturating_add(POLL_NS);

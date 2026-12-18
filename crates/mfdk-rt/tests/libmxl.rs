@@ -2010,6 +2010,64 @@ fn a_replica_withholds_the_ticks_its_reducer_halted_unprocessed() {
     assert_eq!(computed, processed);
 }
 
+// No settle follows a tick the reducer halted, which was not processed,
+// so a class-3 donor copies its state only after a tick it processed:
+// every other tick settles, in order.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn no_settle_follows_a_tick_the_reducer_halted() {
+    struct Settles(Vec<u64>);
+    impl hard::Step<u8> for Settles {
+        fn process(&mut self, _: u64, t: &mut Tick<'_>, p: &u8) -> Outcome {
+            copy(t, p)
+        }
+
+        fn settled(&mut self, tick: u64, _: u64) {
+            self.0.push(tick);
+        }
+    }
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "halted-settles");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let halted = first + 3..first + 6;
+    let (_feeder, taker) = halting(&schedule, first, &halted);
+    let (mut lane, _reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        Some(Box::new(After(0))),
+    )
+    .unwrap();
+    let end = schedule.times(first + 12).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let settled = thread::scope(|s| {
+        s.spawn(|| {
+            assert!(mfdk_rt::fpenv::set());
+            let mut step = Settles(Vec::with_capacity(16));
+            let stopped = hard::run_step(&mut lane, &mut step, &clock, &stop);
+            assert_eq!(stopped, Stop::Stopped);
+            step.0
+        })
+        .join()
+        .unwrap()
+    });
+    let processed: Vec<u64> = (first..)
+        .filter(|k| !halted.contains(k))
+        .take(settled.len())
+        .collect();
+    assert!(settled.len() >= 6, "{settled:?}");
+    assert_eq!(settled, processed);
+}
+
 // The pull host withholds a tick the reducer halted as the hard-rt host
 // does: `run` does not call `process` on it, its commit reports it
 // withheld as Halted, and the next tick is handed out. Both threads run on
