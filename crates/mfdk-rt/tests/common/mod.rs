@@ -75,11 +75,12 @@ impl Clock for Lockstep {
         self.0.now.load(Ordering::SeqCst)
     }
 
-    fn sleep_until(&self, t: u64) {
+    fn sleep(&self, ns: u64) {
         let s = &*self.0;
         // The lock and the wait are the test's, not the host's.
         rtsan::allow(|| {
             let mut state = s.state.lock().unwrap();
+            let t = self.now().saturating_add(ns);
             state.asleep.push(t);
             while self.now() < t && !state.left {
                 let earliest = state.asleep.iter().copied().min().unwrap();

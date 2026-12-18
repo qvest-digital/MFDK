@@ -104,6 +104,30 @@ fn monotonic() -> io::Result<u64> {
     u64::try_from(ns).map_err(io::Error::other)
 }
 
+/// Sleeps `ns` on `CLOCK_MONOTONIC`, which a step of `CLOCK_TAI` does not
+/// move, so a step during the sleep neither lengthens nor shortens it.
+///
+/// ```
+/// let before = std::time::Instant::now();
+/// mfdk_time::sleep_monotonic(1_000_000);
+/// assert!(before.elapsed() >= std::time::Duration::from_millis(1));
+/// ```
+pub fn sleep_monotonic(ns: u64) {
+    let mut left = libc::timespec {
+        tv_sec: (ns / 1_000_000_000) as libc::time_t,
+        tv_nsec: (ns % 1_000_000_000) as libc::c_long,
+    };
+    let left: *mut libc::timespec = &mut left;
+    // A signal ends the sleep early with the time left, which is slept
+    // again.
+    // SAFETY: `left` is valid for reads and writes for the call, which
+    // reads the request from it and writes the time left back.
+    while crate::rtsan::allow(|| unsafe {
+        libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, left, left)
+    }) == libc::EINTR
+    {}
+}
+
 /// A step of the TAI clock against `CLOCK_MONOTONIC` between two wakes:
 /// how far it jumped ahead or back, in ns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

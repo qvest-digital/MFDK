@@ -4,12 +4,15 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{KEY, Lane, MS, Set, TIMING, decide, decide_from, decide_hashed, fences, formed};
+use common::{
+    KEY, Lane, MS, Set, TIMING, decide, decide_at, decide_from, decide_hashed, fences, formed,
+};
 use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
+use mfdk_replica::contact::PERIOD;
 use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
@@ -941,4 +944,129 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
     assert!(!committed[0], "{committed:?}");
     let faults = replicas[0].exchange.with(|c, now| c.faults(now));
     assert!(faults.iter().any(|(_, f)| f.at == 0), "{faults:?}");
+}
+
+// A clock step fences the replica's ticks until its clock is verified
+// again, and the decider then releases the fence: a tick commits only if
+// the replica was verified again before its earliest commit, whenever the
+// tick is decided. One whose earliest commit came before that is withheld
+// for the clock, and one after it commits.
+#[test]
+fn a_clock_step_fences_the_ticks_until_verified_again() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
+        assert!(Instant::now() < deadline, "no tick committed");
+        tick += 1;
+    }
+    let steps = fences[0].0.clock().expect("the fence takes clock steps");
+    let stepped = tai_now();
+    steps.step(stepped);
+    while steps.fences(u64::MAX) {
+        assert!(Instant::now() < deadline, "the fence was never released");
+        for (_, decider, _) in &mut fences {
+            decider.turn(&mfdk_time::Harness);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(replicas[0].exchange.with(|c, now| c.clock_verified(now)));
+    assert!(fences[0].0.clock_fenced(stepped), "before the release");
+    // Committed or not by its earliest commit at the step, every bound
+    // well ahead.
+    let times = |earliest: u64| {
+        let ahead = tai_now() + 20 * MS;
+        mfdk_rt::schedule::Times {
+            start: earliest.saturating_sub(20 * MS),
+            end: earliest,
+            due: earliest,
+            earliest,
+            bound: ahead + TIMING.d,
+            withhold: ahead + TIMING.d + TIMING.w,
+        }
+    };
+    let (decided, _) = decide_at(&mut fences, tick + 1, times(stepped), [0; 3]);
+    assert_eq!(
+        decided,
+        [false, true, true],
+        "earliest commit before the release"
+    );
+    let (decided, _) = decide(&mut fences, tick + 2, [0; 3]);
+    assert_eq!(decided, [true; 3], "earliest commit after the release");
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+/// How far replica 2's TAI clock reads off the kernel's, in ns.
+static OFF: AtomicI64 = AtomicI64::new(0);
+
+fn offset_tai() -> u64 {
+    tai_now().saturating_add_signed(OFF.load(Ordering::Relaxed))
+}
+
+// A step that leaves a replica's clock more than g from its peers keeps
+// its ticks fenced for as long as the offset lasts, far past the 64
+// report periods an estimate draws on: fresh exchanges place it outside
+// g, so its decider never releases the fence, and a tick it decides is
+// withheld for the clock. Back within g after a second step, the fence is
+// released and a tick commits again.
+#[test]
+fn a_step_past_g_fences_the_ticks_while_it_lasts() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3)
+        .map(|k| match k {
+            2 => set.engine_on(k, [7; 32], offset_tai),
+            _ => set.engine(k, [7; 32]),
+        })
+        .map(Result::unwrap)
+        .collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
+        assert!(Instant::now() < deadline, "no tick committed");
+        tick += 1;
+    }
+    let steps = fences[2].0.clock().expect("the fence takes clock steps");
+    let verified = || replicas[2].exchange.with(|c, now| c.clock_verified(now));
+    for off in [2 * TIMING.g as i64, -2 * TIMING.g as i64] {
+        OFF.store(off, Ordering::Relaxed);
+        steps.step(offset_tai());
+        let lasts = Instant::now() + Duration::from_nanos(4 * 64 * PERIOD);
+        while Instant::now() < lasts {
+            for (_, decider, _) in &mut fences {
+                decider.turn(&mfdk_time::Harness);
+            }
+            assert!(steps.fences(u64::MAX), "released {off} ns off");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!verified(), "verified {off} ns off");
+        tick += 1;
+        let (decided, _) = decide(&mut fences, tick, [0; 3]);
+        assert_eq!(decided, [true, true, false], "{off} ns off");
+        assert!(fences[2].0.clock_fenced(tai_now() + 40 * MS));
+        OFF.store(0, Ordering::Relaxed);
+        steps.step(offset_tai());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while steps.fences(u64::MAX) {
+            assert!(Instant::now() < deadline, "not released back from {off}");
+            for (_, decider, _) in &mut fences {
+                decider.turn(&mfdk_time::Harness);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tick += 1;
+        let (decided, _) = decide(&mut fences, tick, [0; 3]);
+        assert_eq!(decided, [true; 3], "back from {off} ns off");
+    }
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
 }

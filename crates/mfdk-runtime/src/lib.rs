@@ -36,9 +36,9 @@ pub mod start;
 pub mod verifier;
 
 use std::io::Write;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
@@ -54,6 +54,7 @@ use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::UNITS;
+use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
@@ -832,6 +833,12 @@ where
         }
         None => (None, None, None),
     };
+    // A replica's fence counts the steps its scheduler detects; a
+    // singleton's lane counts them here.
+    let steps = fence
+        .as_ref()
+        .and_then(|f| f.clock())
+        .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
     let (mut lane, mut reports, opener_end) = lane(
         &domain,
         schedule,
@@ -844,6 +851,7 @@ where
     // The lane's own buffers are written, then locked. The inputs open
     // after the lock, so it holds none of their flows' mappings, and each
     // input's readable history is mapped as it opens.
+    lane.watch(steps.clone());
     lane.prefault();
     let mut locked = setup::Report::default();
     setup::lock(&mut locked);
@@ -1011,6 +1019,7 @@ where
         let mut unhashed = Unhashed::default();
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
+        let mut told_steps = 0;
         let mut draining: Option<(Drain, Instant)> = None;
         let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
         // Once the lane was asked to stop, the arrival observer ends within
@@ -1109,6 +1118,11 @@ where
                     "mfdk: {n} ticks committed on the contact core after the lane withheld them"
                 );
                 told_late = n;
+            }
+            let stepped = steps.count();
+            if stepped > told_steps {
+                eprintln!("mfdk: the clock stepped, {stepped} steps so far");
+                told_steps = stepped;
             }
             while let Some((input, absent)) = reports.refused() {
                 let name = &booking.inputs[input].name;

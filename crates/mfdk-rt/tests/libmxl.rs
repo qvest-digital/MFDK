@@ -78,8 +78,9 @@ fn domain_dir(libmxl: &Libmxl, name: &str) -> TempDir {
     TempDir(dir)
 }
 
-/// A clock that jumps to each instant it is asked to sleep until and then
-/// runs `at` with it, so a hard-rt loop runs its ticks without waiting.
+/// A clock that a sleep moves on by the time slept, at once, and that then
+/// runs `at` with the instant, so a hard-rt loop runs its ticks without
+/// waiting.
 struct Virtual<F> {
     now: AtomicU64,
     at: Mutex<F>,
@@ -99,8 +100,8 @@ impl<F: FnMut(u64) + Send> Clock for Virtual<F> {
         self.now.load(Ordering::SeqCst)
     }
 
-    fn sleep_until(&self, t: u64) {
-        let now = self.now.fetch_max(t, Ordering::SeqCst).max(t);
+    fn sleep(&self, ns: u64) {
+        let now = self.now.fetch_add(ns, Ordering::SeqCst) + ns;
         (self.at.lock().unwrap())(now);
     }
 }
@@ -1153,7 +1154,7 @@ fn a_singleton_fills_the_ticks_it_skipped_after_a_gap() {
         &mut lane,
         |t, p| {
             if t.index() == first + 5 {
-                clock.sleep_until(away);
+                clock.sleep_until(away, u64::MAX);
             }
             copy(t, p)
         },
@@ -1372,7 +1373,7 @@ fn a_pull_audio_replica_is_committed_by_the_clock_thread() {
             }
             // The fence passes the last tick handed over 25 ms after its
             // earliest commit.
-            clock.sleep_until(clock.now() + 80 * MS);
+            clock.sleep(80 * MS);
             Ok::<_, Stop>(())
         },
     );
@@ -1443,7 +1444,7 @@ fn a_pull_audio_tick_is_committed_while_the_function_is_away() {
             assert_eq!(tick.commit(), None);
             // Away past the next two ticks' last instants: the clock thread
             // commits the tick handed over and fills the two.
-            clock.sleep_until(clock.now() + 60 * MS);
+            clock.sleep(60 * MS);
             fates(&mut reports)
         },
     );
@@ -1470,7 +1471,7 @@ fn a_lockstep_thread_that_panics_fails_the_test() {
             clock.thread();
             panic!("the clock thread");
         });
-        clock.sleep_until(MS);
+        clock.sleep(MS);
         assert_eq!(clock.now(), MS);
     });
 }
@@ -1540,12 +1541,12 @@ fn a_pull_audio_tick_the_step_withholds_is_reported_by_the_clock_thread() {
         tick.run(render).unwrap();
         assert_eq!(tick.commit(), None);
         // Away to the next tick's last instant: it is handed out late.
-        clock.sleep_until(schedule.times(first + 1).unwrap().withhold);
+        clock.sleep_until(schedule.times(first + 1).unwrap().withhold, u64::MAX);
         let mut tick = puller.next_tick().unwrap();
         assert!(tick.is_late());
         tick.run(render).unwrap();
         assert_eq!(tick.commit(), None);
-        clock.sleep_until(clock.now() + 30 * MS);
+        clock.sleep(30 * MS);
         (first, fates(reports))
     });
     assert_eq!(
@@ -1568,13 +1569,13 @@ fn a_pull_audio_tick_handed_over_after_its_last_instant_is_withheld() {
         let first = tick.index();
         let withhold = schedule.times(first).unwrap().withhold;
         tick.run(|t, p| {
-            clock.sleep_until(withhold + MS);
+            clock.sleep_until(withhold + MS, u64::MAX);
             render(t, p)
         })
         .unwrap();
         assert!(!tick.is_late());
         assert_eq!(tick.commit(), None);
-        clock.sleep_until(clock.now() + 30 * MS);
+        clock.sleep(30 * MS);
         (first, fates(reports))
     });
     assert_eq!(fates, [(first, Fate::Filled(Reason::Late))]);
@@ -1617,7 +1618,7 @@ fn a_pull_audio_tick_is_reported_behind_its_failed_writes() {
             }
             tick.commit();
         }
-        clock.sleep_until(clock.now() + 3000 * MS);
+        clock.sleep(3000 * MS);
         let mut all = Vec::new();
         while let Some(r) = reports.pop() {
             all.push(r);
@@ -2994,8 +2995,8 @@ impl Clock for Watched<'_> {
         now
     }
 
-    fn sleep_until(&self, t: u64) {
-        self.mxl.sleep_until(t)
+    fn sleep(&self, ns: u64) {
+        Clock::sleep(&self.mxl, ns)
     }
 }
 
@@ -3170,11 +3171,113 @@ fn a_replicas_scheduler_hands_over_the_clock_steps_it_detects() {
                     }
                     tick.commit();
                 }
-                clock.sleep_until(clock.now() + 100 * MS);
+                clock.sleep(100 * MS);
                 Ok::<_, Stop>(())
             },
         );
         assert_eq!(ended, Ok(()));
         assert!(steps.take().is_some(), "the clock thread, audio {audio}");
     }
+}
+
+/// A clock that a sleep moves on by the time slept, as it moves
+/// `CLOCK_MONOTONIC`, and whose TAI reading steps back by `by` once that
+/// time passes `back`. It keeps the longest sleep and whether the step
+/// landed inside one, and fails the test at the [`Backward::SLEEPS`]th
+/// sleep, so a loop that stops moving the clock ends.
+struct Backward {
+    /// TAI as it would read without the step.
+    unstepped: AtomicU64,
+    back: u64,
+    by: u64,
+    inside: AtomicBool,
+    longest: AtomicU64,
+    sleeps: AtomicU64,
+}
+
+impl Backward {
+    const SLEEPS: u64 = 10_000;
+}
+
+impl Clock for Backward {
+    fn now(&self) -> u64 {
+        let t = self.unstepped.load(Ordering::SeqCst);
+        if t >= self.back { t - self.by } else { t }
+    }
+
+    fn sleep(&self, ns: u64) {
+        let n = self.sleeps.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(n < Self::SLEEPS, "{n} sleeps, and the ticks are not done");
+        self.longest.fetch_max(ns, Ordering::SeqCst);
+        let from = self.unstepped.fetch_add(ns, Ordering::SeqCst);
+        if from < self.back && self.back < from + ns {
+            self.inside.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+// After a backward step of the clock no tick is computed twice: the tick
+// thread idles, sleeping a period at a time, until the clock passes the
+// last computed tick again, and computes on from there. The step lands
+// inside a sleep, which a sleep on the monotonic clock does not stretch.
+// A singleton's scheduler counts the steps it detects too: the virtual
+// clock moves at each sleep and the monotonic one hardly, a step at nearly
+// every wake.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn after_a_backward_step_the_tick_thread_idles_a_period_at_a_time() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "backward");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, _reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let steps = Arc::new(ClockSteps::new(6 * MS));
+    lane.watch(steps.clone());
+    let clock = Backward {
+        unstepped: AtomicU64::new(start),
+        // Off the instants the thread wakes at, between two ticks.
+        back: schedule.times(first + 5).unwrap().due + 7_777_777,
+        by: 1_000 * MS,
+        inside: AtomicBool::new(false),
+        longest: AtomicU64::new(0),
+        sleeps: AtomicU64::new(0),
+    };
+    let stop = AtomicBool::new(false);
+    let mut computed = Vec::with_capacity(64);
+    let stopped = hard::run(
+        &mut lane,
+        |t, p| {
+            computed.push(t.index());
+            stop.store(computed.len() == 10, Ordering::Release);
+            copy(t, p)
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    assert!(
+        clock.inside.load(Ordering::SeqCst),
+        "the step inside a sleep"
+    );
+    assert_eq!(computed, every(first, 10), "each tick once, in order");
+    let longest = clock.longest.load(Ordering::SeqCst);
+    assert!(longest <= schedule.tick_ns(), "slept {longest} ns at once");
+    assert!(
+        steps.count() > 0,
+        "a singleton's scheduler counts its steps"
+    );
 }

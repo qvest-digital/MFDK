@@ -372,6 +372,8 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         None,
     )
     .unwrap();
+    // A singleton's scheduler watches its clock, as the runtime's does.
+    lane.watch(Arc::new(ClockSteps::new(6 * MS)));
     lane.prefault();
     let stop = AtomicBool::new(false);
     let clock = Lockstep::new(now, 1);
@@ -409,7 +411,7 @@ fn the_production_clock_neither_allocates_nor_blocks() {
     let math = Mxl::new(&libmxl);
     let ((before, after), n) = rt(|| {
         let before = Clock::now(&math);
-        Clock::sleep_until(&math, before + MS);
+        Clock::sleep_until(&math, before + MS, MS);
         (before, Clock::now(&math))
     });
     assert_eq!(n, 0);
@@ -481,7 +483,7 @@ fn the_pull_guard_on_libmxl_does_not_block() {
             let fate = tick.commit();
             // Away past the next tick's last instant, 42 ms after this
             // one's due time.
-            clock.sleep_until(clock.now() + 60 * MS);
+            clock.sleep(60 * MS);
             Ok::<_, Stop>((k, fate))
         },
     );
@@ -494,9 +496,10 @@ fn the_pull_guard_on_libmxl_does_not_block() {
     }
 }
 
-/// Passes a replica's tick a millisecond past its earliest commit, and
-/// takes the clock steps the lane's scheduler detects.
-struct After;
+/// Passes a replica's tick a millisecond past its earliest commit, takes
+/// the clock steps the lane's scheduler detects, and reads its clock fence
+/// from steps nobody counts, so every tick commits.
+struct After(ClockSteps);
 
 impl Fence for After {
     fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
@@ -505,6 +508,10 @@ impl Fence for After {
 
     fn clock(&self) -> Option<Arc<ClockSteps>> {
         Some(Arc::new(ClockSteps::new(6 * MS)))
+    }
+
+    fn clock_fenced(&self, earliest: u64) -> bool {
+        self.0.fences(earliest)
     }
 }
 
@@ -553,7 +560,7 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
         taker,
         vec![],
         vec![output],
-        Some(Box::new(After)),
+        Some(Box::new(After(ClockSteps::new(6 * MS)))),
     )
     .unwrap();
     lane.prefault();
@@ -583,7 +590,7 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
                 tick.commit();
             }
             // The clock thread commits the last tick handed over.
-            clock.sleep_until(clock.now() + 30 * MS);
+            clock.sleep(30 * MS);
             Ok::<_, Stop>(())
         },
     );

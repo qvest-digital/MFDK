@@ -121,6 +121,16 @@ impl Set {
         k: u32,
         config_hash: [u8; 32],
     ) -> Result<Replica, mfdk_runtime::exit::Exit> {
+        self.engine_on(k, config_hash, tai_now)
+    }
+
+    /// As [`Set::engine`], its contact exchange on the TAI clock `tai`.
+    pub fn engine_on(
+        &self,
+        k: u32,
+        config_hash: [u8; 32],
+        tai: fn() -> u64,
+    ) -> Result<Replica, mfdk_runtime::exit::Exit> {
         let replica = start::Replica {
             witness: self.witness,
             engines: self.engines,
@@ -150,7 +160,7 @@ impl Set {
             descriptor: &descriptor,
             timing: TIMING,
         };
-        Replica::start(setup, var)
+        Replica::start_on(tai, setup, var)
     }
 
     /// Starts the witness on `runtime`.
@@ -301,6 +311,16 @@ pub fn decide_from(
         bound: end + TIMING.d,
         withhold: end + TIMING.d + TIMING.w,
     };
+    decide_at(fences, tick, times, digests)
+}
+
+/// As [`decide`], for a tick of `times`.
+pub fn decide_at(
+    fences: &mut [Lane],
+    tick: u64,
+    times: Times,
+    digests: [u64; 3],
+) -> (Vec<bool>, u64) {
     let mut decided = vec![None; fences.len()];
     let mut allocations = 0;
     let deadline = Instant::now() + Duration::from_secs(10);
