@@ -46,7 +46,7 @@ use mfdk_describe::tick::{
     InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source,
 };
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, black, check_frame, digest};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, black, check_frame, digest, sample_rate};
 use mfdk_mxl::read::{Failure, Reader, SampleView, input_range};
 use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
@@ -121,6 +121,9 @@ pub enum Report {
     WriteFailed { output: usize, tick: u64 },
     /// Input `input` reads a flow the opener opened again.
     Reopen { input: usize },
+    /// A singleton's margin rose to `margin` ns for input `input`, opened
+    /// at its flow's rate ([`InputSpec::margin`]).
+    Margin { input: usize, margin: u64 },
 }
 
 /// Why a lane stopped.
@@ -171,12 +174,18 @@ pub struct InputSpec {
     pub format: Format,
     /// A data input carrying event envelopes.
     pub events: bool,
+    /// The rate the input is read at: the domain's. A continuous input is
+    /// read at its flow's sample rate instead, which the lane takes from
+    /// the flow each time it opens it ([`continuous_rate`]).
     pub rate: Rate,
     /// The content offset, in input indices.
     pub offset: u64,
+    /// The declared margin floor, ns; `None` for two periods of the
+    /// input's rate and at least 12 ms.
+    pub floor: Option<u64>,
     /// What a failed read hands `process`. A repeat before the input's
     /// first good grain, and black before its flow first opened, are an
-    /// empty grain.
+    /// empty grain; silence before then has no samples.
     pub fill: Fill,
     /// A constant fill's content, the bytes the function gives at set-up;
     /// empty for any other fill.
@@ -186,6 +195,55 @@ pub struct InputSpec {
     /// A video input's static frame cap, the largest width and height: a
     /// flow with a larger frame is not opened, and the input stays absent.
     pub frame: Option<(u32, u32)>,
+}
+
+impl InputSpec {
+    /// The margin the input needs read at `rate`: its floor less its
+    /// content offset, which its read already lies behind the tick by,
+    /// both in periods of `rate`.
+    pub fn margin(&self, rate: Rate) -> u64 {
+        let period = |n: u64| {
+            let ns = u128::from(n) * 1_000_000_000 * u128::from(rate.denominator().unsigned_abs());
+            let per = u128::from(rate.numerator().unsigned_abs());
+            u64::try_from(ns / per).unwrap_or(u64::MAX)
+        };
+        let floor = self.floor.unwrap_or_else(|| period(2).max(12_000_000));
+        floor.saturating_sub(period(self.offset))
+    }
+}
+
+/// The samples of `rate` a tick of `block` indices at `domain` holds at
+/// least; a tick holds one more at most.
+fn samples_a_tick(domain: Rate, block: u64, rate: Rate) -> u64 {
+    let wide = |r: i64| u128::from(r.unsigned_abs());
+    let n = u128::from(block) * wide(rate.numerator()) * wide(domain.denominator());
+    let d = wide(rate.denominator()) * wide(domain.numerator());
+    u64::try_from(n / d).unwrap_or(u64::MAX)
+}
+
+/// The rate a continuous input reads the flow of definition `def` at: its
+/// sample rate. A rate at which a tick of `block` indices at `domain` can
+/// hold no sample is refused: such a tick has nothing to read.
+#[expect(clippy::disallowed_macros, reason = "a flow is checked off RT")]
+pub fn continuous_rate(def: &str, domain: Rate, block: u64) -> Result<Rate, Mismatch> {
+    let fraction = |r: Rate| format!("{}/{}", r.numerator(), r.denominator());
+    let rate = sample_rate(def).ok_or_else(|| Mismatch {
+        field: "sample_rate",
+        expected: "a rate".into(),
+        found: "none".into(),
+    })?;
+    if samples_a_tick(domain, block, rate) == 0 {
+        let least = Rate::new(
+            domain.numerator(),
+            domain.denominator().saturating_mul(block as i64),
+        );
+        return Err(Mismatch {
+            field: "sample_rate",
+            expected: format!("at least {}", least.map_or_else(String::new, fraction)),
+            found: fraction(rate),
+        });
+    }
+    Ok(rate)
 }
 
 /// An output of the domain.
@@ -329,14 +387,9 @@ pub(crate) struct Input<'d, 'l> {
 unsafe impl Send for Input<'_, '_> {}
 
 impl<'d, 'l> Input<'d, 'l> {
-    /// An input over `reader`, with the held slot [`open`] gave it. A
+    /// An input without a reader yet, with the held slot `held`. A
     /// constant fill's content moves into the held slot, its only copy.
-    fn new(
-        mut spec: InputSpec,
-        reader: Option<Reader<'d, 'l>>,
-        held: Vec<u8>,
-        block: usize,
-    ) -> Self {
+    fn new(mut spec: InputSpec, held: Vec<u8>) -> Self {
         let channels = spec.channels;
         let mut empty = [0; ENVELOPE_HEADER_BYTES as usize];
         EnvelopeWriter::start(&mut empty, 0, 0);
@@ -348,14 +401,9 @@ impl<'d, 'l> Input<'d, 'l> {
             Fill::Black | Fill::Constant => held.len(),
             _ => 0,
         };
-        let zeros = if spec.fill == Fill::Silence {
-            vec![0; block.saturating_mul(SAMPLE_BYTES)]
-        } else {
-            Vec::new()
-        };
         Input {
             spec,
-            reader,
+            reader: None,
             inode: 0,
             range: 0..0,
             arrived: false,
@@ -366,7 +414,7 @@ impl<'d, 'l> Input<'d, 'l> {
             held_index: Cell::new(None),
             last_good: Cell::new(None),
             silence: Silence {
-                zeros,
+                zeros: Vec::new(),
                 channels,
                 bytes: Cell::new(0),
             },
@@ -402,6 +450,52 @@ impl<'d, 'l> Input<'d, 'l> {
         self.held_index.set(None);
         self.last_good.set(None);
         self.reader.take()
+    }
+
+    /// Takes the flow `opened` at `now`, read at its rate with the held
+    /// slot and silence its fill needs, and returns the slot and the
+    /// silence that go back.
+    fn attach(&mut self, opened: Opened<'d, 'l>, now: u64) -> [Vec<u8>; 2] {
+        let Opened {
+            reader,
+            inode,
+            held: slot,
+            zeros,
+            own,
+            rate,
+            ..
+        } = opened;
+        self.clear();
+        self.reader = Some(reader);
+        self.inode = inode;
+        self.own = Some(own);
+        self.spec.rate = rate;
+        self.watch = (u64::MAX, now);
+        let zeros = if self.spec.fill == Fill::Silence {
+            std::mem::replace(&mut self.silence.zeros, zeros)
+        } else {
+            zeros
+        };
+        [self.take_slot(slot), zeros]
+    }
+
+    /// Takes the held slot of a flow just opened, and returns the slot
+    /// that goes back.
+    fn take_slot(&mut self, slot: Vec<u8>) -> Vec<u8> {
+        let held = self.held.get_mut();
+        // A black slot is the new flow's black grain, until the set
+        // commits a flow whose black it renders instead.
+        let black = self.spec.fill == Fill::Black;
+        let committed = self.flow != SetFlow::Open;
+        if black && committed {
+            slot
+        } else if black || slot.len() > held.len() {
+            self.held_len.set(if black { slot.len() } else { 0 });
+            self.held_index.set(None);
+            std::mem::replace(held, slot)
+        } else {
+            slot
+        }
     }
 
     /// Reads the input for the tick once; later calls return the same.
@@ -614,26 +708,60 @@ fn failed_digest(inputs: &[Input<'_, '_>]) -> u64 {
     digest
 }
 
-/// Opens a reader on `spec`'s flow for a domain at `rate`, refusing a
-/// video flow above the input's frame cap, with the held slot its fill
-/// needs, room for one grain for a repeat, the flow's black grain for
-/// black, nothing for any other fill, and the digest of the flow's
-/// definition.
+/// A flow an input opened, off RT, and what the input needs to read it.
+pub(crate) struct Opened<'d, 'l> {
+    /// Its reader, with its readable history mapped, so the tick thread's
+    /// first reads of it take no page fault.
+    reader: Reader<'d, 'l>,
+    /// The inode of its data file.
+    inode: u64,
+    /// The held slot the input's fill needs over it: room for one grain
+    /// for a repeat, its black grain for black, nothing for any other.
+    held: Vec<u8>,
+    /// A silence fill's zeros, room for the most samples of the flow's
+    /// rate a tick holds; nothing for any other fill.
+    zeros: Vec<u8>,
+    /// The digest of its definition.
+    own: u64,
+    /// The rate the input reads it at.
+    rate: Rate,
+    /// The margin the input needs at that rate.
+    margin: u64,
+}
+
+/// Opens `spec`'s flow, whose data file has `inode`, off RT, for a domain
+/// at `rate` with ticks of `block` indices. A discrete input reads it at
+/// the domain's rate and a continuous one at its own ([`continuous_rate`]);
+/// a flow of another rate, or a video flow above the input's frame cap,
+/// is refused. The held slot and the silence are written once and locked,
+/// being allocated after the memory lock; a lock refused is counted in
+/// `unlocked`.
 #[expect(clippy::disallowed_methods, reason = "a reader is opened off RT")]
 pub(crate) fn open<'d, 'l>(
     domain: &'d Domain<'l>,
     spec: &InputSpec,
     rate: Rate,
-) -> Result<(Reader<'d, 'l>, Vec<u8>, u64), Absent> {
-    let reader = domain.reader(&spec.flow, spec.format, rate)?;
+    block: u64,
+    inode: u64,
+    unlocked: &AtomicU64,
+) -> Result<Opened<'d, 'l>, Absent> {
     let def = domain.flow_def(&spec.flow).map_err(|e| match e {
+        DomainError::Mxl { status, .. } if status == mxl_sys::MXL_ERR_FLOW_NOT_FOUND => {
+            Absent::NotFound
+        }
         DomainError::Mxl { call, status } => Absent::Mxl { call, status },
         _ => Absent::NotFound,
     })?;
+    let at = if spec.format.discrete() {
+        rate
+    } else {
+        continuous_rate(&def, rate, block).map_err(Absent::Mismatch)?
+    };
+    let reader = domain.reader(&spec.flow, spec.format, at)?;
     if let Some(cap) = spec.frame {
         check_frame(&def, cap).map_err(Absent::Mismatch)?;
     }
-    let held = match spec.fill {
+    let mut held = match spec.fill {
         Fill::Repeat if spec.format.discrete() => vec![0; reader.slot() as usize],
         Fill::Black => black(&def).ok_or_else(|| {
             Absent::Mismatch(Mismatch {
@@ -644,7 +772,38 @@ pub(crate) fn open<'d, 'l>(
         })?,
         _ => Vec::new(),
     };
-    Ok((reader, held, digest(&def)))
+    let mut zeros = match spec.fill {
+        Fill::Silence => {
+            let most = samples_a_tick(rate, block, at).saturating_add(1);
+            vec![
+                0;
+                usize::try_from(most)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(SAMPLE_BYTES)
+            ]
+        }
+        _ => Vec::new(),
+    };
+    for buf in [&mut held, &mut zeros] {
+        if !crate::setup::prefault_and_lock(buf) {
+            unlocked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let page = crate::fault::page_size();
+    reader.history(|bytes| {
+        for i in (0..bytes.len()).step_by(page) {
+            std::hint::black_box(bytes[i]);
+        }
+    });
+    Ok(Opened {
+        reader,
+        inode,
+        held,
+        zeros,
+        own: digest(&def),
+        rate: at,
+        margin: spec.margin(at),
+    })
 }
 
 /// An audio block rendered off the flow's ring, copied in at commit.
@@ -1091,9 +1250,8 @@ pub(crate) enum Answer<'d, 'l> {
     Unchanged,
     /// The flow was created again: the input's reader goes back first.
     Detach,
-    /// A reader of the flow, the inode of its data file, the held slot
-    /// its fill needs over it, and the digest of its definition.
-    Opened(Reader<'d, 'l>, u64, Vec<u8>, u64),
+    /// The flow, opened.
+    Opened(Opened<'d, 'l>),
 }
 
 /// What the tick thread hands the opener to release or free.
@@ -1150,18 +1308,36 @@ pub struct Lane<'d, 'l, P, M> {
     dropped: Arc<AtomicU64>,
     links: Links<'d, 'l>,
     stall_ns: u64,
+    /// The margin in force, which a pull host's clock thread follows.
+    pub(crate) margin: Arc<AtomicU64>,
+    /// Held slots and silences whose lock was refused.
+    unlocked: Arc<AtomicU64>,
 }
 
 /// The control side's end of a lane's reports.
 pub struct Reports {
     ring: Consumer<Report>,
+    refused: Consumer<(usize, Absent)>,
     dropped: Arc<AtomicU64>,
     leaked: Arc<AtomicU64>,
+    unlocked: Arc<AtomicU64>,
 }
 
 impl Reports {
     pub fn pop(&mut self) -> Option<Report> {
         self.ring.pop()
+    }
+
+    /// An input whose flow the opener could not open, and why: once per
+    /// input and cause, until the input opens a flow.
+    pub fn refused(&mut self) -> Option<(usize, Absent)> {
+        self.refused.pop()
+    }
+
+    /// Held slots and silences of inputs opened after the memory lock
+    /// whose own lock was refused.
+    pub fn unlocked(&self) -> u64 {
+        self.unlocked.load(Ordering::Relaxed)
     }
 
     /// Reports dropped because the ring was full.
@@ -1181,17 +1357,41 @@ pub struct OpenerEnd<'d, 'l> {
     pub(crate) domain: &'d Domain<'l>,
     pub(crate) inputs: Vec<InputSpec>,
     pub(crate) rate: Rate,
+    pub(crate) block: u64,
     pub(crate) requests: Consumer<(usize, u64, bool)>,
     pub(crate) answers: Producer<(usize, Answer<'d, 'l>)>,
     pub(crate) spent: Consumer<Spent<'d, 'l>>,
+    pub(crate) refused: Producer<(usize, Absent)>,
+    pub(crate) unlocked: Arc<AtomicU64>,
 }
 
 impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
-    /// A lane on `domain` from tick `first`, with the readers of its inputs
-    /// opened where their flows exist and the member flows of its outputs
-    /// created. A replicated profile needs a `fence`.
+    /// [`Lane::build`], then [`Lane::open_inputs`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        domain: &'d Domain<'l>,
+        schedule: Schedule<M>,
+        depth: u8,
+        first: u64,
+        params: Taker<P>,
+        inputs: Vec<InputSpec>,
+        outputs: Vec<OutputSpec>,
+        fence: Option<Box<dyn Fence + Send>>,
+    ) -> Result<(Self, Reports, OpenerEnd<'d, 'l>), Error> {
+        let built = Self::build(
+            domain, schedule, depth, first, params, inputs, outputs, fence,
+        );
+        built.map(|(mut lane, reports, opener)| {
+            lane.open_inputs(domain);
+            (lane, reports, opener)
+        })
+    }
+
+    /// A lane on `domain` from tick `first`, with the member flows of its
+    /// outputs created and none of its inputs opened yet. A replicated
+    /// profile needs a `fence`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
         domain: &'d Domain<'l>,
         schedule: Schedule<M>,
         depth: u8,
@@ -1248,25 +1448,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let tick = schedule.range(first).map_or(1, |r| r.end - r.start);
         let lanes_inputs = inputs
             .into_iter()
-            .map(|spec| {
-                let (reader, held, own) = match open(domain, &spec, rate) {
-                    Ok((reader, held, own)) => (Some(reader), held, Some(own)),
-                    Err(_) => (None, Vec::new(), None),
-                };
-                let inode = reader
-                    .as_ref()
-                    .map_or(0, |_| data_inode(domain, &spec.flow));
-                // The most samples of the input's rate within one tick.
-                let block = schedule
-                    .math()
-                    .range_of(rate, 0..tick, spec.rate)
-                    .end
-                    .saturating_add(1) as usize;
-                let mut input = Input::new(spec, reader, held, block);
-                input.inode = inode;
-                input.own = own;
-                input
-            })
+            .map(|spec| Input::new(spec, Vec::new()))
             .collect::<Vec<_>>();
         let audio = outputs
             .iter()
@@ -1284,19 +1466,26 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let n = lanes_inputs.len().max(1);
         let (requests, requests_rx) = ring(n);
         let (answers_tx, answers) = ring(n);
-        // An input hands back a reader and a held slot at most, and one
-        // held slot per change of its committed flow.
-        let (spent, spent_rx) = ring(3 * n);
+        // An input hands back a reader, a held slot and a silence at most
+        // per answer, and one held slot per change of its committed flow.
+        let (spent, spent_rx) = ring(4 * n);
+        let (refused, refused_rx) = ring(n);
+        let unlocked = Arc::new(AtomicU64::new(0));
         let opener = OpenerEnd {
             domain,
             inputs: lanes_inputs.iter().map(|i| i.spec.clone()).collect(),
             rate,
+            block: tick,
             requests: requests_rx,
             answers: answers_tx,
             spent: spent_rx,
+            refused,
+            unlocked: unlocked.clone(),
         };
         let lane = Lane {
             stall_ns: tick_ns.saturating_mul(50).max(2_000_000_000),
+            margin: Arc::new(AtomicU64::new(schedule.timing().margin)),
+            unlocked: unlocked.clone(),
             schedule,
             depth,
             params,
@@ -1322,11 +1511,90 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             lane,
             Reports {
                 ring: ring_rx,
+                refused: refused_rx,
                 dropped,
                 leaked,
+                unlocked,
             },
             opener,
         ))
+    }
+
+    /// Opens the reader of each input whose flow exists, off RT, with its
+    /// readable history mapped and its held slot written ([`open`]), as
+    /// the opener opens a flow that appears later. The process runs it
+    /// after the memory lock, which then holds none of the input flows'
+    /// mappings: a lock would count an upstream's ring into this process's
+    /// locked memory.
+    pub fn open_inputs(&mut self, domain: &'d Domain<'l>) {
+        let (rate, block) = (self.schedule.rate(), self.block());
+        for i in 0..self.inputs.len() {
+            let spec = &self.inputs[i].spec;
+            let inode = data_inode(domain, &spec.flow);
+            if let Ok(opened) = open(domain, spec, rate, block, inode, &self.unlocked) {
+                self.attach(i, opened, 0);
+            }
+        }
+    }
+
+    /// The indices of a tick.
+    fn block(&self) -> u64 {
+        self.schedule
+            .range(self.next)
+            .map_or(1, |r| r.end - r.start)
+    }
+
+    /// Takes the flow input `i` opened at `now` and hands back what it
+    /// replaces. A continuous input raises a singleton's margin to the one
+    /// it needs at the flow's rate, which the ticks from the next on are
+    /// due by; a discrete input's rate, the domain's, was known when the
+    /// schedule was made.
+    fn attach(&mut self, i: usize, opened: Opened<'d, 'l>, now: u64) {
+        let need = opened.margin;
+        let continuous = !self.inputs[i].spec.format.discrete();
+        for spent in self.inputs[i].attach(opened, now) {
+            if spent.capacity() > 0 {
+                self.links.hand_back(Spent::Slot(spent));
+            }
+        }
+        if continuous
+            && self.schedule.profile() == Profile::Singleton
+            && need > self.schedule.timing().margin
+            && self.schedule.raise_margin(need).is_ok()
+        {
+            self.margin.store(need, Ordering::Release);
+            self.report(Report::Margin {
+                input: i,
+                margin: need,
+            });
+        }
+    }
+
+    /// Writes every page of the lane's own slots and fills once, off RT,
+    /// before the memory lock, so their first use on the tick thread takes
+    /// no page fault: each input's held slot and silence, each output's
+    /// scratch slots and fill grain, and the slots of the ticks the runtime
+    /// withholds. The flows' mappings are libmxl's: [`open`] maps an input's
+    /// readable history.
+    pub fn prefault(&mut self) {
+        use crate::setup::prefault;
+        for input in &mut self.inputs {
+            prefault(input.held.get_mut());
+            prefault(&mut input.silence.zeros);
+        }
+        for output in self.outputs.iter() {
+            // SAFETY: no thread runs the lane yet: `&mut self` is its only
+            // handle, and the outputs are shared with no other thread
+            // before a host runs.
+            let w = unsafe { output.writing() };
+            prefault(&mut w.scratch);
+            prefault(&mut w.template);
+            prefault(&mut w.scratch_block.bytes);
+        }
+        for slots in &mut self.scratch {
+            prefault(&mut slots.grain);
+            prefault(&mut slots.block.bytes);
+        }
     }
 
     pub(crate) fn report(&mut self, report: Report) {
@@ -1416,46 +1684,27 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             let input = &mut self.inputs[i];
             input.asked = false;
             input.next_ask = now.saturating_add(self.stall_ns);
-            let (spent, reopened) = match answer {
-                Answer::Unchanged => ([None, None], false),
+            let spent = match answer {
+                Answer::Unchanged => [None, None, None],
                 Answer::Detach => {
                     // Asked again at once: the opener takes that request,
                     // then releases the reader before it opens the flow.
                     input.next_ask = now;
-                    ([input.detach().map(Spent::Reader), None], false)
+                    [input.detach().map(Spent::Reader), None, None]
                 }
-                Answer::Opened(reader, _, slot, _) if input.reader.is_some() => (
-                    [Some(Spent::Reader(reader)), Some(Spent::Slot(slot))],
-                    false,
-                ),
-                Answer::Opened(reader, inode, slot, own) => {
-                    input.clear();
-                    input.reader = Some(reader);
-                    input.inode = inode;
-                    input.own = Some(own);
-                    input.watch = (u64::MAX, now);
-                    let held = input.held.get_mut();
-                    // A black slot is the new flow's black grain, until the
-                    // set commits a flow whose black it renders instead.
-                    let black = input.spec.fill == Fill::Black;
-                    let committed = input.flow != SetFlow::Open;
-                    let spent = if black && committed {
-                        slot
-                    } else if black || slot.len() > held.len() {
-                        input.held_len.set(if black { slot.len() } else { 0 });
-                        input.held_index.set(None);
-                        std::mem::replace(held, slot)
-                    } else {
-                        slot
-                    };
-                    ([Some(Spent::Slot(spent)), None], true)
+                Answer::Opened(o) if input.reader.is_some() => [
+                    Some(Spent::Reader(o.reader)),
+                    Some(Spent::Slot(o.held)),
+                    Some(Spent::Slot(o.zeros)),
+                ],
+                Answer::Opened(o) => {
+                    self.attach(i, o, now);
+                    self.report(Report::Reopen { input: i });
+                    continue;
                 }
             };
             for spent in spent.into_iter().flatten() {
                 self.links.hand_back(spent);
-            }
-            if reopened {
-                self.report(Report::Reopen { input: i });
             }
         }
     }
@@ -1765,6 +2014,68 @@ fn output<'d, 'l>(
 mod tests {
     use super::*;
 
+    fn audio(numerator: u32, denominator: u32) -> String {
+        format!(
+            r#"{{"format": "urn:x-nmos:format:audio",
+                "sample_rate": {{"numerator": {numerator}, "denominator": {denominator}}}}}"#
+        )
+    }
+
+    // A continuous input reads its flow at the flow's own sample rate,
+    // whatever the domain's: 48 kHz on a 50/1 domain, 44.1 kHz on a 48 kHz
+    // one. A rate at which a tick can hold no sample is refused, as is a
+    // definition without one.
+    #[test]
+    fn a_continuous_input_reads_at_its_flows_rate() {
+        let rate = |n, d| Rate::new(n, d).unwrap();
+        let fifty = rate(50, 1);
+        assert_eq!(
+            continuous_rate(&audio(48000, 1), fifty, 1),
+            Ok(rate(48000, 1))
+        );
+        assert_eq!(samples_a_tick(fifty, 1, rate(48000, 1)), 960);
+        assert_eq!(
+            continuous_rate(&audio(44100, 1), rate(48000, 1), 256),
+            Ok(rate(44100, 1))
+        );
+        assert_eq!(continuous_rate(&audio(50, 1), fifty, 1), Ok(fifty));
+        let slow = continuous_rate(&audio(25, 1), fifty, 1).unwrap_err();
+        assert_eq!(
+            (slow.field, slow.expected.as_str(), slow.found.as_str()),
+            ("sample_rate", "at least 50/1", "25/1")
+        );
+        let blocks = continuous_rate(&audio(100, 1), rate(48000, 1), 256).unwrap_err();
+        assert_eq!(blocks.expected, "at least 48000/256");
+        let none = continuous_rate(r#"{"grain_rate": {"numerator": 50}}"#, fifty, 1);
+        assert_eq!(none.unwrap_err().field, "sample_rate");
+    }
+
+    // An input needs its floor less its offset, both in its own periods:
+    // the declared floor, or two periods and at least 12 ms.
+    #[test]
+    fn an_input_needs_its_floor_past_its_offset_at_its_rate() {
+        let spec = |floor, offset| InputSpec {
+            name: "in".into(),
+            flow: String::new(),
+            format: Format::Audio,
+            events: false,
+            rate: Rate::new(50, 1).unwrap(),
+            offset,
+            floor,
+            fill: Fill::Silence,
+            constant: vec![],
+            channels: 2,
+            frame: None,
+        };
+        let (fifty, khz48) = (Rate::new(50, 1).unwrap(), Rate::new(48000, 1).unwrap());
+        assert_eq!(spec(None, 0).margin(fifty), 40_000_000);
+        assert_eq!(spec(None, 0).margin(khz48), 12_000_000);
+        // 12 ms less 480 samples at 48 kHz, 10 ms.
+        assert_eq!(spec(None, 480).margin(khz48), 2_000_000);
+        assert_eq!(spec(Some(50_000_000), 2).margin(fifty), 10_000_000);
+        assert_eq!(spec(Some(5_000_000), 1).margin(fifty), 0);
+    }
+
     // Before the output's first own commit no head is another writer's,
     // so the commits of a writer it took over pass. From it on, a head past
     // the guard is, and from the first successful own commit on, a head
@@ -1909,7 +2220,7 @@ mod tests {
 
     /// An input without a reader, as before its flow first opens, in the
     /// state `state` gives for its fill, with the held slot `open` gives a
-    /// flow's black or repeat.
+    /// flow's black or repeat, and the silence it gives for 4 samples.
     fn committed(
         format: Format,
         events: bool,
@@ -1924,6 +2235,7 @@ mod tests {
             events,
             rate: Rate::new(50, 1).unwrap(),
             offset: 0,
+            floor: None,
             fill,
             constant: if fill == Fill::Constant {
                 vec![0xc5; 8]
@@ -1933,9 +2245,10 @@ mod tests {
             channels: 2,
             frame: None,
         };
-        let mut input = Input::new(spec, None, held, 4);
+        let mut input = Input::new(spec, held);
         input.state = state(fill);
-        input.silence.bytes.set(input.silence.zeros.len());
+        input.silence.zeros = vec![0; 16];
+        input.silence.bytes.set(16);
         input
     }
 

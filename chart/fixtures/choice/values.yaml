@@ -49,6 +49,7 @@ mxl:
   csi:
     enabled: false
   domainName: ""
+  memoryFsTypes: []
   volume: {}
 networkPolicy:
   apiFrom: []

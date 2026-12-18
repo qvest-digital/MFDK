@@ -333,8 +333,9 @@ impl<'l> Domain<'l> {
         })
     }
 
-    /// Opens a reader on the flow `id` for an input of `format` on a domain
-    /// running at `rate`, and checks the flow against the input.
+    /// Opens a reader on the flow `id` for an input of `format` read at
+    /// `rate`, the domain's for a discrete input and the input's own sample
+    /// rate for a continuous one, and checks the flow against the input.
     pub fn reader(
         &self,
         id: &str,

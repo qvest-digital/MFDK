@@ -158,6 +158,12 @@ fn a_booking_it_cannot_run_is_refused() {
         r#"[{"direction":"Output","port":"other","type":"MxlFlow","id":"x"}]"#,
     );
     refused(&b.run(), "io.json");
+    let mut b = Booking::new("memory-fs");
+    b.set("MFDK_MEMORY_FS", "0x1");
+    refused(
+        &b.run(),
+        "MFDK_MEMORY_FS 0x1: not a list of file system types",
+    );
 }
 
 /// The lines `child` writes to stderr, read on a thread of their own.

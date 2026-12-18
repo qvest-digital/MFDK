@@ -1093,6 +1093,8 @@ component!(
             )
             .extension(Extension::new("ext"))
             .clock_guard_ms(2)
+            .rt_require_fifo()
+            .rt_strict()
             .reference(Out::<Video>::new("pgm"));
     },
     |c: &Config, _: &InputFlows| Ok(Plan::default().caps(
@@ -1256,6 +1258,10 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
         "no identity"
     );
     assert_eq!(component["outputs"][1]["verify"], "sampled");
+    assert_eq!(
+        component["rt"],
+        json!({"mode": "capabilities", "require": "fifo", "strict": true})
+    );
     assert_eq!(
         component["devices"][1]["backend"],
         json!({"bitstream": {"digest": "sha256:00"}})

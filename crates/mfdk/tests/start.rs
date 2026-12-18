@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use mfdk::__private::mfdk_describe::descriptor::{lock, sha256};
 use mfdk::__private::mfdk_describe::jcs;
 use mfdk::{
-    Component, Data, Describe, Domain, Function, Identity, In, InputFlows, Out, OutFamily, Plan,
-    Profile, Rate, Refuse,
+    Audio, Caps, Component, Data, Describe, Domain, Function, Identity, In, InFamily, InputFlows,
+    Out, OutFamily, Plan, Profile, Rate, Refuse,
 };
 use mfdk_runtime::exit::{Exit, REFUSED};
-use mfdk_runtime::start::{Booking, CONTRACT, MXL_DOMAIN, check, descriptor_bytes};
+use mfdk_runtime::start::{Booked, Booking, CONTRACT, MXL_DOMAIN, check, descriptor_bytes};
 use serde_json::{Value, json};
 
 const OUT: Out<Data> = Out::new("out");
@@ -37,10 +37,19 @@ pub struct St {
 }
 
 /// A component over `Config` whose `describe` adds `more` to one data
-/// output on a 50/1 domain, and whose `plan` refuses a booking with
-/// `refuse` set.
+/// output on a 50/1 domain, and whose `plan` is `plan`, unless given one
+/// that refuses a booking with `refuse` set.
 macro_rules! component {
     ($name:ident, $more:expr) => {
+        component!($name, $more, |config: &Config, _: &InputFlows| {
+            if config.refuse {
+                Err(Refuse::new("refused"))
+            } else {
+                Ok(Plan::default())
+            }
+        });
+    };
+    ($name:ident, $more:expr, $plan:expr) => {
         pub struct $name;
         impl Function for $name {
             const NAME: &'static str = "fixture";
@@ -70,12 +79,8 @@ macro_rules! component {
                     .identity(Identity::L3);
                 ($more)(d)
             }
-            fn plan(config: &Config, _: &InputFlows) -> Result<Plan, Refuse> {
-                if config.refuse {
-                    Err(Refuse::new("refused"))
-                } else {
-                    Ok(Plan::default())
-                }
+            fn plan(config: &Config, flows: &InputFlows) -> Result<Plan, Refuse> {
+                ($plan)(config, flows)
             }
         }
     };
@@ -88,6 +93,23 @@ component!(Lockstep, |d: &mut Describe| {
 component!(WithInput, |d: &mut Describe| {
     d.input(In::<Data>::new("in")).formats(["video/smpte291"]);
 });
+const MICS: InFamily<Audio> = InFamily::new("mics", "^mic-[0-9]$");
+// Caps for the sweep's bookings, which have no members, and none once a
+// member is booked.
+component!(
+    PlannedByMembers,
+    |d: &mut Describe| {
+        d.input(MICS).formats(["audio/float32"]).caps_from_plan();
+    },
+    |_: &Config, flows: &InputFlows| {
+        let caps = Caps::audio(["audio/float32"]).channels(2);
+        Ok(if flows.members(MICS).is_empty() {
+            Plan::default().caps(MICS, caps)
+        } else {
+            Plan::default()
+        })
+    }
+);
 component!(WithFamily, |d: &mut Describe| {
     d.output(OutFamily::<Data>::new("aux", "^aux-[0-9]$"))
         .domain(TICK)
@@ -161,7 +183,12 @@ fn a_singleton_booking_starts() {
     let mut pod = Pod::of::<Singleton>();
     let booking = pod.check::<Singleton>().unwrap();
     assert_eq!(booking.values, json!({"refuse": false}));
-    assert_eq!(booking.outputs, [("out".to_owned(), "out-flow".to_owned())]);
+    let out = Booked {
+        name: "out".into(),
+        id: "out-flow".into(),
+        entry: 0,
+    };
+    assert_eq!(booking.outputs, [out]);
     assert_eq!(booking.domain, Path::new(MXL_DOMAIN));
     pod.env.insert("MFDK_MXL_DOMAIN", "/elsewhere".to_owned());
     assert_eq!(
@@ -200,23 +227,66 @@ fn an_io_json_of_other_ports_is_refused() {
     refused(pod.check::<Singleton>(), "is not an MXL port");
 }
 
-// This runtime runs outputs only: a booked input and a booked output
-// family are refused, though the component declares them.
+// An input and the members of an output family are booked at the flow
+// ids io.json gives them, in the descriptor's order, members byte-wise; a
+// literal input left out or booked twice is refused.
 #[test]
-fn an_input_or_an_output_family_is_refused() {
-    let why = "books an input or an output family";
+fn inputs_and_family_members_are_booked_once() {
+    let booked = |name: &str, entry| Booked {
+        name: name.into(),
+        id: format!("{name}-flow"),
+        entry,
+    };
     let mut pod = Pod::of::<WithInput>();
+    refused(
+        pod.check::<WithInput>(),
+        "io.json books input in 0 times, not once",
+    );
     pod.write(
         "io.json",
         json!([port("Output", "out"), port("Input", "in")]),
     );
-    refused(pod.check::<WithInput>(), why);
+    let b = pod.check::<WithInput>().unwrap();
+    assert_eq!(b.inputs, [booked("in", 0)]);
+    let twice = json!([
+        port("Output", "out"),
+        port("Input", "in"),
+        port("Input", "in")
+    ]);
+    pod.write("io.json", twice);
+    refused(
+        pod.check::<WithInput>(),
+        "io.json books input in 2 times, not once",
+    );
     let mut pod = Pod::of::<WithFamily>();
+    let members = json!([
+        port("Output", "aux-1"),
+        port("Output", "out"),
+        port("Output", "aux-0")
+    ]);
+    pod.write("io.json", members);
+    let b = pod.check::<WithFamily>().unwrap();
+    assert_eq!(
+        b.outputs,
+        [booked("out", 0), booked("aux-0", 1), booked("aux-1", 1)]
+    );
+    assert!(b.inputs.is_empty());
+}
+
+// The sweep checks only plans of bookings without members. A booking's
+// own plan that leaves an input declared caps_from_plan without caps is
+// refused, rather than reading the input uncapped.
+#[test]
+fn a_booking_plan_without_planned_caps_is_refused() {
+    let mut pod = Pod::of::<PlannedByMembers>();
     pod.write(
         "io.json",
-        json!([port("Output", "out"), port("Output", "aux-0")]),
+        json!([port("Output", "out"), port("Input", "mic-0")]),
     );
-    refused(pod.check::<WithFamily>(), why);
+    refused(
+        pod.check::<PlannedByMembers>(),
+        "the booking's plan: plan gives this input no caps at `/components/0/inputs/0/caps`",
+    );
 }
 
 // plan judges the booking's config, and its refusal names its reason.

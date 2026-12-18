@@ -320,7 +320,7 @@
           "additionalProperties": false,
           "properties": {
             "mode": {"enum": ["none", "capabilities"]},
-            "require": {"const": "none"},
+            "require": {"enum": ["none", "fifo"]},
             "strict": {"type": "boolean"}
           }
         },

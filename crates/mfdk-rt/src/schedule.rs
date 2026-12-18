@@ -162,6 +162,24 @@ impl<M: IndexMath> Schedule<M> {
         Ok(Schedule { timing, ..self })
     }
 
+    /// The durations in force.
+    pub fn timing(&self) -> Timing {
+        self.timing
+    }
+
+    /// Raises the margin in force to `margin`, or keeps it where it is
+    /// higher. The instants move with it; the write lateness stays at the
+    /// floor.
+    pub fn raise_margin(&mut self, margin: u64) -> Result<(), Error> {
+        let timing = Timing {
+            margin: margin.max(self.timing.margin),
+            ..self.timing
+        };
+        self.span(&timing).ok_or(Error::Overflow)?;
+        self.timing = timing;
+        Ok(())
+    }
+
     /// The domain's rate.
     pub fn rate(&self) -> Rate {
         self.rate
@@ -429,6 +447,30 @@ mod tests {
             "below the floor"
         );
         assert_eq!(s.adapt(u64::MAX, 0).unwrap_err(), Error::Overflow);
+    }
+
+    // A raised margin moves every instant from the due time on and keeps
+    // the write lateness; a lower one keeps the margin in force, and one
+    // past the timeline leaves the schedule as it was.
+    #[test]
+    fn a_raised_margin_moves_the_instants_and_never_lowers_them() {
+        let mut s = schedule(rate(50, 1), 1, 1, Profile::Singleton);
+        let k = s.first_tick(NOW, 0).unwrap();
+        let t = s.times(k).unwrap();
+        s.raise_margin(25 * MS).unwrap();
+        let raised = s.times(k).unwrap();
+        assert_eq!(
+            s.lateness(),
+            schedule(rate(50, 1), 1, 1, Profile::Singleton).lateness()
+        );
+        assert_eq!(
+            (raised.due, raised.withhold),
+            (t.due + 15 * MS, t.withhold + 15 * MS)
+        );
+        s.raise_margin(MS).unwrap();
+        assert_eq!(s.times(k), Some(raised));
+        assert_eq!(s.raise_margin(u64::MAX), Err(Error::Overflow));
+        assert_eq!(s.times(k), Some(raised));
     }
 
     // libmxl's times are i64 nanoseconds: a tick with an instant past

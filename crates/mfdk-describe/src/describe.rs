@@ -61,6 +61,18 @@ pub trait Component: Function {
         Ok(())
     }
 
+    /// The content of `port`'s constant fill, an input or an output
+    /// declared with [`Fill::Constant`]: one grain of the port's flow.
+    /// The lane checks an output's against its flow's grain when it is
+    /// built, and an input's only for being there, not against the
+    /// input's flow. Called
+    /// once at start, off RT, for each such port; the MFDK chooses no
+    /// media content.
+    fn constant(port: Port<'_>, config: &Self::Config) -> Vec<u8> {
+        let _ = (port, config);
+        Vec::new()
+    }
+
     /// Applies one committed command to the state at its apply point. It
     /// reads nothing but its arguments: no clock, environment or
     /// randomness, and no I/O. `ctx` is its only source of time.
@@ -80,6 +92,14 @@ pub trait Component: Function {
     /// computed the same ticks. A host calls it through the entry point
     /// `#[mfdk::function]` emits, never directly.
     fn process(&mut self, t: &mut crate::tick::Tick<'_>, p: &Self::Params) -> crate::tick::Outcome;
+}
+
+/// A port by name, a literal port or a family member, and its direction:
+/// an input and an output may share a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port<'a> {
+    Input(&'a str),
+    Output(&'a str),
 }
 
 /// A booking [`Component::plan`] refuses, or a flow [`Component::accept`]
@@ -171,6 +191,23 @@ impl Plan {
         self.caps.insert(input.port().0, caps);
         self
     }
+
+    /// The caps given the input or input family named `input`, as the
+    /// descriptor writes static caps.
+    ///
+    /// ```
+    /// use mfdk_describe::describe::{Audio, Caps, In, Plan};
+    /// use serde_json::json;
+    ///
+    /// const MICS: In<Audio> = In::new("mics");
+    /// let plan = Plan::default().caps(MICS, Caps::audio(["audio/float32"]).channels(2));
+    /// assert_eq!(plan.entry("mics"), Some(json!({"formats": ["audio/float32"], "channels": 2})));
+    /// assert_eq!(plan.entry("other"), None);
+    /// ```
+    pub fn entry(&self, input: &str) -> Option<Value> {
+        let caps = self.caps.get(input)?;
+        caps.render(caps.kind, "").ok()
+    }
 }
 
 /// The values the sweep gives a parameter besides its default: both ends
@@ -248,6 +285,16 @@ pub(crate) fn sweep<F: Component>(d: &Describe, params: &Type) -> Result<(), Des
         }
     }
     Ok(())
+}
+
+/// Refuses the plan of a booking of `F` unless it gives valid
+/// capabilities, of each input's kind, to exactly the inputs declared
+/// `caps_from_plan`: the check the sweep runs on the plans of its sampled
+/// bookings, which have no family members.
+pub fn check_plan<F: Component>(plan: &Plan) -> Result<(), DescribeError> {
+    let mut d = Describe::default();
+    F::describe(&mut d);
+    planned_caps(&d, plan)
 }
 
 /// Refuses a plan unless it gives valid capabilities to exactly the inputs
@@ -1983,6 +2030,8 @@ pub struct Describe {
     devices: Vec<Device>,
     extensions: Vec<Extension>,
     clock_guard_ms: Option<u32>,
+    pub(crate) rt_require_fifo: bool,
+    pub(crate) rt_strict: bool,
     reference: Option<&'static str>,
     image_flavour: Option<String>,
 }
@@ -2163,6 +2212,19 @@ impl Describe {
     /// The clock guard g this function requires, in milliseconds.
     pub fn clock_guard_ms(&mut self, ms: u32) -> &mut Self {
         self.clock_guard_ms = Some(ms);
+        self
+    }
+
+    /// `rt.require: fifo`: the function is not ready while a thread that
+    /// asked for SCHED_FIFO runs without it.
+    pub fn rt_require_fifo(&mut self) -> &mut Self {
+        self.rt_require_fifo = true;
+        self
+    }
+
+    /// `rt.strict`: a degraded RT set-up step refuses the start.
+    pub fn rt_strict(&mut self) -> &mut Self {
+        self.rt_strict = true;
         self
     }
 

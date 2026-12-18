@@ -39,6 +39,7 @@ pub fn probe() {
     let _ = mfdk_mxl::domain::Domain::sample_writer;
     let _ = mfdk_mxl::domain::Domain::flow_def;
     let _ = mfdk_mxl::domain::Domain::collect_stale;
+    let _ = |r: &mfdk_mxl::read::Reader<'_, '_>| r.history(|_| {});
     let _ = <u8 as ToString>::to_string;
     let _ = format!("{}", 1);
     println!();

@@ -7,17 +7,19 @@
 //! lock                    the lock of the descriptor this binary links
 //! MFDK_MODE               a mode the descriptor's profile offers
 //! parameters.json         the booking's config, decoded to Config
-//! io.json                 every output booked once, every port declared
-//! plan                    the function takes the booking
+//! io.json                 every literal port booked once, every member of
+//!                         a family once, every port declared
+//! plan                    the function takes the booking and its members,
+//!                         and gives caps to the inputs that take them so
 //! ```
 
 use std::path::{Path, PathBuf};
 
 use mfdk_describe::codec;
 use mfdk_describe::declare::{AsValue, Vocabulary};
-use mfdk_describe::describe::{Component, InputFlows};
+use mfdk_describe::describe::{Component, InputFlows, Plan, check_plan};
 use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
-use mfdk_describe::family::resolve;
+use mfdk_describe::family::{Members, resolve};
 use mfdk_describe::jcs;
 use serde_json::Value;
 
@@ -43,10 +45,27 @@ pub struct Booking<F: Component> {
     pub config: F::Config,
     /// The booking's config as JSON, every parameter at its value.
     pub values: Value,
-    /// Each declared output's name and the flow id the booking gives it,
-    /// in the descriptor's order.
-    pub outputs: Vec<(String, String)>,
+    /// The booked inputs, in the descriptor's order, a family's members
+    /// ordered byte-wise.
+    pub inputs: Vec<Booked>,
+    /// The booked outputs, ordered as the inputs.
+    pub outputs: Vec<Booked>,
+    /// What `plan` gave the booking: the caps of the inputs declared
+    /// `caps_from_plan`.
+    pub plan: Plan,
     pub domain: PathBuf,
+}
+
+/// A booked port: a literal port, or a member of a family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Booked {
+    /// The port name: the literal one, or the member's.
+    pub name: String,
+    /// The flow id io.json gives it.
+    pub id: String,
+    /// Its entry among the descriptor's ports of its direction: the
+    /// literal port, or the family.
+    pub entry: usize,
 }
 
 /// The descriptor of `F` in its canonical bytes.
@@ -114,43 +133,72 @@ pub fn check<F: Component>(
     // Every parameter the booking leaves out at its default.
     let values = config.to_value();
     let (ins, outs) = ports(&json("io.json")?)?;
-    let in_ports: Vec<&str> = ins.iter().map(String::as_str).collect();
+    let in_ports: Vec<&str> = ins.iter().map(|(p, _)| p.as_str()).collect();
     let out_ports: Vec<&str> = outs.iter().map(|(p, _)| p.as_str()).collect();
     let families = resolve(&descriptor, &values, &in_ports, &out_ports)
         .map_err(|e| Exit::refused(format!("io.json: {e}")))?;
-    if !ins.is_empty() || !families.outputs.is_empty() {
-        return Err(Exit::refused(
-            "io.json books an input or an output family, which this runtime does not run yet",
-        ));
-    }
-    let mut outputs = Vec::new();
-    for port in component["outputs"].as_array().into_iter().flatten() {
-        let name = port["name"].as_str().unwrap_or_default();
-        let booked = outs.iter().filter(|(p, _)| p == name).collect::<Vec<_>>();
-        let [(_, id)] = booked[..] else {
-            return Err(Exit::refused(format!(
-                "io.json books output {name} {} times, not once",
-                booked.len()
-            )));
-        };
-        outputs.push((name.to_owned(), id.clone()));
-    }
-    F::plan(&config, &InputFlows::new(families))
+    let inputs = booked("input", &component["inputs"], &ins, &families.inputs)?;
+    let outputs = booked("output", &component["outputs"], &outs, &families.outputs)?;
+    let plan = F::plan(&config, &InputFlows::new(families))
         .map_err(|r| Exit::refused(format!("plan refuses the booking: {}", r.reason)))?;
+    check_plan::<F>(&plan).map_err(|e| Exit::refused(format!("the booking's plan: {e}")))?;
     Ok(Booking {
         descriptor,
         config,
         values,
+        inputs,
         outputs,
+        plan,
         domain: path("MFDK_MXL_DOMAIN", MXL_DOMAIN),
     })
 }
 
-/// The input port names and the output ports with their flow ids of an
-/// `io.json`: `[{"direction": "Input" | "Output", "port", "type":
-/// "MxlFlow", "id"}]`.
+/// The booked ports of one direction, from `declared`, the descriptor's
+/// ports of it, and the `booked` names and flow ids of io.json, which
+/// `members` resolved into families: each literal port booked once, each
+/// member once.
+fn booked(
+    direction: &str,
+    declared: &Value,
+    booked: &[(String, String)],
+    members: &Members,
+) -> Result<Vec<Booked>, Exit> {
+    let once = |name: &str| {
+        let ids: Vec<&String> = booked
+            .iter()
+            .filter(|(p, _)| p == name)
+            .map(|(_, id)| id)
+            .collect();
+        match ids[..] {
+            [id] => Ok(id.clone()),
+            _ => Err(Exit::refused(format!(
+                "io.json books {direction} {name} {} times, not once",
+                ids.len()
+            ))),
+        }
+    };
+    let mut ports = Vec::new();
+    for (entry, port) in declared.as_array().into_iter().flatten().enumerate() {
+        let name = port["name"].as_str().unwrap_or_default();
+        let names = match port.get("namePattern") {
+            None => vec![name.to_owned()],
+            Some(_) => members.get(name).cloned().unwrap_or_default(),
+        };
+        for name in names {
+            ports.push(Booked {
+                id: once(&name)?,
+                name,
+                entry,
+            });
+        }
+    }
+    Ok(ports)
+}
+
+/// The input and the output ports with their flow ids of an `io.json`:
+/// `[{"direction": "Input" | "Output", "port", "type": "MxlFlow", "id"}]`.
 #[allow(clippy::type_complexity)]
-fn ports(io: &Value) -> Result<(Vec<String>, Vec<(String, String)>), Exit> {
+fn ports(io: &Value) -> Result<(Vec<(String, String)>, Vec<(String, String)>), Exit> {
     let Some(entries) = io.as_array() else {
         return Err(Exit::refused("io.json is not a list"));
     };
@@ -163,8 +211,10 @@ fn ports(io: &Value) -> Result<(Vec<String>, Vec<(String, String)>), Exit> {
             field("type"),
             field("id"),
         ) {
-            (Some(d), Some(port), Some(t), _) if d == "Input" && t == "MxlFlow" => ins.push(port),
-            (Some(d), Some(port), Some(t), Some(id)) if d == "Output" && t == "MxlFlow" => {
+            (Some(d), Some(port), Some(t), Some(id)) if t == "MxlFlow" && d == "Input" => {
+                ins.push((port, id))
+            }
+            (Some(d), Some(port), Some(t), Some(id)) if t == "MxlFlow" && d == "Output" => {
                 outs.push((port, id))
             }
             _ => {

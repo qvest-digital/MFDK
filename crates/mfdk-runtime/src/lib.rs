@@ -1,14 +1,15 @@
 //! The process a function runs in: [`run`] for a hard-rt domain, whose
 //! tick thread the runtime owns, and [`run_pull`] for a soft-rt pull
 //! domain, whose loop the function writes. This version runs the
-//! singleton profile of a component with outputs only.
+//! singleton profile of a component, its inputs, outputs and families.
 //!
 //! ```text
 //! main thread                       other threads
 //!   --mfdk-describe: print, exit 0
 //!   block SIGTERM, SIGINT, SIGHUP
 //!   start checks           (exit 78)
-//!   RT set-up, open the MXL domain (exit 75), build the lane
+//!   RT set-up, open the MXL domain (exit 75), build the lane,
+//!   lock memory, open the inputs
 //!                                   opener thread
 //!                                   tick thread: process each tick, or
 //!                                   pull thread: the function's loop
@@ -27,18 +28,21 @@ pub mod exit;
 pub mod start;
 
 use std::io::Write;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
-use mfdk_describe::describe::Fill;
+use mfdk_describe::describe::{Fill, Port};
 use mfdk_describe::descriptor::compute_at;
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
 use mfdk_describe::tick::Entry;
-use mfdk_mxl::domain::{Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Unresolved, geometry};
+use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
-use mfdk_rt::lane::{Error as LaneError, Lane, OutputSpec, Report, Stop};
+use mfdk_rt::lane::{
+    Error as LaneError, InputSpec, Lane, OutputSpec, Report, Stop, continuous_rate,
+};
 use mfdk_rt::params::{Slot, feed};
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
@@ -49,7 +53,7 @@ use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::Value;
 
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
-use crate::start::Booking;
+use crate::start::Booked;
 
 /// The argument that prints the descriptor and exits.
 pub const DESCRIBE: &str = "--mfdk-describe";
@@ -93,11 +97,11 @@ where
     main::<F>(
         args,
         "soft-rt-pull",
-        move |lane, clock, stop, signal, clock_thread| {
+        move |lane, clock, stop, signal, threads| {
             let class = || {
-                let mut report = setup::Report::default();
-                setup::thread(clock_thread, &mut report);
-                eprint!("{report}");
+                if threads.set_up(&threads.clock).is_some() {
+                    stop.store(true, Ordering::Release);
+                }
             };
             match pull::run(lane, clock, stop, class, |puller| body(puller, signal)) {
                 Ok(Ok(())) => Ok(Stop::Stopped),
@@ -115,7 +119,7 @@ type Host<'s, F> = dyn for<'d, 'l> FnOnce(
         &Mxl<'l>,
         &AtomicBool,
         &mut Signal<F>,
-        &Thread,
+        &Threads,
     ) -> Result<Stop, Exit>
     + Send
     + 's;
@@ -128,7 +132,7 @@ fn main<'s, F>(
         &Mxl<'l>,
         &AtomicBool,
         &mut Signal<F>,
-        &Thread,
+        &Threads,
     ) -> Result<Stop, Exit>
     + Send
     + 's,
@@ -208,7 +212,7 @@ struct Settled {
 impl Settled {
     /// Takes one report, and returns the line it is due on stderr: the
     /// first failed write of a run of them, or ticks not computed.
-    fn take(&mut self, report: Report, outputs: &[(String, String)]) -> Option<String> {
+    fn take(&mut self, report: Report, outputs: &[Booked]) -> Option<String> {
         match report {
             // A tick's failed writes are reported before the tick.
             Report::Tick { tick, .. } if self.failed != Some(tick) => {
@@ -218,7 +222,12 @@ impl Settled {
             Report::WriteFailed { output, tick } => {
                 let first = self.failed.is_none_or(|f| f.saturating_add(1) < tick);
                 self.failed = Some(tick);
-                first.then(|| format!("output {}: writing tick {tick} failed", outputs[output].0))
+                first.then(|| {
+                    format!(
+                        "output {}: writing tick {tick} failed",
+                        outputs[output].name
+                    )
+                })
             }
             Report::Gap { from, to } => Some(format!(
                 "ticks {from} to {} were not computed",
@@ -227,6 +236,76 @@ impl Settled {
             _ => None,
         }
     }
+}
+
+/// The set-up of the lane's threads, and what it found.
+struct Threads {
+    /// `rt.strict`: a degraded step refuses the start.
+    strict: bool,
+    /// `rt.require: fifo`: not ready while a thread runs without the
+    /// SCHED_FIFO it asked for.
+    require_fifo: bool,
+    /// The pull host's clock thread.
+    clock: Thread,
+    /// A thread asked for SCHED_FIFO and runs without it.
+    fifo_lost: AtomicBool,
+    /// The first refusal under `rt.strict`.
+    refused: OnceLock<Exit>,
+}
+
+impl Threads {
+    /// Runs `t`'s set-up on the calling thread and writes its report; the
+    /// refusal under `rt.strict` of a degraded step.
+    fn set_up(&self, t: &Thread) -> Option<Exit> {
+        let mut report = setup::Report::default();
+        setup::thread(t, &mut report);
+        eprint!("{report}");
+        if !report.fifo_held() {
+            self.fifo_lost.store(true, Ordering::Release);
+        }
+        let refused = strict(self.strict, &report)?;
+        Some(self.refused.get_or_init(|| refused).clone())
+    }
+
+    /// False under `rt.require: fifo` once a thread runs without the
+    /// SCHED_FIFO it asked for.
+    fn fifo(&self) -> bool {
+        !(self.require_fifo && self.fifo_lost.load(Ordering::Acquire))
+    }
+}
+
+/// The refusal of a start whose set-up `report` has a degraded step, under
+/// `rt.strict`.
+fn strict(strict: bool, report: &setup::Report) -> Option<Exit> {
+    let degraded: Vec<String> = report
+        .degraded()
+        .map(|(step, why)| format!("{step}: {why}"))
+        .collect();
+    (strict && !degraded.is_empty()).then(|| {
+        Exit::refused(format!(
+            "rt.strict: a set-up step degraded: {}",
+            degraded.join("; ")
+        ))
+    })
+}
+
+/// The file system types `MFDK_MEMORY_FS` lists, as `statfs` gives them in
+/// `f_type`, in decimal and comma separated, that hold their files in
+/// memory beside the kernel's own.
+fn memory_fs(listed: Option<&str>) -> Result<Vec<u64>, Exit> {
+    listed
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.parse::<u64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| {
+            Exit::refused(format!(
+                "MFDK_MEMORY_FS {}: not a list of file system types",
+                listed.unwrap_or_default()
+            ))
+        })
 }
 
 /// The exit of a lane whose host returned `ended` and whose output
@@ -387,7 +466,19 @@ where
     } = clock_domain(&booking.descriptor, &booking.values, execution)?;
     let hard_rt = execution == "hard-rt";
     let capabilities = component["rt"]["mode"] == "capabilities";
+    let memory_fs = memory_fs(env::var("MFDK_MEMORY_FS").ok().as_deref())?;
     let priority = if hard_rt { tick_priority(0) } else { BAND_LOW };
+    let threads = Threads {
+        strict: component["rt"]["strict"] == true,
+        require_fifo: component["rt"]["require"] == "fifo",
+        clock: Thread {
+            denormal: false,
+            cpu: None,
+            priority: capabilities.then_some(BAND_LOW),
+        },
+        fifo_lost: AtomicBool::new(false),
+        refused: OnceLock::new(),
+    };
     // Built before RT set-up, so that the memory lock holds what it
     // allocates.
     let mut signal = Signal::<F>::default();
@@ -396,9 +487,13 @@ where
         priority,
         hard_rt: usize::from(hard_rt),
         domain: &booking.domain,
-        memory_fs: &[],
+        memory_fs: &memory_fs,
     });
     eprint!("{report}");
+    // Before the build, which creates the member flows.
+    if let Some(refused) = strict(threads.strict, &report) {
+        return Err(refused);
+    }
 
     // SAFETY: the path holds the domain runtime's libmxl, whose
     // initialisers need nothing from the caller.
@@ -409,18 +504,35 @@ where
         .collect_stale()
         .map_err(|e| Exit::new(e.exit_code(), e.to_string()))?;
     let math = Mxl::new(&libmxl);
-    let outputs = outputs(&booking, rate)?;
+    let constant = |port: Port<'_>| F::constant(port, &booking.config);
+    let outputs = outputs(
+        &booking.descriptor,
+        &booking.values,
+        &booking.outputs,
+        rate,
+        constant,
+    )?;
+    let inputs = inputs(
+        &booking.descriptor,
+        &booking.inputs,
+        rate,
+        |input| booking.plan.entry(input),
+        constant,
+    )?;
     let continuous = outputs
         .iter()
         .any(|o| matches!(o.def.essence, Essence::Audio { .. }));
     let timing = Timing {
-        margin: 0,
+        margin: margin(&inputs, |flow| {
+            let def = domain.flow_def(flow).ok()?;
+            continuous_rate(&def, rate, block).ok()
+        }),
         hold: 0,
         window: 0,
         compute,
         jitter: 0,
     };
-    let schedule = Schedule::new(
+    let mut schedule = Schedule::new(
         math,
         rate,
         block,
@@ -469,17 +581,21 @@ where
         return Err(Exit::error("the first params were not armed"));
     }
     feeder.cover(u64::MAX);
-    let (mut lane, mut reports, opener_end) = Lane::new(
-        &domain,
-        schedule,
-        depth,
-        first,
-        taker,
-        vec![],
-        outputs,
-        None,
+    let (mut lane, mut reports, opener_end) = Lane::build(
+        &domain, schedule, depth, first, taker, inputs, outputs, None,
     )
     .map_err(lane_refused)?;
+    // The lane's own buffers are written, then locked. The inputs open
+    // after the lock, so it holds none of their flows' mappings, and each
+    // input's readable history is mapped as it opens.
+    lane.prefault();
+    let mut locked = setup::Report::default();
+    setup::lock(&mut locked);
+    eprint!("{locked}");
+    if let Some(refused) = strict(threads.strict, &locked) {
+        return Err(refused);
+    }
+    lane.open_inputs(&domain);
 
     let stop = AtomicBool::new(false);
     let joined = AtomicBool::new(false);
@@ -491,11 +607,6 @@ where
             .filter(|_| hard_rt),
         priority: hard_rt.then_some(priority),
     };
-    let clock_thread = Thread {
-        denormal: false,
-        cpu: None,
-        priority: capabilities.then_some(BAND_LOW),
-    };
     let ended = thread::scope(|s| {
         // The lane's threads, then the release of its writers: from a
         // signal on, all of it within T_drain.
@@ -504,11 +615,12 @@ where
                 s.spawn(|| opener::run(opener_end, &stop));
                 let ended = s
                     .spawn(|| {
-                        let mut report = setup::Report::default();
-                        setup::thread(&function_thread, &mut report);
-                        eprint!("{report}");
-                        let ended = host(&mut lane, &math, &stop, &mut signal, &clock_thread);
-                        exit(ended, lane.found(), |output| lane.foreign_writer(output))
+                        if let Some(refused) = threads.set_up(&function_thread) {
+                            return refused;
+                        }
+                        let ended = host(&mut lane, &math, &stop, &mut signal, &threads);
+                        let ended = exit(ended, lane.found(), |output| lane.foreign_writer(output));
+                        threads.refused.get().cloned().unwrap_or(ended)
                     })
                     .join()
                     .unwrap_or_else(|_| Exit::error(format!("the {execution} thread panicked")));
@@ -545,11 +657,24 @@ where
             // counts.
             let now = math.now();
             while let Some(report) = reports.pop() {
+                if let Report::Margin { input, margin } = report {
+                    // The lane raised it, past no overflow.
+                    let _ = schedule.raise_margin(margin);
+                    let name = &booking.inputs[input].name;
+                    eprintln!(
+                        "mfdk: input {name}: margin {} us at its flow's rate",
+                        margin / 1000
+                    );
+                }
                 if let Some(line) = settled.take(report, &booking.outputs) {
                     eprintln!("mfdk: {line}");
                 }
             }
-            let is_ready = ready(&schedule, settled.newest, now);
+            while let Some((input, absent)) = reports.refused() {
+                let name = &booking.inputs[input].name;
+                eprintln!("mfdk: input {name}: {}", not_opened(&absent));
+            }
+            let is_ready = threads.fifo() && ready(&schedule, settled.newest, now);
             if is_ready != was_ready {
                 eprintln!("mfdk: {}", if is_ready { "ready" } else { "not ready" });
                 was_ready = is_ready;
@@ -562,22 +687,35 @@ where
     Ok(ended)
 }
 
-/// The output specs of a booking: each declared output's flow, its
-/// geometry resolved from the booking's config.
-fn outputs<F: mfdk_describe::describe::Component>(
-    booking: &Booking<F>,
+/// The fill a port's descriptor entry declares as its default; a
+/// constant fill takes its content from `constant`.
+fn fill(entry: &Value, constant: impl FnOnce() -> Vec<u8>) -> (Fill, Vec<u8>) {
+    match entry["fill"]["default"].as_str() {
+        Some("black") => (Fill::Black, Vec::new()),
+        Some("silence") => (Fill::Silence, Vec::new()),
+        Some("empty") => (Fill::Empty, Vec::new()),
+        Some("repeat") => (Fill::Repeat, Vec::new()),
+        Some("constant") => (Fill::Constant, constant()),
+        _ => (Fill::None, Vec::new()),
+    }
+}
+
+/// The output specs of a booking: each booked output's flow, a family
+/// member's from its family's entry, its geometry resolved from the
+/// booking's config; `constant` gives a constant fill's content.
+fn outputs(
+    descriptor: &Value,
+    values: &Value,
+    booked: &[Booked],
     rate: Rate,
+    constant: impl Fn(Port<'_>) -> Vec<u8>,
 ) -> Result<Vec<OutputSpec>, Exit> {
-    let function = booking.descriptor["function"]["name"]
-        .as_str()
-        .unwrap_or_default();
-    let declared = booking.descriptor["components"][0]["outputs"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let function = descriptor["function"]["name"].as_str().unwrap_or_default();
+    let declared = &descriptor["components"][0]["outputs"];
     let mut specs = Vec::new();
-    for ((port, id), out) in booking.outputs.iter().zip(&declared) {
-        let refused = |why: String| Exit::refused(format!("output {port}: {why}"));
+    for Booked { name, id, entry } in booked {
+        let out = &declared[entry];
+        let refused = |why: String| Exit::refused(format!("output {name}: {why}"));
         let bytes = |k: &str| out[k].as_u64().and_then(|n| u16::try_from(n).ok());
         let max_bytes = out["maxBytes"].as_u64().and_then(|n| u32::try_from(n).ok());
         let format = out["format"].as_str().unwrap_or_default();
@@ -598,7 +736,7 @@ fn outputs<F: mfdk_describe::describe::Component>(
                 )),
             ),
             _ => (
-                geometry(&out["geometry"], format, &booking.values, None).map_err(|e| {
+                geometry(&out["geometry"], format, values, None).map_err(|e| {
                     refused(match e {
                         Unresolved::Config { field } => format!("geometry: no valid {field}"),
                         Unresolved::Follow(m) => format!("geometry: {m}"),
@@ -607,30 +745,109 @@ fn outputs<F: mfdk_describe::describe::Component>(
                 None,
             ),
         };
-        let fill = match out["fill"].as_str() {
-            None | Some("none") => Fill::None,
-            Some("black") => Fill::Black,
-            Some("silence") => Fill::Silence,
-            Some("empty") => Fill::Empty,
-            Some("repeat") => Fill::Repeat,
-            Some(other) => return Err(refused(format!("fill {other} is not run yet"))),
-        };
+        let (fill, constant) = fill(out, || constant(Port::Output(name)));
         specs.push(OutputSpec {
-            name: port.clone(),
+            name: name.clone(),
             def: FlowDef {
                 id: id.clone(),
-                label: format!("{function} {port}"),
-                group_hint: format!("{function}:{port}"),
+                label: format!("{function} {name}"),
+                group_hint: format!("{function}:{name}"),
                 lateness: None,
                 rate,
                 essence,
             },
             fill,
-            constant: Vec::new(),
+            constant,
             events,
         });
     }
     Ok(specs)
+}
+
+/// Why the opener did not open an input's flow, for the log.
+fn not_opened(absent: &Absent) -> String {
+    match absent {
+        Absent::NotFound => "its flow is gone".into(),
+        Absent::Mismatch(m) => format!("its flow is not opened: {m}"),
+        Absent::Mxl { call, status } => format!("its flow is not opened: {call}: status {status}"),
+    }
+}
+
+/// The input specs of a booking: each booked input's flow, a family
+/// member's from its family's entry, read at the domain's `rate`; the lane
+/// reads a continuous input at its flow's sample rate, taken each time it
+/// opens the flow. Its caps are the entry's, or `planned` for one declared
+/// `caps_from_plan`, and its margin floor the entry's `floorMs`;
+/// `constant` gives a constant fill's content. A silence fill needs the
+/// caps' channel count, the channels it hands `process`.
+fn inputs(
+    descriptor: &Value,
+    booked: &[Booked],
+    rate: Rate,
+    planned: impl Fn(&str) -> Option<Value>,
+    constant: impl Fn(Port<'_>) -> Vec<u8>,
+) -> Result<Vec<InputSpec>, Exit> {
+    let declared = &descriptor["components"][0]["inputs"];
+    booked
+        .iter()
+        .map(|Booked { name, id, entry }| {
+            let input = &declared[entry];
+            let caps = match &input["caps"] {
+                Value::String(_) => planned(input["name"].as_str().unwrap_or_default()),
+                caps => Some(caps.clone()),
+            }
+            .unwrap_or_default();
+            let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+            let kind = input["kind"].as_str().unwrap_or_default();
+            let format = match kind {
+                "video" => Format::Video,
+                "audio" => Format::Audio,
+                _ => Format::Data,
+            };
+            let (fill, constant) = fill(input, || constant(Port::Input(name)));
+            let channels = count(&caps["channels"]).map_or(0, |c| c as usize);
+            if fill == Fill::Silence && channels == 0 {
+                return Err(Exit::refused(format!(
+                    "input {name}: a silence fill without a channel count in its caps"
+                )));
+            }
+            Ok(InputSpec {
+                name: name.clone(),
+                flow: id.clone(),
+                format,
+                events: kind == "event",
+                rate,
+                offset: input["offset"]["initial"].as_u64().unwrap_or(0),
+                floor: input["margin"]["floorMs"]
+                    .as_u64()
+                    .map(|ms| ms.saturating_mul(1_000_000)),
+                fill,
+                constant,
+                channels,
+                frame: count(&caps["frame"]["width"]).zip(count(&caps["frame"]["height"])),
+            })
+        })
+        .collect()
+}
+
+/// A singleton's margin M at start: the largest margin its inputs need
+/// ([`InputSpec::margin`]), a discrete input at the domain's rate and a
+/// continuous one at the rate `flow_rate` gives its flow, there at start;
+/// 0 without inputs. A continuous input whose flow is absent then counts
+/// from when the lane opens it, which raises M as far as it needs.
+fn margin(inputs: &[InputSpec], flow_rate: impl Fn(&str) -> Option<Rate>) -> u64 {
+    inputs
+        .iter()
+        .filter_map(|spec| {
+            let rate = if spec.format.discrete() {
+                Some(spec.rate)
+            } else {
+                flow_rate(&spec.flow)
+            };
+            rate.map(|rate| spec.margin(rate))
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -668,7 +885,11 @@ mod tests {
     // head where it was, and only the first of a run of them is logged.
     #[test]
     fn a_failed_write_leaves_its_tick_unwritten() {
-        let outputs = [("out".to_owned(), "f".to_owned())];
+        let outputs = [Booked {
+            name: "out".into(),
+            id: "f".into(),
+            entry: 0,
+        }];
         let mut settled = Settled::default();
         let tick = |tick| Report::Tick {
             tick,
@@ -769,6 +990,287 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(refused.code, exit::REFUSED);
+    }
+
+    fn threads(strict: bool, require_fifo: bool) -> Threads {
+        Threads {
+            strict,
+            require_fifo,
+            clock: Thread {
+                denormal: false,
+                cpu: None,
+                priority: None,
+            },
+            fifo_lost: AtomicBool::new(false),
+            refused: OnceLock::new(),
+        }
+    }
+
+    // rt.strict refuses a start whose set-up degraded a step, naming each;
+    // without it a degraded step only reports.
+    #[test]
+    fn strict_refuses_a_degraded_set_up() {
+        use mfdk_rt::setup::{Report, Step};
+        let report = Report {
+            steps: vec![
+                ("stack", Step::Active("512 KiB".into())),
+                ("swap", Step::Degraded("1 swap areas on".into())),
+                ("cpus", Step::Off("auto".into())),
+                ("mlock", Step::Degraded("EPERM".into())),
+            ],
+        };
+        let refused = strict(true, &report).unwrap();
+        assert_eq!(refused.code, exit::REFUSED);
+        assert_eq!(
+            refused.message,
+            "rt.strict: a set-up step degraded: swap: 1 swap areas on; mlock: EPERM"
+        );
+        assert_eq!(strict(false, &report), None);
+        let fine = Report {
+            steps: vec![("stack", Step::Active("512 KiB".into()))],
+        };
+        assert_eq!(strict(true, &fine), None);
+    }
+
+    // A thread's own set-up is refused under rt.strict once a step of it
+    // degrades, and the first refusal is the one the process exits with.
+    #[test]
+    fn a_strict_thread_set_up_keeps_its_first_refusal() {
+        let t = threads(true, false);
+        let pinned = Thread {
+            denormal: false,
+            cpu: Some(usize::MAX),
+            priority: None,
+        };
+        let refused = thread::scope(|s| s.spawn(|| t.set_up(&pinned)).join().unwrap()).unwrap();
+        assert!(refused.message.contains("pin: cpu"), "{}", refused.message);
+        assert_eq!(t.refused.get(), Some(&refused));
+        let lax = threads(false, false);
+        assert_eq!(
+            thread::scope(|s| s.spawn(|| lax.set_up(&pinned)).join().unwrap()),
+            None
+        );
+    }
+
+    // A thread's set-up records whether it holds the SCHED_FIFO it asked
+    // for, which rt.require: fifo reads. Priority 99 lies above the
+    // RLIMIT_RTPRIO CI grants, so there it runs without.
+    #[test]
+    fn a_thread_set_up_records_a_refused_fifo() {
+        let t = threads(false, true);
+        let fifo = Thread {
+            denormal: false,
+            cpu: None,
+            priority: Some(99),
+        };
+        let held = thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(t.set_up(&fifo), None);
+                // SAFETY: sched_getscheduler reads the calling thread's
+                // policy.
+                unsafe { libc::sched_getscheduler(0) == libc::SCHED_FIFO }
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(t.fifo(), held);
+    }
+
+    // Under rt.require: fifo a thread without the SCHED_FIFO it asked for
+    // leaves the function unready; without it, it only reports.
+    #[test]
+    fn require_fifo_keeps_a_thread_without_fifo_unready() {
+        for (require, ready) in [(true, false), (false, true)] {
+            let t = threads(false, require);
+            assert!(t.fifo());
+            t.fifo_lost.store(true, Ordering::Release);
+            assert_eq!(t.fifo(), ready);
+        }
+    }
+
+    // MFDK_MEMORY_FS lists further memory file system types in decimal;
+    // anything else refuses the start.
+    #[test]
+    fn memory_fs_types_are_read_from_the_chart() {
+        assert_eq!(memory_fs(None).unwrap(), Vec::<u64>::new());
+        assert_eq!(memory_fs(Some("")).unwrap(), Vec::<u64>::new());
+        assert_eq!(
+            memory_fs(Some("305419896, 16914836")).unwrap(),
+            [305_419_896, 16_914_836]
+        );
+        let e = memory_fs(Some("0x1234")).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(
+            e.message.starts_with("MFDK_MEMORY_FS 0x1234"),
+            "{}",
+            e.message
+        );
+    }
+
+    /// A descriptor at 50/1 with a literal video input, an event input and
+    /// an audio input family whose caps `plan` gives, and a literal data
+    /// output beside a data output family.
+    fn ported() -> Value {
+        json!({
+            "function": {"name": "fn"},
+            "components": [{
+                "inputs": [
+                    {"name": "src", "kind": "video", "caps": {"formats": ["video/v210"],
+                        "frame": {"width": 1920, "height": 1080}},
+                     "offset": {"initial": 2}, "margin": {"floorMs": 50},
+                     "fill": {"options": ["black", "constant"], "default": "constant"}},
+                    {"name": "cues", "kind": "event", "caps": {"formats": ["application/x"]},
+                     "offset": {"initial": 0}, "margin": "auto"},
+                    {"name": "mics", "kind": "audio", "caps": "plan", "namePattern": "^mic-[0-9]$",
+                     "offset": {"initial": 0}, "margin": "auto",
+                     "fill": {"options": ["silence"], "default": "silence"}},
+                ],
+                "outputs": [
+                    {"name": "out", "kind": "data", "maxBytes": 64,
+                     "fill": {"options": ["repeat"], "default": "repeat"}},
+                    {"name": "aux", "kind": "data", "maxBytes": 32, "namePattern": "^aux-[0-9]$",
+                     "fill": {"options": ["constant"], "default": "constant"}},
+                ],
+            }],
+        })
+    }
+
+    fn booked(name: &str, entry: usize) -> Booked {
+        Booked {
+            name: name.into(),
+            id: format!("{name}-flow"),
+            entry,
+        }
+    }
+
+    fn content(port: Port<'_>) -> Vec<u8> {
+        match port {
+            Port::Input(name) => name.as_bytes().to_vec(),
+            Port::Output(name) => [b"out:", name.as_bytes()].concat(),
+        }
+    }
+
+    fn planned(name: &str) -> Option<Value> {
+        assert_eq!(name, "mics");
+        Some(json!({"formats": ["audio/float32"], "channels": 2}))
+    }
+
+    /// Every flow at 48 kHz.
+    fn khz48(_: &str) -> Option<Rate> {
+        Rate::new(48_000, 1)
+    }
+
+    // Each booked input takes its entry's kind, offset, margin floor,
+    // default fill and caps, a family member its family's, planned caps
+    // from plan; a constant fill takes the function's content for that
+    // port.
+    #[test]
+    fn inputs_take_their_entry_and_their_plan() {
+        let rate = Rate::new(50, 1).unwrap();
+        let booked = [booked("src", 0), booked("cues", 1), booked("mic-1", 2)];
+        let specs = inputs(&ported(), &booked, rate, planned, content).unwrap();
+        let src = &specs[0];
+        assert_eq!((src.name.as_str(), src.flow.as_str()), ("src", "src-flow"));
+        assert_eq!(
+            (src.format, src.events, src.offset),
+            (Format::Video, false, 2)
+        );
+        assert_eq!((src.fill, &src.constant[..]), (Fill::Constant, &b"src"[..]));
+        assert_eq!((src.frame, src.rate), (Some((1920, 1080)), rate));
+        assert_eq!(src.floor, Some(50_000_000));
+        let cues = &specs[1];
+        assert_eq!(
+            (cues.format, cues.events, cues.fill),
+            (Format::Data, true, Fill::None)
+        );
+        let mic = &specs[2];
+        assert_eq!((mic.name.as_str(), mic.format), ("mic-1", Format::Audio));
+        assert_eq!(
+            (mic.fill, mic.channels, mic.frame),
+            (Fill::Silence, 2, None)
+        );
+        assert!(mic.constant.is_empty());
+        assert_eq!((cues.floor, mic.floor), (None, None));
+    }
+
+    // A silence fill hands process zeros on each channel, so an audio
+    // input that fills with silence and gives no channel count refuses
+    // the start.
+    #[test]
+    fn a_silence_fill_without_channels_is_refused() {
+        let rate = Rate::new(50, 1).unwrap();
+        let no_channels = |_: &str| Some(json!({"formats": ["audio/float32"]}));
+        let refused =
+            inputs(&ported(), &[booked("mic-0", 2)], rate, no_channels, content).unwrap_err();
+        assert_eq!(refused.code, exit::REFUSED);
+        assert_eq!(
+            refused.message,
+            "input mic-0: a silence fill without a channel count in its caps"
+        );
+    }
+
+    // An output family's members are outputs of the family's entry, each
+    // on its own flow; every output takes its declared default fill.
+    #[test]
+    fn output_members_take_their_family_entry() {
+        let rate = Rate::new(50, 1).unwrap();
+        let booked = [booked("out", 0), booked("aux-0", 1), booked("aux-1", 1)];
+        let specs = outputs(&ported(), &json!({}), &booked, rate, content).unwrap();
+        let names: Vec<_> = specs
+            .iter()
+            .map(|o| (o.name.as_str(), o.def.id.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("out", "out-flow"),
+                ("aux-0", "aux-0-flow"),
+                ("aux-1", "aux-1-flow")
+            ]
+        );
+        assert_eq!(specs[0].fill, Fill::Repeat);
+        assert_eq!(specs[0].def.essence, Essence::Data { max_bytes: 64 });
+        assert_eq!(
+            (specs[2].fill, &specs[2].constant[..]),
+            (Fill::Constant, &b"out:aux-1"[..])
+        );
+        assert_eq!(specs[2].def.essence, Essence::Data { max_bytes: 32 });
+        assert_eq!(
+            (
+                specs[1].def.label.as_str(),
+                specs[1].def.group_hint.as_str()
+            ),
+            ("fn aux-0", "fn:aux-0")
+        );
+    }
+
+    // A singleton's margin is its largest input floor less the input's
+    // offset: floorMs as declared, auto two periods and at least 12 ms,
+    // each period one index at the input's rate, an audio input's its
+    // flow's. An audio input whose flow is absent at start adds nothing:
+    // at the domain's 50/1 it would add two 20 ms periods.
+    #[test]
+    fn the_margin_is_the_largest_input_floor_past_its_offset() {
+        let mut d = ported();
+        let at = |d: &Value, rate: Rate, booked: &[Booked]| {
+            let specs = inputs(d, booked, rate, planned, content).unwrap();
+            margin(&specs, khz48)
+        };
+        let fifty = Rate::new(50, 1).unwrap();
+        // 50 ms less 2 grains of 20 ms.
+        assert_eq!(at(&d, fifty, &[booked("src", 0)]), 10_000_000);
+        assert_eq!(at(&d, fifty, &[booked("cues", 1)]), 40_000_000);
+        assert_eq!(
+            at(&d, fifty, &[booked("src", 0), booked("cues", 1)]),
+            40_000_000
+        );
+        assert_eq!(at(&d, fifty, &[booked("mic-0", 2)]), 12_000_000);
+        // 12 ms less 480 samples of the 48 kHz flow, on a 50/1 domain.
+        d["components"][0]["inputs"][2]["offset"]["initial"] = json!(480);
+        assert_eq!(at(&d, fifty, &[booked("mic-0", 2)]), 2_000_000);
+        assert_eq!(at(&d, fifty, &[]), 0);
+        let mic = inputs(&ported(), &[booked("mic-0", 2)], fifty, planned, content).unwrap();
+        assert_eq!(margin(&mic, |_| None), 0);
     }
 
     // The pull host's clock thread can find another writer after the loop

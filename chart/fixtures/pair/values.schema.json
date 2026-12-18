@@ -275,6 +275,14 @@
         "domainName": {
           "type": "string"
         },
+        "memoryFsTypes": {
+          "items": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "volume": {
           "type": "object"
         }
@@ -282,6 +290,7 @@
       "required": [
         "csi",
         "domainName",
+        "memoryFsTypes",
         "volume"
       ],
       "type": "object"

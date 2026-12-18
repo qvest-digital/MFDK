@@ -153,6 +153,12 @@ spec:
           valueFrom: {resourceFieldRef: {resource: limits.cpu, divisor: 1m}}
         - name: MFDK_MEMORY_LIMIT
           valueFrom: {resourceFieldRef: {resource: limits.memory}}
+        {{- with .Values.mxl.memoryFsTypes }}
+        {{- $types := list }}
+        {{- range . }}{{ $types = append $types (int64 . | toString) }}{{ end }}
+        - name: MFDK_MEMORY_FS
+          value: {{ join "," $types | quote }}
+        {{- end }}
         {{- if .Values.mfdk.nmos }}
         - name: MFDK_NMOS_REGISTRY
           value: {{ .Values.nmos.registry | quote }}

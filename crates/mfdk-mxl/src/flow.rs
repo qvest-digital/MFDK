@@ -316,15 +316,12 @@ impl fmt::Display for Mismatch {
     }
 }
 
-/// Checks a flow's configuration against an input of `format` on a domain
-/// running at `domain`. A discrete input is read one grain per tick, so its
-/// grain rate, libmxl's field rate for interlaced video, is the domain's.
-/// A continuous input of another rate is read through `range_of`.
-pub fn check_input(
-    config: &mxlFlowConfigInfo,
-    format: Format,
-    domain: Rate,
-) -> Result<(), Mismatch> {
+/// Checks a flow's configuration against an input of `format` read at
+/// `rate`. A discrete input is read one grain per tick, so its grain rate,
+/// libmxl's field rate for interlaced video, is the domain's; a continuous
+/// input is read at its own sample rate through `range_of`, and its
+/// indices and fill are sized for that rate.
+pub fn check_input(config: &mxlFlowConfigInfo, format: Format, rate: Rate) -> Result<(), Mismatch> {
     if config.common.format != format.mxl() {
         return Err(Mismatch {
             field: "format",
@@ -332,16 +329,35 @@ pub fn check_input(
             found: config.common.format.to_string(),
         });
     }
-    let rate = config.common.grainRate;
-    let same = Rate::new(rate.numerator, rate.denominator).is_some_and(|r| r.same_as(domain));
-    if format.discrete() && !same {
+    let found = config.common.grainRate;
+    if !Rate::new(found.numerator, found.denominator).is_some_and(|r| r.same_as(rate)) {
         return Err(Mismatch {
             field: "grain_rate",
-            expected: format!("{}/{}", domain.numerator(), domain.denominator()),
-            found: format!("{}/{}", rate.numerator, rate.denominator),
+            expected: format!("{}/{}", rate.numerator(), rate.denominator()),
+            found: format!("{}/{}", found.numerator, found.denominator),
         });
     }
     Ok(())
+}
+
+/// The sample rate of the audio flow whose definition is `def`, IS-04's
+/// `sample_rate`, whose denominator defaults to 1.
+///
+/// ```
+/// use mfdk_mxl::flow::sample_rate;
+/// use mfdk_time::Rate;
+/// let def = r#"{"format": "urn:x-nmos:format:audio",
+///     "sample_rate": {"numerator": 48000}}"#;
+/// assert_eq!(sample_rate(def), Rate::new(48000, 1));
+/// assert_eq!(sample_rate(r#"{"grain_rate": {"numerator": 50}}"#), None);
+/// ```
+pub fn sample_rate(def: &str) -> Option<Rate> {
+    let def: Value = serde_json::from_str(def).ok()?;
+    let rate = &def["sample_rate"];
+    Rate::new(
+        rate["numerator"].as_i64()?,
+        rate.get("denominator").map_or(Some(1), Value::as_i64)?,
+    )
 }
 
 /// Why an output's geometry does not resolve.
@@ -789,10 +805,17 @@ mod tests {
         );
     }
 
+    // A continuous input is read at its own sample rate: a flow at another
+    // one, read there, would ask for indices the ring does not hold.
     #[test]
-    fn a_continuous_input_may_run_at_another_rate() {
+    fn a_continuous_input_runs_at_its_own_rate() {
         let audio = config(MXL_DATA_FORMAT_AUDIO, 48000, 1);
-        assert_eq!(check_input(&audio, Format::Audio, rate(50, 1)), Ok(()));
+        assert_eq!(check_input(&audio, Format::Audio, rate(48000, 1)), Ok(()));
+        for other in [rate(50, 1), rate(44100, 1)] {
+            let e = check_input(&audio, Format::Audio, other).unwrap_err();
+            assert_eq!(e.field, "grain_rate");
+            assert_eq!(e.found, "48000/1");
+        }
     }
 
     #[test]

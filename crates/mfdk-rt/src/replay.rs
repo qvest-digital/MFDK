@@ -384,6 +384,7 @@ mod tests {
             events: false,
             rate: Rate::new(50, 1).unwrap(),
             offset,
+            floor: None,
             fill: Fill::Empty,
             constant: vec![],
             channels: 0,

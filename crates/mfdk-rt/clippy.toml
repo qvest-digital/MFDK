@@ -38,6 +38,7 @@ disallowed-methods = [
   { path = "mfdk_mxl::domain::Domain::sample_writer", reason = "MFDK-LNT-002: creates a flow" },
   { path = "mfdk_mxl::domain::Domain::flow_def", reason = "MFDK-LNT-002: reads a file" },
   { path = "mfdk_mxl::domain::Domain::collect_stale", reason = "MFDK-LNT-002: walks the domain" },
+  { path = "mfdk_mxl::read::Reader::history", reason = "MFDK-LNT-002: reads a flow's whole history" },
   { path = "std::string::ToString::to_string", reason = "MFDK-LNT-002: formats" },
 ]
 disallowed-macros = [

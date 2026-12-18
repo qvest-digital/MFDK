@@ -23,3 +23,17 @@ tests:
       - contains:
           path: spec.template.spec.volumes
           content: {name: mxl, hostPath: {path: /run/mxl/d1, type: Directory}}
+  - it: passes the memory file system types of the MXL domain as decimal
+    set: {mxl: {memoryFsTypes: [305419896, 42]}}
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-single')].kind"}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_MEMORY_FS, value: "305419896,42"}
+  - it: passes no memory file system types unless listed
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-single')].kind"}
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_MEMORY_FS}
+          any: true
