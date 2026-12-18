@@ -169,6 +169,16 @@ pub enum Failed {
     /// The core is of another `COMPUTE_VERSION` or does not decode:
     /// refused for good, and the joiner rebuilds from its product state.
     Refused,
+    /// The replay computed tick `tick` without the denormal mode, or its
+    /// `process` changed the mode: the state would differ from the set's.
+    Fpenv { tick: u64 },
+    /// Tick `tick` reads input `input` apart from the set: the replica
+    /// cannot judge the input's committed flow, or reads a flow of
+    /// another digest. The replay did not run the tick.
+    Apart { tick: u64, input: usize },
+    /// The function's `process` panicked on the replay thread in tick
+    /// `tick`.
+    Fault { tick: u64 },
     /// The copy refused an entry the live state refuses too: the replica
     /// exits with the error's code.
     Exit(Error),
@@ -185,6 +195,7 @@ impl Failed {
     /// assert!(!Failed::from(CoreRefused::TooLarge { bytes: 1 << 30 }).retries());
     /// let dropped = io::Error::from(io::ErrorKind::ConnectionAborted);
     /// assert!(Failed::from(dropped).retries());
+    /// assert!(Failed::Fpenv { tick: 3 }.retries());
     /// ```
     pub fn retries(&self) -> bool {
         !matches!(
@@ -268,9 +279,13 @@ impl Attempts {
     /// in `failed` at `now`, TAI ns, and says when the next one seeds. A
     /// snapshot that came due counts toward no backoff, so a steady
     /// snapshot period shorter than the backoff cannot starve the join:
-    /// the next attempt seeds as soon as the store saved it. Every other
-    /// failure that retries waits [`retry_after`] the failures that backed
-    /// off so far.
+    /// the next attempt seeds as soon as the store saved it. A joiner that
+    /// reported `replay_too_slow` ([`Attempts::too_slow`]) while the
+    /// attempt ran, or reports it from its end on, as a run of them that
+    /// outlasted the history does, backs off like every other failure that
+    /// retries, whatever ended the attempt, so it costs its donor at most
+    /// one core per [`retry_after`]'s cap. Each failure that backs off waits
+    /// [`retry_after`] the failures that backed off so far.
     ///
     /// ```
     /// use std::time::Duration;
@@ -287,13 +302,17 @@ impl Attempts {
         if !failed.retries() {
             return Retry::Never;
         }
+        let reported = self.too_slow;
         if let Failed::SnapshotDue = failed {
             let since = *self.cut_since.get_or_insert(requested);
             self.too_slow = now.saturating_sub(since) > self.history;
-            return Retry::Saved;
+            if !(reported || self.too_slow) {
+                return Retry::Saved;
+            }
+        } else {
+            self.cut_since = None;
+            self.too_slow = matches!(failed, Failed::TooSlow);
         }
-        self.cut_since = None;
-        self.too_slow = matches!(failed, Failed::TooSlow);
         self.backoffs += 1;
         Retry::After(retry_after(self.backoffs))
     }
@@ -792,20 +811,33 @@ mod tests {
     // other failure; a replay judged too slow reports at once.
     #[test]
     fn a_run_of_snapshot_ends_is_too_slow_once_it_outlasts_the_history() {
+        let wait = |s| Retry::After(Duration::from_secs(s));
         let mut attempts = Attempts::new(2 * S);
-        for k in 0..3 {
+        for k in 0..2 {
             let retry = attempts.failed(&Failed::SnapshotDue, k * S, (k + 1) * S);
             assert_eq!(retry, Retry::Saved);
-            assert_eq!(attempts.too_slow(), k == 2, "after {k} s");
+            assert!(!attempts.too_slow(), "after {k} s");
         }
-        let retry = attempts.failed(&Failed::NoCore, 3 * S, 4 * S);
-        assert_eq!(retry, Retry::After(Duration::from_secs(1)));
-        assert!(!attempts.too_slow());
-        attempts.failed(&Failed::SnapshotDue, 5 * S, 6 * S);
-        assert!(!attempts.too_slow(), "a new run from 5 s");
-        let retry = attempts.failed(&Failed::TooSlow, 6 * S, 7 * S);
-        assert_eq!(retry, Retry::After(Duration::from_secs(2)));
+        // Too slow from here: it backs off on the snapshot that ends the
+        // run and on the next, so a donor copies at most one core a wait.
+        assert_eq!(attempts.failed(&Failed::SnapshotDue, 2 * S, 3 * S), wait(1));
         assert!(attempts.too_slow());
+        assert_eq!(attempts.failed(&Failed::SnapshotDue, 4 * S, 5 * S), wait(2));
+        assert_eq!(attempts.failed(&Failed::NoCore, 7 * S, 8 * S), wait(4));
+        assert!(!attempts.too_slow());
+        assert_eq!(
+            attempts.failed(&Failed::SnapshotDue, 12 * S, 13 * S),
+            Retry::Saved
+        );
+        assert!(!attempts.too_slow(), "a new run from 12 s");
+        assert_eq!(attempts.failed(&Failed::TooSlow, 13 * S, 14 * S), wait(8));
+        assert!(attempts.too_slow());
+        // Reported while it ran: the snapshot that ended it backs off too.
+        assert_eq!(
+            attempts.failed(&Failed::SnapshotDue, 22 * S, 23 * S),
+            wait(16)
+        );
+        assert!(!attempts.too_slow());
     }
 
     #[test]
