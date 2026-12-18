@@ -2,6 +2,8 @@
 //! on loopback, and certificates from one instance CA.
 
 mod common;
+#[path = "common/port.rs"]
+mod port;
 #[path = "common/tls.rs"]
 mod tls;
 
@@ -131,8 +133,10 @@ impl<S: State + Clone> Voter<S> {
     }
 }
 
+/// A listener on a reserved address, which a voter restarted on it binds
+/// again once the listener closed.
 async fn listener() -> TcpListener {
-    TcpListener::bind("127.0.0.1:0").await.unwrap()
+    TcpListener::bind(port::reserve()).await.unwrap()
 }
 
 /// Voters 1, 2 and 3: 1 starts the set alone and promotes the others from
@@ -826,7 +830,7 @@ impl Contacts {
     async fn start<S>(ca: &Ca, voters: &[Voter<S>], links: bool) -> Contacts {
         let listeners: Vec<_> = voters
             .iter()
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .map(|_| std::net::TcpListener::bind(port::reserve()).unwrap())
             .collect();
         let addrs: Vec<_> = listeners
             .iter()
@@ -1941,7 +1945,7 @@ mod two_plus_w {
     }
 
     fn bind() -> (std::net::TcpListener, String) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l = std::net::TcpListener::bind(port::reserve()).unwrap();
         let addr = l.local_addr().unwrap().to_string();
         (l, addr)
     }

@@ -3,6 +3,9 @@
 //! the process writes its flow until a SIGTERM, then removes it and exits
 //! 0, or exits 75 on a domain it cannot open.
 
+#[path = "../../../crates/mfdk-replica/tests/common/port.rs"]
+mod port;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read};
@@ -22,6 +25,7 @@ use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlGrainInfo};
 use openraft::{EntryPayload, RaftLogReader};
+use port::reserve;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -338,10 +342,6 @@ impl Set {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("mxl")).unwrap();
         pki(&dir);
-        let free = || {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().to_string()
-        };
         let slots = (0..engines).map(|k| k.to_string());
         let slots: Vec<String> = slots.chain(witness.then(|| witness::SLOT.into())).collect();
         let voters: Vec<(u64, String, String)> = slots
@@ -350,7 +350,7 @@ impl Set {
             .map(|(slot, incarnation)| {
                 let store = Store::open(&dir.join(slot), store_bound(1 << 20)).unwrap();
                 let incarnation = store.incarnation(|| incarnation).unwrap();
-                (node_id(CLUSTER, slot, incarnation), free(), free())
+                (node_id(CLUSTER, slot, incarnation), reserve(), reserve())
             })
             .collect();
         let peers = |k: usize| {

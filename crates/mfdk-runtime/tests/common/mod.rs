@@ -3,6 +3,9 @@
 
 #![allow(dead_code)]
 
+#[path = "../../../mfdk-replica/tests/common/port.rs"]
+mod port;
+
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -19,6 +22,7 @@ use mfdk_rt::schedule::Times;
 use mfdk_runtime::replica::{ContactFence, Decider, Replica, Setup};
 use mfdk_runtime::start;
 use mfdk_time::Harness;
+use port::reserve;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -43,12 +47,6 @@ pub const TIMING: Timing = Timing {
 
 pub fn descriptor(class: &str) -> Value {
     json!({"components": [{"state": {"class": class, "maxBytes": MAX_STATE}}]})
-}
-
-/// An address on loopback that nothing listens on.
-pub fn free() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
 }
 
 /// The voters of a set and what each needs to start.
@@ -81,7 +79,7 @@ impl Set {
                 };
                 let store = Store::open(&dir.path().join(&slot), store_bound(MAX_STATE)).unwrap();
                 let incarnation = store.incarnation(|| u64::from(k) + 1).unwrap();
-                (node_id(CLUSTER, &slot, incarnation), free(), free())
+                (node_id(CLUSTER, &slot, incarnation), reserve(), reserve())
             })
             .collect();
         Set {
