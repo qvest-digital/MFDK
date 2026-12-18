@@ -1888,9 +1888,10 @@ pub(crate) mod tests {
     }
 
     // A replica that faulted at 2 S and one that never did, behind when
-    // the Void of command 2 committed, reach A_v on the same state. Past
-    // the hold, at the same log index, their snapshots are equal: the
-    // hold is the faulted replica's own and is not in a snapshot.
+    // the Void of command 2 committed, reach A_v on the same state. In the
+    // hold and past it, at the same log index and boundary, their
+    // snapshots are equal: the hold is the faulted replica's own and is
+    // not in a snapshot.
     #[test]
     fn snapshots_of_a_faulted_and_an_unfaulted_replica_are_equal() {
         let a_v = 5 * S;
@@ -1905,12 +1906,14 @@ pub(crate) mod tests {
         behind.apply(at(2), Some(&entry)).unwrap();
         reduce_to(&mut behind, S);
         fault_verdict(&mut behind, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+        assert!(faulted.halts(3 * S) && !behind.halts(3 * S));
+        assert_eq!(faulted.encode(), behind.encode(), "in the hold");
         for c in [&mut faulted, &mut behind] {
             reduce_to(c, 6 * S);
             c.processed(6 * S);
         }
         assert_eq!(faulted.product(), (6 * S, &[1, 3][..]));
-        assert_eq!(faulted.encode(), behind.encode());
+        assert_eq!(faulted.encode(), behind.encode(), "past the hold");
     }
 
     // The hold of a resumed fault ends at A_v: the take there reaches
