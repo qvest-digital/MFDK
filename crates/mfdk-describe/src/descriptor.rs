@@ -55,6 +55,13 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
         other => other,
     };
     let mut state_entry = d.state_entry()?;
+    if d.state_class == StateClass::Unbounded && !F::mfdk_snapshot() {
+        return Err(DescribeError::new(
+            "/components/0/state/class",
+            "an unbounded component's type derives mfdk::Snapshot: a donor copies its \
+             signal state to a joiner by it",
+        ));
+    }
     state_entry["type"] = state_struct
         .vocabulary_refs(Docs::Include, &mut types)
         .map_err(vocab(state_fields))?;

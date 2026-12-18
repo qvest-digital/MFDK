@@ -110,7 +110,8 @@ pub fn check<F: Component>(
     read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
 ) -> Result<Booking<F>, Exit> {
     let need = |name: &str| var(name).ok_or_else(|| Exit::refused(format!("{name} is not set")));
-    let (descriptor, bytes) = descriptor_bytes::<F>()?;
+    // A descriptor this binary cannot build matches no chart's digest.
+    let (descriptor, bytes) = descriptor_bytes::<F>().map_err(|e| Exit::refused(e.message))?;
     let digest = sha256(&bytes);
     let chart = need("MFDK_DESCRIPTOR_DIGEST")?;
     if chart != digest {

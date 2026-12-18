@@ -864,6 +864,15 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         impl #k::declare::Function for #ident {
             const NAME: &'static str = #name;
             const COMPUTE_VERSION: u32 = #version;
+
+            #[allow(clippy::needless_borrow)]
+            fn mfdk_snapshot() -> bool {
+                #[allow(unused_imports)]
+                use #k::signal::probe::{Found as _, Missing as _};
+                (&#k::signal::probe::Probe::<#ident>::new())
+                    .mfdk_probe()
+                    .is_some()
+            }
         }
 
         /// The function's entry points: not generic and never inlined, so
@@ -916,7 +925,7 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
                 #[allow(unused_imports)]
                 use #k::signal::probe::{Found as _, Missing as _};
                 (&#k::signal::probe::Probe::<#ident>::new())
-                    .signal()
+                    .mfdk_probe()
                     .map(|get| get(self))
             }
         }
