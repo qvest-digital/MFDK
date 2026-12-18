@@ -670,18 +670,6 @@ where
         Some(r) if r.witness => "2w",
         Some(_) => "lockstep",
     };
-    let obs = obs::start(
-        &obs::Booking {
-            descriptor: &booking.descriptor,
-            profile,
-            slot: booking.replica.as_ref().map_or(0, |r| r.slot),
-            key: key.iter().map(|b| format!("{b:02x}")).collect(),
-            inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
-            outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
-        },
-        env::var("MFDK_OPS_LISTEN").ok().as_deref(),
-    )
-    .map_err(Exit::refused)?;
     let component = &booking.descriptor["components"][0];
     let ClockDomain {
         name,
@@ -723,7 +711,6 @@ where
         domain: &booking.domain,
         memory_fs: &memory_fs,
     });
-    obs.setup(&report);
     // Before the build, which creates the member flows.
     if let Some(refused) = strict(threads.strict, &report) {
         return Err(refused);
@@ -732,6 +719,21 @@ where
     // SAFETY: the path holds the domain runtime's libmxl, whose
     // initialisers need nothing from the caller.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.map_err(|e| Exit::error(e.to_string()))?;
+    // Once libmxl is loaded, so that the build info names the one the
+    // process mapped.
+    let obs = obs::start(
+        &obs::Booking {
+            descriptor: &booking.descriptor,
+            profile,
+            slot: booking.replica.as_ref().map_or(0, |r| r.slot),
+            key: key.iter().map(|b| format!("{b:02x}")).collect(),
+            inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
+            outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
+        },
+        env::var("MFDK_OPS_LISTEN").ok().as_deref(),
+    )
+    .map_err(Exit::refused)?;
+    obs.setup(&report);
     let domain = Domain::open(&libmxl, &booking.domain)
         .map_err(|e| Exit::new(UNREACHABLE, format!("MXL domain: {e}")))?;
     domain
