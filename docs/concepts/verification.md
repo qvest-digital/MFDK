@@ -114,7 +114,9 @@ finds another writer of an output's member flow, no more units of that
 output are recorded. A member flow that does not read back is logged
 and not hashed; the process runs on. The supervisor queues committed
 ticks for the verifier, at most the ticks of as many units as a report
-carries, and counts and logs each tick it could not queue:
+carries, and never waits on it. It counts each tick it could not queue
+and logs the count at most once a second, `<n>` the ticks since the
+line before:
 `mfdk: <n> committed ticks not hashed: the verifier fell behind`.
 
 ### Verdicts

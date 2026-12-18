@@ -36,7 +36,7 @@ pub mod verifier;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::TrySendError;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
@@ -271,6 +271,41 @@ impl Settled {
             )),
             _ => None,
         }
+    }
+}
+
+/// The committed ticks the supervisor could not hand the verifier.
+#[derive(Default)]
+struct Unhashed {
+    /// The ticks not queued since the last line.
+    count: u64,
+    /// When the last line was due.
+    told: Option<Instant>,
+}
+
+impl Unhashed {
+    /// Queues committed tick `tick` for the verifier without blocking,
+    /// and counts it when the queue is full.
+    fn queue(&mut self, committed: &SyncSender<u64>, tick: u64) {
+        if let Err(TrySendError::Full(_)) = committed.try_send(tick) {
+            self.count += 1;
+        }
+    }
+
+    /// The line due on stderr at `now`, at most one a second, with the
+    /// ticks not queued since the last.
+    fn line(&mut self, now: Instant) -> Option<String> {
+        let quiet = self
+            .told
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
+        if self.count == 0 || quiet {
+            return None;
+        }
+        self.told = Some(now);
+        let n = mem::take(&mut self.count);
+        Some(format!(
+            "{n} committed ticks not hashed: the verifier fell behind"
+        ))
     }
 }
 
@@ -875,7 +910,7 @@ where
         // release of its writers may take from then.
         let mut term: Option<(Instant, Duration)> = None;
         let mut was_withdrawn = false;
-        let (mut unhashed, mut told_unhashed) = (0u64, 0);
+        let mut unhashed = Unhashed::default();
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
         let mut draining: Option<(Drain, Instant)> = None;
@@ -944,9 +979,8 @@ where
                         ..
                     },
                 ) = (&committed, report)
-                    && let Err(TrySendError::Full(_)) = c.try_send(tick)
                 {
-                    unhashed += 1;
+                    unhashed.queue(c, tick);
                 }
                 if let Report::Foreign { output, .. } = report {
                     verified[output].foreign.store(true, Ordering::Release);
@@ -964,9 +998,8 @@ where
                     eprintln!("mfdk: {line}");
                 }
             }
-            if unhashed > told_unhashed {
-                eprintln!("mfdk: {unhashed} committed ticks not hashed: the verifier fell behind");
-                told_unhashed = unhashed;
+            if let Some(line) = unhashed.line(Instant::now()) {
+                eprintln!("mfdk: {line}");
             }
             if let Some(n) = late.as_ref().map(|l| l.load(Ordering::Relaxed))
                 && n > told_late
@@ -1357,6 +1390,37 @@ mod tests {
             cap: 30_000_000,
         };
         assert_eq!(lead_min(&t), 25_000_000);
+    }
+
+    // The supervisor never waits on the verifier: a committed tick that
+    // finds the queue full is dropped and counted, and the count is
+    // logged at most once a second, so an overloaded verifier cannot
+    // flood stderr every 10 ms loop.
+    #[test]
+    fn a_tick_the_verifier_has_no_room_for_is_counted_and_told_once_a_second() {
+        let (committed, ticks) = std::sync::mpsc::sync_channel(2);
+        let mut unhashed = Unhashed::default();
+        for tick in 0..5 {
+            unhashed.queue(&committed, tick);
+        }
+        assert_eq!(ticks.try_iter().collect::<Vec<_>>(), [0, 1]);
+        let at = Instant::now();
+        let line = |n: u64| {
+            Some(format!(
+                "{n} committed ticks not hashed: the verifier fell behind"
+            ))
+        };
+        assert_eq!(unhashed.line(at), line(3));
+        for tick in 5..8 {
+            unhashed.queue(&committed, tick);
+        }
+        assert_eq!(ticks.try_iter().collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(unhashed.line(at + Duration::from_millis(990)), None);
+        unhashed.queue(&committed, 8);
+        unhashed.queue(&committed, 9);
+        unhashed.queue(&committed, 10);
+        assert_eq!(unhashed.line(at + Duration::from_secs(1)), line(2));
+        assert_eq!(unhashed.line(at + Duration::from_secs(3)), None);
     }
 
     // A tick counts once every output wrote it: a failed write leaves the
