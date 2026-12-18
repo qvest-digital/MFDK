@@ -330,10 +330,10 @@ fn an_unbounded_component_offering_redundancy_runs_at_depth_1() {
     descriptor::descriptor::<StatelessReplicated>().unwrap();
 }
 
-/// An `unbounded` 48 kHz component of `profile` in blocks of 16 samples,
-/// a tick of 333 us computing 100 us, with `signal` bytes of signal state.
-/// The donor's copy has `tau - C`, 233_333 ns, of slack: 466_666 bytes
-/// at 2 GB/s.
+/// An `unbounded` 48 kHz component of `profile` with an audio output in
+/// blocks of 16 samples, a tick of 333 us computing 100 us, with `signal`
+/// bytes of signal state. The donor's copy has `tau - C`, 233_333 ns, of
+/// slack: 466_666 bytes at 2 GB/s.
 fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(signal)
@@ -343,6 +343,51 @@ fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
         .block(16)
         .execution(Exec::HardRt)
         .compute_us(100);
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .identity(Identity::L3)
+        .geometry(Geometry::audio(Expr::lit(2)));
+}
+
+/// An `unbounded` lockstep 48 kHz component without outputs in blocks of
+/// 768 samples, a tick of 16 ms computing 4 ms, with `signal` bytes of
+/// signal state. The lane gates a domain without outputs as video, so
+/// the donor's copy has `tau - C - w`, 4 ms, of slack: 8_000_000 bytes.
+fn no_outputs(d: &mut Describe, signal: u64) {
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(signal)
+        .profile(LOCKSTEP);
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(768)
+        .execution(Exec::HardRt)
+        .compute_us(4_000);
+}
+
+component!(NoOutputsCopyWithin, St, |d: &mut Describe| no_outputs(
+    d, 8_000_000
+));
+component!(NoOutputsCopyOver, St, |d: &mut Describe| no_outputs(
+    d, 8_000_001
+));
+
+// A hard-rt 48 kHz domain without outputs at depth 1 in blocks of 48
+// samples, a tick of 1 ms computing 100 us: a meter that only reads.
+component!(Meter, St, |d: &mut Describe| {
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(48)
+        .execution(Exec::HardRt)
+        .compute_us(100);
+});
+
+// A domain without outputs holds no grain in place, so it runs at depth 1
+// on a tick shorter than a discrete domain's 16 ms. Only a donor's copy
+// of its signal state takes the discrete slack.
+#[test]
+fn a_domain_without_outputs_runs_at_depth_1_on_a_short_tick() {
+    descriptor::descriptor::<Meter>().unwrap();
 }
 
 component!(CopyWithin, St, |d: &mut Describe| short_tick(
@@ -424,6 +469,12 @@ fn the_largest_signal_state_fits_the_donors_copy() {
     let e = descriptor::descriptor::<LongCopyOver>().unwrap_err();
     assert_eq!(e.at, at);
     assert!(e.reason.contains("block 864"), "{e}");
+    // The lane gates a domain without outputs as video: a donor's copy
+    // there has the video slack, not the audio slack of 6 ms.
+    descriptor::descriptor::<NoOutputsCopyWithin>().unwrap();
+    let e = descriptor::descriptor::<NoOutputsCopyOver>().unwrap_err();
+    assert_eq!(e.at, at);
+    assert!(e.reason.contains("slack of 4000000 ns"), "{e}");
     for e in [
         descriptor::descriptor::<UnboundedUndeclared>(),
         descriptor::descriptor::<StatelessDeclared>(),
