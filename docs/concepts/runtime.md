@@ -29,6 +29,7 @@ main thread                         other threads
   SIGTERM: not ready, stop the lane   the thread ends, the opener stops
                                       release the writers: the member
                                       flows go
+  a replica's SIGTERM: its departure, then stop the lane
   exit 0, or the lane's exit code
 ```
 
@@ -265,11 +266,11 @@ passed its last instant, past which the lane writes its fill, and under
 `rt.require: fifo` only while every thread that asked for SCHED_FIFO
 runs it. A tick counts as written once it was computed or filled and
 every output's write of it succeeded; a replica's withheld tick does
-not. The process writes `mfdk: ready` and
-`mfdk: not ready` to stderr as it changes, and is not ready from a
-SIGTERM on. It also writes a line for the first failed write of a run of
-them and for ticks a singleton beyond its catch-up budget did not
-compute.
+not. The process writes `mfdk: ready` and `mfdk: not ready` to stderr
+as it changes. A singleton is not ready from a SIGTERM on, a replica
+from its departure's first `Wait`, `Write` or `Leave`. It also writes a
+line for the first failed write of a run of them and for ticks a
+singleton beyond its catch-up budget did not compute.
 
 ## SIGTERM
 
@@ -283,6 +284,14 @@ writers are not released `T_drain`, 20 s, after the signal, the process
 ends at once with `_exit(0)`, running no exit handlers, and a
 termination message naming the step; its flows stay until a later start
 collects them.
+
+A replica departs first ([Departures](departures.md#in-the-runtime)):
+it writes `mfdk: departing: <class>` and `mfdk: departure: <step>` as
+the step changes, `departure_gate_timeout` once the gate's wait ran out,
+and stops the lane at `Leave`. Its release then has 10 s instead of
+`T_drain`, ending 1 s before the grace counted from the signal at the
+latest, and a `Leave` a deadline cut short exits 0 with a termination
+message naming the step.
 
 ## Exit codes
 

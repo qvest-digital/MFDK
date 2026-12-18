@@ -9,6 +9,7 @@
 //! one at its floor, the apply point A, for a gated class only through
 //! the departure gate ([`Contact::grant`]). The voter writes until A,
 //! withholds from A for the set's skew budget, and leaves ([`Drain`]).
+//! [`begin`] starts a departure at SIGTERM and [`drive`] takes its steps.
 //!
 //! ```text
 //! SIGTERM -> classify (500 ms) --stop, all departing----------> leave
@@ -24,6 +25,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
+use crate::exchange::{Exchange, tai_now};
 use crate::report::Role;
 
 const S: u64 = 1_000_000_000;
@@ -40,7 +42,28 @@ pub const T_GATE: u64 = 120 * S;
 pub const T_DRAIN: u64 = 20 * S;
 
 /// What the grace period keeps past [`T_DRAIN`], in ns.
-const MARGIN: u64 = 10 * S;
+pub const MARGIN: u64 = 10 * S;
+
+/// The `terminationGracePeriodSeconds` of every pod of a 2 + W set, in ns:
+/// the HelmRelease timeout of 600 s, 25 s for the revert of the templates,
+/// 30 s for the remedy's delete, 5 s for the reverted witness's join,
+/// [`T_DRAIN`] and [`MARGIN`].
+pub const GRACE_2W: u64 = 690 * S;
+
+/// The `terminationGracePeriodSeconds` of a voter, in ns: [`GRACE_2W`] at
+/// 2 + W, else [`T_GATE`], [`T_DRAIN`] and [`MARGIN`].
+///
+/// ```
+/// use mfdk_replica::depart::grace;
+/// assert_eq!(grace(false), 150_000_000_000);
+/// assert_eq!(grace(true), 690_000_000_000);
+/// ```
+pub fn grace(two_plus_w: bool) -> u64 {
+    match two_plus_w {
+        true => GRACE_2W,
+        false => T_GATE + T_DRAIN + MARGIN,
+    }
+}
 
 /// Why a voter leaves.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +220,8 @@ pub enum Step {
     Leave(Option<Unfinished>),
 }
 
+/// The step of a departure its deadline cut short: [`T_DRAIN`] after the
+/// gate, or after SIGTERM without one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unfinished {
     HandOver,
@@ -204,6 +229,32 @@ pub enum Unfinished {
     Departure,
     /// It left before A and the skew budget past it.
     Write,
+}
+
+impl Unfinished {
+    /// The termination message of a voter that left with this step
+    /// unfinished.
+    ///
+    /// ```
+    /// use mfdk_replica::depart::Unfinished;
+    /// assert_eq!(
+    ///     Unfinished::HandOver.message(),
+    ///     "departure: the hand-over unfinished by its deadline"
+    /// );
+    /// ```
+    pub fn message(self) -> String {
+        format!("departure: {self} unfinished by its deadline")
+    }
+}
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unfinished::HandOver => "the hand-over",
+            Unfinished::Departure => "the commit of its Departure",
+            Unfinished::Write => "the writes until A and the skew budget past it",
+        })
+    }
 }
 
 /// The departure of one voter from SIGTERM on.
@@ -434,6 +485,54 @@ impl Silence {
         let alone = self.leads && !self.successor;
         (self.departing && (self.silent || alone)).then_some(!self.silent)
     }
+}
+
+/// Starts the departure of the voter of `exchange` at SIGTERM, now: it
+/// reports departing at once, unclassified, while `api` reads the API,
+/// then classifies from its answer within [`CLASSIFY_BUDGET`], or without
+/// one from contact once the budget ran out, so that every voter that got
+/// its SIGTERM at the same time reports departing by then. It reports the
+/// class.
+pub async fn begin(
+    exchange: &Exchange,
+    api: impl std::future::Future<Output = Option<Api>>,
+    set: Set,
+) -> Drain {
+    let sigterm = tai_now();
+    exchange.with(|c, _| c.depart(None, false));
+    let budget = tokio::time::Instant::now() + std::time::Duration::from_nanos(CLASSIFY_BUDGET);
+    let api = tokio::time::timeout_at(budget, api).await.ok().flatten();
+    if api.is_none() {
+        tokio::time::sleep_until(budget).await;
+    }
+    exchange.with(|c, now| {
+        let class = classify(api.as_ref(), c.all_departing());
+        let drain = Drain::new(class, class.hands_over(c.peer_produces(now)), set, sigterm);
+        c.depart(Some(class), drain.gated());
+        drain
+    })
+}
+
+/// The step of `drain` now, for the voter of `raft` and `exchange`, taken:
+/// a hand-over turns the voter's silence on, and its reports say whether
+/// it still waits at the gate.
+pub fn drive(drain: &mut Drain, raft: &crate::Raft, exchange: &Exchange) -> Step {
+    let leads = raft.metrics().borrow().state == openraft::ServerState::Leader;
+    let step = exchange.with(|c, now| {
+        let seen = Seen {
+            leads,
+            departure: c.departure(),
+            other_set: c.other_set(now),
+            successor: c.has_successor(now),
+        };
+        let step = drain.step(seen, now);
+        c.depart(Some(drain.class()), drain.gated());
+        step
+    });
+    if step == Step::HandOver {
+        exchange.hand_over();
+    }
+    step
 }
 
 #[cfg(test)]

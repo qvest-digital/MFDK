@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# sigtimedwait for SIGTERM, SIGINT and SIGHUP.
+libc = "0.2"
 mfdk-replica = { path = "../mfdk-replica" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # ring builds with a C compiler alone, musl's included.

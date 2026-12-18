@@ -7,12 +7,12 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{KEY, Set, TIMING, decide, fences, formed};
+use common::{KEY, Lane, MS, Set, TIMING, decide, decide_hashed, fences, formed};
 use mfdk_replica::NodeId;
+use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::observe::COMMIT_NS;
-use mfdk_replica::report::UnitRecord;
 use mfdk_rt::lane::Fence;
 use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
@@ -281,9 +281,9 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
 }
 
 // The leader's order of baselines ranks a ready engine before one that
-// is not: the engine of the highest id, alone ready, is named first, and
-// one that turns ready moves ahead of one that is not. By id the order
-// would be low, mid, high both times.
+// is not: with every engine committing, the engine of the highest id,
+// alone ready, is named first, and one that turns ready moves ahead of
+// one that is not. By id the order would be low, mid, high both times.
 #[test]
 fn the_leader_names_a_ready_engine_first() {
     let set = Set::new(3, false);
@@ -303,13 +303,20 @@ fn the_leader_names_a_ready_engine_first() {
     let mut fences = fences(&replicas);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut tick = 0;
-    // Each engine commits, so each is a candidate the naming may put first.
-    loop {
+    // The first naming puts first the highest-ranked engine that commits,
+    // and a withdrawn engine does not. The engines withdraw on the ticks
+    // they withhold at the start and resume on an equal unit, so the
+    // leaders start once every engine sees all three committing.
+    let all_commit = || {
+        replicas.iter().all(|r| {
+            let candidates = r.exchange.with(|c, now| c.candidates(now));
+            candidates.iter().filter(|c| c.committing).count() == 3
+        })
+    };
+    while !all_commit() {
+        assert!(Instant::now() < deadline, "not every engine commits");
         tick += 1;
-        if decide(&mut fences, tick, [0, 0, 0]).0 == [true; 3] {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no tick committed");
+        decide(&mut fences, tick, [0, 0, 0]);
     }
     ready(high, true);
     std::thread::scope(|s| {
@@ -371,17 +378,7 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
     let mut tick = 0;
     let mut next = |fences: &mut _, hashes: [u64; 3]| {
         tick += 1;
-        for (r, hash) in replicas.iter().zip(hashes) {
-            let record = UnitRecord {
-                output: 0,
-                unit: tick,
-                hash,
-                fingerprint: 1,
-                whole: true,
-            };
-            r.exchange.with(|c, _| c.record_unit(record));
-        }
-        (tick, decide(fences, tick, [0, 0, 0]).0)
+        (tick, decide_hashed(fences, tick, [0, 0, 0], hashes).0)
     };
     while next(&mut fences, [0, 0, 0]).1 != [true; 3] {
         alive("a tick every engine committed");
@@ -466,7 +463,7 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
         assert!(Instant::now() < deadline, "no tick committed");
         tick += 1;
     }
-    let (fence, mut decider) = fences.remove(0);
+    let (fence, mut decider, _) = fences.remove(0);
     drop(fences);
     for r in replicas.drain(1..) {
         r.stop();
@@ -479,4 +476,273 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
     assert!(!verified(), "verified after the step");
     drop((fence, decider));
     replicas.pop().unwrap().stop();
+}
+
+/// Runs `f` with each replica's leader thread taking its turns.
+fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
+    let lead_min = COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Ends the leader threads also when a check fails, so the scope
+        // can join them.
+        let _stop = Stop(&stop);
+        for r in replicas {
+            let (splices, stop) = (&splices, &stop);
+            s.spawn(move || r.lead(&mfdk_time::Harness, splices, (rate, lead_min), stop));
+        }
+        f()
+    })
+}
+
+/// The replica that leads the set, by its index in `replicas`.
+fn leader(replicas: &[Replica]) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let led = replicas.iter().position(|r| {
+            let m = r.raft.metrics().borrow().clone();
+            m.current_leader == Some(r.id)
+        });
+        if let Some(k) = led {
+            return k;
+        }
+        assert!(Instant::now() < deadline, "no replica leads");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Decides ticks past `tick` on every fence until every engine committed
+/// one.
+fn committing(fences: &mut [Lane], tick: &mut u64) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        *tick += 1;
+        if !decide(fences, *tick, [0; 3]).0.contains(&false) {
+            return;
+        }
+    }
+    panic!("no tick committed");
+}
+
+/// Drives the departure of replica `k` of `replicas`, which have each a
+/// fence in `fences`, from SIGTERM until it leaves, deciding a tick on
+/// every fence between steps, and returns its steps, each once in the
+/// order first taken.
+fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -> Vec<Step> {
+    let r = &replicas[k];
+    // A skew budget of 1 s, where the test's timing would give 100 times
+    // the design's. Each step below is one decided tick apart, about
+    // 40 ms, so a departure that left at A without the budget is seen
+    // well within it.
+    let set = mfdk_replica::depart::Set {
+        skew: 1000 * MS,
+        ..r.departure
+    };
+    let mut drain = r.depart(|_| None, set);
+    let mut steps: Vec<Step> = Vec::new();
+    // The Drain bounds the departure: it leaves by T_gate and T_drain.
+    // The deadline only ends a departure that never leaves.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let a = loop {
+        assert!(Instant::now() < deadline, "never left: {steps:?}");
+        let step = r.drain(&mut drain);
+        if steps.last() != Some(&step) {
+            steps.push(step);
+        }
+        if let Step::Leave(_) = step {
+            let a = match steps.iter().find(|s| matches!(s, Step::Write { .. })) {
+                Some(Step::Write { until }) => *until,
+                _ => panic!("no Departure committed: {steps:?}"),
+            };
+            // It writes until A and withholds for the skew budget past
+            // it before it leaves.
+            assert!(tai_now() >= a + set.skew, "left within the skew budget");
+            break a;
+        }
+        *tick += 1;
+        decide(fences, *tick, [0; 3]);
+    };
+    // A tick that starts past A is withheld by the departed replica's
+    // fence, while the others commit on.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        *tick += 1;
+        let past = tai_now() > a;
+        let (decided, _) = decide(fences, *tick, [0; 3]);
+        if past {
+            assert!(!decided[k], "tick {tick} committed past A");
+        }
+        if past && (0..decided.len()).all(|i| i == k || decided[i]) {
+            return steps;
+        }
+    }
+    panic!("the others committed no tick past A");
+}
+
+// An engine that follows departs through the gate: without an API it
+// classifies as unknown, gated, asks for its Departure, which the
+// leader stamps at once with every voter in contact, writes until its A
+// and leaves; from A its fence withholds while the set commits on.
+#[test]
+fn a_follower_departs_through_the_gate_and_the_set_commits_on() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    committing(&mut fences, &mut tick);
+    leading(&replicas, || {
+        let k = (leader(&replicas) + 1) % 3;
+        let steps = depart(&replicas, k, &mut fences, &mut tick);
+        // The leader may stamp the Departure before the first step.
+        let write = steps.iter().position(|s| matches!(s, Step::Write { .. }));
+        let write = write.unwrap();
+        assert!(
+            steps[..write]
+                .iter()
+                .all(|s| *s == Step::Wait { gated: true }),
+            "{steps:?}"
+        );
+        assert_eq!(steps[write + 1..], [Step::Leave(None)]);
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The leader departs by handing the leadership over first: it goes
+// silent once a successor caught up, another engine wins the election
+// and stamps the old leader's Departure, which then writes until A and
+// leaves.
+#[test]
+fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    committing(&mut fences, &mut tick);
+    leading(&replicas, || {
+        let k = leader(&replicas);
+        // An unknown departure hands over only while another engine
+        // produces: once a baseline names the withdrawn engines.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !replicas[k].exchange.with(|c, now| c.peer_produces(now)) {
+            assert!(Instant::now() < deadline, "no other engine produces");
+            tick += 1;
+            decide(&mut fences, tick, [0; 3]);
+        }
+        let steps = depart(&replicas, k, &mut fences, &mut tick);
+        assert_eq!(steps[0], Step::HandOver, "{steps:?}");
+        // The successor may stamp the Departure before the next step.
+        let write = steps.iter().position(|s| matches!(s, Step::Write { .. }));
+        let write = write.unwrap();
+        let waits = &steps[1..write];
+        assert!(
+            waits.iter().all(|s| *s == Step::Wait { gated: true }),
+            "{steps:?}"
+        );
+        assert_eq!(steps[write + 1..], [Step::Leave(None)]);
+        assert_ne!(leader(&replicas), k);
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Two engines whose scale-in Departure committed leave the voter set:
+// the leader stamps both, ungated, and steps the set down by two. They
+// stay out while they still run, though the peer list names them: from
+// then on the configuration, not the engine count of the booking, sets
+// the voter count, and the leader adds neither back as a learner.
+#[test]
+fn engines_scaled_in_are_removed_from_the_voters() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    committing(&mut fences, &mut tick);
+    leading(&replicas, || {
+        let l = leader(&replicas);
+        for (_, r) in replicas.iter().enumerate().filter(|&(k, _)| k != l) {
+            r.exchange
+                .with(|c, _| c.depart(Some(Class::ScaleIn), false));
+        }
+        let members = || {
+            let m = replicas[l].raft.metrics().borrow().clone();
+            let config = m.membership_config.membership();
+            let voters: BTreeSet<NodeId> = config.voter_ids().collect();
+            let learners: BTreeSet<NodeId> = config.learner_ids().collect();
+            (voters, learners)
+        };
+        let alone = (BTreeSet::from([replicas[l].id]), BTreeSet::new());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while members().0 != alone.0 {
+            assert!(
+                Instant::now() < deadline,
+                "the engines scaled in are still voters"
+            );
+            tick += 1;
+            decide(&mut fences, tick, [0; 3]);
+        }
+        // Held for 50 ticks, and for 20 of the leader's turns at least:
+        // a turn would add them back at once.
+        let held = Instant::now();
+        for n in 0.. {
+            if n >= 50 && held.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            tick += 1;
+            decide(&mut fences, tick, [0; 3]);
+            assert_eq!(members(), alone, "{n} ticks after the removal");
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A roll departs the witness of a 2 + W set first. Its own StatefulSet
+// names another revision, so it classifies as a roll, waits at the gate,
+// the leading engine stamps its Departure, and it leaves with nothing
+// unfinished, well before the grace would cut its wait short; the
+// engines commit on.
+#[test]
+fn a_rolled_witness_departs_once_its_departure_committed() {
+    let set = Set::new(2, true);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut witness = set.witness(&runtime);
+    let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    committing(&mut fences, &mut tick);
+    let roll = Api {
+        current: false,
+        replicas: 2,
+        ordinal: 0,
+        deleting: false,
+    };
+    let stop = AtomicBool::new(false);
+    leading(&replicas, || {
+        std::thread::scope(|s| {
+            let deciding = s.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    tick += 1;
+                    decide(&mut fences, tick, [0; 3]);
+                }
+                committing(&mut fences, &mut tick);
+            });
+            let left = runtime.block_on(witness.depart(async { Some(roll) }));
+            stop.store(true, Ordering::Release);
+            assert_eq!(left.unwrap(), None);
+            deciding.join().unwrap();
+        });
+    });
+    runtime.block_on(witness.stop());
+    for r in replicas {
+        r.stop();
+    }
 }

@@ -20,6 +20,7 @@ pub mod entry;
 mod error;
 pub mod exchange;
 pub mod join;
+pub mod kube;
 pub mod leader;
 pub mod membership;
 pub mod net;

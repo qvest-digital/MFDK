@@ -294,6 +294,9 @@ pub struct Contact {
     /// The `Departure` entries this voter's log holds for voters of its
     /// newest configuration, and whether each committed.
     departures: Fixed<(LogId<NodeId>, Departure, bool), DEPARTURES>,
+    /// The voters whose scale-in `Departure` committed in this voter's
+    /// log, kept once the configuration no longer names them.
+    scaled_in: Ids,
     /// The last entry of the newest snapshot this voter's store holds.
     snapshot_index: Option<u64>,
     /// The fault this voter halted on, for its reports.
@@ -350,6 +353,7 @@ impl Contact {
             revision: None,
             departing: None,
             departures: Fixed::new(),
+            scaled_in: Ids::new(),
             snapshot_index: None,
             fault: None,
             out: Box::default(),
@@ -413,6 +417,13 @@ impl Contact {
         ) {
             d.committed = true;
         }
+        let voter = departure.voter;
+        if committed && departure.class == Class::ScaleIn && !self.scaled_in.contains(&voter) {
+            if self.scaled_in.is_full() {
+                self.scaled_in.remove(0);
+            }
+            let _ = self.scaled_in.push(voter);
+        }
     }
 
     /// This voter's own `Departure`: its apply point A, and whether it
@@ -425,14 +436,11 @@ impl Contact {
             .max_by_key(|&(_, committed)| committed)
     }
 
-    /// The voters whose scale-in `Departure` committed, for the leader's
-    /// [`crate::membership::next`].
+    /// The voters whose scale-in `Departure` committed, also once the
+    /// configuration no longer names them: the leader removes them with
+    /// [`crate::membership::next`] and never adds them back.
     pub fn leaving(&self) -> Vec<NodeId> {
-        self.departures
-            .iter()
-            .filter(|(_, d, committed)| *committed && d.class == Class::ScaleIn)
-            .map(|(_, d, _)| d.voter)
-            .collect()
+        self.scaled_in.to_vec()
     }
 
     /// Whether the newest configuration names `voter`.
@@ -489,6 +497,19 @@ impl Contact {
                     .as_ref()
                     .is_some_and(|r| r.own.role == Role::Engine && r.departing.is_none())
             })
+    }
+
+    /// Whether a voter of the newest configuration in the other
+    /// StatefulSet of a 2 + W set, of the other role, is in contact: the
+    /// witness for an engine, an engine for the witness.
+    pub fn other_set(&self, now: u64) -> bool {
+        self.voters().iter().any(|&v| {
+            self.in_contact(v, now)
+                && self
+                    .peer(v)
+                    .and_then(|p| p.last.as_ref())
+                    .is_some_and(|r| r.own.role != self.own.role)
+        })
     }
 
     /// Whether any voter may take the leadership over
@@ -4482,21 +4503,22 @@ mod departures {
         let mut c = mesh(None).remove(0);
         c.depart(Some(Class::ScaleIn), false);
         c.note_departure(id(4), departure(1, Class::ScaleIn), false);
-        c.note_departure(id(5), departure(3, Class::ScaleIn), true);
+        c.note_departure(id(5), departure(3, Class::ScaleIn), false);
         assert_eq!(c.departure(), Some((0, false)));
-        assert_eq!(c.leaving(), [3]);
+        assert!(c.leaving().is_empty());
         c.note_departure(id(4), departure(1, Class::ScaleIn), true);
         assert_eq!(c.departure(), Some((0, true)));
         assert!(c.departing.unwrap().committed);
-        c.truncated(5);
         assert_eq!(c.leaving(), [1]);
+        c.truncated(5);
         c.note_departure(id(6), departure(2, Class::Roll), false);
         c.installed(id(6));
         assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
         // Removed from the configuration, it keeps its own Departure, so it
         // withholds from A and leaves once it committed; another voter's
-        // goes.
+        // goes. A voter scaled in stays leaving, so no leader adds it back.
         c.note_departure(id(7), departure(3, Class::Roll), true);
+        c.note_departure(id(8), departure(6, Class::ScaleIn), true);
         let mut config = Config::default();
         config
             .sets
@@ -4505,6 +4527,7 @@ mod departures {
         c.set_config(config, &[]);
         assert_eq!(c.departure(), Some((0, true)));
         assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
+        assert_eq!(c.leaving(), [1, 6]);
     }
 
     #[test]
@@ -4537,6 +4560,21 @@ mod departures {
         config.sets.push(Fixed::from_slice(&[1]).unwrap()).unwrap();
         one.set_config(config, &[]);
         assert!(!one.all_departing());
+    }
+
+    // At 2 + W an engine's other set is the witness and the witness's an
+    // engine; one heard within w counts. At N no voter has another role.
+    #[test]
+    fn the_other_set_is_a_voter_of_the_other_role_in_contact() {
+        let mut cs = mesh(Some(3));
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].other_set(20 * MS) && cs[2].other_set(20 * MS));
+        rounds(&mut cs, 22 * MS, 40 * MS, &[3]);
+        assert!(!cs[0].other_set(40 * MS), "the witness out of contact");
+        assert!(cs[2].other_set(40 * MS), "the engines still heard");
+        let mut n = mesh(None);
+        rounds(&mut n, 0, 20 * MS, &[]);
+        assert!(!n[0].other_set(20 * MS));
     }
 
     #[test]
