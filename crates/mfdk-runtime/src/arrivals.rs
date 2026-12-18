@@ -88,6 +88,8 @@ struct Open<'d, 'l> {
     head: Option<u64>,
     /// A discrete flow's first index no poll settled.
     next: u64,
+    /// The newest write time the last poll of a discrete flow read.
+    written: u64,
     /// The grains the last poll found arrived, which this one times.
     arrived: Vec<u64>,
 }
@@ -178,6 +180,7 @@ impl<'d, 'l> Watched<'d, 'l> {
                 inode,
                 head: None,
                 next: 0,
+                written: 0,
                 arrived: Vec::new(),
             });
     }
@@ -185,8 +188,11 @@ impl<'d, 'l> Watched<'d, 'l> {
 
 impl Open<'_, '_> {
     /// Times the grains the last poll found arrived by the newest write,
-    /// then finds which grains up to the head arrived since. `false` when
-    /// the reader is to be dropped.
+    /// then finds which grains up to the head arrived since. A still head
+    /// with no write since the last poll leaves nothing to find: every
+    /// commit sets the write time after the grain's header, so a partial
+    /// head grain is read again only after a write. `false` when the
+    /// reader is to be dropped.
     fn grains(&mut self, math: Mxl<'_>, mut record: impl FnMut(u64)) -> bool {
         let (head, written) = match self.reader.runtime() {
             Ok((head, _)) if head == u64::MAX => return true,
@@ -196,6 +202,10 @@ impl Open<'_, '_> {
         for index in self.arrived.drain(..) {
             record(written.saturating_sub(math.time_of(self.rate, index + 1)));
         }
+        if self.head == Some(head) && written == self.written {
+            return true;
+        }
+        self.written = written;
         let from = match self.head {
             Some(h) if head >= h => self.next,
             _ => head + 1,
@@ -266,7 +276,7 @@ mod tests {
     use std::ffi::CString;
     use std::path::PathBuf;
     use std::sync::mpsc;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime};
     use std::{env, fs, ptr};
 
     use mfdk_describe::describe::Fill;
@@ -476,6 +486,47 @@ mod tests {
             "{late:?}"
         );
         assert_eq!(poll(&mut arrivals, math), []);
+    }
+
+    // A partial head grain is read again only after a write. libmxl sets
+    // the access time of the flow's access file at each grain read it
+    // answers, so a time set into the past stays through a poll with no
+    // write since the last, and goes with the poll after the write that
+    // completes the grain, which the next poll times.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_partial_head_grain_is_read_again_only_after_a_write() {
+        let libmxl = libmxl();
+        let dir = Dir::new("partial");
+        let rate = Rate::new(50, 1).unwrap();
+        let flow = def(0, rate, video());
+        let upstream = Upstream::new(&libmxl, &dir.0, &flow);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let inputs = [spec(&flow, Format::Video)];
+        let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+        let j = math.first_index_from(rate, math.now());
+        let mut info = upstream.open(j - 1);
+        info.validSlices = info.totalSlices;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        let mut info = upstream.open(j);
+        info.validSlices = 2;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        let access = domain.flow_path(&flow.id).join("access");
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let file = fs::File::options().write(true).open(&access).unwrap();
+        file.set_times(fs::FileTimes::new().set_accessed(past))
+            .unwrap();
+        let accessed = || fs::metadata(&access).unwrap().accessed().unwrap();
+        assert_eq!(poll(&mut arrivals, math), []);
+        assert_eq!(accessed(), past);
+        info.validSlices = 4;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        assert_ne!(accessed(), past);
+        assert_eq!(poll(&mut arrivals, math).len(), 1);
     }
 
     // Every index the head passed between two polls is timed: two grains
