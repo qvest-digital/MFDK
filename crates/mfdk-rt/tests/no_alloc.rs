@@ -409,7 +409,7 @@ fn the_production_clock_neither_allocates_nor_blocks() {
     let math = Mxl::new(&libmxl);
     let ((before, after), n) = rt(|| {
         let before = Clock::now(&math);
-        Clock::sleep_until(&math, before + MS);
+        Clock::sleep_until(&math, before + MS, MS);
         (before, Clock::now(&math))
     });
     assert_eq!(n, 0);
@@ -481,7 +481,7 @@ fn the_pull_guard_on_libmxl_does_not_block() {
             let fate = tick.commit();
             // Away past the next tick's last instant, 42 ms after this
             // one's due time.
-            clock.sleep_until(clock.now() + 60 * MS);
+            clock.sleep(60 * MS);
             Ok::<_, Stop>((k, fate))
         },
     );
@@ -583,7 +583,7 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
                 tick.commit();
             }
             // The clock thread commits the last tick handed over.
-            clock.sleep_until(clock.now() + 30 * MS);
+            clock.sleep(30 * MS);
             Ok::<_, Stop>(())
         },
     );

@@ -6,10 +6,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mfdk_time::{Mxl, Reading, Steps};
 
-/// TAI nanoseconds, and a sleep until one of them.
+/// TAI nanoseconds, and sleeps that a step of that clock does not move.
 pub trait Clock: Sync {
     fn now(&self) -> u64;
-    fn sleep_until(&self, t: u64);
+
+    /// Sleeps `ns` on a clock that a step of TAI does not move.
+    fn sleep(&self, ns: u64);
+
+    /// Sleeps until TAI `t`, and `at_most` ns at most: the time left to
+    /// `t` is read at the call and slept with [`Clock::sleep`], so a step
+    /// of TAI before or during the sleep lengthens it past neither.
+    fn sleep_until(&self, t: u64, at_most: u64) {
+        self.sleep(t.saturating_sub(self.now()).min(at_most));
+    }
 }
 
 impl Clock for Mxl<'_> {
@@ -17,8 +26,8 @@ impl Clock for Mxl<'_> {
         Mxl::now(self)
     }
 
-    fn sleep_until(&self, t: u64) {
-        Mxl::sleep_until(self, t)
+    fn sleep(&self, ns: u64) {
+        mfdk_time::sleep_monotonic(ns)
     }
 }
 

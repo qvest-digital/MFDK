@@ -102,7 +102,7 @@ own thread, beside a clock thread.
 
 ```mermaid
 flowchart TD
-  W["sleep until due, or a pending tick's next instant"] --> S
+  W["sleep until due, or a pending tick's next instant, a period at most"] --> S
   S["settle pending ticks in order"] --> N{"next tick"}
   N -- "not due" --> W
   N -- "beyond the catch-up budget" --> B["singleton: report a gap, queue its newest ticks withheld, skip to the newest; replica: stop"]

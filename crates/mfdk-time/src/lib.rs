@@ -23,9 +23,9 @@
 pub mod rtsan {
     //! RealtimeSanitizer scopes. Built with `-Zsanitizer=realtime --cfg
     //! mfdk_rtsan`, RealtimeSanitizer aborts on a blocking call inside a
-    //! nonblocking function; [`allow`] takes one libmxl call whose blocking
-    //! is bounded, such as a sleep or a commit's wake of its readers, out
-    //! of that check. Any other build runs it unchanged.
+    //! nonblocking function; [`allow`] takes one call whose blocking is
+    //! bounded, such as a sleep or a commit's wake of its readers, out of
+    //! that check. Any other build runs it unchanged.
 
     #[cfg(mfdk_rtsan)]
     unsafe extern "C" {
@@ -71,7 +71,7 @@ mod clock;
 mod harness;
 pub mod window;
 
-pub use clock::{ClockStatus, Reading, Step, Steps, TAI_UTC_OFFSET_S};
+pub use clock::{ClockStatus, Reading, Step, Steps, TAI_UTC_OFFSET_S, sleep_monotonic};
 #[cfg(any(test, feature = "harness"))]
 pub use harness::Harness;
 

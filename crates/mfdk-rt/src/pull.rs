@@ -145,7 +145,7 @@ fn guard<M: IndexMath + Copy>(
         // Raised as far as the lane raised it, which a lane checked.
         let _ = schedule.raise_margin(margin.load(Ordering::Acquire));
         let now = clock::wake(watch.as_deref_mut(), clock);
-        let mut wake = now.saturating_add(schedule.tick_ns());
+        let mut wake = u64::MAX;
         for output in outputs {
             let k = output.token.turn();
             let (Some(times), Some(range)) = (schedule.times(k), schedule.range(k)) else {
@@ -167,7 +167,7 @@ fn guard<M: IndexMath + Copy>(
                 wake = now;
             }
         }
-        clock.sleep_until(wake);
+        clock.sleep_until(wake, schedule.tick_ns());
     }
 }
 
@@ -198,7 +198,7 @@ fn commit<M: IndexMath + Copy>(
         let k = outputs[0].token.turn();
         front = front.or_else(|| commits.handed.pop());
         let (Some(times), Some(range)) = (schedule.times(k), schedule.range(k)) else {
-            clock.sleep_until(now.saturating_add(schedule.tick_ns()));
+            clock.sleep(schedule.tick_ns());
             continue;
         };
         let verdict = match front {
@@ -226,7 +226,7 @@ fn commit<M: IndexMath + Copy>(
                 None => now.saturating_add(POLL_NS).min(times.withhold),
             };
             // A period at most, so a backward step idles a period at a time.
-            clock.sleep_until(wake.min(now.saturating_add(schedule.tick_ns())));
+            clock.sleep_until(wake, schedule.tick_ns());
             continue;
         };
         for (i, output) in outputs.iter().enumerate() {
@@ -285,9 +285,9 @@ impl<'d, 'l, P, M: IndexMath, C: Clock> Puller<'_, 'd, 'l, P, M, C> {
                 None => return Err(Stop::Timeline),
                 // A period at most, so a backward step idles a period at a
                 // time.
-                Some(Next::Wait { due, .. }) => self
-                    .clock
-                    .sleep_until(due.min(now.saturating_add(lane.schedule.tick_ns()))),
+                Some(Next::Wait { due, .. }) => {
+                    self.clock.sleep_until(due, lane.schedule.tick_ns())
+                }
                 Some(Next::Beyond { tick, newest }) => {
                     if lane.schedule.profile() == Profile::Replicated {
                         return Err(Stop::Beyond { tick, newest });
@@ -477,7 +477,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 lane.next = newest;
                 return Ok(None);
             }
-            self.clock.sleep_until(now.saturating_add(POLL_NS));
+            self.clock.sleep(POLL_NS.min(lane.schedule.tick_ns()));
         }
         Ok(Some(matches!(lane.params.take(tick), Take::Halted)))
     }
@@ -490,11 +490,11 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
     fn claim(&mut self) -> bool {
         let tick = self.tick;
         let outputs = Arc::clone(&self.lane.outputs);
+        let poll = POLL_NS.min(self.lane.schedule.tick_ns());
         let mut lost = false;
         for (i, output) in outputs.iter().enumerate() {
             while output.token.turn() < tick {
-                self.clock
-                    .sleep_until(self.clock.now().saturating_add(POLL_NS));
+                self.clock.sleep(poll);
             }
             let claimed = output.token.claim(tick, Holder::Step);
             if !claimed && !lost {
@@ -578,8 +578,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                     if let Some(verdict) = lane.verdict(&p, now) {
                         break verdict;
                     }
-                    let period = now.saturating_add(lane.schedule.tick_ns());
-                    self.clock.sleep_until(lane::wake(&p, now).min(period));
+                    let period = lane.schedule.tick_ns();
+                    self.clock.sleep_until(lane::wake(&p, now), period);
                 };
                 // SAFETY: the step holds every output's token for the tick.
                 let fate = lane.apply(&p, &verdict, |o| unsafe { o.writing() });

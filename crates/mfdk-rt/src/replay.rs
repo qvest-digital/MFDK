@@ -211,7 +211,7 @@ where
                     Reads::Waiting => {}
                 }
             }
-            clock.sleep_until(clock.now().saturating_add(POLL_NS));
+            clock.sleep(POLL_NS);
         }
         let mode = fpenv::is_set();
         let (ins, outs) = a.history.views();
@@ -339,7 +339,7 @@ fn hand<S>(
             }
             Some(Answer::Missed(offer)) => return Hand::Missed(offer.state),
             None if stop.load(Ordering::Acquire) => return Hand::Stopped,
-            None => clock.sleep_until(clock.now().saturating_add(POLL_NS)),
+            None => clock.sleep(POLL_NS),
         }
     }
 }
@@ -398,7 +398,7 @@ mod tests {
         }
     }
 
-    /// TAI ns, which a sleep moves on to the instant slept until when it
+    /// TAI ns, which a sleep moves on by the time slept when it
     /// `jumps`, and otherwise only the test moves.
     struct Clocked {
         now: AtomicU64,
@@ -417,9 +417,9 @@ mod tests {
             self.now.load(Ordering::SeqCst)
         }
 
-        fn sleep_until(&self, t: u64) {
+        fn sleep(&self, ns: u64) {
             if self.jumps {
-                self.now.fetch_max(t, Ordering::SeqCst);
+                self.now.fetch_add(ns, Ordering::SeqCst);
             } else {
                 thread::sleep(Duration::from_micros(50));
             }

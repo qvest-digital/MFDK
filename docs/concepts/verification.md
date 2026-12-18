@@ -72,9 +72,12 @@ exchange, and neither is a peer's report sent before it received the
 report it echoes.
 
 After a backward step no tick is computed twice: the next tick to
-compute stays the next one, and no sleep of the hosts spans more than a
-tick period, so the scheduler idles a period at a time until the clock
-reaches that tick's due time again. After a forward step the ticks it
+compute stays the next one, and each sleep of the hosts lasts a tick
+period at most. A sleep reads TAI when it starts and sleeps the time
+left, at most a period, on `CLOCK_MONOTONIC`, which a step does not
+move, so a step before or during a sleep lengthens it past neither. The
+scheduler idles a period at a time until the clock reaches that tick's
+due time again. After a forward step the ticks it
 jumped are due at once and computed in order, each past its bound and
 withheld, within the catch-up budget; beyond it a replica stops as
 `Beyond` and a singleton resumes at the newest due tick
