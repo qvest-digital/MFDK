@@ -213,9 +213,9 @@ fn a_learner_of_another_config_hash_is_not_promoted() {
 
 // In a set of an unbounded component only the engine that started the
 // set, slot 0 on an empty store, computes from the set's state. The
-// others compute from a Default state the set never had, and no join
-// hands them the set's state yet, so they withhold every tick while
-// slot 0 commits.
+// others hold no state until a join hands them the set's, and no join
+// runs in this process, so they withhold every tick while slot 0
+// commits.
 #[test]
 fn only_the_engine_that_started_an_unbounded_set_commits() {
     let set = Set::of("unbounded", 3, false);

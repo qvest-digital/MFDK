@@ -1,17 +1,32 @@
 //! A class-3 replica's side of a join off the tick thread: the donor's
-//! answers to core requests (`docs/concepts/joins.md`).
+//! answers to core requests, and the joiner's replay
+//! (`docs/concepts/joins.md`).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use mfdk_replica::join::{Core, CoreRefused};
+use mfdk_describe::describe::Component;
+use mfdk_describe::signal::{Snapshot, restore};
+use mfdk_describe::tick::{Entry, Tick};
+use mfdk_mxl::domain::Domain;
+use mfdk_replica::join::{Attempts, Budget, Core, CoreRefused, Failed, Pace, Replay, Retry};
 use mfdk_replica::net::CoreCall;
+use mfdk_replica::observe::read_window;
+use mfdk_rt::clock::Clock;
 use mfdk_rt::donor::Donor;
-
-use crate::exit::{self, Exit};
+use mfdk_rt::handoff::{Giver, Offer};
+use mfdk_rt::lane::{ReplayLane, Replayed};
+use mfdk_rt::params::Change;
+use mfdk_rt::replay::{self, Attempt, End, Log};
+use mfdk_rt::schedule::Schedule;
+use mfdk_time::{IndexMath, Mxl};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::error::TryRecvError;
+
+use crate::exit::{self, Exit};
+use crate::replica::Replica;
 
 /// How often the donor looks for a request, and for the tick thread's
 /// copy while one is out.
@@ -69,6 +84,274 @@ pub fn donate(
             thread::sleep(POLL);
         };
         let _ = call.answer.send(answer);
+    }
+}
+
+/// The replay's copy of the command log ([`Log`]) over a [`Replay`] of
+/// the replica's store. It applies no command: every tick's params are
+/// derived from the default state, and its product state stays the
+/// seed's. A replay across a command the live reducer applies therefore
+/// runs other params than the set.
+struct Copy<'a, P> {
+    replica: &'a Replica,
+    replay: Replay,
+    params: &'a P,
+    budget: Budget,
+    /// Set once the budget judged the replay to keep it.
+    kept: &'a Cell<bool>,
+}
+
+/// The bound a replay takes no tick past ([`Replay::advance`]'s `live`):
+/// every tick, not yet the live reducer's horizon.
+fn reduced_through() -> u64 {
+    u64::MAX
+}
+
+impl<P> Log for Copy<'_, P> {
+    type Params = P;
+    type Failed = Failed;
+
+    fn advance(&mut self, _: u64, start: u64) -> Result<bool, Failed> {
+        let r = self.replica;
+        self.replay.catch_up(&r.store, r.applied())?;
+        let unresolved = r.exchange.with(|c, now| c.unresolved_anywhere(now));
+        let product = self.replay.product().1.to_vec();
+        let taken = self.replay.advance(
+            start,
+            reduced_through(),
+            |index| unresolved.contains(&index),
+            || r.applied(),
+            |_| product,
+        );
+        Ok(taken.is_some())
+    }
+
+    fn params(&self) -> &P {
+        self.params
+    }
+
+    fn change(&mut self, _: u64) -> Option<Change> {
+        None
+    }
+
+    fn keeps_pace(&self, ticks: u64, input: u64, wall: u64) -> bool {
+        let pace = self.budget.judge(ticks, input, wall);
+        if pace == Pace::Keeping {
+            self.kept.set(true);
+        }
+        pace != Pace::TooSlow
+    }
+}
+
+/// What a class-3 joiner's replay runs on.
+pub struct Joiner<'a, 'd, 'l, F: Component> {
+    pub replica: &'a Replica,
+    pub schedule: &'a Schedule<Mxl<'l>>,
+    pub lane: ReplayLane<'d, 'l>,
+    /// A libmxl instance of the replay's own on the lane's domain.
+    pub domain: &'a Domain<'l>,
+    pub giver: Giver<F>,
+    /// Every tick's params.
+    pub params: F::Params,
+    /// The declared largest signal state.
+    pub max: usize,
+}
+
+/// How one attempt ended, past the copy's failures.
+enum Attempted {
+    /// The tick thread took the state at this tick.
+    Handed(u64),
+    Stopped,
+    /// No seed yet: the joiner waits for a snapshot.
+    Unseeded,
+    /// The next tick has no instants on the timeline.
+    Timeline,
+}
+
+/// Joins: attempts until the tick thread takes the replayed state, then
+/// marks the replica built. Ends at `stop`, or on an end no attempt
+/// retries: `Err` with the exit of a copy that refused an entry, `Ok`
+/// for a core refused for good, after which the replica stays unbuilt.
+pub fn join<F>(
+    j: &mut Joiner<'_, '_, '_, F>,
+    clock: &impl Clock,
+    stop: &AtomicBool,
+) -> Result<(), Exit>
+where
+    F: Entry + Default,
+{
+    let mut attempts = Attempts::new(history(&mut j.lane.history(j.domain), j.schedule));
+    let mut wait = Duration::ZERO;
+    let mut too_slow = false;
+    loop {
+        if !pause(wait, stop) {
+            return Ok(());
+        }
+        wait = POLL;
+        let requested = clock.now();
+        let kept = Cell::new(false);
+        let failed = match attempt(j, requested, &kept, clock, stop) {
+            Ok(Attempted::Handed(at)) => {
+                j.replica.exchange.with(|c, _| c.set_built(true, false));
+                eprintln!("mfdk: joined, the replayed state taken at tick {at}");
+                return Ok(());
+            }
+            Ok(Attempted::Stopped) => return Ok(()),
+            Ok(Attempted::Unseeded) => continue,
+            Ok(Attempted::Timeline) => return Err(Exit::error("no replayed tick on the timeline")),
+            Err(failed) => failed,
+        };
+        if kept.get() {
+            attempts.kept();
+        }
+        let snapshot = matches!(failed, Failed::SnapshotDue);
+        // An input whose flow opened since the join began bounds it now.
+        attempts.set_history(history(&mut j.lane.history(j.domain), j.schedule));
+        let retry = attempts.failed(&failed, requested, clock.now());
+        if attempts.too_slow() != too_slow {
+            too_slow = attempts.too_slow();
+            eprintln!("mfdk: replay_too_slow {too_slow}");
+        }
+        match retry {
+            Retry::Saved => {}
+            Retry::After(after) => wait = after,
+            Retry::Never => return given_up(failed),
+        }
+        // An attempt seeded before the store saved the snapshot that came
+        // due would fail at its first append.
+        while snapshot && j.replica.store.snapshot_due() {
+            if !pause(POLL, stop) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// How a join that retries no more ends: the process exits with the code
+/// of an error in the replicated timeline, which every replica meets
+/// alike; a core refused for good leaves this replica unbuilt.
+fn given_up(failed: Failed) -> Result<(), Exit> {
+    match failed {
+        Failed::Exit(e) => Err(Exit::new(e.exit_code(), e.to_string())),
+        failed => {
+            eprintln!("mfdk: core refused for good ({failed:?}): not built");
+            Ok(())
+        }
+    }
+}
+
+/// Sleeps `wait` in steps of [`POLL`]; false once `stop` is set.
+fn pause(wait: Duration, stop: &AtomicBool) -> bool {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        thread::sleep(left.min(POLL));
+    }
+}
+
+/// The budget's history ([`Budget::history`]): the least time an input
+/// ring holds an index past the joiner's read window of the input,
+/// `(catchup + 2) tau + M + |d|` ([`read_window`]), as
+/// `Observed::join_history` gives it from the histories engines report.
+fn history(replayed: &mut Replayed<'_, '_, '_, '_>, schedule: &Schedule<Mxl<'_>>) -> u64 {
+    replayed.reach(|spec| {
+        let offset = schedule.math().time_of(spec.rate, spec.offset);
+        let window = read_window(
+            schedule.budget(),
+            schedule.tick_ns(),
+            schedule.timing().margin,
+            i64::try_from(offset).unwrap_or(i64::MAX),
+        );
+        window.unwrap_or(u64::MAX)
+    })
+}
+
+/// One attempt: seeds, takes a core, installs it on a fresh `Default`
+/// state, and replays from the tick after it. `kept` is set once the
+/// replay was judged to keep its budget.
+fn attempt<F>(
+    j: &mut Joiner<'_, '_, '_, F>,
+    requested: u64,
+    kept: &Cell<bool>,
+    clock: &impl Clock,
+    stop: &AtomicBool,
+) -> Result<Attempted, Failed>
+where
+    F: Entry + Default,
+{
+    let Some(replay) = j.replica.seed().map_err(Failed::Exit)? else {
+        return Ok(Attempted::Unseeded);
+    };
+    let core = j.replica.core(replay.request(), j.max, stop)?;
+    core.check(F::COMPUTE_VERSION)?;
+    let state = install(&core.bytes, F::mfdk_signal)?;
+    let started = clock.now();
+    let inputs = j.lane.inputs().to_vec();
+    let mut replayed = j.lane.history(j.domain);
+    let budget = Budget {
+        prepared: started.saturating_sub(requested),
+        lag: started.saturating_sub(core.next),
+        history: history(&mut replayed, j.schedule),
+    };
+    let mut a = Attempt {
+        schedule: j.schedule,
+        inputs: &inputs,
+        log: Copy {
+            replica: j.replica,
+            replay,
+            params: &j.params,
+            budget,
+            kept,
+        },
+        history: replayed,
+        started,
+    };
+    let offer = Offer {
+        at: core.k0 + 1,
+        state,
+    };
+    let process = |f: &mut F, t: &mut Tick<'_>, p: &F::Params| f.mfdk_process(t, p);
+    ended(replay::run(
+        &mut a,
+        offer,
+        process,
+        &mut j.giver,
+        clock,
+        stop,
+    ))
+}
+
+/// A core's state on a fresh `Default`, which `restore` partly overwrites
+/// when it refuses the bytes, so the next attempt starts on another.
+fn install<S: Default>(
+    bytes: &[u8],
+    snapshot: fn(&mut S) -> Option<&mut dyn Snapshot>,
+) -> Result<Box<S>, Failed> {
+    let mut state = Box::<S>::default();
+    let signal = snapshot(&mut state).ok_or(Failed::Refused)?;
+    restore(signal, bytes).map_err(|_| Failed::Refused)?;
+    Ok(state)
+}
+
+/// How a replay's end goes on: a hand-off or a stop ends the join, every
+/// other end fails the attempt.
+fn ended(end: End<Failed>) -> Result<Attempted, Failed> {
+    match end {
+        End::Handed { at } => Ok(Attempted::Handed(at)),
+        // The process is stopping: no attempt follows on the giver.
+        End::Stopped { .. } => Ok(Attempted::Stopped),
+        End::TooSlow => Err(Failed::TooSlow),
+        End::Failed(failed) => Err(failed),
+        End::Apart { tick, input } => Err(Failed::Apart { tick, input }),
+        End::Fpenv { tick } => Err(Failed::Fpenv { tick }),
+        End::Fault { tick } => Err(Failed::Fault { tick }),
+        End::Timeline => Ok(Attempted::Timeline),
     }
 }
 
@@ -191,5 +474,70 @@ mod tests {
             let again = ask(cores, copier, 0, &vec![1]);
             assert!(again.is_ok(), "{again:?}");
         });
+    }
+
+    // A core installs on a fresh state; bytes that do not decode, or a
+    // state that copies nothing, refuse the core for good.
+    #[test]
+    fn a_core_installs_on_a_fresh_state_or_is_refused() {
+        let mut bytes = [0; 64];
+        let n = mfdk_describe::signal::copy(&vec![5u32, 6], &mut bytes).unwrap();
+        fn some(s: &mut Vec<u32>) -> Option<&mut dyn Snapshot> {
+            Some(s)
+        }
+        fn none(_: &mut Vec<u32>) -> Option<&mut dyn Snapshot> {
+            None
+        }
+        assert_eq!(*install(&bytes[..n], some).unwrap(), [5, 6]);
+        let short = install(&bytes[..n - 1], some);
+        assert!(matches!(short, Err(Failed::Refused)));
+        assert!(matches!(install(&bytes[..n], none), Err(Failed::Refused)));
+    }
+
+    // A hand-off and a stop end the join; every other end of the replay
+    // fails the attempt as the joiner's backoff counts it.
+    #[test]
+    fn each_end_of_a_replay_goes_on_as_the_join_counts_it() {
+        assert!(matches!(
+            ended(End::Handed { at: 9 }),
+            Ok(Attempted::Handed(9))
+        ));
+        assert!(matches!(
+            ended(End::Stopped { out: Some(9) }),
+            Ok(Attempted::Stopped)
+        ));
+        assert!(matches!(ended(End::Timeline), Ok(Attempted::Timeline)));
+        assert!(matches!(ended(End::TooSlow), Err(Failed::TooSlow)));
+        assert!(matches!(
+            ended(End::Failed(Failed::NoCore)),
+            Err(Failed::NoCore)
+        ));
+        let apart = ended(End::Apart { tick: 3, input: 1 });
+        assert!(matches!(apart, Err(Failed::Apart { tick: 3, input: 1 })));
+        assert!(matches!(
+            ended(End::Fpenv { tick: 4 }),
+            Err(Failed::Fpenv { tick: 4 })
+        ));
+        assert!(matches!(
+            ended(End::Fault { tick: 5 }),
+            Err(Failed::Fault { tick: 5 })
+        ));
+    }
+
+    // A replay that meets an entry this binary cannot read exits with the
+    // error's code, as a start on the same log does: 78 for an entry it
+    // cannot read, 70 for an admission the log broke. A refused core does
+    // not end the process.
+    #[test]
+    fn a_join_that_gives_up_exits_only_on_a_timeline_error() {
+        let digest = mfdk_replica::Error::UnknownDigest {
+            command: "set".into(),
+        };
+        let exit = given_up(Failed::Exit(digest)).unwrap_err();
+        assert_eq!(exit.code, 78);
+        let admission = mfdk_replica::Error::Admission("a slot of another key".into());
+        let exit = given_up(Failed::Exit(admission)).unwrap_err();
+        assert_eq!(exit.code, 70);
+        assert!(given_up(Failed::Refused).is_ok());
     }
 }

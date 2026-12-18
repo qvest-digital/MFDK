@@ -99,6 +99,18 @@ const ARRIVALS: &str = "arrivals";
 pub type Pull<'a, 'd, 'l, F> =
     Puller<'a, 'd, 'l, <F as mfdk_describe::describe::Component>::Params, Mxl<'l>, Mxl<'l>>;
 
+/// The params `F` derives from its default state, or the exit naming how
+/// `derive` failed there.
+fn derived_default<F: EntryPoints>(config: &F::Config) -> Result<F::Params, Exit>
+where
+    F::State: Default,
+{
+    derive::<F>(&F::State::default(), config).map_err(|e| match e {
+        Fault::Panicked => Exit::error("derive panicked on the default state"),
+        Fault::Build(e) => Exit::error(format!("derive: {e}")),
+    })
+}
+
 /// Runs `F`'s hard-rt domain: a tick thread calls its `process` for every
 /// tick. Golden mode is the facade's.
 pub fn run<F>(args: impl IntoIterator<Item = String>) -> std::process::ExitCode
@@ -750,14 +762,16 @@ where
     // A class-3 replica copies its state for a peer's core request, and a
     // joiner takes the set's state over, both on the tick thread. The
     // donor's buffer is made before the memory lock.
-    let mut donation = None;
+    let (mut donation, mut joining) = (None, None);
     if let Some((r, _)) = &replica
         && component["state"]["class"] == "unbounded"
     {
         let max = component["state"]["signalMaxBytes"].as_u64().unwrap_or(0) as usize;
         let (d, copier) = donor::donor(max);
-        // No replay offers a joiner the set's state yet.
-        let (_, taker) = handoff::slot();
+        let (giver, taker) = handoff::slot();
+        if !r.built.load(Ordering::Acquire) {
+            joining = Some((giver, max));
+        }
         signal = Signal::class3(Class3 {
             copier,
             taker,
@@ -833,11 +847,7 @@ where
         }
         None => {
             let mut feeder = feeder;
-            let params =
-                derive::<F>(&F::State::default(), &booking.config).map_err(|e| match e {
-                    Fault::Panicked => Exit::error("derive panicked on the default state"),
-                    Fault::Build(e) => Exit::error(format!("derive: {e}")),
-                })?;
+            let params = derived_default::<F>(&booking.config)?;
             let start = schedule.times(first).map_or(now, |t| t.start);
             let slot = Slot {
                 from: first,
@@ -894,6 +904,7 @@ where
         .as_ref()
         .and_then(|f| f.clock())
         .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
+    let replay_schedule = schedule;
     let (mut lane, mut reports, opener_end) = lane(
         &domain,
         schedule,
@@ -915,6 +926,27 @@ where
         return Err(refused);
     }
     lane.open_inputs(&domain);
+    // A joiner's replay reads the inputs through a libmxl instance of its
+    // own: an instance holds one reader per flow.
+    let replay_domain = match joining {
+        Some(_) => Some(
+            Domain::open(&libmxl, &booking.domain)
+                .map_err(|e| Exit::new(UNREACHABLE, format!("MXL domain: {e}")))?,
+        ),
+        None => None,
+    };
+    let mut joiner = match (joining, &replay_domain, &replica) {
+        (Some((giver, max)), Some(domain), Some((r, _))) => Some(class3::Joiner {
+            replica: r,
+            schedule: &replay_schedule,
+            lane: lane.replay(),
+            domain,
+            giver,
+            params: derived_default::<F>(&booking.config)?,
+            max,
+        }),
+        _ => None,
+    };
 
     let stop = AtomicBool::new(false);
     let joined = AtomicBool::new(false);
@@ -992,6 +1024,31 @@ where
             let (stop, built) = (&stop, &r.built);
             let spawned = control.spawn(s, "donor", move || {
                 class3::donate(calls, d, F::COMPUTE_VERSION, built, stop)
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
+        if let Some(j) = joiner.as_mut() {
+            let (stop, math, threads) = (&stop, &math, &threads);
+            let spawned = control.spawn(s, "replay", move || {
+                let set_up = Thread {
+                    denormal: true,
+                    cpu: None,
+                    priority: None,
+                };
+                let joined = match threads.set_up(&set_up) {
+                    Some(refused) => Err(refused),
+                    None => class3::join(j, math, stop),
+                };
+                if let Err(exit) = joined {
+                    let _ = threads.refused.set(exit);
+                    stop.store(true, Ordering::Release);
+                }
+                // A control thread runs until the stop.
+                while !stop.load(Ordering::Acquire) {
+                    thread::sleep(POLL);
+                }
             });
             if let Err(e) = spawned {
                 return e;

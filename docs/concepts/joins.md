@@ -267,6 +267,50 @@ slot. The replay offers only while the tick thread last asked below the
 tick, so it offers once it caught up, and the hand-off is at the first
 tick boundary the tick thread had not reached.
 
+### In the runtime
+
+A replica of a function whose signal state is unbounded joins on the
+hard-rt host. Its tick thread, a donor thread and, on a joiner, a
+replay thread share the replica's `built` flag:
+
+```mermaid
+flowchart LR
+    T[tick thread] -- copy after each tick --> D[donor thread]
+    D -- core --> P[joiner]
+    R[replay thread] -- offer --> T
+    P -. core .-> R
+```
+
+- **Built.** A replica that starts the set is built from its start: its
+  tick thread copies the signal state into the donor buffer before
+  every tick, and the donor thread answers core requests from it. A
+  joiner starts unbuilt. Its tick thread takes each tick's params but
+  runs no `process`, and withholds the tick as suspect (`no state
+  before the hand-off`) until it takes the replay's offer; from that
+  tick on it is built like any other.
+- **Replay.** The replay thread runs the attempts: it seeds a replay
+  of its own store, asks the donor `Contact::donor` names for a core,
+  installs it on a fresh `Default` and runs `mfdk_rt::replay::run`.
+  The copy of the command log applies no command yet: it derives every
+  tick's params from the default state and takes every tick, without
+  the live reducer's horizon. The history reads the inputs
+  through a libmxl instance of the replay's own, since an instance
+  holds one reader per flow, and the outputs go to scratch.
+- **Ends.** A hand-off marks the replica built and reports it to the
+  peers. A stop ends the join. Every other end fails the attempt into
+  `Attempts`. A seed or a replayed entry this binary cannot read, a
+  snapshot of another config hash, an entry or a stored state that does
+  not decode, or a command digest it does not carry, exits the process
+  with that error's code, 78, as a start on the same store does. A core
+  refused for good leaves the replica running unbuilt.
+- **History.** No engine reports an input's readable history into the
+  log, so `Observed::join_history` has no input to bound the budget by.
+  The joiner takes it from its own rings: the least span an input ring
+  holds, `grainCount - 1` grains or half the samples, at the rate the
+  input reads at, less its read window `(catchup + 2) tau + M + |d|`.
+  An input whose flow does not open bounds nothing, and with no inputs
+  the history has no bound.
+
 ## What a snapshot carries
 
 `Commands`, the replicated state of the command log, encodes as one

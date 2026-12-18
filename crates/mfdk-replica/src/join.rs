@@ -281,6 +281,12 @@ impl Attempts {
         }
     }
 
+    /// Takes `history` ns as [`Budget::history`] from the next failure on:
+    /// an input whose flow opened since the join began bounds it then.
+    pub fn set_history(&mut self, history: u64) {
+        self.history = history;
+    }
+
     /// Records an attempt that asked for its core at `requested` and ended
     /// in `failed` at `now`, TAI ns, and says when the next one seeds. A
     /// snapshot that came due counts toward no backoff, so a steady
@@ -856,6 +862,15 @@ mod tests {
         );
         assert!(!attempts.too_slow(), "1.5 s, the run from 3 s");
         assert_eq!(attempts.failed(&Failed::TooSlow, 5 * S, 6 * S), wait(2));
+        assert!(attempts.too_slow());
+        // A join whose inputs opened only after it began is bounded once
+        // they did.
+        let mut attempts = Attempts::new(u64::MAX);
+        attempts.set_history(2 * S);
+        for k in 0..2 {
+            attempts.failed(&Failed::SnapshotDue, k * S, (k + 1) * S);
+        }
+        attempts.failed(&Failed::SnapshotDue, 2 * S, 3 * S);
         assert!(attempts.too_slow());
     }
 
