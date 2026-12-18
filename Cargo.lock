@@ -1040,9 +1040,13 @@ dependencies = [
  "libc",
  "mfdk",
  "mfdk-mxl",
+ "mfdk-replica",
  "mfdk-rt",
  "mfdk-time",
  "mxl-sys",
+ "rcgen",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -1130,10 +1134,16 @@ dependencies = [
  "libc",
  "mfdk-describe",
  "mfdk-mxl",
+ "mfdk-replica",
  "mfdk-rt",
  "mfdk-time",
  "mxl-sys",
+ "openraft",
+ "rcgen",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -1158,7 +1168,6 @@ dependencies = [
 name = "mfdk-witness"
 version = "0.0.0"
 dependencies = [
- "libc",
  "mfdk-replica",
  "tokio",
  "tokio-rustls",

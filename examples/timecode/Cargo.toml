@@ -12,6 +12,11 @@ mfdk = { path = "../../crates/mfdk" }
 [dev-dependencies]
 libc = "0.2.191"
 mfdk-mxl = { path = "../../crates/mfdk-mxl" }
+mfdk-replica = { path = "../../crates/mfdk-replica" }
 mfdk-rt = { path = "../../crates/mfdk-rt" }
 mfdk-time = { path = "../../crates/mfdk-time", features = ["harness"] }
 mxl-sys = { path = "../../crates/mxl-sys" }
+# A set's instance CA and voter certificates, and its witness.
+rcgen = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
