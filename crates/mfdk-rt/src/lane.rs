@@ -1336,6 +1336,8 @@ pub struct Lane<'d, 'l, P, M> {
     gate: usize,
     /// Every output is audio: the pull host's clock thread commits them.
     pub(crate) audio: bool,
+    /// [`Lane::overlong`].
+    overlong: Option<(usize, u64)>,
     /// The pull host's step hands an audio lane's ticks to the clock
     /// thread on this ring.
     pub(crate) handed: Producer<Pending>,
@@ -1518,8 +1520,12 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 .all(|o| matches!(o.def.essence, Essence::Audio { .. }));
         let mut lane_outputs = Vec::with_capacity(outputs.len());
         let mut scratch = Vec::with_capacity(outputs.len());
-        for spec in outputs {
-            let (output, slots) = output(domain, spec, depth, capacity, tick, first)?;
+        let mut overlong = None;
+        for (i, spec) in outputs.into_iter().enumerate() {
+            let (output, slots, longest) = output(domain, spec, depth, capacity, tick, first)?;
+            if let Some(longest) = longest.filter(|&l| tick > l) {
+                overlong = overlong.or(Some((i, longest)));
+            }
             lane_outputs.push(output);
             scratch.push(slots);
         }
@@ -1561,6 +1567,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             pending: VecDeque::with_capacity(capacity),
             gate: if audio { capacity } else { usize::from(depth) },
             audio,
+            overlong,
             handed,
             commits: Some(Commits {
                 handed: handed_rx,
@@ -1641,6 +1648,13 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 margin: need,
             });
         }
+    }
+
+    /// The first audio output whose tick is longer than libmxl writes at
+    /// once, half its flow's ring, and that longest write: every write of
+    /// it fails.
+    pub fn overlong(&self) -> Option<(usize, u64)> {
+        self.overlong
     }
 
     /// Writes every page of the lane's own slots and fills once, off RT,
@@ -2024,7 +2038,7 @@ fn output<'d, 'l>(
     capacity: usize,
     tick: u64,
     first: u64,
-) -> Result<(Output<'d, 'l>, Scratch), Error> {
+) -> Result<(Output<'d, 'l>, Scratch, Option<u64>), Error> {
     let format = match spec.def.essence {
         Essence::Video { .. } => Format::Video,
         Essence::Audio { .. } => Format::Audio,
@@ -2040,9 +2054,11 @@ fn output<'d, 'l>(
         channels,
         tick: u64::MAX,
     };
+    let mut longest = None;
     let (writer, channels) = match spec.def.essence {
         Essence::Audio { channels } => {
             let w = domain.sample_writer(&spec.def).map_err(Error::Output)?;
+            longest = Some(w.longest());
             (Writer::Samples(Box::new(w)), channels as usize)
         }
         _ => {
@@ -2107,7 +2123,7 @@ fn output<'d, 'l>(
         grain: vec![0; grain],
         block: block(channels),
     };
-    Ok((output, scratch))
+    Ok((output, scratch, longest))
 }
 
 #[cfg(test)]

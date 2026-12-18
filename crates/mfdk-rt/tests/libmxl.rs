@@ -1350,7 +1350,7 @@ fn a_pull_audio_replica_is_committed_by_the_clock_thread() {
         &mut lane,
         &clock,
         &stop,
-        || {},
+        || clock.thread(),
         |puller| {
             let _leave = Leave(&clock);
             assert!(mfdk_rt::fpenv::set());
@@ -1435,7 +1435,7 @@ fn a_pull_audio_tick_is_committed_while_the_function_is_away() {
         &mut lane,
         &clock,
         &stop,
-        || {},
+        || clock.thread(),
         |puller| {
             let _leave = Leave(&clock);
             let mut tick = puller.next_tick().unwrap();
@@ -1455,6 +1455,187 @@ fn a_pull_audio_tick_is_committed_while_the_function_is_away() {
         let view = reader.samples(tick * 480..(tick + 1) * 480).unwrap();
         let [a, b] = view.channel(0);
         assert!(a.iter().chain(b).all(|&x| x == byte), "tick {tick}");
+    }
+}
+
+// A thread of a lockstep clock that panics ends its part: time moves on
+// without it, so the scope re-raises the panic and the test fails where
+// the other thread would sleep on, waiting for it.
+#[test]
+#[should_panic(expected = "a scoped thread panicked")]
+fn a_lockstep_thread_that_panics_fails_the_test() {
+    let clock = Lockstep::new(0, 2);
+    thread::scope(|s| {
+        s.spawn(|| {
+            clock.thread();
+            panic!("the clock thread");
+        });
+        clock.sleep_until(MS);
+        assert_eq!(clock.now(), MS);
+    });
+}
+
+/// An audio singleton's pull lane of `block` samples a tick at 48 kHz on
+/// a virtual clock, its function rendering 0x3f; `body` runs on its
+/// function thread with the schedule, and the reports it gives back.
+fn pull_audio<R>(
+    name: &str,
+    block: u64,
+    body: impl FnOnce(&mut Pull<'_, '_, '_>, &Lockstep, Schedule<Mxl<'_>>, &mut Reports) -> R,
+) -> R {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, name);
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, block, 1, true, Profile::Singleton, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![audio_output()],
+        None,
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(start, 2);
+    pull::run(
+        &mut lane,
+        &clock,
+        &stop,
+        || clock.thread(),
+        |puller| {
+            let _leave = Leave(&clock);
+            body(puller, &clock, schedule, &mut reports)
+        },
+    )
+}
+
+type Pull<'a, 'd, 'l> = pull::Puller<'a, 'd, 'l, u8, Mxl<'l>, Lockstep>;
+
+fn render(t: &mut Tick<'_>, _: &u8) -> Outcome {
+    let (_, mut outs) = t.split();
+    for part in outs.samples(AUDIO).channel(0) {
+        part.fill(0x3f);
+    }
+    Outcome::Write
+}
+
+// An audio tick the step withholds itself, here one handed out past its
+// last instant, goes to the clock thread like every other: it is reported
+// behind the tick committed before it, on the clock thread's ring, and so
+// behind its own failed writes.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_audio_tick_the_step_withholds_is_reported_by_the_clock_thread() {
+    let (first, fates) = pull_audio("pull-late", 480, |puller, clock, schedule, reports| {
+        let mut tick = puller.next_tick().unwrap();
+        let first = tick.index();
+        tick.run(render).unwrap();
+        assert_eq!(tick.commit(), None);
+        // Away to the next tick's last instant: it is handed out late.
+        clock.sleep_until(schedule.times(first + 1).unwrap().withhold);
+        let mut tick = puller.next_tick().unwrap();
+        assert!(tick.is_late());
+        tick.run(render).unwrap();
+        assert_eq!(tick.commit(), None);
+        clock.sleep_until(clock.now() + 30 * MS);
+        (first, fates(reports))
+    });
+    assert_eq!(
+        fates,
+        [
+            (first, Fate::Committed),
+            (first + 1, Fate::Filled(Reason::Late))
+        ]
+    );
+}
+
+// A tick whose process runs past its last instant is withheld by the clock
+// thread at that instant, with the fill; handed over after it, it is
+// reported withheld late, and its block is not written.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_audio_tick_handed_over_after_its_last_instant_is_withheld() {
+    let (first, fates) = pull_audio("pull-overrun", 480, |puller, clock, schedule, reports| {
+        let mut tick = puller.next_tick().unwrap();
+        let first = tick.index();
+        let withhold = schedule.times(first).unwrap().withhold;
+        tick.run(|t, p| {
+            clock.sleep_until(withhold + MS);
+            render(t, p)
+        })
+        .unwrap();
+        assert!(!tick.is_late());
+        assert_eq!(tick.commit(), None);
+        clock.sleep_until(clock.now() + 30 * MS);
+        (first, fates(reports))
+    });
+    assert_eq!(fates, [(first, Fate::Filled(Reason::Late))]);
+}
+
+// A block longer than half its flow's ring is longer than libmxl writes at
+// once, which the lane names: every write of it fails, and each tick's
+// failed write is reported directly ahead of the tick.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_audio_tick_is_reported_behind_its_failed_writes() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    // A second a tick, longer than half the ring of a flow at any history
+    // below a second.
+    let block = 48000;
+    let overlong = |block| {
+        let dir = domain_dir(&libmxl, "pull-fits");
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule =
+            Schedule::new(math, rate, block, 1, true, Profile::Singleton, timing()).unwrap();
+        let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+        let outputs = vec![audio_output()];
+        let lane = Lane::<u8, _>::new(&domain, schedule, 1, first, taker, vec![], outputs, None);
+        lane.map(|(lane, ..)| lane.overlong()).ok().unwrap()
+    };
+    assert_eq!(overlong(480), None);
+    assert!(overlong(block).is_some_and(|(o, longest)| o == 0 && longest < block));
+    let (first, reports) = pull_audio("pull-overlong", block, |puller, clock, _, reports| {
+        let mut first = None;
+        for _ in 0..3 {
+            let mut tick = puller.next_tick()?;
+            first = first.or(Some(tick.index()));
+            tick.run(render)?;
+            tick.commit();
+        }
+        clock.sleep_until(clock.now() + 3000 * MS);
+        let mut all = Vec::new();
+        while let Some(r) = reports.pop() {
+            all.push(r);
+        }
+        Ok::<_, Stop>((first.unwrap(), all))
+    })
+    .unwrap();
+    let ticks: Vec<_> = reports
+        .iter()
+        .filter(|r| matches!(r, Report::Tick { .. }))
+        .collect();
+    assert_eq!(ticks.len(), 3, "{reports:?}");
+    for (i, k) in (first..first + 3).enumerate() {
+        let at = reports
+            .iter()
+            .position(|r| matches!(r, Report::Tick { tick, .. } if *tick == k))
+            .unwrap();
+        assert!(at > 0, "tick {k}: {reports:?}");
+        assert!(
+            matches!(reports[at - 1], Report::WriteFailed { output: 0, tick } if tick == k),
+            "tick {k} ({i}): {reports:?}"
+        );
     }
 }
 
