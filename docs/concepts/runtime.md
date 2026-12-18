@@ -266,11 +266,11 @@ passed its last instant, past which the lane writes its fill, and under
 `rt.require: fifo` only while every thread that asked for SCHED_FIFO
 runs it. A tick counts as written once it was computed or filled and
 every output's write of it succeeded; a replica's withheld tick does
-not. The process writes `mfdk: ready` and
-`mfdk: not ready` to stderr as it changes. A singleton is not ready from
-a SIGTERM on, a replica from its departure's first `Wait` or `Leave`. It also writes a line for the first failed write of a run of
-them and for ticks a singleton beyond its catch-up budget did not
-compute.
+not. The process writes `mfdk: ready` and `mfdk: not ready` to stderr
+as it changes. A singleton is not ready from a SIGTERM on, a replica
+from its departure's first `Wait`, `Write` or `Leave`. It also writes a
+line for the first failed write of a run of them and for ticks a
+singleton beyond its catch-up budget did not compute.
 
 ## SIGTERM
 
