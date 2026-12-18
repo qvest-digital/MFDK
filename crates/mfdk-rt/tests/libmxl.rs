@@ -3533,7 +3533,7 @@ fn after_a_backward_step_the_tick_thread_idles_a_period_at_a_time() {
     let mut computed = Vec::with_capacity(64);
     let stopped = hard::run(
         &mut lane,
-        |t, p| {
+        |_, t, p| {
             computed.push(t.index());
             stop.store(computed.len() == 10, Ordering::Release);
             copy(t, p)
