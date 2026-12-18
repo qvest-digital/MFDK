@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mfdk_replica::baseline::Splice;
+use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Tick, Timing};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
@@ -600,10 +600,11 @@ pub struct Decider {
     state_missing: bool,
     /// Where each output may switch keys.
     splices: Vec<Splice>,
-    /// Whether each output's units are grains: a grain completes at its
-    /// own tick. Audio pages are not numbered yet, so an audio tick
-    /// completes no unit.
+    /// Whether each output's units are grains, each completed at its own
+    /// tick, or audio pages ([`page`]).
     discrete: Vec<bool>,
+    /// The samples of an audio tick.
+    block: u64,
     asks: Consumer<Held>,
     answers: Producer<(u64, bool)>,
     /// The clock steps the lane's scheduler detects, and the clock guard g
@@ -616,11 +617,12 @@ pub struct Decider {
 
 /// The fence of `replica`'s lane and its decider, for outputs that switch
 /// keys at `splices` and whose units are grains where `discrete` says,
-/// each in output order.
+/// each in output order, else audio pages of ticks of `block` samples.
 pub fn fence(
     replica: &Replica,
     splices: Vec<Splice>,
     discrete: Vec<bool>,
+    block: u64,
 ) -> (ContactFence, Decider) {
     let (ask, asks) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
@@ -640,6 +642,7 @@ pub fn fence(
         decided: vec![None; splices.len()],
         splices,
         discrete,
+        block,
         asks,
         answers: answer,
         clock,
@@ -693,7 +696,7 @@ impl Decider {
             (c.halts(t.start), c.diverged() || self.state_missing)
         };
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
-        let clock = &self.clock;
+        let (block, clock) = (self.block, &self.clock);
         self.exchange.with(|contact, now| {
             clock.set_g(contact.timing(now).g);
             // E, the estimate the leader stamps and names from, is the
@@ -716,7 +719,7 @@ impl Decider {
                     halted,
                     diverged,
                     clock_verified: contact.clock_verified(now),
-                    unit: discrete[output].then_some(Unit::at(held.tick, t.start)),
+                    unit: unit(discrete[output], &splices[output], block, &held, math),
                     boundary: if switch == held.tick {
                         t.start
                     } else {
@@ -734,6 +737,32 @@ impl Decider {
     }
 }
 
+/// The newest unit `held` completes on an output whose units are grains
+/// where `grain`, else audio pages of ticks of `block` samples: a grain
+/// numbered by its tick, a page by its index ([`page`]), from the start of
+/// the tick that holds its first sample at `splice`'s tick rate.
+fn unit(
+    grain: bool,
+    splice: &Splice,
+    block: u64,
+    held: &Held,
+    math: &impl IndexMath,
+) -> Option<Unit> {
+    if grain {
+        return Some(Unit::at(held.tick, held.times.start));
+    }
+    let (page, first) = page(held.tick, block)?;
+    Some(Unit::at(page, math.time_of(splice.rate, first)))
+}
+
+/// The newest audio page that tick `tick` of `block` samples completes,
+/// the page holding its last sample, and the tick holding the page's
+/// first sample; `None` when it completes none.
+fn page(tick: u64, block: u64) -> Option<(u64, u64)> {
+    let end = tick.checked_add(1)?.checked_mul(block)? / PAGE;
+    (end > 0 && end * PAGE > tick * block).then(|| (end - 1, (end - 1) * PAGE / block))
+}
+
 /// A tick's answer from its outputs' decisions: withheld once any output
 /// withholds, committed once every output commits, else none yet.
 fn verdict(decided: &[Option<bool>]) -> Option<bool> {
@@ -749,6 +778,7 @@ fn verdict(decided: &[Option<bool>]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mfdk_time::Harness;
     use serde_json::json;
 
     // The leader reads the keys of each command from the descriptor, so
@@ -804,6 +834,52 @@ mod tests {
         let declared = json!({"clock": {"guardMs": 3}, "components": [{}]});
         assert_eq!(floor(&declared, 0, 20 * MS, true).unwrap().g, 3 * MS);
         assert_eq!(floor(&none, 0, 16 * MS, true).unwrap().d, 8 * MS);
+    }
+
+    // An audio tick completes the page that holds its last sample. Of
+    // 1920 samples, tick 3 completes pages 5 and 6 and is numbered by 6,
+    // whose first sample tick 3 holds too; of 480, tick 2 completes page
+    // 0, begun in tick 0, and tick 1 completes none.
+    #[test]
+    fn an_audio_tick_completes_its_newest_page() {
+        assert_eq!(page(3, 1920), Some((6, 3)));
+        assert_eq!(page(2, 1920), Some((4, 2)));
+        assert_eq!(page(2, 480), Some((0, 0)));
+        assert_eq!(page(1, 480), None);
+        assert_eq!(page(0, 1024), Some((0, 0)));
+    }
+
+    // A grain is numbered by its tick, from the tick's start. An audio
+    // page is numbered by its index, from the start of the tick that holds
+    // its first sample at the tick rate: at 48 kHz, tick 3 of 1920 samples
+    // completes pages 5 and 6 and is numbered by 6, begun in tick 3 at
+    // 120 ms; tick 4 of 480 completes page 1, begun in tick 2 at 20 ms,
+    // which at the sample rate would be 2 samples in.
+    #[test]
+    fn a_tick_completes_the_unit_of_its_newest_grain_or_page() {
+        let tick_rate = |block: u64| Rate::new(48000, block as i64).unwrap();
+        let held = |tick: u64, block: u64| Held {
+            tick,
+            times: mfdk_rt::schedule::Times {
+                start: Harness.time_of(tick_rate(block), tick),
+                end: 0,
+                due: 0,
+                earliest: 0,
+                bound: 0,
+                withhold: 0,
+            },
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+        };
+        let of = |grain: bool, block: u64, tick: u64| {
+            let splice = Splice::new(0, tick_rate(block), block, !grain);
+            unit(grain, &splice, block, &held(tick, block), &Harness)
+        };
+        assert_eq!(of(true, 1920, 7), Some(Unit::at(7, 280 * MS)));
+        assert_eq!(of(false, 1920, 3), Some(Unit::at(6, 120 * MS)));
+        assert_eq!(of(false, 480, 4), Some(Unit::at(1, 20 * MS)));
+        assert_eq!(of(false, 480, 1), None);
     }
 
     // One output that withholds withholds the tick; it commits once every

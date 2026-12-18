@@ -655,7 +655,7 @@ where
         .collect();
     let (fence, mut decider) = match &replica {
         Some((r, _)) => {
-            let (fence, decider) = replica::fence(r, splices.clone(), discrete);
+            let (fence, decider) = replica::fence(r, splices.clone(), discrete, block);
             (
                 Some(Box::new(fence) as Box<dyn Fence + Send>),
                 Some(decider),
