@@ -103,8 +103,12 @@ impl Catch {
                 }
             }
         }
-        // A full ring drops the newest skip: that tick is still HALTED,
-        // which the lane never commits.
+        // A full ring drops the newest skip. The lane withholds that tick
+        // all the same, as HALTED is Suspect, but the decider is not told:
+        // where the commands no longer halt the tick, it takes it as
+        // processed. The ring holds 64 skips and each fence ask takes off
+        // those up to its tick, so it fills only once 64 skipped ticks in
+        // a row reach no fence ask.
         let _ = self.skips.push(start);
         HALTED
     }
