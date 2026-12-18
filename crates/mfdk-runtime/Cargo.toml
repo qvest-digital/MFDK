@@ -18,7 +18,7 @@ mfdk-time = { path = "../mfdk-time" }
 mxl-sys = { path = "../mxl-sys" }
 serde_json = "1"
 # The replica's log runtime.
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "time"] }
 # ring builds with a C compiler alone.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # The membership and node types of the log, pinned as mfdk-replica pins them.

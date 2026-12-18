@@ -13,6 +13,7 @@
 //! <dir>/log         frames: votes, entries, truncations, the purge point
 //! <dir>/snapshot    one frame of snapshot metadata, then the state bytes
 //! <dir>/incarnation the voter's incarnation, once drawn
+//! <dir>/held        written when the store is emptied holding records, never removed
 //! ```
 
 use std::collections::BTreeMap;
@@ -43,6 +44,7 @@ const CONFIG_FILE: &str = "config";
 const LOG_FILE: &str = "log";
 const SNAPSHOT_FILE: &str = "snapshot";
 const INCARNATION_FILE: &str = "incarnation";
+const HELD_FILE: &str = "held";
 
 /// A function's maximum state size when it declares none: the product
 /// state as the state codec encodes it.
@@ -243,7 +245,13 @@ impl Store {
                 .open(dir.join(LOG_FILE))?
                 .set_len(whole)?;
         }
-        for name in [LOG_FILE, SNAPSHOT_FILE, CONFIG_FILE, INCARNATION_FILE] {
+        for name in [
+            LOG_FILE,
+            SNAPSHOT_FILE,
+            CONFIG_FILE,
+            INCARNATION_FILE,
+            HELD_FILE,
+        ] {
             match fs::remove_file(dir.join(format!("{name}.tmp"))) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -284,8 +292,23 @@ impl Store {
 
     /// Whether the store holds nothing: no vote, no entry, no snapshot.
     pub fn is_empty(&self) -> bool {
-        let g = self.lock();
-        g.vote.is_none() && g.purged.is_none() && g.entries.is_empty() && g.snapshot.is_none()
+        self.lock().is_empty()
+    }
+
+    /// Whether the store was emptied while it held a vote, an entry or a
+    /// snapshot. An empty store that held them is one emptied in place,
+    /// never one that holds no set's records yet.
+    ///
+    /// ```
+    /// use mfdk_replica::store::Store;
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let store = Store::open(dir.path(), 1 << 20).unwrap();
+    /// store.incarnation(|| 7).unwrap();
+    /// store.empty().unwrap();
+    /// assert!(!store.held(), "it held nothing");
+    /// ```
+    pub fn held(&self) -> bool {
+        self.lock().dir.join(HELD_FILE).exists()
     }
 
     /// Whether a write was refused for the bound. openraft stops at the
@@ -430,9 +453,14 @@ impl Store {
     /// Empties the store in place: its incarnation, snapshot, log and vote
     /// go, in that order, its format and config hash stay. The voter exits
     /// next, and its next start draws a fresh incarnation, so it never
-    /// answers as the voter that acked what the store held.
+    /// answers as the voter that acked what the store held. A store that
+    /// holds a vote, an entry or a snapshot records that first
+    /// ([`Store::held`]), and no emptying removes the record.
     pub fn empty(&self) -> Result<(), Error> {
         let mut g = self.lock();
+        if !g.is_empty() {
+            write_by_rename(&g.dir, HELD_FILE, &[])?;
+        }
         for name in [INCARNATION_FILE, SNAPSHOT_FILE] {
             match fs::remove_file(g.dir.join(name)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
@@ -629,6 +657,13 @@ impl Drop for PurgeHold {
 }
 
 impl Inner {
+    fn is_empty(&self) -> bool {
+        self.vote.is_none()
+            && self.purged.is_none()
+            && self.entries.is_empty()
+            && self.snapshot.is_none()
+    }
+
     fn due(&self) -> bool {
         let (bytes, entries) = self.since;
         bytes >= self.every || entries >= SNAPSHOT_ENTRIES
@@ -1428,5 +1463,24 @@ mod tests {
         let store = Store::open(dir.path(), 4 << 20).unwrap();
         assert!(store.is_empty(), "nothing comes back after a restart");
         assert_eq!(store.incarnation(|| 2).unwrap(), 2);
+    }
+
+    // A store emptied while it holds records keeps that it held them
+    // across a reopen and every later emptying, so an emptied store is
+    // never taken for one that holds no set's records yet.
+    #[test]
+    fn an_emptied_store_keeps_that_it_held_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        store.incarnation(|| 1).unwrap();
+        store.keep(vec![entry(1, b"a")]).unwrap();
+        store.empty().unwrap();
+        assert!(store.held());
+        drop(store);
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        assert!(store.is_empty() && store.held());
+        assert_eq!(store.incarnation(|| 2).unwrap(), 2);
+        store.empty().unwrap();
+        assert!(store.held());
     }
 }

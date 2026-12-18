@@ -43,6 +43,10 @@ persistent volume.
   current one, plus 8 MiB of log. With the default maximum state of
   1 MiB and the MFDK's own 1 MiB that is 12 MiB. A write past the bound
   is refused whole, with the error `store_full` and exit code 70.
+- A store emptied in place, for `store_full` or a stranded log, loses
+  its incarnation, snapshot, log and vote. One that held any of them
+  first records that it did, and no later emptying removes the record,
+  so an emptied store is never taken for one that held nothing yet.
 - The bound counts bytes, and tmpfs charges each file in whole pages.
   The `emptyDir`'s `sizeLimit` is twice the bound, so kubelet eviction
   never comes before `store_full`.

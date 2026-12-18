@@ -1044,6 +1044,7 @@ dependencies = [
  "mfdk-rt",
  "mfdk-time",
  "mxl-sys",
+ "openraft",
  "rcgen",
  "tokio",
  "tokio-rustls",

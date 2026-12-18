@@ -234,16 +234,11 @@ fn replica(
                  so the booking gives it no member flows"
             ))
         })?;
-    let hex = hash.strip_prefix("sha256:").unwrap_or_default();
-    let mut config_hash = [0u8; 32];
-    for (i, b) in config_hash.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("a sha256 digest");
-    }
     Ok(Replica {
         witness,
         engines,
         slot,
-        config_hash,
+        config_hash: crate::replica::digest(hash).expect("config_hash renders a sha256 digest"),
     })
 }
 

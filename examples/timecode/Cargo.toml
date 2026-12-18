@@ -16,6 +16,8 @@ mfdk-replica = { path = "../../crates/mfdk-replica" }
 mfdk-rt = { path = "../../crates/mfdk-rt" }
 mfdk-time = { path = "../../crates/mfdk-time", features = ["harness"] }
 mxl-sys = { path = "../../crates/mxl-sys" }
+# The configurations in an engine's log, pinned as mfdk-replica pins them.
+openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
 # A set's instance CA and voter certificates, and its witness.
 rcgen = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread"] }

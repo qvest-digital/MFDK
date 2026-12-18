@@ -3,6 +3,7 @@
 //! the process writes its flow until a SIGTERM, then removes it and exits
 //! 0, or exits 75 on a domain it cannot open.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use std::{fs, process, ptr, thread};
 
 use mfdk_mxl::domain::Domain;
+use mfdk_mxl::flow::Format;
 use mfdk_mxl::member_flow_id;
 use mfdk_replica::contact::Timing;
 use mfdk_replica::node_id;
@@ -19,6 +21,7 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlGrainInfo};
+use openraft::{EntryPayload, RaftLogReader};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -422,8 +425,8 @@ impl Set {
         runtime.block_on(Witness::start(params)).unwrap()
     }
 
-    /// Runs every engine until each writes its member flow and the set
-    /// forms, then ends each with a SIGTERM, exit 0.
+    /// Runs every engine until each writes its member flow, the set forms
+    /// and slot 0 commits ticks, then ends each with a SIGTERM, exit 0.
     fn run(&self) {
         let mut children = Engines(
             self.engines
@@ -446,6 +449,10 @@ impl Set {
         }
         // The set forms within a few of the leader's 100 ms turns.
         thread::sleep(Duration::from_secs(2));
+        // Slot 0 started the set and commits. Every other engine starts
+        // later, withdraws, and resumes only once a baseline names it,
+        // which no leader does yet.
+        self.commit_alike(1);
         for (child, _) in &mut children.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
@@ -453,10 +460,60 @@ impl Set {
         for (child, _) in &mut children.0 {
             assert_eq!(wait(child, Duration::from_secs(25)), Some(0));
         }
-        // Each engine's store holds the log the leader replicated to it.
+        // Each engine's store holds the log the leader replicated to it,
+        // which ends in a configuration of every voter of the set.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         for k in 0..self.engines.len() {
-            let store = Store::open(&self.dir.join(k.to_string()), store_bound(1 << 20)).unwrap();
+            let mut store =
+                Store::open(&self.dir.join(k.to_string()), store_bound(1 << 20)).unwrap();
             assert!(!store.is_empty(), "engine {k} holds no log");
+            let log = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
+            let voters = log.iter().rev().find_map(|e| match &e.payload {
+                EntryPayload::Membership(m) => Some(m.voter_ids().count()),
+                _ => None,
+            });
+            assert_eq!(voters, Some(self.voters.len()), "engine {k}");
+        }
+    }
+
+    /// Waits up to 10 s for ten ticks each of the first `committing`
+    /// engines committed to its member flow, and checks that a tick two
+    /// engines committed is the same grain on both. A withheld tick is an
+    /// INVALID grain, which reads as none.
+    fn commit_alike(&self, committing: usize) {
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&libmxl, &self.dir.join("mxl")).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
+        let readers: Vec<_> = (0..self.engines.len() as u32)
+            .map(|k| {
+                let member = member_flow_id(FLOW, k);
+                domain.reader(&member, Format::Data, rate).unwrap()
+            })
+            .collect();
+        let mut alike = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alike.len() < 10 {
+            assert!(
+                Instant::now() < deadline,
+                "ticks slots 0 to {} committed: {alike:?}",
+                committing - 1
+            );
+            let head = readers.iter().map(|r| r.head().unwrap()).min().unwrap();
+            for k in head.saturating_sub(16)..=head {
+                let grains: Vec<Option<Vec<u8>>> = readers
+                    .iter()
+                    .map(|r| r.grain(k).ok().map(|g| g.payload.to_vec()))
+                    .collect();
+                let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
+                assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
+                if grains[..committing].iter().all(Option::is_some) {
+                    alike.insert(k);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -509,8 +566,7 @@ fn pki(dir: &Path) {
 
 // Three lockstep engines form a set: slot 0 initialises it, adds the
 // other two and promotes them; each engine writes the member flow of its
-// slot, turns ready once a tick commits through the fence, and ends clean
-// on a SIGTERM.
+// slot, slot 0 commits ticks to it, and each ends clean on a SIGTERM.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_lockstep_set_of_three_runs() {
@@ -533,9 +589,16 @@ fn a_two_plus_witness_set_runs() {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_restarted_under_another_config_is_refused() {
     let set = Set::new("edited", 3, false);
-    let store = Store::open(&set.dir.join("0"), store_bound(1 << 20)).unwrap();
-    store.bind_config(&[0; 32]).unwrap();
+    let open = || Store::open(&set.dir.join("0"), store_bound(1 << 20)).unwrap();
+    open().bind_config(&[0; 32]).unwrap();
     refused(&set.engines[0].run(), "another config hash");
+    let store = open();
+    store
+        .bind_config(&[0; 32])
+        .expect("the store is still bound");
+    store
+        .incarnation(|| unreachable!("the store kept its incarnation"))
+        .unwrap();
 }
 
 // An engine is a slot of a set the profile allows: a pod name past the

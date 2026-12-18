@@ -463,7 +463,8 @@ mod tests {
 
     // A full store is emptied before the witness exits 70, incarnation
     // record included, so it comes back as a fresh incarnation with room
-    // to append; a store it refuses to read is kept for a look.
+    // to append, and keeps that it held records; a store it refuses to
+    // read is kept for a look.
     #[test]
     fn a_full_store_is_emptied_before_the_exit_and_a_refused_one_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -480,7 +481,7 @@ mod tests {
         assert!(store.is_full());
         let err = store.stopped().unwrap_err();
         assert_eq!(err.exit_code(), 70);
-        assert!(store.is_empty());
+        assert!(store.is_empty() && store.held());
         assert!(!dir.path().join("incarnation").exists());
 
         let dir = tempfile::tempdir().unwrap();

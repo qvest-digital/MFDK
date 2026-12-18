@@ -34,16 +34,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
+use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
-use mfdk_describe::descriptor::compute_at;
+use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
 use mfdk_describe::tick::Entry;
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
+use mfdk_replica::baseline::Splice;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
-    Error as LaneError, Fate, Fence, InputSpec, Lane, OutputSpec, Report, Stop, continuous_rate,
+    Error as LaneError, Fate, Fence, InputSpec, Lane, OutputSpec, POLL_NS, Report, Stop,
+    continuous_rate,
 };
 use mfdk_rt::params::{Slot, feed};
 use mfdk_rt::pull::{self, Puller};
@@ -360,6 +363,8 @@ struct ClockDomain {
     /// C(B): the declared `computeUs`, which is at the largest block,
     /// scaled to the booked block.
     compute: u64,
+    compute_us: u32,
+    block_max: u64,
 }
 
 /// The descriptor's one clock domain at the booking's `values`, refused
@@ -431,6 +436,8 @@ fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<C
         // At most computeUs in ns, the booked block being at most the
         // largest.
         compute: u64::try_from(compute_at(compute_us, block, block_max)).unwrap_or(u64::MAX),
+        compute_us,
+        block_max,
     })
 }
 
@@ -466,13 +473,15 @@ where
         block,
         depth,
         compute,
+        compute_us,
+        block_max,
     } = clock_domain(&booking.descriptor, &booking.values, execution)?;
     half_tick(
         &booking.descriptor,
         booking.replica.as_ref(),
         rate,
         block,
-        compute,
+        (compute_us, block_max),
     )?;
     let hard_rt = execution == "hard-rt";
     let capabilities = component["rt"]["mode"] == "capabilities";
@@ -553,10 +562,15 @@ where
                 descriptor: &booking.descriptor,
                 timing,
             };
-            Some((
-                replica::Replica::start(setup, |n| env::var(n).ok())?,
-                timing,
-            ))
+            let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
+            if r.emptied {
+                eprintln!(
+                    "mfdk: slot 0's store was emptied after it held the set: \
+                     waiting for restart empty, which this version does not run, \
+                     every tick withheld"
+                );
+            }
+            Some((r, timing))
         }
         None => None,
     };
@@ -611,14 +625,26 @@ where
     {
         return Err(Exit::error("the first params were not armed"));
     }
+    let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
+        .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
     let discrete: Vec<bool> = outputs
         .iter()
         .map(|o| !matches!(o.def.essence, Essence::Audio { .. }))
         .collect();
-    let fence = replica.as_ref().map(|(r, _)| {
-        let fence = replica::ContactFence::new(r.exchange.clone(), r.commands.clone(), discrete);
-        Box::new(fence) as Box<dyn Fence + Send>
-    });
+    let splices: Vec<Splice> = (0..)
+        .zip(&discrete)
+        .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
+        .collect();
+    let (fence, mut decider) = match &replica {
+        Some((r, _)) => {
+            let (fence, decider) = replica::fence(r, splices, discrete);
+            (
+                Some(Box::new(fence) as Box<dyn Fence + Send>),
+                Some(decider),
+            )
+        }
+        None => (None, None),
+    };
     feeder.cover(u64::MAX);
     let (mut lane, mut reports, opener_end) = Lane::build(
         &domain, schedule, depth, first, taker, inputs, outputs, fence,
@@ -647,6 +673,20 @@ where
         priority: hard_rt.then_some(priority),
     };
     let ended = thread::scope(|s| {
+        if let Some(decider) = decider.as_mut() {
+            let (stop, math) = (&stop, &math);
+            let spawned = thread::Builder::new()
+                .name("fence".into())
+                .spawn_scoped(s, move || {
+                    while !stop.load(Ordering::Acquire) {
+                        decider.turn(math);
+                        thread::sleep(Duration::from_nanos(POLL_NS));
+                    }
+                });
+            if let Err(e) = spawned {
+                return Exit::error(format!("the fence thread: {e}"));
+            }
+        }
         // The lane's threads, then the release of its writers: from a
         // signal on, all of it within T_drain.
         let lane_end = s.spawn(|| {
@@ -675,6 +715,8 @@ where
         let mut settled = Settled::default();
         let mut was_ready = false;
         let mut term = None;
+        let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
+        let mut told_late = 0;
         while !lane_end.is_finished() {
             if let Some(at) = term {
                 if Instant::now().duration_since(at) > T_DRAIN {
@@ -714,6 +756,14 @@ where
                     eprintln!("mfdk: {line}");
                 }
             }
+            if let Some(n) = late.as_ref().map(|l| l.load(Ordering::Relaxed))
+                && n > told_late
+            {
+                eprintln!(
+                    "mfdk: {n} ticks committed on the contact core after the lane withheld them"
+                );
+                told_late = n;
+            }
             while let Some((input, absent)) = reports.refused() {
                 let name = &booking.inputs[input].name;
                 eprintln!("mfdk: input {name}: {}", not_opened(&absent));
@@ -741,21 +791,29 @@ fn tick_ns(rate: Rate, block: u64) -> u64 {
 }
 
 /// Refuses a redundant booking of an `unbounded` component whose compute
-/// at the booked block, `compute` ns, exceeds half its tick: a joiner
-/// replays the log at twice real time or more on a thread that is not
-/// RT. A singleton is never refused for it.
+/// at the booked block exceeds half its tick, by the check `mfdk check`
+/// runs ([`within_half_tick`]), `declared` being `computeUs` and the
+/// largest block: a joiner replays the log at twice real time or more on
+/// a thread that is not RT. A singleton is never refused for it.
 fn half_tick(
     descriptor: &Value,
     replica: Option<&start::Replica>,
     rate: Rate,
     block: u64,
-    compute: u64,
+    declared: (u32, u64),
 ) -> Result<(), Exit> {
     let unbounded = descriptor["components"][0]["state"]["class"] == "unbounded";
-    let tau = tick_ns(rate, block);
-    if replica.is_some() && unbounded && compute.saturating_mul(2) > tau {
+    let (compute_us, block_max) = declared;
+    let rational = Rational::new(rate.numerator(), rate.denominator());
+    if replica.is_some()
+        && unbounded
+        && within_half_tick(compute_us, block_max, rational, block) != Some(true)
+    {
         return Err(Exit::refused(format!(
-            "compute_exceeds_half_tick: {compute} ns at block {block} exceeds half the {tau} ns tick"
+            "compute_exceeds_half_tick: {compute_us} us at block {block_max} exceeds half \
+             the tick at block {block} and rate {}/{}",
+            rate.numerator(),
+            rate.denominator()
         )));
     }
     Ok(())
@@ -1388,16 +1446,21 @@ mod tests {
 
     // At 50/1 a tick is 20 ms: an unbounded component computing more than
     // 10 ms is refused in lockstep and 2 + W alike, never as a singleton,
-    // and a bounded one never.
+    // and a bounded one never. At 48 kHz in blocks of up to 48, 500 us at
+    // block 48 is exactly half the tick at block 16, though C(B) and the
+    // tick do not divide in ns: admitted, as `mfdk check` admits it.
     #[test]
     fn a_redundant_unbounded_booking_computes_within_half_a_tick() {
-        let rate = Rate::new(50, 1).unwrap();
-        assert_eq!(tick_ns(rate, 1), 20_000_000);
-        for (class, witness, compute, refused) in [
-            ("unbounded", false, 10_000_001, true),
-            ("unbounded", true, 10_000_001, true),
-            ("unbounded", false, 10_000_000, false),
-            ("bounded", true, 19_000_000, false),
+        let fifty = Rate::new(50, 1).unwrap();
+        let audio = Rate::new(48_000, 1).unwrap();
+        assert_eq!(tick_ns(fifty, 1), 20_000_000);
+        for (class, witness, rate, block, declared, refused) in [
+            ("unbounded", false, fifty, 1, (10_001, 1), true),
+            ("unbounded", true, fifty, 1, (10_001, 1), true),
+            ("unbounded", false, fifty, 1, (10_000, 1), false),
+            ("bounded", true, fifty, 1, (19_000, 1), false),
+            ("unbounded", false, audio, 16, (500, 48), false),
+            ("unbounded", true, audio, 16, (501, 48), true),
         ] {
             let replica = start::Replica {
                 witness,
@@ -1406,8 +1469,8 @@ mod tests {
                 config_hash: [0; 32],
             };
             let d = json!({"components": [{"state": {"class": class}}]});
-            let e = half_tick(&d, Some(&replica), rate, 1, compute).err();
-            assert_eq!(e.is_some(), refused, "{class} {witness} {compute}");
+            let e = half_tick(&d, Some(&replica), rate, block, declared).err();
+            assert_eq!(e.is_some(), refused, "{class} {witness} {declared:?}");
             if let Some(e) = e {
                 assert_eq!(e.code, exit::REFUSED);
                 assert!(
@@ -1416,7 +1479,7 @@ mod tests {
                     e.message
                 );
             }
-            assert!(half_tick(&d, None, rate, 1, compute).is_ok());
+            assert!(half_tick(&d, None, rate, block, declared).is_ok());
         }
     }
 

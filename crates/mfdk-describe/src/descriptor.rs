@@ -397,7 +397,10 @@ impl Admission {
                 format!("compute exceeds the throughput bound C + f <= tau at {at}"),
             ));
         }
-        if self.half_tick && product(&[2, compute])? > tick {
+        if self.half_tick
+            && !within_half_tick(self.compute_us, self.block_max, rate, block)
+                .ok_or_else(overflow)?
+        {
             return Err((
                 "computeUs",
                 format!(
@@ -503,6 +506,40 @@ fn default_state_decodes<S: State + Default>() -> Result<(), DescribeError> {
         ));
     }
     Ok(())
+}
+
+/// Whether C(B) <= tau / 2 at `rate` n/d and the booked `block` B, for a
+/// domain declaring `compute_us` at its largest block `block_max`, both
+/// sides multiplied by n and `block_max` so that nothing rounds:
+/// `2 x compute_us x B x 1000 x n <= B x 10^9 x d x block_max`. `mfdk
+/// check` and the runtime's start-time check both call it, so a refusal
+/// at start cannot follow a green check. `None` when a product overflows
+/// 128 bits or the rate is not above zero.
+///
+/// ```
+/// use mfdk_describe::declare::Rational;
+/// use mfdk_describe::descriptor::within_half_tick;
+///
+/// // 48 kHz in blocks of up to 48: at a booked block of 16, C(B) is
+/// // 166 666.7 ns and the tick 333 333.3 ns, exactly twice it.
+/// let rate = Rational::new(48_000, 1);
+/// assert_eq!(within_half_tick(500, 48, rate, 16), Some(true));
+/// assert_eq!(within_half_tick(501, 48, rate, 16), Some(false));
+/// ```
+pub fn within_half_tick(
+    compute_us: u32,
+    block_max: u64,
+    rate: Rational,
+    block: u64,
+) -> Option<bool> {
+    let (num, den) = (i128::from(rate.numerator), i128::from(rate.denominator));
+    if num <= 0 || den <= 0 {
+        return None;
+    }
+    let product = |factors: &[i128]| factors.iter().try_fold(1i128, |p, f| p.checked_mul(*f));
+    let (b, b_max) = (i128::from(block), i128::from(block_max));
+    let compute = product(&[2, i128::from(compute_us), b, 1000, num])?;
+    Some(compute <= product(&[b, 1_000_000_000, den, b_max])?)
 }
 
 /// C(B): the compute per tick at block `block`, in nanoseconds rounded up,

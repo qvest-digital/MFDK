@@ -1,271 +1,72 @@
 //! A replica set's control plane in one process, over loopback TLS: three
 //! lockstep engines, and two engines with a witness.
 
-use std::fs;
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use mfdk_replica::contact::Timing;
-use mfdk_replica::exchange::tai_now;
-use mfdk_replica::store::{Store, store_bound};
-use mfdk_replica::witness::{self, Params, Witness};
-use mfdk_replica::{NodeId, node_id};
-use mfdk_rt::lane::{Fence, Held};
-use mfdk_rt::schedule::Times;
-use mfdk_runtime::exit::REFUSED;
-use mfdk_runtime::replica::{ContactFence, Replica, Setup};
-use mfdk_runtime::start;
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-};
-use serde_json::{Value, json};
-use tempfile::TempDir;
-use tokio_rustls::rustls::crypto::ring;
+use common::{Set, TIMING, decide, fences, formed};
+use mfdk_replica::NodeId;
+use mfdk_replica::entry::{Body, Entry};
+use mfdk_runtime::exit::{INVARIANT, REFUSED};
+use mfdk_runtime::replica::Replica;
+use openraft::{EntryPayload, RaftLogReader};
 
-const MS: u64 = 1_000_000;
-const MAX_STATE: u64 = 1 << 20;
-const CLUSTER: &str = "set";
-/// The design's start timing times 100, so a stall of a runner without
-/// real-time scheduling changes no outcome.
-const TIMING: Timing = Timing {
-    w: 2000 * MS,
-    g: 1000 * MS,
-    d: 1000 * MS,
-    m: 0,
-    cap: 5000 * MS,
-};
+type LogEntry = openraft::Entry<mfdk_replica::TypeConfig>;
 
-fn descriptor() -> Value {
-    json!({"components": [{"state": {"class": "stateless", "maxBytes": MAX_STATE}}]})
-}
-
-/// An address on loopback that nothing listens on.
-fn free() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
-}
-
-/// The voters of a set and what each needs to start.
-struct Set {
-    dir: TempDir,
-    engines: u32,
-    witness: bool,
-    /// Each voter's node id, log address and contact address; the
-    /// witness last.
-    voters: Vec<(NodeId, String, String)>,
-}
-
-impl Set {
-    fn new(engines: u32, witness: bool) -> Set {
-        let dir = TempDir::new().unwrap();
-        pki(dir.path());
-        let voters = (0..engines + u32::from(witness))
-            .map(|k| {
-                let slot = if k < engines {
-                    k.to_string()
-                } else {
-                    witness::SLOT.into()
-                };
-                let store = Store::open(&dir.path().join(&slot), store_bound(MAX_STATE)).unwrap();
-                let incarnation = store.incarnation(|| u64::from(k) + 1).unwrap();
-                (node_id(CLUSTER, &slot, incarnation), free(), free())
-            })
-            .collect();
-        Set {
-            dir,
-            engines,
-            witness,
-            voters,
-        }
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
-    }
-
-    /// Every voter but `k`, as `MFDK_PEERS` lists them.
-    fn peers(&self, k: usize) -> String {
-        let others = self.voters.iter().enumerate().filter(|(i, _)| *i != k);
-        let list: Vec<String> = others
-            .map(|(_, (id, log, contact))| format!("{id}={log}/{contact}"))
-            .collect();
-        list.join(",")
-    }
-
-    fn engine(&self, k: u32, config_hash: [u8; 32]) -> Result<Replica, mfdk_runtime::exit::Exit> {
-        let replica = start::Replica {
-            witness: self.witness,
-            engines: self.engines,
-            slot: k,
-            config_hash,
-        };
-        let (_, log, contact) = &self.voters[k as usize];
-        let peers = self.peers(k as usize);
-        let var = |name: &str| {
-            Some(match name {
-                "MFDK_CLUSTER_ID" => CLUSTER.into(),
-                "MFDK_STORE" => self.path(&k.to_string()).display().to_string(),
-                "MFDK_PEER_LISTEN" => log.clone(),
-                "MFDK_CONTACT_LISTEN" => contact.clone(),
-                "MFDK_PEERS" => peers.clone(),
-                "MFDK_TLS_CERT" => self.path("cert.pem").display().to_string(),
-                "MFDK_TLS_KEY" => self.path("key.pem").display().to_string(),
-                "MFDK_TLS_CA" => self.path("ca.pem").display().to_string(),
-                _ => return None,
-            })
-        };
-        let descriptor = descriptor();
-        let setup = Setup {
-            replica: &replica,
-            descriptor: &descriptor,
-            timing: TIMING,
-        };
-        Replica::start(setup, var)
-    }
-
-    /// Starts the witness on `runtime`.
-    fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
-        let (_, log, contact) = self.voters.last().unwrap();
-        #[allow(deprecated)]
-        let provider = std::sync::Arc::new(ring::default_provider());
-        let file = |n: &str| self.path(n).display().to_string();
-        let (acceptor, connector) = mfdk_replica::net::tls(
-            provider,
-            &file("cert.pem"),
-            &file("key.pem"),
-            &file("ca.pem"),
-        )
+/// The entries of `r`'s log, in index order.
+fn log(r: &Replica) -> Vec<LogEntry> {
+    let mut store = r.store.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
         .unwrap();
-        let peers = self.voters[..self.engines as usize]
-            .iter()
-            .map(|(id, _, contact)| witness::Peer {
-                id: *id,
-                contact: contact.clone(),
-            })
-            .collect();
-        let params = Params {
-            cluster: CLUSTER.into(),
-            store: self.path(witness::SLOT),
-            peers,
-            listener: TcpListener::bind(log).unwrap(),
-            contact: TcpListener::bind(contact).unwrap(),
-            acceptor,
-            connector,
-            timing: TIMING,
-            draw: || unreachable!("the store records its incarnation"),
-        };
-        runtime.block_on(Witness::start(params)).unwrap()
-    }
-
-    fn ids(&self) -> std::collections::BTreeSet<NodeId> {
-        self.voters.iter().map(|(id, _, _)| *id).collect()
-    }
+    runtime.block_on(store.try_get_log_entries(0..)).unwrap()
 }
 
-/// An instance CA and one leaf for every voter, as PEM files in `dir`.
-fn pki(dir: &Path) {
-    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
-    let key = KeyPair::generate().unwrap();
-    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
-    leaf.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-    let leaf = leaf.signed_by(&key, &ca).unwrap();
-    fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
-    fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
-    fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
-}
-
-/// Waits up to 20 s for `leader`'s log to hold `voters` as its voters.
-fn formed(replicas: &[Replica], voters: &std::collections::BTreeSet<NodeId>) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let found = replicas.iter().any(|r| {
-            let m = r.raft.metrics().borrow().clone();
-            let have: std::collections::BTreeSet<NodeId> =
-                m.membership_config.membership().voter_ids().collect();
-            m.current_leader == Some(r.id) && &have == voters
-        });
-        if found {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no leader with voters {voters:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Decides tick `tick`, due 100 ms from now, on every fence with the
-/// digest each computed, and returns whether each committed it.
-fn decide(fences: &mut [ContactFence], tick: u64, digests: [u64; 3]) -> Vec<bool> {
-    let start = tai_now() + 20 * MS;
-    let end = start + 20 * MS;
-    let times = Times {
-        start,
-        end,
-        due: end,
-        earliest: end,
-        bound: end + TIMING.d,
-        withhold: end + TIMING.d + TIMING.w,
+/// Whether `e` is the timing entry of [`TIMING`].
+fn timing(e: &LogEntry) -> bool {
+    let EntryPayload::Normal(bytes) = &e.payload else {
+        return false;
     };
-    let mut decided = vec![None; fences.len()];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while decided.contains(&None) {
-        assert!(
-            Instant::now() < deadline,
-            "tick {tick} undecided: {decided:?}"
-        );
-        for (k, fence) in fences.iter_mut().enumerate() {
-            let held = Held {
-                tick,
-                times,
-                allowance: 0,
-                digest: digests[k],
-                may_commit_through: true,
-            };
-            if decided[k].is_none() {
-                decided[k] = fence.decide(&held, tai_now());
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    decided.into_iter().map(Option::unwrap).collect()
+    matches!(Entry::decode(bytes).map(|e| e.body), Ok(Body::Timing { timing, .. }) if timing == TIMING)
 }
 
 // Slot 0 initialises the set alone; its leader enters the first timing
 // entry, adds every other engine and promotes each as it catches up,
-// until the three are voters. An engine restarted on its store with
-// another config hash is refused with exit 78.
+// until the three are voters. The timing entry is in every engine's log,
+// ahead of the first configuration of more than one voter. An engine
+// restarted on its store with another config hash is refused with
+// exit 78.
 #[test]
 fn three_lockstep_engines_form_a_set() {
     let set = Set::new(3, false);
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     for r in &replicas {
-        assert_eq!(r.exchange.with(|c, now| c.timing(now)), TIMING);
+        assert!(
+            log(r).iter().any(timing),
+            "no timing entry in {}'s log",
+            r.id
+        );
     }
+    let first = log(&replicas[0]);
+    let voters = |e: &LogEntry| matches!(&e.payload, EntryPayload::Membership(m) if m.voter_ids().count() > 1);
+    assert!(first.iter().position(timing) < first.iter().position(voters));
     // Once the set is in contact, a tick every engine computed alike
     // commits on each. Ticks before that are withheld: a peer that held
     // this voter silent within g voids its echoes. With no rank order
     // committed every engine holds rank 0, so a digest one engine alone
     // differs in leaves each without evidence, and every engine withholds.
-    let mut fences: Vec<ContactFence> = replicas
-        .iter()
-        .map(|r| ContactFence::new(r.exchange.clone(), r.commands.clone(), vec![true]))
-        .collect();
+    let mut fences = fences(&replicas);
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut tick = 0;
-    while decide(&mut fences, tick, [5, 5, 5]) != [true, true, true] {
+    while decide(&mut fences, tick, [5, 5, 5]).0 != [true, true, true] {
         assert!(Instant::now() < deadline, "no tick committed");
         tick += 1;
     }
-    assert_eq!(decide(&mut fences, tick + 1, [5, 5, 6]), [false; 3]);
+    assert_eq!(decide(&mut fences, tick + 1, [5, 5, 6]).0, [false; 3]);
+    drop(fences);
     let mut replicas = replicas;
     replicas.pop().unwrap().stop();
     let e = set.engine(2, [8; 32]).err().expect("another config hash");
@@ -273,6 +74,153 @@ fn three_lockstep_engines_form_a_set() {
     for r in replicas {
         r.stop();
     }
+}
+
+// A learner that reports another config hash, a replica of another
+// booking, is never promoted: the leader stays the one voter while both
+// learners are in its configuration, the one of its own hash caught up.
+#[test]
+fn a_learner_of_another_config_hash_is_not_promoted() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = [[7; 32], [7; 32], [8; 32]]
+        .into_iter()
+        .zip(0..)
+        .map(|(hash, k)| set.engine(k, hash).unwrap())
+        .collect();
+    let ids: Vec<NodeId> = replicas.iter().map(|r| r.id).collect();
+    let leader = &replicas[0];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let m = leader.raft.metrics().borrow().clone();
+        let learners: BTreeSet<NodeId> = m.membership_config.membership().learner_ids().collect();
+        let heard = leader
+            .exchange
+            .with(|c, _| c.same_config(ids[1]) && c.heard(ids[2]).is_some());
+        if learners == BTreeSet::from([ids[1], ids[2]]) && heard {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the learners were not heard");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Ten of the leader's turns.
+    std::thread::sleep(Duration::from_secs(1));
+    let m = leader.raft.metrics().borrow().clone();
+    let voters: BTreeSet<NodeId> = m.membership_config.membership().voter_ids().collect();
+    assert_eq!(voters, BTreeSet::from([ids[0]]));
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// In a set of an unbounded component only the engine that started the
+// set, slot 0 on an empty store, computes from the set's state. The
+// others compute from a Default state the set never had, and no join
+// hands them the set's state yet, so they withhold every tick while
+// slot 0 commits.
+#[test]
+fn only_the_engine_that_started_an_unbounded_set_commits() {
+    let set = Set::of("unbounded", 3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    let missing: Vec<bool> = replicas.iter().map(|r| r.state_missing).collect();
+    assert_eq!(missing, [false, true, true]);
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    loop {
+        let (decided, _) = decide(&mut fences, tick, [0, 0, 0]);
+        assert_eq!(decided[1..], [false, false], "tick {tick}");
+        if decided[0] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "slot 0 committed no tick");
+        tick += 1;
+    }
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Slot 0 restarted on a store emptied when full, after it held the set,
+// does not start the set again. Started anew, it would be the one voter of
+// a set of its own and commit output computed from a Default state, while
+// the set's other engines withhold. It waits in no configuration and
+// withholds every tick, for ten times as long as slot 0 took to commit its
+// first tick when it started the set, and at least 2 s.
+#[test]
+fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
+    let set = Set::of("unbounded", 3, false);
+    let started = Instant::now();
+    let mut first = set.engine(0, [7; 32]).unwrap();
+    let mut lane = fences(std::slice::from_ref(&first));
+    let mut tick = 0;
+    while !decide(&mut lane, tick, [0; 3]).0[0] {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no tick committed"
+        );
+        tick += 1;
+    }
+    let took = started.elapsed();
+    drop(lane);
+
+    let hold = first.store.hold_purges();
+    let body = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::InputFlow {
+            input: 0,
+            digest: 0,
+            definition: Some("x".repeat(100 << 10)),
+            apply_ns: 0,
+        },
+    }
+    .encode()
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for _ in 0..1000 {
+        if runtime
+            .block_on(first.raft.client_write(body.clone()))
+            .is_err()
+        {
+            break;
+        }
+    }
+    assert!(first.store.is_full());
+    let e = first.stopped().expect("the log stopped");
+    assert_eq!(e.code, INVARIANT, "{}", e.message);
+    assert!(first.store.is_empty());
+    drop(hold);
+    first.stop();
+
+    // The listeners close as the stopped runtime's tasks drop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        match set.engine(0, [7; 32]) {
+            Ok(r) => break r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut lane = fences(std::slice::from_ref(&again));
+    let restarted = Instant::now();
+    while restarted.elapsed() < (10 * took).max(Duration::from_secs(2)) {
+        tick += 1;
+        assert!(
+            !decide(&mut lane, tick, [0; 3]).0[0],
+            "tick {tick} committed"
+        );
+    }
+    let m = again.raft.metrics().borrow().clone();
+    assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
+    assert_ne!(m.current_leader, Some(again.id));
+    assert!(again.state_missing && again.emptied);
+    drop(lane);
+    again.stop();
 }
 
 // Two engines and the witness form a set of three voters.

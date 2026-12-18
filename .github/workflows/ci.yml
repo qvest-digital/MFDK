@@ -108,7 +108,7 @@ jobs:
         run: >-
           cargo "+$NIGHTLY" test --locked
           --target "$(rustc "+$NIGHTLY" -vV | sed -n 's/^host: //p')"
-          -p mfdk-rt -p mfdk-example-timecode --test no_alloc
+          -p mfdk-rt -p mfdk-runtime -p mfdk-example-timecode --test no_alloc
           -- --include-ignored
 
   repository:
