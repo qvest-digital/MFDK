@@ -710,9 +710,9 @@ mod tests {
         assert_eq!(ran, [(11, Some(11)), (12, Some(12))]);
     }
 
-    /// TAI ns, which a sleep moves on to the instant slept until before
-    /// it runs `sleep`, and which panics past 1000 sleeps, so an attempt
-    /// that never ends fails its test.
+    /// TAI ns, which a sleep moves on by the time slept before it runs
+    /// `sleep`, and which panics past 1000 sleeps, so an attempt that never
+    /// ends fails its test.
     struct Driven<F> {
         now: AtomicU64,
         sleeps: AtomicU64,
@@ -732,12 +732,12 @@ mod tests {
             self.now.load(Ordering::SeqCst)
         }
 
-        fn sleep_until(&self, t: u64) {
+        fn sleep(&self, ns: u64) {
             assert!(
                 self.sleeps.fetch_add(1, Ordering::SeqCst) < 1000,
                 "never ends"
             );
-            self.now.fetch_max(t, Ordering::SeqCst);
+            self.now.fetch_add(ns, Ordering::SeqCst);
             (self.sleep)();
         }
     }
