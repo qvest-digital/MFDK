@@ -219,12 +219,14 @@ fn commit<M: IndexMath + Copy>(
             _ => (now >= times.withhold).then_some(Verdict::Withhold(Reason::Late)),
         };
         let Some(verdict) = verdict else {
-            clock.sleep_until(match front {
+            let wake = match front {
                 Some(p) if p.tick == k => lane::wake(&p, now),
                 Some(_) => times.withhold,
                 None if now < times.earliest => times.earliest,
                 None => now.saturating_add(POLL_NS).min(times.withhold),
-            });
+            };
+            // A period at most, so a backward step idles a period at a time.
+            clock.sleep_until(wake.min(now.saturating_add(schedule.tick_ns())));
             continue;
         };
         for (i, output) in outputs.iter().enumerate() {
@@ -278,9 +280,14 @@ impl<'d, 'l, P, M: IndexMath, C: Clock> Puller<'_, 'd, 'l, P, M, C> {
                 return Err(Stop::Stopped);
             }
             let lane = &mut *self.lane;
-            match lane.schedule.next(lane.next, self.clock.now()) {
+            let now = self.clock.now();
+            match lane.schedule.next(lane.next, now) {
                 None => return Err(Stop::Timeline),
-                Some(Next::Wait { due, .. }) => self.clock.sleep_until(due),
+                // A period at most, so a backward step idles a period at a
+                // time.
+                Some(Next::Wait { due, .. }) => self
+                    .clock
+                    .sleep_until(due.min(now.saturating_add(lane.schedule.tick_ns()))),
                 Some(Next::Beyond { tick, newest }) => {
                     if lane.schedule.profile() == Profile::Replicated {
                         return Err(Stop::Beyond { tick, newest });
@@ -571,7 +578,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                     if let Some(verdict) = lane.verdict(&p, now) {
                         break verdict;
                     }
-                    self.clock.sleep_until(lane::wake(&p, now));
+                    let period = now.saturating_add(lane.schedule.tick_ns());
+                    self.clock.sleep_until(lane::wake(&p, now).min(period));
                 };
                 // SAFETY: the step holds every output's token for the tick.
                 let fate = lane.apply(&p, &verdict, |o| unsafe { o.writing() });

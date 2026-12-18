@@ -111,10 +111,16 @@ const IN_FLIGHT: usize = 64;
 /// the margin `m`, at tick period `tau`. It is the first timing entry the
 /// leader enters, and what the contact core and the schedule hold before.
 pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing> {
-    let g = descriptor["clock"]["guardMs"]
-        .as_u64()
-        .map_or(G_NS, |ms| ms * MS);
+    let g = guard(descriptor);
     timing_for(Requirement { w: W_NS, g, m }, tau, video)
+}
+
+/// The clock guard g the descriptor declares, in ns, [`G_NS`] where it
+/// declares none.
+pub fn guard(descriptor: &Value) -> u64 {
+    descriptor["clock"]["guardMs"]
+        .as_u64()
+        .map_or(G_NS, |ms| ms * MS)
 }
 
 /// The commands a replica runs: shared between the log, which applies
@@ -924,6 +930,10 @@ impl Fence for ContactFence {
     fn clock(&self) -> Option<Arc<ClockSteps>> {
         Some(self.clock.clone())
     }
+
+    fn clock_fenced(&self, earliest: u64) -> bool {
+        self.clock.fences(earliest)
+    }
 }
 
 impl ContactFence {
@@ -948,16 +958,26 @@ impl Decider {
     /// not decided yet, and answers once the tick is decided. A tick the
     /// fence moved on from is dropped undecided, as the lane withheld it.
     /// A clock step the scheduler detected before it handed the tick over
-    /// is taken first, so the clock is unverified when the tick is decided.
-    /// `math` gives the time of an audio output's switch point.
+    /// is taken first, and fences every tick whose earliest commit comes
+    /// before the clock is verified again: each is withheld. Once verified,
+    /// the fence is released. `math` gives the time of an audio output's
+    /// switch point.
     pub fn turn(&mut self, math: &impl IndexMath) {
         while let Some(ask) = self.asks.pop() {
             self.open = Some(ask);
             self.decided.fill(None);
         }
+        // Read before the take: a step counted later is taken later, and
+        // keeps its fence until then.
+        let steps = self.clock.count();
         if let Some(at) = self.clock.take() {
             self.exchange.with(|c, _| c.clock_step(at));
         }
+        self.exchange.with(|c, now| {
+            if c.clock_verified(now) && self.clock.fences(u64::MAX) {
+                self.clock.release(steps, now);
+            }
+        });
         // After the asks: a fault the tick thread raised before it asked
         // for a tick is in by then, so that tick is halted when decided.
         let (fault, halted, diverged) = {
@@ -1016,7 +1036,7 @@ impl Decider {
                     rank: contact.rank(t.start),
                     halted,
                     diverged,
-                    clock_verified: contact.clock_verified(now),
+                    clock_verified: contact.clock_verified(now) && !clock.fences(t.earliest),
                     unit: unit(discrete[output], &splices[output], block, &held, math),
                     boundary: if switch == held.tick {
                         t.start

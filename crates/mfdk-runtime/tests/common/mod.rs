@@ -301,6 +301,16 @@ pub fn decide_from(
         bound: end + TIMING.d,
         withhold: end + TIMING.d + TIMING.w,
     };
+    decide_at(fences, tick, times, digests)
+}
+
+/// As [`decide`], for a tick of `times`.
+pub fn decide_at(
+    fences: &mut [Lane],
+    tick: u64,
+    times: Times,
+    digests: [u64; 3],
+) -> (Vec<bool>, u64) {
     let mut decided = vec![None; fences.len()];
     let mut allocations = 0;
     let deadline = Instant::now() + Duration::from_secs(10);

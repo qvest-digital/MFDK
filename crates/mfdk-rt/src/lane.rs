@@ -87,6 +87,9 @@ pub enum Reason {
     /// A replica's thread ran `process` without the denormal mode, or
     /// `process` left it changed.
     Fpenv,
+    /// A replica's clock stepped, and it was not verified again before the
+    /// tick's earliest commit.
+    Clock,
 }
 
 /// What became of a tick.
@@ -174,6 +177,13 @@ pub trait Fence {
     /// clock it detects ([`Watch`]); `None` for no detection.
     fn clock(&self) -> Option<Arc<ClockSteps>> {
         None
+    }
+
+    /// Whether a clock step fences a tick that commits no earlier than
+    /// `earliest` ([`ClockSteps::fences`]): a tick the fence withholds is
+    /// then withheld for the clock.
+    fn clock_fenced(&self, _earliest: u64) -> bool {
+        false
     }
 }
 
@@ -1687,6 +1697,15 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
+    /// Watches the clock for steps at each wake of the lane's scheduler and
+    /// counts them in `steps`, where the fence hands over none: a
+    /// singleton's. A replica's fence gives its own ([`Fence::clock`]).
+    pub fn watch(&mut self, steps: Arc<ClockSteps>) {
+        if self.watch.is_none() {
+            self.watch = Some(Watch::new(self.schedule.tick_ns(), steps));
+        }
+    }
+
     /// The first audio output whose tick is longer than libmxl writes at
     /// once, half its flow's ring, and that longest write: every write of
     /// it fails.
@@ -1987,7 +2006,7 @@ pub(crate) fn fate(verdict: &Verdict, singleton: bool) -> Fate {
 pub(crate) fn verdict(
     profile: Profile,
     allowance: u64,
-    fence: Option<&mut dyn Fence>,
+    mut fence: Option<&mut dyn Fence>,
     p: &Pending,
     now: u64,
 ) -> Option<Verdict> {
@@ -2018,14 +2037,16 @@ pub(crate) fn verdict(
                 digest: p.digest,
                 may_commit_through: !suspect,
             };
-            let decision = match fence {
+            let decision = match fence.as_deref_mut() {
                 Some(fence) => fence.decide(&held, now),
                 None => Some(false),
             };
+            let clock = fence.as_ref().is_some_and(|f| f.clock_fenced(t.earliest));
             let withhold = || {
-                Verdict::Withhold(match (suspect, p.digest) {
-                    (true, _) => Reason::Suspect,
-                    (false, 0) => Reason::Fence,
+                Verdict::Withhold(match (suspect, clock, p.digest) {
+                    (true, ..) => Reason::Suspect,
+                    (false, true, _) => Reason::Clock,
+                    (false, false, 0) => Reason::Fence,
                     _ => Reason::Degraded,
                 })
             };
@@ -2313,6 +2334,52 @@ mod tests {
         assert_eq!(
             singleton(&suspect, T.earliest),
             Some(Verdict::Withhold(Reason::Suspect))
+        );
+    }
+
+    /// Withholds every tick, fenced by a clock step from `from` on.
+    struct Stepped(u64);
+
+    impl Fence for Stepped {
+        fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+            Some(false)
+        }
+
+        fn clock_fenced(&self, earliest: u64) -> bool {
+            earliest >= self.0
+        }
+    }
+
+    // A tick the fence withholds while a clock step fences it is withheld
+    // for the clock, the fate withheld(clock), degraded or not; a suspect
+    // one stays suspect.
+    #[test]
+    fn a_tick_fenced_by_a_clock_step_is_withheld_for_the_clock() {
+        let reason = |from: u64, outcome: Outcome, digest: u64| {
+            let p = pending(outcome, T.due, digest);
+            let fence: &mut dyn Fence = &mut Stepped(from);
+            verdict(Profile::Replicated, 0, Some(fence), &p, T.earliest)
+        };
+        let withheld = |r| Some(Verdict::Withhold(r));
+        assert_eq!(
+            reason(T.earliest, Outcome::Write, 0),
+            withheld(Reason::Clock)
+        );
+        assert_eq!(
+            reason(T.earliest, Outcome::Write, 9),
+            withheld(Reason::Clock)
+        );
+        assert_eq!(
+            reason(T.earliest + 1, Outcome::Write, 0),
+            withheld(Reason::Fence)
+        );
+        assert_eq!(
+            reason(T.earliest + 1, Outcome::Write, 9),
+            withheld(Reason::Degraded)
+        );
+        assert_eq!(
+            reason(T.earliest, Outcome::Suspect("x"), 0),
+            withheld(Reason::Suspect)
         );
     }
 

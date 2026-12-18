@@ -3178,3 +3178,89 @@ fn a_replicas_scheduler_hands_over_the_clock_steps_it_detects() {
         assert!(steps.take().is_some(), "the clock thread, audio {audio}");
     }
 }
+
+/// A clock that jumps to each instant a thread sleeps until, steps back
+/// by `by` once it passes `back`, and keeps the longest sleep asked for.
+struct Backward {
+    now: AtomicU64,
+    back: u64,
+    by: u64,
+    stepped: AtomicBool,
+    longest: AtomicU64,
+}
+
+impl Clock for Backward {
+    fn now(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn sleep_until(&self, t: u64) {
+        let now = self.now();
+        self.longest
+            .fetch_max(t.saturating_sub(now), Ordering::SeqCst);
+        let mut to = now.max(t);
+        if to >= self.back && !self.stepped.swap(true, Ordering::SeqCst) {
+            to -= self.by;
+        }
+        self.now.store(to, Ordering::SeqCst);
+    }
+}
+
+// After a backward step of the clock no tick is computed twice: the tick
+// thread idles, sleeping a period at a time, until the clock passes the
+// last computed tick again, and computes on from there. A singleton's
+// scheduler counts the steps it detects too: the virtual clock jumps to
+// each instant the thread sleeps until, a step at nearly every wake.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn after_a_backward_step_the_tick_thread_idles_a_period_at_a_time() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "backward");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, _reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let steps = Arc::new(ClockSteps::new(6 * MS));
+    lane.watch(steps.clone());
+    let clock = Backward {
+        now: AtomicU64::new(start),
+        back: schedule.times(first + 5).unwrap().due,
+        by: 1_000 * MS,
+        stepped: AtomicBool::new(false),
+        longest: AtomicU64::new(0),
+    };
+    let stop = AtomicBool::new(false);
+    let mut computed = Vec::with_capacity(64);
+    let stopped = hard::run(
+        &mut lane,
+        |t, p| {
+            computed.push(t.index());
+            stop.store(computed.len() == 10, Ordering::Release);
+            copy(t, p)
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    assert!(clock.stepped.load(Ordering::SeqCst));
+    assert_eq!(computed, every(first, 10), "each tick once, in order");
+    let longest = clock.longest.load(Ordering::SeqCst);
+    assert!(longest <= schedule.tick_ns(), "slept {longest} ns at once");
+    assert!(
+        steps.count() > 0,
+        "a singleton's scheduler counts its steps"
+    );
+}

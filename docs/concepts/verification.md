@@ -40,27 +40,45 @@ reports its clock verified.
 
 ### Steps
 
-An engine's scheduler, the tick thread in hard-rt and the clock thread
-in soft-rt, reads the TAI clock between two reads of `CLOCK_MONOTONIC`
-at each wake, and `Watch` compares each reading with the previous one
+A scheduler, the tick thread in hard-rt and the clock thread in
+soft-rt, reads the TAI clock between two reads of `CLOCK_MONOTONIC` at
+each wake, and `Watch` compares each reading with the previous one
 (`Steps::wake`). A step is a jump of TAI against the monotonic clock
 past the allowance, `min(tau, g/2)`, plus the wider of the two
-brackets. The witness runs no tick: its contact thread reads the clock
-at each wake, once per report period, against `g/2` (`Contact::wake`).
+brackets. Every scheduler counts its steps in `ClockSteps`, a
+singleton's at the g its descriptor declares, and the runtime logs the
+count as it grows. The witness runs no tick: its contact thread reads
+the clock at each wake, once per report period, against `g/2`
+(`Contact::wake`).
 
 ```text
-scheduler wake --step--> ClockSteps --> decider: Contact::clock_step
-                                        -> next tick decided unverified
+scheduler wake --step, count n--> ClockSteps --> decider: Contact::clock_step
+decider, verified again at TAI r --release n at r--> ClockSteps
+lane: tick k whose earliest commit is before r, or any before the
+      release --> withheld(clock)
 ```
 
-An engine's decider takes a step before it decides a tick, so each tick
-it decides from then on is withheld until the voter is verified again.
-On a step, `Contact::clock_step` drops every exchange the voter holds,
-and its reports carry the step instant; each peer drops the exchanges
-measured across it. The voter stays unverified until fresh exchanges
-place it again. An echo of a report the
-voter sent before its step is no exchange, and neither is a peer's
-report sent before it received the report it echoes.
+A step fences a replica's ticks. Its decider takes the step before it
+decides a tick, and withholds every tick whose earliest commit,
+`due + K`, comes before the voter is verified again, however late the
+tick is decided; once verified, it releases the fence, and a tick whose
+earliest commit is at or after the release commits as before. The lane
+reports such a tick withheld with the reason `Clock`. On a step,
+`Contact::clock_step` drops every exchange the voter holds, and its
+reports carry the step instant; each peer drops the exchanges measured
+across it. The voter stays unverified until fresh exchanges place it
+again. An echo of a report the voter sent before its step is no
+exchange, and neither is a peer's report sent before it received the
+report it echoes.
+
+After a backward step no tick is computed twice: the next tick to
+compute stays the next one, and no sleep of the hosts spans more than a
+tick period, so the scheduler idles a period at a time until the clock
+reaches that tick's due time again. After a forward step the ticks it
+jumped are due at once and computed in order, each past its bound and
+withheld, within the catch-up budget; beyond it a replica stops as
+`Beyond` and a singleton resumes at the newest due tick
+([scheduler](scheduler.md)).
 
 ### Clock verdicts
 

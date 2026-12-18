@@ -35,6 +35,10 @@ pub fn run<P, M: IndexMath>(
             return Stop::Stopped;
         }
         let now = clock::wake(lane.watch.as_mut(), clock);
+        // No sleep spans more than a period, so after a backward step of
+        // the clock the loop idles a period at a time, settling what is
+        // pending, until the next tick is due again.
+        let period = now.saturating_add(lane.schedule.tick_ns());
         settle(lane, now);
         if let Some(stop) = lane.foreign {
             return stop;
@@ -58,7 +62,8 @@ pub fn run<P, M: IndexMath>(
                 continue;
             }
             Next::Wait { due, .. } => {
-                clock.sleep_until(lane.pending_wake(now).map_or(due, |w| w.min(due)));
+                let wake = lane.pending_wake(now).map_or(due, |w| w.min(due));
+                clock.sleep_until(wake.min(period));
                 continue;
             }
             Next::Run { tick, .. } => tick,
@@ -68,7 +73,7 @@ pub fn run<P, M: IndexMath>(
         // commits than the lane's gate allows.
         if lane.unprepared != Some(tick) && lane.full() {
             if let Some(wake) = lane.pending_wake(now) {
-                clock.sleep_until(wake);
+                clock.sleep_until(wake.min(period));
             }
             continue;
         }

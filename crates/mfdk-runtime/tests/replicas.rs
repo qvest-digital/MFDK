@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{KEY, Lane, MS, Set, TIMING, decide, decide_from, decide_hashed, fences, formed};
+use common::{
+    KEY, Lane, MS, Set, TIMING, decide, decide_at, decide_from, decide_hashed, fences, formed,
+};
 use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
 use mfdk_replica::depart::{Api, Class, Step};
@@ -941,4 +943,60 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
     assert!(!committed[0], "{committed:?}");
     let faults = replicas[0].exchange.with(|c, now| c.faults(now));
     assert!(faults.iter().any(|(_, f)| f.at == 0), "{faults:?}");
+}
+
+// A clock step fences the replica's ticks until its clock is verified
+// again, and the decider then releases the fence: a tick commits only if
+// the replica was verified again before its earliest commit, whenever the
+// tick is decided. One whose earliest commit came before that is withheld
+// for the clock, and one after it commits.
+#[test]
+fn a_clock_step_fences_the_ticks_until_verified_again() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    while decide(&mut fences, tick, [0; 3]).0 != [true; 3] {
+        assert!(Instant::now() < deadline, "no tick committed");
+        tick += 1;
+    }
+    let steps = fences[0].0.clock().expect("the fence takes clock steps");
+    let stepped = tai_now();
+    steps.step(stepped);
+    while steps.fences(u64::MAX) {
+        assert!(Instant::now() < deadline, "the fence was never released");
+        for (_, decider, _) in &mut fences {
+            decider.turn(&mfdk_time::Harness);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(replicas[0].exchange.with(|c, now| c.clock_verified(now)));
+    assert!(fences[0].0.clock_fenced(stepped), "before the release");
+    // Committed or not by its earliest commit at the step, every bound
+    // well ahead.
+    let times = |earliest: u64| {
+        let ahead = tai_now() + 20 * MS;
+        mfdk_rt::schedule::Times {
+            start: earliest.saturating_sub(20 * MS),
+            end: earliest,
+            due: earliest,
+            earliest,
+            bound: ahead + TIMING.d,
+            withhold: ahead + TIMING.d + TIMING.w,
+        }
+    };
+    let (decided, _) = decide_at(&mut fences, tick + 1, times(stepped), [0; 3]);
+    assert_eq!(
+        decided,
+        [false, true, true],
+        "earliest commit before the release"
+    );
+    let (decided, _) = decide(&mut fences, tick + 2, [0; 3]);
+    assert_eq!(decided, [true; 3], "earliest commit after the release");
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
 }
