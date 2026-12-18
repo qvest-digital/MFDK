@@ -1559,7 +1559,7 @@ fn a_pull_audio_tick_the_step_withholds_is_reported_by_the_clock_thread() {
 
 // A tick whose process runs past its last instant is withheld by the clock
 // thread at that instant, with the fill; handed over after it, it is
-// reported withheld late, and its block is not written.
+// reported withheld late.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_pull_audio_tick_handed_over_after_its_last_instant_is_withheld() {
@@ -1582,7 +1582,8 @@ fn a_pull_audio_tick_handed_over_after_its_last_instant_is_withheld() {
 
 // A block longer than half its flow's ring is longer than libmxl writes at
 // once, which the lane names: every write of it fails, and each tick's
-// failed write is reported directly ahead of the tick.
+// failed write is reported directly ahead of the tick, a tick handed out
+// and never run too.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_pull_audio_tick_is_reported_behind_its_failed_writes() {
@@ -1607,10 +1608,13 @@ fn a_pull_audio_tick_is_reported_behind_its_failed_writes() {
     assert!(overlong(block).is_some_and(|(o, longest)| o == 0 && longest < block));
     let (first, reports) = pull_audio("pull-overlong", block, |puller, clock, _, reports| {
         let mut first = None;
-        for _ in 0..3 {
+        for i in 0..3 {
             let mut tick = puller.next_tick()?;
             first = first.or(Some(tick.index()));
-            tick.run(render)?;
+            // The second is handed out and never run.
+            if i != 1 {
+                tick.run(render)?;
+            }
             tick.commit();
         }
         clock.sleep_until(clock.now() + 3000 * MS);

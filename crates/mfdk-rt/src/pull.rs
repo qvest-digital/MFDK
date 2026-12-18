@@ -27,10 +27,10 @@
 //! renders each tick into the outputs' hold rings and hands it over at
 //! its commit, which returns at once, and the clock thread commits it
 //! once its verdict is in, the fence's for a replica, by its last instant.
-//! A tick the step withholds itself, late, without params or faulted, is
-//! handed over too, so the clock thread reports every tick behind its
-//! writes; only a tick the full hand-over ring refuses is reported by the
-//! step.
+//! A tick the step withholds itself, late, without params or faulted, or
+//! hands out and never runs, is handed over too, so the clock thread
+//! reports every tick behind its writes; only a tick the full hand-over
+//! ring refuses is reported by the step.
 //!
 //! ```text
 //! function thread               clock thread
@@ -506,9 +506,9 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
     /// Sleeps until the tick's commit is decided, writes it and releases
     /// its outputs, and returns what became of it. A tick the step does not
     /// hold, late or never run, is the clock thread's to withhold. A tick
-    /// of an audio lane that ran, rendered into its hold rings or withheld,
-    /// is handed to the clock thread at once, `None`: its fate is reported
-    /// once it is written.
+    /// of an audio lane, rendered into its hold rings, withheld or never
+    /// run, is handed to the clock thread at once, `None`: its fate is
+    /// reported once it is written.
     pub fn commit(mut self) -> Option<Fate> {
         self.finish()
     }
@@ -518,14 +518,26 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         let lane = &mut *self.lane;
         let mut pending = self.pending.take();
         let mut handed = false;
-        // Rendered into the hold rings, or withheld: the clock thread
-        // writes it and reports it behind its writes, on one ring.
+        if pending.is_none() && lane.audio {
+            // Never run: withheld late, as the clock thread withholds a
+            // tick it gets no verdict for.
+            pending = lane.schedule.times(self.tick).map(|times| Pending {
+                tick: self.tick,
+                times,
+                outcome: Outcome::Invalid,
+                withheld: Some(Reason::Late),
+                digest: 0,
+                done: self.clock.now(),
+            });
+        }
+        // Rendered into the hold rings, withheld or never run: the clock
+        // thread writes it and reports it behind its writes, on one ring.
         if let Some(p) = pending.filter(|_| lane.audio) {
             match lane.handed.push(p) {
                 Ok(()) => (pending, handed) = (None, true),
                 Err(p) => {
                     pending = Some(Pending {
-                        withheld: Some(Reason::Late),
+                        withheld: p.withheld.or(Some(Reason::Late)),
                         ..p
                     })
                 }
