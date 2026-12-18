@@ -977,6 +977,12 @@ impl Contact {
         }
     }
 
+    /// The TAI instant after this voter's newest clock step, as its reports
+    /// carry it.
+    pub fn stepped_at(&self) -> Option<u64> {
+        self.own.stepped_at
+    }
+
     /// Takes the clock reading of a wake of the witness's contact thread:
     /// the witness runs no tick, so a step of TAI against the monotonic
     /// clock past `g/2` is a [`Contact::clock_step`] at the reading's TAI

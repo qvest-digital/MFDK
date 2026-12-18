@@ -144,6 +144,8 @@ struct Shared {
     /// The w in force, in ns.
     w: AtomicU64,
     stop: AtomicBool,
+    /// The TAI clock the contact thread reads: [`tai_now`].
+    tai: fn() -> u64,
 }
 
 /// Aborts the process when the thread holding it ends before the exchange
@@ -183,7 +185,23 @@ impl Exchange {
         connector: TlsConnector,
         endpoint: Endpoint,
     ) -> io::Result<Exchange> {
-        let w = contact.timing(tai_now()).w;
+        let tls = (acceptor, connector);
+        Exchange::start_on(tai_now, contact, raft, peers, listener, tls, endpoint)
+    }
+
+    /// As [`Exchange::start`], on the TAI clock `tai` in place of
+    /// [`tai_now`]: a test steps it. The contact thread still sleeps on the
+    /// kernel's.
+    pub fn start_on(
+        tai: fn() -> u64,
+        contact: Contact,
+        raft: Raft,
+        peers: Vec<(NodeId, String)>,
+        listener: std::net::TcpListener,
+        (acceptor, connector): (TlsAcceptor, TlsConnector),
+        endpoint: Endpoint,
+    ) -> io::Result<Exchange> {
+        let w = contact.timing(tai()).w;
         let inboxes: Arc<Vec<_>> = Arc::new(peers.iter().map(|p| Slot::new(p.0)).collect());
         let outboxes: Vec<_> = peers.iter().map(|p| Slot::new(p.0)).collect();
         let shared = Arc::new(Shared {
@@ -193,6 +211,7 @@ impl Exchange {
             departing: AtomicBool::new(false),
             w: AtomicU64::new(w),
             stop: AtomicBool::new(false),
+            tai,
         });
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -238,7 +257,7 @@ impl Exchange {
     /// periods of the contact thread.
     pub fn with<R>(&self, f: impl FnOnce(&mut Contact, u64) -> R) -> R {
         let mut contact = lock(&self.shared.contact);
-        f(&mut contact, tai_now())
+        f(&mut contact, (self.shared.tai)())
     }
 
     /// Feeds every entry `store` holds and every later change to its log
@@ -263,7 +282,7 @@ impl Exchange {
         store.observe(move |change| {
             let restored = matches!(change, crate::store::Change::Installed(_)).then(&installed);
             let mut contact = lock(&shared.contact);
-            contact.follow(change, tai_now());
+            contact.follow(change, (shared.tai)());
             if let Some(observed) = restored {
                 contact.restore(&observed);
             }
@@ -360,7 +379,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let mut seen = None;
     let started = std::time::Instant::now();
     let mut periods = 0;
-    let mut next = tai_now().next_multiple_of(PERIOD);
+    let mut next = (shared.tai)().next_multiple_of(PERIOD);
     while !shared.stop.load(Ordering::Relaxed) {
         sleep_until(next);
         let mut contact = lock(&shared.contact);
@@ -368,7 +387,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
         let monotonic_before = clock(libc::CLOCK_MONOTONIC);
-        let now = tai_now();
+        let now = (shared.tai)();
         // The witness runs no tick, so its clock is watched here; an
         // engine's scheduler watches an engine's.
         if witness {
@@ -424,7 +443,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         shared.may_lead.store(gate.may_lead(), Ordering::Relaxed);
         next += PERIOD;
-        let late = tai_now();
+        let late = (shared.tai)();
         if next <= late {
             next = late.next_multiple_of(PERIOD);
         }
