@@ -90,8 +90,15 @@ that has not finished its handshake and `Hello` within 5 s.
 
 Messages are postcard, each in a frame of a 4-byte little-endian length
 and at most 4 MiB. A call carries a request id, and answers come back in
-any order. A call that openraft gives up on closes its connection, and
-the next call dials anew.
+any order. A call that openraft gives up on while it is written closes
+its connection, and the next call dials anew. One it gives up on once
+written leaves the connection open, and the answer that comes later is
+dropped. Once nothing was read on the connection for 5 s since the
+first call given up, the next one given up closes it: a peer whose
+host died sends no FIN or RST, and is dialed anew. A dial runs on its
+own within 5 s, the bound the acceptor gives the handshake and
+`Hello`: a call that openraft gives up on while the dial runs leaves
+it going, and the next call takes the connection it makes.
 
 openraft gives each append one heartbeat interval and may ask for up to
 300 entries in it. An append carries only the entries that fit in its

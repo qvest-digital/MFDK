@@ -19,13 +19,13 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::contact::{Contact, PERIOD, Stats};
 use crate::depart::Silence;
-use crate::net::{Endpoint, accept, connect};
+use crate::net::{Endpoint, HELLO_WITHIN, accept, connect};
 use crate::quorum::{CheckQuorum, check};
 use crate::report::{Config, Ids, MAX_REPORT, Report, Role, decode, encode};
 use crate::{NodeId, Raft};
 
-/// How long a failed connection to a peer's contact listener waits before
-/// it is dialed again, and a failed accept before the next.
+/// How long a sender waits after a dial to a peer's contact listener before
+/// the next, and a failed accept before the next.
 const REDIAL: Duration = Duration::from_millis(100);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -452,8 +452,9 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
 }
 
 /// Writes each new frame of `slot` to its peer's contact listener at
-/// `addr`. A write that does not drain within the w in force drops the
-/// connection.
+/// `addr`. A dial has [`HELLO_WITHIN`], as the acceptor greets, and the
+/// frame it carries first is the newest once it connected. A write that
+/// does not drain within the w in force drops the connection.
 async fn send(
     slot: Arc<Slot>,
     addr: String,
@@ -466,14 +467,13 @@ async fn send(
     let mut dial_at = tokio::time::Instant::now();
     loop {
         slot.ready.notified().await;
+        if conn.is_none() && tokio::time::Instant::now() >= dial_at {
+            conn = dial(&tls, &endpoint, slot.peer, &addr).await;
+            dial_at = tokio::time::Instant::now() + REDIAL;
+        }
         let Some((len, _)) = slot.take(&mut buf) else {
             continue;
         };
-        if conn.is_none() && tokio::time::Instant::now() >= dial_at {
-            let dialed = tokio::time::timeout(REDIAL, connect(&tls, &endpoint, slot.peer, &addr));
-            conn = dialed.await.ok().and_then(Result::ok);
-            dial_at = tokio::time::Instant::now() + REDIAL;
-        }
         let Some(stream) = conn.as_mut() else {
             continue;
         };
@@ -486,6 +486,17 @@ async fn send(
             conn = None;
         }
     }
+}
+
+/// Dials `peer`'s contact listener at `addr`, within [`HELLO_WITHIN`].
+pub(crate) async fn dial(
+    tls: &TlsConnector,
+    endpoint: &Endpoint,
+    peer: NodeId,
+    addr: &str,
+) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+    let dialed = connect(tls, endpoint, peer, addr);
+    tokio::time::timeout(HELLO_WITHIN, dialed).await.ok()?.ok()
 }
 
 /// Accepts peers on the contact listener and puts each report they send

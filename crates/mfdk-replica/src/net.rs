@@ -44,10 +44,10 @@ use crate::wire::{
 };
 use crate::{Error, NodeId, Raft, TypeConfig};
 
-/// The time an accepted connection has for the TLS handshake and its
-/// `Hello`. A dialer gives up far sooner; this only frees what a silent
-/// client holds.
-const HELLO_WITHIN: Duration = Duration::from_secs(5);
+/// The time a connection has for the TLS handshake and its `Hello`, on
+/// either side: an acceptor frees what a silent client holds, and a dialer
+/// gives up on a silent acceptor.
+pub(crate) const HELLO_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long this voter dials no peer after the peer refused it, doubling
 /// with each refusal in a row up to the second value.
@@ -419,7 +419,8 @@ impl Network {
         max: usize,
     ) -> io::Result<Result<Core, CoreRefused>> {
         let link = lock(&self.links).entry(target).or_default().clone();
-        let dial = || dial(&self.tls, &self.endpoint, target, addr);
+        let (tls, endpoint, addr) = (self.tls.clone(), self.endpoint.clone(), addr.to_string());
+        let dial = || async move { dial(&tls, &endpoint, target, &addr).await };
         let conn = link.transfer.connection(dial).await.map_err(|f| match f {
             Fail::Unreachable(e) | Fail::Network(e) => e,
         })?;
@@ -577,7 +578,9 @@ impl Peer {
             Call::Snapshot(_) | Call::Core(_) => &self.link.transfer,
             Call::Vote(_) | Call::Append(_) => &self.link.control,
         };
-        let dial = || dial(&self.tls, &self.endpoint, self.target, &self.addr);
+        let (tls, endpoint) = (self.tls.clone(), self.endpoint.clone());
+        let (target, addr) = (self.target, self.addr.clone());
+        let dial = || async move { dial(&tls, &endpoint, target, &addr).await };
         Ok(channel.connection(dial).await?.call(call).await?)
     }
 
@@ -698,27 +701,38 @@ pub(crate) async fn connect(
     Ok(stream)
 }
 
-/// One connection, dialed when first needed and again once it closed.
+/// One connection, dialed when first needed and again once it closed. A
+/// dial runs as a task of its own, within [`HELLO_WITHIN`] as the acceptor
+/// greets: a call that gives up while it waits, as openraft gives up on an
+/// append after one heartbeat interval, leaves the dial going, and the
+/// calls after it take the connection it makes.
 #[derive(Default)]
 struct Channel {
-    conn: tokio::sync::Mutex<Option<Arc<Conn>>>,
+    conn: Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>,
 }
 
 impl Channel {
     async fn connection<F, D>(&self, dial: D) -> Result<Arc<Conn>, Fail>
     where
         D: FnOnce() -> F,
-        F: Future<Output = Result<Conn, Fail>>,
+        F: Future<Output = Result<Conn, Fail>> + Send + 'static,
     {
-        let mut slot = self.conn.lock().await;
-        match &*slot {
-            Some(conn) if conn.is_open() => Ok(conn.clone()),
-            _ => {
-                let conn = Arc::new(dial().await?);
-                *slot = Some(conn.clone());
-                Ok(conn)
-            }
+        let mut slot = self.conn.clone().lock_owned().await;
+        if let Some(conn) = slot.as_ref().filter(|c| c.is_open()) {
+            return Ok(conn.clone());
         }
+        let dialed = dial();
+        let dialing = tokio::spawn(async move {
+            let Ok(conn) = tokio::time::timeout(HELLO_WITHIN, dialed).await else {
+                return Err(Fail::Network(io::ErrorKind::TimedOut.into()));
+            };
+            let conn = Arc::new(conn?);
+            *slot = Some(conn.clone());
+            Ok(conn)
+        });
+        dialing
+            .await
+            .map_err(|e| Fail::Network(io::Error::other(e)))?
     }
 }
 
@@ -734,6 +748,9 @@ struct Conn {
 struct Waiting {
     open: bool,
     calls: HashMap<u64, Waiter>,
+    /// Since when a call given up on this connection has had no frame
+    /// read after it.
+    silent_since: Option<tokio::time::Instant>,
 }
 
 /// Where the answers to one call go: a call takes one, a core call takes
@@ -749,11 +766,13 @@ impl Conn {
         let waiting = Arc::new(Mutex::new(Waiting {
             open: true,
             calls: HashMap::new(),
+            silent_since: None,
         }));
         let shared = waiting.clone();
         let reader = tokio::spawn(async move {
             while let Ok(Response { id, answer }) = read_frame(&mut r).await {
                 let mut g = lock(&shared);
+                g.silent_since = None;
                 match g.calls.remove(&id) {
                     Some(Waiter::One(call)) => {
                         let _ = call.send(answer);
@@ -786,12 +805,9 @@ impl Conn {
 
     async fn call(&self, call: Call) -> io::Result<Answer> {
         let (tx, rx) = oneshot::channel();
-        let pending = self.send(call, Waiter::One(tx)).await?;
-        let answer = rx
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted));
-        std::mem::forget(pending);
-        answer
+        let _pending = self.send(call, Waiter::One(tx)).await?;
+        rx.await
+            .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))
     }
 
     /// Makes `call`, whose answers come in several frames.
@@ -813,8 +829,19 @@ impl Conn {
             }
             g.calls.insert(id, waiter);
         }
-        let pending = Pending { conn: self, id };
-        write_frame(&mut *self.writer.lock().await, &Request { id, call }).await?;
+        let mut pending = Pending {
+            conn: self,
+            id,
+            written: false,
+        };
+        let mut writer = self.writer.lock().await;
+        // A call cut off while it was written, behind which this one
+        // waited, left part of a frame.
+        if !self.is_open() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        write_frame(&mut *writer, &Request { id, call }).await?;
+        pending.written = true;
         Ok(pending)
     }
 }
@@ -849,19 +876,37 @@ impl Drop for Conn {
     }
 }
 
-/// A call in flight. Dropped before its answer came, as when openraft
-/// gives up on the call, it closes the connection: the peer's state is then
-/// unknown, and the next call dials anew instead of queueing behind it. So
-/// does a call dropped while it is written, which leaves part of a frame.
+/// A call in flight. Dropped while it is written, it closes the
+/// connection, whose stream may then hold part of a frame. Dropped once
+/// written, as when openraft gives up on an append after one heartbeat
+/// interval, it stops waiting for the answer and leaves the connection
+/// open: the reader drops an answer no call waits for, and the next call
+/// goes out on the same connection instead of dialing anew. A call given
+/// up once no frame was read for [`HELLO_WITHIN`] since the first call
+/// given up before it closes the connection: a peer whose host died
+/// sends no FIN or RST, and is dialed anew rather than written to for as
+/// long as TCP retransmits. A slow peer keeps its connection, as its late
+/// answers are read.
 struct Pending<'a> {
     conn: &'a Conn,
     id: u64,
+    written: bool,
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        lock(&self.conn.waiting).calls.remove(&self.id);
-        self.conn.close();
+        let mut g = lock(&self.conn.waiting);
+        let given_up = g.calls.remove(&self.id).is_some();
+        if !self.written {
+            g.open = false;
+        } else if given_up {
+            let now = tokio::time::Instant::now();
+            match g.silent_since {
+                None => g.silent_since = Some(now),
+                Some(since) if now - since > HELLO_WITHIN => g.open = false,
+                Some(_) => {}
+            }
+        }
     }
 }
 
@@ -914,7 +959,7 @@ mod tests {
         let (control, control_far) = tokio::io::duplex(1 << 16);
         let (transfer, transfer_far) = tokio::io::duplex(1 << 16);
         let open = |near| Channel {
-            conn: tokio::sync::Mutex::new(Some(Arc::new(Conn::start(near)))),
+            conn: Arc::new(tokio::sync::Mutex::new(Some(Arc::new(Conn::start(near))))),
         };
         let link = Link {
             control: open(control),
@@ -1032,31 +1077,40 @@ mod tests {
         drop(peer.await.unwrap());
     }
 
+    // A call given up while it is written closes its connection: the
+    // stream then holds part of a frame, so no later call goes out on it.
     #[tokio::test]
-    async fn a_call_given_up_closes_its_connection() {
-        let (near, mut far) = tokio::io::duplex(1 << 16);
+    async fn a_call_given_up_while_written_closes_its_connection() {
+        let (near, _far) = tokio::io::duplex(4);
         let conn = Conn::start(near);
         let timed_out =
             tokio::time::timeout(Duration::from_millis(20), conn.call(vote_call(1))).await;
         assert!(timed_out.is_err());
         assert!(!conn.is_open());
-
-        // A late answer finds nobody waiting, and no later call is made on
-        // this connection.
-        let req: Request = read_frame(&mut far).await.unwrap();
-        write_frame(
-            &mut far,
-            &Response {
-                id: req.id,
-                answer: vote_answer(1),
-            },
-        )
-        .await
-        .unwrap();
         assert_eq!(
             conn.call(vote_call(2)).await.unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
+    }
+
+    // A call that waited for the writer behind one given up while it was
+    // written does not go out after that call's part of a frame.
+    #[tokio::test]
+    async fn a_call_queued_behind_a_cut_off_write_is_not_sent() {
+        let (near, _far) = tokio::io::duplex(4);
+        let conn = Conn::start(near);
+        let mut first = Box::pin(conn.call(vote_call(1)));
+        let mut second = Box::pin(conn.call(vote_call(2)));
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("the first call ended"),
+            _ = &mut second => panic!("the second call ended"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(1), second).await;
+        let refused = second.expect("the second call is not written");
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::NotConnected);
     }
 
     // A core call dropped before its last chunk leaves the connection open
@@ -1332,7 +1386,7 @@ mod tests {
     // that fails on its own says nothing about its size.
     #[tokio::test]
     async fn the_deadline_cutting_an_append_off_halves_its_budget() {
-        let (link, _control, _transfer) = open_link();
+        let (link, control, _transfer) = open_link();
         let mut replication = peer(&link);
         let request = || AppendEntriesRequest {
             vote: Vote::new(1, 1),
@@ -1348,11 +1402,174 @@ mod tests {
         assert!(cut_off.await.is_err());
         assert_eq!(replication.budget.start(), APPEND_MAX / 2);
 
-        // The cut-off closed the connection, so the next append dials a
-        // port nobody listens on and fails at once.
+        // With the peer gone, the next append fails at once.
+        drop(control);
         let mut fresh = peer(&link);
         assert!(fresh.append_entries(request(), opt()).await.is_err());
         assert_eq!(fresh.budget.start(), APPEND_MAX);
+    }
+
+    // openraft gives up on an append after one heartbeat interval. An
+    // answer later than that leaves the connection open: the answer is
+    // dropped, and the next append goes out on the same connection rather
+    // than a dial, which a slow peer would hold up as long.
+    #[tokio::test]
+    async fn an_append_answered_past_its_deadline_leaves_the_connection_open() {
+        let (link, mut control, _transfer) = open_link();
+        let mut replication = peer(&link);
+        let request = || AppendEntriesRequest {
+            vote: Vote::new(1, 1),
+            prev_log_id: None,
+            entries: entries(1, 10),
+            leader_commit: None,
+        };
+        let success = || Answer::Append(Ok(AppendEntriesResponse::Success));
+        let deadline = Duration::from_millis(20);
+        let cut_off = tokio::time::timeout(
+            deadline,
+            replication.append_entries(request(), RPCOption::new(deadline)),
+        );
+        assert!(cut_off.await.is_err());
+        let conflict = Answer::Append(Ok(AppendEntriesResponse::Conflict));
+        let late = answer_one(&mut control, conflict).await;
+        assert!(matches!(late, Call::Append(_)));
+        let next = async {
+            tokio::join!(
+                replication.append_entries(request(), opt()),
+                answer_one(&mut control, success())
+            )
+        };
+        let (appended, call) = tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("the next append goes out on the connection");
+        assert!(matches!(call, Call::Append(_)));
+        assert_eq!(appended.unwrap(), AppendEntriesResponse::Success);
+    }
+
+    // A dial slower than a call connects: the calls that give up while it
+    // runs leave it going, and a later one takes the connection it made,
+    // with no second dial.
+    #[tokio::test]
+    async fn a_dial_slower_than_its_calls_connects() {
+        let channel = Channel::default();
+        let dials = AtomicU64::new(0);
+        let mut far_ends = Vec::new();
+        let mut dial = || {
+            dials.fetch_add(1, Ordering::Relaxed);
+            let (near, far) = tokio::io::duplex(1 << 16);
+            far_ends.push(far);
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(Conn::start(near))
+            }
+        };
+        let deadline = Duration::from_millis(20);
+        let mut connected = false;
+        for _ in 0..100 {
+            let call = tokio::time::timeout(deadline, channel.connection(&mut dial));
+            if let Ok(conn) = call.await {
+                connected = conn.unwrap().is_open();
+                break;
+            }
+        }
+        assert!(connected, "no call connected");
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
+    }
+
+    // A peer whose host died answers nothing and sends no FIN or RST. A
+    // call given up once nothing was read for HELLO_WITHIN since the first
+    // call given up closes the connection, and the next call dials anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_silent_past_the_bound_is_dialed_anew() {
+        let channel = Channel::default();
+        let dials = AtomicU64::new(0);
+        let mut far_ends = Vec::new();
+        let mut dial = || {
+            dials.fetch_add(1, Ordering::Relaxed);
+            let (near, far) = tokio::io::duplex(1 << 16);
+            far_ends.push(far);
+            async move { Ok(Conn::start(near)) }
+        };
+        for _ in 0..2 {
+            let conn = channel.connection(&mut dial).await.unwrap();
+            let call = conn.call(vote_call(1));
+            let given_up = tokio::time::timeout(Duration::from_millis(100), call);
+            assert!(given_up.await.is_err());
+            tokio::time::sleep(HELLO_WITHIN).await;
+        }
+        channel.connection(&mut dial).await.unwrap();
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+    }
+
+    // A slow peer keeps its connection: each late answer read ends the
+    // silence, so calls given up more than HELLO_WITHIN apart, each
+    // answered late, do not close it.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_answering_late_keeps_its_connection() {
+        let channel = Channel::default();
+        let dials = AtomicU64::new(0);
+        let far_ends = Mutex::new(Vec::new());
+        let dial = || {
+            dials.fetch_add(1, Ordering::Relaxed);
+            let (near, far) = tokio::io::duplex(1 << 16);
+            lock(&far_ends).push(far);
+            async move { Ok(Conn::start(near)) }
+        };
+        let conn = channel.connection(dial).await.unwrap();
+        let mut far = lock(&far_ends).pop().unwrap();
+        for term in 1..=3 {
+            let call = conn.call(vote_call(term));
+            let given_up = tokio::time::timeout(Duration::from_millis(100), call);
+            assert!(given_up.await.is_err());
+            answer_one(&mut far, vote_answer(term)).await;
+            tokio::time::sleep(HELLO_WITHIN).await;
+        }
+        assert!(conn.is_open());
+        let again = channel.connection(|| async { unreachable!("dialed again") });
+        assert!(Arc::ptr_eq(&again.await.unwrap(), &conn));
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
+    }
+
+    // A dial that never completes, as one whose SYNs are dropped, gives up
+    // after HELLO_WITHIN, and the next call dials anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_gives_up_after_the_bound() {
+        let channel = Channel::default();
+        let dials = AtomicU64::new(0);
+        let hangs = || {
+            dials.fetch_add(1, Ordering::Relaxed);
+            std::future::pending::<Result<Conn, Fail>>()
+        };
+        let started = tokio::time::Instant::now();
+        let first = tokio::time::timeout(2 * HELLO_WITHIN, channel.connection(hangs)).await;
+        assert!(
+            matches!(first, Ok(Err(_))),
+            "the dial ends within the bound"
+        );
+        assert!(started.elapsed() >= HELLO_WITHIN);
+        let (near, _far) = tokio::io::duplex(1 << 16);
+        let dialed = || {
+            dials.fetch_add(1, Ordering::Relaxed);
+            async move { Ok(Conn::start(near)) }
+        };
+        assert!(channel.connection(dialed).await.is_ok());
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+    }
+
+    // A contact dial gives up on a listener that never greets after
+    // HELLO_WITHIN, not after the pause between two dials.
+    #[tokio::test(start_paused = true)]
+    async fn a_contact_dial_gives_up_on_a_silent_listener_after_the_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let endpoint = Endpoint::new(hello(1, WIRE), false).0;
+        let tls = tls();
+        let started = tokio::time::Instant::now();
+        let dial = crate::exchange::dial(&tls, &endpoint, 2, &addr);
+        let dialed = tokio::time::timeout(2 * HELLO_WITHIN, dial).await;
+        assert!(matches!(dialed, Ok(None)), "the dial ends within the bound");
+        assert!(started.elapsed() >= HELLO_WITHIN);
+        drop(listener);
     }
 
     #[test]
