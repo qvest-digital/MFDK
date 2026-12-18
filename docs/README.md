@@ -60,3 +60,7 @@ The documentation of the MFDK is indexed here, one entry per document.
   steps from SIGTERM to leaving, the `Departure` entry and writing until
   its apply point, the departure gate with `T_gate` and the 2 + W
   bounds, and the hand-over by silence.
+- [The witness](concepts/witness.md): the third voter of a 2 + W set,
+  its metadata-only snapshot, its store bound, log cap and purge rule,
+  `log_stranded` and a fresh incarnation, its readiness, and the static
+  `mfdk-witness` binary.

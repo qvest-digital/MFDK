@@ -1,0 +1,121 @@
+# The witness
+
+A 2 + W set runs two engine replicas and a witness. The witness is the
+third voter: it stores the log, votes and reports contact, and runs no
+function code. It holds no function state, so it stamps no apply point
+and never commits an entry that carries one. A rule counting voters (the
+fence, silence, elections) counts it; a rule counting engine voters does
+not.
+
+```mermaid
+flowchart LR
+  E1[engine 1] <-- log, contact --> E2[engine 2]
+  E1 <-- log, contact --> W[witness]
+  E2 <-- log, contact --> W
+  W -. no snapshot sent .-> E1
+  W -. no snapshot sent .-> E2
+```
+
+## Its state and snapshot
+
+The witness applies every committed entry and keeps only the timing in
+force (M, w, g and D), from the log's timing entries or from an engine
+leader's snapshot. Its snapshot holds the last applied log id, the
+membership and that timing: metadata only, which lets openraft purge its
+log. Its network declines every snapshot send, so no engine is sent it;
+an engine below the witness's log start waits for an engine leader.
+
+An engine leader's snapshot streams in without its function state: the
+witness keeps the bytes before and after it, at most `witness::BOUND`,
+drops the function state's as they arrive and stores its own encoding of
+what it took. Its memory therefore does not grow with the function's
+state size. From the install on its contact core runs on the timing the
+snapshot carried. A snapshot it cannot read is refused, exit 78.
+
+```text
+engine snapshot: format | config hash | admission | pending | boundary |
+                 function state (dropped) | restamps | diverged | observed
+                                                                  |
+witness store:   log id, membership, timing  <--------------------+
+```
+
+## Store bound, log cap and purge
+
+| value | | |
+|---|---|---|
+| `witness::BOUND` | 16 MiB | the store bound; a write past it is `store_full`: the store is emptied, exit 70 |
+| `witness::LOG_CAP` | 9 MiB | past it, engines out of contact no longer hold the log |
+| `witness::SNAPSHOT_BYTES` | 4 MiB | log between two metadata-only snapshots |
+
+openraft's automatic purge is off on the witness. It purges with
+`trigger().purge_log`, never above its own snapshot, and only below the
+lowest snapshot index an engine voter of its configuration reports in
+its contact report (`snapshot_index`), so either engine can catch up
+from the witness when the other is lost. A voter reports the snapshot
+its store holds from its start, a restart included. An engine voter not
+heard yet counts with no snapshot, so it holds the purge. Past the cap
+only the engines in contact count; an engine that missed more rejoins
+from an engine leader's snapshot. The witness checks the cap every 100
+ms, so the log passes it by what the leader appends within that time.
+
+## A stranded log
+
+```text
+witness leads
+  and an engine in contact needs entries below its log start
+      (openraft asked to send it a snapshot, which is declined)
+  and every other engine voter is held silent (not heard for w + D)
+-> no engine holds the state at the log start:
+   empty the store, exit 70 log_stranded
+-> next start: no incarnation recorded, a fresh one is drawn
+```
+
+`store_full` takes the same way out: the store is emptied before the
+exit, so the next start draws a fresh incarnation with room to append.
+
+A voter's id is `node_id(cluster id, slot, incarnation)`; the witness's
+slot is `w`. The store records the incarnation, and emptying the store
+removes it, so a voter that forgot what it acked never answers as the
+voter that acked it.
+
+## Readiness
+
+The witness is joined once its log holds the newest commit it knows of,
+it knows the timing in force and its clock is verified; it is then
+ready. From then on it turns unready only after `witness::T_UNREADY_NS`
+(5 s) without being healthy: in majority contact, its clock verified,
+and not late. It is late while the w its own measurements require, by
+the engines' rule over its engine peers, is above the w in force. Once
+joined it is no longer refused as a joiner by a peer without a common
+wire version.
+
+## Leading and handing over
+
+The witness stays electable, since it can hold a newer log than a
+surviving engine. Once an engine voter in contact matches its last log
+index it appends nothing and turns its heartbeats off, so that engine
+wins the next election; see [Departures](departures.md). At the
+departure gate a witness's roll passes before an engine's.
+
+## The binary
+
+`mfdk-witness` is one static binary per arch, built for
+`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`, that needs
+no libc beside it. It loads no libmxl. It reads its configuration from
+the environment:
+
+| variable | |
+|---|---|
+| `MFDK_CLUSTER_ID` | the instance's cluster id |
+| `MFDK_STORE` | the store directory |
+| `MFDK_PEER_LISTEN` | the log's listener address |
+| `MFDK_CONTACT_LISTEN` | the contact listener address |
+| `MFDK_PEERS` | `<node id>=<contact address>`, comma separated |
+| `MFDK_TLS_CERT`, `MFDK_TLS_KEY`, `MFDK_TLS_CA` | PEM files of its certificate, key and the instance CA |
+
+An engine's node id hashes the incarnation it draws at its start, so
+`MFDK_PEERS` can be written only once the engines run; the keying by
+node id is interim.
+
+It exits 78 for a configuration, store or wire version it refuses, 70
+for `store_full` and `log_stranded`, and 1 otherwise.
