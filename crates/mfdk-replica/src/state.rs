@@ -519,4 +519,67 @@ mod tests {
         assert_eq!(sm.applied_state().await.unwrap().0, Some(at(3)));
         assert_eq!(sm.state.0, 3);
     }
+
+    // On receipt, a running replica's log refuses what its build cannot
+    // read before any of it reaches the state: an entry that does not
+    // decode, or one enabling a command digest the build lacks, stops the
+    // log with exit 78 at the entry before it, naming the cause. The
+    // timeline's tests refuse the same through `Commands` alone; these
+    // run it through the `StateMachine` raft calls.
+    #[tokio::test]
+    async fn an_entry_the_build_cannot_read_stops_the_log_with_exit_78() {
+        use crate::entry::Body;
+        use crate::timeline::tests::{body, known};
+
+        let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
+        let lacking = body(Body::EnableCommands(vec![("cut".into(), [2; 32])]));
+        for (refused, cause) in [
+            (&b"short"[..], "log entry does not decode"),
+            (&lacking, "a digest this build lacks"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(dir.path());
+            let mut sm = StateMachine::new(store.clone(), known()).unwrap();
+            let entry = |i, body: &[u8]| Entry::<TypeConfig> {
+                log_id: at(i),
+                payload: EntryPayload::Normal(body.to_vec()),
+            };
+            let refusal = sm.apply([entry(1, &enable), entry(2, refused)]).await;
+            let e = refusal.unwrap_err().to_string();
+            assert!(e.contains(cause), "{e}");
+            assert_eq!(store.exit_code(), Some(78));
+            assert_eq!(sm.applied_state().await.unwrap().0, Some(at(1)));
+        }
+    }
+
+    // A snapshot of another booking's config hash, one whose state does
+    // not decode, and one enabling a command digest the build lacks are
+    // each refused on install before anything is written, and the store
+    // is marked refused, which stops the replica with exit 78. The error
+    // names the cause.
+    #[tokio::test]
+    async fn a_snapshot_the_build_cannot_read_is_refused_on_install() {
+        use crate::timeline::Commands;
+        use crate::timeline::tests::{enabled, known};
+
+        let other = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [9; 32]);
+        let lacks = || Commands::new(BTreeMap::from([("cut".into(), [2; 32])]), [0; 32]);
+        let cases = [
+            (known(), other.encode(), "another config hash"),
+            (known(), b"short".to_vec(), "state does not decode"),
+            (lacks(), enabled().encode(), "a digest this build lacks"),
+        ];
+        for (own, snapshot, cause) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(dir.path());
+            let mut sm = StateMachine::new(store.clone(), own).unwrap();
+            let before = files(dir.path());
+            let bytes = Box::new(SnapshotBytes::Whole(Cursor::new(snapshot)));
+            let refusal = sm.install_snapshot(&meta(9), bytes).await;
+            let e = refusal.unwrap_err().to_string();
+            assert!(e.contains(cause), "{e}");
+            assert!(store.is_refused());
+            assert_eq!(files(dir.path()), before);
+        }
+    }
 }
