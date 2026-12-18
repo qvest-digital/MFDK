@@ -289,7 +289,8 @@ A replica departs first ([Departures](departures.md#in-the-runtime)):
 it writes `mfdk: departing: <class>` and `mfdk: departure: <step>` as
 the step changes, `departure_gate_timeout` once the gate's wait ran out,
 and stops the lane at `Leave`. Its release then has 10 s instead of
-`T_drain`, and a `Leave` a deadline cut short exits 0 with a termination
+`T_drain`, ending 1 s before the grace counted from the signal at the
+latest, and a `Leave` a deadline cut short exits 0 with a termination
 message naming the step.
 
 ## Exit codes

@@ -28,9 +28,10 @@ A successor is an engine voter of the newest configuration, not held
 silent, that does not depart (`Contact::successor`). `Drain` returns the
 step for each instant: `HandOver`, `Wait` (unready, the departure
 reported in the contact reports), `Write { until: A }`, or `Leave`,
-naming the step a deadline cut short. A voter whose own `Departure` committed withholds every tick
-from A, or from when it learnt of the commit if that was later, for the
-skew budget, so the merge reads it as skipped from there.
+naming the step a deadline cut short. A voter whose own `Departure`
+committed withholds every tick from A, or from when it learnt of the
+commit if that was later, for the skew budget, so the merge reads it as
+skipped from there.
 
 ## Classes
 
@@ -174,7 +175,7 @@ there is no answer, and the class comes from contact.
 |---|---|
 | grace (`depart::grace`) | 150 s at N, 690 s at 2 + W, the pod's `terminationGracePeriodSeconds` |
 | skew budget (`replica::skew`) | `2(D + w + 2g + J_w)`, D 10 ms, J_w 0.2 ms, rounded up to 0.1 ms, at least 40 ms; 0 for the witness |
-| the release after `Leave` | `MARGIN`, 10 s; past it `_exit(0)` with a termination message |
+| the release after `Leave` | `MARGIN`, 10 s, ending 1 s before the grace counted from the signal at the latest; past it `_exit(0)` with a termination message |
 
 A `Leave` that a deadline cut short exits 0 with a termination message
-naming the step.
+naming the step; a release past its bound names that step as well.

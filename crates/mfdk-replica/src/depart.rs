@@ -220,6 +220,8 @@ pub enum Step {
     Leave(Option<Unfinished>),
 }
 
+/// The step of a departure its deadline cut short: [`T_DRAIN`] after the
+/// gate, or after SIGTERM without one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unfinished {
     HandOver,
@@ -227,6 +229,32 @@ pub enum Unfinished {
     Departure,
     /// It left before A and the skew budget past it.
     Write,
+}
+
+impl Unfinished {
+    /// The termination message of a voter that left with this step
+    /// unfinished.
+    ///
+    /// ```
+    /// use mfdk_replica::depart::Unfinished;
+    /// assert_eq!(
+    ///     Unfinished::HandOver.message(),
+    ///     "departure: the hand-over unfinished by its deadline"
+    /// );
+    /// ```
+    pub fn message(self) -> String {
+        format!("departure: {self} unfinished by its deadline")
+    }
+}
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unfinished::HandOver => "the hand-over",
+            Unfinished::Departure => "the commit of its Departure",
+            Unfinished::Write => "the writes until A and the skew budget past it",
+        })
+    }
 }
 
 /// The departure of one voter from SIGTERM on.

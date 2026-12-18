@@ -184,7 +184,7 @@ fn main() -> ExitCode {
     match left {
         None => eprintln!("mfdk-witness: departed"),
         Some(left) => {
-            let message = format!("departure: {left:?} unfinished within T_drain");
+            let message = left.message();
             eprintln!("mfdk-witness: exit 0: {message}");
             let _ = std::fs::write(TERMINATION_LOG, message);
         }
