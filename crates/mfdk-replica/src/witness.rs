@@ -208,20 +208,6 @@ pub fn stranded(
     leads && engines.iter().any(needs) && engines.iter().all(|e| needs(e) || e.silent)
 }
 
-/// The error the witness exits with once openraft stopped on a write or
-/// apply its store refused. A full store is emptied first, as a stranded
-/// one is: started again on it, the witness would have its first append
-/// refused before any purge could run.
-fn stopped(store: &Store) -> Result<(), Error> {
-    let Some(code) = store.exit_code() else {
-        return Ok(());
-    };
-    if store.is_full() {
-        store.empty()?;
-    }
-    Err(Error::Stopped(code))
-}
-
 /// The witness's readiness. It is ready once joined: its log holds the
 /// known commit, it knows the timing in force and its clock is verified.
 /// From then on it turns unready only after [`T_UNREADY_NS`] without being
@@ -368,7 +354,7 @@ impl Witness {
     /// stranded log, for which it empties its store first. Once joined,
     /// it is no longer refused as a joiner.
     pub async fn turn(&mut self, now: u64) -> Result<bool, Error> {
-        stopped(&self.store)?;
+        self.store.stopped()?;
         while let Ok(refusal) = self.refusals.try_recv() {
             if let Some(e) = refusal.exit() {
                 return Err(e);
@@ -477,7 +463,8 @@ mod tests {
 
     // A full store is emptied before the witness exits 70, incarnation
     // record included, so it comes back as a fresh incarnation with room
-    // to append; a store it refuses to read is kept for a look.
+    // to append, and keeps that it held records; a store it refuses to
+    // read is kept for a look.
     #[test]
     fn a_full_store_is_emptied_before_the_exit_and_a_refused_one_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -492,9 +479,9 @@ mod tests {
             i += 1;
         }
         assert!(store.is_full());
-        let err = stopped(&store).unwrap_err();
+        let err = store.stopped().unwrap_err();
         assert_eq!(err.exit_code(), 70);
-        assert!(store.is_empty());
+        assert!(store.is_empty() && store.held());
         assert!(!dir.path().join("incarnation").exists());
 
         let dir = tempfile::tempdir().unwrap();
@@ -502,7 +489,7 @@ mod tests {
         store.incarnation(|| 7).unwrap();
         store.keep(vec![entry(1)]).unwrap();
         store.refuse();
-        assert_eq!(stopped(&store).unwrap_err().exit_code(), 78);
+        assert_eq!(store.stopped().unwrap_err().exit_code(), 78);
         assert!(!store.is_empty());
         assert_eq!(store.incarnation(|| 8).unwrap(), 7);
     }

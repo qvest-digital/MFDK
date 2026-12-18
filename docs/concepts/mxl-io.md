@@ -193,10 +193,11 @@ uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <sl
 ```
 
 with the output flow id hashed as the booking spells it, as the library
-chart hashes it for the output's redundancy set. A booking may list the
-member flow ids of an output; the runtime recomputes each one at start and
-exits 78 on a list shorter than the engines or an id that is not its
-slot's. Extras serve a larger mode and are unused.
+chart hashes it for the output's redundancy set. `check_listed`
+recomputes a list of member flow ids and refuses one shorter than the
+engines or an id that is not its slot's; extras serve a larger mode and
+are unused. The runtime reads no listed ids in this version: it computes
+its own slot's id from `MFDK_POD_NAME`.
 
 | step | depth 1 | depth > 1 |
 |---|---|---|

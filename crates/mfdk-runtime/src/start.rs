@@ -5,7 +5,11 @@
 //! MFDK_DESCRIPTOR_DIGEST  the digest of the descriptor this binary links
 //! MFDK_CHART_CONTRACT     the MFDK version this binary is built with
 //! lock                    the lock of the descriptor this binary links
-//! MFDK_MODE               a mode the descriptor's profile offers
+//! MFDK_MODE               1, n or 2w, the mode parameters.json selects
+//! MFDK_ENGINES            n: an odd count within the descriptor's
+//!                         replicas; 2w: 2
+//! MFDK_POD_NAME           n and 2w: <MFDK_STATEFULSET>-<slot>, the slot
+//!                         below MFDK_ENGINES, whose member flows it writes
 //! parameters.json         the booking's config, decoded to Config
 //! io.json                 every literal port booked once, every member of
 //!                         a family once, every port declared
@@ -21,6 +25,7 @@ use mfdk_describe::describe::{Component, InputFlows, Plan, check_plan};
 use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
 use mfdk_describe::family::{Members, resolve};
 use mfdk_describe::jcs;
+use mfdk_describe::key::{config_hash, mode};
 use serde_json::Value;
 
 use crate::exit::Exit;
@@ -54,6 +59,23 @@ pub struct Booking<F: Component> {
     /// `caps_from_plan`.
     pub plan: Plan,
     pub domain: PathBuf,
+    /// The replica of a lockstep or 2 + W booking; `None` for a singleton.
+    pub replica: Option<Replica>,
+}
+
+/// A redundant booking's replica: its place in the set and what binds its
+/// store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replica {
+    /// Two engines and a witness, else lockstep.
+    pub witness: bool,
+    /// The engine count.
+    pub engines: u32,
+    /// The StatefulSet ordinal: the member flows it writes.
+    pub slot: u32,
+    /// The booking's config hash: its breaking values, mode and family
+    /// members.
+    pub config_hash: [u8; 32],
 }
 
 /// A booked port: a literal port, or a member of a family.
@@ -75,8 +97,8 @@ pub fn descriptor_bytes<F: Component>() -> Result<(Value, Vec<u8>), Exit> {
     Ok((d, bytes))
 }
 
-/// Runs the start checks of a singleton booking. `var` reads the
-/// environment and `read` a file.
+/// Runs the start checks of a booking. `var` reads the environment and
+/// `read` a file.
 pub fn check<F: Component>(
     var: impl Fn(&str) -> Option<String>,
     read: impl Fn(&Path) -> std::io::Result<Vec<u8>>,
@@ -106,16 +128,7 @@ pub fn check<F: Component>(
         )));
     }
     let component = &descriptor["components"][0];
-    let mode = need("MFDK_MODE")?;
-    let offered = component["profile"]["values"]
-        .as_array()
-        .is_some_and(|v| v.iter().any(|p| p == "singleton"));
-    if mode != "1" || !offered {
-        return Err(Exit::refused(format!(
-            "mode {mode}: this runtime runs the singleton profile only, \
-             and only where the descriptor offers it"
-        )));
-    }
+    let mode_var = need("MFDK_MODE")?;
     let config_dir = path("MFDK_CONFIG", CONFIG_DIR);
     let json = |name: &str| -> Result<Value, Exit> {
         let p = config_dir.join(name);
@@ -123,8 +136,20 @@ pub fn check<F: Component>(
             .map_err(|e| Exit::refused(format!("{}: {e}", p.display())))
     };
     let mut values = json("parameters.json")?;
+    let redundancy = values["redundancy"].clone();
     if let Value::Object(map) = &mut values {
         MODE_KEYS.iter().for_each(|k| drop(map.remove(*k)));
+    }
+    let selected = mode(&descriptor, &redundancy);
+    let named = match selected {
+        "singleton" => "1",
+        "lockstep" => "n",
+        _ => "2w",
+    };
+    if mode_var != named {
+        return Err(Exit::refused(format!(
+            "MFDK_MODE {mode_var}: parameters.json selects {selected}, MFDK_MODE {named}"
+        )));
     }
     let config = codec::encode(&F::Config::ty(), &values)
         .map_err(|e| e.to_string())
@@ -139,6 +164,15 @@ pub fn check<F: Component>(
         .map_err(|e| Exit::refused(format!("io.json: {e}")))?;
     let inputs = booked("input", &component["inputs"], &ins, &families.inputs)?;
     let outputs = booked("output", &component["outputs"], &outs, &families.outputs)?;
+    let replica = match selected {
+        "singleton" => None,
+        _ => Some(replica(
+            &var,
+            &descriptor,
+            selected == "2w",
+            &config_hash(&descriptor, &values, &redundancy, &families),
+        )?),
+    };
     let plan = F::plan(&config, &InputFlows::new(families))
         .map_err(|r| Exit::refused(format!("plan refuses the booking: {}", r.reason)))?;
     check_plan::<F>(&plan).map_err(|e| Exit::refused(format!("the booking's plan: {e}")))?;
@@ -150,6 +184,61 @@ pub fn check<F: Component>(
         outputs,
         plan,
         domain: path("MFDK_MXL_DOMAIN", MXL_DOMAIN),
+        replica,
+    })
+}
+
+/// The replica of a redundant booking: the engine count `MFDK_ENGINES`
+/// the profile of `descriptor` allows, two with a `witness`, and the slot
+/// `MFDK_POD_NAME` names, `<MFDK_STATEFULSET>-<slot>`, below it, so the
+/// booking gives the member flows it writes. `hash` is the config hash.
+fn replica(
+    var: impl Fn(&str) -> Option<String>,
+    descriptor: &Value,
+    witness: bool,
+    hash: &str,
+) -> Result<Replica, Exit> {
+    let need = |name: &str| var(name).ok_or_else(|| Exit::refused(format!("{name} is not set")));
+    let engines = need("MFDK_ENGINES")?;
+    let replicas = &descriptor["components"][0]["replicas"];
+    let range = |k: &str| replicas[k].as_u64().unwrap_or(0);
+    let engines = engines
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| match witness {
+            true => n == 2,
+            false => n % 2 == 1 && (range("min")..=range("max")).contains(&u64::from(n)),
+        })
+        .ok_or_else(|| {
+            Exit::refused(format!(
+                "MFDK_ENGINES {engines}: {} engines",
+                match witness {
+                    true => "2 + W runs 2".to_owned(),
+                    false => format!(
+                        "lockstep runs an odd count from {} to {}",
+                        range("min"),
+                        range("max")
+                    ),
+                }
+            ))
+        })?;
+    let (pod, set) = (need("MFDK_POD_NAME")?, need("MFDK_STATEFULSET")?);
+    let slot = pod
+        .strip_prefix(&set)
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|k| k.parse::<u32>().ok())
+        .filter(|&k| k < engines)
+        .ok_or_else(|| {
+            Exit::refused(format!(
+                "MFDK_POD_NAME {pod}: not a slot of the {engines} engines of {set}, \
+                 so the booking gives it no member flows"
+            ))
+        })?;
+    Ok(Replica {
+        witness,
+        engines,
+        slot,
+        config_hash: crate::replica::digest(hash).expect("config_hash renders a sha256 digest"),
     })
 }
 

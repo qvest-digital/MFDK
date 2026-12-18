@@ -82,7 +82,9 @@ where
     } else {
         None
     };
-    let mut fence = commits.as_ref().and(lane.fence.take());
+    // Taken only for the clock thread's commits: in a lane with a video or
+    // data output the step asks the fence.
+    let mut fence = commits.as_ref().and_then(|_| lane.fence.take());
     let ended = thread::scope(|s| {
         s.spawn(|| {
             class();

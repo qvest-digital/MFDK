@@ -9,7 +9,7 @@ use mfdk::__private::mfdk_describe::descriptor::{lock, sha256};
 use mfdk::__private::mfdk_describe::jcs;
 use mfdk::{
     Audio, Caps, Component, Data, Describe, Domain, Function, Identity, In, InFamily, InputFlows,
-    Out, OutFamily, Plan, Profile, Rate, Refuse,
+    Mode, Out, OutFamily, Plan, Profile, Rate, Refuse,
 };
 use mfdk_runtime::exit::{Exit, REFUSED};
 use mfdk_runtime::start::{Booked, Booking, CONTRACT, MXL_DOMAIN, check, descriptor_bytes};
@@ -89,6 +89,9 @@ macro_rules! component {
 component!(Singleton, |_: &mut Describe| {});
 component!(Lockstep, |d: &mut Describe| {
     d.profile(Profile::lockstep());
+});
+component!(TwoW, |d: &mut Describe| {
+    d.profile(Profile::per_booking(Mode::TwoPlusWitness));
 });
 component!(WithInput, |d: &mut Describe| {
     d.input(In::<Data>::new("in")).formats(["video/smpte291"]);
@@ -209,10 +212,86 @@ fn an_unset_digest_or_mode_is_refused() {
 }
 
 // Mode 1 is a singleton, which a profile offering lockstep only does not
-// run.
+// run: its parameters select lockstep whatever the mode keys say.
 #[test]
 fn a_profile_without_a_singleton_is_refused() {
-    refused(Pod::of::<Lockstep>().check::<Lockstep>(), "mode 1");
+    refused(
+        Pod::of::<Lockstep>().check::<Lockstep>(),
+        "MFDK_MODE 1: parameters.json selects lockstep, MFDK_MODE n",
+    );
+}
+
+impl Pod {
+    /// The pod of engine `slot` of a set of `engines` in mode `mode`.
+    fn engine(mut self, mode: &str, engines: u32, slot: &str) -> Pod {
+        self.env.insert("MFDK_MODE", mode.to_owned());
+        self.env.insert("MFDK_ENGINES", engines.to_string());
+        self.env
+            .insert("MFDK_STATEFULSET", "rel-fixture".to_owned());
+        self.env
+            .insert("MFDK_POD_NAME", format!("rel-fixture-{slot}"));
+        let redundancy = json!({"enabled": true, "witness": mode == "2w"});
+        self.write("parameters.json", json!({ "redundancy": redundancy }));
+        self
+    }
+}
+
+// A lockstep engine runs as the slot its pod name gives, within the set
+// size the profile allows, its store bound to the booking's config hash.
+#[test]
+fn a_lockstep_engine_starts_as_its_slot() {
+    let pod = Pod::of::<Lockstep>().engine("n", 3, "2");
+    let r = pod.check::<Lockstep>().unwrap().replica.unwrap();
+    assert_eq!((r.witness, r.engines, r.slot), (false, 3, 2));
+    let again = pod.check::<Lockstep>().unwrap().replica.unwrap();
+    assert_eq!(r.config_hash, again.config_hash);
+    assert_ne!(r.config_hash, [0; 32]);
+    let two_w = Pod::of::<TwoW>().engine("2w", 2, "1");
+    let r = two_w.check::<TwoW>().unwrap().replica.unwrap();
+    assert_eq!((r.witness, r.engines, r.slot), (true, 2, 1));
+}
+
+// The mode is the one the booking's parameters select: a chart that
+// passes another never starts.
+#[test]
+fn a_mode_other_than_the_parameters_select_is_refused() {
+    let pod = Pod::of::<Lockstep>().engine("2w", 2, "0");
+    refused(
+        pod.check::<Lockstep>(),
+        "MFDK_MODE 2w: parameters.json selects lockstep",
+    );
+    let mut pod = Pod::of::<TwoW>().engine("2w", 2, "0");
+    pod.write("parameters.json", json!({"redundancy": {"enabled": false}}));
+    refused(
+        pod.check::<TwoW>(),
+        "parameters.json selects singleton, MFDK_MODE 1",
+    );
+}
+
+// Lockstep runs an odd count within the descriptor's replicas, 2 + W two
+// engines; any other engine StatefulSet size is refused.
+#[test]
+fn a_set_size_the_profile_does_not_allow_is_refused() {
+    for n in [1, 4, 9] {
+        let pod = Pod::of::<Lockstep>().engine("n", n, "0");
+        refused(
+            pod.check::<Lockstep>(),
+            "lockstep runs an odd count from 3 to 7",
+        );
+    }
+    let pod = Pod::of::<TwoW>().engine("2w", 3, "0");
+    refused(pod.check::<TwoW>(), "MFDK_ENGINES 3: 2 + W runs 2 engines");
+}
+
+// A pod that is not a slot of the set has no member flows the booking
+// gives: past the engine count, or of another StatefulSet.
+#[test]
+fn a_slot_outside_the_set_is_refused() {
+    let pod = Pod::of::<Lockstep>().engine("n", 3, "3");
+    refused(pod.check::<Lockstep>(), "not a slot of the 3 engines");
+    let mut pod = Pod::of::<Lockstep>().engine("n", 3, "0");
+    pod.env.insert("MFDK_POD_NAME", "other-0".to_owned());
+    refused(pod.check::<Lockstep>(), "MFDK_POD_NAME other-0");
 }
 
 // io.json is a list of MXL ports.

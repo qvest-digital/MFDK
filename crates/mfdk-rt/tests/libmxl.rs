@@ -1652,7 +1652,8 @@ fn a_replica_withholds_a_tick_computed_without_the_denormal_mode() {
 
 // The pull host withholds a replica's tick computed without the denormal
 // mode, or left without it by process, as the hard-rt host does; a
-// singleton commits through.
+// singleton commits through. The replica's fence passes every tick, so
+// none of a video lane is withheld as Fence: the step asks the fence.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_pull_replica_withholds_a_tick_computed_without_the_denormal_mode() {
@@ -1729,6 +1730,7 @@ fn a_pull_replica_withholds_a_tick_computed_without_the_denormal_mode() {
             if fpenv {
                 assert_eq!(fate, Fate::Withheld(Reason::Fpenv));
             }
+            assert_ne!(fate, Fate::Withheld(Reason::Fence), "{name} tick {n}");
         }
     }
 }

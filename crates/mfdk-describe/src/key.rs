@@ -270,7 +270,7 @@ pub fn compatibility_key(
 /// keys `redundancy` resolved against the profile of `descriptor`'s
 /// component. An omitted key takes the default mode's value, and
 /// `witness` is ignored when `enabled` is false.
-fn mode(descriptor: &Value, redundancy: &Value) -> &'static str {
+pub fn mode(descriptor: &Value, redundancy: &Value) -> &'static str {
     let profile = &descriptor["components"][0]["profile"];
     let offers = |m: &str| {
         profile["values"]

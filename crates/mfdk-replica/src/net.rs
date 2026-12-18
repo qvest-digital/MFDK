@@ -29,7 +29,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::crypto::CryptoProvider;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 
@@ -56,6 +60,47 @@ const APPEND_MIN: usize = 64 << 10;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The TLS of a voter that presents the certificate chain in the PEM file
+/// `cert` with the key in `key` and accepts only peers holding one of the
+/// instance CA in `ca`, over the crypto `provider` the caller picks.
+pub fn tls(
+    provider: Arc<CryptoProvider>,
+    cert: &str,
+    key: &str,
+    ca: &str,
+) -> Result<(TlsAcceptor, TlsConnector), String> {
+    let read = |e: &dyn std::fmt::Display| format!("{e}");
+    let chain = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| read(&e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| read(&e))?;
+    let key = || PrivateKeyDer::from_pem_file(key).map_err(|e| read(&e));
+    let mut roots = RootCertStore::empty();
+    for c in CertificateDer::pem_file_iter(ca).map_err(|e| read(&e))? {
+        roots.add(c.map_err(|e| read(&e))?).map_err(|e| read(&e))?;
+    }
+    let roots = Arc::new(roots);
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+        .build()
+        .map_err(|e| read(&e))?;
+    let server = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| read(&e))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain.clone(), key()?)
+        .map_err(|e| read(&e))?;
+    let client = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| read(&e))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key()?)
+        .map_err(|e| read(&e))?;
+    Ok((
+        TlsAcceptor::from(Arc::new(server)),
+        TlsConnector::from(Arc::new(client)),
+    ))
 }
 
 /// A connection dropped because its peer speaks no wire version this build

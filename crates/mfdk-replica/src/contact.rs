@@ -591,6 +591,24 @@ impl Contact {
         self.own.config_hash = Some(config_hash);
     }
 
+    /// This engine's config hash alone, for its reports, without a
+    /// compatibility key or versions: [`Contact::version_mismatch`] then
+    /// finds no mismatch.
+    pub fn set_config_hash(&mut self, config_hash: [u8; 32]) {
+        self.own.config_hash = Some(config_hash);
+    }
+
+    /// Whether `voter` reports this voter's config hash in the newest
+    /// `own` heard of it; a witness, which reports none, by its role. A
+    /// voter not heard does not, and none does while this voter has no
+    /// config hash.
+    pub fn same_config(&self, voter: NodeId) -> bool {
+        self.heard(voter).is_some_and(|(_, own)| {
+            own.role == Role::Witness
+                || (own.config_hash.is_some() && own.config_hash == self.own.config_hash)
+        })
+    }
+
     /// A digest of the revision this voter's pod runs, for its reports.
     pub fn set_revision(&mut self, revision: u64) {
         self.revision = Some(revision);
@@ -4010,6 +4028,28 @@ mod tests {
         }
         rounds(&mut same, 0, 20 * MS, &[]);
         assert!(!same[0].config_mismatch(20 * MS));
+    }
+
+    // A learner is judged by its own report: one of another config hash,
+    // or one not heard, does not report the leader's; a witness reports
+    // none and is judged by its role.
+    #[test]
+    fn each_voter_is_judged_by_the_config_hash_it_reports() {
+        let mut cs = mesh(3);
+        cs[0].set_config_hash([7; 32]);
+        cs[1].set_config_hash([7; 32]);
+        cs[2].set_config_hash([9; 32]);
+        assert!(!cs[0].same_config(3), "not heard");
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].same_config(2));
+        assert!(!cs[0].same_config(3));
+        let mut witnessed = mesh(3);
+        witnessed[0].set_config_hash([7; 32]);
+        witnessed[2] = Contact::new(3, Role::Witness, T);
+        witnessed[2].set_config(config(&[&[1, 2, 3]]), &[]);
+        rounds(&mut witnessed, 0, 20 * MS, &[]);
+        assert!(witnessed[0].same_config(3));
+        assert!(!witnessed[0].same_config(2), "no config hash reported");
     }
 
     const VIDEO: crate::baseline::Splice = crate::baseline::Splice {

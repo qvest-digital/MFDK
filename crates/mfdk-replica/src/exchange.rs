@@ -252,7 +252,8 @@ impl Exchange {
     /// the contact core ([`Contact::restore`]) from what `installed`
     /// returns then: the timings and rank orders of the state the snapshot
     /// carried, which the log never shows again. `installed` takes no lock
-    /// that is held while the store is called.
+    /// that is held while the store is called, and runs before the contact
+    /// core is locked, so no thread waits on the core behind it.
     pub fn follow_restoring(
         &self,
         store: &crate::store::Store,
@@ -260,11 +261,11 @@ impl Exchange {
     ) {
         let shared = self.shared.clone();
         store.observe(move |change| {
-            let restore = matches!(change, crate::store::Change::Installed(_));
+            let restored = matches!(change, crate::store::Change::Installed(_)).then(&installed);
             let mut contact = lock(&shared.contact);
             contact.follow(change, tai_now());
-            if restore {
-                contact.restore(&installed());
+            if let Some(observed) = restored {
+                contact.restore(&observed);
             }
         });
     }

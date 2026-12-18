@@ -3,6 +3,7 @@
 //! the process writes its flow until a SIGTERM, then removes it and exits
 //! 0, or exits 75 on a domain it cannot open.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -12,8 +13,19 @@ use std::time::{Duration, Instant};
 use std::{fs, process, ptr, thread};
 
 use mfdk_mxl::domain::Domain;
+use mfdk_mxl::flow::Format;
+use mfdk_mxl::member_flow_id;
+use mfdk_replica::contact::Timing;
+use mfdk_replica::node_id;
+use mfdk_replica::store::{Store, store_bound};
+use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlGrainInfo};
+use openraft::{EntryPayload, RaftLogReader};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+};
+use tokio_rustls::rustls::crypto::ring;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mfdk-example-timecode");
 const DIR: &str = env!("CARGO_MANIFEST_DIR");
@@ -140,7 +152,7 @@ fn another_lock_is_refused() {
 fn a_booking_it_cannot_run_is_refused() {
     let mut b = Booking::new("mode");
     b.set("MFDK_MODE", "n");
-    refused(&b.run(), "mode n");
+    refused(&b.run(), "MFDK_MODE n: parameters.json selects singleton");
     let mut b = Booking::new("config");
     b.write(
         "parameters.json",
@@ -307,4 +319,305 @@ fn another_producer_of_the_flow_ends_the_process_with_73() {
         libmxl.mxlDestroyInstance(instance);
         assert_eq!(code, Some(73));
     }
+}
+
+/// A set of the function on one host: every engine a process of the
+/// binary, each a booking of its own in one MXL domain, and the witness
+/// in the test, over loopback TLS.
+struct Set {
+    dir: PathBuf,
+    engines: Vec<Booking>,
+    /// Each voter's node id, log address and contact address; the
+    /// witness last.
+    voters: Vec<(u64, String, String)>,
+}
+
+impl Set {
+    fn new(name: &str, engines: u32, witness: bool) -> Set {
+        let dir = PathBuf::from(format!("/dev/shm/mfdk-tc-{}-{name}-set", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("mxl")).unwrap();
+        pki(&dir);
+        let free = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let slots = (0..engines).map(|k| k.to_string());
+        let slots: Vec<String> = slots.chain(witness.then(|| witness::SLOT.into())).collect();
+        let voters: Vec<(u64, String, String)> = slots
+            .iter()
+            .zip(1..)
+            .map(|(slot, incarnation)| {
+                let store = Store::open(&dir.join(slot), store_bound(1 << 20)).unwrap();
+                let incarnation = store.incarnation(|| incarnation).unwrap();
+                (node_id(CLUSTER, slot, incarnation), free(), free())
+            })
+            .collect();
+        let peers = |k: usize| {
+            let others = voters.iter().enumerate().filter(|(i, _)| *i != k);
+            let list: Vec<String> = others
+                .map(|(_, (id, log, contact))| format!("{id}={log}/{contact}"))
+                .collect();
+            list.join(",")
+        };
+        let file = |n: &str| dir.join(n).display().to_string();
+        let engines = (0..engines as usize)
+            .map(|k| {
+                let mut b = Booking::new(&format!("{name}-{k}"));
+                let (_, log, contact) = &voters[k];
+                let redundancy =
+                    format!(r#"{{"redundancy":{{"enabled":true,"witness":{witness}}}}}"#);
+                b.write("parameters.json", &redundancy);
+                b.set("MFDK_MODE", if witness { "2w" } else { "n" });
+                b.set("MFDK_ENGINES", &engines.to_string());
+                b.set("MFDK_STATEFULSET", "tc");
+                b.set("MFDK_POD_NAME", &format!("tc-{k}"));
+                b.set("MFDK_MXL_DOMAIN", &file("mxl"));
+                b.set("MFDK_CLUSTER_ID", CLUSTER);
+                b.set("MFDK_STORE", &file(&k.to_string()));
+                b.set("MFDK_PEER_LISTEN", log);
+                b.set("MFDK_CONTACT_LISTEN", contact);
+                b.set("MFDK_PEERS", &peers(k));
+                b.set("MFDK_TLS_CERT", &file("cert.pem"));
+                b.set("MFDK_TLS_KEY", &file("key.pem"));
+                b.set("MFDK_TLS_CA", &file("ca.pem"));
+                b
+            })
+            .collect();
+        Set {
+            dir,
+            engines,
+            voters,
+        }
+    }
+
+    /// Starts the witness on `runtime`.
+    fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
+        let (_, log, contact) = self.voters.last().unwrap();
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(ring::default_provider());
+        let file = |n: &str| self.dir.join(n).display().to_string();
+        let (acceptor, connector) = mfdk_replica::net::tls(
+            provider,
+            &file("cert.pem"),
+            &file("key.pem"),
+            &file("ca.pem"),
+        )
+        .unwrap();
+        let peers = self.voters[..self.engines.len()]
+            .iter()
+            .map(|(id, _, contact)| witness::Peer {
+                id: *id,
+                contact: contact.clone(),
+            })
+            .collect();
+        let params = Params {
+            cluster: CLUSTER.into(),
+            store: self.dir.join(witness::SLOT),
+            peers,
+            listener: std::net::TcpListener::bind(log).unwrap(),
+            contact: std::net::TcpListener::bind(contact).unwrap(),
+            acceptor,
+            connector,
+            timing: WITNESS_START,
+            draw: || unreachable!("the store records its incarnation"),
+        };
+        runtime.block_on(Witness::start(params)).unwrap()
+    }
+
+    /// Runs every engine until each writes its member flow, the set forms
+    /// and slot 0 commits ticks, then ends each with a SIGTERM, exit 0.
+    fn run(&self) {
+        let mut children = Engines(
+            self.engines
+                .iter()
+                .map(|b| {
+                    let mut child = b.command().stderr(Stdio::piped()).spawn().unwrap();
+                    let lines = lines(&mut child);
+                    (child, lines)
+                })
+                .collect(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for k in 0..self.engines.len() {
+            let member = member_flow_id(FLOW, k as u32);
+            let flow = self.dir.join("mxl").join(format!("{member}.mxl-flow"));
+            while !flow.is_dir() {
+                assert!(Instant::now() < deadline, "engine {k} wrote no member flow");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // The set forms within a few of the leader's 100 ms turns.
+        thread::sleep(Duration::from_secs(2));
+        // Slot 0 started the set and commits. Every other engine starts
+        // later, withdraws, and resumes only once a baseline names it,
+        // which no leader does yet.
+        self.commit_alike(1);
+        for (child, _) in &mut children.0 {
+            // SAFETY: kill reads its two integer arguments.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        }
+        for (child, _) in &mut children.0 {
+            assert_eq!(wait(child, Duration::from_secs(25)), Some(0));
+        }
+        // Each engine's store holds the log the leader replicated to it,
+        // which ends in a configuration of every voter of the set.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for k in 0..self.engines.len() {
+            let mut store =
+                Store::open(&self.dir.join(k.to_string()), store_bound(1 << 20)).unwrap();
+            assert!(!store.is_empty(), "engine {k} holds no log");
+            let log = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
+            let voters = log.iter().rev().find_map(|e| match &e.payload {
+                EntryPayload::Membership(m) => Some(m.voter_ids().count()),
+                _ => None,
+            });
+            assert_eq!(voters, Some(self.voters.len()), "engine {k}");
+        }
+    }
+
+    /// Waits up to 10 s for ten ticks each of the first `committing`
+    /// engines committed to its member flow, and checks that a tick two
+    /// engines committed is the same grain on both. A withheld tick is an
+    /// INVALID grain, which reads as none.
+    fn commit_alike(&self, committing: usize) {
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&libmxl, &self.dir.join("mxl")).unwrap();
+        let rate = Rate::new(50, 1).unwrap();
+        let readers: Vec<_> = (0..self.engines.len() as u32)
+            .map(|k| {
+                let member = member_flow_id(FLOW, k);
+                domain.reader(&member, Format::Data, rate).unwrap()
+            })
+            .collect();
+        let mut alike = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alike.len() < 10 {
+            assert!(
+                Instant::now() < deadline,
+                "ticks slots 0 to {} committed: {alike:?}",
+                committing - 1
+            );
+            let head = readers.iter().map(|r| r.head().unwrap()).min().unwrap();
+            for k in head.saturating_sub(16)..=head {
+                let grains: Vec<Option<Vec<u8>>> = readers
+                    .iter()
+                    .map(|r| r.grain(k).ok().map(|g| g.payload.to_vec()))
+                    .collect();
+                let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
+                assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
+                if grains[..committing].iter().all(Option::is_some) {
+                    alike.insert(k);
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A set's engine processes, killed if a test ends before they do.
+struct Engines(Vec<(Child, Receiver<String>)>);
+
+impl Drop for Engines {
+    fn drop(&mut self) {
+        for (child, _) in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+const CLUSTER: &str = "tc";
+
+/// The witness binary's start timing: w 20 ms, g 10 ms, D 10 ms, cap 50 ms.
+const WITNESS_START: Timing = Timing {
+    w: 20_000_000,
+    g: 10_000_000,
+    d: 10_000_000,
+    m: 0,
+    cap: 50_000_000,
+};
+
+/// An instance CA and one leaf for every voter, as PEM files in `dir`.
+fn pki(dir: &Path) {
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    leaf.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let leaf = leaf.signed_by(&key, &ca).unwrap();
+    fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
+    fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
+    fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+}
+
+// Three lockstep engines form a set: slot 0 initialises it, adds the
+// other two and promotes them; each engine writes the member flow of its
+// slot, slot 0 commits ticks to it, and each ends clean on a SIGTERM.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_lockstep_set_of_three_runs() {
+    Set::new("n3", 3, false).run();
+}
+
+// Two engines and a witness form a set the same way.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_two_plus_witness_set_runs() {
+    let set = Set::new("2w", 2, true);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _witness = set.witness(&runtime);
+    set.run();
+}
+
+// An engine whose store belongs to a booking of another config hash, the
+// booking edited in place, is refused with exit 78 and the store kept.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_restarted_under_another_config_is_refused() {
+    let set = Set::new("edited", 3, false);
+    let open = || Store::open(&set.dir.join("0"), store_bound(1 << 20)).unwrap();
+    open().bind_config(&[0; 32]).unwrap();
+    refused(&set.engines[0].run(), "another config hash");
+    let store = open();
+    store
+        .bind_config(&[0; 32])
+        .expect("the store is still bound");
+    store
+        .incarnation(|| unreachable!("the store kept its incarnation"))
+        .unwrap();
+}
+
+// An engine is a slot of a set the profile allows: a pod name past the
+// engine count has no member flows the booking gives, and lockstep runs
+// an odd count within the replicas, 2 + W two engines.
+#[test]
+fn an_engine_outside_the_set_the_profile_allows_is_refused() {
+    let mut set = Set::new("slot", 3, false);
+    let b = &mut set.engines[0];
+    b.set("MFDK_POD_NAME", "tc-3");
+    refused(
+        &b.run(),
+        "MFDK_POD_NAME tc-3: not a slot of the 3 engines of tc",
+    );
+    b.set("MFDK_POD_NAME", "tc-0");
+    b.set("MFDK_ENGINES", "4");
+    refused(&b.run(), "lockstep runs an odd count from 3 to 7 engines");
+    let mut set = Set::new("size", 2, true);
+    let b = &mut set.engines[0];
+    b.set("MFDK_ENGINES", "3");
+    refused(&b.run(), "MFDK_ENGINES 3: 2 + W runs 2 engines");
 }

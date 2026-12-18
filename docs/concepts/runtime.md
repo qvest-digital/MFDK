@@ -4,8 +4,9 @@
 calls `mfdk::run::<F>()` for a hard-rt domain, whose tick thread the
 runtime owns, or `mfdk::run_pull::<F, _>(body)` for a soft-rt pull
 domain, whose loop `body` is. Both run golden mode when the first
-argument is `--mfdk-golden`. This version runs the singleton profile of
-a component, its inputs, outputs and families.
+argument is `--mfdk-golden`. This version runs a component's inputs,
+outputs and families as a singleton, or as an engine of a lockstep or
+2 + W set with the set's control plane: [Replicas](#replicas).
 
 ```text
 main thread                         other threads
@@ -15,6 +16,8 @@ main thread                         other threads
   RT process set-up
   rt.strict: a degraded step exit 78
   open the MXL domain      exit 75
+  n and 2w: open the store, start the log and the contact exchange
+                           exit 78
   collect its stale flows, build the lane: the member flows exist
   prefault the lane, lock memory
   rt.strict: a degraded lock exit 78
@@ -44,11 +47,14 @@ Each check refuses the start with exit 78 and names its cause:
 | `MFDK_DESCRIPTOR_DIGEST` | unset, or not the digest of the linked descriptor |
 | `MFDK_CHART_CONTRACT` | unset, or not this binary's MFDK version |
 | the lock | not the lock of the linked descriptor |
-| `MFDK_MODE` | unset, other than `1`, or the profile offers no singleton |
+| `MFDK_MODE` | unset, or not the mode `parameters.json` selects: `1` a singleton, `n` lockstep, `2w` 2 + W |
+| `MFDK_ENGINES` | n: not an odd count within the descriptor's `replicas`; 2w: not 2 |
+| `MFDK_POD_NAME` | n and 2w: not `<MFDK_STATEFULSET>-<slot>` with the slot below `MFDK_ENGINES`, so the booking gives it no member flows |
 | `parameters.json` | not JSON, or its values, the mode keys left out, do not decode to the function's parameters |
 | `io.json` | an entry that is not an MXL port, a port no port or family of its direction declares, a literal port or a family member booked other than once, an input family's members outside its cardinality |
 | `plan` | refuses the booking, its family members included |
 | the domain | not one domain, or its execution is not the entry point's |
+| `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by the integer check `mfdk check` runs, so nothing rounds |
 
 The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,
 the MXL domain from `MFDK_MXL_DOMAIN` and the lock from `MFDK_LOCK`. The
@@ -103,6 +109,85 @@ outputs' W stays at the M of the start. The singleton does not measure
 its inputs' arrival or raise M from it, so an input that arrives later
 than M is filled on every tick. An output that follows an input's geometry is refused.
 
+## Replicas
+
+At n and 2w the process is one engine of a set: slot `k` of
+`MFDK_POD_NAME`, writing the member flow of each output for that slot
+(`docs/concepts/mxl-io.md`). Its control plane runs on threads of its
+own beside the lane ([Threads](#threads)):
+
+```text
+store: MFDK_STORE, bound to the config hash     another: exit 78
+log, peer channels, contact exchange over TLS
+slot 0, empty store that never held the set: initialises the set alone
+slot 0, store emptied after it held the set: waits for restart empty
+every 100 ms, the leader within its quorum:
+  the first timing entry, then every peer a learner,
+  then the learners that report the set's config hash
+  promoted by membership::next
+tick thread: fence --wait-free ring--> fence thread
+             fence <--wait-free ring-- each output decided
+                                       on the contact core
+```
+
+The set's timing starts at w 8 ms, the descriptor's clock guard g, 6 ms
+by default, and the margin M of the inputs, with D taken from the tick
+period. The leader enters it as the first timing entry and adds no
+learner before it is in the log. A tick's hold is D and its window w.
+M is each engine's own in this version: the M of its inputs at its
+start, raised by its lane as a singleton's is, while the first timing
+entry carries the leader's; one M for the whole set, raised by the
+leader from the engines' observations, is not done.
+
+The fence on the tick thread hands each tick to the fence thread and
+takes its answer, over two wait-free rings, so it neither allocates nor
+locks. The fence thread decides each output of the tick on the contact
+core: the tick commits once every output commits and is withheld once
+any withholds; a withheld tick is written INVALID. An answer that comes
+after the lane withheld its tick is counted when it commits, and the
+count goes to stderr: the contact core then holds that tick committed
+while its member flows hold INVALID. An audio output
+switches keys only at a tick that starts on a 1024-sample page
+boundary, and its ticks complete no unit, since pages are not numbered
+yet. A
+tick withheld for a cause withdraws the replica: from then it commits a
+tick only through, on evidence from every other engine, and this
+version names no baseline that would let it resume.
+
+Slot 0 starts the set only on an empty store that never held the set's
+records. A store emptied in place, as a full one is before the exit 70,
+keeps a record that it held them, so slot 0 restarted on it does not
+start a second set of its own. It waits, in no configuration, for
+restart empty, which this version does not run, says so on stderr, and
+withholds every tick. A slot 0 pod on a new volume has no such record
+and starts the set again.
+
+In a set of an `unbounded` component only the engine that started the
+set computes from the set's state. Every other engine, one that joins
+or one restarted on its store, computes from a `Default` state the set
+never had; no join hands it the set's state in this version, so it
+withholds every tick and never commits.
+
+Each engine reports its config hash, and the leader promotes a learner
+only while it reports the leader's; a witness, which reports none, by
+its role. The engines report no compatibility key in this version, so
+none is judged to run another key.
+
+Until the contact exchange is keyed by slot, the peers come from the
+environment, keyed by node id:
+
+| variable | |
+|---|---|
+| `MFDK_CLUSTER_ID` | the instance's cluster id |
+| `MFDK_STORE` | the store directory |
+| `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | the log's and the contact listener's addresses |
+| `MFDK_PEERS` | `<node id>=<log address>/<contact address>` of every other voter, comma separated |
+| `MFDK_TLS_CERT`, `MFDK_TLS_KEY`, `MFDK_TLS_CA` | PEM files of its certificate, key and the instance CA |
+
+A variable unset or a value it cannot read refuses the start, exit 78.
+The chart renders none of them but `MFDK_PEERS`, which it sets to the
+peer Service, so an engine it deploys refuses the start.
+
 ## Threads
 
 | thread | class |
@@ -110,10 +195,14 @@ than M is filled on every tick. An output that follows an input's geometry is re
 | hard-rt tick | SCHED_FIFO where granted, on its own CPU where the CPU plan pins |
 | pull loop | SCHED_OTHER |
 | pull clock | SCHED_FIFO at the band's lowest priority where `rt.mode` is `capabilities`, else SCHED_OTHER |
+| `replica`, two | SCHED_OTHER: n and 2w, the log, its peer channels and the leader's turn |
+| `contact` | SCHED_OTHER: n and 2w, the contact exchange's reports; its FIFO class is not set in this version |
+| `contact-io` | SCHED_OTHER: n and 2w, the reports over TLS |
+| `fence` | SCHED_OTHER: n and 2w, the fence's decisions, every 500 us |
 
-These three block every signal but SIGSEGV, SIGBUS, SIGILL, SIGFPE and
-SIGABRT, which a fault raises on them. The main thread and the opener
-block SIGTERM, SIGINT and SIGHUP only.
+The first three block every signal but SIGSEGV, SIGBUS, SIGILL, SIGFPE
+and SIGABRT, which a fault raises on them. The main thread, the opener
+and the control plane's threads block SIGTERM, SIGINT and SIGHUP only.
 
 The signal state, the `self` of `process`, is built with `Default` on
 the main thread before the RT process set-up.
@@ -142,11 +231,12 @@ such a list exits 78.
 
 ## Readiness
 
-A singleton is ready while the tick after its newest written one has not
+A process is ready while the tick after its newest written one has not
 passed its last instant, past which the lane writes its fill, and under
 `rt.require: fifo` only while every thread that asked for SCHED_FIFO
 runs it. A tick counts as written once it was computed or filled and
-every output's write of it succeeded. The process writes `mfdk: ready` and
+every output's write of it succeeded; a replica's withheld tick does
+not. The process writes `mfdk: ready` and
 `mfdk: not ready` to stderr as it changes, and is not ready from a
 SIGTERM on. It also writes a line for the first failed write of a run of
 them and for ticks a singleton beyond its catch-up budget did not
@@ -171,10 +261,10 @@ collects them.
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
 | 1 | unexpected: `process` panicked, libmxl did not load, the timeline ended |
-| 70 | a second writer of a flow within the process |
+| 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start |
-| 78 | a start check refused the booking, the lane cannot be built for it, or `rt.strict` met a degraded set-up step |
+| 78 | a start check refused the booking, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
 
 The message of every exit but a clean one goes to stderr and to
 `/dev/termination-log`, which Kubernetes shows as the container's last

@@ -25,6 +25,7 @@
 //! and the SIGTERM sequence.
 
 pub mod exit;
+pub mod replica;
 pub mod start;
 
 use std::io::Write;
@@ -33,15 +34,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
+use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
-use mfdk_describe::descriptor::compute_at;
+use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
 use mfdk_describe::tick::Entry;
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
+use mfdk_mxl::member_flow_id;
+use mfdk_replica::baseline::Splice;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
-    Error as LaneError, InputSpec, Lane, OutputSpec, Report, Stop, continuous_rate,
+    Error as LaneError, Fate, Fence, InputSpec, Lane, OutputSpec, POLL_NS, Report, Stop,
+    continuous_rate,
 };
 use mfdk_rt::params::{Slot, feed};
 use mfdk_rt::pull::{self, Puller};
@@ -59,7 +64,7 @@ use crate::start::Booked;
 pub const DESCRIBE: &str = "--mfdk-describe";
 /// How long a SIGTERM may take before the process exits without the steps
 /// left.
-pub const T_DRAIN: Duration = Duration::from_secs(20);
+pub const T_DRAIN: Duration = Duration::from_nanos(mfdk_replica::depart::T_DRAIN);
 /// How far ahead of now the first tick is due, so the lane is built
 /// before it.
 const LEAD_NS: u64 = 50_000_000;
@@ -216,7 +221,10 @@ impl Settled {
             // A tick's failed writes are reported before the tick.
             // The pull host's clock thread reports the ticks it commits
             // apart from the lane's other reports, so they come out of order.
-            Report::Tick { tick, .. } if self.failed != Some(tick) => {
+            // A replica's withheld tick is written INVALID.
+            Report::Tick { tick, fate, .. }
+                if self.failed != Some(tick) && !matches!(fate, Fate::Withheld(_)) =>
+            {
                 self.newest = self.newest.max(Some(tick));
                 None
             }
@@ -355,6 +363,8 @@ struct ClockDomain {
     /// C(B): the declared `computeUs`, which is at the largest block,
     /// scaled to the booked block.
     compute: u64,
+    compute_us: u32,
+    block_max: u64,
 }
 
 /// The descriptor's one clock domain at the booking's `values`, refused
@@ -426,6 +436,8 @@ fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<C
         // At most computeUs in ns, the booked block being at most the
         // largest.
         compute: u64::try_from(compute_at(compute_us, block, block_max)).unwrap_or(u64::MAX),
+        compute_us,
+        block_max,
     })
 }
 
@@ -461,7 +473,16 @@ where
         block,
         depth,
         compute,
+        compute_us,
+        block_max,
     } = clock_domain(&booking.descriptor, &booking.values, execution)?;
+    half_tick(
+        &booking.descriptor,
+        booking.replica.as_ref(),
+        rate,
+        block,
+        (compute_us, block_max),
+    )?;
     let hard_rt = execution == "hard-rt";
     let capabilities = component["rt"]["mode"] == "capabilities";
     let memory_fs = memory_fs(env::var("MFDK_MEMORY_FS").ok().as_deref())?;
@@ -503,13 +524,18 @@ where
         .map_err(|e| Exit::new(e.exit_code(), e.to_string()))?;
     let math = Mxl::new(&libmxl);
     let constant = |port: Port<'_>| F::constant(port, &booking.config);
-    let outputs = outputs(
+    let mut outputs = outputs(
         &booking.descriptor,
         &booking.values,
         &booking.outputs,
         rate,
         constant,
     )?;
+    if let Some(r) = &booking.replica {
+        for o in &mut outputs {
+            o.def.id = member_flow_id(&o.def.id, r.slot);
+        }
+    }
     let inputs = inputs(
         &booking.descriptor,
         &booking.inputs,
@@ -520,35 +546,56 @@ where
     let continuous = outputs
         .iter()
         .any(|o| matches!(o.def.essence, Essence::Audio { .. }));
+    let m = margin(&inputs, |flow| {
+        let def = domain.flow_def(flow).ok()?;
+        continuous_rate(&def, rate, block).ok()
+    });
+    let tau = tick_ns(rate, block);
+    // The replica's control plane, before the lane: its timing is the
+    // schedule's hold and window.
+    let mut replica = match &booking.replica {
+        Some(r) => {
+            let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
+                .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
+            let setup = replica::Setup {
+                replica: r,
+                descriptor: &booking.descriptor,
+                timing,
+            };
+            let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
+            if r.emptied {
+                eprintln!(
+                    "mfdk: slot 0's store was emptied after it held the set: \
+                     waiting for restart empty, which this version does not run, \
+                     every tick withheld"
+                );
+            }
+            Some((r, timing))
+        }
+        None => None,
+    };
     let timing = Timing {
-        margin: margin(&inputs, |flow| {
-            let def = domain.flow_def(flow).ok()?;
-            continuous_rate(&def, rate, block).ok()
-        }),
-        hold: 0,
-        window: 0,
+        margin: m,
+        hold: replica.as_ref().map_or(0, |(_, t)| t.d),
+        window: replica.as_ref().map_or(0, |(_, t)| t.w),
         compute,
         jitter: 0,
     };
-    let mut schedule = Schedule::new(
-        math,
-        rate,
-        block,
-        depth,
-        continuous,
-        Profile::Singleton,
-        timing,
-    )
-    .map_err(|e| {
-        Exit::refused(match e {
-            ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
-            ScheduleError::Overflow => {
-                format!("domain {name}: a tick of block {block} does not fit the timeline")
-            }
-        })
-    })?;
+    let profile = match replica {
+        Some(_) => Profile::Replicated,
+        None => Profile::Singleton,
+    };
+    let mut schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)
+        .map_err(|e| {
+            Exit::refused(match e {
+                ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
+                ScheduleError::Overflow => {
+                    format!("domain {name}: a tick of block {block} does not fit the timeline")
+                }
+            })
+        })?;
     let lateness = schedule.lateness();
-    let outputs = outputs
+    let outputs: Vec<OutputSpec> = outputs
         .into_iter()
         .map(|mut o| {
             o.def.lateness = Some((lateness.write, lateness.earliest));
@@ -578,9 +625,29 @@ where
     {
         return Err(Exit::error("the first params were not armed"));
     }
+    let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
+        .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
+    let discrete: Vec<bool> = outputs
+        .iter()
+        .map(|o| !matches!(o.def.essence, Essence::Audio { .. }))
+        .collect();
+    let splices: Vec<Splice> = (0..)
+        .zip(&discrete)
+        .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
+        .collect();
+    let (fence, mut decider) = match &replica {
+        Some((r, _)) => {
+            let (fence, decider) = replica::fence(r, splices, discrete);
+            (
+                Some(Box::new(fence) as Box<dyn Fence + Send>),
+                Some(decider),
+            )
+        }
+        None => (None, None),
+    };
     feeder.cover(u64::MAX);
     let (mut lane, mut reports, opener_end) = Lane::build(
-        &domain, schedule, depth, first, taker, inputs, outputs, None,
+        &domain, schedule, depth, first, taker, inputs, outputs, fence,
     )
     .map_err(lane_refused)?;
     // The lane's own buffers are written, then locked. The inputs open
@@ -606,6 +673,20 @@ where
         priority: hard_rt.then_some(priority),
     };
     let ended = thread::scope(|s| {
+        if let Some(decider) = decider.as_mut() {
+            let (stop, math) = (&stop, &math);
+            let spawned = thread::Builder::new()
+                .name("fence".into())
+                .spawn_scoped(s, move || {
+                    while !stop.load(Ordering::Acquire) {
+                        decider.turn(math);
+                        thread::sleep(Duration::from_nanos(POLL_NS));
+                    }
+                });
+            if let Err(e) = spawned {
+                return Exit::error(format!("the fence thread: {e}"));
+            }
+        }
         // The lane's threads, then the release of its writers: from a
         // signal on, all of it within T_drain.
         let lane_end = s.spawn(|| {
@@ -634,6 +715,8 @@ where
         let mut settled = Settled::default();
         let mut was_ready = false;
         let mut term = None;
+        let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
+        let mut told_late = 0;
         while !lane_end.is_finished() {
             if let Some(at) = term {
                 if Instant::now().duration_since(at) > T_DRAIN {
@@ -641,6 +724,11 @@ where
                 }
                 thread::sleep(POLL);
                 continue;
+            }
+            if let Some(stopped) = replica.as_mut().and_then(|(r, _)| r.stopped()) {
+                stop.store(true, Ordering::Release);
+                let _ = lane_end.join();
+                return stopped;
             }
             if let Some(signal) = wait_signal(signals, POLL) {
                 eprintln!("mfdk: signal {signal}, draining");
@@ -668,6 +756,14 @@ where
                     eprintln!("mfdk: {line}");
                 }
             }
+            if let Some(n) = late.as_ref().map(|l| l.load(Ordering::Relaxed))
+                && n > told_late
+            {
+                eprintln!(
+                    "mfdk: {n} ticks committed on the contact core after the lane withheld them"
+                );
+                told_late = n;
+            }
             while let Some((input, absent)) = reports.refused() {
                 let name = &booking.inputs[input].name;
                 eprintln!("mfdk: input {name}: {}", not_opened(&absent));
@@ -682,7 +778,45 @@ where
             .join()
             .unwrap_or_else(|_| Exit::error("the lane's release panicked"))
     });
+    if let Some((r, _)) = replica {
+        r.stop();
+    }
     Ok(ended)
+}
+
+/// The length of a tick of `block` indices at `rate`, in ns.
+fn tick_ns(rate: Rate, block: u64) -> u64 {
+    let ns = u128::from(block) * 1_000_000_000 * u128::from(rate.denominator().unsigned_abs());
+    u64::try_from(ns / u128::from(rate.numerator().unsigned_abs().max(1))).unwrap_or(u64::MAX)
+}
+
+/// Refuses a redundant booking of an `unbounded` component whose compute
+/// at the booked block exceeds half its tick, by the check `mfdk check`
+/// runs ([`within_half_tick`]), `declared` being `computeUs` and the
+/// largest block: a joiner replays the log at twice real time or more on
+/// a thread that is not RT. A singleton is never refused for it.
+fn half_tick(
+    descriptor: &Value,
+    replica: Option<&start::Replica>,
+    rate: Rate,
+    block: u64,
+    declared: (u32, u64),
+) -> Result<(), Exit> {
+    let unbounded = descriptor["components"][0]["state"]["class"] == "unbounded";
+    let (compute_us, block_max) = declared;
+    let rational = Rational::new(rate.numerator(), rate.denominator());
+    if replica.is_some()
+        && unbounded
+        && within_half_tick(compute_us, block_max, rational, block) != Some(true)
+    {
+        return Err(Exit::refused(format!(
+            "compute_exceeds_half_tick: {compute_us} us at block {block_max} exceeds half \
+             the tick at block {block} and rate {}/{}",
+            rate.numerator(),
+            rate.denominator()
+        )));
+    }
+    Ok(())
 }
 
 /// The fill a port's descriptor entry declares as its default; a
@@ -1291,6 +1425,62 @@ mod tests {
         assert_eq!(at(&d, fifty, &[]), 0);
         let mic = inputs(&ported(), &[booked("mic-0", 2)], fifty, planned, content).unwrap();
         assert_eq!(margin(&mic, |_| None), 0);
+    }
+
+    // A replica's withheld tick is written INVALID, so it does not count as
+    // written: readiness stays with the newest committed tick.
+    #[test]
+    fn a_withheld_tick_is_not_written() {
+        let outputs = [booked("out", 0)];
+        let mut settled = Settled::default();
+        let tick = |tick, fate| Report::Tick {
+            tick,
+            fate,
+            digest: 0,
+        };
+        settled.take(tick(4, Fate::Committed), &outputs);
+        let withheld = Fate::Withheld(mfdk_rt::lane::Reason::Fence);
+        settled.take(tick(5, withheld), &outputs);
+        assert_eq!(settled.newest, Some(4));
+    }
+
+    // At 50/1 a tick is 20 ms: an unbounded component computing more than
+    // 10 ms is refused in lockstep and 2 + W alike, never as a singleton,
+    // and a bounded one never. At 48 kHz in blocks of up to 48, 500 us at
+    // block 48 is exactly half the tick at block 16, though C(B) and the
+    // tick do not divide in ns: admitted, as `mfdk check` admits it.
+    #[test]
+    fn a_redundant_unbounded_booking_computes_within_half_a_tick() {
+        let fifty = Rate::new(50, 1).unwrap();
+        let audio = Rate::new(48_000, 1).unwrap();
+        assert_eq!(tick_ns(fifty, 1), 20_000_000);
+        for (class, witness, rate, block, declared, refused) in [
+            ("unbounded", false, fifty, 1, (10_001, 1), true),
+            ("unbounded", true, fifty, 1, (10_001, 1), true),
+            ("unbounded", false, fifty, 1, (10_000, 1), false),
+            ("bounded", true, fifty, 1, (19_000, 1), false),
+            ("unbounded", false, audio, 16, (500, 48), false),
+            ("unbounded", true, audio, 16, (501, 48), true),
+        ] {
+            let replica = start::Replica {
+                witness,
+                engines: if witness { 2 } else { 3 },
+                slot: 0,
+                config_hash: [0; 32],
+            };
+            let d = json!({"components": [{"state": {"class": class}}]});
+            let e = half_tick(&d, Some(&replica), rate, block, declared).err();
+            assert_eq!(e.is_some(), refused, "{class} {witness} {declared:?}");
+            if let Some(e) = e {
+                assert_eq!(e.code, exit::REFUSED);
+                assert!(
+                    e.message.starts_with("compute_exceeds_half_tick"),
+                    "{}",
+                    e.message
+                );
+            }
+            assert!(half_tick(&d, None, rate, block, declared).is_ok());
+        }
     }
 
     // The pull host's clock thread can find another writer after the loop

@@ -117,7 +117,35 @@ pub struct Splice {
     pub ticks: u64,
 }
 
+/// The samples per channel of an audio page, the unit the merge switches
+/// audio at.
+pub const PAGE: u64 = 1024;
+
 impl Splice {
+    /// The splice of output `output`, whose ticks of `block` indices each
+    /// run at `rate`: every tick for a grain, and for audio every
+    /// `PAGE / gcd(PAGE, block)` ticks, the fewest that end on a page
+    /// boundary counted from index 0.
+    pub fn new(output: u16, rate: Rate, block: u64, audio: bool) -> Splice {
+        let gcd = |mut a: u64, mut b: u64| {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        let ticks = if audio { PAGE / gcd(PAGE, block) } else { 1 };
+        Splice {
+            output,
+            rate,
+            ticks,
+        }
+    }
+
+    /// The index of the latest switch point at or before tick `index`.
+    pub fn switch_at(&self, index: u64) -> u64 {
+        index - index % self.ticks.max(1)
+    }
+
     /// The first switch point at or after `t` and the next one, in ns:
     /// the first whole unit from there. `None` on overflow or with
     /// `ticks` 0.
@@ -421,6 +449,28 @@ mod tests {
         };
         assert_eq!(audio.first_unit(&math, 1), Some((64 * MS, 128 * MS)));
         assert_eq!(Splice { ticks: 0, ..audio }.first_unit(&math, 1), None);
+    }
+
+    // An audio output switches every tick whose start is a page boundary:
+    // 48 samples a tick, every 64th; 1000, every 128th; a whole page or
+    // more, every tick. A grain output switches every tick.
+    #[test]
+    fn an_audio_output_switches_on_page_boundaries() {
+        let rate = Rate::new(1000, 1).unwrap();
+        let ticks = |block, audio| Splice::new(0, rate, block, audio).ticks;
+        assert_eq!(
+            [
+                ticks(48, true),
+                ticks(1000, true),
+                ticks(1024, true),
+                ticks(2048, true)
+            ],
+            [64, 128, 1, 1]
+        );
+        assert_eq!(ticks(48, false), 1);
+        let audio = Splice::new(0, rate, 48, true);
+        assert_eq!([audio.switch_at(130), audio.switch_at(128)], [128, 128]);
+        assert_eq!(Splice::new(0, rate, 48, false).switch_at(130), 130);
     }
 
     #[test]
