@@ -96,7 +96,7 @@ fixture!(single::Single, "single", |d| {
 fixture!(gain::Gain, "gain", |d| {
     d.profile(Profile::lockstep()).replicas(3, 3..=5);
     d.state_class(StateClass::Unbounded)
-        .signal_state_max_bytes(2 << 20);
+        .signal_state_max_bytes(1 << 20);
     d.domain(TICK)
         .rate(Rate::lit(48_000, 1))
         .block(48)
