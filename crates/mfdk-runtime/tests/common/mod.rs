@@ -231,7 +231,7 @@ pub fn fences(replicas: &[Replica]) -> Vec<Lane> {
     replicas
         .iter()
         .map(|r| {
-            let (fence, decider) = mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
+            let (fence, decider, _) = mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
             (fence, decider, r.exchange.clone())
         })
         .collect()
@@ -261,6 +261,17 @@ pub fn decide_hashed(
     digests: [u64; 3],
     hashes: [u64; 3],
 ) -> (Vec<bool>, u64) {
+    decide_from(fences, tick, tai_now() + 20 * MS, digests, hashes)
+}
+
+/// [`decide_hashed`] for a tick of 20 ms that starts at `start`.
+pub fn decide_from(
+    fences: &mut [Lane],
+    tick: u64,
+    start: u64,
+    digests: [u64; 3],
+    hashes: [u64; 3],
+) -> (Vec<bool>, u64) {
     for ((_, _, exchange), hash) in fences.iter().zip(hashes) {
         let record = UnitRecord {
             output: 0,
@@ -271,7 +282,6 @@ pub fn decide_hashed(
         };
         exchange.with(|c, _| c.record_unit(record));
     }
-    let start = tai_now() + 20 * MS;
     let end = start + 20 * MS;
     let times = Times {
         start,

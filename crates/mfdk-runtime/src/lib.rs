@@ -27,6 +27,7 @@
 //! `docs/concepts/runtime.md` describes the start checks, the exit codes
 //! and the SIGTERM sequence.
 
+pub mod catch;
 pub mod exit;
 pub mod replica;
 pub mod start;
@@ -41,7 +42,7 @@ use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
 use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
-use mfdk_describe::tick::Entry;
+use mfdk_describe::tick::{Entry, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
@@ -62,6 +63,7 @@ use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::Value;
 
+use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::start::Booked;
 
@@ -91,8 +93,18 @@ where
     F: Entry + EntryPoints + Default + Send,
     F::Params: Send,
 {
-    main::<F>(args, "hard-rt", |lane, clock, stop, signal, _| {
-        Ok(hard::run(lane, |t, p| signal.process(t, p), clock, stop))
+    main::<F>(args, "hard-rt", |lane, clock, stop, signal, _, catch| {
+        let Some(mut catch) = catch else {
+            return Ok(hard::run(lane, |t, p| signal.process(t, p), clock, stop));
+        };
+        let mut armed = catch
+            .arm()
+            .map_err(|e| Exit::error(format!("fault record: {e}")))?;
+        let process = |t: &mut Tick<'_>, p: &F::Params| {
+            let start = t.time();
+            catch.call(&mut armed, start, || signal.process(t, p))
+        };
+        Ok(hard::run(lane, process, clock, stop))
     })
 }
 
@@ -111,7 +123,7 @@ where
     main::<F>(
         args,
         "soft-rt-pull",
-        move |lane, clock, stop, signal, threads| {
+        move |lane, clock, stop, signal, threads, _| {
             let class = || {
                 if threads.set_up(&threads.clock).is_some() {
                     stop.store(true, Ordering::Release);
@@ -133,6 +145,7 @@ type Host<'s, F> = dyn for<'d, 'l> FnOnce(
         &AtomicBool,
         &mut Signal<F>,
         &Threads,
+        Option<Catch>,
     ) -> Result<Stop, Exit>
     + Send
     + 's;
@@ -146,6 +159,7 @@ fn main<'s, F>(
         &AtomicBool,
         &mut Signal<F>,
         &Threads,
+        Option<Catch>,
     ) -> Result<Stop, Exit>
     + Send
     + 's,
@@ -705,15 +719,16 @@ where
         .zip(&discrete)
         .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
         .collect();
-    let (fence, mut decider) = match &replica {
+    let (fence, mut decider, catch) = match &replica {
         Some((r, _)) => {
-            let (fence, decider) = replica::fence(r, splices.clone(), discrete, block);
+            let (fence, decider, catch) = replica::fence(r, splices.clone(), discrete, block);
             (
                 Some(Box::new(fence) as Box<dyn Fence + Send>),
                 Some(decider),
+                Some(catch),
             )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     feeder.cover(u64::MAX);
     let (mut lane, mut reports, opener_end) = lane(
@@ -764,9 +779,11 @@ where
         }
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
-            let (stop, math, splices) = (&stop, &math, &splices);
+            let (stop, splices) = (&stop, &splices);
+            // A copy: the lane's schedule gives every tick's instants.
+            let held = schedule;
             let spawned = control.spawn(s, "leader", move || {
-                r.lead(math, splices, (tick_rate, lead_min), stop)
+                r.lead(&held, splices, (tick_rate, lead_min), stop)
             });
             if let Err(e) = spawned {
                 return e;
@@ -782,7 +799,7 @@ where
                         if let Some(refused) = threads.set_up(&function_thread) {
                             return refused;
                         }
-                        let ended = host(&mut lane, &math, &stop, &mut signal, &threads);
+                        let ended = host(&mut lane, &math, &stop, &mut signal, &threads, catch);
                         let ended = exit(ended, lane.found(), |output| lane.foreign_writer(output));
                         threads.refused.get().cloned().unwrap_or(ended)
                     })

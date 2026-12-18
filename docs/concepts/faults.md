@@ -12,9 +12,8 @@ apart from what each engine voter reports, so neither becomes a
 divergence between replicas.
 
 This page describes the panic catch in `reduce` and `derive`, the fault
-record, how a replica halts on a fault, and the leader's verdict. The
-runtime does not yet connect the record and the catch to the replica
-core.
+record, how a replica halts on a fault, the runtime's part on a replica's
+tick thread, and the leader's verdict.
 
 ## Reduce and derive
 
@@ -260,6 +259,58 @@ it took effect cannot resume there, and is diverged.
 The replica reports its fault in the report's top-level `fault` field
 until then: the stage, the tick, and the first and last command it falls
 on by slot.
+
+## On a replica's tick thread
+
+Every replica opens the record at `fault` in its store directory,
+`MFDK_STORE`, and installs the handler at start; a fault the record
+holds then is written to stderr as one line, `mfdk: fault record:`, with
+its cause and call. The tick thread of a hard-rt domain arms a slot and
+enters each `process` call with the tick's start, so a fatal signal in
+it is recorded. The call names no commands yet, and a restart does not
+yet halt on the record. A panic in `process` does not end the process,
+and writes no record:
+
+```text
+tick thread                             decider thread, off RT
+  halted at the tick? -> skip process     faulted ticks -> Commands::halt,
+  enter the call                            their panic payloads dropped
+  process                                 Commands::halt_intervals, on a
+  a panic: halt from this tick at once,     change -> the halt the tick
+    hand the tick to the decider            thread reads
+  a skipped or faulted tick               a tick skipped or halted
+    -> the fence, marked skipped            -> withheld, not processed
+                                          any other -> Commands::processed
+                                          the fault -> the replica's report
+```
+
+The tick thread reads the halt without a lock, in one attempt per tick:
+a read that overlaps a publish keeps the last whole one. It halts from
+its own faulted tick until the decider has the commands halted there and
+a whole read shows it, so no later tick runs `process` on the state the
+panic left. That view can lag the commands, so the tick thread hands
+each tick it did not run to the fence marked skipped, and the decider
+withholds it whatever the commands say. Such a tick is also `Suspect`
+to the lane, which never commits one. The faulted tick and every tick
+the commands halt are withheld as well (`withhold::Computed::halted`).
+The fault is in the replica's report once its state was reduced to the
+faulted tick.
+
+Without the live reducer the state is never reduced, so a panic reaches
+no report and no verdict: no retry and no Void ends the halt, and the
+replica withholds every tick from the faulted one until it restarts.
+`Leader::faults` and the hold cap then never run in the runtime.
+
+The leader decides the commands the engine voters' faults fall on each
+turn (`Leader::faults`). A tick's hold cap is the instant
+`withhold::step` keeps its status in the reports until: its hold end
+`due + K + D + w`, kept by the clock offset `2g`, with the lane's due and
+K for the tick and the contact timing in force at its start, on the
+leader's clock (`withhold::hold_cap`). A command applies in the first
+tick that starts at or after its apply point. A majority halted at a
+tick that applied no command is logged as the alarm
+`process_fault_unattributed`, and a growing count of
+`Commands::reversals` as a line on stderr.
 
 ## The leader's verdict
 

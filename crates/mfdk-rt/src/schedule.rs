@@ -210,6 +210,13 @@ impl<M: IndexMath> Schedule<M> {
         self.budget
     }
 
+    /// The first tick that starts at or after `time`.
+    pub fn tick_from(&self, time: u64) -> u64 {
+        self.math
+            .first_index_from(self.rate, time)
+            .div_ceil(self.block)
+    }
+
     /// The indices tick `k` covers, or `None` past the timeline.
     pub fn range(&self, k: u64) -> Option<Range<u64>> {
         let start = k.checked_mul(self.block)?;
@@ -408,6 +415,19 @@ mod tests {
                 };
                 assert_eq!((t.bound, t.withhold), (bound, last), "{n}/{d} {profile:?}");
             }
+        }
+    }
+
+    // A time at a tick's start is that tick's; one a nanosecond past it is
+    // the next tick's, at 48 kHz in blocks of 480 as at 30000/1001.
+    #[test]
+    fn the_tick_from_a_time_starts_at_or_after_it() {
+        for (r, block) in [(rate(48000, 1), 480), (rate(30000, 1001), 1)] {
+            let s = schedule(r, block, 1, Profile::Replicated);
+            let start = s.times(7).unwrap().start;
+            assert_eq!(s.tick_from(start), 7);
+            assert_eq!(s.tick_from(start + 1), 8);
+            assert_eq!(s.tick_from(start - 1), 7);
         }
     }
 

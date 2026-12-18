@@ -298,7 +298,7 @@ message naming the step.
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: `process` panicked, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop |
+| 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start |

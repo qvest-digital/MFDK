@@ -2556,7 +2556,7 @@ async fn fault_case(
     let log = [(index, Entry::decode(&body).unwrap())];
     let (decided, unattributed) = contacts
         .of(1)
-        .with(|c, now| leader.faults(&Harness, c, &log, |_| false, now));
+        .with(|c, now| leader.faults(&Harness, c, &log, |_, _| false, 1, now));
     assert_eq!(unattributed, None);
     let mut voids = Vec::new();
     for (position, decision) in (0..).zip(&decided) {
@@ -2802,7 +2802,7 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     let lead = || Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), AHEAD));
     let (decided, _) = contacts
         .of(1)
-        .with(|c, now| lead().faults(&Harness, c, &log, |_| false, now));
+        .with(|c, now| lead().faults(&Harness, c, &log, |_, _| false, 1, now));
     let [void] = &decided[..] else {
         panic!("{decided:?}");
     };

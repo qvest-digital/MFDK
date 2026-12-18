@@ -49,6 +49,7 @@ use std::time::Duration;
 
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Tick, Timing};
+use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
@@ -66,8 +67,11 @@ use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
+use mfdk_rt::fault::{self, Record};
+use mfdk_rt::halt::{HaltView, Halts};
 use mfdk_rt::lane::{Fence, Held};
 use mfdk_rt::ring::{Consumer, Producer, ring};
+use mfdk_rt::schedule::Schedule;
 use mfdk_time::{IndexMath, Rate};
 use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
 use serde_json::Value;
@@ -75,6 +79,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_rustls::rustls::crypto::ring;
 
+use crate::catch::{Catch, Payload};
 use crate::exit::Exit;
 use crate::start;
 
@@ -212,6 +217,9 @@ pub struct Replica {
     /// their member flows hold INVALID: the fence took each answer once it
     /// had moved on to a later tick.
     pub committed_late: Arc<AtomicU64>,
+    /// The fault record beside the store, which a fatal signal in the
+    /// function's code writes before the process exits.
+    pub record: &'static Record,
     refusals: Mutex<UnboundedReceiver<Refusal>>,
     runtime: Runtime,
     /// The keys each command writes, by name, from the descriptor.
@@ -242,6 +250,17 @@ impl Replica {
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
+        let (record, recorded) = Record::open(&PathBuf::from(need("MFDK_STORE")?).join("fault"))
+            .map_err(|e| Exit::error(format!("fault record: {e}")))?;
+        // A fault an earlier run recorded: a restart does not halt on it yet.
+        if let Some(r) = recorded {
+            let call = r.call.map_or("outside a call".to_owned(), |c| {
+                format!("in {:?} at tick {}", c.stage, c.tick)
+            });
+            eprintln!("mfdk: fault record: {:?} {call}", r.cause);
+        }
+        let record: &'static Record = Box::leak(Box::new(record));
+        fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
         timeline::guard(&store, known.clone()).map_err(exit)?;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
@@ -383,6 +402,7 @@ impl Replica {
                 skew: skew(&s.timing),
             },
             committed_late: Arc::default(),
+            record,
             keys,
             refusals: Mutex::new(refusals),
             runtime,
@@ -394,17 +414,21 @@ impl Replica {
     /// replica leads within its quorum, the first timing entry is in the
     /// log and an entry of its term committed, it names a baseline when
     /// the rank order or the key changes, so a withdrawn engine resumes,
-    /// and decides each entry an engine holds unresolved. `splices` place
-    /// each output's switch points; `tick_rate` and `lead_min`,
-    /// `c + w + 2g + M`, set the stamping lead. It checks `stop` before
-    /// each write, and a write waits at most [`TURN`].
-    pub fn lead(
+    /// and decides each entry an engine holds unresolved and each command
+    /// an engine's fault falls on. `schedule` is the lane's, which gives
+    /// each tick's instants; `splices` place each output's switch points;
+    /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead.
+    /// It checks `stop` before each write, and a write waits at most
+    /// [`TURN`].
+    pub fn lead<M: IndexMath>(
         &self,
-        math: &impl IndexMath,
+        schedule: &Schedule<M>,
         splices: &[Splice],
         (tick_rate, lead_min): (Rate, u64),
         stop: &AtomicBool,
     ) {
+        let math = schedule.math();
+        let mut unattributed = None;
         while !stop.load(Ordering::Acquire) {
             std::thread::sleep(TURN);
             let m = self.raft.metrics().borrow().clone();
@@ -447,10 +471,13 @@ impl Replica {
                 self.exchange
                     .with(|c, now| leader.depart(math, c, term, now)),
             );
-            let unresolved = self
-                .exchange
-                .with(|c, now| !c.unresolved_anywhere(now).is_empty());
-            if unresolved {
+            let (unresolved, faulted) = self.exchange.with(|c, now| {
+                (
+                    !c.unresolved_anywhere(now).is_empty(),
+                    !c.faults(now).is_empty(),
+                )
+            });
+            if unresolved || faulted {
                 // The whole retained log: an entry reported unresolved
                 // after this read, or a command a later decision
                 // restamped, may lie below the lowest index held now.
@@ -473,6 +500,22 @@ impl Replica {
                     let keys = |e: &Envelope| self.keys.get(&e.name).cloned().unwrap_or_default();
                     leader.decide(math, c, &commands, &log, keys, term, now)
                 }));
+                // A voter that reported neither by a tick's hold cap is
+                // waited for no longer.
+                let (verdicts, alarm) = self.exchange.with(|c, now| {
+                    let capped = |c: &Contact, a: u64| {
+                        hold_cap(schedule, |s| c.timing(s), a).is_some_and(|cap| now >= cap)
+                    };
+                    leader.faults(math, c, &log, capped, term, now)
+                });
+                if let Some(at) = alarm
+                    && unattributed.replace(at) != Some(at)
+                {
+                    eprintln!(
+                        "mfdk: alarm process_fault_unattributed: a majority halted at tick {at}"
+                    );
+                }
+                entries.extend(verdicts);
             }
             for entry in entries {
                 if stop.load(Ordering::Acquire) {
@@ -587,6 +630,24 @@ impl Replica {
         let _ = self.runtime.block_on(self.raft.shutdown());
         self.runtime.shutdown_background();
     }
+}
+
+/// The hold cap of the tick a command with apply point `a` applies in, the
+/// first tick of `schedule` that starts at or after `a`: its due and K from
+/// the lane's schedule, and D, w and g from `timing` in force at its start
+/// ([`withhold::hold_cap`]). A replicated lane keeps the margin it starts
+/// with, so its schedule gives every tick's due. `None` past the timeline.
+fn hold_cap<M: IndexMath>(
+    schedule: &Schedule<M>,
+    timing: impl Fn(u64) -> Timing,
+    a: u64,
+) -> Option<u64> {
+    let t = schedule.times(schedule.tick_from(a))?;
+    Some(withhold::hold_cap(
+        &timing(t.start),
+        t.due,
+        schedule.allowance(),
+    ))
 }
 
 /// The keys each command of `component` writes, by name: a command
@@ -738,10 +799,15 @@ fn next_voters(
 /// to its [`Decider`] over a wait-free ring and takes the answer from
 /// another, so it never allocates, locks or blocks.
 pub struct ContactFence {
-    asks: Producer<Held>,
+    /// Each tick, and whether the tick thread's [`Catch`] skipped it.
+    asks: Producer<(Held, bool)>,
     answers: Consumer<(u64, bool)>,
     /// The tick handed over last.
     asked: Option<u64>,
+    /// The starts of the ticks the catch skipped, in order, and the one
+    /// taken from them last.
+    skips: Consumer<u64>,
+    skip: Option<u64>,
     /// [`Replica::committed_late`].
     late: Arc<AtomicU64>,
     /// Where the lane's scheduler hands over the clock steps it detects.
@@ -763,33 +829,47 @@ pub struct Decider {
     discrete: Vec<bool>,
     /// The samples of an audio tick.
     block: u64,
-    asks: Consumer<Held>,
+    asks: Consumer<(Held, bool)>,
     answers: Producer<(u64, bool)>,
     /// The clock steps the lane's scheduler detects, and the clock guard g
     /// it detects them by.
     clock: Arc<ClockSteps>,
-    /// The tick being decided, and each output's decision so far.
-    open: Option<Held>,
+    /// The tick being decided, whether the catch skipped it, and each
+    /// output's decision so far.
+    open: Option<(Held, bool)>,
     decided: Vec<Option<bool>>,
+    /// The ticks `process` panicked at, from the tick thread, with the
+    /// panics' payloads to drop here.
+    faults: Consumer<(u64, Payload)>,
+    /// The halt the tick thread reads.
+    view: Arc<HaltView>,
+    /// The Voids of commands this state had applied, as last logged.
+    reversals: u64,
 }
 
-/// The fence of `replica`'s lane and its decider, for outputs that switch
-/// keys at `splices` and whose units are grains where `discrete` says,
-/// each in output order, else audio pages of ticks of `block` samples.
+/// The fence of `replica`'s lane, its decider and its tick thread's
+/// [`Catch`], for outputs that switch keys at `splices` and whose units
+/// are grains where `discrete` says, each in output order, else audio
+/// pages of ticks of `block` samples.
 pub fn fence(
     replica: &Replica,
     splices: Vec<Splice>,
     discrete: Vec<bool>,
     block: u64,
-) -> (ContactFence, Decider) {
+) -> (ContactFence, Decider, Catch) {
     let (ask, asks) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
+    let (fault, faults) = ring(4);
+    let (skip, skips) = ring(IN_FLIGHT);
+    let view = Arc::new(HaltView::default());
     let g = replica.exchange.with(|c, now| c.timing(now).g);
     let clock = Arc::new(ClockSteps::new(g));
     let fence = ContactFence {
         asks: ask,
         answers,
         asked: None,
+        skips,
+        skip: None,
         late: replica.committed_late.clone(),
         clock: clock.clone(),
     };
@@ -805,14 +885,24 @@ pub fn fence(
         answers: answer,
         clock,
         open: None,
+        faults,
+        view: view.clone(),
+        reversals: 0,
     };
-    (fence, decider)
+    (
+        fence,
+        decider,
+        Catch::new(replica.record, view, fault, skip),
+    )
 }
 
 impl Fence for ContactFence {
     fn decide(&mut self, held: &Held, _now: u64) -> Option<bool> {
-        if self.asked != Some(held.tick) && self.asks.push(*held).is_ok() {
-            self.asked = Some(held.tick);
+        if self.asked != Some(held.tick) {
+            let skipped = self.skipped(held.times.start);
+            if self.asks.push((*held, skipped)).is_ok() {
+                self.asked = Some(held.tick);
+            }
         }
         while let Some((tick, commit)) = self.answers.pop() {
             if tick == held.tick {
@@ -830,6 +920,23 @@ impl Fence for ContactFence {
     }
 }
 
+impl ContactFence {
+    /// Whether the catch skipped the tick that starts at `start`. The
+    /// catch records the ticks it skips in tick order and the fence is
+    /// asked in tick order, so every start below `start` is passed by.
+    fn skipped(&mut self, start: u64) -> bool {
+        loop {
+            match self.skip {
+                Some(s) if s >= start => return s == start,
+                _ => match self.skips.pop() {
+                    Some(s) => self.skip = Some(s),
+                    None => return false,
+                },
+            }
+        }
+    }
+}
+
 impl Decider {
     /// Takes the tick the fence handed over last, steps each output of it
     /// not decided yet, and answers once the tick is decided. A tick the
@@ -838,21 +945,46 @@ impl Decider {
     /// is taken first, so the clock is unverified when the tick is decided.
     /// `math` gives the time of an audio output's switch point.
     pub fn turn(&mut self, math: &impl IndexMath) {
-        while let Some(held) = self.asks.pop() {
-            self.open = Some(held);
+        while let Some(ask) = self.asks.pop() {
+            self.open = Some(ask);
             self.decided.fill(None);
         }
         if let Some(at) = self.clock.take() {
             self.exchange.with(|c, _| c.clock_step(at));
         }
-        let Some(held) = self.open else {
+        // After the asks: a fault the tick thread raised before it asked
+        // for a tick is in by then, so that tick is halted when decided.
+        let (fault, halted, diverged) = {
+            let mut c = self.commands.get();
+            let mut taken = None;
+            while let Some((at, payload)) = self.faults.pop() {
+                drop(payload);
+                c.halt(Stage::Process, at, None);
+                taken = Some(at);
+            }
+            self.view.publish(Halts::new(c.halt_intervals()), taken);
+            if c.reversals() > self.reversals {
+                self.reversals = c.reversals();
+                eprintln!(
+                    "mfdk: {} commands voided for a fault after their ticks were on air",
+                    self.reversals
+                );
+            }
+            // A tick the catch skipped was not processed, whatever the
+            // commands say of it now.
+            let halted = self
+                .open
+                .map(|(h, skipped)| skipped || c.halts(h.times.start));
+            if let (Some((held, _)), Some(false)) = (self.open, halted) {
+                c.processed(held.times.start);
+            }
+            (c.fault(), halted, c.diverged() || self.state_missing)
+        };
+        self.exchange.with(|c, _| c.set_fault(fault));
+        let (Some((held, _)), Some(halted)) = (self.open, halted) else {
             return;
         };
         let t = held.times;
-        let (halted, diverged) = {
-            let c = self.commands.get();
-            (c.halts(t.start), c.diverged() || self.state_missing)
-        };
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
         let (block, clock) = (self.block, &self.clock);
         self.exchange.with(|contact, now| {
@@ -936,8 +1068,51 @@ fn verdict(decided: &[Option<bool>]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catch::HALTED;
+    use mfdk_describe::tick::Outcome;
+    use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    // A tick's hold cap is its hold end kept by the clock offset, at the
+    // timing in force at the tick's start: at 50 ticks a second with
+    // M = 4 ms and depth 2, so K = 20 ms, a command 1 ns past tick 6's
+    // start applies in tick 7, whose cap is its end + M + K + D + w + 2g,
+    // 94 ms past tick 6's start, where the apply point plus the lead cap
+    // of 60 ms would put it at 60 ms. A w
+    // raised from tick 8's start moves tick 8's cap, not tick 7's.
+    #[test]
+    fn a_ticks_hold_cap_is_its_hold_end_kept_by_the_clock_offset() {
+        let floor = mfdk_rt::schedule::Timing {
+            margin: 4 * MS,
+            hold: 10 * MS,
+            window: 8 * MS,
+            compute: 0,
+            jitter: 0,
+        };
+        let rate = Rate::new(50, 1).unwrap();
+        let s = Schedule::new(Harness, rate, 1, 2, false, Profile::Replicated, floor).unwrap();
+        let before = Timing {
+            w: 8 * MS,
+            g: 6 * MS,
+            d: 10 * MS,
+            m: 4 * MS,
+            cap: 60 * MS,
+        };
+        let after = Timing {
+            w: 16 * MS,
+            ..before
+        };
+        let raised = s.times(8).unwrap().start;
+        let timing = |start: u64| if start < raised { before } else { after };
+        let a = s.times(6).unwrap().start + 1;
+        let cap = hold_cap(&s, timing, a).unwrap();
+        assert_eq!(cap, s.times(7).unwrap().end + (4 + 20 + 10 + 8 + 12) * MS);
+        assert_eq!(cap, a - 1 + 94 * MS);
+        assert_ne!(cap, a + before.cap);
+        let cap = hold_cap(&s, timing, raised).unwrap();
+        assert_eq!(cap, s.times(8).unwrap().end + (4 + 20 + 10 + 16 + 12) * MS);
+    }
 
     // The leader reads the keys of each command from the descriptor, so
     // a late command restamped never reverts a newer one on a key both
@@ -1058,10 +1233,13 @@ mod tests {
         let (ask, _asks) = ring(IN_FLIGHT);
         let (mut answer, answers) = ring(IN_FLIGHT);
         let late = Arc::new(AtomicU64::new(0));
+        let (_skip, skips) = ring(IN_FLIGHT);
         let mut fence = ContactFence {
             asks: ask,
             answers,
             asked: Some(4),
+            skips,
+            skip: None,
             late: late.clone(),
             clock: Arc::new(ClockSteps::new(0)),
         };
@@ -1130,6 +1308,56 @@ mod tests {
             next_voters(&three, &grown, &[4, 5], 5, true),
             Some(BTreeSet::from([1, 2, 3, 6, 7]))
         );
+    }
+
+    // A tick the catch skipped reaches the decider marked skipped, so it
+    // is withheld whatever the commands say of it; a tick that ran
+    // `process` is not marked. The view the catch reads here halts ticks
+    // the replica's commands do not.
+    #[test]
+    fn a_tick_the_catch_skipped_reaches_the_decider_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
+        let record: &'static Record = Box::leak(Box::new(record));
+        let view = Arc::new(HaltView::default());
+        view.publish(Halts::new([Some((20, 40)), None]), None);
+        let (fault, _faults) = ring(4);
+        let (skip, skips) = ring(IN_FLIGHT);
+        let mut catch = Catch::new(record, view, fault, skip);
+        let (ask, mut asks) = ring(IN_FLIGHT);
+        let (_answer, answers) = ring(IN_FLIGHT);
+        let mut fence = ContactFence {
+            asks: ask,
+            answers,
+            asked: None,
+            skips,
+            skip: None,
+            late: Arc::new(AtomicU64::new(0)),
+            clock: Arc::new(ClockSteps::new(0)),
+        };
+        let mut armed = catch.arm().unwrap();
+        let held = |tick: u64| Held {
+            tick,
+            times: mfdk_rt::schedule::Times {
+                start: tick * 10,
+                end: 0,
+                due: 0,
+                earliest: 0,
+                bound: 0,
+                withhold: 0,
+            },
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+        };
+        for tick in 1..6 {
+            let outcome = catch.call(&mut armed, tick * 10, || Outcome::Write);
+            assert_eq!(fence.decide(&held(tick), 0), None);
+            let (asked, skipped) = asks.pop().unwrap();
+            assert_eq!(asked.tick, tick);
+            assert_eq!(skipped, outcome == HALTED, "tick {tick}");
+            assert_eq!(skipped, (2..4).contains(&tick), "tick {tick}");
+        }
     }
 
     // A store digest is the hex of a command's sha256 entry.
