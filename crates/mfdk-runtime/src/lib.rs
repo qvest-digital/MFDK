@@ -27,6 +27,7 @@
 //! `docs/concepts/runtime.md` describes the start checks, the exit codes
 //! and the SIGTERM sequence.
 
+pub mod arrivals;
 pub mod catch;
 pub mod exit;
 pub mod replica;
@@ -66,6 +67,7 @@ use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::Value;
 
+use crate::arrivals::{Arrivals, Input};
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::start::Booked;
@@ -85,6 +87,8 @@ const POLL: Duration = Duration::from_millis(10);
 /// counted from the signal: the exit and its termination message land
 /// before the kubelet's SIGKILL.
 const GRACE_LEFT: Duration = Duration::from_secs(1);
+/// How often the arrival observer polls the inputs' heads.
+const ARRIVAL_POLL: Duration = Duration::from_millis(1);
 
 /// The pull thread's handle on the lane, with the clock libmxl gives.
 pub type Pull<'a, 'd, 'l, F> =
@@ -662,6 +666,14 @@ where
         |input| booking.plan.entry(input),
         constant,
     )?;
+    // What the arrival observer polls, the lane's order.
+    let watched: Vec<Input> = inputs
+        .iter()
+        .map(|spec| Input {
+            flow: spec.flow.clone(),
+            format: spec.format,
+        })
+        .collect();
     let continuous = outputs
         .iter()
         .any(|o| matches!(o.def.essence, Essence::Audio { .. }));
@@ -863,6 +875,23 @@ where
             let held = schedule;
             let spawned = control.spawn(s, "leader", move || {
                 r.lead(&held, splices, (tick_rate, lead_min), stop)
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
+        // The arrival observer measures how late each input becomes
+        // readable, for the margin the replica reports it needs.
+        if let Some((r, _)) = &replica {
+            let (stop, domain, watched) = (&stop, &domain, &watched);
+            let spawned = control.spawn(s, "arrivals", move || {
+                let mut arrivals = Arrivals::new(domain, watched, math, (rate, block));
+                while !stop.load(Ordering::Acquire) {
+                    arrivals.poll(math.now(), |input, late| {
+                        r.exchange.with(|c, now| c.record_arrival(input, late, now))
+                    });
+                    thread::sleep(ARRIVAL_POLL);
+                }
             });
             if let Err(e) = spawned {
                 return e;

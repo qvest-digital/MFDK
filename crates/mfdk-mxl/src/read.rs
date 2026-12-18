@@ -162,6 +162,14 @@ impl<'d, 'l> Reader<'d, 'l> {
 
     /// The flow's head index: a copy of its runtime header, no syscall.
     pub fn head(&self) -> Result<u64, Failure> {
+        self.runtime().map(|(head, _)| head)
+    }
+
+    /// The flow's head index and the TAI time of its newest write, in ns,
+    /// from its runtime header. libmxl sets the time at each commit of a
+    /// discrete flow, every slice included, and never for a continuous
+    /// flow.
+    pub fn runtime(&self) -> Result<(u64, u64), Failure> {
         let mut runtime = mxlFlowRuntimeInfo::default();
         // SAFETY: the reader is live and `runtime` is a valid out-pointer.
         match unsafe {
@@ -169,7 +177,7 @@ impl<'d, 'l> Reader<'d, 'l> {
                 .libmxl
                 .mxlFlowReaderGetRuntimeInfo(self.raw, &mut runtime)
         } {
-            MXL_STATUS_OK => Ok(runtime.headIndex),
+            MXL_STATUS_OK => Ok((runtime.headIndex, runtime.lastWriteTime)),
             status => Err(failure(status)),
         }
     }

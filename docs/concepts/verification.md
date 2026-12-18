@@ -175,6 +175,21 @@ samples. An input's arrivals count in 1 ms buckets up to 64 ms and in 32
 buckets per doubling from there, up to 4.096 s; an input later than that
 requires a margin no timing meets.
 
+A replica's arrival observer (`mfdk-runtime`'s `arrivals`) polls the
+heads of its inputs every millisecond, off RT. libmxl records the time
+of a discrete flow's newest write, so a grain's `readable_at` is that
+time, read by the poll that first finds the grain at the head. libmxl
+records no write time for a continuous flow, so an audio input's
+`readable_at` is the time of the poll that first finds the samples
+readable, at most a millisecond late. Indices the head passed between
+two polls are timed by the newest alone.
+
+```text
+poll --head moved to h--> discrete: newest write - T(h + 1)
+                          audio:    poll time    - T(h), h exclusive
+     --> Contact::record_arrival --> M required, in the reports
+```
+
 The leader enters the first timing from the floor, w from the table and
 g and M from the descriptor. It takes the requirements in the order of
 what they add to the lead, `w + 2g + M`, least first, and raises at once
