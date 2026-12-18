@@ -55,6 +55,8 @@ Each check refuses the start with exit 78 and names its cause:
 | `plan` | refuses the booking, its family members included |
 | the domain | not one domain, or its execution is not the entry point's |
 | `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by the integer check `mfdk check` runs, so nothing rounds |
+| the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
+| the compatibility key | n and 2w: the descriptor declares a content-affecting extension, which this version pins none of |
 
 The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,
 the MXL domain from `MFDK_MXL_DOMAIN` and the lock from `MFDK_LOCK`. The
@@ -186,8 +188,13 @@ built.
 
 Each engine reports its config hash, and the leader promotes a learner
 only while it reports the leader's; a witness, which reports none, by
-its role. The engines report no compatibility key in this version, so
-none is judged to run another key.
+its role. Each engine reports the compatibility key it computes under:
+the descriptor's key components and the booking's `key` values, with
+this core's content and NMOS projection versions, its admission bounds,
+the binary's target triple and the CPU baseline of its arch, the
+descriptor's raised one where it declares one. It reports the versions
+it is built under, the core's content version, the function's compute
+version and the state's derivation version, beside it.
 
 Until the contact exchange is keyed by slot, the peers come from the
 environment, keyed by node id:
@@ -216,6 +223,11 @@ peer Service, so an engine it deploys refuses the start.
 | `contact-io` | SCHED_OTHER: n and 2w, the reports over TLS |
 | `fence` | SCHED_OTHER: n and 2w, the fence's decisions, every 500 us |
 | `leader` | SCHED_OTHER: n and 2w, the leader's namings and decisions, every 100 ms |
+
+The `fence` and `leader` threads each run until the stop. The main
+thread watches both: one that ends before it, as a panic ends it, stops
+the lane and ends the process with exit 1, where a dead `fence` thread
+would otherwise leave every tick withheld.
 
 The first three block every signal but SIGSEGV, SIGBUS, SIGILL, SIGFPE
 and SIGABRT, which a fault raises on them. The main thread, the opener
@@ -277,7 +289,7 @@ collects them.
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: `process` panicked, libmxl did not load, the timeline ended |
+| 1 | unexpected: `process` panicked, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start |

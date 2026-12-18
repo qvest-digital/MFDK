@@ -394,6 +394,24 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     assert!(committed(&mut reports) >= 8);
 }
 
+// The production clock, libmxl's, read and slept on as a host does on
+// its RT path, neither allocates nor, under RealtimeSanitizer, blocks but
+// in the sleep its call site allows. The host tests run on a virtual
+// clock, so this is the one case of it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn the_production_clock_neither_allocates_nor_blocks() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let ((before, after), n) = rt(|| {
+        let before = Clock::now(&math);
+        Clock::sleep_until(&math, before + MS);
+        (before, Clock::now(&math))
+    });
+    assert_eq!(n, 0);
+    assert!(after >= before + MS);
+}
+
 // The pull host's clock thread of a video lane on libmxl withholds each
 // tick the function's thread is away for, once its last instant passed,
 // and writes the repeat fill: the last good grain, read back from the
@@ -446,7 +464,7 @@ fn the_pull_guard_on_libmxl_does_not_block() {
         &mut lane,
         &clock,
         &stop,
-        || {},
+        || clock.thread(),
         |puller| {
             let _leave = Leave(&clock);
             let mut tick = puller.next_tick()?;
@@ -535,7 +553,7 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
         &mut lane,
         &clock,
         &stop,
-        || {},
+        || clock.thread(),
         |puller| {
             let _leave = Leave(&clock);
             // A replica's step computes under the denormal mode.

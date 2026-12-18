@@ -29,6 +29,8 @@ use tokio_rustls::rustls::crypto::ring;
 pub const MS: u64 = 1_000_000;
 pub const MAX_STATE: u64 = 1 << 20;
 pub const CLUSTER: &str = "set";
+/// The compatibility key every engine of a [`Set`] reports.
+pub const KEY: [u8; 32] = [3; 32];
 /// The design's start timing times 100, so a stall of a runner without
 /// real-time scheduling changes no outcome.
 pub const TIMING: Timing = Timing {
@@ -114,6 +116,8 @@ impl Set {
             engines: self.engines,
             slot: k,
             config_hash,
+            key: KEY,
+            versions: Default::default(),
         };
         let (_, log, contact) = &self.voters[k as usize];
         let peers = self.peers(k as usize);

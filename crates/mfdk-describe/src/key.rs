@@ -164,6 +164,10 @@ impl std::error::Error for UnpinnedExtension {}
 /// included. A release that changes one of them raises it.
 pub const CONTENT_VERSION: u32 = 1;
 
+/// The version of this MFDK's NMOS projection of a function. A release
+/// that changes the projection raises it.
+pub const NMOS_PROJECTION_VERSION: u32 = 1;
+
 /// What the replica core and the binary add to the key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Core {

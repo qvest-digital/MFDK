@@ -340,6 +340,20 @@ fn exit(
     }
 }
 
+/// Refuses a booking whose block of `block` samples is longer than the
+/// longest write libmxl takes on an audio output, `found` by the lane:
+/// half the output's ring. Every write of it would fail.
+fn overlong(outputs: &[Booked], block: u64, found: Option<(usize, u64)>) -> Result<(), Exit> {
+    match found {
+        Some((output, longest)) => Err(Exit::refused(format!(
+            "output {}: a block of {block} samples exceeds the {longest} libmxl writes \
+             at once, half its flow's ring",
+            outputs[output].name
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The exit of a lane that cannot be built or run.
 fn lane_refused(e: LaneError) -> Exit {
     match e {
@@ -654,6 +668,7 @@ where
         &domain, schedule, depth, first, taker, inputs, outputs, fence,
     )
     .map_err(lane_refused)?;
+    overlong(&booking.outputs, block, lane.overlong())?;
     // The lane's own buffers are written, then locked. The inputs open
     // after the lock, so it holds none of their flows' mappings, and each
     // input's readable history is mapped as it opens.
@@ -677,6 +692,8 @@ where
         priority: hard_rt.then_some(priority),
     };
     let ended = thread::scope(|s| {
+        // The control plane's threads, each until the stop.
+        let mut control = Vec::new();
         if let Some(decider) = decider.as_mut() {
             let (stop, math) = (&stop, &math);
             let spawned = thread::Builder::new()
@@ -687,8 +704,9 @@ where
                         thread::sleep(Duration::from_nanos(POLL_NS));
                     }
                 });
-            if let Err(e) = spawned {
-                return Exit::error(format!("the fence thread: {e}"));
+            match spawned {
+                Ok(h) => control.push(("fence", h)),
+                Err(e) => return Exit::error(format!("the fence thread: {e}")),
             }
         }
         if let Some((r, t)) = &replica {
@@ -699,8 +717,9 @@ where
                 .spawn_scoped(s, move || {
                     r.lead(math, splices, (tick_rate, lead_min), stop)
                 });
-            if let Err(e) = spawned {
-                return Exit::error(format!("the leader thread: {e}"));
+            match spawned {
+                Ok(h) => control.push(("leader", h)),
+                Err(e) => return Exit::error(format!("the leader thread: {e}")),
             }
         }
         // The lane's threads, then the release of its writers: from a
@@ -752,7 +771,11 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = replica.as_ref().and_then(|(r, _)| r.stopped()) {
+            if let Some(stopped) = replica
+                .as_ref()
+                .and_then(|(r, _)| r.stopped())
+                .or_else(|| ended_early(&mut control))
+            {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return stopped;
@@ -803,6 +826,16 @@ where
         r.stop();
     }
     Ok(ended)
+}
+
+/// The exit of the first of the `control` threads that ended, joined: each
+/// runs until the stop, so one that ended before it panicked, and its
+/// ticks would otherwise be withheld unseen.
+fn ended_early(control: &mut Vec<(&str, thread::ScopedJoinHandle<'_, ()>)>) -> Option<Exit> {
+    let at = control.iter().position(|(_, h)| h.is_finished())?;
+    let (name, h) = control.swap_remove(at);
+    let _ = h.join();
+    Some(Exit::error(format!("the {name} thread ended")))
 }
 
 /// The least apply lead the leader stamps with, `c + w + 2g + M`: c the
@@ -1088,6 +1121,52 @@ mod tests {
                 .take(Report::Gap { from: 11, to: 14 }, &outputs)
                 .as_deref(),
             Some("ticks 11 to 13 were not computed")
+        );
+    }
+
+    // A control-plane thread that ends before the stop, as a panic in the
+    // fence's decider ends it, ends the process with exit 1 instead of
+    // leaving every tick withheld; its panic is joined, not re-raised.
+    #[test]
+    fn a_control_thread_that_ends_ends_the_process() {
+        let stop = AtomicBool::new(false);
+        let exit = thread::scope(|s| {
+            let mut control = vec![
+                (
+                    "leader",
+                    s.spawn(|| {
+                        while !stop.load(Ordering::Acquire) {
+                            thread::yield_now()
+                        }
+                    }),
+                ),
+                ("fence", s.spawn(|| panic!("the decider"))),
+            ];
+            let exit = loop {
+                if let Some(exit) = ended_early(&mut control) {
+                    break exit;
+                }
+                thread::yield_now();
+            };
+            stop.store(true, Ordering::Release);
+            exit
+        });
+        assert_eq!(exit.code, crate::exit::ERROR);
+        assert_eq!(exit.message, "the fence thread ended");
+    }
+
+    // An audio block longer than half its flow's ring fails every write
+    // libmxl is asked for, so the booking is refused.
+    #[test]
+    fn an_audio_block_over_half_its_ring_is_refused() {
+        let outputs = [booked("out", 0)];
+        assert!(overlong(&outputs, 9600, None).is_ok());
+        let e = overlong(&outputs, 9601, Some((0, 9600))).unwrap_err();
+        assert_eq!(e.code, crate::exit::REFUSED);
+        assert!(
+            e.message.starts_with("output out: a block of 9601 samples"),
+            "{}",
+            e.message
         );
     }
 
@@ -1509,6 +1588,8 @@ mod tests {
                 engines: if witness { 2 } else { 3 },
                 slot: 0,
                 config_hash: [0; 32],
+                key: [0; 32],
+                versions: Default::default(),
             };
             let d = json!({"components": [{"state": {"class": class}}]});
             let e = half_tick(&d, Some(&replica), rate, block, declared).err();

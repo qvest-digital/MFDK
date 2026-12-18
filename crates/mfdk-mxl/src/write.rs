@@ -315,6 +315,12 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
         self.last
     }
 
+    /// The most samples libmxl writes at once, half the flow's ring: it
+    /// refuses to open a longer range.
+    pub fn longest(&self) -> u64 {
+        self.ring / 2
+    }
+
     /// Opens the samples `range`, at least one, ending within
     /// [`sample_count`]'s bound, for writing in place.
     pub fn open(&mut self, range: Range<u64>) -> Result<Samples<'_, 'd, 'l>, WriteError> {

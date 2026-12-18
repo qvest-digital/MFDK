@@ -51,6 +51,20 @@ pub const PENDING_BYTES: u64 = 256 << 10;
 /// receipt to its commit.
 pub const AGE_GUARD: u64 = 60 * 1_000_000_000;
 
+/// The bounds above by name, which enter the compatibility key: replicas
+/// that admit commands differently do not run as peers.
+pub fn bounds() -> std::collections::BTreeMap<String, u64> {
+    [
+        ("ageGuardNs", AGE_GUARD),
+        ("keyBytes", KEY_BYTES),
+        ("pendingBytes", PENDING_BYTES),
+        ("retentionNs", RETENTION),
+    ]
+    .into_iter()
+    .map(|(name, bound)| (name.to_owned(), bound))
+    .collect()
+}
+
 /// What admission did with one command of a committed entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admitted {

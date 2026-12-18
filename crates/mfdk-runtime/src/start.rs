@@ -25,7 +25,10 @@ use mfdk_describe::describe::{Component, InputFlows, Plan, check_plan};
 use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
 use mfdk_describe::family::{Members, resolve};
 use mfdk_describe::jcs;
-use mfdk_describe::key::{config_hash, mode};
+use mfdk_describe::key::{
+    CONTENT_VERSION, Core, NMOS_PROJECTION_VERSION, compatibility_key, config_hash, mode,
+};
+use mfdk_replica::report::Versions;
 use serde_json::Value;
 
 use crate::exit::Exit;
@@ -76,6 +79,9 @@ pub struct Replica {
     /// The booking's config hash: its breaking values, mode and family
     /// members.
     pub config_hash: [u8; 32],
+    /// The compatibility key it computes under, and the versions of it.
+    pub key: [u8; 32],
+    pub versions: Versions,
 }
 
 /// A booked port: a literal port, or a member of a family.
@@ -171,6 +177,7 @@ pub fn check<F: Component>(
             &descriptor,
             selected == "2w",
             &config_hash(&descriptor, &values, &redundancy, &families),
+            identity(&descriptor, &values)?,
         )?),
     };
     let plan = F::plan(&config, &InputFlows::new(families))
@@ -197,6 +204,7 @@ fn replica(
     descriptor: &Value,
     witness: bool,
     hash: &str,
+    (key, versions): ([u8; 32], Versions),
 ) -> Result<Replica, Exit> {
     let need = |name: &str| var(name).ok_or_else(|| Exit::refused(format!("{name} is not set")));
     let engines = need("MFDK_ENGINES")?;
@@ -239,7 +247,44 @@ fn replica(
         engines,
         slot,
         config_hash: crate::replica::digest(hash).expect("config_hash renders a sha256 digest"),
+        key,
+        versions,
     })
+}
+
+/// The compatibility key an engine of `descriptor` computes under at the
+/// booking's `values`, and its versions: the core's, the function's
+/// compute version and the state's derivation version. The CPU baseline
+/// is the descriptor's raised one for the binary's arch, else the arch's.
+/// A content-affecting extension is refused, exit 78: this version pins
+/// none.
+pub fn identity(descriptor: &Value, values: &Value) -> Result<([u8; 32], Versions), Exit> {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "amd64"
+    };
+    let core = Core {
+        content_version: CONTENT_VERSION,
+        nmos_projection_version: NMOS_PROJECTION_VERSION,
+        admission_bounds: mfdk_replica::admission::bounds(),
+        target_triple: env!("MFDK_TARGET").into(),
+        cpu_baseline: descriptor["cpuBaseline"][arch]["baseline"]
+            .as_str()
+            .unwrap_or(mfdk_rt::preflight::BASELINE)
+            .into(),
+        extensions: Default::default(),
+    };
+    let key = compatibility_key(descriptor, values, &core)
+        .map_err(|e| Exit::refused(format!("compatibility key: {e}")))?;
+    let version = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    let versions = Versions {
+        content: CONTENT_VERSION,
+        compute: version(&descriptor["function"]["computeVersion"]),
+        derivation: version(&descriptor["components"][0]["state"]["version"]),
+    };
+    let key = crate::replica::digest(&key).expect("compatibility_key renders a sha256 digest");
+    Ok((key, versions))
 }
 
 /// The booked ports of one direction, from `declared`, the descriptor's
@@ -314,4 +359,45 @@ fn ports(io: &Value) -> Result<(Vec<(String, String)>, Vec<(String, String)>), E
         }
     }
     Ok((ins, outs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // An engine computes under the key of its descriptor, its booking's key
+    // values and this core, and reports the versions it is built under. A
+    // key value moves the key, a roll value keeps it, and a descriptor
+    // linking a content-affecting extension, which this version pins
+    // none of, is refused.
+    #[test]
+    fn an_engine_computes_under_its_compatibility_key() {
+        let descriptor = json!({
+            "function": {"name": "gain", "computeVersion": 2},
+            "parameters": {
+                "gain": {"change": "key", "default": 0},
+                "label": {"change": "roll", "default": ""},
+            },
+            "components": [{"state": {"version": 3, "maxBytes": 64}}],
+        });
+        let (key, versions) = identity(&descriptor, &json!({})).unwrap();
+        assert_eq!(
+            versions,
+            Versions {
+                content: CONTENT_VERSION,
+                compute: 2,
+                derivation: 3,
+            }
+        );
+        assert_ne!(key, [0; 32]);
+        let rolled = identity(&descriptor, &json!({"label": "studio"})).unwrap();
+        assert_eq!(rolled.0, key);
+        let keyed = identity(&descriptor, &json!({"gain": 1})).unwrap();
+        assert_ne!(keyed.0, key);
+        let mut extended = descriptor.clone();
+        extended["extensions"] = json!([{"name": "dsp"}]);
+        let e = identity(&extended, &json!({})).unwrap_err();
+        assert_eq!(e.code, crate::exit::REFUSED);
+    }
 }

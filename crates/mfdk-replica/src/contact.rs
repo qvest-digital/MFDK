@@ -261,10 +261,12 @@ pub struct Contact {
     slack_in: Fixed<(NodeId, Slack), { 2 * SLACK }>,
     /// This voter's newest unit hashes, oldest first.
     units: Fixed<UnitRecord, UNITS>,
-    /// The end of the latest tick this voter withheld outside shadow,
-    /// or else the start of the first tick it reported in shadow: a unit
-    /// that started before it is not wholly this voter's.
-    withheld_end: Option<u64>,
+    /// Per output, the end of the latest tick this voter withheld outside
+    /// shadow, or else the start of the first tick of that output it
+    /// reported in shadow: a unit of the output that started before it is
+    /// not wholly this voter's. Each output keeps its own, since the first
+    /// ticks of outputs of different tick lengths start apart.
+    withheld_end: Fixed<(u16, u64), UNITS>,
     /// The units this voter, withdrawn or in shadow, decided before any
     /// peer that committed them had reported them, as (output, unit, unit
     /// start), oldest first: each report that arrives compares them again.
@@ -334,7 +336,7 @@ impl Contact {
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
             units: Fixed::new(),
-            withheld_end: None,
+            withheld_end: Fixed::new(),
             awaited: Fixed::new(),
             shadow: false,
             inputs: Fixed::new(),
@@ -803,6 +805,12 @@ impl Contact {
             .filter(move |u| u.output == output && u.unit == unit)
     }
 
+    /// [`Contact::withheld_end`] of `output`.
+    fn withheld_end(&self, output: u16) -> Option<u64> {
+        let bound = self.withheld_end.iter().find(|(o, _)| *o == output);
+        bound.map(|&(_, e)| e)
+    }
+
     /// What this voter, withdrawn or in shadow, does on the unit `tick`
     /// completes, which started at `unit_start`: [`crate::verify::resume`]
     /// on its own record and the records of the peers that committed the
@@ -819,7 +827,11 @@ impl Contact {
             .iter()
             .find(|u| u.output == output && u.unit == unit);
         match own {
-            Some(own) if self.withheld_end.map_or(!self.shadow, |e| unit_start >= e) => {
+            Some(own)
+                if self
+                    .withheld_end(output)
+                    .map_or(!self.shadow, |e| unit_start >= e) =>
+            {
                 crate::verify::resume(own, self.committed_records(output, unit))
             }
             _ => crate::verify::Resume::Wait,
@@ -839,7 +851,10 @@ impl Contact {
     /// good.
     pub fn await_unit(&mut self, tick: &Tick, unit_start: u64) {
         let whole = |u: &UnitRecord| u.output == tick.output && u.unit == tick.index && u.whole;
-        if !self.units.iter().any(whole) || self.withheld_end.is_some_and(|e| unit_start < e) {
+        let early = self
+            .withheld_end(tick.output)
+            .is_some_and(|e| unit_start < e);
+        if !self.units.iter().any(whole) || early {
             return;
         }
         if self.awaited.is_full() {
@@ -1676,10 +1691,16 @@ impl Contact {
             silence,
             until,
         };
-        if self.shadow {
-            self.withheld_end.get_or_insert(tick.start);
-        } else if kind == Kind::Withheld {
-            self.withheld_end = self.withheld_end.max(Some(tick.end));
+        let bound = self
+            .withheld_end
+            .iter_mut()
+            .find(|(o, _)| *o == tick.output);
+        match bound {
+            Some((_, e)) if !self.shadow && kind == Kind::Withheld => *e = (*e).max(tick.end),
+            Some(_) => {}
+            None if self.shadow => drop(self.withheld_end.push((tick.output, tick.start))),
+            None if kind == Kind::Withheld => drop(self.withheld_end.push((tick.output, tick.end))),
+            None => {}
         }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
         match self.ticks.iter_mut().find(same) {
@@ -3570,6 +3591,38 @@ mod tests {
             ..TICK
         };
         assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Wait);
+        cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
+        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Diverged);
+    }
+
+    // The shadow bound is each output's own. A joiner's first tick of a
+    // long-tick output reported first starts before its first tick of a
+    // short-tick one; a unit of the second output that began in between
+    // holds samples the joiner did not compute and waits.
+    #[test]
+    fn a_shadow_voter_waits_on_each_outputs_own_first_tick() {
+        use crate::verify::Resume;
+        let mut cs = mesh(2);
+        let audio = |t: Tick| Tick { output: 1, ..t };
+        status(&mut cs[1], Kind::Committed, 0, 0, &[]);
+        cs[1].set_status(&audio(TICK), Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        cs[1].record_unit(UnitRecord {
+            output: 1,
+            ..unit(TICK.index, 5)
+        });
+        cs[0].set_shadow(true);
+        cs[0].record_unit(UnitRecord {
+            output: 1,
+            ..unit(TICK.index, 6)
+        });
+        round(&mut cs, 0, &[]);
+        cs[0].set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        let first = audio(Tick {
+            start: 5 * MS,
+            ..TICK
+        });
+        assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
         cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
         assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
         assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Diverged);

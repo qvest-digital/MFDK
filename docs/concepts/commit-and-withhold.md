@@ -130,8 +130,9 @@ departed voter's last report renames nothing.
 
 A sole voter commits unnamed. A replica that learned an order past its
 apply deadline ranks after every named one. A replica that reports no
-compatibility key differs from none: it is named, and commits, under a
-naming of any key.
+compatibility key differs from none: it commits under a naming of any
+key. It is named only in a set where no replica reports a key, so no
+naming carries a key nobody computes under.
 
 ### Version mismatch
 
