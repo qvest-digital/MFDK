@@ -910,6 +910,15 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             ) -> #k::tick::Outcome {
                 #ident::mfdk_process(self, t, p)
             }
+
+            #[allow(clippy::needless_borrow)]
+            fn mfdk_signal(&mut self) -> ::core::option::Option<&mut dyn #k::signal::Snapshot> {
+                #[allow(unused_imports)]
+                use #k::signal::probe::{Found as _, Missing as _};
+                (&#k::signal::probe::Probe::<#ident>::new())
+                    .signal()
+                    .map(|get| get(self))
+            }
         }
 
         #[automatically_derived]
