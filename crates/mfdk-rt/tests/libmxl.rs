@@ -3307,7 +3307,7 @@ impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
     fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
         self.ticks.push((tick, t.index()));
         let outcome = self.step.process(tick, t, p);
-        self.clock.sleep_until(self.clock.now() + self.compute);
+        self.clock.sleep(self.compute);
         outcome
     }
 
@@ -3315,7 +3315,7 @@ impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
         self.settled.push((tick, next));
         self.step.settled(tick, next);
         if tick == self.copying {
-            self.clock.sleep_until(self.clock.now() + self.copy);
+            self.clock.sleep(self.copy);
         }
     }
 }
