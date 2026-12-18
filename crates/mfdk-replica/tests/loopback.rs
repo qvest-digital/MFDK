@@ -1842,3 +1842,509 @@ async fn the_departure_gate_holds_a_roll_while_a_voter_is_out_of_contact() {
     })
     .await;
 }
+
+mod two_plus_w {
+    use super::*;
+    use mfdk_replica::depart::Class;
+    use mfdk_replica::entry::{Body, Entry};
+    use mfdk_replica::exchange::tai_now;
+    use mfdk_replica::timeline::Commands;
+    use mfdk_replica::witness::{Params, Peer, Witness};
+
+    fn draw() -> u64 {
+        tai_now()
+    }
+
+    fn bind() -> (std::net::TcpListener, String) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        (l, addr)
+    }
+
+    /// Engines 1 and 2 and a witness, in contact. 1 starts the set and
+    /// adds 2 and the witness, as the bootstrap slot does.
+    struct Set<S = Log> {
+        engines: Vec<Voter<S>>,
+        witness: Witness,
+        exchanges: Vec<Option<Exchange>>,
+        /// Engine 1's, engine 2's and the witness's contact address.
+        contact: [String; 3],
+    }
+
+    async fn witness(ca: &Ca, dir: &TempDir, contact: &[String; 3]) -> (Witness, String) {
+        let (listener, addr) = bind();
+        let (acceptor, connector) = ca.tls();
+        let peers = (1..=2)
+            .map(|id| Peer {
+                id,
+                contact: contact[id as usize - 1].clone(),
+            })
+            .collect();
+        let params = Params {
+            cluster: "set".into(),
+            store: dir.path().into(),
+            peers,
+            listener,
+            contact: std::net::TcpListener::bind(&contact[2])
+                .expect("the witness's contact address"),
+            acceptor,
+            connector,
+            timing: TIMING,
+            draw,
+        };
+        (Witness::start(params).await.unwrap(), addr)
+    }
+
+    const TIMING: Timing = Timing {
+        w: 8 * MS,
+        g: 6 * MS,
+        d: 10 * MS,
+        m: 0,
+        cap: 80 * MS,
+    };
+
+    async fn set(ca: &Ca, dirs: &[TempDir; 3]) -> Set {
+        set_with(ca, dirs, Log::default).await
+    }
+
+    /// A state that keeps nothing, so a long log costs no snapshot bytes.
+    #[derive(Clone, Default)]
+    struct Nothing;
+
+    impl State for Nothing {
+        fn apply(&mut self, _: LogId<NodeId>, _: Option<&[u8]>) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn decode(&mut self, _: &[u8]) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    async fn set_with<S: State + Clone>(
+        ca: &Ca,
+        dirs: &[TempDir; 3],
+        state: impl Fn() -> S,
+    ) -> Set<S> {
+        let listeners = [bind(), bind(), bind()];
+        let contact = listeners.each_ref().map(|(_, a)| a.clone());
+        let [(c1, _), (c2, _), (cw, _)] = listeners;
+        drop(cw);
+        let (l1, l2) = (listener().await, listener().await);
+        let e1 = Voter::start_with(ca, 1, dirs[0].path(), WIRE, Start::Member, l1, state()).await;
+        let e2 = Voter::start_with(ca, 2, dirs[1].path(), WIRE, Start::Joining, l2, state()).await;
+        let (w, waddr) = witness(ca, &dirs[2], &contact).await;
+        e1.raft
+            .initialize(BTreeMap::from([(1, e1.node())]))
+            .await
+            .unwrap();
+        e1.raft
+            .wait(WAIT)
+            .state(ServerState::Leader, "1 leads")
+            .await
+            .unwrap();
+        e1.raft.add_learner(2, e2.node(), true).await.unwrap();
+        let node = BasicNode { addr: waddr };
+        e1.raft.add_learner(w.id, node, true).await.unwrap();
+        e1.raft
+            .change_membership(BTreeSet::from([1, 2, w.id]), false)
+            .await
+            .unwrap();
+        let peers = |me: usize| {
+            (0..3)
+                .filter(|&i| i != me)
+                .map(|i| ([1, 2, w.id][i], contact[i].clone()))
+                .collect::<Vec<_>>()
+        };
+        let exchanges = vec![
+            Some(exchange(ca, &e1, peers(0), c1)),
+            Some(exchange(ca, &e2, peers(1), c2)),
+        ];
+        Set {
+            engines: vec![e1, e2],
+            witness: w,
+            exchanges,
+            contact,
+        }
+    }
+
+    impl<S: State + Clone> Set<S> {
+        fn of(&self, engine: NodeId) -> &Exchange {
+            self.exchanges[engine as usize - 1].as_ref().unwrap()
+        }
+
+        /// Stops engine `id`: its log and its contact exchange.
+        async fn stop(&mut self, id: NodeId) -> String {
+            self.exchanges[id as usize - 1] = None;
+            let e = self
+                .engines
+                .remove(self.engines.iter().position(|e| e.id == id).unwrap());
+            let addr = e.addr.clone();
+            e.stop().await;
+            addr
+        }
+
+        async fn in_contact(&self) {
+            let w = self.witness.id;
+            until("every voter in contact", || {
+                self.of(1)
+                    .with(|c, now| c.majority_contact(now) && c.in_contact(w, now))
+                    && self.witness.exchange.with(|c, now| c.in_contact(2, now))
+            })
+            .await;
+        }
+    }
+
+    // At 2 + W the witness is the third voter: with engine 2 gone, engine
+    // 1 commits on the witness's vote alone. The witness applies every
+    // entry, yet its snapshot holds the timing in force and no state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_witness_votes_and_its_snapshot_holds_no_state() {
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut s = set(&ca, &dirs).await;
+        write(
+            &s.engines[0].raft,
+            &s.engines.iter().collect::<Vec<_>>(),
+            b"state-a",
+        )
+        .await;
+        s.stop(2).await;
+        let b = s.engines[0]
+            .raft
+            .client_write(b"state-b".to_vec())
+            .await
+            .expect("1 commits with the witness's vote")
+            .log_id;
+        let w = &s.witness;
+        w.raft
+            .wait(WAIT)
+            .applied_index_at_least(Some(b.index), "the witness applied b")
+            .await
+            .unwrap();
+        w.raft.trigger().snapshot().await.unwrap();
+        until("the witness snapshotted", || {
+            w.store.snapshot_index() == Some(b.index)
+        })
+        .await;
+        let snapshot = std::fs::read(dirs[2].path().join("snapshot")).unwrap();
+        let holds = |what: &[u8]| snapshot.windows(what.len()).any(|x| x == what);
+        assert!(!holds(b"state-"), "the witness's snapshot holds no state");
+    }
+
+    // The witness leads once engine 1 is gone and engine 2 does not
+    // campaign. It hands over by silence: with engine 2 caught up, its
+    // heartbeats stop, so engine 2 wins the next election. Without the
+    // silence the witness's heartbeats hold engine 2 off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_witness_leads_and_hands_over_by_silence() {
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut s = set(&ca, &dirs).await;
+        write(
+            &s.engines[0].raft,
+            &s.engines.iter().collect::<Vec<_>>(),
+            b"a",
+        )
+        .await;
+        s.in_contact().await;
+        s.engines[1].raft.runtime_config().elect(false);
+        s.stop(1).await;
+        s.witness
+            .raft
+            .wait(WAIT)
+            .state(ServerState::Leader, "the witness leads")
+            .await
+            .unwrap();
+        s.engines[0].raft.runtime_config().elect(true);
+        s.engines[0]
+            .raft
+            .wait(WAIT)
+            .state(ServerState::Leader, "engine 2 leads")
+            .await
+            .unwrap();
+        let w = s.witness.raft.metrics().borrow().state;
+        assert_ne!(w, ServerState::Leader);
+    }
+
+    // Engine 2 and the witness both ask to roll. The gate passes the
+    // witness first, whose replacement needs only the log, although
+    // engine 2's id is the lower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_departure_gate_passes_the_witness_first() {
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let s = set(&ca, &dirs).await;
+        s.in_contact().await;
+        let roll = |c: &mut Contact, _| c.depart(Some(Class::Roll), true);
+        s.of(2).with(roll);
+        s.witness.exchange.with(roll);
+        let w = s.witness.id;
+        assert!(w > 2);
+        until("the gate passes the witness", || {
+            s.of(1).with(|c, now| c.grant(now, &[])) == [(w, Class::Roll)]
+        })
+        .await;
+    }
+
+    // Engine 2 is gone while the log grows past the witness's cap, so the
+    // witness purges to engine 1's snapshot alone. Then engine 1 is gone
+    // and engine 2 comes back below the witness's log start. The witness
+    // leads and cannot send it the state: it empties its store, exits 70
+    // with log_stranded, and starts again as a fresh incarnation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stranded_witness_empties_its_store_and_starts_a_fresh_incarnation() {
+        use mfdk_replica::witness::LOG_CAP;
+
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut s = set_with(&ca, &dirs, || Nothing).await;
+        let e1 = &s.engines[0];
+        s.of(1).follow(&e1.store);
+        tokio::spawn({
+            let (store, raft) = (e1.store.clone(), e1.raft.clone());
+            async move { store.snapshot_when_due(raft).await }
+        });
+        write(&e1.raft, &s.engines.iter().collect::<Vec<_>>(), b"a").await;
+        let e2_addr = s.stop(2).await;
+
+        let body = vec![7; 100 << 10];
+        let mut i = 0;
+        while s.witness.store.purged().is_none_or(|p| p.index < 10) {
+            i += 1;
+            assert!(i < 400, "the witness never purged");
+            s.engines[0].raft.client_write(body.clone()).await.unwrap();
+            s.witness.turn(tai_now()).await.unwrap();
+        }
+        assert!(s.witness.store.bytes() < LOG_CAP + (1 << 20));
+        let old = s.witness.id;
+
+        s.stop(1).await;
+        let l2 = TcpListener::bind(&e2_addr).await.unwrap();
+        let e2 = Voter::start_with(&ca, 2, dirs[1].path(), WIRE, Start::Member, l2, Nothing).await;
+        e2.raft.runtime_config().elect(false);
+        let peers = vec![(1, s.contact[0].clone()), (old, s.contact[2].clone())];
+        let c2 = std::net::TcpListener::bind(&s.contact[1]).unwrap();
+        s.exchanges[1] = Some(exchange(&ca, &e2, peers, c2));
+        s.engines.push(e2);
+
+        let err = tokio::time::timeout(Duration::from_secs(60), s.witness.run())
+            .await
+            .expect("the witness exits");
+        assert!(matches!(err, Error::LogStranded), "{err}");
+        assert_eq!(err.exit_code(), 70);
+        assert!(s.witness.store.is_empty());
+        s.witness.stop().await;
+
+        let (again, _) = witness(&ca, &dirs[2], &s.contact).await;
+        assert_ne!(again.id, old, "a fresh incarnation");
+    }
+
+    /// A timing entry that applies from the start.
+    fn timing(timing: Timing) -> Vec<u8> {
+        let change = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::Timing {
+                timing,
+                apply_ns: 1,
+            },
+        };
+        change.encode().unwrap()
+    }
+
+    /// Writes a timing entry and turns the witness's rules until it is
+    /// ready.
+    async fn ready(s: &mut Set) {
+        let engines = s.engines.iter().collect::<Vec<_>>();
+        write(&s.engines[0].raft, &engines, &timing(TIMING)).await;
+        let mut turns = 0;
+        while !s.witness.turn(tai_now()).await.unwrap() {
+            turns += 1;
+            assert!(turns < 500, "the witness never turned ready");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Voter 7, of a wire version the witness does not speak, leads a set
+    /// of its own and adds the witness at `addr` as a learner. Returns
+    /// once the witness's `Hello` refused it.
+    async fn refuser(ca: &Ca, dir: &TempDir, witness: NodeId, addr: String) -> Voter {
+        let later = Wire {
+            min: WIRE.max + 1,
+            max: WIRE.max + 2,
+        };
+        let l = listener().await;
+        let mut v = Voter::start(ca, 7, dir.path(), later, Start::Member, l).await;
+        v.raft.initialize(BTreeSet::from([7])).await.unwrap();
+        v.raft
+            .wait(WAIT)
+            .state(ServerState::Leader, "7 leads")
+            .await
+            .unwrap();
+        let node = BasicNode { addr };
+        v.raft.add_learner(witness, node, false).await.unwrap();
+        assert_eq!(refused(&mut v.refusals).await.peer, witness);
+        v
+    }
+
+    // The witness turns ready once joined: its log holds the commit it
+    // knows of, a timing entry gives it the values in force and its clock
+    // is verified. Out of majority contact it stays ready for
+    // T_UNREADY_NS, then turns unready.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_witness_turns_ready_once_joined_and_unready_after_its_grace() {
+        use mfdk_replica::witness::T_UNREADY_NS;
+
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut s = set(&ca, &dirs).await;
+        s.in_contact().await;
+        assert!(!s.witness.turn(tai_now()).await.unwrap(), "no timing known");
+        ready(&mut s).await;
+
+        s.stop(1).await;
+        s.stop(2).await;
+        until("the witness is out of majority contact", || {
+            !s.witness.exchange.with(|c, now| c.majority_contact(now))
+        })
+        .await;
+        let t = tai_now();
+        assert!(s.witness.turn(t).await.unwrap(), "ready within its grace");
+        assert!(!s.witness.turn(t + T_UNREADY_NS).await.unwrap());
+    }
+
+    // A witness that started empty joins the set, and from then on a peer
+    // it shares no wire version with leaves it running, as it leaves an
+    // engine voter running. Only a joiner exits 78 for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joined_witness_keeps_running_when_a_peer_refuses_it() {
+        let ca = Ca::new();
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut s = set(&ca, &dirs).await;
+        s.in_contact().await;
+        ready(&mut s).await;
+
+        let w = s.witness.id;
+        let membership = s.engines[0]
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .clone();
+        let addr = membership.membership().get_node(&w).unwrap().addr.clone();
+        let other = tempfile::tempdir().unwrap();
+        let v = refuser(&ca, &other, w, addr).await;
+        let run = tokio::time::timeout(Duration::from_secs(2), s.witness.run()).await;
+        if let Ok(err) = run {
+            panic!("the joined witness exited: {err}");
+        }
+        v.stop().await;
+    }
+
+    // A store that holds a vote but no incarnation record, as an emptying
+    // cut short leaves it, is emptied when the witness starts, so the
+    // witness starts as a joiner: a peer it shares no wire version with
+    // ends it with 78.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_without_its_incarnation_starts_the_witness_as_a_joiner() {
+        use mfdk_replica::witness::BOUND;
+        use openraft::storage::RaftLogStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), BOUND).unwrap();
+        store.save_vote(&Vote::new(1, 1)).await.unwrap();
+        drop(store);
+        assert!(!Store::open(dir.path(), BOUND).unwrap().is_empty());
+
+        let ca = Ca::new();
+        let contact = [bind().1, bind().1, bind().1];
+        let (mut w, addr) = witness(&ca, &dir, &contact).await;
+        assert!(w.store.is_empty());
+        let other = tempfile::tempdir().unwrap();
+        let v = refuser(&ca, &other, w.id, addr).await;
+        let err = tokio::time::timeout(Duration::from_secs(60), w.run())
+            .await
+            .expect("the witness exits");
+        assert!(matches!(err, Error::NoCommonWire { .. }), "{err}");
+        assert_eq!(err.exit_code(), 78);
+        w.stop().await;
+        v.stop().await;
+    }
+
+    // An engine leader purged its log below its snapshot, so the witness
+    // joins by installing it. The snapshot reaches the witness without
+    // the function state: its store keeps the witness's own encoding, it
+    // takes the timing in force, and its contact core runs on that timing
+    // from the install on, not on the one it started with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_witness_joining_by_snapshot_takes_the_timing_and_not_the_function_state() {
+        const ENGINES: Timing = Timing {
+            w: 30 * MS,
+            g: 9 * MS,
+            d: 12 * MS,
+            m: 0,
+            cap: 70 * MS,
+        };
+        const STATE: &[u8] = b"the function's state";
+
+        let ca = Ca::new();
+        let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+        let state = || Shared::new(Commands::new(BTreeMap::new(), [1; 32]));
+        let v = voters_with(&ca, &dirs, state).await;
+        write(&v[0].raft, &v.iter().collect::<Vec<_>>(), &timing(ENGINES)).await;
+        v[0].log.get().advance(1, |_| false, |_| STATE.repeat(64));
+        let leader = &v[0].raft;
+        leader.trigger().snapshot().await.unwrap();
+        let applied = leader.metrics().borrow().last_applied;
+        leader
+            .wait(WAIT)
+            .metrics(|m| m.snapshot == applied, "snapshot")
+            .await
+            .unwrap();
+        leader
+            .trigger()
+            .purge_log(applied.unwrap().index)
+            .await
+            .unwrap();
+        leader
+            .wait(WAIT)
+            .metrics(|m| m.purged == applied, "purged")
+            .await
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let contact = [bind().1, bind().1, bind().1];
+        let (w, addr) = witness(&ca, &dir, &contact).await;
+        leader
+            .add_learner(w.id, BasicNode { addr }, true)
+            .await
+            .unwrap();
+        // The contact core takes the timing after the store has saved the
+        // snapshot, so the wait is on the timing itself.
+        let taken = async {
+            while w.exchange.with(|c, now| c.timing(now)) != ENGINES {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), taken)
+            .await
+            .expect("the witness's contact core takes the engines' timing");
+
+        assert!(w.store.snapshot_index() >= applied.map(|a| a.index));
+        let engines = v[0].log.get().observed().timing.clone();
+        assert_eq!(engines, [(1, ENGINES)]);
+        assert_eq!(w.timings.observed().timing, engines);
+        let snapshot = std::fs::read(dir.path().join("snapshot")).unwrap();
+        assert!(snapshot.ends_with(&w.timings.encode()));
+        assert!(!snapshot.windows(STATE.len()).any(|x| x == STATE));
+        w.stop().await;
+        for x in v {
+            x.stop().await;
+        }
+    }
+}
