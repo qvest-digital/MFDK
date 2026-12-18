@@ -197,7 +197,7 @@ impl<F: Component> Scenario<F> {
 struct Live<F: Component> {
     state: Box<F::State>,
     params: Box<F::Params>,
-    signal: Box<Signal<F>>,
+    signal: Signal<F>,
     state_hash: Xxh3,
 }
 
@@ -255,7 +255,7 @@ where
         let mut live = Live::<F> {
             state,
             params,
-            signal: Box::default(),
+            signal: Signal::default(),
             state_hash,
         };
         let mut outs = Slots::new(&setup.outputs, 0);
@@ -359,7 +359,7 @@ where
                 let mut live = Live {
                     state: Box::new(F::State::clone(&live.state)),
                     params: live.params,
-                    signal: Box::new(*live.signal),
+                    signal: live.signal.moved(),
                     state_hash: live.state_hash,
                 };
                 // ALIGN to PAGE - ALIGN bytes, never a plain run's 0.
