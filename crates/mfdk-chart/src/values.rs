@@ -372,7 +372,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         "resources": {"cpu": "", "memoryBaseMiB": 256},
         "startup": {"maxSeconds": 60},
         "identity": {"uid": 65532, "gid": 65532},
-        "mxl": {"domainName": "", "csi": {"enabled": false}, "volume": {}},
+        "mxl": {"domainName": "", "csi": {"enabled": false}, "volume": {}, "memoryFsTypes": []},
         "ingress": {
             "httproute": {"enabled": false, "parentRefs": []},
             "hostname": "",
@@ -413,6 +413,10 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "domainName": {"type": "string"},
             "csi": closed(object(json!({"enabled": {"type": "boolean"}}))),
             "volume": {"type": "object"},
+            "memoryFsTypes": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1, "maximum": 4_294_967_295u64},
+            },
         }))),
         "ingress": closed(object(json!({
             "httproute": closed(object(json!({"enabled": {"type": "boolean"}, "parentRefs": list}))),
