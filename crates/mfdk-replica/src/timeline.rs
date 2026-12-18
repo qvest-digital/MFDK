@@ -69,8 +69,8 @@ pub const SNAPSHOT_FORMAT: u16 = 2;
 pub type Slot = (u64, u64, u32);
 
 /// The command log's state. A snapshot holds the admission state, the
-/// commands not yet taken out by [`Commands::advance`], and the function's
-/// state as that call left it.
+/// commands no [`Commands::record`] has taken out yet, and the function's
+/// state as the last one left it.
 pub struct Commands {
     /// The command digests of this build.
     known: BTreeMap<String, CommandDigest>,
@@ -78,7 +78,7 @@ pub struct Commands {
     config_hash: [u8; 32],
     admission: Admission,
     pending: BTreeMap<Slot, Envelope>,
-    /// The tick boundary the last [`Commands::advance`] reached, and the
+    /// The tick boundary the last [`Commands::record`] reached, and the
     /// function's state there, as the function encodes it.
     through: u64,
     product: Vec<u8>,
@@ -89,9 +89,9 @@ pub struct Commands {
     restamps: BTreeMap<(u64, u32), u8>,
     /// The fault Voids still to take effect, by the log index they apply
     /// under, at their apply point A_v, with how often they were
-    /// restamped. One takes effect once [`Commands::advance`] reaches A_v,
-    /// unless this replica holds it unresolved; the leader then restamps it
-    /// or lets it stand.
+    /// restamped. One takes effect at the [`Commands::record`] of a take
+    /// that reaches A_v, unless this replica holds it unresolved; the
+    /// leader then restamps it or lets it stand.
     voids: BTreeMap<u64, (u64, u8)>,
     /// A decision contradicted what this state already holds.
     diverged: bool,
@@ -878,7 +878,7 @@ impl Commands {
     /// diverges none of them.
     ///
     /// The Void at log index `index` takes effect at its apply point A_v
-    /// ([`Commands::advance`]).
+    /// ([`Commands::record`]).
     fn fault_verdict(&mut self, index: u64, slot: Slot, void: Option<(Stage, u64)>) {
         if let Some((_, a_v)) = void {
             self.admission.decided(&slot, None);
@@ -937,7 +937,7 @@ impl Commands {
         };
         let stage = f.stage;
         // The first kept tick at or after a fault that falls on commands
-        // holds the state from before it ([`Commands::advance`]).
+        // holds the state from before it ([`Commands::record`]).
         // A take not recorded yet applies to the state replaced here, so
         // its commands are pending again too.
         if stage != Stage::Reduce

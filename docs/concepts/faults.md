@@ -239,11 +239,12 @@ at the latest A_v of every Void in force, and past it while any of them
 is held unresolved. A fault that falls on no command ends once a later
 tick is processed.
 
-A Void takes effect once `Commands::advance` reaches A_v, unless the
-replica holds it unresolved: it learned the Void's commit past its apply
-deadline, as every voter does when the commit waits for a new leader
-longer than the lead. The replica then halts past A_v until the leader
-decides the Void, as it decides any entry held unresolved:
+A Void takes effect at the `Commands::record` of a take that reaches
+A_v, unless the replica holds it unresolved: it learned the Void's
+commit past its apply deadline, as every voter does when the commit
+waits for a new leader longer than the lead. The replica then halts
+past A_v until the leader decides the Void, as it decides any entry
+held unresolved:
 
 | some engine voter took the Void in time, or A_v is at or past the restamp point | none can take it in time any more |
 |---|---|
