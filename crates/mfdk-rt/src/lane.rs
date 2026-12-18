@@ -1342,6 +1342,21 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         self.foreign.get_or_insert(Stop::Foreign { output, tick });
     }
 
+    /// The lane's [`Stop::Foreign`] once an output found another writer,
+    /// a find of the pull host's clock thread that no commit passed on yet
+    /// included: the process reads it when the step's body has returned.
+    pub fn found(&mut self) -> Option<Stop> {
+        for output in 0..self.outputs.len() {
+            let tick = self.outputs[output]
+                .foreign
+                .swap(u64::MAX, Ordering::Relaxed);
+            if tick != u64::MAX {
+                self.found_foreign(output, tick);
+            }
+        }
+        self.foreign
+    }
+
     /// The error the process ends with once the lane stopped with
     /// [`Stop::Foreign`] for output `output`:
     /// [`DomainError::ForeignWriter`] naming its member flow, exit 73.
