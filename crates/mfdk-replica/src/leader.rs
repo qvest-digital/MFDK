@@ -377,9 +377,8 @@ impl Leader {
         let stamp = self
             .lead
             .stamp(math, floor, build, When::Immediate, true, self.term);
-        let Some(apply_ns) = void_stamp(stamp, e) else {
-            return (Vec::new(), alarm);
-        };
+        // A short stamp holds back this call's Voids only.
+        let void_at = void_stamp(stamp, e);
         let mut entries = Vec::new();
         for slot in covered {
             let id = (slot.1, slot.2);
@@ -388,7 +387,10 @@ impl Leader {
             }
             let void = match on_fault(engines, &contact.seen(&slot, now), capped(contact, slot.0)) {
                 FaultVerdict::Wait => continue,
-                FaultVerdict::Void(stage) => Some((stage, apply_ns)),
+                FaultVerdict::Void(stage) => match void_at {
+                    Some(apply_ns) => Some((stage, apply_ns)),
+                    None => continue,
+                },
                 FaultVerdict::Stands | FaultVerdict::Resync(_) => None,
             };
             self.faulted.insert(id);
