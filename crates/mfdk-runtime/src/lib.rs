@@ -693,33 +693,27 @@ where
     };
     let ended = thread::scope(|s| {
         // The control plane's threads, each until the stop.
-        let mut control = Vec::new();
+        let mut control = Control(Vec::new());
         if let Some(decider) = decider.as_mut() {
             let (stop, math) = (&stop, &math);
-            let spawned = thread::Builder::new()
-                .name("fence".into())
-                .spawn_scoped(s, move || {
-                    while !stop.load(Ordering::Acquire) {
-                        decider.turn(math);
-                        thread::sleep(Duration::from_nanos(POLL_NS));
-                    }
-                });
-            match spawned {
-                Ok(h) => control.push(("fence", h)),
-                Err(e) => return Exit::error(format!("the fence thread: {e}")),
+            let spawned = control.spawn(s, "fence", move || {
+                while !stop.load(Ordering::Acquire) {
+                    decider.turn(math);
+                    thread::sleep(Duration::from_nanos(POLL_NS));
+                }
+            });
+            if let Err(e) = spawned {
+                return e;
             }
         }
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
             let (stop, math, splices) = (&stop, &math, &splices);
-            let spawned = thread::Builder::new()
-                .name("leader".into())
-                .spawn_scoped(s, move || {
-                    r.lead(math, splices, (tick_rate, lead_min), stop)
-                });
-            match spawned {
-                Ok(h) => control.push(("leader", h)),
-                Err(e) => return Exit::error(format!("the leader thread: {e}")),
+            let spawned = control.spawn(s, "leader", move || {
+                r.lead(math, splices, (tick_rate, lead_min), stop)
+            });
+            if let Err(e) = spawned {
+                return e;
             }
         }
         // The lane's threads, then the release of its writers: from a
@@ -771,11 +765,7 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = replica
-                .as_ref()
-                .and_then(|(r, _)| r.stopped())
-                .or_else(|| ended_early(&mut control))
-            {
+            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return stopped;
@@ -828,14 +818,48 @@ where
     Ok(ended)
 }
 
-/// The exit of the first of the `control` threads that ended, joined: each
-/// runs until the stop, so one that ended before it panicked, and its
-/// ticks would otherwise be withheld unseen.
-fn ended_early(control: &mut Vec<(&str, thread::ScopedJoinHandle<'_, ()>)>) -> Option<Exit> {
-    let at = control.iter().position(|(_, h)| h.is_finished())?;
-    let (name, h) = control.swap_remove(at);
-    let _ = h.join();
-    Some(Exit::error(format!("the {name} thread ended")))
+/// A replica's control threads, the fence's decider and the leader, each
+/// running until the stop. Dropped, it joins them, so the scope raises no
+/// panic of theirs again and the process keeps its exit code.
+struct Control<'s>(Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>);
+
+impl<'s> Control<'s> {
+    /// Runs `body` on a thread named `name`.
+    fn spawn<'e>(
+        &mut self,
+        s: &'s thread::Scope<'s, 'e>,
+        name: &'static str,
+        body: impl FnOnce() + Send + 's,
+    ) -> Result<(), Exit> {
+        let h = thread::Builder::new()
+            .name(name.into())
+            .spawn_scoped(s, body)
+            .map_err(|e| Exit::error(format!("the {name} thread: {e}")))?;
+        self.0.push((name, h));
+        Ok(())
+    }
+
+    /// The exit `replica`'s log stopped with, or else, joined, the first
+    /// control thread that ended: each runs until the stop, so one that
+    /// ended before it panicked, and its ticks would otherwise be
+    /// withheld unseen.
+    fn stopped(&mut self, replica: Option<&replica::Replica>) -> Option<Exit> {
+        if let Some(exit) = replica.and_then(replica::Replica::stopped) {
+            return Some(exit);
+        }
+        let at = self.0.iter().position(|(_, h)| h.is_finished())?;
+        let (name, h) = self.0.swap_remove(at);
+        let _ = h.join();
+        Some(Exit::error(format!("the {name} thread ended")))
+    }
+}
+
+impl Drop for Control<'_> {
+    fn drop(&mut self) {
+        for (_, h) in self.0.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 /// The least apply lead the leader stamps with, `c + w + 2g + M`: c the
@@ -1126,24 +1150,26 @@ mod tests {
 
     // A control-plane thread that ends before the stop, as a panic in the
     // fence's decider ends it, ends the process with exit 1 instead of
-    // leaving every tick withheld; its panic is joined, not re-raised.
+    // leaving every tick withheld. Its panic is joined, not raised again,
+    // and so is that of one that panics after the stop.
     #[test]
     fn a_control_thread_that_ends_ends_the_process() {
         let stop = AtomicBool::new(false);
         let exit = thread::scope(|s| {
-            let mut control = vec![
-                (
-                    "leader",
-                    s.spawn(|| {
-                        while !stop.load(Ordering::Acquire) {
-                            thread::yield_now()
-                        }
-                    }),
-                ),
-                ("fence", s.spawn(|| panic!("the decider"))),
-            ];
+            let mut control = Control(Vec::new());
+            let spin = || {
+                while !stop.load(Ordering::Acquire) {
+                    thread::yield_now()
+                }
+            };
+            let leader = move || {
+                spin();
+                panic!("the leader, after the stop");
+            };
+            control.spawn(s, "leader", leader).unwrap();
+            control.spawn(s, "fence", || panic!("the decider")).unwrap();
             let exit = loop {
-                if let Some(exit) = ended_early(&mut control) {
+                if let Some(exit) = control.stopped(None) {
                     break exit;
                 }
                 thread::yield_now();
