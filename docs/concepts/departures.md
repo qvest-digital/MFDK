@@ -26,10 +26,9 @@ stateDiagram-v2
 
 A successor is an engine voter of the newest configuration, not held
 silent, that does not depart (`Contact::successor`). `Drain` returns the
-step for each instant: `HandOver`, `Wait` (unready, client connections
-closed with the retry answer, the departure reported in the contact
-reports), `Write { until: A }`, or `Leave`, naming the step a deadline
-cut short. A voter whose own `Departure` committed withholds every tick
+step for each instant: `HandOver`, `Wait` (unready, the departure
+reported in the contact reports), `Write { until: A }`, or `Leave`,
+naming the step a deadline cut short. A voter whose own `Departure` committed withholds every tick
 from A, or from when it learnt of the commit if that was later, for the
 skew budget, so the merge reads it as skipped from there.
 
@@ -134,10 +133,41 @@ silent, another leads        --> heartbeats on, election stays off
 leads, no successor left     --> heartbeats on, election on
 ```
 
-## Left to the runtime
+## In the runtime
 
-The runtime reads the API within `CLASSIFY_BUDGET`, drives `Drain` from
-SIGTERM on, calls `Exchange::hand_over` on each `HandOver`, turns
-`/readyz` false and closes client connections at `Wait`, and at `Leave`
-releases its writers, flushes telemetry and exits 0 with a termination
-message naming any unfinished step.
+An engine's main thread and the witness's take SIGTERM and start the
+departure with `depart::begin`, then take a step with `depart::drive`
+every 10 ms (engine) or 100 ms (witness) until `Leave`:
+
+```text
+SIGTERM
+  report departing, unclassified
+  read the API: classify on its answer, or from contact once
+  CLASSIFY_BUDGET passed
+  each step: leads? the Departure, others in contact? a successor?
+    HandOver          Exchange::hand_over; an engine stays ready
+    Wait, Write       an engine turns unready, and stays so
+    Leave             an engine stops the lane, releases its writers;
+                      the witness stops its log; exit 0
+```
+
+The leader's turn stamps every `Departure` the gate grants
+(`Leader::depart`), and its membership turn passes `Contact::leaving` to
+`membership::next` with the target lowered by the voters leaving.
+
+`mfdk_replica::kube` reads the pod's StatefulSet from the API server
+named by `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, with
+the service account's token and CA (`MFDK_SERVICE_ACCOUNT` names
+another directory), and `MFDK_NAMESPACE`, `MFDK_STATEFULSET`,
+`MFDK_POD_NAME` for the ordinal and `MFDK_REVISION`. Deleting is the
+StatefulSet's `deletionTimestamp`. Without `KUBERNETES_SERVICE_HOST`
+there is no answer, and the class comes from contact.
+
+| bound | value |
+|---|---|
+| grace (`depart::grace`) | 150 s at N, 690 s at 2 + W, the pod's `terminationGracePeriodSeconds` |
+| skew budget (`replica::skew`) | `2(D + w + 2g + J_w)`, D 10 ms, J_w 0.2 ms, rounded up to 0.1 ms, at least 40 ms; 0 for the witness |
+| the release after `Leave` | `MARGIN`, 10 s; past it `_exit(0)` with a termination message |
+
+A `Leave` that a deadline cut short exits 0 with a termination message
+naming the step.

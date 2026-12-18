@@ -98,6 +98,11 @@ index it appends nothing and turns its heartbeats off, so that engine
 wins the next election; see [Departures](departures.md). At the
 departure gate a witness's roll passes before an engine's.
 
+On SIGTERM it departs (`Witness::depart`): it classifies against its own
+StatefulSet, hands the leadership over if it leads, waits for its
+`Departure` to commit, a roll at the gate up to 660 s, and exits 0, with
+a termination message naming a step a deadline cut short.
+
 ## The binary
 
 `mfdk-witness` is one static binary per arch, built for
@@ -113,10 +118,11 @@ the environment:
 | `MFDK_CONTACT_LISTEN` | the contact listener address |
 | `MFDK_PEERS` | `<node id>=<contact address>`, comma separated |
 | `MFDK_TLS_CERT`, `MFDK_TLS_KEY`, `MFDK_TLS_CA` | PEM files of its certificate, key and the instance CA |
+| `MFDK_NAMESPACE`, `MFDK_STATEFULSET`, `MFDK_POD_NAME`, `MFDK_REVISION` | its pod, which a departure classifies against |
 
 An engine's node id hashes the incarnation it draws at its start, so
 `MFDK_PEERS` can be written only once the engines run; the keying by
 node id is interim.
 
-It exits 78 for a configuration, store or wire version it refuses, 70
-for `store_full` and `log_stranded`, and 1 otherwise.
+It exits 0 once departed, 78 for a configuration, store or wire version
+it refuses, 70 for `store_full` and `log_stranded`, and 1 otherwise.
