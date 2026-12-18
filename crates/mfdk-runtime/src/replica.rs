@@ -444,8 +444,8 @@ impl Replica {
     /// log and an entry of its term committed, it names a baseline when
     /// the rank order or the key changes, so a withdrawn engine resumes,
     /// and decides each entry an engine holds unresolved and each command
-    /// an engine's fault falls on. `schedule` is the lane's, which gives
-    /// each tick's instants; `splices` place each output's switch points;
+    /// an engine's fault falls on. `schedule` is the lane's at the margin
+    /// the hold cap counts, which gives each tick's instants; `splices` place each output's switch points;
     /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead.
     /// It checks `stop` before each write, and a write waits at most
     /// [`TURN`].
@@ -664,8 +664,9 @@ impl Replica {
 /// The hold cap of the tick a command with apply point `a` applies in, the
 /// first tick of `schedule` that starts at or after `a`: its due and K from
 /// the lane's schedule, and D, w and g from `timing` in force at its start
-/// ([`withhold::hold_cap`]). A replicated lane keeps the margin it starts
-/// with, so its schedule gives every tick's due. `None` past the timeline.
+/// ([`withhold::hold_cap`]). The leader's schedule counts each input's
+/// margin from its spec alone, so every replica's leader caps a tick alike
+/// and never before any voter's due. `None` past the timeline.
 fn hold_cap<M: IndexMath>(
     schedule: &Schedule<M>,
     timing: impl Fn(u64) -> Timing,
