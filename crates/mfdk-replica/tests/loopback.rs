@@ -148,6 +148,17 @@ async fn voters_with<S: State + Clone>(
     dirs: &[TempDir],
     state: impl Fn() -> S,
 ) -> Vec<Voter<S>> {
+    let v = started(ca, dirs, state).await;
+    form(&v).await;
+    v
+}
+
+/// The voters of [`voters_with`], not yet a set.
+async fn started<S: State + Clone>(
+    ca: &Ca,
+    dirs: &[TempDir],
+    state: impl Fn() -> S,
+) -> Vec<Voter<S>> {
     let mut v = Vec::new();
     for (id, dir) in (1..).zip(dirs) {
         let start = if id == 1 {
@@ -158,6 +169,11 @@ async fn voters_with<S: State + Clone>(
         let listener = listener().await;
         v.push(Voter::start_with(ca, id, dir.path(), WIRE, start, listener, state()).await);
     }
+    v
+}
+
+/// Makes the set of `v` as [`three`] does, at each voter's `addr`.
+async fn form<S: State + Clone>(v: &[Voter<S>]) {
     v[0].raft
         .initialize(std::collections::BTreeMap::from([(1, v[0].node())]))
         .await
@@ -175,7 +191,6 @@ async fn voters_with<S: State + Clone>(
     }
     let ids: BTreeSet<_> = v.iter().map(|x| x.id).collect();
     v[0].raft.change_membership(ids, false).await.unwrap();
-    v
 }
 
 async fn write<S>(leader: &Raft, voters: &[&Voter<S>], body: &[u8]) {
@@ -705,41 +720,54 @@ async fn a_follower_far_behind_on_large_entries_catches_up() {
 }
 
 /// A forwarder from a loopback port to `to`. While cut, it closes every
-/// connection on its next bytes and drops new ones.
+/// connection on its next bytes and drops new ones; while held, it keeps
+/// them and forwards nothing.
 struct Link {
     addr: String,
     cut: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
 }
 
 async fn link(to: String) -> Link {
     let near = listener().await;
     let addr = near.local_addr().unwrap().to_string();
-    let cut = Arc::new(AtomicBool::new(false));
-    let is_cut = cut.clone();
+    let (cut, held) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (is_cut, is_held) = (cut.clone(), held.clone());
     tokio::spawn(async move {
         while let Ok((a, _)) = near.accept().await {
             if is_cut.load(Ordering::Relaxed) {
                 continue;
             }
-            let (to, cut) = (to.clone(), is_cut.clone());
+            let (to, cut, held) = (to.clone(), is_cut.clone(), is_held.clone());
             tokio::spawn(async move {
                 let Ok(b) = TcpStream::connect(&to).await else {
                     return;
                 };
                 let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
                 tokio::select! {
-                    _ = pump(ar, bw, &cut) => {}
-                    _ = pump(br, aw, &cut) => {}
+                    _ = pump(ar, bw, &cut, &held) => {}
+                    _ = pump(br, aw, &cut, &held) => {}
                 }
             });
         }
     });
-    Link { addr, cut }
+    Link { addr, cut, held }
 }
 
-async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, cut: &AtomicBool) {
+async fn pump(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    cut: &AtomicBool,
+    held: &AtomicBool,
+) {
     let mut buf = vec![0; 16 << 10];
     while let Ok(n) = from.read(&mut buf).await {
+        while held.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         if n == 0 || cut.load(Ordering::Relaxed) || to.write_all(&buf[..n]).await.is_err() {
             return;
         }
@@ -984,39 +1012,65 @@ async fn a_followed_store_feeds_stored_and_committed_entries_to_the_contact_core
     .await;
 }
 
-// Reports keep their period while the log carries a burst of large
-// entries: every voter hears a majority within w, and the contact thread
-// runs nearly every period. The bounds leave room for a runner without
-// real-time scheduling.
+// The contact exchange needs neither the log's connections nor its
+// progress. They are held with a burst of large entries queued in them,
+// so nothing of it replicates or commits; every voter still runs 500
+// periods, hears each peer's reports sent since and passes the fence.
+// Reports carried with the log, or a contact thread waiting for it, would
+// stop here however fast the runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn contact_holds_under_log_load() {
+async fn contact_holds_while_the_logs_connections_are_stalled() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
-    let leader = v[0].raft.clone();
-    let periods = |c: &Contacts| (1..=3).map(|i| c.of(i).load().periods).min().unwrap();
-    let (started, before) = (std::time::Instant::now(), periods(&contacts));
-    let load = tokio::spawn(async move {
-        // 9.6 MB, within the store's bound.
-        for _ in 0..150 {
-            leader.client_write(vec![7; 64 << 10]).await.unwrap();
-        }
-    });
-    let (mut samples, mut heard) = (0, 0);
-    while !load.is_finished() {
-        samples += 1;
-        let all = (1..=3).all(|i| contacts.of(i).with(|c, now| c.majority_contact(now)));
-        heard += u32::from(all);
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut v = started(&ca, &dirs, Log::default).await;
+    let mut links = Vec::new();
+    for voter in &mut v {
+        let link = link(voter.addr.clone()).await;
+        voter.addr = link.addr.clone();
+        links.push(link);
     }
-    load.await.unwrap();
-    let due = started.elapsed().as_nanos() as u64 / PERIOD;
-    let ran = periods(&contacts) - before;
-    assert!(
-        samples > 0 && heard * 10 >= samples * 9,
-        "{heard} of {samples}"
-    );
-    assert!(ran * 10 >= due * 8, "{ran} of {due} periods");
+    form(&v).await;
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
+    let contacts = Contacts::start(&ca, &v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+
+    for link in &links {
+        link.held.store(true, Ordering::Relaxed);
+    }
+    let applied = || {
+        let applied = v.iter().map(|x| x.raft.metrics().borrow().last_applied);
+        applied.collect::<Vec<_>>()
+    };
+    let (before, last) = (applied(), v[0].raft.metrics().borrow().last_log_index);
+    let mut load = tokio::task::JoinSet::new();
+    for _ in 0..150 {
+        let leader = v[0].raft.clone();
+        // 9.6 MB in all, within the store's bound.
+        load.spawn(async move { leader.client_write(vec![7; 64 << 10]).await });
+    }
+    v[0].raft
+        .wait(WAIT)
+        .log_index_at_least(last.map(|i| i + 150), "1 appends the burst")
+        .await
+        .unwrap();
+    let since = mfdk_replica::exchange::tai_now();
+    let periods: Vec<_> = (1..=3).map(|i| contacts.of(i).load().periods).collect();
+    until("every voter runs, hears newer reports and passes", || {
+        (1..=3).all(|i| {
+            let ran = contacts.of(i).load().periods - periods[i as usize - 1];
+            let newer = |p| {
+                contacts
+                    .of(i)
+                    .with(|c, _| c.heard(p).is_some_and(|h| h.0 > since))
+            };
+            ran * PERIOD >= 1000 * MS
+                && (1..=3).filter(|&p| p != i).all(newer)
+                && contacts.passes(i)
+        })
+    })
+    .await;
+    assert!(load.try_join_next().is_none(), "none of the burst commits");
+    assert_eq!(applied(), before);
 }
 
 // A report that arrives while the contact thread waits for its core is
