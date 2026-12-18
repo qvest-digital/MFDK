@@ -426,7 +426,8 @@ impl Set {
     }
 
     /// Runs every engine until each writes its member flow, the set forms
-    /// and slot 0 commits ticks, then ends each with a SIGTERM, exit 0.
+    /// and every engine commits ticks alike, then ends each with a
+    /// SIGTERM, exit 0.
     fn run(&self) {
         let mut children = Engines(
             self.engines
@@ -447,12 +448,12 @@ impl Set {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        // The set forms within a few of the leader's 100 ms turns.
-        thread::sleep(Duration::from_secs(2));
-        // Slot 0 started the set and commits. Every other engine starts
-        // later, withdraws, and resumes only once a baseline names it,
-        // which no leader does yet.
-        self.commit_alike(1);
+        // Once the set formed, the leader names a baseline, and every
+        // engine commits ticks, each the same grains.
+        for (_, lines) in &children.0 {
+            wait_for(lines, "mfdk: ready");
+        }
+        self.commit_alike(self.engines.len());
         for (child, _) in &mut children.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
@@ -565,8 +566,9 @@ fn pki(dir: &Path) {
 }
 
 // Three lockstep engines form a set: slot 0 initialises it, adds the
-// other two and promotes them; each engine writes the member flow of its
-// slot, slot 0 commits ticks to it, and each ends clean on a SIGTERM.
+// other two and promotes them; each engine commits ticks to the member
+// flow of its slot, the same grains as every other engine, and ends clean
+// on a SIGTERM.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_lockstep_set_of_three_runs() {

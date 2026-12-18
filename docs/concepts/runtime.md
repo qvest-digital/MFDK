@@ -125,9 +125,14 @@ every 100 ms, the leader within its quorum:
   the first timing entry, then every peer a learner,
   then the learners that report the set's config hash
   promoted by membership::next
+leader thread, every 100 ms, the leader once the timing is in the log
+  and an entry of its own term committed:
+  a baseline when the rank order or the key changes,
+  a decision for each entry an engine holds unresolved
 tick thread: fence --wait-free ring--> fence thread
-             fence <--wait-free ring-- each output decided
-                                       on the contact core
+             fence <--wait-free ring-- each output decided on the
+                                       contact core, the tick's end
+                                       recorded as processed
 ```
 
 The set's timing starts at w 8 ms, the descriptor's clock guard g, 6 ms
@@ -149,10 +154,17 @@ count goes to stderr: the contact core then holds that tick committed
 while its member flows hold INVALID. An audio output
 switches keys only at a tick that starts on a 1024-sample page
 boundary, and its ticks complete no unit, since pages are not numbered
-yet. A
-tick withheld for a cause withdraws the replica: from then it commits a
-tick only through, on evidence from every other engine, and this
-version names no baseline that would let it resume.
+yet. A tick withheld for a cause withdraws the replica: from then it
+commits a tick only through, on evidence from every other engine,
+until a baseline names it.
+
+The leader stamps with a lead of at least `c + w + 2g + M`, c being its
+commit time of 4 ms. A replica that learned an entry after its apply
+point holds it unresolved, which changes its digest of each tick, until
+the leader decides it. The leader thread checks for a stop before each
+write, and each write waits at most 100 ms, so it holds a SIGTERM up by
+one write at most. A draining engine reports itself not ready to its
+peers.
 
 Slot 0 starts the set only on an empty store that never held the set's
 records. A store emptied in place, as a full one is before the exit 70,
@@ -166,7 +178,8 @@ In a set of an `unbounded` component only the engine that started the
 set computes from the set's state. Every other engine, one that joins
 or one restarted on its store, computes from a `Default` state the set
 never had; no join hands it the set's state in this version, so it
-withholds every tick and never commits.
+withholds every tick and never commits, and reports its state not
+built.
 
 Each engine reports its config hash, and the leader promotes a learner
 only while it reports the leader's; a witness, which reports none, by
@@ -199,6 +212,7 @@ peer Service, so an engine it deploys refuses the start.
 | `contact` | SCHED_OTHER: n and 2w, the contact exchange's reports; its FIFO class is not set in this version |
 | `contact-io` | SCHED_OTHER: n and 2w, the reports over TLS |
 | `fence` | SCHED_OTHER: n and 2w, the fence's decisions, every 500 us |
+| `leader` | SCHED_OTHER: n and 2w, the leader's namings and decisions, every 100 ms |
 
 The first three block every signal but SIGSEGV, SIGBUS, SIGILL, SIGFPE
 and SIGABRT, which a fault raises on them. The main thread, the opener

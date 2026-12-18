@@ -43,6 +43,7 @@ use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
 use mfdk_replica::baseline::Splice;
+use mfdk_replica::observe::COMMIT_NS;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OutputSpec, POLL_NS, Report, Stop,
@@ -553,7 +554,7 @@ where
     let tau = tick_ns(rate, block);
     // The replica's control plane, before the lane: its timing is the
     // schedule's hold and window.
-    let mut replica = match &booking.replica {
+    let replica = match &booking.replica {
         Some(r) => {
             let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
                 .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
@@ -631,13 +632,16 @@ where
         .iter()
         .map(|o| !matches!(o.def.essence, Essence::Audio { .. }))
         .collect();
+    // An audio output switches keys on a page boundary, a grain output at
+    // every tick: the fence decides each tick by them, and the leader
+    // names a baseline by them.
     let splices: Vec<Splice> = (0..)
         .zip(&discrete)
         .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
         .collect();
     let (fence, mut decider) = match &replica {
         Some((r, _)) => {
-            let (fence, decider) = replica::fence(r, splices, discrete);
+            let (fence, decider) = replica::fence(r, splices.clone(), discrete);
             (
                 Some(Box::new(fence) as Box<dyn Fence + Send>),
                 Some(decider),
@@ -687,6 +691,16 @@ where
                 return Exit::error(format!("the fence thread: {e}"));
             }
         }
+        if let Some((r, t)) = &replica {
+            let lead_min = lead_min(t);
+            let (stop, math, splices) = (&stop, &math, &splices);
+            let spawned = thread::Builder::new()
+                .name("leader".into())
+                .spawn_scoped(s, move || r.lead(math, splices, (tick_rate, lead_min), stop));
+            if let Err(e) = spawned {
+                return Exit::error(format!("the leader thread: {e}"));
+            }
+        }
         // The lane's threads, then the release of its writers: from a
         // signal on, all of it within T_drain.
         let lane_end = s.spawn(|| {
@@ -725,7 +739,7 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = replica.as_mut().and_then(|(r, _)| r.stopped()) {
+            if let Some(stopped) = replica.as_ref().and_then(|(r, _)| r.stopped()) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return stopped;
@@ -772,6 +786,9 @@ where
             if is_ready != was_ready {
                 eprintln!("mfdk: {}", if is_ready { "ready" } else { "not ready" });
                 was_ready = is_ready;
+                if let Some((r, _)) = &replica {
+                    r.exchange.with(|c, _| c.set_ready(is_ready));
+                }
             }
         }
         lane_end
@@ -782,6 +799,12 @@ where
         r.stop();
     }
     Ok(ended)
+}
+
+/// The least apply lead the leader stamps with, `c + w + 2g + M`: c the
+/// leader's commit time, never the function's compute time.
+fn lead_min(t: &mfdk_replica::contact::Timing) -> u64 {
+    COMMIT_NS + t.w + 2 * t.g + t.m
 }
 
 /// The length of a tick of `block` indices at `rate`, in ns.

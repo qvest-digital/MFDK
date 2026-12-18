@@ -152,7 +152,7 @@ fn only_the_engine_that_started_an_unbounded_set_commits() {
 fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     let set = Set::of("unbounded", 3, false);
     let started = Instant::now();
-    let mut first = set.engine(0, [7; 32]).unwrap();
+    let first = set.engine(0, [7; 32]).unwrap();
     let mut lane = fences(std::slice::from_ref(&first));
     let mut tick = 0;
     while !decide(&mut lane, tick, [0; 3]).0[0] {
