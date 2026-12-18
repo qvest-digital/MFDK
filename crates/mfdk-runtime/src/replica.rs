@@ -78,8 +78,13 @@ use tokio_rustls::rustls::crypto::ring;
 use crate::exit::Exit;
 use crate::start;
 
-/// How often the leader's remedy reads the API.
-pub const REMEDY_TURN: Duration = Duration::from_secs(5);
+/// How often the leader's remedy reads the API, and how long a pod a
+/// revert left behind stays not ready before it deletes it
+/// ([`Replica::remedy`]).
+pub const REMEDY: (Duration, Duration) = (
+    Duration::from_secs(5),
+    Duration::from_nanos(mfdk_replica::kube::T_DEL),
+);
 const MS: u64 = 1_000_000;
 
 /// The contact window w a set starts with, before measurements raise it.
@@ -506,10 +511,15 @@ impl Replica {
     }
 
     /// At 2 + W, runs the remedy for a pod a revert left behind
-    /// ([`Remedy`]) over both StatefulSets every [`REMEDY_TURN`] while this
-    /// engine leads. Outside a cluster or 2 + W it runs nothing. Each pod
-    /// it deletes, and each API error as it changes, goes to stderr.
-    pub fn remedy(&self, var: impl Fn(&str) -> Option<String>) {
+    /// ([`Remedy`]) over both StatefulSets every `turn` while this engine
+    /// leads within its quorum, timing `t_del` on the monotonic clock
+    /// ([`REMEDY`]). Outside a cluster or 2 + W it runs nothing. Each pod
+    /// it deletes, and the API errors as they change, go to stderr.
+    pub fn remedy(
+        &self,
+        var: impl Fn(&str) -> Option<String>,
+        (turn, t_del): (Duration, Duration),
+    ) {
         let (true, Some(set), Some(witness)) = (
             self.departure.two_plus_w,
             var("MFDK_STATEFULSET"),
@@ -524,29 +534,29 @@ impl Replica {
             Ok(None) => return,
             Err(e) => return eprintln!("mfdk: remedy: the API: {e}"),
         };
-        let mut remedy = Remedy::new(vec![set, witness]);
-        let raft = self.raft.clone();
+        let t_del = u64::try_from(t_del.as_nanos()).unwrap_or(u64::MAX);
+        let mut remedy = Remedy::new(vec![set, witness], t_del);
+        let (raft, exchange) = (self.raft.clone(), self.exchange.clone());
+        let start = std::time::Instant::now();
         self.runtime.spawn(async move {
             let mut told = String::new();
             loop {
-                tokio::time::sleep(REMEDY_TURN).await;
-                if raft.metrics().borrow().state != ServerState::Leader {
+                tokio::time::sleep(turn).await;
+                if raft.metrics().borrow().state != ServerState::Leader || !exchange.may_lead() {
                     remedy.forget();
                     continue;
                 }
-                match remedy.turn(&kube, tai_now()).await {
-                    Ok(deleted) => {
-                        for pod in deleted {
-                            eprintln!("mfdk: remedy: deleted pod {pod}, left behind by a revert");
-                        }
-                        told.clear();
-                    }
-                    Err(e) if e.to_string() != told => {
-                        told = e.to_string();
-                        eprintln!("mfdk: remedy: the API: {told}");
-                    }
-                    Err(_) => {}
+                let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let (deleted, failed) = remedy.turn(&kube, now).await;
+                for pod in deleted {
+                    eprintln!("mfdk: remedy: deleted pod {pod}, left behind by a revert");
                 }
+                let failed: Vec<String> = failed.iter().map(|e| e.to_string()).collect();
+                let failed = failed.join("; ");
+                if failed != told && !failed.is_empty() {
+                    eprintln!("mfdk: remedy: the API: {failed}");
+                }
+                told = failed;
             }
         });
     }

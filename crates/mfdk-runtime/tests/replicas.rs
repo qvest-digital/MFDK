@@ -15,7 +15,7 @@ use mfdk_replica::exchange::tai_now;
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_rt::lane::Fence;
 use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
-use mfdk_runtime::replica::{REMEDY_TURN, Replica};
+use mfdk_runtime::replica::Replica;
 use openraft::{EntryPayload, RaftLogReader};
 
 type LogEntry = openraft::Entry<mfdk_replica::TypeConfig>;
@@ -750,7 +750,10 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
 // A revert left the witness pod of a 2 + W set on another revision, not
 // ready, while its StatefulSet's revisions are equal again: the engine
 // that leads deletes it, once, for the uid it judged, and the follower
-// reads nothing.
+// reads nothing. An engine pod still starting on the update revision
+// stays. The follower and the witness hold no election, so the leader
+// stays the same under any load, and the remedy runs at 100 ms turns
+// with a T_DEL of 1 s.
 #[test]
 fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
     let set = Set::new(2, true);
@@ -758,6 +761,9 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
     let witness = set.witness(&runtime);
     let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
+    let l = leader(&replicas);
+    replicas[1 - l].raft.runtime_config().elect(false);
+    witness.raft.runtime_config().elect(false);
     // A deleted pod is gone.
     let gone = AtomicBool::new(false);
     let answer = move |line: &str| {
@@ -778,9 +784,8 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
             l if l == format!("{pods}tc-w-0") && !gone.load(Ordering::Acquire) => {
                 (200, pod("w0", "tc-w-2", "False"))
             }
-            l if l.starts_with(&format!("{pods}tc-")) && !l.ends_with("-w-0") => {
-                (200, pod("e", "tc-1", "True"))
-            }
+            l if l == format!("{pods}tc-0") => (200, pod("e0", "tc-1", "True")),
+            l if l == format!("{pods}tc-1") => (200, pod("e1", "tc-1", "False")),
             "DELETE /api/v1/namespaces/ns/pods/tc-w-0" => {
                 gone.store(true, Ordering::Release);
                 (200, "{}".into())
@@ -790,6 +795,7 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
     };
     let dir = set.path("");
     let (var, requests) = common::api(&dir, &runtime, answer);
+    let turn = Duration::from_millis(100);
     // Each engine with a token of its own, which names it to the API.
     for (k, r) in replicas.iter().enumerate() {
         let sa = dir.join(format!("sa-{k}"));
@@ -797,33 +803,31 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
         std::fs::copy(dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
         std::fs::write(sa.join("token"), format!("engine-{k}")).unwrap();
         let sa = sa.display().to_string();
-        r.remedy(|n: &str| match n {
+        let var = |n: &str| match n {
             "MFDK_SERVICE_ACCOUNT" => Some(sa.clone()),
             _ => var(n),
-        });
+        };
+        r.remedy(var, (turn, Duration::from_secs(1)));
     }
     let deletes = || {
         let requests = requests.lock().unwrap();
         let deletes = requests.iter().filter(|r| r.starts_with("DELETE "));
         deletes.cloned().collect::<Vec<_>>()
     };
-    // The remedy judges every 5 s and deletes 30 s after it first judged.
-    for _ in 0..300 {
-        if !deletes().is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(1));
+    // Only a hang reaches the bound.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while deletes().is_empty() {
+        assert!(Instant::now() < deadline, "no pod deleted");
+        std::thread::sleep(turn / 2);
     }
-    std::thread::sleep(REMEDY_TURN * 2);
+    // Ten more turns.
+    std::thread::sleep(turn * 10);
     let deleted = deletes();
     assert_eq!(deleted.len(), 1, "{deleted:#?}");
     assert!(deleted[0].starts_with("DELETE /api/v1/namespaces/ns/pods/tc-w-0 HTTP/1.1\r\n"));
     assert!(deleted[0].ends_with(r#"{"preconditions":{"uid":"w0"}}"#));
-    let leads = replicas.iter().position(|r| {
-        let m = r.raft.metrics().borrow().clone();
-        m.current_leader == Some(r.id)
-    });
-    let token = format!("\r\nAuthorization: Bearer engine-{}\r\n", leads.unwrap());
+    assert_eq!(leader(&replicas), l);
+    let token = format!("\r\nAuthorization: Bearer engine-{l}\r\n");
     for request in requests.lock().unwrap().iter() {
         assert!(request.contains(&token), "{request}");
     }

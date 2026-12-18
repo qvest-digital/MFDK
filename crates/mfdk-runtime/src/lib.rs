@@ -629,7 +629,7 @@ where
                 timing,
             };
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
-            r.remedy(|n| env::var(n).ok());
+            r.remedy(|n| env::var(n).ok(), replica::REMEDY);
             if r.emptied {
                 eprintln!(
                     "mfdk: slot 0's store was emptied after it held the set: \
