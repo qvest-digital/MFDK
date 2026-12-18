@@ -23,6 +23,7 @@ use crate::report::{
     SLACK, Slack, UNITS, UnitRecord,
 };
 use crate::store::Change;
+use crate::withhold::Unit;
 
 /// The report period p, in ns.
 pub const PERIOD: u64 = 2_000_000;
@@ -265,12 +266,13 @@ pub struct Contact {
     /// shadow, or else the start of the first tick of that output it
     /// reported in shadow: a unit of the output that started before it is
     /// not wholly this voter's. Each output keeps its own, since the first
-    /// ticks of outputs of different tick lengths start apart.
-    withheld_end: Fixed<(u16, u64), UNITS>,
+    /// ticks of outputs of different tick lengths start apart; past
+    /// [`UNITS`] outputs, one allocates.
+    withheld_end: Vec<(u16, u64)>,
     /// The units this voter, withdrawn or in shadow, decided before any
     /// peer that committed them had reported them, as (output, unit, unit
     /// start), oldest first: each report that arrives compares them again.
-    awaited: Fixed<(u16, u64, u64), UNITS>,
+    awaited: Fixed<(u16, u64, Unit), UNITS>,
     /// Computing and hashing, committing nothing, until a unit's hash
     /// equals a committed one or a rank order names this voter first. Set
     /// by the caller, or by a naming of this voter's key that ends its
@@ -281,6 +283,8 @@ pub struct Contact {
     /// How late each of this voter's inputs became readable after its
     /// tick, by input.
     arrivals: Vec<(u16, Window)>,
+    /// The step detector of this voter's clock, [`Contact::wake`].
+    steps: mfdk_time::Steps,
     /// The voters the log judged with a clock off the others'.
     clock_out: Ids,
     /// A digest of the revision this voter's pod runs.
@@ -336,11 +340,12 @@ impl Contact {
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
             units: Fixed::new(),
-            withheld_end: Fixed::new(),
+            withheld_end: Vec::with_capacity(UNITS),
             awaited: Fixed::new(),
             shadow: false,
             inputs: Fixed::new(),
             arrivals: Vec::with_capacity(INPUTS),
+            steps: mfdk_time::Steps::default(),
             clock_out: Ids::new(),
             revision: None,
             departing: None,
@@ -786,13 +791,18 @@ impl Contact {
             .unwrap_or_default()
     }
 
-    /// The records of `unit` of `output` held by the peers whose status
-    /// shows they committed that tick: what a voter withdrawn or in shadow
-    /// compares its own record with to resume.
-    fn committed_records(&self, output: u16, unit: u64) -> impl Iterator<Item = &UnitRecord> {
+    /// The records of unit `unit` of `output` from the peers that
+    /// committed tick `tick`, the tick that completes it: what a voter
+    /// withdrawn or in shadow compares its own record with to resume.
+    fn committed_records(
+        &self,
+        output: u16,
+        tick: u64,
+        unit: u64,
+    ) -> impl Iterator<Item = &UnitRecord> {
         let tick = Tick {
             output,
-            index: unit,
+            index: tick,
             start: 0,
             end: 0,
             due: 0,
@@ -811,35 +821,35 @@ impl Contact {
         bound.map(|&(_, e)| e)
     }
 
-    /// What this voter, withdrawn or in shadow, does on the unit `tick`
-    /// completes, which started at `unit_start`: [`crate::verify::resume`]
+    /// What this voter, withdrawn or in shadow, does on `unit`, which
+    /// `tick` completes: [`crate::verify::resume`]
     /// on its own record and the records of the peers that committed the
     /// tick. A unit that started before the end of this voter's last
     /// withheld tick waits, and so does one in shadow that started before
     /// the first tick reported there, or any before that tick is reported.
-    pub fn unit_resume(&self, tick: &Tick, unit_start: u64) -> crate::verify::Resume {
-        self.resume_on(tick.output, tick.index, unit_start)
+    pub fn unit_resume(&self, tick: &Tick, unit: Unit) -> crate::verify::Resume {
+        self.resume_on(tick.output, tick.index, unit)
     }
 
-    fn resume_on(&self, output: u16, unit: u64, unit_start: u64) -> crate::verify::Resume {
+    fn resume_on(&self, output: u16, tick: u64, unit: Unit) -> crate::verify::Resume {
         let own = self
             .units
             .iter()
-            .find(|u| u.output == output && u.unit == unit);
+            .find(|u| u.output == output && u.unit == unit.index);
         match own {
             Some(own)
                 if self
                     .withheld_end(output)
-                    .map_or(!self.shadow, |e| unit_start >= e) =>
+                    .map_or(!self.shadow, |e| unit.start >= e) =>
             {
-                crate::verify::resume(own, self.committed_records(output, unit))
+                crate::verify::resume(own, self.committed_records(output, tick, unit.index))
             }
             _ => crate::verify::Resume::Wait,
         }
     }
 
     /// This voter, withdrawn or in shadow, decided `tick`, which completes
-    /// a unit started at `unit_start`, while [`Contact::unit_resume`]
+    /// `unit`, while [`Contact::unit_resume`]
     /// waited, as it does until a peer that committed the tick reported
     /// the unit. In shadow a tick is decided at once, before the
     /// committers' reports of it arrive. A whole unit is compared again on
@@ -849,18 +859,18 @@ impl Contact {
     /// withheld tick, or in shadow before the first tick reported there,
     /// is not kept: that bound never moves earlier, so it would wait for
     /// good.
-    pub fn await_unit(&mut self, tick: &Tick, unit_start: u64) {
-        let whole = |u: &UnitRecord| u.output == tick.output && u.unit == tick.index && u.whole;
+    pub fn await_unit(&mut self, tick: &Tick, unit: Unit) {
+        let whole = |u: &UnitRecord| u.output == tick.output && u.unit == unit.index && u.whole;
         let early = self
             .withheld_end(tick.output)
-            .is_some_and(|e| unit_start < e);
+            .is_some_and(|e| unit.start < e);
         if !self.units.iter().any(whole) || early {
             return;
         }
         if self.awaited.is_full() {
             self.awaited.remove(0);
         }
-        let _ = self.awaited.push((tick.output, tick.index, unit_start));
+        let _ = self.awaited.push((tick.output, tick.index, unit));
     }
 
     /// Compares every awaited unit with the records of the peers that
@@ -871,8 +881,8 @@ impl Contact {
     fn compare_awaited(&mut self) {
         use crate::verify::Resume;
         let (mut resume, mut diverged) = (false, false);
-        for &(output, unit, start) in &self.awaited {
-            match self.resume_on(output, unit, start) {
+        for &(output, tick, unit) in &self.awaited {
+            match self.resume_on(output, tick, unit) {
                 Resume::Resume => resume = true,
                 Resume::Diverged => diverged = true,
                 Resume::Wait => {}
@@ -903,6 +913,17 @@ impl Contact {
         self.own.clock_verified = false;
         for p in &mut self.peers {
             p.exchanges.clear();
+        }
+    }
+
+    /// Takes the clock reading of a wake of the witness's contact thread:
+    /// the witness runs no tick, so a step of TAI against the monotonic
+    /// clock past `g/2` is a [`Contact::clock_step`] at the reading's TAI
+    /// instant. An engine's scheduler detects its steps.
+    pub fn wake(&mut self, reading: mfdk_time::Reading) {
+        let g = self.timing(reading.tai).g;
+        if self.steps.wake(reading, g / 2).is_some() {
+            self.clock_step(reading.tai);
         }
     }
 
@@ -1698,8 +1719,8 @@ impl Contact {
         match bound {
             Some((_, e)) if !self.shadow && kind == Kind::Withheld => *e = (*e).max(tick.end),
             Some(_) => {}
-            None if self.shadow => drop(self.withheld_end.push((tick.output, tick.start))),
-            None if kind == Kind::Withheld => drop(self.withheld_end.push((tick.output, tick.end))),
+            None if self.shadow => self.withheld_end.push((tick.output, tick.start)),
+            None if kind == Kind::Withheld => self.withheld_end.push((tick.output, tick.end)),
             None => {}
         }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
@@ -1963,6 +1984,11 @@ impl Contact {
             && self
                 .baseline_at(t)
                 .is_some_and(|o| o.at >= w && !o.late && o.ids.first() == Some(&self.me))
+    }
+
+    /// The baseline of the naming in force at `now`, its first voter.
+    pub fn baseline(&self, now: u64) -> Option<NodeId> {
+        self.baseline_at(now)?.ids.first().copied()
     }
 
     fn baseline_at(&self, t: u64) -> Option<&Order> {
@@ -3162,6 +3188,28 @@ mod tests {
         assert!(cs[1].clock_verified(end + 4 * PERIOD));
     }
 
+    // The witness's contact thread runs the step detector at each wake:
+    // TAI moving 10 ms against the monotonic clock between two wakes is a
+    // step, which drops the exchanges; the same advance on both clocks is
+    // none.
+    #[test]
+    fn a_wake_across_a_clock_step_drops_the_exchanges() {
+        let at = |mono: u64, tai: u64| mfdk_time::Reading {
+            monotonic_before: mono,
+            tai,
+            monotonic_after: mono + 1_000,
+        };
+        let end = START + 10 * PERIOD;
+        for (jump, stepped) in [(0, false), (10 * MS, true)] {
+            let mut cs = mesh(2);
+            skewed(&mut cs, &[0, 0], START, end, 100_000);
+            cs[1].wake(at(0, end - PERIOD));
+            cs[1].wake(at(PERIOD, end + jump));
+            assert_eq!(cs[1].clock_offset(1).is_none(), stepped, "{jump}");
+            assert_eq!(cs[1].clock_verified(end), !stepped, "{jump}");
+        }
+    }
+
     // A clock steps back while a report is in flight: the stepped voter's
     // report left before its step, or the peer received before its step.
     // Either exchange would place the peer closer than it is.
@@ -3246,7 +3294,7 @@ mod tests {
         assert_eq!(records, [(1, unit(40, 5)), (2, unit(40, 5))]);
         cs[2].record_unit(unit(40, 5));
         round(&mut cs, 2 * PERIOD, &[]);
-        assert_eq!(cs[0].committed_records(0, 40).count(), 0);
+        assert_eq!(cs[0].committed_records(0, 40, 40).count(), 0);
     }
 
     #[test]
@@ -3560,14 +3608,14 @@ mod tests {
         cs[0].record_unit(own);
         round(&mut cs, 0, &[]);
         assert_eq!(
-            cs[0].unit_resume(&TICK, TICK.start),
+            cs[0].unit_resume(&TICK, Unit::at(TICK.index, TICK.start)),
             crate::verify::Resume::Resume
         );
         // Outside shadow the same withheld tick waits.
         cs[0].set_shadow(false);
         status(&mut cs[0], Kind::Withheld, 0, 1, &[]);
         assert_eq!(
-            cs[0].unit_resume(&TICK, TICK.start),
+            cs[0].unit_resume(&TICK, Unit::at(TICK.index, TICK.start)),
             crate::verify::Resume::Wait
         );
     }
@@ -3590,10 +3638,67 @@ mod tests {
             start: 5 * MS,
             ..TICK
         };
-        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Wait);
+        assert_eq!(
+            cs[0].unit_resume(&first, Unit::at(first.index, first.start)),
+            Resume::Wait
+        );
         cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
-        assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
-        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Diverged);
+        assert_eq!(
+            cs[0].unit_resume(&first, Unit::at(first.index, TICK.start)),
+            Resume::Wait
+        );
+        assert_eq!(
+            cs[0].unit_resume(&first, Unit::at(first.index, first.start)),
+            Resume::Diverged
+        );
+    }
+
+    // An audio tick longer than a page completes two: tick 3 of 1920
+    // samples completes pages 5 and 6. Each is its own unit, so the
+    // withdrawn voter compares page 6 with page 6 alone, and a peer's
+    // page 5 that differs from it decides nothing.
+    #[test]
+    fn a_tick_that_completes_two_pages_compares_each_on_its_own() {
+        use crate::verify::Resume;
+        let mut cs = mesh(2);
+        let tick = Tick { index: 3, ..TICK };
+        cs[0].withdraw(0);
+        cs[1].set_status(&tick, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        cs[1].record_unit(unit(5, 7));
+        cs[1].record_unit(unit(6, 5));
+        cs[0].record_unit(unit(6, 5));
+        round(&mut cs, 0, &[]);
+        let page = Unit::at(6, tick.start);
+        assert_eq!(cs[0].unit_resume(&tick, page), Resume::Resume);
+        cs[1].record_unit(unit(6, 6));
+        round(&mut cs, 0, &[]);
+        assert_eq!(cs[0].unit_resume(&tick, page), Resume::Diverged);
+    }
+
+    // Every output keeps its withheld bound, the seventeenth too: a unit
+    // of it that began before its last withheld tick ended waits, and one
+    // that began after resumes.
+    #[test]
+    fn a_withheld_bound_holds_past_sixteen_outputs() {
+        use crate::verify::Resume;
+        let mut cs = mesh(2);
+        let last = Tick { output: 16, ..TICK };
+        cs[0].withdraw(0);
+        for output in 0..=16 {
+            let tick = Tick { output, ..TICK };
+            cs[0].set_status(&tick, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        }
+        cs[1].set_status(&last, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        let record = UnitRecord {
+            output: 16,
+            ..unit(TICK.index, 5)
+        };
+        cs[1].record_unit(record);
+        cs[0].record_unit(record);
+        round(&mut cs, 0, &[]);
+        let begun = |start| cs[0].unit_resume(&last, Unit::at(TICK.index, start));
+        assert_eq!(begun(TICK.start), Resume::Wait);
+        assert_eq!(begun(TICK.end), Resume::Resume);
     }
 
     // The shadow bound is each output's own. A joiner's first tick of a
@@ -3622,10 +3727,19 @@ mod tests {
             start: 5 * MS,
             ..TICK
         });
-        assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
+        assert_eq!(
+            cs[0].unit_resume(&first, Unit::at(first.index, TICK.start)),
+            Resume::Wait
+        );
         cs[0].set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
-        assert_eq!(cs[0].unit_resume(&first, TICK.start), Resume::Wait);
-        assert_eq!(cs[0].unit_resume(&first, first.start), Resume::Diverged);
+        assert_eq!(
+            cs[0].unit_resume(&first, Unit::at(first.index, TICK.start)),
+            Resume::Wait
+        );
+        assert_eq!(
+            cs[0].unit_resume(&first, Unit::at(first.index, first.start)),
+            Resume::Diverged
+        );
     }
 
     const SECOND: Tick = Tick {
@@ -3649,7 +3763,7 @@ mod tests {
                 cs[1].set_status(tick, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
                 cs[1].record_unit(unit(tick.index, 5));
                 cs[0].record_unit(unit(tick.index, hash));
-                cs[0].await_unit(tick, tick.start);
+                cs[0].await_unit(tick, Unit::at(tick.index, tick.start));
             }
             round(&mut cs, 0, &[]);
             assert_eq!(cs[0].diverged(), diverged, "{hashes:?}");
@@ -3666,9 +3780,12 @@ mod tests {
         c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
         for tick in [TICK, SECOND] {
             c.record_unit(unit(tick.index, 5));
-            c.await_unit(&tick, tick.start);
+            c.await_unit(&tick, Unit::at(tick.index, tick.start));
         }
-        assert_eq!(c.awaited[..], [(0, SECOND.index, SECOND.start)]);
+        assert_eq!(
+            c.awaited[..],
+            [(0, SECOND.index, Unit::at(SECOND.index, SECOND.start))]
+        );
     }
 
     // The units awaited were decided in a shadow or a withdrawal the voter
@@ -3689,7 +3806,7 @@ mod tests {
             let mut c = Contact::new(1, Role::Engine, T);
             c.set_shadow(true);
             c.record_unit(unit(TICK.index, 5));
-            c.await_unit(&TICK, TICK.start);
+            c.await_unit(&TICK, Unit::at(TICK.index, TICK.start));
             assert_eq!(c.awaited.len(), 1, "{name}");
             exit(&mut c);
             assert!(c.awaited.is_empty(), "{name}");

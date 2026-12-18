@@ -227,7 +227,7 @@ pub fn fences(replicas: &[Replica]) -> Vec<(ContactFence, Decider)> {
     let splice = mfdk_replica::baseline::Splice::new(0, rate, 1, false);
     replicas
         .iter()
-        .map(|r| mfdk_runtime::replica::fence(r, vec![splice], vec![true]))
+        .map(|r| mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1))
         .collect()
 }
 

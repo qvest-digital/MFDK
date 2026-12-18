@@ -40,14 +40,25 @@ reports its clock verified.
 
 ### Steps
 
-`Reading::read` takes the TAI clock between two reads of
-`CLOCK_MONOTONIC`, and `Steps::wake` compares each reading with the
-previous one. A step is a jump of TAI against the monotonic clock past
-the allowance, `min(tau, g/2)` (`g/2` for a witness), plus the wider of
-the two brackets. On a step, `Contact::clock_step` drops every exchange
-the voter holds, and its reports carry the step instant;
-each peer drops the exchanges measured across it. The voter stays
-unverified until fresh exchanges place it again. An echo of a report the
+An engine's scheduler, the tick thread in hard-rt and the clock thread
+in soft-rt, reads the TAI clock between two reads of `CLOCK_MONOTONIC`
+at each wake, and `Watch` compares each reading with the previous one
+(`Steps::wake`). A step is a jump of TAI against the monotonic clock
+past the allowance, `min(tau, g/2)`, plus the wider of the two
+brackets. The witness runs no tick: its contact thread reads the clock
+at each wake, once per report period, against `g/2` (`Contact::wake`).
+
+```text
+scheduler wake --step--> ClockSteps --> decider: Contact::clock_step
+                                        -> next tick decided unverified
+```
+
+An engine's decider takes a step before it decides a tick, so each tick
+it decides from then on is withheld until the voter is verified again.
+On a step, `Contact::clock_step` drops every exchange the voter holds,
+and its reports carry the step instant; each peer drops the exchanges
+measured across it. The voter stays unverified until fresh exchanges
+place it again. An echo of a report the
 voter sent before its step is no exchange, and neither is a peer's
 report sent before it received the report it echoes.
 
@@ -70,8 +81,10 @@ applied.
 | data, events | the header and the first `maxBytes` (default 4096) of the slot, which the writer zeroes before each write |
 
 A divergence on lines never drawn shows on the next whole grain, within
-a second. A unit is numbered by the tick that completes it: a grain's
-own tick, or the tick that holds an audio page's last sample.
+a second. A grain is numbered by its tick and an audio page by its page
+index, so a tick longer than a page that completes two reports two
+units. A peer's hash of a unit counts once the peer committed the tick
+that completes it, the tick that holds the unit's last sample.
 
 ### Verdicts
 
@@ -79,9 +92,10 @@ The leader judges a unit once every engine that has not withdrawn
 reported it. Among the replicas whose entry digest equals the
 baseline's, a strict majority hash wins and the others are named in a
 `UnitVerdict`; without one, as always with two engines, the baseline's
-hash wins and the disagreement is alarmed. A replica named diverges on
-the commit and withholds until a resync. A withdrawn replica's hash
-takes no part, so it is not named again.
+hash wins and the disagreement is alarmed, logged as
+`mfdk: output <o> unit <u>: no strict majority hash`. A replica named
+diverges on the commit and withholds until a resync. A withdrawn
+replica's hash takes no part, so it is not named again.
 
 ### Resume
 

@@ -355,7 +355,8 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let _watch = Watch(&shared.stop);
     let mut frame = Box::new([0; MAX_REPORT]);
     let mut gate = CheckQuorum::new(raft.config().election_timeout_min);
-    let mut silence = Silence::new(lock(&shared.contact).role() == Role::Witness);
+    let witness = lock(&shared.contact).role() == Role::Witness;
+    let mut silence = Silence::new(witness);
     let mut seen = None;
     let started = std::time::Instant::now();
     let mut periods = 0;
@@ -366,7 +367,17 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         newest_config(raft, &mut seen, &mut contact);
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
+        let monotonic_before = clock(libc::CLOCK_MONOTONIC);
         let now = tai_now();
+        // The witness runs no tick, so its clock is watched here; an
+        // engine's scheduler watches an engine's.
+        if witness {
+            contact.wake(mfdk_time::Reading {
+                monotonic_before,
+                tai: now,
+                monotonic_after: clock(libc::CLOCK_MONOTONIC),
+            });
+        }
         contact.record_jitter(now.saturating_sub(next), now);
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         for slot in inboxes {

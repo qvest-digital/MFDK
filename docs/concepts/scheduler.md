@@ -238,11 +238,12 @@ sequenceDiagram
 
 A tick handed over after the clock thread withheld it is reported as
 withheld late. A tick the step withholds itself, late, without params or
-faulted, is handed over too and reported by the clock thread, so a
-tick's report always follows its failed writes on one ring; only a tick
-the full hand-over ring refuses is reported by the step. Each output also keeps, per block, the tick `process`
-opened it for, so a tick committed while later ones were rendered
-writes its own block.
+faulted, or hands out and never runs, is handed over too and reported
+by the clock thread, so a tick's report always follows its failed
+writes on one ring; only a tick the full hand-over ring refuses is
+reported by the step. Each output also keeps, per block, the tick
+`process` opened it for, so a tick committed while later ones were
+rendered writes its own block.
 
 ## Priorities
 

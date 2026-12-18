@@ -46,10 +46,10 @@ use mfdk_replica::baseline::Splice;
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
-    Error as LaneError, Fate, Fence, InputSpec, Lane, OutputSpec, POLL_NS, Report, Stop,
-    continuous_rate,
+    Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
+    Reports, Stop, continuous_rate,
 };
-use mfdk_rt::params::{Slot, feed};
+use mfdk_rt::params::{Slot, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
@@ -354,6 +354,27 @@ fn overlong(outputs: &[Booked], block: u64, found: Option<(usize, u64)>) -> Resu
     }
 }
 
+/// The lane of a booking from tick `first`, at `depth`, of `block`
+/// indices a tick, or the refusal of the booking where it cannot run:
+/// one [`lane_refused`] maps, or an audio output whose block is longer
+/// than libmxl writes at once.
+fn lane<'d, 'l, P, M: IndexMath>(
+    domain: &'d Domain<'l>,
+    schedule: Schedule<M>,
+    (depth, first, block): (u8, u64, u64),
+    params: Taker<P>,
+    inputs: Vec<InputSpec>,
+    (outputs, booked): (Vec<OutputSpec>, &[Booked]),
+    fence: Option<Box<dyn Fence + Send>>,
+) -> Result<(Lane<'d, 'l, P, M>, Reports, OpenerEnd<'d, 'l>), Exit> {
+    let built = Lane::build(
+        domain, schedule, depth, first, params, inputs, outputs, fence,
+    );
+    let built = built.map_err(lane_refused)?;
+    overlong(booked, block, built.0.overlong())?;
+    Ok(built)
+}
+
 /// The exit of a lane that cannot be built or run.
 fn lane_refused(e: LaneError) -> Exit {
     match e {
@@ -655,7 +676,7 @@ where
         .collect();
     let (fence, mut decider) = match &replica {
         Some((r, _)) => {
-            let (fence, decider) = replica::fence(r, splices.clone(), discrete);
+            let (fence, decider) = replica::fence(r, splices.clone(), discrete, block);
             (
                 Some(Box::new(fence) as Box<dyn Fence + Send>),
                 Some(decider),
@@ -664,11 +685,15 @@ where
         None => (None, None),
     };
     feeder.cover(u64::MAX);
-    let (mut lane, mut reports, opener_end) = Lane::build(
-        &domain, schedule, depth, first, taker, inputs, outputs, fence,
-    )
-    .map_err(lane_refused)?;
-    overlong(&booking.outputs, block, lane.overlong())?;
+    let (mut lane, mut reports, opener_end) = lane(
+        &domain,
+        schedule,
+        (depth, first, block),
+        taker,
+        inputs,
+        (outputs, &booking.outputs),
+        fence,
+    )?;
     // The lane's own buffers are written, then locked. The inputs open
     // after the lock, so it holds none of their flows' mappings, and each
     // input's readable history is mapped as it opens.
@@ -693,33 +718,27 @@ where
     };
     let ended = thread::scope(|s| {
         // The control plane's threads, each until the stop.
-        let mut control = Vec::new();
+        let mut control = Control(Vec::new());
         if let Some(decider) = decider.as_mut() {
             let (stop, math) = (&stop, &math);
-            let spawned = thread::Builder::new()
-                .name("fence".into())
-                .spawn_scoped(s, move || {
-                    while !stop.load(Ordering::Acquire) {
-                        decider.turn(math);
-                        thread::sleep(Duration::from_nanos(POLL_NS));
-                    }
-                });
-            match spawned {
-                Ok(h) => control.push(("fence", h)),
-                Err(e) => return Exit::error(format!("the fence thread: {e}")),
+            let spawned = control.spawn(s, "fence", move || {
+                while !stop.load(Ordering::Acquire) {
+                    decider.turn(math);
+                    thread::sleep(Duration::from_nanos(POLL_NS));
+                }
+            });
+            if let Err(e) = spawned {
+                return e;
             }
         }
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
             let (stop, math, splices) = (&stop, &math, &splices);
-            let spawned = thread::Builder::new()
-                .name("leader".into())
-                .spawn_scoped(s, move || {
-                    r.lead(math, splices, (tick_rate, lead_min), stop)
-                });
-            match spawned {
-                Ok(h) => control.push(("leader", h)),
-                Err(e) => return Exit::error(format!("the leader thread: {e}")),
+            let spawned = control.spawn(s, "leader", move || {
+                r.lead(math, splices, (tick_rate, lead_min), stop)
+            });
+            if let Err(e) = spawned {
+                return e;
             }
         }
         // The lane's threads, then the release of its writers: from a
@@ -771,11 +790,7 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = replica
-                .as_ref()
-                .and_then(|(r, _)| r.stopped())
-                .or_else(|| ended_early(&mut control))
-            {
+            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return stopped;
@@ -828,14 +843,48 @@ where
     Ok(ended)
 }
 
-/// The exit of the first of the `control` threads that ended, joined: each
-/// runs until the stop, so one that ended before it panicked, and its
-/// ticks would otherwise be withheld unseen.
-fn ended_early(control: &mut Vec<(&str, thread::ScopedJoinHandle<'_, ()>)>) -> Option<Exit> {
-    let at = control.iter().position(|(_, h)| h.is_finished())?;
-    let (name, h) = control.swap_remove(at);
-    let _ = h.join();
-    Some(Exit::error(format!("the {name} thread ended")))
+/// A replica's control threads, the fence's decider and the leader, each
+/// running until the stop. Dropped, it joins them, so the scope raises no
+/// panic of theirs again and the process keeps its exit code.
+struct Control<'s>(Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>);
+
+impl<'s> Control<'s> {
+    /// Runs `body` on a thread named `name`.
+    fn spawn<'e>(
+        &mut self,
+        s: &'s thread::Scope<'s, 'e>,
+        name: &'static str,
+        body: impl FnOnce() + Send + 's,
+    ) -> Result<(), Exit> {
+        let h = thread::Builder::new()
+            .name(name.into())
+            .spawn_scoped(s, body)
+            .map_err(|e| Exit::error(format!("the {name} thread: {e}")))?;
+        self.0.push((name, h));
+        Ok(())
+    }
+
+    /// The exit `replica`'s log stopped with, or else, joined, the first
+    /// control thread that ended: each runs until the stop, so one that
+    /// ended before it panicked, and its ticks would otherwise be
+    /// withheld unseen.
+    fn stopped(&mut self, replica: Option<&replica::Replica>) -> Option<Exit> {
+        if let Some(exit) = replica.and_then(replica::Replica::stopped) {
+            return Some(exit);
+        }
+        let at = self.0.iter().position(|(_, h)| h.is_finished())?;
+        let (name, h) = self.0.swap_remove(at);
+        let _ = h.join();
+        Some(Exit::error(format!("the {name} thread ended")))
+    }
+}
+
+impl Drop for Control<'_> {
+    fn drop(&mut self) {
+        for (_, h) in self.0.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 /// The least apply lead the leader stamps with, `c + w + 2g + M`: c the
@@ -1126,24 +1175,26 @@ mod tests {
 
     // A control-plane thread that ends before the stop, as a panic in the
     // fence's decider ends it, ends the process with exit 1 instead of
-    // leaving every tick withheld; its panic is joined, not re-raised.
+    // leaving every tick withheld. Its panic is joined, not raised again,
+    // and so is that of one that panics after the stop.
     #[test]
     fn a_control_thread_that_ends_ends_the_process() {
         let stop = AtomicBool::new(false);
         let exit = thread::scope(|s| {
-            let mut control = vec![
-                (
-                    "leader",
-                    s.spawn(|| {
-                        while !stop.load(Ordering::Acquire) {
-                            thread::yield_now()
-                        }
-                    }),
-                ),
-                ("fence", s.spawn(|| panic!("the decider"))),
-            ];
+            let mut control = Control(Vec::new());
+            let spin = || {
+                while !stop.load(Ordering::Acquire) {
+                    thread::yield_now()
+                }
+            };
+            let leader = move || {
+                spin();
+                panic!("the leader, after the stop");
+            };
+            control.spawn(s, "leader", leader).unwrap();
+            control.spawn(s, "fence", || panic!("the decider")).unwrap();
             let exit = loop {
-                if let Some(exit) = ended_early(&mut control) {
+                if let Some(exit) = control.stopped(None) {
                     break exit;
                 }
                 thread::yield_now();
@@ -1153,6 +1204,73 @@ mod tests {
         });
         assert_eq!(exit.code, crate::exit::ERROR);
         assert_eq!(exit.message, "the fence thread ended");
+    }
+
+    // The lane a booking runs on refuses an audio block longer than half
+    // its flow's ring, which libmxl refuses every write of, and takes one
+    // that fits.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_lane_of_an_audio_block_over_half_its_ring_is_refused() {
+        const MS: u64 = 1_000_000;
+        let runtime = env::var_os("MFDK_DOMAIN_RUNTIME").expect("a runtime prefix");
+        let runtime = std::path::PathBuf::from(runtime);
+        // SAFETY: the path names libmxl, whose initialisers need nothing
+        // from the caller.
+        let libmxl = unsafe { Libmxl::new(runtime.join("lib/libmxl.so.1")) }.unwrap();
+        let dir = format!("/dev/shm/mfdk-runtime-{}-overlong", std::process::id());
+        let math = Mxl::new(&libmxl);
+        let rate = Rate::new(48000, 1).unwrap();
+        let output = || OutputSpec {
+            name: "out".into(),
+            def: FlowDef {
+                id: member_flow_id("6a0f6c1e-0d3b-4c38-9d43-1f2e6d1a7b5c", 0),
+                label: "out".into(),
+                group_hint: "out:audio".into(),
+                lateness: None,
+                rate,
+                essence: Essence::Audio { channels: 1 },
+            },
+            fill: Fill::None,
+            constant: vec![],
+            events: None,
+        };
+        let built = |block| {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let domain = Domain::open(&libmxl, std::path::Path::new(&dir)).unwrap();
+            let timing = Timing {
+                margin: 10 * MS,
+                hold: 10 * MS,
+                window: 8 * MS,
+                compute: 2 * MS,
+                jitter: 0,
+            };
+            let profile = Profile::Singleton;
+            let schedule = Schedule::new(math, rate, block, 1, true, profile, timing).unwrap();
+            let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+            let (_feeder, taker) = feed::<u8>();
+            let outputs = (vec![output()], &[booked("out", 0)][..]);
+            let lane = lane(
+                &domain,
+                schedule,
+                (1, first, block),
+                taker,
+                vec![],
+                outputs,
+                None,
+            );
+            let refused = lane.err();
+            let _ = fs::remove_dir_all(&dir);
+            refused
+        };
+        assert!(built(480).is_none());
+        let e = built(48000).expect("refused");
+        assert_eq!(e.code, crate::exit::REFUSED);
+        assert!(
+            e.message
+                .starts_with("output out: a block of 48000 samples")
+        );
     }
 
     // An audio block longer than half its flow's ring fails every write

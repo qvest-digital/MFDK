@@ -51,6 +51,7 @@ use mfdk_mxl::read::{Failure, Reader, SampleView, input_range};
 use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
 
+use crate::clock::{ClockSteps, Watch};
 use crate::params::{Flow, Taker};
 use crate::ring::{Consumer, Producer, ring};
 use crate::schedule::{Profile, Schedule, Times};
@@ -162,6 +163,12 @@ pub trait Fence {
     /// it waits. Asked again until it answers, never past the tick's last
     /// instant.
     fn decide(&mut self, held: &Held, now: u64) -> Option<bool>;
+
+    /// Where the lane's scheduler hands over the steps of the replica's
+    /// clock it detects ([`Watch`]); `None` for no detection.
+    fn clock(&self) -> Option<Arc<ClockSteps>> {
+        None
+    }
 }
 
 /// An input of the domain.
@@ -1347,6 +1354,9 @@ pub struct Lane<'d, 'l, P, M> {
     /// at its due time, and computed once they do.
     pub(crate) unprepared: Option<u64>,
     pub(crate) fence: Option<Box<dyn Fence + Send>>,
+    /// The step detector of the scheduler's wakes, where the fence takes
+    /// the steps.
+    pub(crate) watch: Option<Watch>,
     /// The lane's stop once an output found another writer.
     pub(crate) foreign: Option<Stop>,
     reports: Producer<Report>,
@@ -1575,6 +1585,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 dropped: dropped.clone(),
             }),
             unprepared: None,
+            watch: fence
+                .as_ref()
+                .and_then(|f| f.clock())
+                .map(|c| Watch::new(tick_ns, c)),
             fence,
             foreign: None,
             reports,

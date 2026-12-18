@@ -1129,7 +1129,7 @@ async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
             halted: false,
             diverged: false,
             clock_verified: true,
-            unit_start: Some(tick.start),
+            unit: Some(mfdk_replica::withhold::Unit::at(tick.index, tick.start)),
             boundary: tick.start,
         };
         let [three, one, two] = [3, 1, 2].map(|voter| {

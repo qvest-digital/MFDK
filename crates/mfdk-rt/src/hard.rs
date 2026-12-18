@@ -3,8 +3,9 @@
 //!
 //! The thread takes its scheduling class and the denormal mode with
 //! [`crate::setup::thread`] before it calls [`run`]. A replica's tick
-//! computed without the mode is withheld. Everything the loop touches was
-//! allocated when the lane was built.
+//! computed without the mode is withheld, and its thread watches the
+//! clock for steps at each wake ([`crate::clock::Watch`]). Everything the
+//! loop touches was allocated when the lane was built.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mfdk_describe::tick::{Outcome, Tick};
 use mfdk_time::IndexMath;
 
-use crate::clock::Clock;
+use crate::clock::{self, Clock};
 use crate::fpenv;
 use crate::lane::{Lane, POLL_NS, Pending, Place, Reason, Report, Stop, TickInputs, TickOutputs};
 use crate::schedule::{Next, Profile};
@@ -32,7 +33,7 @@ pub fn run<P, M: IndexMath>(
         if stop.load(Ordering::Acquire) {
             return Stop::Stopped;
         }
-        let now = clock.now();
+        let now = clock::wake(lane.watch.as_mut(), clock);
         settle(lane, now);
         if let Some(stop) = lane.foreign {
             return stop;

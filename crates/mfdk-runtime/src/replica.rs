@@ -18,6 +18,8 @@
 //!              ContactFence <--ring-- withhold::step per output on the
 //!                                     contact core, the tick's end
 //!                                     recorded as processed
+//! scheduler:   Watch --ClockSteps--> Decider: Contact::clock_step before
+//!                                    the next tick is decided
 //! store refused a write: emptied when full, exit 70; else its code
 //! ```
 //!
@@ -42,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mfdk_replica::baseline::Splice;
+use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Tick, Timing};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
@@ -56,8 +58,9 @@ use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::wire::{Hello, WIRE};
-use mfdk_replica::withhold::{self, Computed, Decision};
+use mfdk_replica::withhold::{self, Computed, Decision, Unit};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
+use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::lane::{Fence, Held};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_time::{IndexMath, Rate};
@@ -397,6 +400,15 @@ impl Replica {
                 .with(|c, now| leader.name(math, c, splices, None, now))
                 .into_iter()
                 .collect();
+            // Each unit the baseline reports, once every engine did.
+            let (verdicts, alarms) = self.exchange.with(|c, now| match c.baseline(now) {
+                Some(baseline) => leader.verify(c, baseline, now),
+                None => Default::default(),
+            });
+            for (output, unit) in alarms {
+                eprintln!("mfdk: output {output} unit {unit}: no strict majority hash");
+            }
+            entries.extend(verdicts);
             let unresolved = self
                 .exchange
                 .with(|c, now| !c.unresolved_anywhere(now).is_empty());
@@ -583,6 +595,8 @@ pub struct ContactFence {
     asked: Option<u64>,
     /// [`Replica::committed_late`].
     late: Arc<AtomicU64>,
+    /// Where the lane's scheduler hands over the clock steps it detects.
+    clock: Arc<ClockSteps>,
 }
 
 /// The decider of a replica's lane, off RT: each [`Decider::turn`] steps
@@ -595,12 +609,16 @@ pub struct Decider {
     state_missing: bool,
     /// Where each output may switch keys.
     splices: Vec<Splice>,
-    /// Whether each output's units are grains: a grain completes at its
-    /// own tick. Audio pages are not numbered yet, so an audio tick
-    /// completes no unit.
+    /// Whether each output's units are grains, each completed at its own
+    /// tick, or audio pages ([`page`]).
     discrete: Vec<bool>,
+    /// The samples of an audio tick.
+    block: u64,
     asks: Consumer<Held>,
     answers: Producer<(u64, bool)>,
+    /// The clock steps the lane's scheduler detects, and the clock guard g
+    /// it detects them by.
+    clock: Arc<ClockSteps>,
     /// The tick being decided, and each output's decision so far.
     open: Option<Held>,
     decided: Vec<Option<bool>>,
@@ -608,19 +626,23 @@ pub struct Decider {
 
 /// The fence of `replica`'s lane and its decider, for outputs that switch
 /// keys at `splices` and whose units are grains where `discrete` says,
-/// each in output order.
+/// each in output order, else audio pages of ticks of `block` samples.
 pub fn fence(
     replica: &Replica,
     splices: Vec<Splice>,
     discrete: Vec<bool>,
+    block: u64,
 ) -> (ContactFence, Decider) {
     let (ask, asks) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
+    let g = replica.exchange.with(|c, now| c.timing(now).g);
+    let clock = Arc::new(ClockSteps::new(g));
     let fence = ContactFence {
         asks: ask,
         answers,
         asked: None,
         late: replica.committed_late.clone(),
+        clock: clock.clone(),
     };
     let decider = Decider {
         exchange: replica.exchange.clone(),
@@ -629,8 +651,10 @@ pub fn fence(
         decided: vec![None; splices.len()],
         splices,
         discrete,
+        block,
         asks,
         answers: answer,
+        clock,
         open: None,
     };
     (fence, decider)
@@ -651,17 +675,26 @@ impl Fence for ContactFence {
         }
         None
     }
+
+    fn clock(&self) -> Option<Arc<ClockSteps>> {
+        Some(self.clock.clone())
+    }
 }
 
 impl Decider {
     /// Takes the tick the fence handed over last, steps each output of it
     /// not decided yet, and answers once the tick is decided. A tick the
     /// fence moved on from is dropped undecided, as the lane withheld it.
+    /// A clock step the scheduler detected before it handed the tick over
+    /// is taken first, so the clock is unverified when the tick is decided.
     /// `math` gives the time of an audio output's switch point.
     pub fn turn(&mut self, math: &impl IndexMath) {
         while let Some(held) = self.asks.pop() {
             self.open = Some(held);
             self.decided.fill(None);
+        }
+        if let Some(at) = self.clock.take() {
+            self.exchange.with(|c, _| c.clock_step(at));
         }
         let Some(held) = self.open else {
             return;
@@ -672,7 +705,9 @@ impl Decider {
             (c.halts(t.start), c.diverged() || self.state_missing)
         };
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
+        let (block, clock) = (self.block, &self.clock);
         self.exchange.with(|contact, now| {
+            clock.set_g(contact.timing(now).g);
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.
             contact.set_processed(Some(t.end), None);
@@ -693,7 +728,7 @@ impl Decider {
                     halted,
                     diverged,
                     clock_verified: contact.clock_verified(now),
-                    unit_start: discrete[output].then_some(t.start),
+                    unit: unit(discrete[output], &splices[output], block, &held, math),
                     boundary: if switch == held.tick {
                         t.start
                     } else {
@@ -711,6 +746,32 @@ impl Decider {
     }
 }
 
+/// The newest unit `held` completes on an output whose units are grains
+/// where `grain`, else audio pages of ticks of `block` samples: a grain
+/// numbered by its tick, a page by its index ([`page`]), from the start of
+/// the tick that holds its first sample at `splice`'s tick rate.
+fn unit(
+    grain: bool,
+    splice: &Splice,
+    block: u64,
+    held: &Held,
+    math: &impl IndexMath,
+) -> Option<Unit> {
+    if grain {
+        return Some(Unit::at(held.tick, held.times.start));
+    }
+    let (page, first) = page(held.tick, block)?;
+    Some(Unit::at(page, math.time_of(splice.rate, first)))
+}
+
+/// The newest audio page that tick `tick` of `block` samples completes,
+/// the page holding its last sample, and the tick holding the page's
+/// first sample; `None` when it completes none.
+fn page(tick: u64, block: u64) -> Option<(u64, u64)> {
+    let end = tick.checked_add(1)?.checked_mul(block)? / PAGE;
+    (end > 0 && end * PAGE > tick * block).then(|| (end - 1, (end - 1) * PAGE / block))
+}
+
 /// A tick's answer from its outputs' decisions: withheld once any output
 /// withholds, committed once every output commits, else none yet.
 fn verdict(decided: &[Option<bool>]) -> Option<bool> {
@@ -726,6 +787,7 @@ fn verdict(decided: &[Option<bool>]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mfdk_time::Harness;
     use serde_json::json;
 
     // The leader reads the keys of each command from the descriptor, so
@@ -783,6 +845,52 @@ mod tests {
         assert_eq!(floor(&none, 0, 16 * MS, true).unwrap().d, 8 * MS);
     }
 
+    // An audio tick completes the page that holds its last sample. Of
+    // 1920 samples, tick 3 completes pages 5 and 6 and is numbered by 6,
+    // whose first sample tick 3 holds too; of 480, tick 2 completes page
+    // 0, begun in tick 0, and tick 1 completes none.
+    #[test]
+    fn an_audio_tick_completes_its_newest_page() {
+        assert_eq!(page(3, 1920), Some((6, 3)));
+        assert_eq!(page(2, 1920), Some((4, 2)));
+        assert_eq!(page(2, 480), Some((0, 0)));
+        assert_eq!(page(1, 480), None);
+        assert_eq!(page(0, 1024), Some((0, 0)));
+    }
+
+    // A grain is numbered by its tick, from the tick's start. An audio
+    // page is numbered by its index, from the start of the tick that holds
+    // its first sample at the tick rate: at 48 kHz, tick 3 of 1920 samples
+    // completes pages 5 and 6 and is numbered by 6, begun in tick 3 at
+    // 120 ms; tick 4 of 480 completes page 1, begun in tick 2 at 20 ms,
+    // which at the sample rate would be 2 samples in.
+    #[test]
+    fn a_tick_completes_the_unit_of_its_newest_grain_or_page() {
+        let tick_rate = |block: u64| Rate::new(48000, block as i64).unwrap();
+        let held = |tick: u64, block: u64| Held {
+            tick,
+            times: mfdk_rt::schedule::Times {
+                start: Harness.time_of(tick_rate(block), tick),
+                end: 0,
+                due: 0,
+                earliest: 0,
+                bound: 0,
+                withhold: 0,
+            },
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+        };
+        let of = |grain: bool, block: u64, tick: u64| {
+            let splice = Splice::new(0, tick_rate(block), block, !grain);
+            unit(grain, &splice, block, &held(tick, block), &Harness)
+        };
+        assert_eq!(of(true, 1920, 7), Some(Unit::at(7, 280 * MS)));
+        assert_eq!(of(false, 1920, 3), Some(Unit::at(6, 120 * MS)));
+        assert_eq!(of(false, 480, 4), Some(Unit::at(1, 20 * MS)));
+        assert_eq!(of(false, 480, 1), None);
+    }
+
     // One output that withholds withholds the tick; it commits once every
     // output commits.
     #[test]
@@ -806,6 +914,7 @@ mod tests {
             answers,
             asked: Some(4),
             late: late.clone(),
+            clock: Arc::new(ClockSteps::new(0)),
         };
         let held = |tick| Held {
             tick,
