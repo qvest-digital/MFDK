@@ -7,13 +7,17 @@
 mod process;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mfdk_replica::entry::{Body, Entry};
+use mfdk_replica::net::{self, Endpoint, Network};
 
 use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::Commands;
+use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::{Error, NodeId, Raft, TypeConfig, config};
 use openraft::error::{InstallSnapshotError, RPCError, RaftError};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -23,7 +27,7 @@ use openraft::raft::{
 };
 use openraft::storage::RaftStateMachine;
 use openraft::{BasicNode, CommittedLeaderId, LogId, ServerState, SnapshotMeta};
-use process::{Restarting, Set, refused};
+use process::{Restarting, Set, lines, refused, wait};
 use tokio::io::AsyncWriteExt;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mfdk-example-count");
@@ -90,6 +94,119 @@ fn a_joiner_on_a_command_digest_it_lacks_is_refused() {
         &set.engines[1].run(),
         "set_offset under a digest this build lacks",
     );
+}
+
+// A running joiner takes its log from whoever leads it: here a peer in
+// slot 0's place, over the set's TLS, whose commands are another
+// booking's, under another config hash. Its log purged, the peer can hand
+// the joiner only a snapshot, which the joiner's store refuses on receipt
+// before writing any of it, so the joiner exits 78.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_running_joiner_sent_a_snapshot_of_another_config_exits_78() {
+    let other = Commands::new(BTreeMap::new(), [9; 32]);
+    refused_on_receipt("sent-snapshot", other, None);
+}
+
+// The same peer, its state one that takes any bytes, hands the running
+// joiner an entry that does not decode; the joiner's state refuses it on
+// receipt and the store stops the log, so the joiner exits 78.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_running_joiner_sent_an_entry_it_cannot_read_exits_78() {
+    refused_on_receipt("sent-entry", Raw::default(), Some(b"short".to_vec()));
+}
+
+/// Starts slot 1 of a set named `name` and leads it as slot 0 on `state`:
+/// with its log purged through a snapshot, or else writing `entry`. Slot 1
+/// exits 78 through its stopped log.
+fn refused_on_receipt<S: State + Send + Sync + 'static>(
+    name: &str,
+    state: S,
+    entry: Option<Vec<u8>>,
+) {
+    let set = Set::new(name, 3, false);
+    let mut joiner = set.engines[1]
+        .command()
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = lines(&mut joiner);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let purge = entry.is_none();
+    let leader = runtime.block_on(lead_in_slot_0(&set, state, purge));
+    if let Some(entry) = entry {
+        runtime.block_on(leader.client_write(entry)).unwrap();
+    }
+    assert_eq!(wait(&mut joiner, Duration::from_secs(60)), Some(78));
+    // The joiner exited, so its stderr is at its end.
+    let said: Vec<String> = said.iter().collect();
+    let line = "mfdk: exit 78: the log stopped on a refused write, exit 78";
+    assert!(said.iter().any(|l| l == line), "{said:#?}");
+    runtime.block_on(leader.shutdown()).unwrap();
+}
+
+/// Leads a set of its own as slot 0 on `state`, its log purged through
+/// a snapshot if `purge`, and adds slot 1 to it.
+async fn lead_in_slot_0<S: State + Send + Sync + 'static>(
+    set: &Set,
+    state: S,
+    purge: bool,
+) -> Raft {
+    let file = |n: &str| set.dir.join(n).display().to_string();
+    // ring builds with a C compiler alone, as the engines use it.
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let tls = net::tls(
+        provider,
+        &file("cert.pem"),
+        &file("key.pem"),
+        &file("ca.pem"),
+    );
+    let (acceptor, connector) = tls.unwrap();
+    let (id, log, _) = &set.voters[0];
+    let hello = Hello {
+        node: *id,
+        wire: WIRE,
+        digests: vec![],
+    };
+    let (endpoint, _refusals) = Endpoint::new(hello, false);
+    let store = Store::open(&set.dir.join("peer"), store_bound(1 << 20)).unwrap();
+    let sm = StateMachine::new(store.clone(), state).unwrap();
+    let network = Network::new(connector, endpoint.clone());
+    let raft = Raft::new(*id, config().into(), network, store, sm)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind(log).await.unwrap();
+    tokio::spawn(net::serve(listener, acceptor, raft.clone(), endpoint));
+    raft.initialize(BTreeSet::from([*id])).await.unwrap();
+    let ten = || Some(Duration::from_secs(10));
+    raft.wait(ten())
+        .state(ServerState::Leader, "leads")
+        .await
+        .unwrap();
+    if purge {
+        // The leader's first entry, applied, is what the snapshot holds.
+        raft.wait(ten())
+            .applied_index_at_least(Some(1), "applied")
+            .await
+            .unwrap();
+        let applied = raft.metrics().borrow().last_applied.unwrap();
+        raft.trigger().snapshot().await.unwrap();
+        raft.wait(ten()).snapshot(applied, "built").await.unwrap();
+        raft.trigger().purge_log(applied.index).await.unwrap();
+        raft.wait(ten())
+            .purged(Some(applied), "purged")
+            .await
+            .unwrap();
+    }
+    let (joiner, joiner_log, _) = &set.voters[1];
+    let node = BasicNode::new(joiner_log);
+    raft.add_learner(*joiner, node, false).await.unwrap();
+    raft
 }
 
 /// Any state at all: what a store of slot 1 holds, written as given.
