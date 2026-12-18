@@ -531,7 +531,9 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
-    let lead_min = COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
+    // c times 100 like TIMING, so a naming is known committed before its
+    // apply deadline also when a runner stalls the leader.
+    let lead_min = 100 * COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
         // Ends the leader threads also when a check fails, so the scope
