@@ -33,6 +33,7 @@ use mfdk_rt::lane::{
     Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report, Reports, Stop,
 };
 use mfdk_rt::params::{Change, Feeder, Slot, feed};
+use mfdk_rt::replay::History;
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::setup;
 use mfdk_rt::{donor, handoff, hard, opener, pull};
@@ -1057,6 +1058,125 @@ fn an_opened_input_reads_its_history_without_faults() {
     });
     assert!(read > 0, "no tick read the input's history");
     assert!(faults < read, "{faults} faults over {read} grains read");
+}
+
+// A class-3 replay reads the inputs' history through readers of its own
+// libmxl instance, beside the lane's, and writes its outputs into
+// scratch: nothing it computes reaches an output flow.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replay_reads_the_history_and_writes_no_flow() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "replay");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let own = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let def = video(INPUT.into(), 640, 360);
+    let mut w = upstream.grain_writer(&def).unwrap();
+    for i in first..first + 4 {
+        let mut g = w.open(i).unwrap();
+        g.payload().fill(i as u8);
+        g.commit().unwrap();
+    }
+    let (mut lane, _reports, _end) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input(Fill::None)],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    lane.open_inputs(&domain);
+    let mut replay = lane.replay();
+    let mut history = replay.history(&own);
+    let tick = first + 2;
+    history.read(0, tick..tick + 1).unwrap();
+    let committed = domain.flow_def(INPUT).unwrap();
+    assert_eq!(history.digest(0), Some(digest(&committed)));
+    let (ins, outs) = history.views();
+    assert!(matches!(ins.grain("in"), Read::Ready(b) if b[0] == tick as u8));
+    outs.grain("out").fill(0xab);
+    let out = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
+        .unwrap();
+    assert!(out.grain(tick).is_err(), "the replay wrote the output flow");
+    // An index past the head fails, and the input reads missing, as on the
+    // tick thread.
+    assert!(history.read(0, first + 9..first + 10).is_err());
+    assert!(matches!(history.views().0.grain("in"), Read::Missing));
+}
+
+// A replay's history holds an index as long as the shortest of its input
+// rings, each at the rate its input reads at, less the read window the
+// caller gives that input: here a video ring of grains against an audio
+// ring of samples, which hold different spans. With no inputs nothing
+// bounds it.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_replay_reaches_back_as_far_as_its_shortest_input_ring() {
+    const MIC: &str = "5c3e2a1b-7d4f-4e6a-9b8c-0d1e2f3a4b5c";
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "reach");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let own = Domain::open(&libmxl, &dir.0).unwrap();
+    let probe = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let hz = Rate::new(48000, 1).unwrap();
+    let _video = upstream.grain_writer(&video(INPUT.into(), 64, 4)).unwrap();
+    let _audio = upstream
+        .sample_writer(&FlowDef {
+            id: MIC.into(),
+            ..audio_flow(hz)
+        })
+        .unwrap();
+    let mic = InputSpec {
+        name: "mic".into(),
+        flow: MIC.into(),
+        ..audio_input()
+    };
+    let (lane, _reports, _end) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input(Fill::None), mic],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    let depth = |id: &str, format, rate| {
+        let reader = probe.reader(id, format, rate).unwrap();
+        reader.depth().unwrap()
+    };
+    let grains = depth(INPUT, Format::Video, rate()) * 20 * MS;
+    let samples = depth(MIC, Format::Audio, hz) * 1_000_000_000 / 48000;
+    assert_ne!(grains, samples, "the rings hold the same span");
+    let mut replay = lane.replay();
+    let mut history = replay.history(&own);
+    assert_eq!(history.reach(|_| 0), grains.min(samples));
+    let window = |spec: &InputSpec| if spec.name == "mic" { 3 * MS } else { 5 * MS };
+    assert_eq!(
+        history.reach(window),
+        (grains - 5 * MS).min(samples - 3 * MS)
+    );
+    let schedule = self::schedule(math);
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let (bare, _reports, _end) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], vec![], None).unwrap();
+    assert_eq!(bare.replay().history(&own).reach(|_| 0), u64::MAX);
 }
 
 // Every tick is computed in order and commits by its bound. A tick whose
