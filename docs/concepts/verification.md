@@ -71,8 +71,8 @@ leaves E; it is cleared once back within g of the median.
 ## Unit hashes
 
 The merge switches members at a grain or a page, so each replica hashes
-that unit with XXH3-64 and reports it with a digest of the entries it
-applied.
+that unit with XXH3-64 and reports it with its entry fingerprint, a
+digest of the entries it applied.
 
 | essence | hashed per unit |
 |---|---|
@@ -86,10 +86,46 @@ index, so a tick longer than a page that completes two reports two
 units. A peer's hash of a unit counts once the peer committed the tick
 that completes it, the tick that holds the unit's last sample.
 
+A replica's verifier thread hashes what it committed, off RT, read back
+from its own member flows (`mfdk-runtime`'s `verifier`):
+
+```text
+lane --committed tick--> supervisor --tick--> verifier
+verifier --reads its member flows--> verify::{video, audio, data}
+         --UnitRecord--> Contact::record_unit --> reports to peers
+```
+
+A grain is hashed once its tick is committed; one written INVALID does
+not read and records nothing. An audio page is hashed once the tick
+that holds its last sample is committed, and only when every tick that
+holds one of its samples was: a withheld tick wrote zeros. A unit is
+read again after it is hashed, and the hash is dropped when the read
+fails: the writer reopened the grain slot, or reached the samples a
+ring on, while it was hashed. The header fields hashed are the grain's
+index and length, and the instance seed is the first eight bytes of the
+booking's config hash, alike on every replica of the set. The runtime
+applies no log entry to a tick's params, so each record's entry
+fingerprint is 0. `verify: full` on a video output hashes every grain
+whole.
+
+An L2 output is not hashed: its replicas compute alike, not bit for
+bit, so it records no unit and no verdict judges it. Once the lane
+finds another writer of an output's member flow, no more units of that
+output are recorded. A member flow that does not read back is logged
+and not hashed, and the process runs on. The output then records no
+unit on this replica, so while the replica has not withdrawn the
+leader gives no unit verdict on that output for the whole set, and no
+hash of that output resumes the replica. The supervisor queues
+committed ticks for the verifier, at most the ticks of as many units as
+a report carries, and never waits on it. It counts each tick it could
+not queue and logs the count at most once a second, `<n>` the ticks
+since the line before:
+`mfdk: <n> committed ticks not hashed: the verifier fell behind`.
+
 ### Verdicts
 
 The leader judges a unit once every engine that has not withdrawn
-reported it. Among the replicas whose entry digest equals the
+reported it. Among the replicas whose entry fingerprint equals the
 baseline's, a strict majority hash wins and the others are named in a
 `UnitVerdict`; without one, as always with two engines, the baseline's
 hash wins and the disagreement is alarmed, logged as
@@ -104,7 +140,23 @@ after its last withheld tick ended, it compares its hash of that unit
 with those of the peers that committed the tick. Equal to every one on a
 whole unit, it commits the tick and resumes from the next unit's
 boundary; different from one, it diverges. A sampled video hash never
-decides.
+decides. The verifier hashes a unit only after its tick is committed,
+so the replica keeps the unit with the peers it saw committing the
+tick, and compares it each time it records a hash or folds a report,
+against the records of those peers and of any seen committing it
+since, until it decides. A peer's status of the tick may have left its
+reports by then. A unit the replica recorded sampled is dropped. A
+withdrawn replica commits a tick only through on evidence, which is
+what it then hashes.
+
+A replica in shadow withholds every tick, and its withheld ticks are
+not hashed, so no hash of its own resumes it: it leaves shadow only
+when the leader names it first.
+
+Each time the supervisor looks at the lane, every 10 ms, it logs
+`mfdk: withdrawn` or `mfdk: resumed` when the replica withdrew or
+resumed since its last look; a withdrawal and a resume between two
+looks log nothing.
 
 ## Timing
 

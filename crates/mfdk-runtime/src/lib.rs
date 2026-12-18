@@ -31,10 +31,12 @@ pub mod catch;
 pub mod exit;
 pub mod replica;
 pub mod start;
+pub mod verifier;
 
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 use std::{env, fs, mem, ptr, thread};
 
@@ -46,9 +48,10 @@ use mfdk_describe::tick::{Entry, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
-use mfdk_replica::baseline::Splice;
+use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
+use mfdk_replica::report::UNITS;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
@@ -66,6 +69,7 @@ use serde_json::Value;
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
 use crate::start::Booked;
+use crate::verifier::{Hashed, Verifier};
 
 /// The argument that prints the descriptor and exits.
 pub const DESCRIBE: &str = "--mfdk-describe";
@@ -267,6 +271,41 @@ impl Settled {
             )),
             _ => None,
         }
+    }
+}
+
+/// The committed ticks the supervisor could not hand the verifier.
+#[derive(Default)]
+struct Unhashed {
+    /// The ticks not queued since the last line.
+    count: u64,
+    /// When the last line was due.
+    told: Option<Instant>,
+}
+
+impl Unhashed {
+    /// Queues committed tick `tick` for the verifier without blocking,
+    /// and counts it when the queue is full.
+    fn queue(&mut self, committed: &SyncSender<u64>, tick: u64) {
+        if let Err(TrySendError::Full(_)) = committed.try_send(tick) {
+            self.count += 1;
+        }
+    }
+
+    /// The line due on stderr at `now`, at most one a second, with the
+    /// ticks not queued since the last.
+    fn line(&mut self, now: Instant) -> Option<String> {
+        let quiet = self
+            .told
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
+        if self.count == 0 || quiet {
+            return None;
+        }
+        self.told = Some(now);
+        let n = mem::take(&mut self.count);
+        Some(format!(
+            "{n} committed ticks not hashed: the verifier fell behind"
+        ))
     }
 }
 
@@ -708,6 +747,19 @@ where
     }
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
+    // What the verifier reads back of each member flow, the lane's order.
+    let verified: Vec<verifier::Output> = outputs
+        .iter()
+        .zip(&booking.outputs)
+        .map(|(o, b)| verifier::Output {
+            flow: o.def.id.clone(),
+            hashed: Hashed::of(&o.def.essence, &component["outputs"][b.entry]),
+            foreign: AtomicBool::new(false),
+        })
+        .collect();
+    let seed = booking.replica.as_ref().map_or(0, |r| {
+        u64::from_le_bytes(r.config_hash[..8].try_into().expect("eight bytes"))
+    });
     let discrete: Vec<bool> = outputs
         .iter()
         .map(|o| !matches!(o.def.essence, Essence::Audio { .. }))
@@ -777,6 +829,33 @@ where
                 return e;
             }
         }
+        // The verifier hashes each unit the lane committed, read back
+        // from the member flows, for the contact core's reports. The
+        // hand-off holds the ticks of as many units as a report carries,
+        // an audio page spanning PAGE / block ticks; a tick committed while
+        // it is full is not hashed, and counted.
+        let span = if continuous { PAGE.div_ceil(block) } else { 1 };
+        let (committed, ticks) = std::sync::mpsc::sync_channel(UNITS * span as usize);
+        let committed = replica.as_ref().map(|_| committed);
+        if let Some((r, _)) = &replica {
+            let (stop, domain, verified) = (&stop, &domain, &verified);
+            let spawned = control.spawn(s, "verifier", move || {
+                let opened = Verifier::open(domain, verified, math, (rate, block), seed);
+                let (mut verifier, absent) = opened;
+                for (flow, absent) in absent {
+                    let why = not_opened(&absent);
+                    eprintln!("mfdk: member flow {flow} does not read back, not hashed: {why}");
+                }
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(tick) = ticks.recv_timeout(POLL) {
+                        verifier.committed(tick, |u| r.exchange.with(|c, _| c.record_unit(u)));
+                    }
+                }
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
             let (stop, splices) = (&stop, &splices);
@@ -830,6 +909,8 @@ where
         // When the lane was asked to stop, and how long its thread and the
         // release of its writers may take from then.
         let mut term: Option<(Instant, Duration)> = None;
+        let mut was_withdrawn = false;
+        let mut unhashed = Unhashed::default();
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
         let mut draining: Option<(Drain, Instant)> = None;
@@ -890,6 +971,20 @@ where
             // counts.
             let now = math.now();
             while let Some(report) = reports.pop() {
+                if let (
+                    Some(c),
+                    Report::Tick {
+                        tick,
+                        fate: Fate::Committed,
+                        ..
+                    },
+                ) = (&committed, report)
+                {
+                    unhashed.queue(c, tick);
+                }
+                if let Report::Foreign { output, .. } = report {
+                    verified[output].foreign.store(true, Ordering::Release);
+                }
                 if let Report::Margin { input, margin } = report {
                     // The lane raised it, past no overflow.
                     let _ = schedule.raise_margin(margin);
@@ -903,6 +998,9 @@ where
                     eprintln!("mfdk: {line}");
                 }
             }
+            if let Some(line) = unhashed.line(Instant::now()) {
+                eprintln!("mfdk: {line}");
+            }
             if let Some(n) = late.as_ref().map(|l| l.load(Ordering::Relaxed))
                 && n > told_late
             {
@@ -914,6 +1012,13 @@ where
             while let Some((input, absent)) = reports.refused() {
                 let name = &booking.inputs[input].name;
                 eprintln!("mfdk: input {name}: {}", not_opened(&absent));
+            }
+            if let Some((r, _)) = &replica {
+                let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
+                if withdrawn != was_withdrawn {
+                    eprintln!("mfdk: {}", if withdrawn { "withdrawn" } else { "resumed" });
+                    was_withdrawn = withdrawn;
+                }
             }
             report_ready(!unready && threads.fifo() && ready(&schedule, settled.newest, now));
         }
@@ -931,9 +1036,9 @@ where
     Ok(ended)
 }
 
-/// A replica's control threads, the fence's decider and the leader, each
-/// running until the stop. Dropped, it joins them, so the scope raises no
-/// panic of theirs again and the process keeps its exit code.
+/// A replica's control threads, each running until the stop. Dropped, it
+/// joins them, so the scope raises no panic of theirs again and the
+/// process keeps its exit code.
 struct Control<'s>(Vec<(&'static str, thread::ScopedJoinHandle<'s, ()>)>);
 
 impl<'s> Control<'s> {
@@ -1285,6 +1390,37 @@ mod tests {
             cap: 30_000_000,
         };
         assert_eq!(lead_min(&t), 25_000_000);
+    }
+
+    // The supervisor never waits on the verifier: a committed tick that
+    // finds the queue full is dropped and counted, and the count is
+    // logged at most once a second, so an overloaded verifier cannot
+    // flood stderr every 10 ms loop.
+    #[test]
+    fn a_tick_the_verifier_has_no_room_for_is_counted_and_told_once_a_second() {
+        let (committed, ticks) = std::sync::mpsc::sync_channel(2);
+        let mut unhashed = Unhashed::default();
+        for tick in 0..5 {
+            unhashed.queue(&committed, tick);
+        }
+        assert_eq!(ticks.try_iter().collect::<Vec<_>>(), [0, 1]);
+        let at = Instant::now();
+        let line = |n: u64| {
+            Some(format!(
+                "{n} committed ticks not hashed: the verifier fell behind"
+            ))
+        };
+        assert_eq!(unhashed.line(at), line(3));
+        for tick in 5..8 {
+            unhashed.queue(&committed, tick);
+        }
+        assert_eq!(ticks.try_iter().collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(unhashed.line(at + Duration::from_millis(990)), None);
+        unhashed.queue(&committed, 8);
+        unhashed.queue(&committed, 9);
+        unhashed.queue(&committed, 10);
+        assert_eq!(unhashed.line(at + Duration::from_secs(1)), line(2));
+        assert_eq!(unhashed.line(at + Duration::from_secs(3)), None);
     }
 
     // A tick counts once every output wrote it: a failed write leaves the

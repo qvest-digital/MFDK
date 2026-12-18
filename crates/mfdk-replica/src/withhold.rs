@@ -234,8 +234,9 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     };
     contact.set_status(t, kind, digest, c.rank, silence, until);
     // In shadow every tick is withheld; a matching unit resumes the voter
-    // all the same, and it commits from the next tick. A unit no peer that
-    // committed it has reported yet is compared again as reports arrive.
+    // all the same, and it commits from the next tick. A unit this voter
+    // has not recorded yet, or no peer that committed it has reported, is
+    // compared again as records and reports arrive.
     if shadow || decision != Decision::Withheld {
         match unit {
             Some((_, Resume::Resume)) => contact.resume(),

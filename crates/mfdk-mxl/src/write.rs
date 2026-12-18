@@ -9,6 +9,7 @@
 use mfdk_time::rtsan;
 use std::ops::Range;
 use std::ptr;
+use std::sync::atomic::{Ordering, fence};
 
 use mxl_sys::{
     MXL_GRAIN_FLAG_INVALID, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo,
@@ -134,6 +135,13 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
                 .libmxl
                 .mxlFlowWriterOpenGrain(self.raw, index, &mut info, &mut payload)
         })?;
+        // libmxl stored the slot's new index, and the head at the last
+        // commit, with plain stores. The fence orders them before the
+        // payload writes, so a reader that finds a byte of this grain and
+        // then fences with Acquire reads the new index: the verifier's
+        // read again after its hash finds a reused slot on arm64 as on
+        // amd64.
+        fence(Ordering::Release);
         info.grainSize = self.size;
         if self.data {
             // SAFETY: libmxl returned the payload of one of the flow's
@@ -349,6 +357,12 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
                 .libmxl
                 .mxlFlowWriterOpenSamples(self.raw, range.end, count, &mut slices)
         })?;
+        // libmxl stored the head at the last commit with a plain store.
+        // The fence orders it before the payload writes, so a reader that
+        // finds a byte of these samples and then fences with Acquire reads
+        // that head or a later one: the verifier's read again after its
+        // hash finds samples reached a ring on, on arm64 as on amd64.
+        fence(Ordering::Release);
         Ok(Samples {
             writer: self,
             end: range.end,
