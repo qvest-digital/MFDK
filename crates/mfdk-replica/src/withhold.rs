@@ -1257,6 +1257,7 @@ mod tests {
             requested: When::Immediate,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
             received: Receipt { replica: 1, tai: 0 },
         };
         let stamp = Stamp {

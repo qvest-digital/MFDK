@@ -7,16 +7,26 @@
 //! clock or an apply deadline.
 //!
 //! ```text
-//! committed entry -> raise P and E -> retire dedup records and the
-//!                    pending commands E passed -> per command:
+//! committed entry -> raise P and E -> release the locks P passed ->
+//!                    retire dedup records and the pending commands E
+//!                    passed -> per command:
+//!     a cancel?        key seen -> duplicate; its target pending and
+//!                      applying after it -> removed, else too_late
 //!     digest enabled?  no -> internal error (the receiving replica checked)
 //!     key seen?        same payload -> duplicate, other payload -> refused
+//!     a lock on a key it sets, and no preempt? yes -> locked
 //!     pending set full?                 yes -> refused
-//!     admitted, pending until E passes its apply point
+//!     admitted, pending until E passes its apply point; scheduled and
+//!     declared `lock: scheduled`, it locks its keys
 //! ```
 //!
+//! A lock names its command's apply point A and releases in log order at
+//! the first entry whose stamping floor P passes A: every command
+//! admitted from then on applies after it. A decision that restamps the
+//! command moves its lock, and one that voids it, or a cancel, clears it.
+//!
 //! The caps bound the MFDK's part of the state, encoded with keys: 384
-//! KiB of dedup records and 256 KiB of pending commands. A replica's
+//! KiB of dedup records and 256 KiB of pending commands with their locks. A replica's
 //! timeline also holds the commands E passed until its own engine takes
 //! them out. While the engine lags E by at most one lead, those are at
 //! most one more pending set, since every command admitted since then
@@ -31,7 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Error;
-use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope, size};
+use crate::decide::covers;
+use crate::entry::{Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, When, size};
 use crate::timeline::Slot;
 
 /// How long, in stamping-floor time, a dedup record is kept.
@@ -42,8 +53,8 @@ pub const RETENTION: u64 = 15 * 60 * 1_000_000_000;
 pub const KEY_BYTES: u64 = 384 << 10;
 
 /// The most bytes the pending commands, admitted and not yet passed by
-/// E, add to the state: each envelope with its slot in the timeline, and
-/// its slot and size here.
+/// E, add to the state: each envelope with its slot in the timeline, its
+/// slot, id and size here, and its lock.
 pub const PENDING_BYTES: u64 = 256 << 10;
 
 /// How much younger than [`RETENTION`] a keyed command's receipt must be
@@ -72,8 +83,14 @@ pub enum Admitted {
     Yes,
     /// A resend of the command recorded as this id, which stands for it.
     Duplicate(CommandId),
-    /// Refused with this code: `idempotency_mismatch` or `schedule_full`.
+    /// Refused with this code: `idempotency_mismatch`, `schedule_full`,
+    /// or for a cancel `too_late`.
     Refused(&'static str),
+    /// Refused `locked`: the command `by`, applying at `at`, locks a key
+    /// it sets.
+    Locked { by: CommandId, at: u64 },
+    /// A cancel that removed the command pending at this slot.
+    Cancels(Slot),
 }
 
 type Key = (String, String, String);
@@ -111,8 +128,13 @@ fn record_size(seq: u64, key: &Key, record: &Record) -> u64 {
 
 /// The bytes a pending command at `slot` adds to the state, with
 /// `timeline`, the bytes of its slot and envelope in the timeline.
-fn pending_size(slot: &Slot, timeline: u64) -> u64 {
-    timeline + size(&(slot, timeline)) as u64
+fn pending_size(slot: &Slot, id: &CommandId, timeline: u64) -> u64 {
+    timeline + size(&(slot, (id, timeline))) as u64
+}
+
+/// The bytes a lock adds to the state.
+fn lock_size(slot: &Slot, lock: &(CommandId, Vec<String>)) -> u64 {
+    size(&(slot, lock)) as u64
 }
 
 /// The admission layer's state. It is part of every snapshot.
@@ -125,10 +147,13 @@ pub struct Admission {
     seq: u64,
     record_bytes: u64,
     enabled: BTreeMap<String, CommandDigest>,
-    /// Each pending command, by slot, with the bytes of its slot and
-    /// envelope in the timeline.
-    pending: BTreeMap<Slot, u64>,
-    /// The bytes the pending commands add to the state.
+    /// Each pending command, by slot, with its id and the bytes of its
+    /// slot and envelope in the timeline.
+    pending: BTreeMap<Slot, (CommandId, u64)>,
+    /// The locks held, by the slot of the command that holds each, with
+    /// its id and the keys it locks.
+    locks: BTreeMap<Slot, (CommandId, Vec<String>)>,
+    /// The bytes the pending commands and the locks add to the state.
     pending_bytes: u64,
 }
 
@@ -158,30 +183,79 @@ impl Admission {
         self.pending.keys()
     }
 
+    /// The pending command `id`, at its slot.
+    pub fn pending_slot(&self, id: CommandId) -> Option<Slot> {
+        self.pending
+            .iter()
+            .find(|(_, (i, _))| *i == id)
+            .map(|(s, _)| *s)
+    }
+
+    /// The lock that refuses a command setting `keys`, if one does: the
+    /// command holding it, and its slot.
+    pub fn locked(&self, keys: &[String]) -> Option<(CommandId, Slot)> {
+        self.locks
+            .iter()
+            .find(|(_, (_, held))| {
+                held.iter()
+                    .any(|h| keys.iter().any(|k| covers(h, k) || covers(k, h)))
+            })
+            .map(|(slot, (id, _))| (*id, *slot))
+    }
+
+    /// Whether the command at `slot` holds a lock.
+    pub fn holds_lock(&self, slot: &Slot) -> bool {
+        self.locks.contains_key(slot)
+    }
+
     /// Whether `envelope` at `slot` fits the pending set once an entry
     /// carrying E `e` releases the commands E passes; one that does not
     /// is refused `schedule_full`. The leader asks with the E of the
     /// entry it is building, so a full set drains as E advances.
     pub fn has_room(&self, e: u64, slot: &Slot, envelope: &Envelope) -> bool {
+        self.has_room_for(e, slot, envelope, 0)
+    }
+
+    /// As [`Admission::has_room`], with `lock` more bytes for the lock the
+    /// command takes.
+    fn has_room_for(&self, e: u64, slot: &Slot, envelope: &Envelope, lock: u64) -> bool {
         let passed: u64 = self
             .pending
             .range(..(e, 0, 0))
-            .map(|(at, timeline)| pending_size(at, *timeline))
+            .map(|(at, (id, timeline))| pending_size(at, id, *timeline))
             .sum();
-        let added = pending_size(slot, size(&(slot, envelope)) as u64);
-        self.pending_bytes - passed + added <= PENDING_BYTES
+        let added = pending_size(slot, &envelope.id, size(&(slot, envelope)) as u64);
+        self.pending_bytes - passed + added + lock <= PENDING_BYTES
+    }
+
+    /// Drops the pending command at `slot` and its lock.
+    fn drop_pending(&mut self, slot: &Slot) -> Option<(CommandId, u64)> {
+        if let Some(lock) = self.locks.remove(slot) {
+            self.pending_bytes -= lock_size(slot, &lock);
+        }
+        let (id, timeline) = self.pending.remove(slot)?;
+        self.pending_bytes -= pending_size(slot, &id, timeline);
+        Some((id, timeline))
     }
 
     /// A decision moved the pending command at `from` to `to`, or voided
     /// it.
     pub(crate) fn decided(&mut self, from: &Slot, to: Option<Slot>) {
-        let Some(timeline) = self.pending.remove(from) else {
+        let lock = self.locks.remove(from);
+        if let Some(lock) = &lock {
+            self.pending_bytes -= lock_size(from, lock);
+        }
+        let Some((id, timeline)) = self.pending.remove(from) else {
             return;
         };
-        self.pending_bytes -= pending_size(from, timeline);
+        self.pending_bytes -= pending_size(from, &id, timeline);
         if let Some(to) = to {
-            self.pending_bytes += pending_size(&to, timeline);
-            self.pending.insert(to, timeline);
+            self.pending_bytes += pending_size(&to, &id, timeline);
+            self.pending.insert(to, (id, timeline));
+            if let Some(lock) = lock {
+                self.pending_bytes += lock_size(&to, &lock);
+                self.locks.insert(to, lock);
+            }
         }
     }
 
@@ -195,22 +269,27 @@ impl Admission {
     }
 
     /// Admits the entry at log index `index`, committed, and returns what
-    /// became of each of its commands. A command under a digest that is not
-    /// enabled, or an enable that changes an enabled digest, is an internal
-    /// error: the receiving replica and the leader refuse both before they
-    /// reach the log.
+    /// became of each of its commands; `decls` gives the keys and the lock
+    /// of each. A command under a digest that is not enabled, or an enable
+    /// that changes an enabled digest, is an internal error: the receiving
+    /// replica and the leader refuse both before they reach the log.
     pub fn admit(
         &mut self,
         index: u64,
         entry: &Entry,
+        decls: &Decls,
     ) -> Result<Vec<(CommandId, Admitted)>, Error> {
         self.floor = self.floor.max(entry.floor_ns);
         self.e = self.e.max(entry.e_ns);
+        let held = self.locks.split_off(&(self.floor, 0, 0));
+        for (slot, lock) in std::mem::replace(&mut self.locks, held) {
+            self.pending_bytes -= lock_size(&slot, &lock);
+        }
         self.retire();
         let pending = self.pending.split_off(&(self.e, 0, 0));
         let passed = std::mem::replace(&mut self.pending, pending);
-        for (slot, timeline) in passed {
-            self.pending_bytes -= pending_size(&slot, timeline);
+        for (slot, (id, timeline)) in passed {
+            self.pending_bytes -= pending_size(&slot, &id, timeline);
         }
 
         let commands = match &entry.body {
@@ -233,43 +312,86 @@ impl Admission {
 
         let mut out = Vec::with_capacity(commands.len());
         for (position, (envelope, stamp)) in commands.iter().enumerate() {
+            let slot = (stamp.apply_at, index, position as u32);
+            let seen = self.seen(envelope);
+            if let Some(target) = envelope.cancels() {
+                let outcome = match seen {
+                    Some(seen) => seen,
+                    None => match self.pending_slot(target).filter(|t| *t > slot) {
+                        Some(t) => {
+                            self.drop_pending(&t);
+                            Admitted::Cancels(t)
+                        }
+                        None => Admitted::Refused("too_late"),
+                    },
+                };
+                if matches!(outcome, Admitted::Cancels(_)) {
+                    self.record_key(envelope);
+                }
+                out.push((envelope.id, outcome));
+                continue;
+            }
             if !self.is_enabled(&envelope.name, &envelope.digest) {
                 return Err(Error::Admission(format!(
                     "{} reached the log under a digest that is not enabled",
                     envelope.name
                 )));
             }
-            let key = envelope
-                .idem
-                .as_ref()
-                .map(|i| ((i.iss.clone(), i.sub.clone(), i.key.clone()), i.payload));
-            if let Some((key, payload)) = &key
-                && let Some((_, r)) = self.dedup.keys.get(key).map(|s| &self.dedup.records[s])
-            {
-                let seen = if r.payload == *payload {
-                    Admitted::Duplicate(r.id)
-                } else {
-                    Admitted::Refused("idempotency_mismatch")
-                };
+            if let Some(seen) = seen {
                 out.push((envelope.id, seen));
                 continue;
             }
-            let slot = (stamp.apply_at, index, position as u32);
+            let decl = decls.get(&envelope.name);
+            let keys = decl.map_or(&[][..], |d| &d.keys[..]);
+            if !envelope.preempt
+                && let Some((by, at)) = self.locked(keys)
+            {
+                out.push((envelope.id, Admitted::Locked { by, at: at.0 }));
+                continue;
+            }
+            // Scheduled, it locks until P passes its apply point.
+            let lock = (decl.is_some_and(|d| d.lock)
+                && matches!(envelope.requested, When::Absolute(_))
+                && stamp.apply_at >= self.floor)
+                .then(|| (envelope.id, keys.to_vec()));
             if stamp.apply_at >= self.e {
-                if !self.has_room(self.e, &slot, envelope) {
+                let lock_bytes = lock.as_ref().map_or(0, |l| lock_size(&slot, l));
+                if !self.has_room_for(self.e, &slot, envelope, lock_bytes) {
                     out.push((envelope.id, Admitted::Refused("schedule_full")));
                     continue;
                 }
                 let timeline = size(&(slot, envelope)) as u64;
-                self.pending.insert(slot, timeline);
-                self.pending_bytes += pending_size(&slot, timeline);
+                self.pending.insert(slot, (envelope.id, timeline));
+                self.pending_bytes += pending_size(&slot, &envelope.id, timeline);
+                if let Some(lock) = lock {
+                    self.pending_bytes += lock_bytes;
+                    self.locks.insert(slot, lock);
+                }
             }
-            if let Some((key, payload)) = key {
-                self.record(key, envelope.id, payload);
-            }
+            self.record_key(envelope);
             out.push((envelope.id, Admitted::Yes));
         }
         Ok(out)
+    }
+
+    /// What a resend under a key already recorded gets: the record it
+    /// stands for, or a refusal for another payload.
+    fn seen(&self, envelope: &Envelope) -> Option<Admitted> {
+        let i = envelope.idem.as_ref()?;
+        let key = (i.iss.clone(), i.sub.clone(), i.key.clone());
+        let (_, r) = &self.dedup.records[self.dedup.keys.get(&key)?];
+        Some(if r.payload == i.payload {
+            Admitted::Duplicate(r.id)
+        } else {
+            Admitted::Refused("idempotency_mismatch")
+        })
+    }
+
+    fn record_key(&mut self, envelope: &Envelope) {
+        if let Some(i) = &envelope.idem {
+            let key = (i.iss.clone(), i.sub.clone(), i.key.clone());
+            self.record(key, envelope.id, i.payload);
+        }
     }
 
     fn record(&mut self, key: Key, id: CommandId, payload: [u8; 32]) {
@@ -322,9 +444,13 @@ pub fn entry_lacking(
 ) -> Option<(String, CommandDigest)> {
     match &entry.body {
         Body::EnableCommands(digests) => lacking(digests.iter().map(|(n, d)| (n, d)), known),
-        Body::Commands(commands) => {
-            lacking(commands.iter().map(|(e, _)| (&e.name, &e.digest)), known)
-        }
+        Body::Commands(commands) => lacking(
+            commands
+                .iter()
+                .filter(|(e, _)| e.name != CANCEL)
+                .map(|(e, _)| (&e.name, &e.digest)),
+            known,
+        ),
         _ => None,
     }
 }
@@ -362,6 +488,7 @@ pub fn to_enable<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const NONE: Decls = Decls::new();
     use crate::entry::{Envelope, Idem, Late, Principal, Receipt, Stamp, When};
 
     const S: u64 = 1_000_000_000;
@@ -382,6 +509,7 @@ mod tests {
             requested: When::Immediate,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
             received: Receipt { replica: 1, tai: 0 },
         }
     }
@@ -418,7 +546,7 @@ mod tests {
             floor_ns: 0,
             body: Body::EnableCommands(vec![("cut".into(), [1; 32])]),
         };
-        a.admit(1, &enable).unwrap();
+        a.admit(1, &enable, &NONE).unwrap();
         a
     }
 
@@ -427,17 +555,17 @@ mod tests {
         let mut a = enabled();
         let first = commands(10 * S, vec![(envelope(1, Some("k"), 7), 11 * S)]);
         assert_eq!(
-            a.admit(2, &first).unwrap(),
+            a.admit(2, &first, &NONE).unwrap(),
             [(CommandId([1; 16]), Admitted::Yes)]
         );
         let resend = commands(12 * S, vec![(envelope(2, Some("k"), 7), 13 * S)]);
         assert_eq!(
-            a.admit(3, &resend).unwrap(),
+            a.admit(3, &resend, &NONE).unwrap(),
             [(CommandId([2; 16]), Admitted::Duplicate(CommandId([1; 16])))]
         );
         let other = commands(12 * S, vec![(envelope(3, Some("k"), 8), 13 * S)]);
         assert_eq!(
-            a.admit(4, &other).unwrap(),
+            a.admit(4, &other, &NONE).unwrap(),
             [(
                 CommandId([3; 16]),
                 Admitted::Refused("idempotency_mismatch")
@@ -445,7 +573,7 @@ mod tests {
         );
         // Without a key nothing is deduplicated.
         let unkeyed = commands(12 * S, vec![(envelope(4, None, 7), 13 * S)]);
-        assert_eq!(a.admit(5, &unkeyed).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.admit(5, &unkeyed, &NONE).unwrap()[0].1, Admitted::Yes);
     }
 
     // Retention counts in stamping-floor time, not in apply points: an
@@ -454,18 +582,22 @@ mod tests {
     #[test]
     fn retention_counts_in_the_stamping_floor_not_in_apply_points() {
         let mut a = enabled();
-        a.admit(2, &commands(S, vec![(envelope(1, Some("k"), 7), 2 * S)]))
-            .unwrap();
+        a.admit(
+            2,
+            &commands(S, vec![(envelope(1, Some("k"), 7), 2 * S)]),
+            &NONE,
+        )
+        .unwrap();
         let far = commands(2 * S, vec![(envelope(2, None, 0), 2 * S + 2 * RETENTION)]);
-        a.admit(3, &far).unwrap();
+        a.admit(3, &far, &NONE).unwrap();
         let resend = commands(3 * S, vec![(envelope(3, Some("k"), 7), 4 * S)]);
         assert!(matches!(
-            a.admit(4, &resend).unwrap()[0].1,
+            a.admit(4, &resend, &NONE).unwrap()[0].1,
             Admitted::Duplicate(_)
         ));
         let later = S + RETENTION + 1;
         let again = commands(later, vec![(envelope(4, Some("k"), 7), later + S)]);
-        assert_eq!(a.admit(5, &again).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.admit(5, &again, &NONE).unwrap()[0].1, Admitted::Yes);
     }
 
     // An immediate command stamped at the floor is pending as much as one
@@ -477,7 +609,7 @@ mod tests {
         let ahead: Vec<_> = (0..4096)
             .map(|i| (envelope(1, None, 0), 100 * S + i))
             .collect();
-        let outcomes = a.admit(2, &commands(S, ahead)).unwrap();
+        let outcomes = a.admit(2, &commands(S, ahead), &NONE).unwrap();
         let admitted = outcomes.iter().filter(|(_, o)| *o == Admitted::Yes).count();
         assert!(admitted < 4096);
         // Each probe is larger than any pending command.
@@ -489,14 +621,14 @@ mod tests {
         let one_more = commands(S, vec![(probe(2), 50 * S), (probe(3), S)]);
         let full = Admitted::Refused("schedule_full");
         assert_eq!(
-            a.admit(3, &one_more).unwrap(),
+            a.admit(3, &one_more, &NONE).unwrap(),
             [(CommandId([2; 16]), full), (CommandId([3; 16]), full)]
         );
         // The floor passing them frees nothing; E passing some of them does.
         let floor = stamped(S, 200 * S, vec![(probe(4), 200 * S)]);
-        assert_eq!(a.admit(4, &floor).unwrap()[0].1, full);
+        assert_eq!(a.admit(4, &floor, &NONE).unwrap()[0].1, full);
         let e = stamped(100 * S + 10, 200 * S, vec![(probe(5), 200 * S)]);
-        assert_eq!(a.admit(5, &e).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.admit(5, &e, &NONE).unwrap()[0].1, Admitted::Yes);
         assert_eq!(a.pending().count(), admitted - 10 + 1);
     }
 
@@ -510,11 +642,11 @@ mod tests {
         };
         for i in 0..4 {
             assert_eq!(
-                a.admit(2 + i, &commands(S, vec![big(1)])).unwrap()[0].1,
+                a.admit(2 + i, &commands(S, vec![big(1)]), &NONE).unwrap()[0].1,
                 Admitted::Yes
             );
         }
-        let fifth = a.admit(6, &commands(S, vec![big(2)])).unwrap();
+        let fifth = a.admit(6, &commands(S, vec![big(2)]), &NONE).unwrap();
         assert_eq!(fifth[0].1, Admitted::Refused("schedule_full"));
         let small = envelope(3, None, 0);
         assert!(
@@ -538,7 +670,7 @@ mod tests {
         };
         let floor = 10 * S;
         let burst: Vec<_> = (0..300).map(|i| (sized(1, 1 << 10), floor + i)).collect();
-        let outcomes = a.admit(2, &commands(floor, burst)).unwrap();
+        let outcomes = a.admit(2, &commands(floor, burst), &NONE).unwrap();
         let admitted = outcomes.iter().filter(|(_, o)| *o == Admitted::Yes).count();
         assert!(admitted < 300, "the burst fills the set");
         let next = sized(2, 2 << 10);
@@ -549,7 +681,7 @@ mod tests {
         let e = floor + 10;
         assert!(a.has_room(e, &slot, &next));
         let entry = stamped(e, later - LEAD, vec![(next, later)]);
-        assert_eq!(a.admit(index, &entry).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.admit(index, &entry, &NONE).unwrap()[0].1, Admitted::Yes);
         assert_eq!(a.pending().count(), admitted - 10 + 1);
     }
 
@@ -566,7 +698,7 @@ mod tests {
             let apply_at = 1_000 * S + i * i * 1_000_003;
             let index = 2 + i * 1_000;
             let entry = commands(S + i * S, vec![(e.clone(), apply_at)]);
-            assert_eq!(a.admit(index, &entry).unwrap()[0].1, Admitted::Yes);
+            assert_eq!(a.admit(index, &entry, &NONE).unwrap()[0].1, Admitted::Yes);
             timeline.insert((apply_at, index, 0u32), e);
         }
         let encoded = |bytes: Vec<u8>| bytes.len() as u64;
@@ -586,12 +718,12 @@ mod tests {
     fn a_decoded_admission_knows_its_keys() {
         let mut a = enabled();
         let first = commands(10 * S, vec![(envelope(1, Some("k"), 7), 11 * S)]);
-        a.admit(2, &first).unwrap();
+        a.admit(2, &first, &NONE).unwrap();
         let mut b: Admission = postcard::from_bytes(&postcard::to_stdvec(&a).unwrap()).unwrap();
         assert_eq!(b, a);
         let resend = commands(12 * S, vec![(envelope(2, Some("k"), 7), 13 * S)]);
         assert!(matches!(
-            b.admit(3, &resend).unwrap()[0].1,
+            b.admit(3, &resend, &NONE).unwrap()[0].1,
             Admitted::Duplicate(_)
         ));
     }
@@ -603,14 +735,14 @@ mod tests {
         // Applied at once: E is past them, so none is pending.
         for i in 0..600 {
             let one = stamped(2 * S, S, vec![(envelope(1, Some(&key(i)), 0), S)]);
-            a.admit(2, &one).unwrap();
+            a.admit(2, &one, &NONE).unwrap();
         }
         assert!(a.record_bytes <= KEY_BYTES);
         let oldest = stamped(2 * S, S, vec![(envelope(9, Some(&key(0)), 0), S)]);
-        assert_eq!(a.admit(3, &oldest).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.admit(3, &oldest, &NONE).unwrap()[0].1, Admitted::Yes);
         let newest = stamped(2 * S, S, vec![(envelope(9, Some(&key(599)), 0), S)]);
         assert!(matches!(
-            a.admit(4, &newest).unwrap()[0].1,
+            a.admit(4, &newest, &NONE).unwrap()[0].1,
             Admitted::Duplicate(_)
         ));
     }
@@ -619,9 +751,10 @@ mod tests {
     fn the_pending_set_is_in_apply_point_then_log_order() {
         let mut a = enabled();
         let e = |i| envelope(i, None, 0);
-        a.admit(2, &commands(S, vec![(e(1), 9 * S), (e(2), 5 * S)]))
+        a.admit(2, &commands(S, vec![(e(1), 9 * S), (e(2), 5 * S)]), &NONE)
             .unwrap();
-        a.admit(3, &commands(S, vec![(e(3), 5 * S)])).unwrap();
+        a.admit(3, &commands(S, vec![(e(3), 5 * S)]), &NONE)
+            .unwrap();
         let order: Vec<_> = a.pending().copied().collect();
         assert_eq!(order, [(5 * S, 2, 1), (5 * S, 3, 0), (9 * S, 2, 0)]);
     }
@@ -630,7 +763,7 @@ mod tests {
     fn a_digest_not_enabled_at_commit_is_an_internal_error() {
         let mut a = Admission::default();
         let err = a
-            .admit(1, &commands(S, vec![(envelope(1, None, 0), S)]))
+            .admit(1, &commands(S, vec![(envelope(1, None, 0), S)]), &NONE)
             .unwrap_err();
         assert_eq!(err.exit_code(), 70);
         let mut a = enabled();
@@ -639,7 +772,7 @@ mod tests {
             floor_ns: 0,
             body: Body::EnableCommands(vec![("cut".into(), [2; 32])]),
         };
-        assert_eq!(a.admit(2, &change).unwrap_err().exit_code(), 70);
+        assert_eq!(a.admit(2, &change, &NONE).unwrap_err().exit_code(), 70);
     }
 
     #[test]
@@ -672,6 +805,165 @@ mod tests {
         let changed = [d("cut", 9)];
         assert!(to_enable(&enabled, [&changed[..]].into_iter()).is_empty());
         assert!(to_enable(&enabled, std::iter::empty()).is_empty());
+    }
+
+    /// `cut` locks `/program` when scheduled.
+    fn locking() -> Decls {
+        let cut = crate::entry::Decl {
+            keys: vec!["/program".into()],
+            lock: true,
+            ..Default::default()
+        };
+        let mix = crate::entry::Decl {
+            keys: vec!["/program/mix".into()],
+            ..Default::default()
+        };
+        Decls::from([("cut".to_string(), cut), ("mix".to_string(), mix)])
+    }
+
+    /// `name` with id `id`, scheduled for `at` or immediate.
+    fn named(id: u8, name: &str, at: Option<u64>) -> Envelope {
+        let mut e = envelope(id, None, 0);
+        e.name = name.into();
+        if let Some(at) = at {
+            e.requested = When::Absolute(at);
+        }
+        e
+    }
+
+    fn cancel(id: u8, target: u8) -> Envelope {
+        let mut e = envelope(id, None, 0);
+        e.name = CANCEL.into();
+        e.digest = [0; 32];
+        e.args = vec![target; 16];
+        e
+    }
+
+    fn enabled_both(decls: &Decls) -> Admission {
+        let mut a = Admission::default();
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(vec![("cut".into(), [1; 32]), ("mix".into(), [1; 32])]),
+        };
+        a.admit(1, &enable, decls).unwrap();
+        a
+    }
+
+    // A scheduled command declared `lock: scheduled` refuses every other
+    // command on an overlapping key until P passes its apply point; a
+    // preempting one and an immediate one of its own kind are judged
+    // alike, the preempting one admitted.
+    #[test]
+    fn a_scheduled_lock_refuses_overlapping_commands_until_p_passes_it() {
+        let d = locking();
+        let mut a = enabled_both(&d);
+        let at = 20 * S;
+        let first = commands(10 * S, vec![(named(1, "cut", Some(at)), at)]);
+        assert_eq!(a.admit(2, &first, &d).unwrap()[0].1, Admitted::Yes);
+        let locked = Admitted::Locked {
+            by: CommandId([1; 16]),
+            at,
+        };
+        let finer = commands(11 * S, vec![(named(2, "mix", None), 11 * S)]);
+        assert_eq!(a.admit(3, &finer, &d).unwrap()[0].1, locked);
+        let mut preempt = named(3, "cut", None);
+        preempt.preempt = true;
+        let preempting = commands(11 * S, vec![(preempt, 11 * S)]);
+        assert_eq!(a.admit(4, &preempting, &d).unwrap()[0].1, Admitted::Yes);
+        // P at A holds the lock, P past A releases it.
+        let at_a = commands(at, vec![(named(5, "mix", None), at)]);
+        assert_eq!(a.admit(5, &at_a, &d).unwrap()[0].1, locked);
+        let past = commands(at + 1, vec![(named(6, "mix", None), at + 1)]);
+        assert_eq!(a.admit(6, &past, &d).unwrap()[0].1, Admitted::Yes);
+        assert!(!a.holds_lock(&(at, 2, 0)));
+    }
+
+    // An immediate command locks nothing, and without the declaration
+    // nothing locks.
+    #[test]
+    fn only_a_scheduled_command_declared_so_locks() {
+        let d = locking();
+        let mut a = enabled_both(&d);
+        let now = commands(10 * S, vec![(named(1, "cut", None), 10 * S)]);
+        a.admit(2, &now, &d).unwrap();
+        assert!(!a.holds_lock(&(10 * S, 2, 0)));
+        let mut a = enabled_both(&NONE);
+        let at = 20 * S;
+        let later = commands(10 * S, vec![(named(1, "cut", Some(at)), at)]);
+        a.admit(2, &later, &NONE).unwrap();
+        assert!(!a.holds_lock(&(at, 2, 0)));
+    }
+
+    // A restamp moves the lock with its command, a void clears it.
+    #[test]
+    fn a_decision_moves_or_clears_the_lock() {
+        let d = locking();
+        let mut a = enabled_both(&d);
+        let at = 20 * S;
+        let first = commands(10 * S, vec![(named(1, "cut", Some(at)), at)]);
+        a.admit(2, &first, &d).unwrap();
+        let moved = (30 * S, 9, 0);
+        a.decided(&(at, 2, 0), Some(moved));
+        assert!(a.holds_lock(&moved) && !a.holds_lock(&(at, 2, 0)));
+        let probe = commands(25 * S, vec![(named(2, "mix", None), 25 * S)]);
+        assert!(matches!(
+            a.admit(3, &probe, &d).unwrap()[0].1,
+            Admitted::Locked { at, .. } if at == 30 * S
+        ));
+        a.decided(&moved, None);
+        let probe = commands(25 * S, vec![(named(3, "mix", None), 25 * S)]);
+        assert_eq!(a.admit(4, &probe, &d).unwrap()[0].1, Admitted::Yes);
+    }
+
+    // A cancel applying before its target removes it and its lock; one
+    // at or after it, or for a command not pending, is too late.
+    #[test]
+    fn a_cancel_removes_a_target_applying_after_it_and_no_other() {
+        let d = locking();
+        let mut a = enabled_both(&d);
+        let at = 20 * S;
+        let first = commands(10 * S, vec![(named(1, "cut", Some(at)), at)]);
+        a.admit(2, &first, &d).unwrap();
+        let late = commands(at, vec![(cancel(2, 1), at)]);
+        let too_late = Admitted::Refused("too_late");
+        assert_eq!(a.admit(3, &late, &d).unwrap()[0].1, too_late);
+        let early = commands(11 * S, vec![(cancel(3, 1), 11 * S)]);
+        assert_eq!(
+            a.admit(4, &early, &d).unwrap()[0].1,
+            Admitted::Cancels((at, 2, 0))
+        );
+        assert_eq!(a.pending_slot(CommandId([1; 16])), None);
+        let probe = commands(12 * S, vec![(named(4, "mix", None), 12 * S)]);
+        assert_eq!(a.admit(5, &probe, &d).unwrap()[0].1, Admitted::Yes);
+        let again = commands(12 * S, vec![(cancel(5, 1), 12 * S)]);
+        assert_eq!(a.admit(6, &again, &d).unwrap()[0].1, too_late);
+    }
+
+    // Locks count in the pending bytes as they encode.
+    #[test]
+    fn locks_count_in_the_pending_bytes() {
+        let d = locking();
+        let mut a = enabled_both(&d);
+        let mut timeline = BTreeMap::new();
+        for i in 0..20u64 {
+            let at = 100 * S + i;
+            // Each locks, preempting the one before.
+            let mut e = named(i as u8, "cut", Some(at));
+            e.preempt = true;
+            let entry = commands(S + i, vec![(e.clone(), at)]);
+            assert_eq!(a.admit(2 + i, &entry, &d).unwrap()[0].1, Admitted::Yes);
+            timeline.insert((at, 2 + i, 0u32), e);
+        }
+        assert_eq!(a.locks.len(), 20);
+        let encoded = |bytes: Vec<u8>| bytes.len() as u64;
+        let prefix = size(&timeline.len()) as u64;
+        assert_eq!(
+            a.pending_bytes + 3 * prefix,
+            encoded(postcard::to_stdvec(&timeline).unwrap())
+                + encoded(postcard::to_stdvec(&a.pending).unwrap())
+                + encoded(postcard::to_stdvec(&a.locks).unwrap())
+        );
     }
 
     #[test]

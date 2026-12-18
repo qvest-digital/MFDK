@@ -56,7 +56,7 @@ use openraft::LogId;
 
 use crate::admission::{Admission, Admitted, entry_lacking};
 use crate::decide::Stage;
-use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope, Verdict};
+use crate::entry::{Body, CommandDigest, CommandId, Decls, Entry, Envelope, Verdict};
 use crate::report::Fault;
 use crate::state::State;
 use crate::store::Store;
@@ -74,6 +74,8 @@ pub type Slot = (u64, u64, u32);
 pub struct Commands {
     /// The command digests of this build.
     known: BTreeMap<String, CommandDigest>,
+    /// The declarations of this build's commands, which admission reads.
+    decls: Decls,
     /// The booking's config hash, which every snapshot carries.
     config_hash: [u8; 32],
     admission: Admission,
@@ -417,6 +419,7 @@ impl Commands {
     pub fn new(known: BTreeMap<String, CommandDigest>, config_hash: [u8; 32]) -> Commands {
         Commands {
             known,
+            decls: Decls::new(),
             config_hash,
             admission: Admission::default(),
             pending: BTreeMap::new(),
@@ -439,6 +442,12 @@ impl Commands {
             resets: 0,
             applied: 0,
         }
+    }
+
+    /// Admits commands under `decls`, their keys and locks, from now on.
+    /// Every build that enables one digest declares it alike.
+    pub fn declare(&mut self, decls: Decls) {
+        self.decls = decls;
     }
 
     /// The observations and clock verdicts committed so far.
@@ -1070,15 +1079,29 @@ impl State for Commands {
             return Err(Error::UnknownDigest { command });
         }
         let index = log_id.index;
-        let outcomes = self.admission.admit(index, &entry)?;
+        let outcomes = self.admission.admit(index, &entry, &self.decls)?;
         match entry.body {
             Body::Commands(commands) => {
                 for (position, ((envelope, stamp), (id, admitted))) in
                     commands.into_iter().zip(outcomes).enumerate()
                 {
-                    if admitted == Admitted::Yes {
-                        let slot = (stamp.apply_at, index, position as u32);
-                        self.pending.insert(slot, envelope);
+                    match admitted {
+                        Admitted::Yes => {
+                            let slot = (stamp.apply_at, index, position as u32);
+                            self.pending.insert(slot, envelope);
+                        }
+                        // Admission found the target pending, so every
+                        // replica that had not taken it out removes it; one
+                        // that had applied it ahead of the cancel.
+                        Admitted::Cancels(target) => match self.pending.remove(&target) {
+                            Some(t) => {
+                                self.restamps.remove(&(target.1, target.2));
+                                let cancelled = Admitted::Refused("cancelled");
+                                self.outcomes.push((target.1, t.id, cancelled));
+                            }
+                            None => self.diverged = true,
+                        },
+                        _ => {}
                     }
                     self.outcomes.push((index, id, admitted));
                 }
@@ -1193,6 +1216,7 @@ pub(crate) mod tests {
             requested: When::Immediate,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
             received: Receipt { replica: 1, tai: 0 },
         };
         let stamp = Stamp {
@@ -1339,6 +1363,40 @@ pub(crate) mod tests {
                 )
             ]
         );
+    }
+
+    // A cancel admitted ahead of its target removes it from the timeline,
+    // with the outcome `cancelled`; a replica that already took the
+    // target out applied it, and diverges.
+    #[test]
+    fn a_cancel_removes_its_target_from_the_timeline() {
+        let cancel = |id: u8, target: u8, at| {
+            let (mut e, s) = command(id, None, at);
+            e.name = crate::entry::CANCEL.into();
+            e.digest = [0; 32];
+            e.args = vec![target; 16];
+            (e, s)
+        };
+        let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
+        let cancels = body(Body::Commands(vec![cancel(2, 1, 3 * S)]));
+        let mut c = enabled();
+        c.apply(at(2), Some(&target)).unwrap();
+        c.apply(at(3), Some(&cancels)).unwrap();
+        assert!(c.advance(u64::MAX, |_| false, |_| vec![]).is_empty());
+        assert_eq!(
+            c.take_outcomes(),
+            [
+                (2, CommandId([1; 16]), Admitted::Yes),
+                (2, CommandId([1; 16]), Admitted::Refused("cancelled")),
+                (3, CommandId([2; 16]), Admitted::Cancels((5 * S, 2, 0))),
+            ]
+        );
+        assert!(!c.diverged());
+        let mut c = enabled();
+        c.apply(at(2), Some(&target)).unwrap();
+        assert_eq!(c.advance(5 * S, |_| false, |_| vec![]).len(), 1);
+        c.apply(at(3), Some(&cancels)).unwrap();
+        assert!(c.diverged());
     }
 
     #[test]

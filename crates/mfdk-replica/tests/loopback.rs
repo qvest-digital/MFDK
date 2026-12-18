@@ -1358,6 +1358,7 @@ fn command(id: u8, key: Option<&str>, args: u8, replica: u64, tai: u64, ahead: u
         requested: Requested::Relative(ahead),
         late: Late::Earliest,
         expires: None,
+        preempt: false,
     };
     let envelope =
         Envelope::receive(request, CommandId([id; 16]), Receipt { replica, tai }).unwrap();
@@ -1506,6 +1507,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
             requested,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
         };
         let receipt = Receipt {
             replica: 1,

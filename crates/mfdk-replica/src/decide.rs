@@ -6,8 +6,9 @@
 //!
 //! ```text
 //! applied by a voter that held it in time  -> Stands
+//! its lock released before it applied      -> Void(ActivationLate)
 //! asked to be refused when late            -> Void(Late)
-//! a later command sets an overlapping key  -> Void(Superseded)
+//! a later `set` sets an overlapping key    -> Void(Superseded)
 //! restamped RESTAMPS_MAX times already     -> Void(Late)
 //! otherwise                                -> Restamp at the earliest point
 //! ```
@@ -17,8 +18,11 @@
 //! one's apply point, at or before the point a restamp would give it: a
 //! restamp would revert it. Two keys overlap when one is the other or a
 //! prefix of it by whole JSON Pointer segments, so a coarse key voids more
-//! late commands but never reverts a newer one. Every command counts as
-//! setting the keys it names until commands declare their effect.
+//! late commands but never reverts a newer one. Only a command declared
+//! `effect = set` counts: a `step` depends on what it applies after, so
+//! it voids nothing. A command whose lock was released is never
+//! restamped, since a command admitted after the release may set what it
+//! sets.
 //!
 //! A command an engine voter faulted on, in `reduce`, `derive` or
 //! `process`, is decided by [`on_fault`] once every live engine voter
@@ -51,11 +55,13 @@ pub struct Unresolved<'a> {
     pub restamps: u8,
     /// Some voter that held it in time processed past its apply point.
     pub applied: bool,
+    /// It was scheduled under `lock: scheduled`, and holds no lock now.
+    pub released: bool,
     /// The JSON Pointers it sets.
     pub keys: &'a [String],
 }
 
-/// The verdict on `c`, given the keys of each later command a restamp to
+/// The verdict on `c`, given the keys of each later `set` a restamp to
 /// `restamp_at` would revert.
 pub fn verdict<'a>(
     c: &Unresolved<'_>,
@@ -64,6 +70,9 @@ pub fn verdict<'a>(
 ) -> Verdict {
     if c.applied {
         return Verdict::Stands;
+    }
+    if c.released {
+        return Verdict::Void(Void::ActivationLate);
     }
     if c.late == Late::Reject {
         return Verdict::Void(Void::Late);
@@ -188,6 +197,7 @@ mod tests {
             late,
             restamps,
             applied,
+            released: false,
             keys: k,
         }
     }
@@ -227,6 +237,24 @@ mod tests {
             count: 3,
         };
         assert_eq!(of(&c(Late::Earliest, 2, false, &k), &none), restamp);
+    }
+
+    // A late command whose lock was released is voided rather than
+    // restamped, refused or superseded; one some voter applied stands.
+    #[test]
+    fn a_late_command_whose_lock_was_released_is_voided_activation_late() {
+        let k = keys(&["/route"]);
+        let later = [keys(&["/route"])];
+        let of = |c: &Unresolved<'_>| verdict(c, later.iter().map(|k| &k[..]), AT);
+        let released = |late, applied| Unresolved {
+            released: true,
+            ..c(late, 0, applied, &k)
+        };
+        let void = Verdict::Void(Void::ActivationLate);
+        assert_eq!(of(&released(Late::Earliest, false)), void);
+        assert_eq!(of(&released(Late::Reject, false)), void);
+        assert_eq!(Void::ActivationLate.reason(), "activation_late");
+        assert_eq!(of(&released(Late::Earliest, true)), Verdict::Stands);
     }
 
     // A restamp past a later command setting any overlapping key would

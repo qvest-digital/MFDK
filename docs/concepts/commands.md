@@ -56,8 +56,18 @@ A  = P + build time of the slowest engine, on the grid
 
 - P only grows, across leaders too: a new leader whose E is behind
   stamps at the highest floor it knows.
-- A request for an instant before the earliest one gets the earliest,
-  with how late it is.
+- The leader refuses before ordering, by the command's declared timing:
+
+  | Request | Outcome |
+  | --- | --- |
+  | immediate | the earliest instant |
+  | an instant at or after the earliest | that instant, on the grid |
+  | an instant before the earliest, `late: earliest` | the earliest, with `late_by`, how late it is |
+  | an instant before the earliest, `late: reject` | refused `too_soon`, naming the earliest |
+  | an instant further past P than `timing.max_ahead_ms` | refused `too_far_ahead` |
+  | an apply point past the request's `expires` | refused `expired` |
+
+  A relative request reaches the leader as an absolute one.
 - The lead is whole ticks. It rises at once when the 0.01 % quantile of
   the slack replicas report falls below 2 ms, and falls by one tick a
   minute after ten minutes with room. It is capped at 50 ms or one tick
@@ -81,7 +91,8 @@ alike.
 | Digest not enabled | internal error, exit 70: the receiving replica refuses it first |
 | Dedup key seen, same payload | duplicate: answers with the first record |
 | Dedup key seen, other payload | rejected: `idempotency_mismatch` |
-| Pending commands past 256 KiB with their slots | rejected: `schedule_full` |
+| A lock holds a key it sets, and it is no preempt | rejected: `locked`, naming the command holding the lock and its apply point |
+| Pending commands past 256 KiB with their slots and locks | rejected: `schedule_full` |
 | Otherwise | admitted |
 
 - A dedup record is kept for 15 minutes of floor time, and the records
@@ -117,6 +128,33 @@ alike.
   more than 14 minutes after it. A client resend after the record
   retired is a new receipt and is admitted again.
 - A rejection is a fact of the log: every replica records the same one.
+
+## Cancel and locks
+
+A cancel is a command of the framework, `mfdk.cancel`, whose arguments
+are its target's id. The leader stamps it at the earliest instant, and
+admission decides it in log order: it removes its target when the
+target is still pending and applies after it, and is refused
+`too_late` otherwise. The target's outcome is then `cancelled`.
+
+A command declared `lock: scheduled` and requested for an instant locks
+the keys it sets from its admission. Admission refuses every other
+command setting an overlapping key, two keys overlapping when one is
+the other or a prefix of it by whole segments, unless the command is a
+preempt.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Held: scheduled command admitted
+    Held --> Held: a restamp moves it to the new apply point
+    Held --> [*]: an entry whose floor P passes the apply point
+    Held --> [*]: the command voided or cancelled
+```
+
+From the release on, every new command applies after the locked one.
+A locked command that turns out late after its release is voided
+`activation_late` and never restamped: a command admitted since may set
+what it sets.
 
 ## Enabling commands
 

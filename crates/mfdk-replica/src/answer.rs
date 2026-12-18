@@ -39,6 +39,14 @@ pub enum Answer {
     /// It applies at this TAI instant.
     Scheduled(u64),
     Refused(&'static str),
+    /// Refused `locked`: the command `by`, applying at `at`, locks what it
+    /// sets.
+    Locked {
+        by: CommandId,
+        at: u64,
+    },
+    /// A cancel that removed its target.
+    Cancelled,
     /// A resend of this command, which stands for it.
     Duplicate(CommandId),
     /// The answer given earlier no longer holds; this one does.
@@ -77,6 +85,16 @@ impl Answers {
             }
             Admitted::Duplicate(of) => self.out.push((id, Answer::Duplicate(of))),
             Admitted::Refused(code) => self.out.push((id, Answer::Refused(code))),
+            Admitted::Locked { by, at } => self.out.push((id, Answer::Locked { by, at })),
+            Admitted::Cancels(_) => self.out.push((id, Answer::Cancelled)),
+        }
+    }
+
+    /// A cancel removed command `id`: refused `cancelled`, as a revision
+    /// when it was answered.
+    pub fn cancelled(&mut self, id: CommandId) {
+        if let Some(w) = self.waiting.remove(&id) {
+            self.refuse(id, "cancelled", w.answered.is_some());
         }
     }
 
@@ -292,6 +310,36 @@ mod tests {
         assert!(a.take().is_empty());
         a.observed(A);
         assert_eq!(a.take(), [(ID, Answer::Scheduled(A))]);
+    }
+
+    // A lock refusal names the command holding it; a cancel answers at
+    // once, and its target's answer is revised to `cancelled`.
+    #[test]
+    fn locks_and_cancels_are_answered_at_once_and_revise_their_target() {
+        let mut a = answers(Wait::Scheduled);
+        a.held_in_time(5);
+        assert_eq!(a.take(), [(ID, Answer::Scheduled(A))]);
+        let (holder, cancel) = (CommandId([2; 16]), CommandId([3; 16]));
+        let locked = Admitted::Locked { by: holder, at: A };
+        a.admitted(holder, locked, (A, 6, 0), Wait::Scheduled);
+        a.admitted(
+            cancel,
+            Admitted::Cancels((A, 5, 0)),
+            (A, 6, 1),
+            Wait::Scheduled,
+        );
+        a.cancelled(ID);
+        let revised = Answer::Revised(Box::new(Answer::Refused("cancelled")));
+        assert_eq!(
+            a.take(),
+            [
+                (holder, Answer::Locked { by: holder, at: A }),
+                (cancel, Answer::Cancelled),
+                (ID, revised),
+            ]
+        );
+        a.held_in_time(5);
+        assert!(a.take().is_empty(), "no longer waiting");
     }
 
     #[test]

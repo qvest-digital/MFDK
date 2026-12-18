@@ -133,6 +133,8 @@ pub enum SwitcherCmd {
         #[mfdk(max_len = 32)]
         name: Option<String>,
     },
+    #[mfdk(effect = step, keys = ["/program", "/preview"])]
+    Next,
 }
 
 #[test]
@@ -192,6 +194,7 @@ fn commands_render_their_entries() {
             "args": {"ch": {"u16": {}}, "db_q8": {"i32": {}}, "ramp_ms": {"u32": {}, "default": 0}},
             "keys": ["/gain"],
             "affects": ["audio-out"],
+            "effect": "set",
             "timing": {"modes": ["immediate", "absolute", "relative"], "maxAheadMs": 300000, "late": "earliest"},
             "lock": "none",
             "role": "operator",
@@ -241,6 +244,9 @@ fn command_attributes_reach_the_entry() {
         load["args"]["name"],
         json!({"option": {"string": {"maxLen": 32}}})
     );
+    assert_eq!(load["effect"], json!("set"));
+    let next = commands[3].entry(Docs::Omit).unwrap();
+    assert_eq!(next["effect"], json!("step"));
 }
 
 #[test]

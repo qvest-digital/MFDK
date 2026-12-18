@@ -1,0 +1,5 @@
+error: expected one of `set`, `step`
+ --> tests/ui/command_effect_unknown.rs:3:21
+  |
+3 |     #[mfdk(effect = ramp)]
+  |                     ^^^^

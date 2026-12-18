@@ -244,6 +244,7 @@ pub struct Command {
     pub keys: Vec<String>,
     /// The outputs the command affects; `None` for every output.
     pub affects: Option<Vec<String>>,
+    pub effect: Effect,
     pub timing: Timing,
     pub lock: Lock,
     pub role: Role,
@@ -290,6 +291,20 @@ pub enum Late {
     #[default]
     Earliest,
     Reject,
+}
+
+/// What a command does to the values under its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Effect {
+    /// It sets them to values its arguments give: applying it twice
+    /// leaves what applying it once does. A late command restamped past a
+    /// later `set` on an overlapping key would revert it, so the late one
+    /// is voided `superseded` instead.
+    #[default]
+    Set,
+    /// It changes them by a step, so the order and the count of the
+    /// commands applied matter. It voids no late command.
+    Step,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -343,7 +358,7 @@ impl Command {
     }
 
     /// The command's entry in the vocabulary form: `args`, `keys`,
-    /// `timing`, `lock` and `role` with their defaults written, `affects`
+    /// `effect`, `timing`, `lock` and `role` with their defaults written, `affects`
     /// when declared, and with [`Docs::Include`] `ui` and `description`.
     /// Keys, outputs and modes are written in order, each once, so an
     /// entry does not depend on the order they were declared in.
@@ -357,6 +372,11 @@ impl Command {
         if let Some(affects) = &self.affects {
             entry.insert("affects".to_owned(), json!(ordered(affects)));
         }
+        let effect = match self.effect {
+            Effect::Set => "set",
+            Effect::Step => "step",
+        };
+        entry.insert("effect".to_owned(), effect.into());
         let mut modes = self.timing.modes.clone();
         modes.sort();
         modes.dedup();
@@ -957,6 +977,7 @@ mod tests {
             args: vec![],
             keys: vec!["/program".into(), "/preview".into(), "/program".into()],
             affects: Some(vec!["pgm".into(), "aux".into()]),
+            effect: Effect::default(),
             timing: Timing {
                 modes: vec![ApplyMode::Relative, ApplyMode::Immediate],
                 ..Timing::default()
@@ -975,6 +996,7 @@ mod tests {
                 "args": {},
                 "keys": ["/preview", "/program"],
                 "affects": ["aux", "pgm"],
+                "effect": "set",
                 "timing": {"modes": ["immediate", "relative"], "maxAheadMs": 300000, "late": "earliest"},
                 "lock": "none",
                 "role": "operator",

@@ -48,6 +48,7 @@ fn digest(value: &Value) -> String {
 ///     args: vec![Field::new("to", point.clone()).with_default(default)],
 ///     keys: vec!["/at".into()],
 ///     affects: None,
+///     effect: Default::default(),
 ///     timing: Default::default(),
 ///     lock: Default::default(),
 ///     role: Default::default(),
@@ -353,6 +354,7 @@ mod tests {
             args: vec![Field::new("db", Type::int(IntKind::I32)).with_default(json!(0))],
             keys: vec!["/gain".into()],
             affects: None,
+            effect: Default::default(),
             timing: Timing::default(),
             lock: Default::default(),
             role: Role::Operator,
@@ -386,7 +388,9 @@ mod tests {
         later.args[0].default = Some(json!(1));
         let mut ahead = command();
         ahead.timing.max_ahead_ms = 1;
-        for changed in [admin, later, ahead] {
+        let mut step = command();
+        step.effect = crate::declare::Effect::Step;
+        for changed in [admin, later, ahead, step] {
             assert_ne!(command_digest(&changed).unwrap(), plain);
         }
     }

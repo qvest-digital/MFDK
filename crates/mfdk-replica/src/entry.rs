@@ -28,6 +28,44 @@ pub const MAX_ENTRY: usize = 128 << 10;
 /// A command's digest: SHA-256 over its declaration.
 pub type CommandDigest = [u8; 32];
 
+/// The name of the framework command that cancels another, with the
+/// target's [`CommandId`] as its arguments. No declared command can take
+/// it, since a declared name holds no `.`. It is under no digest, and
+/// admission decides it in log order: it removes its target when the
+/// target applies after it, and is refused `too_late` otherwise.
+pub const CANCEL: &str = "mfdk.cancel";
+
+/// What every replica needs of a command's declaration to admit and
+/// decide it alike. Builds that enable one digest declare it alike, since
+/// the digest is over the declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decl {
+    /// The JSON Pointers it sets.
+    pub keys: Vec<String>,
+    /// It sets the values under its keys, rather than stepping them: a
+    /// later one voids a late command on an overlapping key.
+    pub set: bool,
+    /// A scheduled one locks its keys until it applies.
+    pub lock: bool,
+    /// How far past the stamping floor P its apply point may lie, in ns.
+    pub max_ahead: u64,
+}
+
+impl Default for Decl {
+    /// A `set` with no keys and no lock, 300 s ahead at most.
+    fn default() -> Self {
+        Decl {
+            keys: Vec::new(),
+            set: true,
+            lock: false,
+            max_ahead: 300_000_000_000,
+        }
+    }
+}
+
+/// The declarations by command name.
+pub type Decls = std::collections::BTreeMap<String, Decl>;
+
 /// The id of a command's record, which the receiving replica assigns.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommandId(pub [u8; 16]);
@@ -101,6 +139,8 @@ pub struct Request {
     pub late: Late,
     /// Not applied after this TAI instant, in ns.
     pub expires: Option<u64>,
+    /// Admitted although a lock holds what it sets.
+    pub preempt: bool,
 }
 
 /// The replica that received a command, and its TAI clock then, in ns.
@@ -134,6 +174,7 @@ pub struct Envelope {
     pub requested: When,
     pub late: Late,
     pub expires: Option<u64>,
+    pub preempt: bool,
     pub received: Receipt,
 }
 
@@ -150,6 +191,14 @@ pub(crate) fn size<T: Serialize>(value: &T) -> usize {
 }
 
 impl Envelope {
+    /// The command a [`CANCEL`] envelope cancels.
+    pub fn cancels(&self) -> Option<CommandId> {
+        if self.name != CANCEL {
+            return None;
+        }
+        Some(CommandId(self.args.as_slice().try_into().ok()?))
+    }
+
     /// The envelope of `request`, received at `receipt` and recorded as
     /// `id`. A relative time becomes `receipt.tai` plus the offset; this is
     /// the only place it is converted. An envelope larger than
@@ -168,6 +217,7 @@ impl Envelope {
     ///     requested: Requested::Relative(40_000_000),
     ///     late: Late::Earliest,
     ///     expires: None,
+    ///     preempt: false,
     /// };
     /// let receipt = Receipt { replica: 2, tai: 1_000_000_000 };
     /// let envelope = Envelope::receive(request, CommandId([7; 16]), receipt).unwrap();
@@ -195,6 +245,7 @@ impl Envelope {
             requested,
             late: request.late,
             expires: request.expires,
+            preempt: request.preempt,
             received: receipt,
         };
         let bytes = size(&envelope);
@@ -218,6 +269,7 @@ fn payload_hash(r: &Request) -> [u8; 32] {
         &r.requested,
         &r.late,
         &r.expires,
+        &r.preempt,
     );
     let bytes = postcard::to_stdvec(&sent).expect("a request encodes");
     Sha256::digest(bytes).into()
@@ -343,6 +395,9 @@ pub enum Void {
     Late,
     /// `superseded`: a later command sets a key overlapping one it sets.
     Superseded,
+    /// `activation_late`: it locked what it sets, and the lock was released
+    /// before it applied, so a command admitted since may set the same.
+    ActivationLate,
 }
 
 impl Void {
@@ -352,6 +407,7 @@ impl Void {
         match self {
             Void::Late => "command_late",
             Void::Superseded => "superseded",
+            Void::ActivationLate => "activation_late",
         }
     }
 }
@@ -485,6 +541,7 @@ mod tests {
             requested,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
         }
     }
 

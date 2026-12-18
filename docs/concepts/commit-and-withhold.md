@@ -239,8 +239,9 @@ every engine voter in contact processed past its apply point.
 ```text
 applied by a voter that held it in time  -> stands
 apply point at or after the restamp point -> stands
+its lock released before it applied      -> void, activation_late
 asked to be refused when late            -> void, command_late
-a later command sets an overlapping key  -> void, superseded
+a later `set` sets an overlapping key    -> void, superseded
 restamped 3 times                        -> void, command_late
 otherwise                                -> restamp at the earliest point a decision gets
 ```
@@ -248,7 +249,10 @@ otherwise                                -> restamp at the earliest point a deci
 A later command is one later in the leader's log that applies after the
 late command's point, at or before the restamp point. Two keys overlap
 when one is the other or a JSON Pointer prefix of it by whole segments.
-Every command counts as setting the keys it names. A restamped command
+Only a command declared `effect = set` counts; a `step` depends on
+what it applies after and voids nothing. A command whose lock released
+is never restamped: a command admitted since may set what it sets. A
+restamped command
 moves to its new apply point under the deciding entry, which the fence
 holds like any other. The decision's commit settles the decided entry in
 the contact core. A replica whose state a decision contradicts, a

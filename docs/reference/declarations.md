@@ -145,6 +145,7 @@ unique within the enum.
 |---|---|---|
 | `keys` | `["/<name>"]` | JSON Pointers into the state the command writes, without placeholders |
 | `affects` | left out, meaning every output | the outputs the command changes, as values implementing `OutputName` |
+| `effect` | `set` | `set`: the command sets the values under its keys, and a later `set` on an overlapping key voids a late command instead of a restamp reverting it; `step`: it changes them by a step and voids nothing |
 | `timing.modes` | `immediate`, `absolute`, `relative` | the apply modes the command takes |
 | `timing.max_ahead_ms` | 300000 | how far ahead of now an apply point may lie, at most 86400000 (24 h) |
 | `timing.late` | `earliest` | what a request for an instant already past gets: the earliest safe instant, or with `reject` a refusal |

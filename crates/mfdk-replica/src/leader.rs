@@ -11,7 +11,8 @@
 //! receive -> queue
 //! turn:  slack -> Lead      E, P <- Contact
 //!        to_enable(enabled, announced) -> EnableCommands entry
-//!        per command: too_old? enabled? stamp, has_room? -> Batch
+//!        per command: too_old? enabled? stamp: too far ahead? too soon
+//!        under `late: reject`? expired? has_room? -> Batch
 //!        -> entries
 //! written(index, entry) -> Lead::stamped
 //! depart: Contact::grant -> Departure entries at the floor
@@ -25,7 +26,10 @@ use crate::admission::{Admission, to_enable, too_old};
 use crate::baseline::{Current, Naming, Splice};
 use crate::contact::Contact;
 use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
-use crate::entry::{Batch, Body, CommandDigest, CommandId, Entry, Envelope, Stamp, Verdict, When};
+use crate::entry::{
+    Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, Late, Stamp,
+    Verdict, When,
+};
 use crate::observe::{Liveness, Observed};
 use crate::stamp::Lead;
 use crate::timeline::{Commands, Slot};
@@ -42,6 +46,49 @@ pub enum Refused {
     ScheduleFull,
     /// Larger than an envelope may be, so no entry holds it.
     TooLarge,
+    /// Asked for an instant below the earliest the set can make, under
+    /// `late: reject`; the earliest is given.
+    TooSoon { earliest: u64 },
+    /// Asked for an instant further past the stamping floor P than its
+    /// declaration allows.
+    TooFarAhead,
+    /// Its apply point lies past the instant it expires at.
+    Expired,
+}
+
+impl Refused {
+    /// The code the API answers it with.
+    pub fn code(self) -> &'static str {
+        match self {
+            Refused::IdempotencyExpired => "idempotency_expired",
+            Refused::NotEnabled => "command_unavailable",
+            Refused::ScheduleFull => "schedule_full",
+            Refused::TooLarge => "too_large",
+            Refused::TooSoon { .. } => "too_soon",
+            Refused::TooFarAhead => "too_far_ahead",
+            Refused::Expired => "expired",
+        }
+    }
+}
+
+/// The refusal a stamp gets under its command's timing: a request further
+/// than `max_ahead` past the floor `floor`, one stamped late under
+/// `late: reject`, or one applying past its `expires`.
+fn refusal(envelope: &Envelope, stamp: &Stamp, floor: u64, max_ahead: u64) -> Option<Refused> {
+    if let When::Absolute(t) = envelope.requested
+        && t > floor.saturating_add(max_ahead)
+    {
+        return Some(Refused::TooFarAhead);
+    }
+    if stamp.late_by > 0 && envelope.late == Late::Reject {
+        return Some(Refused::TooSoon {
+            earliest: stamp.apply_at,
+        });
+    }
+    if envelope.expires.is_some_and(|x| stamp.apply_at > x) {
+        return Some(Refused::Expired);
+    }
+    None
 }
 
 /// What one turn produced: the entries to append in order, and the
@@ -54,6 +101,7 @@ pub struct Turn {
 
 pub struct Leader {
     lead: Lead,
+    decls: Decls,
     queue: VecDeque<Envelope>,
     term: u64,
     build: u64,
@@ -77,6 +125,7 @@ impl Leader {
     pub fn new(lead: Lead) -> Leader {
         Leader {
             lead,
+            decls: Decls::new(),
             queue: VecDeque::new(),
             term: 0,
             build: 0,
@@ -87,6 +136,17 @@ impl Leader {
             granted: Vec::new(),
             liveness: None,
         }
+    }
+
+    /// Stamps and decides commands under `decls` from now on: how far
+    /// ahead each may lie, whether it sets or steps, and whether it locks.
+    /// A command without a declaration is a `set` 300 s ahead at most.
+    pub fn declare(&mut self, decls: Decls) {
+        self.decls = decls;
+    }
+
+    fn decl(&self, name: &str) -> Decl {
+        self.decls.get(name).cloned().unwrap_or_default()
     }
 
     fn enter(&mut self, term: u64) {
@@ -150,7 +210,8 @@ impl Leader {
         let mut index = next_index + turn.entries.len() as u64;
         let mut position = 0;
         while let Some(envelope) = self.queue.pop_front() {
-            let enabled = admission.is_enabled(&envelope.name, &envelope.digest)
+            let enabled = envelope.name == CANCEL
+                || admission.is_enabled(&envelope.name, &envelope.digest)
                 || enable.contains(&(envelope.name.clone(), envelope.digest));
             let refused = if envelope.idem.is_some() && too_old(envelope.received.tai, e) {
                 Some(Refused::IdempotencyExpired)
@@ -167,6 +228,11 @@ impl Leader {
             let stamp = self
                 .lead
                 .stamp(math, floor, self.build, requested, false, term);
+            let max_ahead = self.decl(&envelope.name).max_ahead;
+            if let Some(why) = refusal(&envelope, &stamp, floor, max_ahead) {
+                turn.refused.push((envelope.id, why));
+                continue;
+            }
             // The slot it gets: in this entry, or first in the next.
             let next = !batch.is_empty() && !batch.fits(&envelope, &stamp);
             let slot = if next {
@@ -297,11 +363,16 @@ impl Leader {
                     continue 'entries;
                 }
                 let own = keys(envelope);
-                let later = reverted(&placed, index, slot.0, restamp_at, &keys);
+                let sets = |e: &Envelope| self.decl(&e.name).set;
+                let later = reverted(&placed, index, slot.0, restamp_at, &keys, sets);
+                let scheduled = matches!(envelope.requested, When::Absolute(_));
                 let c = Unresolved {
                     late: envelope.late,
                     restamps: commands.restamps(slot),
                     applied: false,
+                    released: self.decl(&envelope.name).lock
+                        && scheduled
+                        && !commands.admission().holds_lock(slot),
                     keys: &own,
                 };
                 verdicts[position] = verdict(&c, later.iter().map(|k| &k[..]), restamp_at);
@@ -591,19 +662,21 @@ impl Leader {
     }
 }
 
-/// The keys of each command of `placed` later in the log than index `index`
-/// that applies after `a`, at or before `restamp_at`: a restamp of a command
-/// at `a` to `restamp_at` would revert it.
+/// The keys of each `set` command of `placed` later in the log than index
+/// `index` that applies after `a`, at or before `restamp_at`: a restamp of
+/// a command at `a` to `restamp_at` would revert it. `sets` says whether a
+/// command is a `set`.
 fn reverted(
     placed: &BTreeMap<Slot, &Envelope>,
     index: u64,
     a: u64,
     restamp_at: u64,
     keys: impl Fn(&Envelope) -> Vec<String>,
+    sets: impl Fn(&Envelope) -> bool,
 ) -> Vec<Vec<String>> {
     placed
         .iter()
-        .filter(|(slot, _)| slot.1 > index && a < slot.0 && slot.0 <= restamp_at)
+        .filter(|(slot, e)| slot.1 > index && a < slot.0 && slot.0 <= restamp_at && sets(e))
         .map(|(_, envelope)| keys(envelope))
         .collect()
 }
@@ -730,6 +803,7 @@ mod tests {
             requested: When::Immediate,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
             received: Receipt {
                 replica: 1,
                 tai: received,
@@ -978,6 +1052,82 @@ mod tests {
         let floor = turn.entries[1].floor_ns;
         assert_eq!(c.floor(), Some(floor));
         assert!(commands[0].1.apply_at >= floor && floor > NOW);
+    }
+
+    // Each apply mode against the command's timing: immediate at the
+    // earliest, late at the earliest with how late, or refused under
+    // `late: reject` with the earliest; too far past P by the declared
+    // bound; past its expiry. A cancel is stamped under no digest.
+    #[test]
+    fn a_turn_stamps_each_mode_under_the_commands_timing() {
+        let mut l = leader();
+        let day = Decl {
+            max_ahead: 86_400 * S,
+            ..Decl::default()
+        };
+        l.declare(Decls::from([("far".to_string(), day)]));
+        let mut c = contact();
+        let mut a = Admission::default();
+        let all = vec![("cut".to_string(), [1; 32]), ("far".to_string(), [1; 32])];
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(all.clone()),
+        };
+        a.admit(1, &enable, &Decls::new()).unwrap();
+        let at = |id, t: u64, late| {
+            let mut e = envelope(id, None, NOW, 0);
+            e.requested = When::Absolute(t);
+            e.late = late;
+            e
+        };
+        let floor = NOW + 40 * MS;
+        let ahead = floor + 300 * S;
+        l.receive(envelope(1, None, NOW, 0)).unwrap();
+        l.receive(at(2, NOW, Late::Earliest)).unwrap();
+        l.receive(at(3, NOW, Late::Reject)).unwrap();
+        l.receive(at(4, ahead, Late::Earliest)).unwrap();
+        l.receive(at(5, ahead + MS, Late::Earliest)).unwrap();
+        let mut far = at(6, ahead + MS, Late::Earliest);
+        far.name = "far".into();
+        l.receive(far).unwrap();
+        let mut expiring = at(7, floor + 200 * MS, Late::Earliest);
+        expiring.expires = Some(floor + 100 * MS);
+        l.receive(expiring).unwrap();
+        let mut cancel = envelope(8, None, NOW, 0);
+        cancel.name = CANCEL.into();
+        cancel.digest = [0; 32];
+        cancel.args = vec![4; 16];
+        l.receive(cancel).unwrap();
+        let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 5, NOW);
+        assert_eq!(turn.entries[0].floor_ns, floor);
+        let id = |n| CommandId([n; 16]);
+        assert_eq!(
+            turn.refused,
+            [
+                (id(3), Refused::TooSoon { earliest: floor }),
+                (id(5), Refused::TooFarAhead),
+                (id(7), Refused::Expired),
+            ]
+        );
+        let Body::Commands(stamped) = &turn.entries[0].body else {
+            panic!("{:?}", turn.entries[0]);
+        };
+        let got: Vec<_> = stamped
+            .iter()
+            .map(|(e, s)| (e.id.0[0], s.apply_at, s.late_by))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, floor, 0),
+                (2, floor, 40 * MS),
+                (4, ahead, 0),
+                (6, ahead + 20 * MS, 0),
+                (8, floor, 0),
+            ]
+        );
+        assert_eq!(Refused::TooSoon { earliest: 0 }.code(), "too_soon");
     }
 
     #[test]
@@ -1341,8 +1491,11 @@ mod tests {
             ),
         ];
         let ids = |e: &Envelope| vec![format!("/{}", e.id.0[0])];
-        let reverted = reverted(&placed(&log), 2, a, r, ids);
-        assert_eq!(reverted, [vec!["/4".to_string()]]);
+        let set = reverted(&placed(&log), 2, a, r, ids, |_| true);
+        assert_eq!(set, [vec!["/4".to_string()]]);
+        // A step there voids nothing: only a later `set` would be reverted.
+        let step = reverted(&placed(&log), 2, a, r, ids, |e| e.id.0[0] != 4);
+        assert!(step.is_empty());
     }
 
     // Two voters ask to roll: the leader stamps the one the gate passes at

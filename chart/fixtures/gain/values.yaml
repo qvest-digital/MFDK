@@ -20,7 +20,7 @@ mfdk:
   component:
     name: "gain"
     replicas: 3
-  descriptorDigest: "sha256:4d20110f01f6de16fabdad89be38899bf3f5ee2c29d1a2974e0da95b54610f15"
+  descriptorDigest: "sha256:866873317026edf36b52ffa3219c9118f64252c97d0d5a0bfece3de9e3df8bcd"
   devices: []
   function: "gain"
   hardRtDomains: 1

@@ -20,7 +20,7 @@ mfdk:
   chartContract: "0.0.0"
   component:
     name: "detector"
-  descriptorDigest: "sha256:b629223265e1dd1bc9d47ef76bd638e9643039369f5569504d0ccee71f46f19e"
+  descriptorDigest: "sha256:bbc6ab3568568d9ef3562e501301d83072224db1f324ab182a1bbb43ab2b9f7b"
   devices:
   -
     count: 1
