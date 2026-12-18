@@ -116,10 +116,14 @@ sequenceDiagram
   run outlasts the history less the read window, counted from the
   first attempt's core request: the bound the speed rule holds one
   attempt to. From then on it reports `replay_too_slow`, as a replay
-  that cannot catch up does (`Attempts::too_slow`).
+  that cannot catch up does (`Attempts::too_slow`). A joiner that
+  reports it backs off before every attempt, whatever ended the last
+  one, so a joiner too slow to join costs its donor at most one core
+  copy per 30 s.
 - **Failures.** A snapshot install, an entry the store lacks, a donor
-  without a core, a transfer that failed and a decision against the
-  copy fail the attempt too. Each of these retries on a fresh seed and
+  without a core, a transfer that failed, a decision against the copy,
+  and a replayed tick that read apart, ran without the denormal mode or
+  panicked fail the attempt too. Each of these retries on a fresh seed and
   core after the backoff; a refused core and an error the live state
   refuses as well do not.
 
@@ -235,6 +239,11 @@ sequenceDiagram
 - **Fault.** A panic in `process` is caught and ends the attempt as a
   fault at that tick (`End::Fault`). The signal state is dropped on the
   replay thread; no offer is out while `process` runs.
+
+A stop ends the attempt (`End::Stopped`), and names the tick of an
+offer still out: the tick thread may still take it, so the next attempt
+on the same slot waits for its answer first, and a `Taken` there is a
+hand-off at that tick.
 
 The hand-off slot (`mfdk_rt::handoff`) holds one offer at a time and
 one answer. The tick thread asks for each tick's state from its first

@@ -108,6 +108,10 @@ pub struct Attempt<'a, M, L, H> {
     pub inputs: &'a [InputSpec],
     pub log: L,
     pub history: H,
+    /// When the replay started, TAI ns: the pace is judged on the wall time
+    /// since, so the caller takes the lag it judges by from the same clock
+    /// read.
+    pub started: u64,
 }
 
 /// How an attempt ended.
@@ -129,9 +133,11 @@ pub enum End<F> {
     Fpenv { tick: u64 },
     /// `process` panicked in tick `tick`.
     Fault { tick: u64 },
-    /// Asked to. An offer out then stays with the tick thread, which may
-    /// still take it.
-    Stopped,
+    /// Asked to. An offer for tick `out` may still be out: the tick thread
+    /// may take it, so before another attempt runs on the same giver the
+    /// caller waits for its answer ([`Giver::answer`]), and counts a
+    /// `Taken` there as a hand-off at `out`.
+    Stopped { out: Option<u64> },
     /// The next tick has no instants on the timeline.
     Timeline,
 }
@@ -153,7 +159,7 @@ where
     L: Log,
     H: History,
 {
-    let started = clock.now();
+    let started = a.started;
     let Offer {
         at: first,
         mut state,
@@ -177,13 +183,13 @@ where
         let mut advanced = false;
         loop {
             if stop.load(Ordering::Acquire) {
-                return End::Stopped;
+                return End::Stopped { out: None };
             }
             if giver.asked().is_some_and(|asked| asked < k) {
                 match hand(giver, k, state, clock, stop) {
                     Hand::Taken => return End::Handed { at: k },
                     Hand::Missed(back) => state = back,
-                    Hand::Stopped => return End::Stopped,
+                    Hand::Stopped => return End::Stopped { out: Some(k) },
                 }
                 continue;
             }
@@ -603,6 +609,7 @@ mod tests {
             inputs,
             log,
             history,
+            started: 0,
         };
         let (mut giver, _taker) = slot();
         let mut ran = Vec::new();
@@ -703,8 +710,126 @@ mod tests {
         assert_eq!(ran, [(11, Some(11)), (12, Some(12))]);
     }
 
+    /// TAI ns, which a sleep moves on to the instant slept until before
+    /// it runs `sleep`, and which panics past 1000 sleeps, so an attempt
+    /// that never ends fails its test.
+    struct Driven<F> {
+        now: AtomicU64,
+        sleeps: AtomicU64,
+        sleep: F,
+    }
+
+    fn driven<F: Fn() + Sync>(now: u64, sleep: F) -> Driven<F> {
+        Driven {
+            now: AtomicU64::new(now),
+            sleeps: AtomicU64::new(0),
+            sleep,
+        }
+    }
+
+    impl<F: Fn() + Sync> Clock for Driven<F> {
+        fn now(&self) -> u64 {
+            self.now.load(Ordering::SeqCst)
+        }
+
+        fn sleep_until(&self, t: u64) {
+            assert!(
+                self.sleeps.fetch_add(1, Ordering::SeqCst) < 1000,
+                "never ends"
+            );
+            self.now.fetch_max(t, Ordering::SeqCst);
+            (self.sleep)();
+        }
+    }
+
+    // A stop while an offer is out ends the attempt with the offer's tick,
+    // and the tick thread still takes the offer there; a stop with none
+    // out ends it with none, and offers nothing.
+    #[test]
+    fn a_stop_leaves_the_offer_out_for_the_tick_thread() {
+        fpenv::set();
+        let s = schedule();
+        let stop = AtomicBool::new(false);
+        let clock = driven(due(100), || stop.store(true, Ordering::Release));
+        let inputs = [input(0)];
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log: Script::default(),
+            history: ring(0, 100),
+            started: 0,
+        };
+        let (mut giver, mut taker) = slot();
+        let mut live = Box::new(0u64);
+        assert!(!taker.take(10, &mut live));
+        let process = |_: &mut u64, _: &mut Tick<'_>, _: &u64| Outcome::Write;
+        let core = Offer {
+            at: 11,
+            state: Box::new(11),
+        };
+        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Stopped { out: Some(11) });
+        assert!(a.log.advanced.is_empty());
+        assert!(giver.answer().is_none());
+        assert!(taker.take(11, &mut live));
+        assert_eq!(*live, 11);
+        assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if *old == 0));
+        let core = Offer {
+            at: 12,
+            state: Box::new(12),
+        };
+        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Stopped { out: None });
+        assert!(!taker.take(12, &mut live), "nothing offered");
+    }
+
+    // The tick thread passes the offer for tick 11, asking for 12 while
+    // it is out: the state comes back, the replay runs 11 and 12 on it
+    // and offers 13, which the tick thread takes.
+    #[test]
+    fn an_offer_the_tick_thread_passed_comes_back_and_the_replay_goes_on() {
+        fpenv::set();
+        let s = schedule();
+        let (mut giver, taker) = slot();
+        let taker = std::sync::Mutex::new((taker, Box::new(Vec::new()), 11));
+        assert!(!taker.lock().unwrap().0.take(10, &mut Box::new(Vec::new())));
+        let handed = AtomicU64::new(0);
+        let clock = driven(due(100), || {
+            let (taker, live, k) = &mut *taker.lock().unwrap();
+            *k += 1;
+            if taker.take(*k, live) {
+                handed.store(*k, Ordering::SeqCst);
+            }
+        });
+        let inputs = [input(0)];
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log: Script::default(),
+            history: ring(0, 100),
+            started: 0,
+        };
+        let core = Offer {
+            at: 11,
+            state: Box::new(Vec::new()),
+        };
+        let process = |state: &mut Vec<Seen>, t: &mut Tick<'_>, _: &u64| {
+            state.push(seen(t));
+            Outcome::Write
+        };
+        let stop = AtomicBool::new(false);
+        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Handed { at: 13 });
+        assert_eq!(handed.load(Ordering::SeqCst), 13);
+        assert_eq!(a.log.advanced, [11, 12]);
+        let live = &taker.lock().unwrap().1;
+        assert_eq!(**live, [(11, Some(11)), (12, Some(12))]);
+    }
+
     // After every tick the copy judges the replay by the ticks run, the
-    // input time they hold and the wall time since the replay started.
+    // input time they hold and the wall time since the replay started,
+    // the instant the caller read when it took the lag, 2 ms before the
+    // replay thread reached its first tick.
     #[test]
     fn the_copy_judges_the_pace_after_every_tick() {
         fpenv::set();
@@ -720,6 +845,7 @@ mod tests {
             inputs: &inputs,
             log,
             history: ring(0, 100),
+            started: clock.now() - 2 * MS,
         };
         let (mut giver, _taker) = slot();
         let core = Offer {
@@ -737,9 +863,9 @@ mod tests {
         assert_eq!(
             judged,
             [
-                (1, TICK, 5 * MS),
-                (2, 2 * TICK, 10 * MS),
-                (3, 3 * TICK, 15 * MS)
+                (1, TICK, 7 * MS),
+                (2, 2 * TICK, 12 * MS),
+                (3, 3 * TICK, 17 * MS)
             ]
         );
     }
@@ -757,6 +883,7 @@ mod tests {
             inputs: &inputs,
             log: fails(20),
             history: ring(0, 100),
+            started: 0,
         };
         let stop = AtomicBool::new(false);
         let (mut giver, _taker) = slot();
@@ -790,6 +917,7 @@ mod tests {
             inputs: &inputs,
             log: fails(20),
             history: ring(0, 100),
+            started: 0,
         };
         let (mut giver, _taker) = slot();
         let core = Offer {
@@ -829,6 +957,7 @@ mod tests {
                     inputs: &inputs,
                     log: Script::default(),
                     history,
+                    started: 0,
                 };
                 let core = Offer {
                     at: 11,
@@ -906,6 +1035,7 @@ mod tests {
             inputs: &inputs,
             log,
             history: ring(9, 100),
+            started: 0,
         };
         let clock = clocked(due(100), true);
         let (mut giver, _taker) = slot();
