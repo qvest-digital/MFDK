@@ -3,7 +3,7 @@
 //! the process writes its flow until a SIGTERM, then removes it and exits
 //! 0, or exits 75 on a domain it cannot open.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -425,11 +425,32 @@ impl Set {
         runtime.block_on(Witness::start(params)).unwrap()
     }
 
-    /// Runs every engine until each writes its member flow, the set forms
-    /// and every engine commits ticks alike, then ends each with a
-    /// SIGTERM, exit 0.
-    fn run(&self) {
-        let mut children = Engines(
+    /// Has every engine read the StatefulSet `tc` from an API server on
+    /// `runtime`, which answers with `update` as its update revision; each
+    /// engine's pod runs revision `tc-1`.
+    fn api(&mut self, runtime: &tokio::runtime::Runtime, update: &str) {
+        let sa = self.dir.join("sa");
+        fs::create_dir_all(&sa).unwrap();
+        fs::copy(self.dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
+        fs::write(sa.join("token"), "token").unwrap();
+        let answer = format!(
+            r#"{{"spec":{{"replicas":{}}},"status":{{"updateRevision":"{update}"}},"metadata":{{}}}}"#,
+            self.engines.len()
+        );
+        let port = api(&self.dir, runtime, answer);
+        for b in &mut self.engines {
+            b.set("KUBERNETES_SERVICE_HOST", "127.0.0.1");
+            b.set("KUBERNETES_SERVICE_PORT", &port.to_string());
+            b.set("MFDK_SERVICE_ACCOUNT", &sa.display().to_string());
+            b.set("MFDK_NAMESPACE", "ns");
+            b.set("MFDK_REVISION", "tc-1");
+        }
+    }
+
+    /// Starts every engine and waits until each writes its member flow,
+    /// turns ready and commits ticks alike with the others.
+    fn start(&self) -> Engines {
+        let children = Engines(
             self.engines
                 .iter()
                 .map(|b| {
@@ -454,6 +475,15 @@ impl Set {
             wait_for(lines, "mfdk: ready");
         }
         self.commit_alike(self.engines.len());
+        children
+    }
+
+    /// Runs every engine until each writes its member flow, the set forms
+    /// and every engine commits ticks alike, then ends each with a
+    /// SIGTERM, exit 0: with no API to read, each finds every other engine
+    /// departing.
+    fn run(&self) {
+        let mut children = self.start();
         for (child, _) in &mut children.0 {
             // SAFETY: kill reads its two integer arguments.
             assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
@@ -555,6 +585,65 @@ const WITNESS_START: Timing = Timing {
     cap: 50_000_000,
 };
 
+/// An API server on loopback, under the set's CA in `dir`, run on
+/// `runtime`: it answers a GET of the StatefulSet `tc` in namespace `ns`
+/// with `answer` and every other request with 404. Returns its port.
+fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(ring::default_provider());
+    let chain = CertificateDer::pem_file_iter(dir.join("cert.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(dir.join("key.pem")).unwrap();
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    runtime.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, answer) = (acceptor.clone(), answer.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut buf = [0; 1024];
+                    match tls.read(&mut buf).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let path = "GET /apis/apps/v1/namespaces/ns/statefulsets/tc HTTP/1.1\r\n";
+                let reply = match request.starts_with(path.as_bytes()) {
+                    true => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}",
+                        answer.len()
+                    ),
+                    false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                };
+                let _ = tls.write_all(reply.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
 /// An instance CA and one leaf for every voter, as PEM files in `dir`.
 fn pki(dir: &Path) {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -629,4 +718,116 @@ fn an_engine_outside_the_set_the_profile_allows_is_refused() {
     let b = &mut set.engines[0];
     b.set("MFDK_ENGINES", "3");
     refused(&b.run(), "MFDK_ENGINES 3: 2 + W runs 2 engines");
+}
+
+// A roll SIGTERMs one engine of three. The API says its pod does not run
+// the update revision, so it departs through the gate: it turns unready,
+// its Departure commits, it writes until A and leaves with exit 0, its
+// member flow removed. Every grain two engines committed is the same,
+// and the other two commit through A and on, so the merge reads no
+// splice.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_rolled_departs_while_the_set_commits_on() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut set = Set::new("roll", 3, false);
+    set.api(&runtime, "tc-2");
+    let mut children = set.start();
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
+    let mxl = Mxl::new(&libmxl);
+    let rate = Rate::new(50, 1).unwrap();
+    let readers: Vec<_> = (0..3)
+        .map(|k| {
+            let member = member_flow_id(FLOW, k);
+            domain.reader(&member, Format::Data, rate).unwrap()
+        })
+        .collect();
+    let k = 2;
+    let (child, lines) = &mut children.0[k];
+    let sent = Instant::now();
+    // SAFETY: kill reads its two integer arguments.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    // The grains each engine committed, by tick, from the SIGTERM until
+    // ten ticks the other two committed after the exit.
+    let mut grains: BTreeMap<u64, [Option<Vec<u8>>; 3]> = BTreeMap::new();
+    let mut exited = None;
+    loop {
+        for (i, r) in readers.iter().enumerate() {
+            let Ok(head) = r.head() else { continue };
+            for t in head.saturating_sub(8)..=head {
+                if let Ok(g) = r.grain(t) {
+                    grains.entry(t).or_default()[i] = Some(g.payload.to_vec());
+                }
+            }
+        }
+        if exited.is_none()
+            && let Some(status) = child.try_wait().unwrap()
+        {
+            exited = Some((status.code(), mxl.index_at(rate, mxl.now())));
+        }
+        if let Some((_, at)) = exited {
+            let both = grains
+                .range(at..)
+                .filter(|(_, g)| g[0].is_some() && g[1].is_some());
+            if both.count() >= 10 {
+                break;
+            }
+        }
+        // A departure ends within its grace, T_gate + T_drain + 10 s.
+        assert!(
+            exited.is_some() || sent.elapsed() < Duration::from_secs(150),
+            "engine {k} still departs past its grace"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(exited.unwrap().0, Some(0));
+    // It turns unready at the gate, before its Departure commits.
+    let said: Vec<String> = lines.iter().collect();
+    let mut order = [
+        "mfdk: departing: roll, gated",
+        "mfdk: departure: waiting at the gate",
+        "mfdk: not ready",
+        "mfdk: departure: its Departure committed, writing until ",
+        "mfdk: departure: leaving",
+    ]
+    .into_iter()
+    .peekable();
+    for l in &said {
+        order.next_if(|&p| l.starts_with(p));
+    }
+    assert_eq!(order.next(), None, "{said:#?}");
+    assert!(!said.iter().any(|l| l.contains("unfinished")), "{said:#?}");
+    let a: u64 = said
+        .iter()
+        .find_map(|l| l.strip_prefix("mfdk: departure: its Departure committed, writing until "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let member = member_flow_id(FLOW, k as u32);
+    assert!(
+        !set.dir
+            .join("mxl")
+            .join(format!("{member}.mxl-flow"))
+            .exists()
+    );
+    for (t, g) in &grains {
+        let committed: Vec<&Vec<u8>> = g.iter().flatten().collect();
+        assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {t}");
+        if g[k].is_some() {
+            assert!(mxl.time_of(rate, *t) < a, "tick {t} committed from A on");
+        }
+    }
+    let both = |t: &u64| grains[t][0].is_some() && grains[t][1].is_some();
+    let starts: Vec<u64> = grains
+        .keys()
+        .filter(|t| both(t))
+        .map(|&t| mxl.time_of(rate, t))
+        .collect();
+    assert!(starts.iter().any(|&s| s < a), "no tick committed before A");
+    assert!(
+        starts.iter().any(|&s| s >= a),
+        "no tick committed from A on"
+    );
 }

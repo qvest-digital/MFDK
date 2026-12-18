@@ -18,6 +18,9 @@
 //!                                        release the writers: the member
 //!                                        flows go
 //!   all of it within T_drain, else exit 0
+//!   a replica's SIGTERM: classify, hand over, unready, its Departure,
+//!   write until A and the skew budget past it, then stop the lane;
+//!   the release within the grace's 10 s past T_drain, else exit 0
 //!   exit 0, or the lane's code
 //! ```
 //!
@@ -43,6 +46,7 @@ use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
 use mfdk_replica::baseline::Splice;
+use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
 use mfdk_rt::lane::{
@@ -477,17 +481,17 @@ fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<C
     })
 }
 
-/// Ends the process once T_drain passed after a signal, with exit 0 and a
-/// termination message naming the step left. `_exit` runs neither atexit
-/// handlers nor libmxl's static destructors, which a thread still inside
-/// libmxl could crash in.
-fn drained_out(execution: &str, joined: bool) -> ! {
+/// Ends the process once `bound` passed after the lane was asked to stop,
+/// with exit 0 and a termination message naming the step left. `_exit`
+/// runs neither atexit handlers nor libmxl's static destructors, which a
+/// thread still inside libmxl could crash in.
+fn drained_out(execution: &str, joined: bool, bound: Duration) -> ! {
     let step = if joined {
         "the lane did not release its writers".to_owned()
     } else {
         format!("the {execution} thread did not stop")
     };
-    let _ = Exit::new(CLEAN, format!("drain: {step} within {T_DRAIN:?}")).finish();
+    let _ = Exit::new(CLEAN, format!("drain: {step} within {bound:?}")).finish();
     // SAFETY: _exit takes an integer and ends the process.
     unsafe { libc::_exit(0) }
 }
@@ -779,13 +783,17 @@ where
                 }
             }
         };
-        let mut term = None;
+        // When the lane was asked to stop, and how long its thread and the
+        // release of its writers may take from then.
+        let mut term: Option<(Instant, Duration)> = None;
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
+        let mut draining: Option<Drain> = None;
+        let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
         while !lane_end.is_finished() {
-            if let Some(at) = term {
-                if Instant::now().duration_since(at) > T_DRAIN {
-                    drained_out(execution, joined.load(Ordering::Acquire));
+            if let Some((at, bound)) = term {
+                if Instant::now().duration_since(at) > bound {
+                    drained_out(execution, joined.load(Ordering::Acquire), bound);
                 }
                 thread::sleep(POLL);
                 continue;
@@ -795,11 +803,40 @@ where
                 let _ = lane_end.join();
                 return stopped;
             }
-            if let Some(signal) = wait_signal(signals, POLL) {
+            if let (Some(d), Some((r, _))) = (draining.as_mut(), &replica) {
+                let step = r.drain(d);
+                let line = departure(&step, d.timed_out());
+                if line != told {
+                    eprintln!("mfdk: departure: {line}");
+                    told = line;
+                }
+                match step {
+                    Step::HandOver => {}
+                    Step::Wait { .. } | Step::Write { .. } => unready = true,
+                    Step::Leave(left) => {
+                        report_ready(false);
+                        unfinished = left;
+                        stop.store(true, Ordering::Release);
+                        term = Some((Instant::now(), Duration::from_nanos(MARGIN)));
+                        continue;
+                    }
+                }
+                thread::sleep(POLL);
+            } else if let Some(signal) = wait_signal(signals, POLL) {
                 eprintln!("mfdk: signal {signal}, draining");
-                report_ready(false);
-                stop.store(true, Ordering::Release);
-                term = Some(Instant::now());
+                match &replica {
+                    Some((r, _)) => {
+                        let d = r.depart(|n| env::var(n).ok(), r.departure);
+                        let gate = if d.gated() { ", gated" } else { "" };
+                        eprintln!("mfdk: departing: {}{gate}", class_name(d.class()));
+                        draining = Some(d);
+                    }
+                    None => {
+                        report_ready(false);
+                        stop.store(true, Ordering::Release);
+                        term = Some((Instant::now(), T_DRAIN));
+                    }
+                }
                 continue;
             }
             // Read before the reports, so that a tick reported by `now`
@@ -831,11 +868,18 @@ where
                 let name = &booking.inputs[input].name;
                 eprintln!("mfdk: input {name}: {}", not_opened(&absent));
             }
-            report_ready(threads.fifo() && ready(&schedule, settled.newest, now));
+            report_ready(!unready && threads.fifo() && ready(&schedule, settled.newest, now));
         }
-        lane_end
+        let ended = lane_end
             .join()
-            .unwrap_or_else(|_| Exit::error("the lane's release panicked"))
+            .unwrap_or_else(|_| Exit::error("the lane's release panicked"));
+        match unfinished {
+            Some(left) if ended.code == CLEAN => Exit::new(
+                CLEAN,
+                format!("departure: {} unfinished within T_drain", left_undone(left)),
+            ),
+            _ => ended,
+        }
     });
     if let Some((r, _)) = replica {
         r.stop();
@@ -884,6 +928,44 @@ impl Drop for Control<'_> {
         for (_, h) in self.0.drain(..) {
             let _ = h.join();
         }
+    }
+}
+
+/// A departure's class as its line on stderr names it.
+fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Roll => "roll",
+        Class::Eviction => "eviction",
+        Class::ScaleIn => "scale-in",
+        Class::Stop => "stop",
+        Class::AllDeparting => "all departing",
+        Class::Unknown => "unknown",
+    }
+}
+
+/// The line a departure's step writes to stderr as it changes;
+/// `timed_out` is `departure_gate_timeout`.
+fn departure(step: &Step, timed_out: bool) -> String {
+    let timeout = if timed_out {
+        ", departure_gate_timeout"
+    } else {
+        ""
+    };
+    match step {
+        Step::HandOver => format!("handing the leadership over{timeout}"),
+        Step::Wait { gated: true } => "waiting at the gate".into(),
+        Step::Wait { gated: false } => format!("waiting for its Departure{timeout}"),
+        Step::Write { until } => format!("its Departure committed, writing until {until}"),
+        Step::Leave(None) => "leaving".into(),
+        Step::Leave(Some(left)) => format!("leaving, {} unfinished", left_undone(*left)),
+    }
+}
+
+fn left_undone(left: Unfinished) -> &'static str {
+    match left {
+        Unfinished::HandOver => "the hand-over",
+        Unfinished::Departure => "the commit of its Departure",
+        Unfinished::Write => "the writes until A and the skew budget past it",
     }
 }
 

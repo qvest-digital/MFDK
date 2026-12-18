@@ -21,6 +21,9 @@
 //! scheduler:   Watch --ClockSteps--> Decider: Contact::clock_step before
 //!                                    the next tick is decided
 //! store refused a write: emptied when full, exit 70; else its code
+//! SIGTERM: depart::begin classifies, depart::drive steps the Drain;
+//!          the leader stamps each Departure the gate passes, and
+//!          removes voters whose scale-in Departure committed
 //! ```
 //!
 //! Its peers come from the environment, keyed by node id, until the
@@ -46,8 +49,10 @@ use std::time::Duration;
 
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Tick, Timing};
+use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
+use mfdk_replica::kube::Kube;
 use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{Endpoint, Network, Refusal, serve};
@@ -81,6 +86,11 @@ pub const W_NS: u64 = 8 * MS;
 pub const G_NS: u64 = 6 * MS;
 /// How often the leader takes its turn.
 const TURN: Duration = Duration::from_millis(100);
+/// The largest hold D, the writer jitter `J_w` and the default skew budget
+/// of a set's merged outputs, in ns.
+const D_MAX: u64 = 10 * MS;
+const J_W: u64 = MS / 5;
+const SKEW: u64 = 40 * MS;
 /// The ticks and the answers in flight between a lane's fence and its
 /// decider.
 const IN_FLIGHT: usize = 64;
@@ -119,6 +129,14 @@ impl State for Live {
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.get().decode(bytes)
     }
+}
+
+/// The skew budget a departing engine withholds for past its A: the
+/// largest any merged output of the set holds, `2 (D + w + 2g + J_w)` at
+/// the largest D, rounded up to 0.1 ms, and at least the default 40 ms.
+pub fn skew(timing: &Timing) -> u64 {
+    let budget = 2 * (D_MAX + timing.w + 2 * timing.g + J_W);
+    budget.next_multiple_of(MS / 10).max(SKEW)
 }
 
 /// Another voter of the set, as `MFDK_PEERS` lists it.
@@ -180,6 +198,9 @@ pub struct Replica {
     /// withholding every tick, for restart empty, which this version does
     /// not run.
     pub emptied: bool,
+    /// Its place in the set for a departure: an engine, at 2 + W or not,
+    /// the grace of its pod and the set's skew budget.
+    pub departure: Set,
     /// Ticks the contact core committed after the lane withheld them, so
     /// their member flows hold INVALID: the fence took each answer once it
     /// had moved on to a later tick.
@@ -348,6 +369,12 @@ impl Replica {
             commands,
             state_missing,
             emptied,
+            departure: Set {
+                role: Role::Engine,
+                two_plus_w: s.replica.witness,
+                grace: depart::grace(s.replica.witness),
+                skew: skew(&s.timing),
+            },
             committed_late: Arc::default(),
             keys,
             refusals: Mutex::new(refusals),
@@ -409,6 +436,10 @@ impl Replica {
                 eprintln!("mfdk: output {output} unit {unit}: no strict majority hash");
             }
             entries.extend(verdicts);
+            entries.extend(
+                self.exchange
+                    .with(|c, now| leader.depart(math, c, term, now)),
+            );
             let unresolved = self
                 .exchange
                 .with(|c, now| !c.unresolved_anywhere(now).is_empty());
@@ -450,6 +481,31 @@ impl Replica {
                 }
             }
         }
+    }
+
+    /// Starts this engine's departure at SIGTERM ([`depart::begin`]): the
+    /// API of the pod `var` describes is read within the classification
+    /// budget. Outside a cluster, or on an API error, which goes to
+    /// stderr, the departure classifies from contact.
+    pub fn depart(&self, var: impl Fn(&str) -> Option<String>, set: Set) -> Drain {
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        let kube = Kube::from_env(var, provider)
+            .inspect_err(|e| eprintln!("mfdk: departure: the API: {e}"))
+            .ok()
+            .flatten();
+        let api = async {
+            let read = kube.as_ref()?.statefulset().await;
+            read.inspect_err(|e| eprintln!("mfdk: departure: the API: {e}"))
+                .ok()
+        };
+        self.runtime
+            .block_on(depart::begin(&self.exchange, api, set))
+    }
+
+    /// The step of `drain` now, taken ([`depart::drive`]).
+    pub fn drain(&self, drain: &mut Drain) -> Step {
+        depart::drive(drain, &self.raft, &self.exchange)
     }
 
     /// The exit the replica's log stopped with, if it did: a write the
@@ -515,7 +571,9 @@ impl Form {
     /// then declined, no longer a refusal it exits on. A leader within its
     /// quorum then enters the first timing entry, adds every peer the
     /// configuration lacks as a learner and promotes learners by
-    /// [`membership::next`], each that reports the set's config hash.
+    /// [`membership::next`], each that reports the set's config hash. Two
+    /// voters whose scale-in `Departure` committed lower the voter count
+    /// it steps towards by two, and are removed.
     async fn turn(&mut self) {
         let m = self.raft.metrics().borrow().clone();
         let timing_known = !self.commands.get().observed().timing.is_empty();
@@ -578,7 +636,13 @@ impl Form {
                 .collect()
         });
         let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
-        let to = membership::next(&voters, &learners, &[], self.target, timing_known);
+        let leaving: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
+        let leaving: Vec<NodeId> = leaving.into_iter().filter(|v| voters.contains(v)).collect();
+        let target = match leaving.is_empty() {
+            true => self.target,
+            false => self.target.min(voters.len() - leaving.len()),
+        };
+        let to = membership::next(&voters, &learners, &leaving, target, timing_known);
         if let Some(to) = to {
             let _ = self.raft.change_membership(to, false).await;
         }
@@ -935,6 +999,24 @@ mod tests {
         }
         assert_eq!(fence.decide(&held(5), 0), Some(true));
         assert_eq!(late.load(Ordering::Relaxed), 1);
+    }
+
+    // A departing engine withholds past A for the largest skew budget a
+    // merged output of its set holds: the chart's 60.4 ms for an output
+    // that is not L3 at w 8 ms and g 6 ms, rounded up to 0.1 ms, and the
+    // default 40 ms where that is more.
+    #[test]
+    fn a_departure_withholds_for_the_largest_skew_budget_of_the_set() {
+        let t = Timing {
+            w: 8 * MS,
+            g: 6 * MS,
+            d: 4 * MS,
+            m: 0,
+            cap: 80 * MS,
+        };
+        assert_eq!(skew(&t), 60_400_000);
+        assert_eq!(skew(&Timing { g: 6 * MS + 1, ..t }), 60_500_000);
+        assert_eq!(skew(&Timing { g: 0, ..t }), 40 * MS);
     }
 
     // A store digest is the hex of a command's sha256 entry.
