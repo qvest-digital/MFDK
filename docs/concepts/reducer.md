@@ -20,7 +20,8 @@ reducer thread, once per tick k, at T(k) - (w + 2g)
             (from_args), applied on a copy of the state (apply), bound
             by the state's maxBytes
   locked:   Commands::record: the state at T(k)
-  unlocked: derive, if the state changed
+  unlocked: derive, if the state changed or was loaded, or a halt
+            ended
   push Slot { from: k, params } ----params ring----> tick thread:
   cover tick k                                        take(k) at k
                                                       process
@@ -107,5 +108,5 @@ past its `expires` leaves without applying, recorded `expired`.
   core's timing does, and so does each later apply deadline.
 - A singleton has no log yet: it runs every tick with the params of the
   default state.
-- The reset plan's swap of a `Default` signal state at a restart
-  empty.
+- The reset plan at restart empty, which swaps in a `Default` signal
+  state.

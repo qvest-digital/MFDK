@@ -9,7 +9,8 @@
 //!   timeline (Commands)            by (apply point, log index,
 //!                                    position): from_args, apply
 //!                                  lock: Commands::record
-//!                                  derive, if the state changed
+//!                                  derive, if the state changed,
+//!                                    was loaded or a halt ended
 //!                                  push Slot { from: k } -------->  take(k)
 //!                                    (no params: halted, withheld)  process
 //!                                  cover k + 1
