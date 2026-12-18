@@ -1247,7 +1247,7 @@ fn lead_min(t: &mfdk_replica::contact::Timing) -> u64 {
 }
 
 /// The length of a tick of `block` indices at `rate`, in ns.
-fn tick_ns(rate: Rate, block: u64) -> u64 {
+pub(crate) fn tick_ns(rate: Rate, block: u64) -> u64 {
     let ns = u128::from(block) * 1_000_000_000 * u128::from(rate.denominator().unsigned_abs());
     u64::try_from(ns / u128::from(rate.numerator().unsigned_abs().max(1))).unwrap_or(u64::MAX)
 }
@@ -1452,40 +1452,17 @@ fn margin(inputs: &[InputSpec], flow_rate: impl Fn(&str) -> Option<Rate>) -> u64
         .unwrap_or(0)
 }
 
-/// The margin a replicated leader's hold cap counts: [`margin`] with each
-/// continuous input at the largest margin any flow rate gives it, its floor
-/// if set, else 12 ms or two ticks, `two_ticks` in ns, whichever is longer.
-/// A flow rate holds a sample in every tick, so its period is at most one
-/// tick. It needs no flow, so every replica counts the same M, at least the
-/// one it starts with: the cap is never early, and up to that bound late.
-fn cap_margin(inputs: &[InputSpec], two_ticks: u64) -> u64 {
-    inputs
-        .iter()
-        .map(|spec| {
-            if spec.format.discrete() {
-                spec.margin(spec.rate)
-            } else {
-                spec.floor.unwrap_or(two_ticks.max(12_000_000))
-            }
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-/// The lane's schedule at `timing`, and a replicated leader's copy of it:
-/// every tick's instants, at the margin its hold cap counts
-/// ([`cap_margin`]).
+/// The lane's schedule at `timing`, and a replicated leader's copy of it at
+/// the margin its hold cap counts ([`replica::Capped`]).
 fn schedules<M: IndexMath + Copy>(
     math: M,
     (rate, block, depth): (Rate, u64, u8),
     (continuous, profile): (bool, Profile),
     timing: Timing,
     inputs: &[InputSpec],
-) -> Result<(Schedule<M>, Schedule<M>), ScheduleError> {
+) -> Result<(Schedule<M>, replica::Capped<M>), ScheduleError> {
     let schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)?;
-    let mut held = schedule;
-    held.raise_margin(cap_margin(inputs, tick_ns(rate, block.saturating_mul(2))))?;
-    Ok((schedule, held))
+    Ok((schedule, replica::Capped::new(schedule, inputs, block)?))
 }
 
 #[cfg(test)]
@@ -2147,7 +2124,10 @@ mod tests {
             };
             let shape = (false, Profile::Replicated);
             let (lane, leader) = schedules(Harness, (fifty, 1, 1), shape, timing, &mic).unwrap();
-            (lane.times(10).unwrap().due, leader.times(10).unwrap().due)
+            (
+                lane.times(10).unwrap().due,
+                leader.schedule().times(10).unwrap().due,
+            )
         };
         let (absent, present) = (margin(&mic, |_| None), margin(&mic, khz48));
         assert_eq!((absent, present), (0, 12_000_000));
@@ -2178,7 +2158,10 @@ mod tests {
         assert_eq!(with_flow, 66_733_333);
         let (_, leader) = schedules(0);
         let (voter, _) = schedules(with_flow);
-        assert_eq!(leader.times(10).unwrap().due, voter.times(10).unwrap().due);
+        assert_eq!(
+            leader.schedule().times(10).unwrap().due,
+            voter.times(10).unwrap().due
+        );
     }
 
     // A replica's withheld tick is written INVALID, so it does not count as

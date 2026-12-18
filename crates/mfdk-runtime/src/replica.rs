@@ -69,9 +69,9 @@ use mfdk_replica::{Error, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
-use mfdk_rt::lane::{Fence, Held};
+use mfdk_rt::lane::{Fence, Held, InputSpec};
 use mfdk_rt::ring::{Consumer, Producer, ring};
-use mfdk_rt::schedule::Schedule;
+use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
 use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
 use serde_json::Value;
@@ -451,11 +451,12 @@ impl Replica {
     /// [`TURN`].
     pub fn lead<M: IndexMath>(
         &self,
-        schedule: &Schedule<M>,
+        schedule: &Capped<M>,
         splices: &[Splice],
         (tick_rate, lead_min): (Rate, u64),
         stop: &AtomicBool,
     ) {
+        let schedule = schedule.schedule();
         let math = schedule.math();
         let mut unattributed = None;
         while !stop.load(Ordering::Acquire) {
@@ -658,6 +659,51 @@ impl Replica {
     pub fn stop(self) {
         let _ = self.runtime.block_on(self.raft.shutdown());
         self.runtime.shutdown_background();
+    }
+}
+
+/// A lane's schedule at the margin a replicated leader's hold cap counts,
+/// the only schedule [`Replica::lead`] takes: each discrete input at its
+/// margin, and each continuous one at the largest margin any flow rate
+/// gives it, its floor if set, else 12 ms or two ticks, whichever is
+/// longer. A flow rate holds a sample in every tick, so its period is at
+/// most one tick. It needs no flow, so every replica counts the same M, at
+/// least the one it starts with: the cap is never early, and up to that
+/// bound late.
+#[derive(Debug, Clone, Copy)]
+pub struct Capped<M>(Schedule<M>);
+
+impl<M: IndexMath + Copy> Capped<M> {
+    /// `schedule`, of ticks of `block` indices, at the margin the hold cap
+    /// counts for `inputs`.
+    pub fn new(
+        schedule: Schedule<M>,
+        inputs: &[InputSpec],
+        block: u64,
+    ) -> Result<Capped<M>, ScheduleError> {
+        // Two ticks in one division, as the lane counts two periods.
+        let two_ticks = crate::tick_ns(schedule.rate(), block.saturating_mul(2));
+        let margin = inputs
+            .iter()
+            .map(|spec| {
+                if spec.format.discrete() {
+                    spec.margin(spec.rate)
+                } else {
+                    spec.floor.unwrap_or(two_ticks.max(12_000_000))
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let mut capped = schedule;
+        capped.raise_margin(margin)?;
+        Ok(Capped(capped))
+    }
+}
+
+impl<M> Capped<M> {
+    /// Every tick's instants at that margin.
+    pub fn schedule(&self) -> &Schedule<M> {
+        &self.0
     }
 }
 

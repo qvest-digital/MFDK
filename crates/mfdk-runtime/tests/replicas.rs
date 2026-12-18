@@ -58,6 +58,10 @@ fn schedule() -> Schedule<mfdk_time::Harness> {
     .unwrap()
 }
 
+fn capped() -> mfdk_runtime::replica::Capped<mfdk_time::Harness> {
+    mfdk_runtime::replica::Capped::new(schedule(), &[], 1).unwrap()
+}
+
 /// Whether `e` is the timing entry of [`TIMING`].
 fn timing(e: &LogEntry) -> bool {
     let EntryPayload::Normal(bytes) = &e.payload else {
@@ -354,7 +358,7 @@ fn the_leader_names_a_ready_engine_first() {
         let _stop = Stop(&stop);
         for r in &replicas {
             let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&schedule(), splices, (rate, lead_min), stop));
+            s.spawn(move || r.lead(&capped(), splices, (rate, lead_min), stop));
         }
         // Every rank is 0 until a naming applies.
         let mut until = |what: &str, done: &dyn Fn() -> bool| {
@@ -422,7 +426,7 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
         let _stop = Stop(&stop);
         for r in &replicas {
             let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&schedule(), splices, (rate, lead_min), stop));
+            s.spawn(move || r.lead(&capped(), splices, (rate, lead_min), stop));
         }
         while (0..3).any(|k| matches!(state(k), (None, ..) | (_, Some(_), _))) {
             alive("a baseline with every engine in");
@@ -519,7 +523,7 @@ fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
         let _stop = Stop(&stop);
         for r in replicas {
             let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&schedule(), splices, (rate, lead_min), stop));
+            s.spawn(move || r.lead(&capped(), splices, (rate, lead_min), stop));
         }
         f()
     })
