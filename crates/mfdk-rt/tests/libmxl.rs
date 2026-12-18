@@ -2708,11 +2708,21 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
     });
     assert!(!writing.load(Ordering::Acquire));
     assert_eq!(reopened, 2, "opened when it appeared and when recreated");
-    // A test thread is not SCHED_FIFO, so a tick may commit late.
+    // A test thread is not SCHED_FIFO, so a tick may commit late, or be
+    // computed past its last instant and written with the fill. No read
+    // of the stopped or recreated input fails.
+    assert!(
+        fates.iter().all(|&(_, fate)| matches!(
+            fate,
+            Fate::Committed | Fate::Late | Fate::Filled(Reason::Late)
+        )),
+        "{fates:?}"
+    );
+    // Not every tick is filled: the lane reads both inputs.
     assert!(
         fates
             .iter()
-            .all(|&(_, fate)| matches!(fate, Fate::Committed | Fate::Late)),
+            .any(|&(_, fate)| matches!(fate, Fate::Committed | Fate::Late)),
         "{fates:?}"
     );
     // Ticks past the input's last grain repeat all of it, flagged by the
