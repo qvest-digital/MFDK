@@ -433,8 +433,8 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within 120 s");
+    let deadline = Instant::now() + STUCK;
+    let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within {STUCK:?}");
     // Each engine hashes the grain of each tick before deciding it; the
     // tick and whether each engine committed it.
     let mut tick = 0;
@@ -602,8 +602,9 @@ fn depart(replicas: &[Replica], k: usize, fences: &mut [Lane], tick: &mut u64) -
     };
     let mut drain = r.depart(|_| None, set);
     let mut steps: Vec<Step> = Vec::new();
-    // The Drain bounds the departure: it leaves by T_gate and T_drain.
-    // The deadline only ends a departure that never leaves.
+    // The Drain bounds the departure: it leaves by T_gate and T_drain,
+    // together 140 s, longer than STUCK. The deadline, about twice that,
+    // only ends a departure that never leaves.
     let deadline = Instant::now() + Duration::from_secs(300);
     let a = loop {
         assert!(Instant::now() < deadline, "never left: {steps:?}");
@@ -739,7 +740,7 @@ fn engines_scaled_in_are_removed_from_the_voters() {
             (voters, learners)
         };
         let alone = (BTreeSet::from([replicas[l].id]), BTreeSet::new());
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let deadline = Instant::now() + STUCK;
         while members().0 != alone.0 {
             assert!(
                 Instant::now() < deadline,
