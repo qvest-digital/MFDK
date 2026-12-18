@@ -18,18 +18,33 @@
 //! MFDK_TLS_CA          PEM certificate of the instance CA
 //! ```
 //!
-//! Exit codes: 78 for a configuration, store or wire version it refuses,
-//! 70 for `store_full` and `log_stranded`, 1 for anything else.
+//! On SIGTERM it departs: it classifies against its own StatefulSet,
+//! `MFDK_STATEFULSET`, through the API (`mfdk_replica::kube`), hands the
+//! leadership over if it leads, asks for its `Departure`, which a roll
+//! waits for at the gate up to the grace less `T_drain` and 10 s, and
+//! leaves once it committed; it writes nothing, so it waits for no A.
+//!
+//! Exit codes: 0 once departed, with a termination message naming a step
+//! a deadline cut short; 78 for a configuration, store or wire version it
+//! refuses, 70 for `store_full` and `log_stranded`, 1 for anything else.
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
+use std::{mem, ptr};
 
 use mfdk_replica::contact::Timing;
+use mfdk_replica::exchange::tai_now;
+use mfdk_replica::kube::Kube;
 use mfdk_replica::witness::{Params, Peer, Witness};
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MS: u64 = 1_000_000;
+/// How often the witness applies its rules.
+const TURN: Duration = Duration::from_millis(100);
+/// Where Kubernetes reads a container's termination message.
+const TERMINATION_LOG: &str = "/dev/termination-log";
 
 /// The timing the contact core holds until the log gives the values in
 /// force: the longest hold D and the least lead cap, with w and g above
@@ -91,7 +106,41 @@ fn params() -> Result<Params, String> {
     })
 }
 
+/// Blocks SIGTERM, SIGINT and SIGHUP on the calling thread, before any
+/// other thread exists, so every thread inherits the mask and only
+/// [`signal`] takes them.
+fn block_signals() -> libc::sigset_t {
+    // SAFETY: `set` is initialised by sigemptyset before any other call
+    // reads it; pthread_sigmask copies it.
+    unsafe {
+        let mut set = mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, s);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
+        set
+    }
+}
+
+/// Whether a signal of `set` arrived within [`TURN`].
+fn signal(set: &libc::sigset_t) -> bool {
+    let ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: TURN.as_nanos() as _,
+    };
+    // SAFETY: `set` and `ts` are valid for the call; no siginfo is asked
+    // for.
+    unsafe { libc::sigtimedwait(set, ptr::null_mut(), &ts) > 0 }
+}
+
+fn exit(e: mfdk_replica::Error) -> ExitCode {
+    eprintln!("mfdk-witness: {e}");
+    ExitCode::from(e.exit_code())
+}
+
 fn main() -> ExitCode {
+    let signals = block_signals();
     let params = match params() {
         Ok(p) => p,
         Err(e) => {
@@ -103,12 +152,45 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("a runtime");
-    let e = runtime.block_on(async {
-        match Witness::start(params).await {
-            Ok(mut w) => w.run().await,
-            Err(e) => e,
+    let mut w = match runtime.block_on(Witness::start(params)) {
+        Ok(w) => w,
+        Err(e) => return exit(e),
+    };
+    loop {
+        if let Err(e) = runtime.block_on(w.turn(tai_now())) {
+            return exit(e);
         }
-    });
-    eprintln!("mfdk-witness: {e}");
-    ExitCode::from(e.exit_code())
+        if signal(&signals) {
+            break;
+        }
+    }
+    eprintln!("mfdk-witness: signal, departing");
+    #[allow(deprecated)]
+    let provider = Arc::new(ring::default_provider());
+    let api = |e: &dyn std::fmt::Display| eprintln!("mfdk-witness: departure: the API: {e}");
+    let kube = Kube::from_env(|n| std::env::var(n).ok(), provider)
+        .inspect_err(|e| api(e))
+        .ok()
+        .flatten();
+    let read = async {
+        kube.as_ref()?
+            .statefulset()
+            .await
+            .inspect_err(|e| api(e))
+            .ok()
+    };
+    let left = match runtime.block_on(w.depart(read)) {
+        Ok(left) => left,
+        Err(e) => return exit(e),
+    };
+    runtime.block_on(w.stop());
+    match left {
+        None => eprintln!("mfdk-witness: departed"),
+        Some(left) => {
+            let message = format!("departure: {left:?} unfinished within T_drain");
+            eprintln!("mfdk-witness: exit 0: {message}");
+            let _ = std::fs::write(TERMINATION_LOG, message);
+        }
+    }
+    ExitCode::SUCCESS
 }

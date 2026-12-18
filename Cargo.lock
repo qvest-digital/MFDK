@@ -1170,6 +1170,7 @@ dependencies = [
 name = "mfdk-witness"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "mfdk-replica",
  "tokio",
  "tokio-rustls",
