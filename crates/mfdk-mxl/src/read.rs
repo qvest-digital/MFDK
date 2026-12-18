@@ -224,6 +224,38 @@ impl<'d, 'l> Reader<'d, 'l> {
         Ok(GrainView { index, payload })
     }
 
+    /// Hands `each` the bytes of the flow's readable history, read once
+    /// through [`Reader::grain`] and [`Reader::samples`]: a discrete flow's
+    /// grains from `head - grainCount + 2` to the head, a continuous flow's
+    /// last `bufferLength / 2` samples of each channel. What does not read
+    /// is left out. libmxl maps a flow's files unpopulated, so a first read
+    /// of each page faults; reading them here, off RT, maps them.
+    pub fn history(&self, mut each: impl FnMut(&[u8])) {
+        let head = match self.head() {
+            Ok(head) if head != u64::MAX => head,
+            _ => return,
+        };
+        if self.format.discrete() {
+            let Ok(config) = self.config() else {
+                return;
+            };
+            // SAFETY: both variants of the union are plain integers, so any
+            // bytes are a valid value; a discrete flow's hold the discrete
+            // one.
+            let grains = unsafe { config.__bindgen_anon_1.discrete }.grainCount;
+            let from = head.saturating_sub(u64::from(grains).saturating_sub(2));
+            for index in from..=head {
+                if let Ok(view) = self.grain(index) {
+                    each(view.payload);
+                }
+            }
+        } else if let Ok(view) = self.samples(head.saturating_sub(self.ring / 2)..head) {
+            for channel in 0..view.channels() {
+                view.channel(channel).into_iter().for_each(&mut each);
+            }
+        }
+    }
+
     /// Reads the samples `range` of an audio flow, at least one, ending
     /// within [`sample_count`]'s bound.
     pub fn samples(&self, range: Range<u64>) -> Result<SampleView<'_>, Failure> {

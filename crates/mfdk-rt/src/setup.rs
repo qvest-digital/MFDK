@@ -3,7 +3,9 @@
 //! degraded step costs.
 //!
 //! [`process`] runs on the main thread before any other thread exists.
-//! [`thread`] runs first on each thread the MFDK starts:
+//! [`lock`] runs there once the lane is built and [`prefault`] wrote its
+//! buffers, so the memory lock holds what the build mapped. [`thread`]
+//! runs first on each thread the MFDK starts:
 //!
 //! | thread | denormal mode | CPU | policy |
 //! |---|---|---|---|
@@ -116,7 +118,7 @@ unsafe extern "C" {
 
 /// Runs the process steps on the calling thread, which has to be the only
 /// one, and returns their report and the CPUs to pin threads to. The
-/// memory lock comes last, so it holds what was mapped before it.
+/// memory lock is [`lock`]'s, once the buffers it is to hold exist.
 pub fn process(p: &Process<'_>) -> (Report, Option<Cpus>) {
     let mut r = Report::default();
     r.push("stack", stack());
@@ -164,8 +166,40 @@ pub fn process(p: &Process<'_>) -> (Report, Option<Cpus>) {
     );
     r.push("swap", swap());
     r.push("domain", memory_backed(p.domain, p.memory_fs));
-    r.push("mlock", mlock());
     (r, cpus)
+}
+
+/// Locks every page the process maps, after [`process`] and once the
+/// lane is built and prefaulted, so it holds what the build mapped, and
+/// adds the step to `r`. A later mapping of a thread's own, its stack, is
+/// locked by [`thread`].
+pub fn lock(r: &mut Report) {
+    r.push("mlock", mlock());
+}
+
+/// Writes every page `buf` spans once, keeping its bytes, so its first
+/// use on an RT thread takes no page fault: a page of a fresh allocation
+/// is mapped only when first written. The buffer need not start on a
+/// page: a byte every page from its first, and its last byte, reach every
+/// page it spans.
+pub fn prefault(buf: &mut [u8]) {
+    let last = buf.len().checked_sub(1);
+    for i in (0..buf.len()).step_by(fault::page_size()).chain(last) {
+        let byte = buf.as_mut_ptr().wrapping_add(i);
+        // SAFETY: `byte` lies within `buf`, which is valid for reads and
+        // writes; the volatile pair keeps the write in place.
+        unsafe { byte.write_volatile(byte.read_volatile()) };
+    }
+}
+
+/// Prefaults `buf` and locks the pages it spans: a buffer allocated
+/// after [`lock`], which holds only what was mapped before it. False
+/// where the lock is refused, as under the memlock limit.
+pub fn prefault_and_lock(buf: &mut [u8]) -> bool {
+    prefault(buf);
+    // SAFETY: mlock reads no memory; the range is `buf`'s, which the
+    // kernel rounds out to the pages it spans.
+    buf.is_empty() || unsafe { libc::mlock(buf.as_ptr().cast(), buf.len()) } == 0
 }
 
 /// What a thread asks of [`thread`].
@@ -180,6 +214,8 @@ pub struct Thread {
 }
 
 /// Runs the thread steps on the calling thread and adds them to `r`.
+/// The thread's stack is locked once it is pinned, which maps all of it
+/// on its CPU's node, so a deep call on RT takes no page fault.
 pub fn thread(t: &Thread, r: &mut Report) {
     if t.denormal {
         r.push(
@@ -208,6 +244,7 @@ pub fn thread(t: &Thread, r: &mut Report) {
             },
         );
     }
+    r.push("stack lock", stack_lock());
     if let Some(priority) = t.priority {
         r.push(
             "fifo",
@@ -699,6 +736,40 @@ fn fs_type(f_type: libc::c_long, listed: &[u64]) -> Step {
             Step::Active(format!("file system {t:#x}, listed as held in memory"))
         }
         t => Step::Degraded(format!("file system {t:#x} is not held in memory")),
+    }
+}
+
+/// Locks the calling thread's stack, a mapping made after [`lock`].
+fn stack_lock() -> Step {
+    let mut addr = ptr::null_mut::<libc::c_void>();
+    let mut size = 0usize;
+    // SAFETY: `attr` is initialised by pthread_getattr_np before
+    // pthread_attr_getstack reads it, and destroyed once; `addr` and `size`
+    // are valid out-pointers.
+    let status = unsafe {
+        let mut attr = mem::zeroed::<libc::pthread_attr_t>();
+        let mut status = libc::pthread_getattr_np(libc::pthread_self(), &mut attr);
+        if status == 0 {
+            status = libc::pthread_attr_getstack(&attr, &mut addr, &mut size);
+            libc::pthread_attr_destroy(&mut attr);
+        }
+        status
+    };
+    if status != 0 {
+        return Step::Degraded(format!(
+            "pthread_getattr_np: {}",
+            io::Error::from_raw_os_error(status)
+        ));
+    }
+    // SAFETY: mlock takes the range of the thread's own stack mapping,
+    // which outlives the call.
+    match unsafe { libc::mlock(addr, size) } {
+        0 => Step::Active(format!("{} KiB", size / 1024)),
+        _ => Step::Degraded(format!(
+            "{}: RLIMIT_MEMLOCK {} bytes",
+            io::Error::last_os_error(),
+            rlimit(libc::RLIMIT_MEMLOCK)
+        )),
     }
 }
 

@@ -10,7 +10,10 @@ blocking calls off the RT paths and keep content equal across nodes.
 ```mermaid
 flowchart LR
   PF["mfdk-preflight: CPU baseline"] -- exec --> P["setup::process on the main thread"]
-  P --> S["threads spawned"]
+  P --> B["Lane::build, Lane::prefault"]
+  B --> L["setup::lock"]
+  L --> O["Lane::open_inputs"]
+  O --> S["threads spawned"]
   S --> T["setup::thread on each"]
   T --> R["tick, pull, reducer loops"]
 ```
@@ -52,7 +55,27 @@ decides what each costs.
 | `isolation` | the main thread, and every thread it spawns later, on the non-RT set | the plan pinned nothing (`Off`), or `sched_setaffinity` fails |
 | `swap` | swap off for the cgroup or the node | swap is on |
 | `domain` | the MXL domain on tmpfs, ramfs, hugetlbfs or a file system whose type `Process::memory_fs` lists | it is on another file system |
-| `mlock` | `mlockall(MCL_CURRENT)`, last, so it holds what was mapped before | neither CAP_IPC_LOCK nor the memlock limit admits it |
+
+`setup::lock` runs on the main thread once the lane is built and
+`Lane::prefault` wrote each page of its own slots and fills, so the lock
+holds what the build mapped, and before `Lane::open_inputs`, so it holds
+none of the input flows' mappings:
+
+| step | what | degraded when |
+|---|---|---|
+| `mlock` | `mlockall(MCL_CURRENT)` | neither CAP_IPC_LOCK nor the memlock limit admits it |
+
+`setup::prefault` writes every page of a buffer once, keeping its bytes;
+a fresh allocation's page is mapped only when first written. An input
+flow's mapping is prefaulted, not locked: a lock would count the
+upstream's ring into this process's locked memory. Where an input
+opens, at `Lane::open_inputs` or later on the opener thread, its
+readable history is read once through `Reader::history` and its held
+slot written, so the tick thread's first lap over that history takes no
+page fault. libmxl maps a flow's files unpopulated and hands out a slot
+only through a read or a write, so the slot past the head at the open,
+and each slot of an output's member flow on its first lap, still fault
+on the tick thread.
 
 `setup::thread` runs on each thread before its loop:
 
@@ -61,6 +84,7 @@ decides what each costs.
 | `denormal` | the denormal mode, read back | threads that run `process`, `reduce` or `derive` |
 | `slack` | timer slack 1 ns | every thread |
 | `pin` | the thread's CPU from the plan | hard-rt tick threads, when the plan pins |
+| `stack lock` | `mlock` of the thread's own stack, a mapping made after `setup::lock`, which maps all of it on the node of the CPU it is pinned to | every thread |
 | `fifo` | SCHED_FIFO at the thread's priority (see the scheduler's priorities) | tick, clock and contact threads |
 | `signals` | every signal blocked but SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, which a fault raises: the kernel forces a blocked hardware fault to its default action, past the fault record's handler | every thread |
 

@@ -31,6 +31,7 @@ use mfdk_rt::lane::{
 };
 use mfdk_rt::params::{Change, Feeder, Slot, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
+use mfdk_rt::setup;
 use mfdk_rt::{hard, opener, pull};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlFlowWriter, mxlGrainInfo, mxlInstance};
@@ -853,6 +854,199 @@ fn a_lane_refuses_fills_it_cannot_render_and_caps_without_frames() {
         let built = Lane::new(&domain, schedule, 1, first, taker, inputs, outputs, None);
         assert_eq!(built.err(), Some(want));
     }
+}
+
+// The lane's own slots are written once at prefault, off RT: the thread
+// that prefaults a lane with a 1080p output takes the minor faults of its
+// scratch grains, which a fresh allocation leaves unmapped.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_prefaulted_lane_has_its_slots_mapped() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "prefault");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, first + 10, start);
+    let mut out = output(Fill::None);
+    out.def = video(member_flow_id(OUTPUT, 0), 1920, 1080);
+    let (mut lane, _reports, _opener) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], vec![out], None).unwrap();
+    // SAFETY: getauxval reads the auxiliary vector the kernel gave the
+    // process.
+    let page = unsafe { libc::getauxval(libc::AT_PAGESZ) };
+    // Transparent huge pages set to always fault once per huge page.
+    let thp = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .is_ok_and(|s| s.contains("[always]"));
+    let unit = if thp { 2 << 20 } else { page };
+    // A v210 1080p grain, 5,529,600 bytes, in two scratch slots.
+    let pages = 2 * 5_529_600 / unit;
+    let faults = thread::scope(|s| {
+        s.spawn(|| {
+            let tid = setup::thread_id();
+            let before = setup::counters(tid).unwrap().minor_faults;
+            lane.prefault();
+            setup::counters(tid).unwrap().minor_faults - before
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(
+        faults >= pages / 2,
+        "{faults} faults, {pages} pages of {unit} bytes"
+    );
+}
+
+/// Set in the child process a test runs itself in: the domain directory
+/// its parent writes the input flow in.
+const CHILD: &str = "MFDK_RT_TEST_DOMAIN";
+
+/// The locked KiB of each mapping of a file under `dir` in this process.
+fn locked_under(dir: &Path) -> Vec<u64> {
+    let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+    let dir = dir.to_str().unwrap();
+    let mut inside = false;
+    let mut locked = vec![];
+    for line in smaps.lines() {
+        let first = line.split_whitespace().next().unwrap_or_default();
+        if first.contains('-') && first.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            inside = line.contains(dir);
+        } else if let Some(kib) = line.strip_prefix("Locked:").filter(|_| inside) {
+            locked.push(kib.trim().trim_end_matches(" kB").parse().unwrap());
+        }
+    }
+    locked
+}
+
+// An input's flow is mapped only once the lane opens its inputs, after
+// the memory lock, which therefore holds none of it: a lock would count
+// the upstream's ring into this process's locked memory. The flow's
+// writer runs in the parent process, so the child maps it only through
+// the lane.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_input_flow_is_opened_after_the_memory_lock() {
+    let name = "an_input_flow_is_opened_after_the_memory_lock";
+    let libmxl = libmxl();
+    let Some(dir) = env::var_os(CHILD) else {
+        let dir = domain_dir(&libmxl, "lock");
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let mut w = domain.grain_writer(&video(INPUT.into(), 64, 4)).unwrap();
+        for i in 0..4 {
+            w.open(i).unwrap().commit().unwrap();
+        }
+        let out = process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", name, "--include-ignored", "--nocapture"])
+            .env(CHILD, &dir.0)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{name} in a child: {text}");
+        assert!(text.contains("1 passed"), "{name} did not run: {text}");
+        return;
+    };
+    let domain = Domain::open(&libmxl, Path::new(&dir)).unwrap();
+    let flow = domain.flow_path(INPUT);
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, first + 1, start);
+    let (mut lane, _reports, _opener) = Lane::build(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input(Fill::Repeat)],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    lane.prefault();
+    assert_eq!(
+        locked_under(&flow),
+        Vec::<u64>::new(),
+        "mapped at the build"
+    );
+    let mut report = setup::Report::default();
+    setup::lock(&mut report);
+    lane.open_inputs(&domain);
+    let locked = locked_under(&flow);
+    assert!(!locked.is_empty(), "the input's flow is not mapped");
+    assert!(locked.iter().all(|kib| *kib == 0), "{locked:?} {report}");
+}
+
+// An input the opener opens has its readable history mapped there, off
+// RT, so the tick thread's reads of that history take no page fault.
+// libmxl maps a flow's files unpopulated: without it each first read of a
+// grain faults per page, or per fault-around block, about ten times for a
+// 360p grain. The writer runs
+// on an instance of its own, whose mapping of the flow is not the
+// reader's.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_opened_input_reads_its_history_without_faults() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "history");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let upstream = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let (mut lane, _reports, end) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![input(Fill::None)],
+        vec![output(Fill::None)],
+        None,
+    )
+    .unwrap();
+    // The flow appears after the build, its head 30 ticks on: the opener
+    // opens it while the first ticks fail, and the ticks that reach its
+    // readable history read it.
+    let mut w = upstream
+        .grain_writer(&video(INPUT.into(), 640, 360))
+        .unwrap();
+    let last = first + 30;
+    for i in first..last {
+        w.open(i).unwrap().commit().unwrap();
+    }
+    // SAFETY: getauxval reads the auxiliary vector the kernel gave the
+    // process.
+    let page = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+    let stop = AtomicBool::new(false);
+    let (mut faults, mut read) = (0, 0);
+    thread::scope(|s| {
+        s.spawn(|| opener::run(end, &stop));
+        let step = |t: &mut Tick<'_>, _: &u8| {
+            if t.index() >= last {
+                stop.store(true, Ordering::Release);
+            }
+            let (ins, mut outs) = t.split();
+            if let Read::Ready(bytes) = ins.get(IN) {
+                let tid = setup::thread_id();
+                let before = setup::counters(tid).unwrap().minor_faults;
+                for i in (0..bytes.len()).step_by(page) {
+                    std::hint::black_box(bytes[i]);
+                }
+                faults += setup::counters(tid).unwrap().minor_faults - before;
+                read += 1;
+            }
+            outs.get_mut(OUT).fill(0);
+            Outcome::Write
+        };
+        assert_eq!(hard::run(&mut lane, step, &math, &stop), Stop::Stopped);
+    });
+    assert!(read > 0, "no tick read the input's history");
+    assert!(faults < read, "{faults} faults over {read} grains read");
 }
 
 // Every tick is computed in order and commits by its bound. A tick whose

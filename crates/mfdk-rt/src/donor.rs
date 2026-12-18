@@ -22,12 +22,10 @@
 //! (`mfdk_describe::descriptor::Admission::check_copy`), so it makes no
 //! tick late.
 
-use std::hint::black_box;
 use std::mem;
 
 use mfdk_describe::signal::{self, Snapshot, TooLarge};
 
-use crate::fault::page_size;
 use crate::ring::{Consumer, Producer, ring};
 
 /// The buffer, for a copy whose next tick starts at or after `horizon`,
@@ -77,14 +75,7 @@ pub struct Copied<'a> {
 /// no page fault on the tick thread.
 pub fn donor(max_bytes: usize) -> (Donor, Copier) {
     let mut buf = vec![0u8; max_bytes].into_boxed_slice();
-    // Zeroed memory may be mapped without a page behind it; a write
-    // through a pointer the compiler cannot see into gives every page
-    // one. The buffer need not start on a page: a byte every page from
-    // its first, and its last byte, reach every page it spans.
-    let last = max_bytes.checked_sub(1);
-    for at in (0..max_bytes).step_by(page_size()).chain(last) {
-        *black_box(&mut buf[at]) = 0;
-    }
+    crate::setup::prefault(&mut buf);
     let (requests_tx, requests_rx) = ring(1);
     let (answers_tx, answers_rx) = ring(1);
     let donor = Donor {

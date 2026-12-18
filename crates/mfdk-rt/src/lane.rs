@@ -329,14 +329,9 @@ pub(crate) struct Input<'d, 'l> {
 unsafe impl Send for Input<'_, '_> {}
 
 impl<'d, 'l> Input<'d, 'l> {
-    /// An input over `reader`, with the held slot [`open`] gave it. A
+    /// An input without a reader yet, with the held slot `held`. A
     /// constant fill's content moves into the held slot, its only copy.
-    fn new(
-        mut spec: InputSpec,
-        reader: Option<Reader<'d, 'l>>,
-        held: Vec<u8>,
-        block: usize,
-    ) -> Self {
+    fn new(mut spec: InputSpec, held: Vec<u8>, block: usize) -> Self {
         let channels = spec.channels;
         let mut empty = [0; ENVELOPE_HEADER_BYTES as usize];
         EnvelopeWriter::start(&mut empty, 0, 0);
@@ -355,7 +350,7 @@ impl<'d, 'l> Input<'d, 'l> {
         };
         Input {
             spec,
-            reader,
+            reader: None,
             inode: 0,
             range: 0..0,
             arrived: false,
@@ -402,6 +397,37 @@ impl<'d, 'l> Input<'d, 'l> {
         self.held_index.set(None);
         self.last_good.set(None);
         self.reader.take()
+    }
+
+    /// Takes the reader the opener or the build opened at `now`, with the
+    /// held slot its fill needs, and returns the slot that goes back.
+    fn attach(
+        &mut self,
+        reader: Reader<'d, 'l>,
+        inode: u64,
+        slot: Vec<u8>,
+        own: u64,
+        now: u64,
+    ) -> Vec<u8> {
+        self.clear();
+        self.reader = Some(reader);
+        self.inode = inode;
+        self.own = Some(own);
+        self.watch = (u64::MAX, now);
+        let held = self.held.get_mut();
+        // A black slot is the new flow's black grain, until the set
+        // commits a flow whose black it renders instead.
+        let black = self.spec.fill == Fill::Black;
+        let committed = self.flow != SetFlow::Open;
+        if black && committed {
+            slot
+        } else if black || slot.len() > held.len() {
+            self.held_len.set(if black { slot.len() } else { 0 });
+            self.held_index.set(None);
+            std::mem::replace(held, slot)
+        } else {
+            slot
+        }
     }
 
     /// Reads the input for the tick once; later calls return the same.
@@ -614,11 +640,12 @@ fn failed_digest(inputs: &[Input<'_, '_>]) -> u64 {
     digest
 }
 
-/// Opens a reader on `spec`'s flow for a domain at `rate`, refusing a
-/// video flow above the input's frame cap, with the held slot its fill
-/// needs, room for one grain for a repeat, the flow's black grain for
-/// black, nothing for any other fill, and the digest of the flow's
-/// definition.
+/// Opens a reader on `spec`'s flow for a domain at `rate`, off RT,
+/// refusing a video flow above the input's frame cap. Returns the reader
+/// with its readable history mapped, so the tick thread's first reads of
+/// it take no page fault; the held slot its fill needs, every page written once: room for
+/// one grain for a repeat, the flow's black grain for black, nothing for
+/// any other fill; and the digest of the flow's definition.
 #[expect(clippy::disallowed_methods, reason = "a reader is opened off RT")]
 pub(crate) fn open<'d, 'l>(
     domain: &'d Domain<'l>,
@@ -633,7 +660,7 @@ pub(crate) fn open<'d, 'l>(
     if let Some(cap) = spec.frame {
         check_frame(&def, cap).map_err(Absent::Mismatch)?;
     }
-    let held = match spec.fill {
+    let mut held = match spec.fill {
         Fill::Repeat if spec.format.discrete() => vec![0; reader.slot() as usize],
         Fill::Black => black(&def).ok_or_else(|| {
             Absent::Mismatch(Mismatch {
@@ -644,6 +671,13 @@ pub(crate) fn open<'d, 'l>(
         })?,
         _ => Vec::new(),
     };
+    crate::setup::prefault(&mut held);
+    let page = crate::fault::page_size();
+    reader.history(|bytes| {
+        for i in (0..bytes.len()).step_by(page) {
+            std::hint::black_box(bytes[i]);
+        }
+    });
     Ok((reader, held, digest(&def)))
 }
 
@@ -1187,11 +1221,32 @@ pub struct OpenerEnd<'d, 'l> {
 }
 
 impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
-    /// A lane on `domain` from tick `first`, with the readers of its inputs
-    /// opened where their flows exist and the member flows of its outputs
-    /// created. A replicated profile needs a `fence`.
+    /// [`Lane::build`], then [`Lane::open_inputs`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        domain: &'d Domain<'l>,
+        schedule: Schedule<M>,
+        depth: u8,
+        first: u64,
+        params: Taker<P>,
+        inputs: Vec<InputSpec>,
+        outputs: Vec<OutputSpec>,
+        fence: Option<Box<dyn Fence + Send>>,
+    ) -> Result<(Self, Reports, OpenerEnd<'d, 'l>), Error> {
+        let built = Self::build(
+            domain, schedule, depth, first, params, inputs, outputs, fence,
+        );
+        built.map(|(mut lane, reports, opener)| {
+            lane.open_inputs(domain);
+            (lane, reports, opener)
+        })
+    }
+
+    /// A lane on `domain` from tick `first`, with the member flows of its
+    /// outputs created and none of its inputs opened yet. A replicated
+    /// profile needs a `fence`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
         domain: &'d Domain<'l>,
         schedule: Schedule<M>,
         depth: u8,
@@ -1249,23 +1304,13 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         let lanes_inputs = inputs
             .into_iter()
             .map(|spec| {
-                let (reader, held, own) = match open(domain, &spec, rate) {
-                    Ok((reader, held, own)) => (Some(reader), held, Some(own)),
-                    Err(_) => (None, Vec::new(), None),
-                };
-                let inode = reader
-                    .as_ref()
-                    .map_or(0, |_| data_inode(domain, &spec.flow));
                 // The most samples of the input's rate within one tick.
                 let block = schedule
                     .math()
                     .range_of(rate, 0..tick, spec.rate)
                     .end
                     .saturating_add(1) as usize;
-                let mut input = Input::new(spec, reader, held, block);
-                input.inode = inode;
-                input.own = own;
-                input
+                Input::new(spec, Vec::new(), block)
             })
             .collect::<Vec<_>>();
         let audio = outputs
@@ -1327,6 +1372,50 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             },
             opener,
         ))
+    }
+
+    /// Opens the reader of each input whose flow exists, off RT, with its
+    /// readable history mapped and its held slot written ([`open`]), as
+    /// the opener opens a flow that appears later. The process runs it
+    /// after the memory lock, which then holds none of the input flows'
+    /// mappings: a lock would count an upstream's ring into this process's
+    /// locked memory.
+    pub fn open_inputs(&mut self, domain: &'d Domain<'l>) {
+        let rate = self.schedule.rate();
+        for input in &mut self.inputs {
+            if let Ok((reader, slot, own)) = open(domain, &input.spec, rate) {
+                let inode = data_inode(domain, &input.spec.flow);
+                // An empty slot: no tick has run, so none is held.
+                drop(input.attach(reader, inode, slot, own, 0));
+            }
+        }
+    }
+
+    /// Writes every page of the lane's own slots and fills once, off RT,
+    /// before the memory lock, so their first use on the tick thread takes
+    /// no page fault: each input's held slot and silence, each output's
+    /// scratch slots and fill grain, and the slots of the ticks the runtime
+    /// withholds. The flows' mappings are libmxl's: [`open`] maps an input's
+    /// readable history.
+    pub fn prefault(&mut self) {
+        use crate::setup::prefault;
+        for input in &mut self.inputs {
+            prefault(input.held.get_mut());
+            prefault(&mut input.silence.zeros);
+        }
+        for output in self.outputs.iter() {
+            // SAFETY: no thread runs the lane yet: `&mut self` is its only
+            // handle, and the outputs are shared with no other thread
+            // before a host runs.
+            let w = unsafe { output.writing() };
+            prefault(&mut w.scratch);
+            prefault(&mut w.template);
+            prefault(&mut w.scratch_block.bytes);
+        }
+        for slots in &mut self.scratch {
+            prefault(&mut slots.grain);
+            prefault(&mut slots.block.bytes);
+        }
     }
 
     pub(crate) fn report(&mut self, report: Report) {
@@ -1429,25 +1518,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                     false,
                 ),
                 Answer::Opened(reader, inode, slot, own) => {
-                    input.clear();
-                    input.reader = Some(reader);
-                    input.inode = inode;
-                    input.own = Some(own);
-                    input.watch = (u64::MAX, now);
-                    let held = input.held.get_mut();
-                    // A black slot is the new flow's black grain, until the
-                    // set commits a flow whose black it renders instead.
-                    let black = input.spec.fill == Fill::Black;
-                    let committed = input.flow != SetFlow::Open;
-                    let spent = if black && committed {
-                        slot
-                    } else if black || slot.len() > held.len() {
-                        input.held_len.set(if black { slot.len() } else { 0 });
-                        input.held_index.set(None);
-                        std::mem::replace(held, slot)
-                    } else {
-                        slot
-                    };
+                    let spent = input.attach(reader, inode, slot, own, now);
                     ([Some(Spent::Slot(spent)), None], true)
                 }
             };
@@ -1933,7 +2004,7 @@ mod tests {
             channels: 2,
             frame: None,
         };
-        let mut input = Input::new(spec, None, held, 4);
+        let mut input = Input::new(spec, held, 4);
         input.state = state(fill);
         input.silence.bytes.set(input.silence.zeros.len());
         input

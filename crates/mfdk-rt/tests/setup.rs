@@ -243,7 +243,8 @@ fn memory_is_locked_where_permitted() {
         return;
     }
     let permitted = has_cap(14) || limit(libc::RLIMIT_MEMLOCK) == libc::RLIM_INFINITY;
-    let (r, _) = process(0, Path::new("/dev/shm"));
+    let (mut r, _) = process(0, Path::new("/dev/shm"));
+    setup::lock(&mut r);
     match step(&r, "mlock") {
         Step::Active(why) => {
             assert!(permitted, "locked without the permission: {why}");
@@ -263,13 +264,170 @@ fn a_memory_lock_refused_names_the_limit() {
     }
     drop_cap(14);
     lower(libc::RLIMIT_MEMLOCK, 64 * 1024);
-    let (r, _) = process(0, Path::new("/dev/shm"));
+    let (mut r, _) = process(0, Path::new("/dev/shm"));
+    setup::lock(&mut r);
     let Step::Degraded(why) = step(&r, "mlock") else {
         panic!("{r}");
     };
     assert!(why.contains("RLIMIT_MEMLOCK 65536 bytes"), "{why}");
     assert_eq!(locked_kib(), 0);
     assert!(matches!(step(&r, "limits"), Step::Degraded(w) if w.contains("CAP_IPC_LOCK")));
+}
+
+// The process steps lock nothing: the lock comes once the buffers it is
+// to hold exist, and holds a buffer prefaulted and mapped before it. It
+// holds nothing mapped after it, as an input's flow is: a lock of every
+// later mapping would count an upstream's ring into this process's
+// locked memory.
+#[test]
+fn the_memory_lock_holds_what_was_built_before_it() {
+    if parent("the_memory_lock_holds_what_was_built_before_it") {
+        return;
+    }
+    let (mut r, _) = process(0, Path::new("/dev/shm"));
+    assert!(r.steps.iter().all(|(name, _)| *name != "mlock"), "{r}");
+    assert_eq!(locked_kib(), 0);
+    let mut built = vec![0u8; 8 << 20];
+    setup::prefault(&mut built);
+    setup::lock(&mut r);
+    if let Step::Active(_) = step(&r, "mlock") {
+        assert!(locked_kib() >= 8 << 10, "{} KiB", locked_kib());
+        let held = locked_kib();
+        let mut later = vec![0u8; 8 << 20];
+        setup::prefault(&mut later);
+        assert_eq!(locked_kib(), held, "a later mapping was locked");
+        later[0] = 1;
+    }
+    built[0] = 1;
+}
+
+// A buffer made after the memory lock, as an input's held slot is, is
+// locked on its own where the limit admits it.
+#[test]
+fn a_buffer_made_after_the_lock_is_locked_on_its_own() {
+    if parent("a_buffer_made_after_the_lock_is_locked_on_its_own") {
+        return;
+    }
+    let permitted = has_cap(14) || limit(libc::RLIMIT_MEMLOCK) == libc::RLIM_INFINITY;
+    let mut r = Report::default();
+    setup::lock(&mut r);
+    let before = locked_kib();
+    let mut slot = vec![0u8; 8 << 20];
+    let locked = setup::prefault_and_lock(&mut slot);
+    assert!(locked || !permitted, "{r}");
+    if locked {
+        assert!(locked_kib() >= before + (8 << 10), "{} KiB", locked_kib());
+    }
+    slot[0] = 1;
+}
+
+// Prefault maps every page of a buffer and keeps its bytes.
+#[test]
+fn prefault_maps_every_page_and_keeps_its_bytes() {
+    // SAFETY: getauxval reads the auxiliary vector the kernel gave the
+    // process.
+    let page = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+    let len = 64 * page;
+    // SAFETY: an anonymous private mapping with no address hint; the
+    // result is checked before use.
+    let map = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(map, libc::MAP_FAILED);
+    let resident = || {
+        let mut v = vec![0u8; 64];
+        // SAFETY: `map` is the page-aligned mapping of `len` bytes, and `v`
+        // holds a byte per page of it.
+        assert_eq!(unsafe { libc::mincore(map, len, v.as_mut_ptr()) }, 0);
+        v.iter().filter(|b| *b & 1 == 1).count()
+    };
+    assert_eq!(resident(), 0);
+    // SAFETY: the mapping is `len` writable bytes, used through this slice
+    // alone until it is unmapped.
+    let buf = unsafe { std::slice::from_raw_parts_mut(map.cast::<u8>(), len) };
+    buf[page] = 7;
+    setup::prefault(buf);
+    assert_eq!(resident(), 64);
+    assert_eq!((buf[page], buf[0]), (7, 0));
+    // SAFETY: the mapping made above, unmapped once.
+    assert_eq!(unsafe { libc::munmap(map, len) }, 0);
+}
+
+// Prefault reaches every page a buffer spans where it does not start on
+// a page, the last one included, which a byte every page from its first
+// misses: a 1080p v210 grain of 1350 pages at a heap offset spans 1351.
+#[test]
+fn prefault_maps_the_last_page_of_a_buffer_off_a_page() {
+    // SAFETY: getauxval reads the auxiliary vector the kernel gave the
+    // process.
+    let page = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+    let len = 5 * page;
+    // SAFETY: an anonymous private mapping with no address hint; the
+    // result is checked before use.
+    let map = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(map, libc::MAP_FAILED);
+    // SAFETY: the mapping is `len` writable bytes, used through this slice
+    // alone until it is unmapped.
+    let buf = unsafe { std::slice::from_raw_parts_mut(map.cast::<u8>(), len) };
+    setup::prefault(&mut buf[16..16 + 4 * page]);
+    let mut v = vec![0u8; 5];
+    // SAFETY: `map` is the page-aligned mapping of `len` bytes, and `v`
+    // holds a byte per page of it.
+    assert_eq!(unsafe { libc::mincore(map, len, v.as_mut_ptr()) }, 0);
+    assert!(v.iter().all(|b| b & 1 == 1), "resident pages {v:?}");
+    // SAFETY: the mapping made above, unmapped once.
+    assert_eq!(unsafe { libc::munmap(map, len) }, 0);
+}
+
+// A thread's set-up locks its stack where the memory lock admits it,
+// which maps all of it; where it is refused, the step names the limit.
+#[test]
+fn a_thread_locks_its_stack() {
+    if parent("a_thread_locks_its_stack") {
+        return;
+    }
+    let unlimited = has_cap(14) || limit(libc::RLIMIT_MEMLOCK) == libc::RLIM_INFINITY;
+    let before = locked_kib();
+    thread::spawn(move || {
+        let mut r = Report::default();
+        setup::thread(
+            &Thread {
+                denormal: false,
+                cpu: None,
+                priority: None,
+            },
+            &mut r,
+        );
+        match step(&r, "stack lock") {
+            Step::Active(kib) => {
+                let kib: u64 = kib.trim_end_matches(" KiB").parse().unwrap();
+                assert!(kib > 0 && locked_kib() >= before + kib, "{r}");
+            }
+            Step::Degraded(why) => {
+                assert!(!unlimited, "{why}");
+                assert!(why.contains("RLIMIT_MEMLOCK"), "{why}");
+            }
+            Step::Off(why) => panic!("{why}"),
+        }
+    })
+    .join()
+    .unwrap();
 }
 
 // A request and limit of every allowed CPU pin where no smaller quota
