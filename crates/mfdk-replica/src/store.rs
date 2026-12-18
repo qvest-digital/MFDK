@@ -297,7 +297,8 @@ impl Store {
 
     /// Whether the store was emptied while it held a vote, an entry or a
     /// snapshot. An empty store that held them is one emptied in place,
-    /// never one that holds no set's records yet.
+    /// never one that holds no set's records yet. A record that cannot be
+    /// read is an error, never taken for none.
     ///
     /// ```
     /// use mfdk_replica::store::Store;
@@ -305,10 +306,10 @@ impl Store {
     /// let store = Store::open(dir.path(), 1 << 20).unwrap();
     /// store.incarnation(|| 7).unwrap();
     /// store.empty().unwrap();
-    /// assert!(!store.held(), "it held nothing");
+    /// assert!(!store.held().unwrap(), "it held nothing");
     /// ```
-    pub fn held(&self) -> bool {
-        self.lock().dir.join(HELD_FILE).exists()
+    pub fn held(&self) -> Result<bool, Error> {
+        Ok(self.lock().dir.join(HELD_FILE).try_exists()?)
     }
 
     /// Whether a write was refused for the bound. openraft stops at the
@@ -1475,12 +1476,25 @@ mod tests {
         store.incarnation(|| 1).unwrap();
         store.keep(vec![entry(1, b"a")]).unwrap();
         store.empty().unwrap();
-        assert!(store.held());
+        assert!(store.held().unwrap());
         drop(store);
         let store = Store::open(dir.path(), 1 << 20).unwrap();
-        assert!(store.is_empty() && store.held());
+        assert!(store.is_empty() && store.held().unwrap());
         assert_eq!(store.incarnation(|| 2).unwrap(), 2);
         store.empty().unwrap();
-        assert!(store.held());
+        assert!(store.held().unwrap());
+    }
+
+    // A record of having held records that cannot be read is an error,
+    // exit 1: taken for none, it would let slot 0 start a set alone on a
+    // store emptied in place.
+    #[test]
+    fn an_unreadable_held_record_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        // A link to itself: reading it fails with ELOOP, not NotFound.
+        std::os::unix::fs::symlink(HELD_FILE, dir.path().join(HELD_FILE)).unwrap();
+        let e = store.held().expect_err("an unreadable record");
+        assert_eq!(e.exit_code(), 1, "{e}");
     }
 }

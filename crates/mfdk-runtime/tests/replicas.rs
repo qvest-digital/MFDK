@@ -11,7 +11,7 @@ use common::{Set, TIMING, decide, fences, formed};
 use mfdk_replica::NodeId;
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::observe::COMMIT_NS;
-use mfdk_runtime::exit::{INVARIANT, REFUSED};
+use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
 use openraft::{EntryPayload, RaftLogReader};
 
@@ -222,6 +222,48 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     assert_ne!(m.current_leader, Some(again.id));
     assert!(again.state_missing && again.emptied);
     drop(lane);
+    again.stop();
+}
+
+// A record of having held the set's records that slot 0 cannot read
+// refuses its start with exit 1: taken for none, it would let slot 0
+// start a set alone on a store emptied in place.
+#[test]
+fn slot_0_with_an_unreadable_held_record_is_refused() {
+    let set = Set::new(3, false);
+    // A link to itself: reading it fails with ELOOP, not NotFound.
+    std::os::unix::fs::symlink("held", set.path("0").join("held")).unwrap();
+    let e = set.engine(0, [7; 32]).err().expect("an unreadable record");
+    assert_eq!(e.code, ERROR, "{}", e.message);
+}
+
+// An exit in the middle of an emptying can leave the set's records
+// without the incarnation. Drawing a new one empties the store, so slot
+// 0 restarted on it takes it for a store emptied in place: it reports
+// that and is in no configuration.
+#[test]
+fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
+    let set = Set::new(3, false);
+    let first = set.engine(0, [7; 32]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while first.store.is_empty() {
+        assert!(Instant::now() < deadline, "slot 0 wrote no record");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    first.stop();
+    std::fs::remove_file(set.path("0").join("incarnation")).unwrap();
+    // The listeners close as the stopped runtime's tasks drop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let again = loop {
+        match set.engine(0, [7; 32]) {
+            Ok(r) => break r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(again.emptied && again.store.is_empty());
+    let m = again.raft.metrics().borrow().clone();
+    assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
     again.stop();
 }
 

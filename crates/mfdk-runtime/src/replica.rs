@@ -212,9 +212,6 @@ impl Replica {
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
         timeline::guard(&store, known.clone()).map_err(exit)?;
-        let fresh = store.is_empty();
-        let emptied = fresh && s.replica.slot == 0 && store.held();
-        let starts = fresh && s.replica.slot == 0 && !emptied;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
         let id = node_id(
@@ -222,6 +219,11 @@ impl Replica {
             &slot,
             store.incarnation(mfdk_replica::draw).map_err(exit)?,
         );
+        // Read after the incarnation, which empties a store that holds
+        // records but no incarnation.
+        let fresh = store.is_empty();
+        let emptied = fresh && s.replica.slot == 0 && store.held().map_err(exit)?;
+        let starts = fresh && s.replica.slot == 0 && !emptied;
         let peers = peers(&need("MFDK_PEERS")?)?;
         // ring builds with a C compiler alone; its provider has no
         // post-quantum key exchange.

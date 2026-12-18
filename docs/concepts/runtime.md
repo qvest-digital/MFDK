@@ -172,7 +172,10 @@ keeps a record that it held them, so slot 0 restarted on it does not
 start a second set of its own. It waits, in no configuration, for
 restart empty, which this version does not run, says so on stderr, and
 withholds every tick. A slot 0 pod on a new volume has no such record
-and starts the set again.
+and starts the set again. A record that cannot be read ends the start
+with exit 1. A store left with records but no incarnation, by an exit
+in the middle of an emptying, is emptied as the start draws its
+incarnation, and is then one emptied in place.
 
 In a set of an `unbounded` component only the engine that started the
 set computes from the set's state. Every other engine, one that joins
