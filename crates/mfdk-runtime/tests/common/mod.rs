@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod function;
 #[path = "../../../mfdk-replica/tests/common/port.rs"]
 mod port;
 
@@ -48,7 +49,12 @@ pub const TIMING: Timing = Timing {
 };
 
 pub fn descriptor(class: &str) -> Value {
-    json!({"components": [{"state": {"class": class, "maxBytes": MAX_STATE}}]})
+    let digest = format!("sha256:{}", "09".repeat(32));
+    let commands = json!({"set": {"digest": digest}, "add": {"digest": digest}});
+    json!({"components": [{
+        "state": {"class": class, "maxBytes": MAX_STATE},
+        "commands": commands,
+    }]})
 }
 
 /// The voters of a set and what each needs to start.

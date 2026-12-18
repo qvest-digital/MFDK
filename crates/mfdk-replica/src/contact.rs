@@ -1922,6 +1922,14 @@ impl Contact {
             })
     }
 
+    /// The log indices this voter holds unresolved: entries whose commit
+    /// it did not know by their apply deadline. Its reducer applies none
+    /// of their commands until the leader decides them.
+    pub fn unresolved_here(&self) -> impl Iterator<Item = u64> + '_ {
+        let own = self.known.iter().filter(|k| k.held == Held::Unresolved);
+        own.map(|k| k.log_id.index)
+    }
+
     /// The log indices this voter or an engine voter in contact holds
     /// unresolved, as far as the reports list them.
     pub fn unresolved_anywhere(&self, now: u64) -> std::collections::BTreeSet<u64> {
@@ -2839,6 +2847,9 @@ mod tests {
         assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
         assert!(c.unresolved_through(A, DEADLINE));
         assert!(!c.unresolved_through(A - 1, DEADLINE));
+        // Its reducer holds the entry; one held in time it applies.
+        c.committed(id(1, 6), A, None, DEADLINE - 1);
+        assert_eq!(c.unresolved_here().collect::<Vec<_>>(), [5]);
     }
 
     #[test]

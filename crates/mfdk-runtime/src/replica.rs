@@ -124,7 +124,7 @@ pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing
 pub struct Live(Arc<Mutex<Commands>>);
 
 impl Live {
-    fn get(&self) -> MutexGuard<'_, Commands> {
+    pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -970,7 +970,9 @@ impl Decider {
                     self.reversals
                 );
             }
-            // A tick the catch skipped was not processed, whatever the
+            // The tick was processed before the fence asked; one halted
+            // was not, and its fault keeps the state from before it. A
+            // tick the catch skipped was not processed, whatever the
             // commands say of it now.
             let halted = self
                 .open

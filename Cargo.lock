@@ -1134,6 +1134,7 @@ name = "mfdk-runtime"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "mfdk",
  "mfdk-describe",
  "mfdk-mxl",
  "mfdk-replica",
