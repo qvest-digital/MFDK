@@ -17,8 +17,8 @@ use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::observe::COMMIT_NS;
-use mfdk_rt::lane::Fence;
-use mfdk_rt::schedule::{Profile, Schedule};
+use mfdk_rt::lane::{Fence, Held, POLL_NS};
+use mfdk_rt::schedule::{Profile, Schedule, Times};
 use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
@@ -509,6 +509,153 @@ fn a_clock_step_handed_to_the_decider_unverifies_the_clock() {
     assert!(!verified(), "verified after the step");
     drop((fence, decider));
     replicas.pop().unwrap().stop();
+}
+
+// A lane of 48 kHz audio in blocks of 16 runs ticks of a third of a
+// millisecond, shorter than the decider's turn of POLL_NS: a turn finds
+// one tick due since the last, or two, and decides each of them. One
+// tick a turn would leave the rest to later turns, further behind at
+// every turn. The ticks stand on a virtual timeline, each handed over
+// at the turn its due time falls before, every one of them past its
+// earliest commit and well within its bound. No engine is withdrawn,
+// so each commits a tick the fence passed at its first step, and how
+// many ticks a turn decides depends on no clock speed. A tick still
+// unanswered at its last instant, which the lane withheld then, is
+// dropped: the voter withdraws, a commit counts as late, and the answer
+// for the tick behind it waits for the lane to ask about that one.
+#[test]
+fn a_turn_decides_every_tick_due_by_it() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    // Grain ticks resume an engine withdrawn on a withheld one.
+    let mut grains = fences(&replicas);
+    let withdrawn = || {
+        let withdrawn = |r: &Replica| r.exchange.with(|c, _| c.withdrawn().is_some());
+        replicas.iter().any(withdrawn)
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut first = 0;
+    while decide(&mut grains, first, [0; 3]).0 != [true; 3] || withdrawn() {
+        assert!(Instant::now() < deadline, "no tick committed in contact");
+        first += 1;
+    }
+    drop(grains);
+    first += 1;
+    let tick_rate = mfdk_time::Rate::new(48_000, 16).unwrap();
+    let splice = mfdk_replica::baseline::Splice::new(0, tick_rate, 16, true);
+    let mut fences: Vec<Lane> = replicas
+        .iter()
+        .map(|r| {
+            let (fence, decider, _) = mfdk_runtime::replica::fence(
+                r,
+                vec![splice],
+                vec![false],
+                16,
+                mfdk_rt::ring::ring(1).1,
+            );
+            (fence, decider, r.exchange.clone())
+        })
+        .collect();
+    const TURNS: u64 = 30;
+    let at = |base: u64, j: u64| base + j * MS / 3;
+    // Past the last tick committed, and every tick due by the first turn.
+    let base = tai_now();
+    while tai_now() < base + (TURNS + 1) * POLL_NS {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let held = |j: u64| Held {
+        tick: first + j,
+        times: Times {
+            start: at(base, j),
+            end: at(base, j + 1),
+            due: at(base, j + 1),
+            earliest: at(base, j + 1),
+            bound: at(base, j + 1) + TIMING.d,
+            withhold: at(base, j + 1) + TIMING.d + TIMING.w,
+        },
+        allowance: 0,
+        digest: 0,
+        may_commit_through: true,
+    };
+    let mut next = 0;
+    for turn in 1..=TURNS {
+        let due = (next..).take_while(|&j| at(base, j + 1) <= base + turn * POLL_NS);
+        let due: Vec<u64> = due.collect();
+        assert!(!due.is_empty(), "turn {turn}");
+        for (fence, _, _) in &mut fences {
+            for &j in &due {
+                fence.decide(&held(j), tai_now());
+            }
+        }
+        for (_, decider, _) in &mut fences {
+            decider.turn(&mfdk_time::Harness);
+        }
+        for (k, (fence, _, _)) in fences.iter_mut().enumerate() {
+            for &j in &due {
+                let decided = fence.decide(&held(j), tai_now());
+                assert_eq!(decided, Some(true), "engine {k}, tick {j}, turn {turn}");
+            }
+        }
+        next += due.len() as u64;
+    }
+    // The contact core's w, raised past the lane's window, leaves a tick
+    // unanswered at the lane's last instant. Engine 0 holds one computed
+    // under a digest no peer holds, so it waits on their evidence until
+    // the contact core's hold end. Engine 1 commits 65 ticks while the
+    // lane reads no answer, so the 64 before the last fill the ring.
+    const WINDOW: u64 = 10 * MS;
+    let short = |j: u64, digest: u64| {
+        let held = held(j);
+        let times = Times {
+            withhold: held.times.bound + WINDOW,
+            ..held.times
+        };
+        Held {
+            times,
+            digest,
+            ..held
+        }
+    };
+    let flooded: Vec<u64> = (next + 2..next + 67).collect();
+    let last = flooded[flooded.len() - 1];
+    while tai_now() < short(last, 0).times.due {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let late = replicas[1].committed_late.load(Ordering::Relaxed);
+    let [engine, flood, _] = &mut fences[..] else {
+        unreachable!()
+    };
+    assert!(engine.0.ask(&short(next, 1)));
+    assert!(engine.0.ask(&short(next + 1, 0)));
+    engine.1.turn(&mfdk_time::Harness);
+    for &j in &flooded[..64] {
+        assert!(flood.0.ask(&short(j, 0)));
+    }
+    flood.1.turn(&mfdk_time::Harness);
+    assert!(flood.0.ask(&short(last, 0)));
+    flood.1.turn(&mfdk_time::Harness);
+    while tai_now() < short(last, 0).times.withhold {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    engine.1.turn(&mfdk_time::Harness);
+    flood.1.turn(&mfdk_time::Harness);
+    // Withheld at its last instant, the waiting tick leaves the answer for
+    // the tick after it to the lane's next ask; the voter withdraws from
+    // the tick it dropped.
+    let (now, waiting) = (tai_now(), short(next, 1));
+    assert_eq!(engine.0.decide(&waiting, now), None);
+    assert_eq!(engine.0.decide(&short(next + 1, 0), now), Some(false));
+    let withdrawn = |lane: &Lane| lane.2.with(|c, _| c.withdrawn());
+    assert_eq!(withdrawn(engine), Some(waiting.times.start));
+    // The commit the full ring held back is late.
+    let late = replicas[1].committed_late.load(Ordering::Relaxed) - late;
+    assert_eq!(late, 1);
+    assert_eq!(withdrawn(flood), Some(short(last, 0).times.start));
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
 }
 
 /// Runs `f` with each replica's leader thread taking its turns.

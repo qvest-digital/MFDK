@@ -41,7 +41,7 @@
 //! MFDK_TLS_CA          PEM certificate of the instance CA
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -227,7 +227,8 @@ pub struct Replica {
     pub departure: Set,
     /// Ticks the contact core committed after the lane withheld them, so
     /// their member flows hold INVALID: the fence took each answer once it
-    /// had moved on to a later tick.
+    /// had moved on to a later tick, or the decider dropped the tick at its
+    /// last instant with an output committed.
     pub committed_late: Arc<AtomicU64>,
     /// The fault record beside the store, which a fatal signal in the
     /// function's code writes before the process exits.
@@ -878,6 +879,9 @@ pub struct ContactFence {
     /// Each tick, and whether the tick thread's [`Catch`] skipped it.
     asks: Producer<(Held, bool)>,
     answers: Consumer<(u64, bool)>,
+    /// An answer for a tick after the one asked about last, kept until
+    /// the lane asks about that tick.
+    ahead: Option<(u64, bool)>,
     /// The tick handed over last.
     asked: Option<u64>,
     /// The starts of the ticks the catch skipped, in order, and the one
@@ -891,9 +895,9 @@ pub struct ContactFence {
 }
 
 /// The decider of a replica's lane, off RT: each [`Decider::turn`] steps
-/// the tick the fence handed over last on the contact core, per output,
-/// and answers it committed once [`withhold::step`] commits every output
-/// of it, withheld once it withholds any.
+/// the ticks the fence handed over on the contact core, oldest first, per
+/// output, and answers each committed once [`withhold::step`] commits
+/// every output of it, withheld once it withholds any.
 pub struct Decider {
     exchange: Arc<Exchange>,
     commands: Live,
@@ -910,9 +914,10 @@ pub struct Decider {
     /// The clock steps the lane's scheduler detects, and the clock guard g
     /// it detects them by.
     clock: Arc<ClockSteps>,
-    /// The tick being decided, whether the catch skipped it, and each
-    /// output's decision so far.
-    open: Option<(Held, bool)>,
+    /// The ticks handed over and not answered yet, oldest first, each
+    /// with whether the catch skipped it, and each output's decision so
+    /// far on the oldest.
+    open: VecDeque<(Held, bool)>,
     decided: Vec<Option<bool>>,
     /// The ticks `process` panicked at, from the tick thread, with the
     /// panics' payloads to drop here.
@@ -922,6 +927,8 @@ pub struct Decider {
     /// The Voids of commands this state had applied, as last logged.
     reversals: u64,
     record: &'static Record,
+    /// [`Replica::committed_late`].
+    late: Arc<AtomicU64>,
     /// The tick of the fault the record held at start, until a tick at or
     /// after it is processed: that fault has ended, and the record is
     /// cleared. 0 for a fault in no call.
@@ -950,6 +957,7 @@ pub fn fence(
     let fence = ContactFence {
         asks: ask,
         answers,
+        ahead: None,
         asked: None,
         skips,
         skip: None,
@@ -967,10 +975,11 @@ pub fn fence(
         asks,
         answers: answer,
         clock,
-        open: None,
+        open: VecDeque::with_capacity(IN_FLIGHT),
         faults,
         view: view.clone(),
         reversals: 0,
+        late: replica.committed_late.clone(),
         record: replica.record,
         recorded: replica
             .recorded
@@ -983,21 +992,35 @@ pub fn fence(
 
 impl Fence for ContactFence {
     fn decide(&mut self, held: &Held, _now: u64) -> Option<bool> {
-        if self.asked != Some(held.tick) {
-            let skipped = self.skipped(held.times.start);
-            if self.asks.push((*held, skipped)).is_ok() {
-                self.asked = Some(held.tick);
-            }
-        }
-        while let Some((tick, commit)) = self.answers.pop() {
+        self.ask(held);
+        while let Some((tick, commit)) = self.ahead.take().or_else(|| self.answers.pop()) {
             if tick == held.tick {
                 return Some(commit);
+            }
+            // The decider answers ahead of the lane: an answer for a later
+            // tick waits until the lane asks about it.
+            if tick > held.tick {
+                self.ahead = Some((tick, commit));
+                return None;
             }
             if commit {
                 self.late.fetch_add(1, Ordering::Relaxed);
             }
         }
         None
+    }
+
+    /// Hands `held` to the decider once, after every tick before it.
+    fn ask(&mut self, held: &Held) -> bool {
+        if self.asked.is_some_and(|asked| asked >= held.tick) {
+            return true;
+        }
+        let skipped = self.skipped(held.times.start);
+        let pushed = self.asks.push((*held, skipped)).is_ok();
+        if pushed {
+            self.asked = Some(held.tick);
+        }
+        pushed
     }
 
     fn clock(&self) -> Option<Arc<ClockSteps>> {
@@ -1027,18 +1050,23 @@ impl ContactFence {
 }
 
 impl Decider {
-    /// Takes the tick the fence handed over last, steps each output of it
-    /// not decided yet, and answers once the tick is decided. A tick the
-    /// fence moved on from is dropped undecided, as the lane withheld it.
-    /// A clock step the scheduler detected before it handed the tick over
-    /// is taken first, and fences every tick whose earliest commit comes
-    /// before the clock is verified again: each is withheld. Once verified,
-    /// the fence is released. `math` gives the time of an audio output's
-    /// switch point.
+    /// Takes the ticks the fence handed over, steps each output of the
+    /// oldest not decided yet, and answers it once it is decided, then
+    /// the next, until one waits: a turn decides every tick handed over
+    /// that can be decided by then, however many ticks a turn spans. One
+    /// unanswered at its last instant is dropped: the lane withheld it
+    /// then, so its member flows hold INVALID, the voter withdraws from
+    /// it on, and it counts in [`Replica::committed_late`] when an output
+    /// of it was committed. A clock step the scheduler detected before it
+    /// handed a tick over is taken first, and fences every tick whose
+    /// earliest commit comes before the clock is verified again: each is
+    /// withheld. Once verified, the fence is released. `math` gives the
+    /// time of an audio output's switch point.
     pub fn turn(&mut self, math: &impl IndexMath) {
-        while let Some(ask) = self.asks.pop() {
-            self.open = Some(ask);
-            self.decided.fill(None);
+        while self.open.len() < IN_FLIGHT
+            && let Some(ask) = self.asks.pop()
+        {
+            self.open.push_back(ask);
         }
         // Read before the take: a step counted later is taken later, and
         // keeps its fence until then.
@@ -1053,9 +1081,9 @@ impl Decider {
                 }
             });
         }
-        // After the asks: a fault the tick thread raised before it asked
-        // for a tick is in by then, so that tick is halted when decided.
-        let (fault, halted, diverged) = {
+        // After the asks: a fault the tick thread raised before it handed
+        // a tick over is in by then, so that tick is halted when decided.
+        {
             let mut c = self.commands.get();
             let mut taken = None;
             while let Some((at, payload)) = self.faults.pop() {
@@ -1071,21 +1099,29 @@ impl Decider {
                     self.reversals
                 );
             }
+        }
+        while self.step(math) {}
+    }
+
+    /// Steps the oldest tick handed over, if any, and answers it once it
+    /// is decided; whether it answered or dropped it.
+    fn step(&mut self, math: &impl IndexMath) -> bool {
+        let open = self.open.front().copied();
+        let (fault, halted, diverged) = {
+            let mut c = self.commands.get();
             // The tick was processed before the fence asked; one halted
             // was not, and its fault keeps the state from before it. A
             // tick the catch skipped was not processed, whatever the
             // commands say of it now.
-            let halted = self
-                .open
-                .map(|(h, skipped)| skipped || c.halts(h.times.start));
-            if let (Some((held, _)), Some(false)) = (self.open, halted) {
+            let halted = open.map(|(h, skipped)| skipped || c.halts(h.times.start));
+            if let (Some((held, _)), Some(false)) = (open, halted) {
                 c.processed(held.times.start);
             }
             (c.fault(), halted, c.diverged() || self.state_missing)
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
-        if let (Some(at), Some((held, _)), Some(false)) = (self.recorded, self.open, halted)
+        if let (Some(at), Some((held, _)), Some(false)) = (self.recorded, open, halted)
             && held.times.start >= at
         {
             self.recorded = None;
@@ -1094,13 +1130,13 @@ impl Decider {
             }
         }
         self.exchange.with(|c, _| c.set_fault(fault));
-        let (Some((held, _)), Some(halted)) = (self.open, halted) else {
-            return;
+        let (Some((held, _)), Some(halted)) = (open, halted) else {
+            return false;
         };
         let t = held.times;
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
         let (block, clock) = (self.block, &self.clock);
-        self.exchange.with(|contact, now| {
+        let now = self.exchange.with(|contact, now| {
             clock.set_g(contact.timing(now).g);
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.
@@ -1131,12 +1167,26 @@ impl Decider {
                 };
                 *d = withhold::step(contact, &computed, now).map(|d| d != Decision::Withheld);
             }
+            now
         });
-        if let Some(commit) = verdict(&self.decided)
-            && self.answers.push((held.tick, commit)).is_ok()
-        {
-            self.open = None;
+        let commit = verdict(&self.decided);
+        let answered = commit.is_some_and(|commit| self.answers.push((held.tick, commit)).is_ok());
+        let dropped = !answered && now >= t.withhold;
+        if dropped {
+            // The lane withheld it unanswered, so its member flows hold
+            // INVALID: the voter withdraws, as for any tick it withholds,
+            // and an output the contact core committed is late.
+            if self.decided.contains(&Some(true)) {
+                self.late.fetch_add(1, Ordering::Relaxed);
+            }
+            self.exchange.with(|c, _| c.withdraw(t.start));
         }
+        let done = answered || dropped;
+        if done {
+            self.open.pop_front();
+            self.decided.fill(None);
+        }
+        done
     }
 }
 
@@ -1350,6 +1400,7 @@ mod tests {
         let mut fence = ContactFence {
             asks: ask,
             answers,
+            ahead: None,
             asked: Some(4),
             skips,
             skip: None,
@@ -1375,6 +1426,52 @@ mod tests {
         }
         assert_eq!(fence.decide(&held(5), 0), Some(true));
         assert_eq!(late.load(Ordering::Relaxed), 1);
+    }
+
+    // The fence hands each tick to the decider once, in tick order: one
+    // handed over ahead is not handed over again when the lane asks to
+    // decide it, and one the full ring refused is handed over at the
+    // next try, before any later one.
+    #[test]
+    fn the_fence_hands_each_tick_over_once_in_order() {
+        let (ask, mut asks) = ring(2);
+        let (_answer, answers) = ring(IN_FLIGHT);
+        let (_skip, skips) = ring(IN_FLIGHT);
+        let mut fence = ContactFence {
+            asks: ask,
+            answers,
+            ahead: None,
+            asked: None,
+            skips,
+            skip: None,
+            late: Arc::new(AtomicU64::new(0)),
+            clock: Arc::new(ClockSteps::new(0)),
+        };
+        let held = |tick| Held {
+            tick,
+            times: mfdk_rt::schedule::Times {
+                start: tick * 10,
+                end: 0,
+                due: 0,
+                earliest: 0,
+                bound: 0,
+                withhold: 0,
+            },
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+        };
+        assert!(fence.ask(&held(1)));
+        assert!(fence.ask(&held(2)));
+        assert!(!fence.ask(&held(3)), "handed over into a full ring");
+        assert_eq!(fence.decide(&held(1), 0), None);
+        assert_eq!(asks.pop().map(|(h, _)| h.tick), Some(1));
+        assert!(fence.ask(&held(3)));
+        assert_eq!(fence.decide(&held(2), 0), None);
+        let handed: Vec<u64> = std::iter::from_fn(|| asks.pop())
+            .map(|(h, _)| h.tick)
+            .collect();
+        assert_eq!(handed, [2, 3]);
     }
 
     // A departing engine withholds past A for the largest skew budget a
@@ -1443,6 +1540,7 @@ mod tests {
         let mut fence = ContactFence {
             asks: ask,
             answers,
+            ahead: None,
             asked: None,
             skips,
             skip: None,

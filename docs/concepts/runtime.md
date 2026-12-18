@@ -151,17 +151,31 @@ leader from the engines' observations, is not done.
 
 The fence on the tick thread hands each tick to the fence thread and
 takes its answer, over two wait-free rings, so it neither allocates nor
-locks. The fence thread decides each output of the tick on the contact
+locks. It hands over every pending tick past its earliest commit that
+the fence decides, oldest first: not one the runtime withheld or one
+computed past its bound. Each settle starts after the last tick it
+passed, so it looks at each pending tick once. The fence thread decides
+them in that order at each turn, every one it can decide by then, so a
+turn of 500 us keeps up with ticks shorter than itself, such as 16
+samples at 48 kHz. It decides each output of the tick on the contact
 core: the tick commits once every output commits and is withheld once
-any withholds; a withheld tick is written INVALID. An answer that comes
-after the lane withheld its tick is counted when it commits, and the
-count goes to stderr: the contact core then holds that tick committed
-while its member flows hold INVALID. An audio output
-switches keys only at a tick that starts on a 1024-sample page
-boundary, and its ticks complete no unit, since pages are not numbered
-yet. A tick withheld for a cause withdraws the replica: from then it
-commits a tick only through, on evidence from every other engine,
-until a baseline names it.
+any withholds; a withheld tick is written INVALID. An answer for a
+later tick waits on the tick thread until the lane asks about that
+tick.
+
+A tick still unanswered at its last instant is dropped. The lane
+withholds it then, so its member flows hold INVALID, while the contact
+core may still hold it or have committed an output of it. The replica
+withdraws from that tick on, as for any tick it withholds, so the set
+sees the disagreement. A drop with an output committed is counted with
+the late answers: an answer that comes after the lane withheld its
+tick is counted when it commits, and the count goes to stderr, since
+the contact core then holds that tick committed while its member flows
+hold INVALID. An audio output switches keys only at a tick that starts
+on a 1024-sample page boundary, and its ticks complete no unit, since
+pages are not numbered yet. A tick withheld for a cause withdraws the
+replica: from then it commits a tick only through, on evidence from
+every other engine, until a baseline names it.
 
 The leader stamps with a lead of at least `c + w + 2g + M`, c being its
 commit time of 4 ms. A replica that learned an entry after its apply

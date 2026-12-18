@@ -30,7 +30,7 @@ use mfdk_rt::accept::{Refusal, judge};
 use mfdk_rt::clock::{Clock, ClockSteps};
 use mfdk_rt::host::{Class3, Class3Step};
 use mfdk_rt::lane::{
-    Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, Reason, Report, Reports, Stop,
+    Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report, Reports, Stop,
 };
 use mfdk_rt::params::{Change, Feeder, Slot, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
@@ -1399,6 +1399,172 @@ fn a_pull_audio_replica_is_committed_by_the_clock_thread() {
         let byte = 0x30 + (tick % 8) as u8;
         assert!(a.iter().chain(b).all(|&x| x == byte), "tick {tick}");
     }
+}
+
+/// A decider that takes a turn every POLL_NS on the clock `now` reads,
+/// as a replica's fence thread does, and at each turn commits every tick
+/// handed over before it, whether through `ask` or `decide`.
+struct Turns {
+    now: Box<dyn Fn() -> u64 + Send>,
+    /// Each tick handed over, in order, and when.
+    handed: Vec<(u64, u64)>,
+}
+
+impl Turns {
+    fn new(now: impl Fn() -> u64 + Send + 'static) -> Self {
+        Turns {
+            now: Box::new(now),
+            handed: Vec::with_capacity(4096),
+        }
+    }
+}
+
+impl Fence for Turns {
+    fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
+        self.ask(held);
+        let &(_, at) = self.handed.iter().rev().find(|(t, _)| *t == held.tick)?;
+        (now >= (at / POLL_NS + 1) * POLL_NS).then_some(true)
+    }
+
+    fn ask(&mut self, held: &Held) -> bool {
+        if self.handed.last().is_none_or(|&(t, _)| t < held.tick) {
+            self.handed.push((held.tick, (self.now)()));
+        }
+        true
+    }
+}
+
+/// How many of the ticks below `TURNED` a lane commits, of 16 samples at
+/// 48 kHz, a third of the fence's turn.
+const TURNED: u64 = 300;
+
+// A hard-rt audio replica of 16 samples at 48 kHz runs a tick every
+// 333 us, shorter than its fence's turn. The lane hands every tick past
+// its earliest commit to the fence as it settles, so each turn decides
+// every tick due by then, and every tick commits. Were it asked for its
+// oldest tick alone, one tick a turn would fall further behind at every
+// turn, until the pending ticks fill the lane's gate.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_hard_audio_replica_of_ticks_shorter_than_a_turn_commits_every_tick() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "short-ticks");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 16, 1, true, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let at = Arc::new(AtomicU64::new(start));
+    let fence = Turns::new({
+        let at = at.clone();
+        move || at.load(Ordering::SeqCst)
+    });
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![audio_output()],
+        Some(Box::new(fence)),
+    )
+    .unwrap();
+    let end = schedule.times(first + TURNED).unwrap().due + 10 * MS;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| {
+        at.store(now, Ordering::SeqCst);
+        stop.store(now >= end, Ordering::Release);
+    });
+    assert!(mfdk_rt::fpenv::set());
+    let stopped = hard::run(
+        &mut lane,
+        |_, t, _| {
+            let (_, mut outs) = t.split();
+            for part in outs.samples(AUDIO).channel(0) {
+                part.fill(0x3f);
+            }
+            Outcome::Write
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    let fates: Vec<_> = fates(&mut reports)
+        .into_iter()
+        .take_while(|(tick, _)| *tick < first + TURNED)
+        .collect();
+    assert_eq!(
+        fates,
+        (first..first + TURNED)
+            .map(|t| (t, Fate::Committed))
+            .collect::<Vec<_>>()
+    );
+}
+
+// The pull host's audio clock thread hands its fence every tick the step
+// handed over to it, past its earliest commit, so a replica of 16
+// samples at 48 kHz, a tick every 333 us, commits every tick through a
+// fence that decides at turns of 500 us.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_audio_replica_of_ticks_shorter_than_a_turn_commits_every_tick() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull-short-ticks");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 16, 1, true, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    // Leaked, so the fence reads it as the clock thread does.
+    let clock: &'static Lockstep = Box::leak(Box::new(Lockstep::new(start, 2)));
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![audio_output()],
+        Some(Box::new(Turns::new(|| clock.now()))),
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let ended = pull::run(
+        &mut lane,
+        clock,
+        &stop,
+        || clock.thread(),
+        |puller| {
+            let _leave = Leave(clock);
+            assert!(mfdk_rt::fpenv::set());
+            for _ in 0..TURNED {
+                let mut tick = puller.next_tick()?;
+                tick.run(|t, _| {
+                    let (_, mut outs) = t.split();
+                    for part in outs.samples(AUDIO).channel(0) {
+                        part.fill(0x3f);
+                    }
+                    Outcome::Write
+                })?;
+                tick.commit();
+            }
+            // Past the last tick's earliest commit and a turn after it.
+            clock.sleep(10 * MS);
+            Ok::<_, Stop>(())
+        },
+    );
+    assert_eq!(ended, Ok(()));
+    assert_eq!(
+        fates(&mut reports),
+        (first..first + TURNED)
+            .map(|t| (t, Fate::Committed))
+            .collect::<Vec<_>>()
+    );
 }
 
 // A singleton's audio tick handed over is committed while the function's
