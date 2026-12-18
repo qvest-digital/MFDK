@@ -17,7 +17,11 @@
 //! the commands due, `derive` and `process` run there, after an
 //! allocation whose size varies with the index, on inputs, outputs, state,
 //! parameters and the function's own value placed anew, and every fourth
-//! tick starts [`LATE`] late.
+//! tick starts [`LATE`] late. A grain lies on a page boundary in a plain
+//! run and off one in a perturbed run, so no perturbed tick reads or
+//! writes a grain where a plain run did, whichever blocks the allocator
+//! hands out. The offset steps by [`ALIGN`], the alignment the runtime
+//! gives a grain, so the address bits below 64 move as well.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -41,6 +45,14 @@ use xxhash_rust::xxh3::Xxh3;
 
 /// How late a perturbed run starts every fourth tick.
 pub(crate) const LATE: Duration = Duration::from_millis(1);
+
+/// The boundary a plain run's grains start on.
+const PAGE: usize = 4096;
+
+/// The alignment the runtime guarantees a grain, whose output scratch and
+/// held input copies are heap buffers of bytes. A perturbed run's grains
+/// have this alignment and no more.
+const ALIGN: usize = 16;
 
 /// A synthesised input. A kind's output is fixed for good under its name;
 /// a changed generator takes a new name.
@@ -246,7 +258,7 @@ where
             signal: Box::default(),
             state_hash,
         };
-        let mut outs = Slots::new(&setup.outputs);
+        let mut outs = Slots::new(&setup.outputs, 0);
         let mut run = Run {
             outcomes: BTreeMap::new(),
             grains: BTreeMap::new(),
@@ -273,7 +285,7 @@ where
                     digests
                 }
                 Mode::Keep | Mode::Hash => {
-                    let ins = Synthed::new(&setup.inputs, k);
+                    let ins = Synthed::new(&setup.inputs, k, 0);
                     let outcome =
                         live.tick(self, setup, math, k..end, &due, false, &ins, &mut outs)?;
                     if mode == Mode::Keep {
@@ -321,7 +333,8 @@ where
 {
     /// The tick over `range` on a thread of its own, every fourth one
     /// [`LATE`], on inputs, outputs, state, parameters and signal placed
-    /// after an allocation whose size varies with the index, so content
+    /// after an allocation whose size varies with the index, and grains
+    /// off a page boundary by an offset that varies with it, so content
     /// that depends on a thread, a time or an address moves.
     fn perturbed(
         &self,
@@ -349,8 +362,10 @@ where
                     signal: Box::new(*live.signal),
                     state_hash: live.state_hash,
                 };
-                let ins = Synthed::new(&setup.inputs, range.start);
-                let mut outs = Slots::new(&setup.outputs);
+                // ALIGN to PAGE - ALIGN bytes, never a plain run's 0.
+                let off = ALIGN * (1 + (n % (PAGE / ALIGN - 1) as u64) as usize);
+                let ins = Synthed::new(&setup.inputs, range.start, off);
+                let mut outs = Slots::new(&setup.outputs, off);
                 let k = range.start;
                 let outcome = live.tick(self, setup, math, range, due, true, &ins, &mut outs)?;
                 drop(shift);
@@ -608,19 +623,44 @@ impl Setup {
     }
 }
 
+/// A zeroed grain `off` bytes past a [`PAGE`] boundary, so its address
+/// modulo `PAGE` is `off` whatever block the allocator hands out.
+struct Grain {
+    block: Vec<u8>,
+    start: usize,
+}
+
+impl Grain {
+    /// `off` is below `PAGE`.
+    fn new(off: usize) -> Grain {
+        let block = vec![0; 2 * PAGE + DATA_GRAIN_BYTES as usize];
+        let start = (PAGE - block.as_ptr() as usize % PAGE) % PAGE + off;
+        Grain { block, start }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.block[self.start..][..DATA_GRAIN_BYTES as usize]
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.block[self.start..][..DATA_GRAIN_BYTES as usize]
+    }
+}
+
 /// The inputs of one tick, synthesised at its index.
 struct Synthed {
-    grains: Vec<(String, bool, Option<Vec<u8>>)>,
+    grains: Vec<(String, bool, Option<Grain>)>,
 }
 
 impl Synthed {
-    fn new(inputs: &[InPort], index: u64) -> Synthed {
+    /// Each grain `off` bytes past a page boundary.
+    fn new(inputs: &[InPort], index: u64, off: usize) -> Synthed {
         let grains = inputs
             .iter()
             .map(|port| {
                 let grain = port.synth.map(|synth| {
-                    let mut grain = vec![0; DATA_GRAIN_BYTES as usize];
-                    synth.fill(index, port.events, &mut grain);
+                    let mut grain = Grain::new(off);
+                    synth.fill(index, port.events, grain.bytes_mut());
                     grain
                 });
                 (port.name.clone(), port.events, grain)
@@ -633,7 +673,7 @@ impl Synthed {
         self.grains
             .iter()
             .find(|(name, e, _)| name == port && *e == events)
-            .and_then(|(_, _, grain)| grain.as_deref())
+            .and_then(|(_, _, grain)| grain.as_ref().map(Grain::bytes))
     }
 }
 
@@ -667,19 +707,17 @@ impl Inputs for Synthed {
 struct Slots {
     names: Vec<String>,
     events: Vec<Option<(u16, u16)>>,
-    grains: Vec<Vec<u8>>,
+    grains: Vec<Grain>,
     taken: Vec<bool>,
 }
 
 impl Slots {
-    fn new(outputs: &[OutPort]) -> Slots {
+    /// Each grain `off` bytes past a page boundary.
+    fn new(outputs: &[OutPort], off: usize) -> Slots {
         Slots {
             names: outputs.iter().map(|o| o.name.clone()).collect(),
             events: outputs.iter().map(|o| o.events).collect(),
-            grains: outputs
-                .iter()
-                .map(|_| vec![0; DATA_GRAIN_BYTES as usize])
-                .collect(),
+            grains: outputs.iter().map(|_| Grain::new(off)).collect(),
             taken: vec![false; outputs.len()],
         }
     }
@@ -687,13 +725,13 @@ impl Slots {
     fn take(&mut self, port: &str) -> Option<usize> {
         let i = self.names.iter().position(|n| n == port)?;
         self.taken[i] = true;
-        self.grains[i].fill(0);
+        self.grains[i].bytes_mut().fill(0);
         Some(i)
     }
 
     /// Output `i`'s grain, if `process` took it this tick.
     fn written(&self, i: usize) -> Option<&[u8]> {
-        self.taken[i].then_some(&self.grains[i][..])
+        self.taken[i].then(|| self.grains[i].bytes())
     }
 
     /// Each output's digest of the tick at `k`.
@@ -715,9 +753,9 @@ impl Outputs for Slots {
         match self.take(port) {
             Some(i) => {
                 if let Some((capacity, max)) = self.events[i] {
-                    EnvelopeWriter::start(&mut self.grains[i], capacity, max);
+                    EnvelopeWriter::start(self.grains[i].bytes_mut(), capacity, max);
                 }
-                &mut self.grains[i]
+                self.grains[i].bytes_mut()
             }
             None => &mut [],
         }
@@ -730,7 +768,7 @@ impl Outputs for Slots {
     fn events(&mut self, port: &str) -> EnvelopeWriter<'_> {
         let i = self.take(port).expect("an event output of the domain");
         let (capacity, max) = self.events[i].unwrap_or((0, 0));
-        EnvelopeWriter::start(&mut self.grains[i], capacity, max)
+        EnvelopeWriter::start(self.grains[i].bytes_mut(), capacity, max)
     }
 }
 

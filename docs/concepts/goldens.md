@@ -83,9 +83,15 @@ same calls the harness makes:
 
 | run | range | threads | placement and timing | must equal the plain run's |
 |---|---|---|---|---|
-| plain | the scenario's | one | as allocated | -- |
-| perturbed | the scenario's | one per tick, running its commands, `derive` and `process` | inputs, outputs, state, parameters and the function's own value placed anew after an allocation whose size varies with the index; every fourth tick starts 1 ms late | output and state hashes |
+| plain | the scenario's | one | as allocated; each grain on a 4096-byte boundary | -- |
+| perturbed | the scenario's | one per tick, running its commands, `derive` and `process` | inputs, outputs, state, parameters and the function's own value placed anew after an allocation whose size varies with the index; each grain 16 to 4080 bytes past a 4096-byte boundary, in steps of 16 that vary with the index; every fourth tick starts 1 ms late | output and state hashes |
 | later start | its second half | one per tick | as perturbed | each shared tick's output digests, and the state hash |
+
+At run time a grain is 16-byte aligned and nothing more is guaranteed:
+the runtime's output scratch and held input copies are heap buffers of
+bytes. A perturbed grain has that alignment and no more, so content that
+depends on a grain's address below 64 bytes, such as where an aligned
+split of the grain begins, differs there as well.
 
 The later start is what a joiner of a function of state class
 `stateless` does: it starts from the state alone, so signal history in
