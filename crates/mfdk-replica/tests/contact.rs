@@ -154,6 +154,24 @@ fn round_trips(load: &Load) -> u64 {
 async fn the_contact_thread_reports_every_period_without_allocating() {
     let ca = Ca::new();
     let voters = three(&ca).await;
+    // At the design's timing a voter passes the fence only on an echo of a
+    // report it sent within the last 8 ms. A period longer than that, or
+    // reports taking more than a few ms each way, never pass; a loaded
+    // runner has to run two voters' threads on time once in the bound.
+    let fenced = async {
+        let mut passed = [false; 3];
+        while !passed.iter().all(|&p| p) {
+            for (p, v) in passed.iter_mut().zip(&voters) {
+                *p |= v
+                    .exchange
+                    .with(|c, now| c.passed(now - 20 * MS, now, now, now));
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), fenced)
+        .await
+        .expect("each voter passed the fence");
     while voters.iter().any(|v| round_trips(&v.exchange.load()) < 100) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -168,6 +186,20 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // 200 periods and 100 round trips to each peer, however long a loaded
+    // runner takes for them; the bound only catches a hang.
+    let counted = |v: &Voter, before: &Load| {
+        let after = v.exchange.load();
+        after.periods - before.periods > 200 && round_trips(&after) - round_trips(before) > 100
+    };
+    let enough = async {
+        while !voters.iter().zip(&before).all(|(v, b)| counted(v, b)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), enough)
+        .await
+        .expect("the exchanges ran 200 periods and 100 round trips");
 
     assert_eq!(
         ON_CONTACT.load(Ordering::Relaxed),
@@ -182,12 +214,6 @@ async fn the_contact_thread_reports_every_period_without_allocating() {
     for (v, before) in voters.iter().zip(before) {
         let after = v.exchange.load();
         let periods = after.periods - before.periods;
-        // 1 s of periods, with room for a slow runner.
-        assert!(periods > 200, "{periods} periods");
-        assert!(
-            round_trips(&after) - round_trips(&before) > 100,
-            "{after:?}"
-        );
         let cpu = after.cpu_ns - before.cpu_ns;
         assert!(cpu > 0 && cpu < periods * PERIOD, "{cpu} ns of CPU");
         assert_eq!(after.stats.rtt.len(), 2);

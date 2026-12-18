@@ -148,6 +148,17 @@ async fn voters_with<S: State + Clone>(
     dirs: &[TempDir],
     state: impl Fn() -> S,
 ) -> Vec<Voter<S>> {
+    let v = started(ca, dirs, state).await;
+    form(&v).await;
+    v
+}
+
+/// The voters of [`voters_with`], not yet a set.
+async fn started<S: State + Clone>(
+    ca: &Ca,
+    dirs: &[TempDir],
+    state: impl Fn() -> S,
+) -> Vec<Voter<S>> {
     let mut v = Vec::new();
     for (id, dir) in (1..).zip(dirs) {
         let start = if id == 1 {
@@ -158,6 +169,11 @@ async fn voters_with<S: State + Clone>(
         let listener = listener().await;
         v.push(Voter::start_with(ca, id, dir.path(), WIRE, start, listener, state()).await);
     }
+    v
+}
+
+/// Makes the set of `v` as [`three`] does, at each voter's `addr`.
+async fn form<S: State + Clone>(v: &[Voter<S>]) {
     v[0].raft
         .initialize(std::collections::BTreeMap::from([(1, v[0].node())]))
         .await
@@ -175,7 +191,6 @@ async fn voters_with<S: State + Clone>(
     }
     let ids: BTreeSet<_> = v.iter().map(|x| x.id).collect();
     v[0].raft.change_membership(ids, false).await.unwrap();
-    v
 }
 
 async fn write<S>(leader: &Raft, voters: &[&Voter<S>], body: &[u8]) {
@@ -705,41 +720,54 @@ async fn a_follower_far_behind_on_large_entries_catches_up() {
 }
 
 /// A forwarder from a loopback port to `to`. While cut, it closes every
-/// connection on its next bytes and drops new ones.
+/// connection on its next bytes and drops new ones; while held, it keeps
+/// them and forwards nothing.
 struct Link {
     addr: String,
     cut: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
 }
 
 async fn link(to: String) -> Link {
     let near = listener().await;
     let addr = near.local_addr().unwrap().to_string();
-    let cut = Arc::new(AtomicBool::new(false));
-    let is_cut = cut.clone();
+    let (cut, held) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (is_cut, is_held) = (cut.clone(), held.clone());
     tokio::spawn(async move {
         while let Ok((a, _)) = near.accept().await {
             if is_cut.load(Ordering::Relaxed) {
                 continue;
             }
-            let (to, cut) = (to.clone(), is_cut.clone());
+            let (to, cut, held) = (to.clone(), is_cut.clone(), is_held.clone());
             tokio::spawn(async move {
                 let Ok(b) = TcpStream::connect(&to).await else {
                     return;
                 };
                 let ((ar, aw), (br, bw)) = (a.into_split(), b.into_split());
                 tokio::select! {
-                    _ = pump(ar, bw, &cut) => {}
-                    _ = pump(br, aw, &cut) => {}
+                    _ = pump(ar, bw, &cut, &held) => {}
+                    _ = pump(br, aw, &cut, &held) => {}
                 }
             });
         }
     });
-    Link { addr, cut }
+    Link { addr, cut, held }
 }
 
-async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, cut: &AtomicBool) {
+async fn pump(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    cut: &AtomicBool,
+    held: &AtomicBool,
+) {
     let mut buf = vec![0; 16 << 10];
     while let Ok(n) = from.read(&mut buf).await {
+        while held.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         if n == 0 || cut.load(Ordering::Relaxed) || to.write_all(&buf[..n]).await.is_err() {
             return;
         }
@@ -747,6 +775,28 @@ async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, cut: &AtomicBool)
 }
 
 const MS: u64 = 1_000_000;
+
+/// The set's timing on loopback: the design's w 8 ms, g 6 ms, D 10 ms and
+/// lead cap 80 ms, each times 100. At the design's values a voter stays in
+/// contact, passes the fence and holds an entry in time only while every
+/// thread of three voters runs within a few ms, which a runner without
+/// real-time scheduling does not keep to under load. Scaled, only a stall
+/// near a second changes an outcome, and w, g, D, the cap and [`LEAD`]
+/// keep their relations. The period p, the redial pause and openraft's
+/// timers are not scaled. w stays below the 2 s of send times a core keeps
+/// for echoes. `tests/contact.rs` checks the period and the reports'
+/// latency at the design's values.
+const TIMING: Timing = Timing {
+    w: 800 * MS,
+    g: 600 * MS,
+    d: 1000 * MS,
+    m: 0,
+    cap: 8000 * MS,
+};
+
+/// The stamping lead's `lead_min`, `c + w + 2g + M`: the design's 30 ms
+/// times 100, as [`TIMING`].
+const LEAD: u64 = 3000 * MS;
 
 /// The contact exchanges of `voters`. With `links`, each report crosses a
 /// [`Link`] per direction; without, it goes straight to the peer.
@@ -763,15 +813,8 @@ fn exchange<S>(
     peers: Vec<(NodeId, String)>,
     listener: std::net::TcpListener,
 ) -> Exchange {
-    let timing = Timing {
-        w: 8 * MS,
-        g: 6 * MS,
-        d: 10 * MS,
-        m: 0,
-        cap: 80 * MS,
-    };
     let (acceptor, connector) = ca.tls();
-    let contact = Contact::new(voter.id, Role::Engine, timing);
+    let contact = Contact::new(voter.id, Role::Engine, TIMING);
     let (raft, endpoint) = (voter.raft.clone(), voter.endpoint.clone());
     Exchange::start(
         contact, raft, peers, listener, acceptor, connector, endpoint,
@@ -852,14 +895,18 @@ impl Contacts {
     }
 }
 
+/// Polls `done` until it holds. The bound only catches a hang: a loaded
+/// runner gets there later, not elsewhere.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..1000 {
-        if done() {
-            return;
-        }
+    let bound = WAIT.unwrap();
+    let deadline = std::time::Instant::now() + bound;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not within {bound:?}: {what}"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("not within 5 s: {what}");
 }
 
 async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3], links: bool) -> (Vec<Voter>, Contacts) {
@@ -910,12 +957,13 @@ async fn a_commit_learned_from_the_other_follower_counts_only_by_the_deadline() 
         }
     };
 
-    commit(entry(100), 500 * MS);
+    // Listed at once, its deadline seconds away.
+    commit(entry(100), TIMING.cap);
     until("3 learns it", || contacts.held(3, entry(100)).is_some()).await;
     assert_eq!(contacts.held(3, entry(100)), Some(Held::InTime));
 
     contacts.cut(2, 3, true);
-    commit(entry(101), 50 * MS);
+    commit(entry(101), TIMING.guard() + 30 * MS);
     // Its deadline is 30 ms away.
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(contacts.held(3, entry(101)), None);
@@ -939,14 +987,14 @@ async fn a_followed_store_feeds_stored_and_committed_entries_to_the_contact_core
     }
     let tai = mfdk_replica::exchange::tai_now();
     let all: Vec<_> = v.iter().collect();
-    write(&v[0].raft, &all, &command(1, None, 7, 1, tai, 2_000 * MS)).await;
+    write(&v[0].raft, &all, &command(1, None, 7, 1, tai, TIMING.cap)).await;
     let known = |i| {
         contacts.of(i).with(|c, _| {
             let known = c.known().iter().map(|k| (k.apply_ns, k.held, k.stored));
             known.collect::<Vec<_>>()
         })
     };
-    let held = [(tai + 2_000 * MS, Held::InTime, true)];
+    let held = [(tai + TIMING.cap, Held::InTime, true)];
     until("every voter holds it in time", || {
         (1..=3).all(|i| known(i) == held)
     })
@@ -957,46 +1005,72 @@ async fn a_followed_store_feeds_stored_and_committed_entries_to_the_contact_core
             let now = mfdk_replica::exchange::tai_now();
             contacts
                 .of(i)
-                .with(|c, _| c.forget_through(tai + 2_000 * MS, now));
+                .with(|c, _| c.forget_through(tai + TIMING.cap, now));
             known(i).is_empty()
         })
     })
     .await;
 }
 
-// Reports keep their period while the log carries a burst of large
-// entries: every voter hears a majority within w, and the contact thread
-// runs nearly every period. The bounds leave room for a runner without
-// real-time scheduling.
+// The contact exchange needs neither the log's connections nor its
+// progress. They are held with a burst of large entries queued in them,
+// so nothing of it replicates or commits; every voter still runs 500
+// periods, hears each peer's reports sent since and passes the fence.
+// Reports carried with the log, or a contact thread waiting for it, would
+// stop here however fast the runner.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn contact_holds_under_log_load() {
+async fn contact_holds_while_the_logs_connections_are_stalled() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-    let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
-    let leader = v[0].raft.clone();
-    let periods = |c: &Contacts| (1..=3).map(|i| c.of(i).load().periods).min().unwrap();
-    let (started, before) = (std::time::Instant::now(), periods(&contacts));
-    let load = tokio::spawn(async move {
-        // 9.6 MB, within the store's bound.
-        for _ in 0..150 {
-            leader.client_write(vec![7; 64 << 10]).await.unwrap();
-        }
-    });
-    let (mut samples, mut heard) = (0, 0);
-    while !load.is_finished() {
-        samples += 1;
-        let all = (1..=3).all(|i| contacts.of(i).with(|c, now| c.majority_contact(now)));
-        heard += u32::from(all);
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut v = started(&ca, &dirs, Log::default).await;
+    let mut links = Vec::new();
+    for voter in &mut v {
+        let link = link(voter.addr.clone()).await;
+        voter.addr = link.addr.clone();
+        links.push(link);
     }
-    load.await.unwrap();
-    let due = started.elapsed().as_nanos() as u64 / PERIOD;
-    let ran = periods(&contacts) - before;
-    assert!(
-        samples > 0 && heard * 10 >= samples * 9,
-        "{heard} of {samples}"
-    );
-    assert!(ran * 10 >= due * 8, "{ran} of {due} periods");
+    form(&v).await;
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
+    let contacts = Contacts::start(&ca, &v, false).await;
+    until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
+
+    for link in &links {
+        link.held.store(true, Ordering::Relaxed);
+    }
+    let applied = || {
+        let applied = v.iter().map(|x| x.raft.metrics().borrow().last_applied);
+        applied.collect::<Vec<_>>()
+    };
+    let (before, last) = (applied(), v[0].raft.metrics().borrow().last_log_index);
+    let mut load = tokio::task::JoinSet::new();
+    for _ in 0..150 {
+        let leader = v[0].raft.clone();
+        // 9.6 MB in all, within the store's bound.
+        load.spawn(async move { leader.client_write(vec![7; 64 << 10]).await });
+    }
+    v[0].raft
+        .wait(WAIT)
+        .log_index_at_least(last.map(|i| i + 150), "1 appends the burst")
+        .await
+        .unwrap();
+    let since = mfdk_replica::exchange::tai_now();
+    let periods: Vec<_> = (1..=3).map(|i| contacts.of(i).load().periods).collect();
+    until("every voter runs, hears newer reports and passes", || {
+        (1..=3).all(|i| {
+            let ran = contacts.of(i).load().periods - periods[i as usize - 1];
+            let newer = |p| {
+                contacts
+                    .of(i)
+                    .with(|c, _| c.heard(p).is_some_and(|h| h.0 > since))
+            };
+            ran * PERIOD >= 1000 * MS
+                && (1..=3).filter(|&p| p != i).all(newer)
+                && contacts.passes(i)
+        })
+    })
+    .await;
+    assert!(load.try_join_next().is_none(), "none of the burst commits");
+    assert_eq!(applied(), before);
 }
 
 // A report that arrives while the contact thread waits for its core is
@@ -1015,7 +1089,7 @@ async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
         std::thread::sleep(Duration::from_millis(30));
         contacts.of(2).with(|c, now| {
             assert!(now > deadline);
-            c.committed(entry, deadline + 20 * MS, None, now);
+            c.committed(entry, deadline + TIMING.guard(), None, now);
         });
         std::thread::sleep(Duration::from_millis(30));
     });
@@ -1026,9 +1100,7 @@ async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
 // A voter in shadow decides each tick at once. 3 decides every tick here
 // before 1 and 2 commit it, so no committer's unit is there to compare
 // when it does. Their reports, folded on 3's contact thread, resume it on
-// its first unit equal to theirs, and it commits again. A step that would
-// commit returns None until the fence passes, which a stalled exchange
-// thread delays past a tick, so only the decisions taken are checked.
+// its first unit equal to theirs, and it commits again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
     let ca = Ca::new();
@@ -1038,9 +1110,9 @@ async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
     let mut resumed = None;
     for index in 0..250 {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        // Ended 10 ms ago, so the fence passes on a report sent within the
-        // last 18 ms and echoed.
-        let end = mfdk_replica::exchange::tai_now() - 10 * MS;
+        // Ending now, it passes the fence on a report sent within w and
+        // echoed.
+        let end = mfdk_replica::exchange::tai_now();
         let tick = Tick {
             output: 0,
             index,
@@ -1072,14 +1144,10 @@ async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
             })
         });
         for decided in [one.1, two.1] {
-            assert!(
-                matches!(decided, None | Some(Decision::Committed)),
-                "{decided:?}"
-            );
+            assert_eq!(decided, Some(Decision::Committed));
         }
         match three {
             (true, decided) => assert_eq!(decided, Some(Decision::Withheld)),
-            (false, None) => {}
             (false, decided) => {
                 assert_eq!(decided, Some(Decision::Committed));
                 resumed = Some(index);
@@ -1294,7 +1362,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
             .of(voter.id)
             .with(|c, now| c.set_processed(Some(now), None));
     }
-    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD));
     let own: Vec<_> = known.clone().into_iter().collect();
     let peers: Vec<_> = [2, 3]
         .map(|p| v[0].endpoint.peer(p).unwrap().digests)
@@ -1430,9 +1498,13 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
         voter.stop().await;
     }
 
+    // Its deadline is 50 ms after the stamp, so 1 stores it in time. 3 has
+    // to be back within the 3 s the quorum gate leaves 1 without a quorum,
+    // or 1's heartbeats stop and nothing replicates to 3.
+    let ahead = TIMING.guard() + 50 * MS;
     let tai = tai_now();
-    let a = tai + 50 * MS;
-    let body = command(1, None, 0, 1, tai, 50 * MS);
+    let a = tai + ahead;
+    let body = command(1, None, 0, 1, tai, ahead);
     let index = v[0].raft.metrics().borrow().last_log_index.unwrap() + 1;
     let appended = tokio::spawn({
         let (leader, body) = (v[0].raft.clone(), body.clone());
@@ -1444,7 +1516,8 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
         .await
         .unwrap();
     v.pop().unwrap().stop().await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let past = (a + 10 * MS).saturating_sub(tai_now());
+    tokio::time::sleep(Duration::from_nanos(past)).await;
     let restart = async |id: NodeId| {
         let listener = TcpListener::bind(&addrs[id as usize - 1]).await.unwrap();
         let dir = dirs[id as usize - 1].path();
@@ -1478,7 +1551,7 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
     })
     .await;
 
-    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD));
     let log = [(index, Entry::decode(&body).unwrap())];
     let decided = {
         let state = v[0].log.get();
@@ -1699,7 +1772,7 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
         .await
         .unwrap();
 
-    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD));
     let mut entries = Vec::new();
     until("the departure is granted", || {
         contacts.of(new).with(|c, now| {
@@ -1894,14 +1967,6 @@ mod two_plus_w {
         };
         (Witness::start(params).await.unwrap(), addr)
     }
-
-    const TIMING: Timing = Timing {
-        w: 8 * MS,
-        g: 6 * MS,
-        d: 10 * MS,
-        m: 0,
-        cap: 80 * MS,
-    };
 
     async fn set(ca: &Ca, dirs: &[TempDir; 3]) -> Set {
         set_with(ca, dirs, Log::default).await
