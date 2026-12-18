@@ -915,6 +915,78 @@ impl Contacts {
     }
 }
 
+/// Awaits `step` within [`WAIT`], failing as stuck on `what` past it.
+async fn within<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
+    within_for(WAIT.unwrap(), what, step).await
+}
+
+/// Awaits `step` within `bound`, failing as stuck on `what` past it. libtest
+/// shows a test's captured output only once the test ends, so `what` also
+/// goes to the process's stderr, which it does not capture: the step is
+/// named even if the teardown hangs.
+async fn within_for<T>(
+    bound: Duration,
+    what: &str,
+    step: impl std::future::Future<Output = T>,
+) -> T {
+    use std::io::Write;
+
+    let Ok(done) = tokio::time::timeout(bound, step).await else {
+        let _ = writeln!(std::io::stderr(), "not within {bound:?}: {what}");
+        panic!("not within {bound:?}: {what}");
+    };
+    done
+}
+
+/// Drops `value`, whose drop blocks, on a thread of its own within [`WAIT`]:
+/// an exchange joins its threads. Past the bound the thread is left
+/// behind, where a blocking task would hold up the test runtime's drop
+/// for good.
+async fn drop_within<T: Send + 'static>(what: &str, value: T) {
+    let (dropped, done) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        drop(value);
+        let _ = dropped.send(());
+    });
+    within(what, done).await.expect(what);
+}
+
+/// Holds `T`, whose drop blocks, and drops it on a thread of its own: a
+/// test that fails unwinds without waiting for it.
+struct Detached<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Detached<T> {
+    fn new(value: T) -> Self {
+        Detached(Some(value))
+    }
+
+    fn into_inner(mut self) -> T {
+        self.0.take().unwrap()
+    }
+}
+
+impl<T: Send + 'static> std::ops::Deref for Detached<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl<T: Send + 'static> std::ops::DerefMut for Detached<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl<T: Send + 'static> Drop for Detached<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            std::thread::spawn(move || drop(value));
+        }
+    }
+}
+
 /// Polls `done` until it holds. The bound only catches a hang: a loaded
 /// runner gets there later, not elsewhere.
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
@@ -2120,7 +2192,8 @@ mod two_plus_w {
 
         /// Stops engine `id`: its log and its contact exchange.
         async fn stop(&mut self, id: NodeId) -> String {
-            self.exchanges[id as usize - 1] = None;
+            let exchange = self.exchanges[id as usize - 1].take();
+            drop_within("an exchange stops", exchange).await;
             let e = self
                 .engines
                 .remove(self.engines.iter().position(|e| e.id == id).unwrap());
@@ -2236,53 +2309,96 @@ mod two_plus_w {
     // witness purges to engine 1's snapshot alone. Then engine 1 is gone
     // and engine 2 comes back below the witness's log start. The witness
     // leads and cannot send it the state: it empties its store, exits 70
-    // with log_stranded, and starts again as a fresh incarnation.
+    // with log_stranded, and starts again as a fresh incarnation. Every
+    // step is bounded and named, teardown included. Exchanges and
+    // witnesses, whose drop joins threads, are stopped on threads of their
+    // own, and the set is held in a guard that hands it to one when the
+    // test fails: a step that does not end fails the test and says which.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stranded_witness_empties_its_store_and_starts_a_fresh_incarnation() {
         use mfdk_replica::witness::LOG_CAP;
 
         let ca = Ca::new();
         let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-        let mut s = set_with(&ca, &dirs, || Nothing).await;
+        let set = within("the set forms", set_with(&ca, &dirs, || Nothing)).await;
+        let mut s = Detached::new(set);
         let e1 = &s.engines[0];
         s.of(1).follow(&e1.store);
         tokio::spawn({
             let (store, raft) = (e1.store.clone(), e1.raft.clone());
             async move { store.snapshot_when_due(raft).await }
         });
-        write(&e1.raft, &s.engines.iter().collect::<Vec<_>>(), b"a").await;
-        let e2_addr = s.stop(2).await;
+        let engines = s.engines.iter().collect::<Vec<_>>();
+        within("the first write", write(&e1.raft, &engines, b"a")).await;
+        let e2_addr = within("engine 2 stops", s.stop(2)).await;
 
-        let body = vec![7; 100 << 10];
-        let mut i = 0;
-        while s.witness.store.purged().is_none_or(|p| p.index < 10) {
-            i += 1;
-            assert!(i < 400, "the witness never purged");
-            s.engines[0].raft.client_write(body.clone()).await.unwrap();
-            s.witness.turn(tai_now()).await.unwrap();
-        }
+        let purge = async {
+            let body = vec![7; 100 << 10];
+            let mut i = 0;
+            while s.witness.store.purged().is_none_or(|p| p.index < 10) {
+                i += 1;
+                assert!(i < 400, "the witness never purged");
+                let write = s.engines[0].raft.client_write(body.clone());
+                within("a write past the cap", write).await.unwrap();
+                within("a witness turn", s.witness.turn(tai_now()))
+                    .await
+                    .unwrap();
+            }
+        };
+        within_for(4 * WAIT.unwrap(), "the witness purges", purge).await;
         assert!(s.witness.store.bytes() < LOG_CAP + (1 << 20));
         let old = s.witness.id;
 
-        s.stop(1).await;
-        let l2 = TcpListener::bind(&e2_addr).await.unwrap();
-        let e2 = Voter::start_with(&ca, 2, dirs[1].path(), WIRE, Start::Member, l2, Nothing).await;
+        within("engine 1 stops", s.stop(1)).await;
+        let l2 = within("engine 2 binds", TcpListener::bind(&e2_addr))
+            .await
+            .unwrap();
+        let start = Voter::start_with(&ca, 2, dirs[1].path(), WIRE, Start::Member, l2, Nothing);
+        let e2 = within("engine 2 starts", start).await;
         e2.raft.runtime_config().elect(false);
         let peers = vec![(1, s.contact[0].clone()), (old, s.contact[2].clone())];
         let c2 = std::net::TcpListener::bind(&s.contact[1]).unwrap();
         s.exchanges[1] = Some(exchange(&ca, &e2, peers, c2));
         s.engines.push(e2);
 
-        let err = tokio::time::timeout(Duration::from_secs(60), run(&mut s.witness))
-            .await
-            .expect("the witness exits");
+        // The witness strands once it leads, after an election timeout,
+        // with engine 1 silent and engine 2 in contact and needing a
+        // snapshot. That gets twice the bound, for a loaded runner.
+        let exits = run(&mut s.witness);
+        let err = within_for(2 * WAIT.unwrap(), "the witness exits", exits).await;
         assert!(matches!(err, Error::LogStranded), "{err}");
         assert_eq!(err.exit_code(), 70);
         assert!(s.witness.store.is_empty());
-        s.witness.stop().await;
+        let Set {
+            engines,
+            witness: stranded,
+            exchanges,
+            contact,
+        } = s.into_inner();
+        let exchanges = Detached::new(exchanges);
+        stop_witness("the stranded witness stops", stranded).await;
 
-        let (again, _) = witness(&ca, &dirs[2], &s.contact).await;
+        let start = witness(&ca, &dirs[2], &contact);
+        let again = Detached::new(within("a fresh incarnation starts", start).await.0);
         assert_ne!(again.id, old, "a fresh incarnation");
+        stop_witness("the fresh incarnation stops", again.into_inner()).await;
+        for e in engines {
+            within(&format!("engine {} stops", e.id), e.stop()).await;
+        }
+        drop_within("the exchanges stop", exchanges.into_inner()).await;
+    }
+
+    /// Stops witness `w` on a thread of its own within [`WAIT`], as
+    /// [`drop_within`] drops: its stop drops its exchange, which joins
+    /// threads.
+    async fn stop_witness(what: &str, w: Witness) {
+        let runtime = tokio::runtime::Handle::current();
+        let (stopped, done) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            runtime.block_on(w.stop());
+            let _ = stopped.send(());
+        });
+        within(what, done).await.expect(what);
     }
 
     /// A timing entry that applies from the start.
