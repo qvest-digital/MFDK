@@ -129,6 +129,24 @@ fn a_late_command_waits_for_the_leaders_decision() {
     assert_eq!(params, [0, 0, 3, 3]);
 }
 
+// A fault in derive halts processing at the tick whose commands it
+// derived from, and pushes no params for it: the fence withholds the
+// halted tick, whatever params the tick thread still holds.
+#[test]
+fn a_fault_in_derive_halts_the_tick() {
+    let mut c = timeline();
+    commit(&mut c, 1, &enable());
+    commit(
+        &mut c,
+        2,
+        &commands(0, 1, &[(Cmd::Set { to: u32::MAX }, t(2))]),
+    );
+    let (mut r, mut rx) = reducer(&[], 0);
+    let params = run(&mut r, &mut rx, &mut c, 0..3, |_| false);
+    assert_eq!(params, [0, 0, 0]);
+    assert!(!c.halts(t(1)) && c.halts(t(2)));
+}
+
 // Other threads read how far the live state is reduced: nothing before
 // the first tick boundary, then each tick's start as it is reduced.
 #[test]

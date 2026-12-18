@@ -36,7 +36,7 @@ pub struct St {
     pub value: u64,
 }
 
-/// Its params are its state's value.
+/// Its params are its state's value; `derive` faults on `u32::MAX`.
 pub struct Counter;
 
 impl Function for Counter {
@@ -61,6 +61,7 @@ impl Component for Counter {
     }
 
     fn derive(s: &St, _: &Config) -> u64 {
+        assert_ne!(s.value, u64::from(u32::MAX), "derive faults on u32::MAX");
         s.value
     }
 
