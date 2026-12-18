@@ -298,8 +298,9 @@ before tick k0 + 1 computes, so the copy delays no commit of k0. Tick
 k0 + 1 computes from the end of the copy and is on time when it is done
 by its bound, a tick after k0's; b is the latency bound below.
 
-- Video and data, `s = tau - C - w`. Tick k0 + 1 waits for k0 to
-  settle, at the latest at k0's withhold instant, w after k0's bound.
+- Video and data, and a domain without outputs, which the lane gates
+  as video, `s = tau - C - w`. Tick k0 + 1 waits for k0 to settle, at
+  the latest at k0's withhold instant, w after k0's bound.
 - Audio, `s = min(tau, max(b, tau - w)) - C`. Tick k0 + 1 computes at
   its due whether k0 settled or not, so the copy runs only after k0
   settled by then, or by its withhold instant where that comes first:
@@ -317,7 +318,8 @@ of a type deriving `Snapshot` copies slower, which the check does not
 see ([Declarations](declarations.md#field-types)).
 
 w is the contact window, 8 ms, and tau the tick. A domain with a video,
-data or event output is discrete; any other is audio.
+data or event output is discrete; any other is audio, a domain without
+outputs too, though its donor's copy takes the discrete slack above.
 
 | Domain | latency bound at depth 1 | latency bound at depth k > 1 | f |
 |---|---|---|---|

@@ -127,6 +127,13 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
                 .any(|o| o.domain == Some(domain.name()) && o.kind != describe::Audio::NAME),
             half_tick: unbounded && redundant,
         };
+        // The lane gates a domain without outputs as it gates video, so a
+        // donor's copy there has the slack of a discrete domain.
+        let outputs = d.outputs.iter().any(|o| o.domain == Some(domain.name()));
+        let copying = Admission {
+            discrete: admission.discrete || !outputs,
+            ..admission
+        };
         // A donor's tick thread copies the signal state: only a redundant
         // booking has a donor.
         let copied = d.signal_max_bytes.filter(|_| redundant);
@@ -145,8 +152,8 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
                     .map_err(|(key, reason)| DescribeError::new(format!("{at}/{key}"), reason))?;
             }
             if let Some(bytes) = copied {
-                for block in admission.copy_blocks(*rate, &blocks) {
-                    admission
+                for block in copying.copy_blocks(*rate, &blocks) {
+                    copying
                         .check_copy(*rate, block, bytes)
                         .map_err(|reason| DescribeError::new(signal_at, reason))?;
                 }

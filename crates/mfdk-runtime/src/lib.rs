@@ -29,6 +29,7 @@
 
 pub mod arrivals;
 pub mod catch;
+pub mod class3;
 pub mod exit;
 pub mod reducer;
 pub mod replica;
@@ -46,7 +47,7 @@ use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
 use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
-use mfdk_describe::tick::{Entry, Tick};
+use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
 use mfdk_mxl::member_flow_id;
@@ -55,7 +56,8 @@ use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::UNITS;
 use mfdk_rt::clock::ClockSteps;
-use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
+use mfdk_rt::fault::Armed;
+use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
 use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
     Reports, Stop, continuous_rate,
@@ -65,7 +67,7 @@ use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
 use mfdk_rt::setup::{self, Process, Thread};
-use mfdk_rt::{hard, opener};
+use mfdk_rt::{donor, handoff, hard, opener};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use serde_json::Value;
@@ -107,18 +109,39 @@ where
     F::Params: Send,
 {
     main::<F>(args, "hard-rt", |lane, clock, stop, signal, _, catch| {
-        let Some(mut catch) = catch else {
-            return Ok(hard::run(lane, |_, t, p| signal.process(t, p), clock, stop));
+        let Some(catch) = catch else {
+            return Ok(hard::run_step(lane, signal, clock, stop));
         };
-        let mut armed = catch
+        let armed = catch
             .arm()
             .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        let process = |_: u64, t: &mut Tick<'_>, p: &F::Params| {
-            let start = t.time();
-            catch.call(&mut armed, start, || signal.process(t, p))
+        let mut caught = Caught {
+            step: signal,
+            catch,
+            armed,
         };
-        Ok(hard::run(lane, process, clock, stop))
+        Ok(hard::run_step(lane, &mut caught, clock, stop))
     })
+}
+
+/// A step whose `process` runs under the fault record's catch, its
+/// settling as it is.
+struct Caught<'a, S> {
+    step: &'a mut S,
+    catch: Catch,
+    armed: Armed<'static>,
+}
+
+impl<P, S: hard::Step<P>> hard::Step<P> for Caught<'_, S> {
+    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
+        let (start, step) = (t.time(), &mut *self.step);
+        self.catch
+            .call(&mut self.armed, start, || step.process(tick, t, p))
+    }
+
+    fn settled(&mut self, tick: u64, next: u64) {
+        self.step.settled(tick, next);
+    }
 }
 
 /// Runs `F`'s soft-rt pull domain: `body` is the function's loop, on a
@@ -724,6 +747,27 @@ where
         }
         None => None,
     };
+    // A class-3 replica copies its state for a peer's core request, and a
+    // joiner takes the set's state over, both on the tick thread. The
+    // donor's buffer is made before the memory lock.
+    let mut donation = None;
+    if let Some((r, _)) = &replica
+        && component["state"]["class"] == "unbounded"
+    {
+        let max = component["state"]["signalMaxBytes"].as_u64().unwrap_or(0) as usize;
+        let (d, copier) = donor::donor(max);
+        // No replay offers a joiner the set's state yet.
+        let (_, taker) = handoff::slot();
+        signal = Signal::class3(Class3 {
+            copier,
+            taker,
+            snapshot: F::mfdk_signal,
+            built: r.built.clone(),
+        });
+        let (cores, calls) = tokio::sync::mpsc::channel(1);
+        r.donate(cores, max);
+        donation = Some((d, calls));
+    }
     let timing = Timing {
         margin: m,
         hold: replica.as_ref().map_or(0, |(_, t)| t.d),
@@ -944,6 +988,15 @@ where
                 return e;
             }
         }
+        if let (Some((d, calls)), Some((r, _))) = (donation.as_mut(), &replica) {
+            let (stop, built) = (&stop, &r.built);
+            let spawned = control.spawn(s, "donor", move || {
+                class3::donate(calls, d, F::COMPUTE_VERSION, built, stop)
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
             let (stop, splices) = (&stop, &splices);
@@ -1043,7 +1096,7 @@ where
                 thread::sleep(POLL);
                 continue;
             }
-            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r)) {
+            if let Some(stopped) = control.stopped(replica.as_ref().map(|(r, _)| r), &stop) {
                 stop.store(true, Ordering::Release);
                 let _ = lane_end.join();
                 return threads.refused.get().cloned().unwrap_or(stopped);
@@ -1188,17 +1241,26 @@ impl<'s> Control<'s> {
     }
 
     /// The exit `replica`'s log stopped with, or else, joined, the first
-    /// control thread that ended: each runs until the stop, so one that
-    /// ended before it panicked, and its ticks would otherwise be
-    /// withheld unseen.
-    fn stopped(&mut self, replica: Option<&replica::Replica>) -> Option<Exit> {
+    /// control thread that ended before `stop` was set: each runs until
+    /// the stop, so one that ended before it panicked, and its ticks would
+    /// otherwise be withheld unseen. The exit is the one it panicked with,
+    /// if any, else `the <name> thread ended`, 1. Once the lane or a
+    /// thread that refused set the stop, the threads end on it, and the
+    /// lane's exit names the cause instead. The stop is read after the
+    /// threads are looked at, so a thread seen ended with the stop still
+    /// unset ended before it.
+    fn stopped(&mut self, replica: Option<&replica::Replica>, stop: &AtomicBool) -> Option<Exit> {
         if let Some(exit) = replica.and_then(replica::Replica::stopped) {
             return Some(exit);
         }
         let at = self.0.iter().position(|(_, h)| h.is_finished())?;
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let (name, h) = self.0.swap_remove(at);
-        let _ = h.join();
-        Some(Exit::error(format!("the {name} thread ended")))
+        // A thread that found an invariant broken panics with its exit.
+        let exit = h.join().err().and_then(|p| p.downcast::<Exit>().ok());
+        Some(exit.map_or_else(|| Exit::error(format!("the {name} thread ended")), |e| *e))
     }
 }
 
@@ -1634,7 +1696,7 @@ mod tests {
             control.spawn(s, "leader", leader).unwrap();
             control.spawn(s, "fence", || panic!("the decider")).unwrap();
             let exit = loop {
-                if let Some(exit) = control.stopped(None) {
+                if let Some(exit) = control.stopped(None, &stop) {
                     break exit;
                 }
                 thread::yield_now();
@@ -1644,6 +1706,53 @@ mod tests {
         });
         assert_eq!(exit.code, crate::exit::ERROR);
         assert_eq!(exit.message, "the fence thread ended");
+    }
+
+    // A control thread that finds an invariant broken panics with its
+    // exit, which the process ends with.
+    #[test]
+    fn a_control_thread_that_panics_with_an_exit_ends_the_process_with_it() {
+        let stop = AtomicBool::new(false);
+        let exit = thread::scope(|s| {
+            let mut control = Control(Vec::new());
+            let broken = || std::panic::panic_any(Exit::new(crate::exit::INVARIANT, "broken"));
+            control.spawn(s, "donor", broken).unwrap();
+            // The deadline only ends a stuck test.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(exit) = control.stopped(None, &stop) {
+                    break exit;
+                }
+                assert!(Instant::now() < deadline, "the thread runs on");
+                thread::yield_now();
+            }
+        });
+        assert_eq!((exit.code, exit.message.as_str()), (70, "broken"));
+    }
+
+    // The lane sets the stop when it exits on its own, as past its
+    // catch-up budget, and the control threads end on it. None of them is
+    // named, so the process exits with the lane's reason.
+    #[test]
+    fn a_control_thread_that_ends_on_the_lanes_stop_is_not_the_cause() {
+        let stop = AtomicBool::new(false);
+        thread::scope(|s| {
+            let mut control = Control(Vec::new());
+            let fence = || {
+                while !stop.load(Ordering::Acquire) {
+                    thread::yield_now()
+                }
+            };
+            control.spawn(s, "fence", fence).unwrap();
+            stop.store(true, Ordering::Release);
+            // The deadline only ends a stuck test.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !control.0.iter().all(|(_, h)| h.is_finished()) {
+                assert!(Instant::now() < deadline, "the thread runs on");
+                thread::yield_now();
+            }
+            assert!(control.stopped(None, &stop).is_none());
+        });
     }
 
     // The lane a booking runs on refuses an audio block longer than half

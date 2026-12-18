@@ -56,7 +56,7 @@ use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::kube::{Kube, Remedy};
 use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
-use mfdk_replica::net::{Endpoint, Network, Refusal, serve};
+use mfdk_replica::net::{CoreCall, Endpoint, Network, Refusal, serve};
 use mfdk_replica::observe::{Requirement, derive as timing_for};
 use mfdk_replica::report::Role;
 use mfdk_replica::stamp::Lead;
@@ -76,7 +76,7 @@ use mfdk_time::{IndexMath, Rate};
 use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
 use serde_json::Value;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_rustls::rustls::crypto::ring;
 
 use crate::catch::{Applied, Catch, Payload};
@@ -212,11 +212,11 @@ pub struct Replica {
     pub store: Store,
     pub exchange: Arc<Exchange>,
     pub commands: Live,
-    /// An engine of an `unbounded` component that did not start the set:
-    /// it computes from a `Default` state the set never had, so it
-    /// withholds every tick until a join hands it the set's state, which
-    /// this version does not wire.
-    pub state_missing: bool,
+    /// Whether the function's state is the set's. False on an engine of
+    /// an `unbounded` component that did not start the set: it has no
+    /// state of the set's, so it withholds every tick until a join hands
+    /// it over on the tick thread, which sets it.
+    pub built: Arc<AtomicBool>,
     /// Slot 0 on a store emptied after it held the set's records: it does
     /// not start the set again and waits, in no configuration and so
     /// withholding every tick, for restart empty, which this version does
@@ -238,6 +238,7 @@ pub struct Replica {
     /// after it is processed.
     pub recorded: Option<Recorded>,
     refusals: Mutex<UnboundedReceiver<Refusal>>,
+    endpoint: Endpoint,
     runtime: Runtime,
     /// The keys each command writes, by name, from the descriptor.
     keys: BTreeMap<String, Vec<String>>,
@@ -368,14 +369,14 @@ impl Replica {
             endpoint.clone(),
         ));
         let unbounded = component["state"]["class"] == "unbounded";
-        let state_missing = unbounded && !starts;
+        let built = !(unbounded && !starts);
         let mut contact = Contact::new(id, Role::Engine, s.timing);
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
         // Default and every engine reports itself built from its start,
         // but for one that misses the set's state.
-        contact.set_built(!state_missing, false);
+        contact.set_built(built, false);
         contact.restore(commands.get().observed());
         let exchange = Arc::new(
             Exchange::start_on(
@@ -422,7 +423,7 @@ impl Replica {
             store,
             exchange,
             commands,
-            state_missing,
+            built: Arc::new(AtomicBool::new(built)),
             emptied,
             departure: Set {
                 role: Role::Engine,
@@ -435,6 +436,7 @@ impl Replica {
             recorded,
             keys,
             refusals: Mutex::new(refusals),
+            endpoint,
             runtime,
             leader: Mutex::new(None),
         })
@@ -638,6 +640,12 @@ impl Replica {
     /// The step of `drain` now, taken ([`depart::drive`]).
     pub fn drain(&self, drain: &mut Drain) -> Step {
         depart::drive(drain, &self.raft, &self.exchange)
+    }
+
+    /// Hands the core requests peers make of this replica to `cores`, for
+    /// cores of at most `max` bytes.
+    pub fn donate(&self, cores: mpsc::Sender<CoreCall>, max: usize) {
+        self.endpoint.donate(cores, max);
     }
 
     /// The exit the replica's log stopped with, if it did: a write the
@@ -901,7 +909,7 @@ pub struct ContactFence {
 pub struct Decider {
     exchange: Arc<Exchange>,
     commands: Live,
-    state_missing: bool,
+    built: Arc<AtomicBool>,
     /// Where each output may switch keys.
     splices: Vec<Splice>,
     /// Whether each output's units are grains, each completed at its own
@@ -967,7 +975,7 @@ pub fn fence(
     let decider = Decider {
         exchange: replica.exchange.clone(),
         commands: replica.commands.clone(),
-        state_missing: replica.state_missing,
+        built: replica.built.clone(),
         decided: vec![None; splices.len()],
         splices,
         discrete,
@@ -1117,7 +1125,8 @@ impl Decider {
             if let (Some((held, _)), Some(false)) = (open, halted) {
                 c.processed(held.times.start);
             }
-            (c.fault(), halted, c.diverged() || self.state_missing)
+            let missing = !self.built.load(Ordering::Acquire);
+            (c.fault(), halted, c.diverged() || missing)
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.

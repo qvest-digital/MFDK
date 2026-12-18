@@ -220,7 +220,10 @@ fn a_learner_of_another_config_hash_is_not_promoted() {
 fn only_the_engine_that_started_an_unbounded_set_commits() {
     let set = Set::of("unbounded", 3, false);
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
-    let missing: Vec<bool> = replicas.iter().map(|r| r.state_missing).collect();
+    let missing: Vec<bool> = replicas
+        .iter()
+        .map(|r| !r.built.load(Ordering::Acquire))
+        .collect();
     assert_eq!(missing, [false, true, true]);
     formed(&replicas, &set.ids());
     let mut fences = fences(&replicas);
@@ -320,7 +323,7 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     let m = again.raft.metrics().borrow().clone();
     assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
     assert_ne!(m.current_leader, Some(again.id));
-    assert!(again.state_missing && again.emptied);
+    assert!(!again.built.load(Ordering::Acquire) && again.emptied);
     drop(lane);
     again.stop();
 }
