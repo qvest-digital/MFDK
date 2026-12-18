@@ -11,8 +11,8 @@
 use std::ffi::CString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, ptr, thread};
 
@@ -1978,5 +1978,84 @@ fn the_clock_threads_find_of_a_foreign_commit_stops_a_pull_lane() {
             tick: k + 1
         })
     );
+    assert_eq!(foreign(&mut reports), [(0, k + 1)]);
+}
+
+/// libmxl's clock, keeping the latest instant the pull host's clock thread
+/// read from it.
+struct Watched<'l> {
+    mxl: Mxl<'l>,
+    clock_thread: OnceLock<thread::ThreadId>,
+    latest: AtomicU64,
+}
+
+impl Clock for Watched<'_> {
+    fn now(&self) -> u64 {
+        let now = self.mxl.now();
+        if self.clock_thread.get() == Some(&thread::current().id()) {
+            self.latest.fetch_max(now, Ordering::SeqCst);
+        }
+        now
+    }
+
+    fn sleep_until(&self, t: u64) {
+        self.mxl.sleep_until(t)
+    }
+}
+
+// The clock thread finds a foreign commit and the step's body returns
+// before another commit passes the find on: the lane still gives the stop,
+// so the process ends with exit 73, not with what the body returned.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_find_the_body_never_saw_is_found_after_it_returns() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "foreign-after");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let clock = Watched {
+        mxl: math,
+        clock_thread: OnceLock::new(),
+        latest: AtomicU64::new(0),
+    };
+    let schedule = schedule(math);
+    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let spec = output(Fill::None);
+    let def = spec.def.clone();
+    let (mut lane, mut reports, _opener) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
+    let holder = Holder::new(&libmxl, &dir.0, &def);
+    let stop = AtomicBool::new(false);
+    let k = pull::run(
+        &mut lane,
+        &clock,
+        &stop,
+        || {
+            let _ = clock.clock_thread.set(thread::current().id());
+        },
+        |puller| {
+            let mut tick = puller.next_tick().unwrap();
+            let k = tick.index();
+            tick.run(copy).unwrap();
+            tick.commit();
+            holder.commit(k + 10);
+            // The clock thread withholds tick k + 1 in the pass that reads
+            // the clock past its last instant, and the scope joins it only
+            // once that pass ended.
+            let last = schedule.times(k + 1).unwrap().withhold;
+            while clock.latest.load(Ordering::SeqCst) < last {
+                math.sleep_until(math.now() + MS);
+            }
+            k
+        },
+    )
+    .unwrap();
+    assert_eq!(foreign(&mut reports), []);
+    let found = Stop::Foreign {
+        output: 0,
+        tick: k + 1,
+    };
+    assert_eq!(lane.found(), Some(found));
     assert_eq!(foreign(&mut reports), [(0, k + 1)]);
 }

@@ -18,6 +18,7 @@ use std::sync::{OnceLock, mpsc};
 use std::{mem, ptr};
 
 use mfdk_rt::fault::{Call, Cause, Record, Recorded, Stage, install};
+use mfdk_rt::setup::{self, Thread};
 
 const CHILD: &str = "MFDK_FAULT_CHILD";
 
@@ -146,6 +147,41 @@ fn a_segfault_records_the_faulting_threads_call() {
     assert_eq!(died.signal, Some(libc::SIGSEGV));
     assert_eq!(died.fault, in_the_call(Cause::Signal(libc::SIGSEGV)));
     assert!(!died.stderr.contains("stack overflow"), "{}", died.stderr);
+}
+
+// A thread that runs the function's code takes its set-up first, which
+// blocks the asynchronous signals. The kernel forces a hardware fault the
+// thread blocks to its default action, past the handler; one the set-up
+// leaves unblocked is recorded.
+#[test]
+fn a_hardware_fault_on_a_set_up_thread_records_its_call() {
+    if child(|r| {
+        let thread = Thread {
+            denormal: true,
+            cpu: None,
+            priority: None,
+        };
+        setup::thread(&thread, &mut setup::Report::default());
+        // SAFETY: an anonymous mapping no access may touch, its result
+        // checked; the read faults.
+        in_call(r, || unsafe {
+            let page = libc::mmap(
+                ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(page, libc::MAP_FAILED);
+            black_box(page.cast::<u8>().read_volatile());
+        })
+    }) {
+        return;
+    }
+    let died = parent("a_hardware_fault_on_a_set_up_thread_records_its_call");
+    assert_eq!(died.signal, Some(libc::SIGSEGV));
+    assert_eq!(died.fault, in_the_call(Cause::Signal(libc::SIGSEGV)));
 }
 
 // After the call returns, the thread runs the runtime's own code: a fault

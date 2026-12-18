@@ -1,0 +1,789 @@
+//! The process a function runs in: [`run`] for a hard-rt domain, whose
+//! tick thread the runtime owns, and [`run_pull`] for a soft-rt pull
+//! domain, whose loop the function writes. This version runs the
+//! singleton profile of a component with outputs only.
+//!
+//! ```text
+//! main thread                       other threads
+//!   --mfdk-describe: print, exit 0
+//!   block SIGTERM, SIGINT, SIGHUP
+//!   start checks           (exit 78)
+//!   RT set-up, open the MXL domain (exit 75), build the lane
+//!                                   opener thread
+//!                                   tick thread: process each tick, or
+//!                                   pull thread: the function's loop
+//!   wait for a signal or the lane's end, keep readiness
+//!   SIGTERM: unready, stop the lane      the thread ends, the opener stops
+//!                                        release the writers: the member
+//!                                        flows go
+//!   all of it within T_drain, else exit 0
+//!   exit 0, or the lane's code
+//! ```
+//!
+//! `docs/concepts/runtime.md` describes the start checks, the exit codes
+//! and the SIGTERM sequence.
+
+pub mod exit;
+pub mod start;
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use std::{env, fs, mem, ptr, thread};
+
+use mfdk_describe::describe::Fill;
+use mfdk_describe::descriptor::compute_at;
+use mfdk_describe::reduce::{EntryPoints, Fault, derive};
+use mfdk_describe::tick::Entry;
+use mfdk_mxl::domain::{Domain, Error as DomainError};
+use mfdk_mxl::flow::{Essence, FlowDef, Unresolved, geometry};
+use mfdk_rt::host::{BAND_LOW, Signal, tick_priority};
+use mfdk_rt::lane::{Error as LaneError, Lane, OutputSpec, Report, Stop};
+use mfdk_rt::params::{Slot, feed};
+use mfdk_rt::pull::{self, Puller};
+use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
+use mfdk_rt::setup::{self, Process, Thread};
+use mfdk_rt::{hard, opener};
+use mfdk_time::{IndexMath, Mxl, Rate};
+use mxl_sys::{LIBMXL_PATH, Libmxl};
+use serde_json::Value;
+
+use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
+use crate::start::Booking;
+
+/// The argument that prints the descriptor and exits.
+pub const DESCRIBE: &str = "--mfdk-describe";
+/// How long a SIGTERM may take before the process exits without the steps
+/// left.
+pub const T_DRAIN: Duration = Duration::from_secs(20);
+/// How far ahead of now the first tick is due, so the lane is built
+/// before it.
+const LEAD_NS: u64 = 50_000_000;
+/// How often the main thread looks at the lane between signals.
+const POLL: Duration = Duration::from_millis(10);
+
+/// The pull thread's handle on the lane, with the clock libmxl gives.
+pub type Pull<'a, 'd, 'l, F> =
+    Puller<'a, 'd, 'l, <F as mfdk_describe::describe::Component>::Params, Mxl<'l>, Mxl<'l>>;
+
+/// Runs `F`'s hard-rt domain: a tick thread calls its `process` for every
+/// tick. Golden mode is the facade's.
+pub fn run<F>(args: impl IntoIterator<Item = String>) -> std::process::ExitCode
+where
+    F: Entry + EntryPoints + Default + Send,
+    F::Params: Send,
+{
+    main::<F>(args, "hard-rt", |lane, clock, stop, signal, _| {
+        Ok(hard::run(lane, |t, p| signal.process(t, p), clock, stop))
+    })
+}
+
+/// Runs `F`'s soft-rt pull domain: `body` is the function's loop, on a
+/// thread of its own under SCHED_OTHER, handed the lane and the signal
+/// state, until it returns. The clock thread beside it takes SCHED_FIFO
+/// at the band's lowest priority where `rt.mode` is `capabilities`. The
+/// loop ends with the [`Stop`] `next_tick` gave it; `Ok` ends the process
+/// clean.
+pub fn run_pull<F, B>(args: impl IntoIterator<Item = String>, body: B) -> std::process::ExitCode
+where
+    F: Entry + EntryPoints + Default + Send,
+    F::Params: Send,
+    B: for<'a, 'd, 'l> FnOnce(&mut Pull<'a, 'd, 'l, F>, &mut Signal<F>) -> Result<(), Stop> + Send,
+{
+    main::<F>(
+        args,
+        "soft-rt-pull",
+        move |lane, clock, stop, signal, clock_thread| {
+            let class = || {
+                let mut report = setup::Report::default();
+                setup::thread(clock_thread, &mut report);
+                eprint!("{report}");
+            };
+            match pull::run(lane, clock, stop, class, |puller| body(puller, signal)) {
+                Ok(Ok(())) => Ok(Stop::Stopped),
+                Ok(Err(stop)) => Ok(stop),
+                Err(e) => Err(lane_refused(e)),
+            }
+        },
+    )
+}
+
+/// A host: runs the lane on the calling thread until it stops, with the
+/// set-up of the pull host's clock thread.
+type Host<'s, F> = dyn for<'d, 'l> FnOnce(
+        &mut Lane<'d, 'l, <F as mfdk_describe::describe::Component>::Params, Mxl<'l>>,
+        &Mxl<'l>,
+        &AtomicBool,
+        &mut Signal<F>,
+        &Thread,
+    ) -> Result<Stop, Exit>
+    + Send
+    + 's;
+
+fn main<'s, F>(
+    args: impl IntoIterator<Item = String>,
+    execution: &str,
+    host: impl for<'d, 'l> FnOnce(
+        &mut Lane<'d, 'l, F::Params, Mxl<'l>>,
+        &Mxl<'l>,
+        &AtomicBool,
+        &mut Signal<F>,
+        &Thread,
+    ) -> Result<Stop, Exit>
+    + Send
+    + 's,
+) -> std::process::ExitCode
+where
+    F: Entry + EntryPoints + Default + Send,
+    F::Params: Send,
+{
+    let args: Vec<String> = args.into_iter().collect();
+    if args.get(1).map(String::as_str) == Some(DESCRIBE) {
+        return match start::descriptor_bytes::<F>() {
+            Ok((_, bytes)) => {
+                let mut out = std::io::stdout().lock();
+                match out.write_all(&bytes).and_then(|()| out.flush()) {
+                    Ok(()) => Exit::clean(),
+                    Err(e) => Exit::error(format!("stdout: {e}")),
+                }
+            }
+            Err(e) => e,
+        }
+        .finish();
+    }
+    let signals = block_signals();
+    let host: Box<Host<'s, F>> = Box::new(host);
+    supervise::<F>(execution, host, &signals)
+        .unwrap_or_else(|e| e)
+        .finish()
+}
+
+/// Blocks SIGTERM, SIGINT and SIGHUP on the calling thread, before any
+/// other thread exists, so every thread inherits the mask and only
+/// [`wait_signal`] takes them.
+fn block_signals() -> libc::sigset_t {
+    // SAFETY: `set` is initialised by sigemptyset before any other call
+    // reads it; pthread_sigmask copies it.
+    unsafe {
+        let mut set = mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, s);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
+        set
+    }
+}
+
+/// The signal of `set` that arrived within `timeout`, if any.
+fn wait_signal(set: &libc::sigset_t, timeout: Duration) -> Option<i32> {
+    let ts = libc::timespec {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_nsec: timeout.subsec_nanos().into(),
+    };
+    // SAFETY: `set` and `ts` are valid for the call; no siginfo is asked
+    // for.
+    let s = unsafe { libc::sigtimedwait(set, ptr::null_mut(), &ts) };
+    (s > 0).then_some(s)
+}
+
+/// Whether a singleton is ready at `now`: the tick after `newest`, the
+/// newest tick every output wrote, has not passed its last instant, past
+/// which the lane writes its fill.
+fn ready<M: IndexMath>(schedule: &Schedule<M>, newest: Option<u64>, now: u64) -> bool {
+    newest
+        .and_then(|k| schedule.times(k + 1))
+        .is_some_and(|t| now <= t.withhold)
+}
+
+/// What the lane's reports say of its writes.
+#[derive(Debug, Default)]
+struct Settled {
+    /// The newest tick every output wrote.
+    newest: Option<u64>,
+    /// The newest tick a write failed at.
+    failed: Option<u64>,
+}
+
+impl Settled {
+    /// Takes one report, and returns the line it is due on stderr: the
+    /// first failed write of a run of them, or ticks not computed.
+    fn take(&mut self, report: Report, outputs: &[(String, String)]) -> Option<String> {
+        match report {
+            // A tick's failed writes are reported before the tick.
+            Report::Tick { tick, .. } if self.failed != Some(tick) => {
+                self.newest = Some(tick);
+                None
+            }
+            Report::WriteFailed { output, tick } => {
+                let first = self.failed.is_none_or(|f| f.saturating_add(1) < tick);
+                self.failed = Some(tick);
+                first.then(|| format!("output {}: writing tick {tick} failed", outputs[output].0))
+            }
+            Report::Gap { from, to } => Some(format!(
+                "ticks {from} to {} were not computed",
+                to.saturating_sub(1)
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// The exit of a lane whose host returned `ended` and whose output
+/// `found` another writer, if any: a find of the pull host's clock thread
+/// can come after the loop returned `Ok`, and decides the exit.
+fn exit(
+    ended: Result<Stop, Exit>,
+    found: Option<Stop>,
+    foreign: impl FnOnce(usize) -> DomainError,
+) -> Exit {
+    match (ended, found) {
+        (_, Some(Stop::Foreign { output, .. })) | (Ok(Stop::Foreign { output, .. }), _) => {
+            Exit::new(FOREIGN_WRITER, foreign(output).to_string())
+        }
+        (Ok(Stop::Stopped), _) => Exit::clean(),
+        (Ok(Stop::Fault { tick }), _) => Exit::error(format!("process panicked at tick {tick}")),
+        (Ok(Stop::Timeline), _) => Exit::error("the next tick has no instants on the timeline"),
+        (Ok(Stop::Beyond { tick, newest }), _) => Exit::error(format!(
+            "tick {tick} is beyond the catch-up budget, the newest due being {newest}"
+        )),
+        (Err(e), _) => e,
+    }
+}
+
+/// The exit of a lane that cannot be built or run.
+fn lane_refused(e: LaneError) -> Exit {
+    match e {
+        LaneError::Output(e) => Exit::new(e.exit_code(), e.to_string()),
+        LaneError::Fill { port, .. } => Exit::refused(format!(
+            "port {port}: its fill cannot be rendered for its flow"
+        )),
+        LaneError::Frame { port } => Exit::refused(format!(
+            "input {port}: a frame cap on an input that is not video"
+        )),
+        LaneError::NoFence => Exit::refused("a replicated profile without a fence"),
+        LaneError::PullAudio { port } => Exit::refused(format!(
+            "output {port}: an audio output, which the pull host does not run"
+        )),
+    }
+}
+
+/// The one clock domain of a booking, at the booking's values.
+#[derive(Debug)]
+struct ClockDomain {
+    name: String,
+    rate: Rate,
+    block: u64,
+    depth: u8,
+    /// C(B): the declared `computeUs`, which is at the largest block,
+    /// scaled to the booked block.
+    compute: u64,
+}
+
+/// The descriptor's one clock domain at the booking's `values`, refused
+/// unless its execution is the entry point's `execution`.
+fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<ClockDomain, Exit> {
+    let domains = descriptor["components"][0]["domains"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let [(name, d)] = &domains.into_iter().collect::<Vec<_>>()[..] else {
+        return Err(Exit::refused(
+            "the component declares no single clock domain",
+        ));
+    };
+    let declared = d["execution"].as_str().unwrap_or_default();
+    if declared != execution {
+        return Err(Exit::refused(format!(
+            "domain {name} is {declared}, which this entry point does not run: \
+             mfdk::run runs hard-rt, mfdk::run_pull soft-rt-pull"
+        )));
+    }
+    let param =
+        |p: &serde_json::Map<String, Value>| p["param"].as_str().unwrap_or_default().to_owned();
+    let number = |v: &Value| match v {
+        Value::Object(p) => values[param(p)].as_u64(),
+        n => n.as_u64(),
+    };
+    // The largest value of a count: the literal, or the top of the range
+    // its parameter declares.
+    let largest = |v: &Value| match v {
+        Value::Object(p) => descriptor["parameters"][param(p)]
+            .as_object()
+            .and_then(|p| p.values().find_map(|kind| kind["range"][1].as_u64())),
+        n => n.as_u64(),
+    };
+    let rate = match (&d["rate"]["lit"], &d["rate"]["param"]) {
+        (Value::Array(lit), _) => {
+            Rate::new(lit[0].as_i64().unwrap_or(0), lit[1].as_i64().unwrap_or(0))
+        }
+        (_, Value::String(p)) => Rate::new(
+            values[p]["numerator"].as_i64().unwrap_or(0),
+            values[p]["denominator"].as_i64().unwrap_or(0),
+        ),
+        _ => None,
+    }
+    .ok_or_else(|| Exit::refused(format!("domain {name} has no rate")))?;
+    let block = number(&d["block"])
+        .filter(|b| *b > 0)
+        .ok_or_else(|| Exit::refused(format!("domain {name} has no block")))?;
+    let block_max = largest(&d["block"])
+        .filter(|m| *m >= block)
+        .ok_or_else(|| {
+            Exit::refused(format!(
+                "domain {name} declares no largest block at or above {block}"
+            ))
+        })?;
+    let compute_us = d["computeUs"]
+        .as_u64()
+        .and_then(|c| u32::try_from(c).ok())
+        .ok_or_else(|| Exit::refused(format!("domain {name} declares no computeUs")))?;
+    let depth = number(&d["depth"])
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(1);
+    Ok(ClockDomain {
+        name: name.clone(),
+        rate,
+        block,
+        depth,
+        // At most computeUs in ns, the booked block being at most the
+        // largest.
+        compute: u64::try_from(compute_at(compute_us, block, block_max)).unwrap_or(u64::MAX),
+    })
+}
+
+/// Ends the process once T_drain passed after a signal, with exit 0 and a
+/// termination message naming the step left. `_exit` runs neither atexit
+/// handlers nor libmxl's static destructors, which a thread still inside
+/// libmxl could crash in.
+fn drained_out(execution: &str, joined: bool) -> ! {
+    let step = if joined {
+        "the lane did not release its writers".to_owned()
+    } else {
+        format!("the {execution} thread did not stop")
+    };
+    let _ = Exit::new(CLEAN, format!("drain: {step} within {T_DRAIN:?}")).finish();
+    // SAFETY: _exit takes an integer and ends the process.
+    unsafe { libc::_exit(0) }
+}
+
+fn supervise<F>(
+    execution: &str,
+    host: Box<Host<'_, F>>,
+    signals: &libc::sigset_t,
+) -> Result<Exit, Exit>
+where
+    F: Entry + EntryPoints + Default + Send,
+    F::Params: Send,
+{
+    let booking = start::check::<F>(|n| env::var(n).ok(), |p| fs::read(p))?;
+    let component = &booking.descriptor["components"][0];
+    let ClockDomain {
+        name,
+        rate,
+        block,
+        depth,
+        compute,
+    } = clock_domain(&booking.descriptor, &booking.values, execution)?;
+    let hard_rt = execution == "hard-rt";
+    let capabilities = component["rt"]["mode"] == "capabilities";
+    let priority = if hard_rt { tick_priority(0) } else { BAND_LOW };
+    // Built before RT set-up, so that the memory lock holds what it
+    // allocates.
+    let mut signal = Signal::<F>::default();
+    let (report, cpus) = setup::process(&Process {
+        capabilities,
+        priority,
+        hard_rt: usize::from(hard_rt),
+        domain: &booking.domain,
+        memory_fs: &[],
+    });
+    eprint!("{report}");
+
+    // SAFETY: the path holds the domain runtime's libmxl, whose
+    // initialisers need nothing from the caller.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.map_err(|e| Exit::error(e.to_string()))?;
+    let domain = Domain::open(&libmxl, &booking.domain)
+        .map_err(|e| Exit::new(UNREACHABLE, format!("MXL domain: {e}")))?;
+    domain
+        .collect_stale()
+        .map_err(|e| Exit::new(e.exit_code(), e.to_string()))?;
+    let math = Mxl::new(&libmxl);
+    let outputs = outputs(&booking, rate)?;
+    let continuous = outputs
+        .iter()
+        .any(|o| matches!(o.def.essence, Essence::Audio { .. }));
+    let timing = Timing {
+        margin: 0,
+        hold: 0,
+        window: 0,
+        compute,
+        jitter: 0,
+    };
+    let schedule = Schedule::new(
+        math,
+        rate,
+        block,
+        depth,
+        continuous,
+        Profile::Singleton,
+        timing,
+    )
+    .map_err(|e| {
+        Exit::refused(match e {
+            ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
+            ScheduleError::Overflow => {
+                format!("domain {name}: a tick of block {block} does not fit the timeline")
+            }
+        })
+    })?;
+    let lateness = schedule.lateness();
+    let outputs = outputs
+        .into_iter()
+        .map(|mut o| {
+            o.def.lateness = Some((lateness.write, lateness.earliest));
+            o
+        })
+        .collect();
+    let now = math.now();
+    let first = schedule
+        .first_tick(now, LEAD_NS)
+        .ok_or_else(|| Exit::error("no tick on the timeline"))?;
+    let params = derive::<F>(&F::State::default(), &booking.config).map_err(|e| match e {
+        Fault::Panicked => Exit::error("derive panicked on the default state"),
+        Fault::Build(e) => Exit::error(format!("derive: {e}")),
+    })?;
+    let (mut feeder, taker) = feed();
+    let start = schedule.times(first).map_or(now, |t| t.start);
+    if feeder
+        .push(
+            Slot {
+                from: first,
+                params: Box::new(params),
+            },
+            start,
+            now,
+        )
+        .is_err()
+    {
+        return Err(Exit::error("the first params were not armed"));
+    }
+    feeder.cover(u64::MAX);
+    let (mut lane, mut reports, opener_end) = Lane::new(
+        &domain,
+        schedule,
+        depth,
+        first,
+        taker,
+        vec![],
+        outputs,
+        None,
+    )
+    .map_err(lane_refused)?;
+
+    let stop = AtomicBool::new(false);
+    let joined = AtomicBool::new(false);
+    let function_thread = Thread {
+        denormal: true,
+        cpu: cpus
+            .as_ref()
+            .and_then(|c| c.rt.first().copied())
+            .filter(|_| hard_rt),
+        priority: hard_rt.then_some(priority),
+    };
+    let clock_thread = Thread {
+        denormal: false,
+        cpu: None,
+        priority: capabilities.then_some(BAND_LOW),
+    };
+    let ended = thread::scope(|s| {
+        // The lane's threads, then the release of its writers: from a
+        // signal on, all of it within T_drain.
+        let lane_end = s.spawn(|| {
+            let ended = thread::scope(|s| {
+                s.spawn(|| opener::run(opener_end, &stop));
+                let ended = s
+                    .spawn(|| {
+                        let mut report = setup::Report::default();
+                        setup::thread(&function_thread, &mut report);
+                        eprint!("{report}");
+                        let ended = host(&mut lane, &math, &stop, &mut signal, &clock_thread);
+                        exit(ended, lane.found(), |output| lane.foreign_writer(output))
+                    })
+                    .join()
+                    .unwrap_or_else(|_| Exit::error(format!("the {execution} thread panicked")));
+                joined.store(true, Ordering::Release);
+                stop.store(true, Ordering::Release);
+                ended
+            });
+            // Dropping the lane releases its writers, and the member flows
+            // go.
+            drop(lane);
+            ended
+        });
+        let mut settled = Settled::default();
+        let mut was_ready = false;
+        let mut term = None;
+        while !lane_end.is_finished() {
+            if let Some(at) = term {
+                if Instant::now().duration_since(at) > T_DRAIN {
+                    drained_out(execution, joined.load(Ordering::Acquire));
+                }
+                thread::sleep(POLL);
+                continue;
+            }
+            if let Some(signal) = wait_signal(signals, POLL) {
+                eprintln!("mfdk: signal {signal}, draining");
+                if was_ready {
+                    eprintln!("mfdk: not ready");
+                }
+                stop.store(true, Ordering::Release);
+                term = Some(Instant::now());
+                continue;
+            }
+            // Read before the reports, so that a tick reported by `now`
+            // counts.
+            let now = math.now();
+            while let Some(report) = reports.pop() {
+                if let Some(line) = settled.take(report, &booking.outputs) {
+                    eprintln!("mfdk: {line}");
+                }
+            }
+            let is_ready = ready(&schedule, settled.newest, now);
+            if is_ready != was_ready {
+                eprintln!("mfdk: {}", if is_ready { "ready" } else { "not ready" });
+                was_ready = is_ready;
+            }
+        }
+        lane_end
+            .join()
+            .unwrap_or_else(|_| Exit::error("the lane's release panicked"))
+    });
+    Ok(ended)
+}
+
+/// The output specs of a booking: each declared output's flow, its
+/// geometry resolved from the booking's config.
+fn outputs<F: mfdk_describe::describe::Component>(
+    booking: &Booking<F>,
+    rate: Rate,
+) -> Result<Vec<OutputSpec>, Exit> {
+    let function = booking.descriptor["function"]["name"]
+        .as_str()
+        .unwrap_or_default();
+    let declared = booking.descriptor["components"][0]["outputs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut specs = Vec::new();
+    for ((port, id), out) in booking.outputs.iter().zip(&declared) {
+        let refused = |why: String| Exit::refused(format!("output {port}: {why}"));
+        let bytes = |k: &str| out[k].as_u64().and_then(|n| u16::try_from(n).ok());
+        let max_bytes = out["maxBytes"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let format = out["format"].as_str().unwrap_or_default();
+        let (essence, events) = match out["kind"].as_str() {
+            Some("data") => (
+                Essence::Data {
+                    max_bytes: max_bytes.unwrap_or(4096),
+                },
+                None,
+            ),
+            Some("event") => (
+                Essence::Data {
+                    max_bytes: max_bytes.unwrap_or(4096),
+                },
+                Some((
+                    bytes("capacity").unwrap_or(0),
+                    bytes("maxEventBytes").unwrap_or(0),
+                )),
+            ),
+            _ => (
+                geometry(&out["geometry"], format, &booking.values, None).map_err(|e| {
+                    refused(match e {
+                        Unresolved::Config { field } => format!("geometry: no valid {field}"),
+                        Unresolved::Follow(m) => format!("geometry: {m}"),
+                    })
+                })?,
+                None,
+            ),
+        };
+        let fill = match out["fill"].as_str() {
+            None | Some("none") => Fill::None,
+            Some("black") => Fill::Black,
+            Some("silence") => Fill::Silence,
+            Some("empty") => Fill::Empty,
+            Some("repeat") => Fill::Repeat,
+            Some(other) => return Err(refused(format!("fill {other} is not run yet"))),
+        };
+        specs.push(OutputSpec {
+            name: port.clone(),
+            def: FlowDef {
+                id: id.clone(),
+                label: format!("{function} {port}"),
+                group_hint: format!("{function}:{port}"),
+                lateness: None,
+                rate,
+                essence,
+            },
+            fill,
+            constant: Vec::new(),
+            events,
+        });
+    }
+    Ok(specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mfdk_time::Harness;
+    use serde_json::json;
+
+    fn singleton(compute: u64) -> Schedule<Harness> {
+        let timing = Timing {
+            margin: 0,
+            hold: 0,
+            window: 0,
+            compute,
+            jitter: 0,
+        };
+        let rate = Rate::new(50, 1).unwrap();
+        Schedule::new(Harness, rate, 1, 1, false, Profile::Singleton, timing).unwrap()
+    }
+
+    // A singleton is ready while the tick after its newest written one has
+    // not passed its last instant: past it the lane fills that tick, and
+    // the head falls more than a tick behind the clock.
+    #[test]
+    fn a_singleton_is_ready_within_one_tick_of_the_clock() {
+        let s = singleton(1_000_000);
+        let last = s.times(11).unwrap().withhold;
+        assert!(!ready(&s, None, 0));
+        assert!(ready(&s, Some(10), last));
+        assert!(!ready(&s, Some(10), last + 1));
+        assert!(ready(&s, Some(11), last + 1));
+    }
+
+    // A tick counts once every output wrote it: a failed write leaves the
+    // head where it was, and only the first of a run of them is logged.
+    #[test]
+    fn a_failed_write_leaves_its_tick_unwritten() {
+        let outputs = [("out".to_owned(), "f".to_owned())];
+        let mut settled = Settled::default();
+        let tick = |tick| Report::Tick {
+            tick,
+            fate: mfdk_rt::lane::Fate::Committed,
+            digest: 0,
+        };
+        let failed = |tick| Report::WriteFailed { output: 0, tick };
+        assert_eq!(settled.take(tick(5), &outputs), None);
+        assert_eq!(
+            settled.take(failed(6), &outputs).as_deref(),
+            Some("output out: writing tick 6 failed")
+        );
+        assert_eq!(settled.take(tick(6), &outputs), None);
+        assert_eq!(settled.newest, Some(5));
+        assert_eq!(settled.take(failed(7), &outputs), None);
+        settled.take(tick(7), &outputs);
+        settled.take(tick(8), &outputs);
+        assert_eq!(settled.newest, Some(8));
+        assert!(settled.take(failed(10), &outputs).is_some());
+        assert_eq!(
+            settled
+                .take(Report::Gap { from: 11, to: 14 }, &outputs)
+                .as_deref(),
+            Some("ticks 11 to 13 were not computed")
+        );
+    }
+
+    /// A descriptor with one hard-rt domain at 48000/1 whose block is the
+    /// parameter `block`, 48 to 1024, computing 10 ms at 1024.
+    fn audio() -> Value {
+        json!({
+            "parameters": {"block": {
+                "change": "breaking", "default": 48, "u16": {"range": [48, 1024]},
+            }},
+            "components": [{"domains": {"mix": {
+                "rate": {"lit": [48000, 1]}, "block": {"param": "block"},
+                "execution": "hard-rt", "depth": 1, "computeUs": 10_000,
+            }}}],
+        })
+    }
+
+    // computeUs is the compute at the largest block. A function booked at
+    // a smaller one takes it scaled, rounded up: its bound and withhold,
+    // and the W its flows publish, are those of the booked block.
+    #[test]
+    fn compute_scales_to_the_booked_block() {
+        let d = audio();
+        let at = |block: u64| {
+            clock_domain(&d, &json!({"block": block}), "hard-rt")
+                .unwrap()
+                .compute
+        };
+        assert_eq!(at(1024), 10_000_000);
+        assert_eq!(at(48), 468_750);
+        assert_eq!(at(100), 976_563);
+        let c = clock_domain(&d, &json!({"block": 48}), "hard-rt").unwrap();
+        let timing = Timing {
+            margin: 0,
+            hold: 0,
+            window: 0,
+            compute: c.compute,
+            jitter: 0,
+        };
+        let s = Schedule::new(
+            Harness,
+            c.rate,
+            c.block,
+            c.depth,
+            true,
+            Profile::Singleton,
+            timing,
+        )
+        .unwrap();
+        let w = s.lateness();
+        assert_eq!(w.write - w.earliest, 468_750);
+        let mut literal = audio();
+        literal["components"][0]["domains"]["mix"]["block"] = json!(48);
+        let c = clock_domain(&literal, &json!({}), "hard-rt").unwrap();
+        assert_eq!((c.block, c.compute), (48, 10_000_000));
+    }
+
+    // Each entry point runs one execution: mfdk::run_pull refuses a hard-rt
+    // domain, whose tick thread the runtime owns.
+    #[test]
+    fn an_entry_point_refuses_the_other_execution() {
+        let refused = clock_domain(&audio(), &json!({"block": 48}), "soft-rt-pull")
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, exit::REFUSED);
+        assert!(
+            refused.message.starts_with("domain mix is hard-rt"),
+            "{}",
+            refused.message
+        );
+        let mut two = audio();
+        two["components"][0]["domains"]["other"] = two["components"][0]["domains"]["mix"].clone();
+        let refused = clock_domain(&two, &json!({"block": 48}), "hard-rt")
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, exit::REFUSED);
+    }
+
+    // The pull host's clock thread can find another writer after the loop
+    // returned Ok: that find decides the exit, 73.
+    #[test]
+    fn a_foreign_writer_found_after_the_loop_returned_exits_73() {
+        let foreign = |output| DomainError::ForeignWriter {
+            flow: format!("flow-{output}"),
+        };
+        let found = Some(Stop::Foreign { output: 1, tick: 9 });
+        let e = exit(Ok(Stop::Stopped), found, foreign);
+        assert_eq!(e.code, FOREIGN_WRITER);
+        assert!(e.message.contains("flow-1"), "{}", e.message);
+        assert_eq!(exit(Err(Exit::refused("x")), found, foreign).code, 73);
+        assert_eq!(exit(Ok(Stop::Stopped), None, foreign), Exit::clean());
+        assert_eq!(exit(Ok(Stop::Fault { tick: 3 }), None, foreign).code, 1);
+    }
+}

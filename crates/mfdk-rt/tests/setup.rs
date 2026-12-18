@@ -16,8 +16,8 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs, mem, ptr, thread};
 
-use mfdk_rt::fpenv;
 use mfdk_rt::setup::{self, Process, Report, Step, Thread};
+use mfdk_rt::{fault, fpenv};
 
 /// Set in the child process a test runs itself in.
 const CHILD: &str = "MFDK_SETUP_TEST_CHILD";
@@ -324,12 +324,26 @@ fn cpus_are_planned_and_threads_pinned() {
 }
 
 // A thread that computes content runs under the denormal mode after its
-// set-up, with its signals blocked and its timer slack at 1 ns.
+// set-up, with its timer slack at 1 ns and every signal blocked but the
+// fault signals, which a fault record's handler takes: a blocked hardware
+// fault would kill with the default action instead.
 #[test]
 fn a_content_thread_takes_the_denormal_mode() {
     let (r, mode, slack, blocked) = thread::spawn(|| {
         assert!(!fpenv::is_set());
         assert_eq!(status_mask("SigBlk"), 0);
+        // One the thread was started with blocked is unblocked too.
+        // SAFETY: `bus` is initialised by sigemptyset before any other
+        // call reads it.
+        unsafe {
+            let mut bus = mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut bus);
+            libc::sigaddset(&mut bus, libc::SIGBUS);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &bus, ptr::null_mut()),
+                0
+            );
+        }
         let mut r = Report::default();
         setup::thread(
             &Thread {
@@ -348,10 +362,17 @@ fn a_content_thread_takes_the_denormal_mode() {
     assert_eq!(step(&r, "denormal"), &Step::Active("flush to zero".into()));
     assert!(mode);
     assert_eq!(slack, 1);
-    assert_eq!(step(&r, "signals"), &Step::Active("all blocked".into()));
-    // Every standard signal but the two no thread can block.
-    for sig in (1..=31).filter(|&s| s != libc::SIGKILL && s != libc::SIGSTOP) {
-        assert_ne!(blocked & 1 << (sig - 1), 0, "signal {sig} in {blocked:#x}");
+    assert_eq!(
+        step(&r, "signals"),
+        &Step::Active("all but the fault signals blocked".into())
+    );
+    // Every standard signal but the two no thread can block and the five
+    // a fault raises.
+    for sig in 1..=31 {
+        let unblocked =
+            [libc::SIGKILL, libc::SIGSTOP].contains(&sig) || fault::SIGNALS.contains(&sig);
+        let is_blocked = blocked & 1 << (sig - 1) != 0;
+        assert_eq!(is_blocked, !unblocked, "signal {sig} in {blocked:#x}");
     }
     assert!(!r.steps.iter().any(|(n, _)| *n == "fifo" || *n == "pin"));
 }
@@ -452,19 +473,43 @@ fn the_process_steps_take_effect() {
 fn a_thread_counts_its_faults() {
     thread::spawn(|| {
         let tid = setup::thread_id();
+        // SAFETY: getauxval reads the auxiliary vector the kernel gave
+        // the process.
+        let page = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+        let pages = 2048;
+        let len = page * pages;
+        // SAFETY: an anonymous private mapping with no address hint; the
+        // result is checked before use.
+        let map = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        // Transparent huge pages, set to always, would back the mapping
+        // with a few huge pages and fault once per huge page: every page
+        // of the mapping faults alone only without them. A kernel built
+        // without them refuses the advice with EINVAL.
+        // SAFETY: `map` is the mapping of `len` bytes made above.
+        if unsafe { libc::madvise(map, len, libc::MADV_NOHUGEPAGE) } != 0 {
+            let e = std::io::Error::last_os_error();
+            assert_eq!(e.raw_os_error(), Some(libc::EINVAL), "{e}");
+        }
         let before = setup::counters(tid).unwrap();
-        let pages = vec![1u8; 64 << 20];
-        assert_eq!(
-            pages
-                .iter()
-                .step_by(4096)
-                .map(|&b| u64::from(b))
-                .sum::<u64>(),
-            16384
-        );
+        for i in 0..pages {
+            // SAFETY: page i lies within the mapping, which is writable.
+            unsafe { map.cast::<u8>().add(i * page).write_volatile(1) };
+        }
         let after = setup::counters(tid).unwrap();
+        // SAFETY: the mapping made above, unmapped once.
+        assert_eq!(unsafe { libc::munmap(map, len) }, 0);
         assert!(
-            after.minor_faults >= before.minor_faults + 1000,
+            after.minor_faults >= before.minor_faults + pages as u64,
             "{before:?} {after:?}"
         );
     })
