@@ -180,7 +180,11 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     let mut component = json!({
         "name": F::NAME,
         "profile": profile,
-        "rt": {"mode": if hard_rt { "capabilities" } else { "none" }, "require": "none", "strict": false},
+        "rt": {
+            "mode": if hard_rt { "capabilities" } else { "none" },
+            "require": if d.rt_require_fifo { "fifo" } else { "none" },
+            "strict": d.rt_strict,
+        },
         "state": state_entry,
         "domains": domains,
         "inputs": inputs,

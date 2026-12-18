@@ -1983,6 +1983,8 @@ pub struct Describe {
     devices: Vec<Device>,
     extensions: Vec<Extension>,
     clock_guard_ms: Option<u32>,
+    pub(crate) rt_require_fifo: bool,
+    pub(crate) rt_strict: bool,
     reference: Option<&'static str>,
     image_flavour: Option<String>,
 }
@@ -2163,6 +2165,19 @@ impl Describe {
     /// The clock guard g this function requires, in milliseconds.
     pub fn clock_guard_ms(&mut self, ms: u32) -> &mut Self {
         self.clock_guard_ms = Some(ms);
+        self
+    }
+
+    /// `rt.require: fifo`: the function is not ready while a thread that
+    /// asked for SCHED_FIFO runs without it.
+    pub fn rt_require_fifo(&mut self) -> &mut Self {
+        self.rt_require_fifo = true;
+        self
+    }
+
+    /// `rt.strict`: a degraded RT set-up step refuses the start.
+    pub fn rt_strict(&mut self) -> &mut Self {
+        self.rt_strict = true;
         self
     }
 
