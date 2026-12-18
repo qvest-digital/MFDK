@@ -308,8 +308,8 @@ fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
 
 /// An `unbounded` 48 kHz component of `profile` in blocks of 16 samples,
 /// a tick of 333 us computing 100 us, with `signal` bytes of signal state.
-/// The donor's copy has `3 tau - C`, 899_999 ns, of slack: 1_799_998
-/// bytes at 2 GB/s.
+/// The donor's copy has `tau - C`, 233_333 ns, of slack: 466_666 bytes
+/// at 2 GB/s.
 fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(signal)
@@ -322,7 +322,7 @@ fn short_tick(d: &mut Describe, profile: Profile, signal: u64) {
 }
 
 component!(CopyWithin, St, |d: &mut Describe| short_tick(
-    d, LOCKSTEP, 1_799_998
+    d, LOCKSTEP, 466_666
 ));
 component!(CopyOver, St, |d: &mut Describe| short_tick(
     d,
@@ -353,17 +353,18 @@ component!(StatelessDeclared, St, |d: &mut Describe| {
     d.signal_state_max_bytes(SIGNAL);
 });
 
-// A donor's tick thread copies its signal state between two ticks, so a
-// redundant profile declares no more than the shortest tick's slack lets
-// it copy at 2 GB/s, and no more than 256 MiB. A singleton has no donor.
+// A donor's tick thread copies its signal state in the idle time after a
+// tick, so a redundant profile declares no more than the shortest tick's
+// slack lets it copy at 2 GB/s, and no more than 256 MiB. A singleton has
+// no donor.
 #[test]
 fn the_largest_signal_state_fits_the_donors_copy() {
     let at = "/components/0/state/signalMaxBytes";
     let d = descriptor::descriptor::<CopyWithin>().unwrap();
-    assert_eq!(d["components"][0]["state"]["signalMaxBytes"], 1_799_998);
+    assert_eq!(d["components"][0]["state"]["signalMaxBytes"], 466_666);
     let e = descriptor::descriptor::<CopyOver>().unwrap_err();
     assert_eq!(e.at, at);
-    assert!(e.reason.contains("slack of 899999 ns"), "{e}");
+    assert!(e.reason.contains("slack of 233333 ns"), "{e}");
     let e = descriptor::descriptor::<CopyAboveTheCeiling>().unwrap_err();
     assert_eq!(e.at, at);
     assert!(e.reason.contains("256 MiB"), "{e}");

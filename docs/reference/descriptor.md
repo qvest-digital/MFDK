@@ -284,17 +284,18 @@ accepted block; a smaller block takes it scaled linearly.
 | latency | C + J <= the latency bound below, J taken as 0 | `computeUs` |
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
-| donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack `min(tau + b - 2C, (1 + budget) tau - C)` | `state/signalMaxBytes` |
+| donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack `min(tau - C, tau + b - 2C)` | `state/signalMaxBytes` |
 
 The copy check is `Admission::check_copy`. A donor's tick thread copies
-its signal state right after a tick is computed, before the next is due,
-and no tick is withheld for it: b is
-the latency bound below, so the tick after the copy keeps it, and the
-catch-up budget is 1 tick for a discrete domain and 2 for audio, which
-the donor keeps. At 48 kHz with 1 ms blocks and half a tick of compute
-the slack is 2.5 ms, a copy of 5 MB; at 25/1 with 20 ms of compute it is
-10 ms, 20 MB. 2 GB/s is the rate of a `memcpy`; a list of a type
-deriving `Snapshot` copies slower, which the check does not see
+its signal state once the tick it copies after has settled, committed or
+withheld, so the copy withholds no tick of its own. tau - C is the idle
+time between that tick's compute and the next tick's release; b is the
+latency bound below, and the second term keeps the tick after the copy
+within it when C exceeds b. At 48 kHz with 1 ms blocks and half a tick
+of compute the slack is 0.5 ms, a copy of 1 MB; at 25/1 with 20 ms of
+compute it is 10 ms, 20 MB, and with 1 ms of compute 39 ms, 78 MB.
+2 GB/s is the rate of a `memcpy`; a list of a type deriving `Snapshot`
+copies slower, which the check does not see
 ([Declarations](declarations.md#field-types)).
 
 w is the contact window, 8 ms, and tau the tick. A domain with a video,
