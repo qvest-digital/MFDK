@@ -452,19 +452,43 @@ fn the_process_steps_take_effect() {
 fn a_thread_counts_its_faults() {
     thread::spawn(|| {
         let tid = setup::thread_id();
+        // SAFETY: getauxval reads the auxiliary vector the kernel gave
+        // the process.
+        let page = unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize;
+        let pages = 2048;
+        let len = page * pages;
+        // SAFETY: an anonymous private mapping with no address hint; the
+        // result is checked before use.
+        let map = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        // Transparent huge pages, set to always, would back the mapping
+        // with a few huge pages and fault once per huge page: every page
+        // of the mapping faults alone only without them. A kernel built
+        // without them refuses the advice with EINVAL.
+        // SAFETY: `map` is the mapping of `len` bytes made above.
+        if unsafe { libc::madvise(map, len, libc::MADV_NOHUGEPAGE) } != 0 {
+            let e = std::io::Error::last_os_error();
+            assert_eq!(e.raw_os_error(), Some(libc::EINVAL), "{e}");
+        }
         let before = setup::counters(tid).unwrap();
-        let pages = vec![1u8; 64 << 20];
-        assert_eq!(
-            pages
-                .iter()
-                .step_by(4096)
-                .map(|&b| u64::from(b))
-                .sum::<u64>(),
-            16384
-        );
+        for i in 0..pages {
+            // SAFETY: page i lies within the mapping, which is writable.
+            unsafe { map.cast::<u8>().add(i * page).write_volatile(1) };
+        }
         let after = setup::counters(tid).unwrap();
+        // SAFETY: the mapping made above, unmapped once.
+        assert_eq!(unsafe { libc::munmap(map, len) }, 0);
         assert!(
-            after.minor_faults >= before.minor_faults + 1000,
+            after.minor_faults >= before.minor_faults + pages as u64,
             "{before:?} {after:?}"
         );
     })
