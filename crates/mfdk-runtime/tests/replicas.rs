@@ -784,9 +784,12 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
                 }
                 committing(&mut fences, &mut tick);
             });
-            let left = runtime.block_on(witness.depart(async { Some(roll) }));
+            // Only a hang reaches the bound.
+            let departing = witness.depart(async { Some(roll) });
+            let bound = Duration::from_secs(60);
+            let left = runtime.block_on(async { tokio::time::timeout(bound, departing).await });
             stop.store(true, Ordering::Release);
-            assert_eq!(left.unwrap(), None);
+            assert_eq!(left.expect("the witness left").unwrap(), None);
             deciding.join().unwrap();
         });
     });
