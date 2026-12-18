@@ -14,6 +14,8 @@ use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_rt::lane::Fence;
+use mfdk_rt::schedule::{Profile, Schedule};
+use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
 use openraft::{EntryPayload, RaftLogReader};
@@ -27,6 +29,29 @@ fn log(r: &Replica) -> Vec<LogEntry> {
         .build()
         .unwrap();
     runtime.block_on(store.try_get_log_entries(0..)).unwrap()
+}
+
+/// The lane schedule of the sets here: 50 ticks a second, one in flight,
+/// at [`TIMING`].
+fn schedule() -> Schedule<mfdk_time::Harness> {
+    let timing = mfdk_rt::schedule::Timing {
+        margin: TIMING.m,
+        hold: TIMING.d,
+        window: TIMING.w,
+        compute: 0,
+        jitter: 0,
+    };
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    Schedule::new(
+        mfdk_time::Harness,
+        rate,
+        1,
+        1,
+        false,
+        Profile::Replicated,
+        timing,
+    )
+    .unwrap()
 }
 
 /// Whether `e` is the timing entry of [`TIMING`].
@@ -325,7 +350,7 @@ fn the_leader_names_a_ready_engine_first() {
         let _stop = Stop(&stop);
         for r in &replicas {
             let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&mfdk_time::Harness, splices, (rate, lead_min), stop));
+            s.spawn(move || r.lead(&schedule(), splices, (rate, lead_min), stop));
         }
         // Every rank is 0 until a naming applies.
         let mut until = |what: &str, done: &dyn Fn() -> bool| {
@@ -393,7 +418,7 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
         let _stop = Stop(&stop);
         for r in &replicas {
             let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&mfdk_time::Harness, splices, (rate, lead_min), stop));
+            s.spawn(move || r.lead(&schedule(), splices, (rate, lead_min), stop));
         }
         while (0..3).any(|k| matches!(state(k), (None, ..) | (_, Some(_), _))) {
             alive("a baseline with every engine in");
@@ -490,7 +515,7 @@ fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
         let _stop = Stop(&stop);
         for r in replicas {
             let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&mfdk_time::Harness, splices, (rate, lead_min), stop));
+            s.spawn(move || r.lead(&schedule(), splices, (rate, lead_min), stop));
         }
         f()
     })
@@ -835,4 +860,38 @@ fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
         r.stop();
     }
     drop(witness);
+}
+
+// A panic in `process` halts the replica at its tick, with no exit: from
+// that tick on its fence withholds every tick, which its peers' fences
+// would have it commit.
+#[test]
+fn a_panic_in_process_withholds_the_engines_ticks_from_its_tick_on() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let splice = mfdk_replica::baseline::Splice::new(0, rate, 1, false);
+    let mut catches = Vec::new();
+    let mut fences: Vec<_> = replicas
+        .iter()
+        .map(|r| {
+            let (fence, decider, catch) =
+                mfdk_runtime::replica::fence(r, vec![splice], vec![true], 1);
+            catches.push(catch);
+            (fence, decider, r.exchange.clone())
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut tick = 0;
+    while decide(&mut fences, tick, [5, 5, 5]).0 != [true; 3] {
+        assert!(Instant::now() < deadline, "no tick committed");
+        tick += 1;
+    }
+    let mut armed = catches[0].arm().unwrap();
+    let outcome = catches[0].call(&mut armed, tai_now(), || panic!("the function's own panic"));
+    assert_eq!(outcome, HALTED);
+    for tick in tick + 1..tick + 4 {
+        assert!(!decide(&mut fences, tick, [5, 5, 5]).0[0], "tick {tick}");
+    }
 }
