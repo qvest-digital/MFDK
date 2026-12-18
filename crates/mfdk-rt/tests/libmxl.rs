@@ -1980,7 +1980,7 @@ fn a_replica_withholds_the_ticks_its_reducer_halted_unprocessed() {
             let mut computed = Vec::with_capacity(16);
             let stopped = hard::run(
                 &mut lane,
-                |t, p| {
+                |_, t, p| {
                     computed.push(t.index());
                     copy(t, p)
                 },
