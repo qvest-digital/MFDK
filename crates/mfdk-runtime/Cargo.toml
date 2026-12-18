@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 # sigtimedwait for SIGTERM, SIGINT and SIGHUP.
 libc = "0.2.191"
+mfdk-api = { path = "../mfdk-api" }
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-mxl = { path = "../mfdk-mxl" }
 mfdk-obs = { path = "../mfdk-obs" }

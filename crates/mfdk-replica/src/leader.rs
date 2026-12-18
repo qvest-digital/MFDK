@@ -43,7 +43,7 @@ pub type Passes<'a> = &'a (dyn Fn(u16, u64, &str) -> bool + Sync);
 pub const BUILD_NS: u64 = 50_000_000;
 
 /// Why the leader refused a command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// Keyed, and received so long ago that its idempotency record could
     /// be retired before it commits.
@@ -64,6 +64,16 @@ pub enum Refused {
     TooFarAhead,
     /// Its apply point lies past the instant it expires at.
     Expired,
+}
+
+/// Why a command handed to the leader got no stamp.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forward {
+    /// The leader refused it.
+    Refused(Refused),
+    /// The replica it reached does not lead, or stopped leading before
+    /// its turn stamped it.
+    NotLeading,
 }
 
 impl Refused {
@@ -151,6 +161,11 @@ impl Leader {
             granted: Vec::new(),
             liveness: None,
         }
+    }
+
+    /// Whether commands wait in the queue for a turn to stamp them.
+    pub fn queued(&self) -> bool {
+        !self.queue.is_empty()
     }
 
     fn decl(&self, name: &str) -> Decl {

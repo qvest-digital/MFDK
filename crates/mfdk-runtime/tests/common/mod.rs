@@ -55,15 +55,30 @@ pub const TIMING: Timing = Timing {
 
 pub fn descriptor(class: &str) -> Value {
     let digest = format!("sha256:{}", "09".repeat(32));
+    let command = |arg: &str| {
+        json!({
+            "digest": digest,
+            "args": {arg: {"u32": {}}},
+            "keys": ["/value"],
+            "effect": "set",
+            "lock": "none",
+            "role": "operator",
+            "timing": {"late": "earliest", "maxAheadMs": 300000, "modes": ["immediate", "absolute", "relative"]},
+        })
+    };
     let commands = json!({
-        "set": {"digest": digest},
-        "add": {"digest": digest},
-        "park": {"digest": digest},
+        "set": command("to"),
+        "add": command("by"),
+        "park": command("at"),
     });
-    json!({"components": [{
-        "state": {"class": class, "maxBytes": MAX_STATE},
-        "commands": commands,
-    }]})
+    json!({
+        "function": {"name": "test"},
+        "components": [{
+            "name": "test",
+            "state": {"class": class, "maxBytes": MAX_STATE, "type": {"struct": {}}},
+            "commands": commands,
+        }],
+    })
 }
 
 /// The voters of a set and what each needs to start.
@@ -168,6 +183,7 @@ impl Set {
                 "MFDK_TLS_CERT" => self.path("cert.pem").display().to_string(),
                 "MFDK_TLS_KEY" => self.path("key.pem").display().to_string(),
                 "MFDK_TLS_CA" => self.path("ca.pem").display().to_string(),
+                "MFDK_API_LISTEN" => "127.0.0.1:0".into(),
                 _ => return None,
             })
         };
@@ -177,6 +193,13 @@ impl Set {
             descriptor: &descriptor,
             timing: TIMING,
             followed: Vec::new(),
+            // Every request to the command API is the operator's.
+            authenticate: |_| {
+                Some(mfdk_replica::entry::Principal {
+                    roles: vec!["operator".into()],
+                    ..Default::default()
+                })
+            },
         };
         Replica::start_on(tai, setup, var, &self.marker)
     }

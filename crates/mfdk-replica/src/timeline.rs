@@ -106,6 +106,8 @@ pub struct Commands {
     /// a refusal by a decision or at the apply point. Not part of a
     /// snapshot, nor is anything below.
     outcomes: Vec<(u64, CommandId, Admitted)>,
+    /// What became of admitted commands since, not yet taken.
+    settled: Vec<(CommandId, Settled)>,
     /// What [`Commands::take`] handed out and [`Commands::record`] has not
     /// recorded yet.
     flight: Option<Flight>,
@@ -215,6 +217,20 @@ pub struct Reduced {
     pub state: Option<Vec<u8>>,
     pub fault: Option<usize>,
     pub failed: Vec<(usize, &'static str)>,
+    /// The commands that left the state as it was, by position.
+    pub unchanged: Vec<usize>,
+}
+
+/// What became of an admitted command after admission, short of a
+/// refusal, which is an outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The reducer applied it and the state changed.
+    Applied,
+    /// The reducer applied it and the state stayed as it was.
+    Unchanged,
+    /// A decision moved its apply point to this TAI instant.
+    Restamped(u64),
 }
 
 impl From<Vec<u8>> for Reduced {
@@ -447,6 +463,7 @@ impl Commands {
             observed: Observed::default(),
             followed: Vec::new(),
             outcomes: Vec::new(),
+            settled: Vec::new(),
             kept: Vec::new(),
             fault: None,
             held: BTreeSet::new(),
@@ -594,7 +611,19 @@ impl Commands {
             state,
             fault,
             failed,
+            unchanged,
         } = reduced;
+        let end = fault.unwrap_or(due.len());
+        for (i, (_, envelope)) in due[..end].iter().enumerate() {
+            if failed.iter().any(|(f, _)| *f == i) {
+                continue;
+            }
+            let settled = match unchanged.contains(&i) {
+                true => Settled::Unchanged,
+                false => Settled::Applied,
+            };
+            self.settled.push((envelope.id, settled));
+        }
         for (i, code) in failed {
             let (slot, envelope) = &due[i];
             self.outcomes
@@ -945,6 +974,8 @@ impl Commands {
                 }
                 Verdict::Restamp { apply_ns, count } => {
                     self.restamps.insert((index, slot.2), count);
+                    let id = self.pending[&slot].id;
+                    self.settled.push((id, Settled::Restamped(apply_ns)));
                     Some((apply_ns, index, slot.2))
                 }
                 Verdict::Void(why) => {
@@ -1151,6 +1182,12 @@ impl Commands {
     /// names the command's log index.
     pub fn take_outcomes(&mut self) -> Vec<(u64, CommandId, Admitted)> {
         std::mem::take(&mut self.outcomes)
+    }
+
+    /// What became of the admitted commands since the last call: applied,
+    /// unchanged or restamped, in the order it happened.
+    pub fn take_settled(&mut self) -> Vec<(CommandId, Settled)> {
+        std::mem::take(&mut self.settled)
     }
 }
 
@@ -1707,6 +1744,58 @@ pub(crate) mod tests {
         assert!(c.pending.keys().all(|s| *s != target));
     }
 
+    // What the reducer made of each command is settled in order; a
+    // failure is an outcome, and a fault leaves the commands from it on
+    // unsettled.
+    #[test]
+    fn each_reduced_command_is_settled_applied_or_unchanged() {
+        let mut c = enabled();
+        let cs = (1..=4).map(|i| command(i, None, 2 * S)).collect();
+        c.apply(at(2), Some(&body(Body::Commands(cs)))).unwrap();
+        c.take_outcomes();
+        c.advance(
+            u64::MAX,
+            |_| false,
+            |_| Reduced {
+                state: Some(vec![1]),
+                fault: Some(3),
+                failed: vec![(2, "refused")],
+                unchanged: vec![1],
+            },
+        );
+        let id = |n| CommandId([n; 16]);
+        assert_eq!(
+            c.take_settled(),
+            [(id(1), Settled::Applied), (id(2), Settled::Unchanged)]
+        );
+        assert_eq!(
+            c.take_outcomes(),
+            [(2, id(3), Admitted::Refused("refused"))]
+        );
+    }
+
+    // A restamp held back here moves the command and settles it at its
+    // new apply point.
+    #[test]
+    fn a_restamped_command_is_settled_at_its_new_apply_point() {
+        let mut c = enabled();
+        let one = body(Body::Commands(vec![command(1, None, S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        c.advance(2 * S, |index| index == 2, |_| vec![]);
+        let decide = body(Body::Decide {
+            index: 2,
+            verdicts: vec![Verdict::Restamp {
+                apply_ns: 3 * S,
+                count: 1,
+            }],
+        });
+        c.apply(at(3), Some(&decide)).unwrap();
+        assert_eq!(
+            c.take_settled(),
+            [(CommandId([1; 16]), Settled::Restamped(3 * S))]
+        );
+    }
+
     #[test]
     fn a_snapshot_carries_admission_and_the_timeline() {
         let mut c = enabled();
@@ -1908,6 +1997,7 @@ pub(crate) mod tests {
             state: Some(ids(&due[..1])),
             fault: Some(1),
             failed: Vec::new(),
+            unchanged: Vec::new(),
         };
         assert_eq!(ids(&c.advance(S, |_| false, reduced)), [1]);
         assert_eq!(c.last(), Some(CommandId([1; 16])));
@@ -2162,6 +2252,7 @@ pub(crate) mod tests {
             state: Some(vec![1]),
             fault: Some(0),
             failed: Vec::new(),
+            unchanged: Vec::new(),
         }
     }
 

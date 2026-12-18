@@ -28,6 +28,7 @@ use mfdk_runtime::exit::{INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
 use mfdk_runtime::verifier::{Hashed, Shadow};
 use openraft::{EntryPayload, RaftLogReader};
+use serde_json::{Value, json};
 
 type LogEntry = openraft::Entry<mfdk_replica::TypeConfig>;
 
@@ -1588,4 +1589,105 @@ fn an_unverified_shadow_voter_leaves_on_no_page_begun_before_its_hand_off() {
         decide_at(&mut lanes, tick, times(tick), [0; 3]).0,
         [true; 3]
     );
+}
+
+/// One HTTP/1.1 request to `addr`: the status and the JSON body.
+fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(STUCK)).unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+// A command sent to a follower's API reaches the leader over the wire,
+// which stamps it once every engine announced its digest; the follower
+// answers with the record once the entry is committed and admitted. The
+// leader's refusal comes back as a problem, and a cancel before the
+// apply point removes the command once the timeline reaches the cancel.
+#[test]
+fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    leading(&replicas, || {
+        // Committed ticks give the leader its estimate E to stamp from.
+        committing(&mut fences, &mut tick);
+        let follower = &replicas[(leader(&replicas) + 1) % 3];
+        let api = follower.api.unwrap();
+        let in_a_minute = r#"{"args": {"to": 3}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "60:0"}}"#;
+        // Until every engine's digests are enabled, the command is
+        // unavailable; a deadline only ends a stuck test.
+        let deadline = Instant::now() + STUCK;
+        let (status, record) = loop {
+            let (status, body) = http(api, "POST", "/api/v1/commands/set", in_a_minute);
+            if status != 409 && status != 503 {
+                break (status, body);
+            }
+            assert!(Instant::now() < deadline, "{status} {body}");
+            committing(&mut fences, &mut tick);
+        };
+        assert_eq!(status, 202, "{record}");
+        assert_eq!(record["status"], "scheduled");
+        assert!(record["activation"]["activation_time"].is_string());
+        let id = record["id"].as_str().unwrap().to_owned();
+        assert!(record["cancellable_until"].is_string(), "{record}");
+        let (status, got) = http(api, "GET", &format!("/api/v1/commands/{id}"), "");
+        assert_eq!((status, &got["id"]), (200, &record["id"]));
+        assert!(got["revision"].is_u64(), "{got}");
+
+        let far = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "400:0"}}"#;
+        let (status, problem) = http(api, "POST", "/api/v1/commands/set", far);
+        assert_eq!((status, &problem["code"]), (422, &json!("too_far_ahead")));
+        let past = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_absolute", "requested_time": "1:0"}, "late": "reject"}"#;
+        let (status, problem) = http(api, "POST", "/api/v1/commands/set", past);
+        assert_eq!((status, &problem["code"]), (422, &json!("too_soon")));
+        assert!(problem["earliest"].is_string());
+
+        // The cancel is answered once it takes effect at its apply point,
+        // so ticks commit meanwhile, and each timeline is taken up to now
+        // as a reducer would: this set runs none.
+        let path = format!("/api/v1/commands/{id}:cancel");
+        let cancel = std::thread::spawn(move || http(api, "POST", &path, ""));
+        while !cancel.is_finished() {
+            committing(&mut fences, &mut tick);
+            for r in &replicas {
+                let mut c = r.commands.timeline().lock().unwrap();
+                c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
+            }
+        }
+        let (status, cancelled) = cancel.join().unwrap();
+        assert_eq!(
+            (status, &cancelled["status"]),
+            (200, &json!("cancelled")),
+            "{cancelled}"
+        );
+        let deadline = Instant::now() + STUCK;
+        let pending = |r: &Replica| {
+            r.commands
+                .timeline()
+                .lock()
+                .unwrap()
+                .admission()
+                .pending()
+                .count()
+        };
+        while replicas.iter().any(|r| pending(r) > 0) {
+            assert!(Instant::now() < deadline, "the target stayed pending");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
 }

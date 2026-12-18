@@ -39,6 +39,27 @@ The receiving replica turns the request into an envelope
   relative time unconverted. A resend through another replica, later,
   has the same key.
 - An envelope larger than 64 KiB is refused.
+- A command whose digest is not enabled in the replica's log is refused
+  `command_unavailable` before it goes on.
+
+The replica hands the envelope to the leader: to its own leader's
+queue, or over the wire to the leader it knows, on the control
+connection. The leader queues it, and its next turn, every 100 ms,
+stamps or refuses it; the answer goes back to the receiving replica.
+A replica that does not lead, or stops leading before its turn, answers
+that it took nothing, and the receiving replica answers `not_applied`
+after 2 s without a stamp or without the commit.
+
+```text
+receiving replica                leader
+  envelope, digest enabled?  -->   queue -> turn: stamp or refuse
+  stamp or refusal           <--   answered once the entry is written
+  the entry commits; this replica's admission answers it
+```
+
+The receiving replica keeps a record of each command it received, for
+the last 4096, and serves them through the [command HTTP
+API](../reference/http-api.md).
 
 ## Stamping
 

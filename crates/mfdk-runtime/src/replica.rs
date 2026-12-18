@@ -50,6 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mfdk_obs::log::{self, events};
+use mfdk_replica::admission::to_enable;
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Tick, Timing};
 use mfdk_replica::decide::Stage;
@@ -58,7 +59,7 @@ use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
 use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
-use mfdk_replica::leader::{Leader, Passes};
+use mfdk_replica::leader::{Forward, Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
 use mfdk_replica::observe::{Requirement, derive as timing_for};
@@ -84,6 +85,8 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_rustls::rustls::crypto::ring;
+
+pub mod api;
 
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
@@ -216,6 +219,9 @@ pub struct Setup<'a> {
     pub timing: Timing,
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,
+    /// Who sends a request to the command API; with `MFDK_API_LISTEN`
+    /// set, the API takes writes only from whom it establishes.
+    pub authenticate: mfdk_api::Authenticate,
 }
 
 /// The exit of a replica error: its own code and message.
@@ -277,6 +283,10 @@ pub struct Replica {
     /// The leader's write path and the term it leads in, built anew in
     /// each term this replica leads.
     leader: Mutex<Option<(u64, Leader)>>,
+    /// The commands queued for the leader's turn.
+    intake: api::Intake,
+    /// Where the command API listens, with `MFDK_API_LISTEN` set.
+    pub api: Option<std::net::SocketAddr>,
 }
 
 impl Replica {
@@ -400,7 +410,8 @@ impl Replica {
         let joining = fresh && !starts;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
         let endpoint = endpoint.with_epochs(Epochs::of(&store));
-        let mut commands = Commands::new(known.clone(), s.replica.config_hash, Default::default());
+        let decls = api::decls(component);
+        let mut commands = Commands::new(known.clone(), s.replica.config_hash, decls.clone());
         commands.follow(s.followed.clone());
         let commands = Live(Arc::new(Mutex::new(commands)));
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
@@ -449,11 +460,43 @@ impl Replica {
                     .map(|p| (p.slot.clone(), p.contact.clone()))
                     .collect(),
                 contact_listener,
-                (acceptor, connector),
+                (acceptor, connector.clone()),
                 endpoint.clone(),
             )
             .map_err(|e| Exit::error(format!("contact: {e}")))?,
         );
+        let intake = api::Intake::new(endpoint.clone(), known.clone().into_iter().collect(), decls);
+        let mut api_addr = None;
+        if let Some(addr) = var("MFDK_API_LISTEN") {
+            let listener = std::net::TcpListener::bind(&addr)
+                .and_then(|l| l.set_nonblocking(true).map(|()| l))
+                .and_then(tokio::net::TcpListener::from_std)
+                .map_err(|e| Exit::refused(format!("MFDK_API_LISTEN {addr}: {e}")))?;
+            api_addr = listener.local_addr().ok();
+            let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
+            let name = component["name"].as_str().unwrap_or_default();
+            let api = mfdk_api::Api::new(s.descriptor, name, &digest, s.authenticate)
+                .map_err(Exit::refused)?;
+            let types = s.descriptor["types"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let served = api::Served::new(
+                id,
+                raft.clone(),
+                commands.clone(),
+                intake.own(),
+                Network::new(connector.clone(), endpoint.clone()),
+                (&component["state"]["type"], &types),
+                intake.decls.clone(),
+                tai,
+            )
+            .map(Arc::new)
+            .map_err(Exit::refused)?;
+            let drained = served.clone();
+            runtime.spawn(async move { drained.drain().await });
+            runtime.spawn(mfdk_api::serve(listener, Arc::new(api), served));
+        }
         let installed = commands.clone();
         exchange.follow_restoring(&store, move || installed.get().observed().clone());
         let (snapshots, due) = (store.clone(), raft.clone());
@@ -536,6 +579,8 @@ impl Replica {
             config_hash: s.replica.config_hash,
             runtime,
             leader: Mutex::new(None),
+            intake,
+            api: api_addr,
         })
     }
 
@@ -575,18 +620,19 @@ impl Replica {
                 || !timing_known
                 || !own_term
             {
+                self.intake.queue(None);
                 continue;
             }
             let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
             if leader.as_ref().is_none_or(|(t, _)| *t != term) {
-                *leader = Some((
-                    term,
-                    Leader::new(Lead::new(math, tick_rate, lead_min), Default::default()),
-                ));
+                let lead = Lead::new(math, tick_rate, lead_min);
+                self.intake.drop_parked();
+                *leader = Some((term, Leader::new(lead, self.intake.decls.clone())));
             }
             let Some((_, leader)) = leader.as_mut() else {
                 continue;
             };
+            self.intake.queue(Some(leader));
             let mut entries: Vec<Entry> = self
                 .exchange
                 .with(|c, now| leader.name(math, c, splices, None, now))
@@ -674,6 +720,32 @@ impl Replica {
                 }
                 entries.extend(verdicts);
             }
+            // The queued commands, and the digests every member announces
+            // that are not enabled yet.
+            let learners: Vec<NodeId> = m.membership_config.membership().learner_ids().collect();
+            let next_index = m.last_log_index.unwrap_or(0) + 1 + entries.len() as u64;
+            let turn = self.exchange.with(|c, now| {
+                let announced = self.intake.announced(c, &learners);
+                let announced: Vec<&[(String, CommandDigest)]> =
+                    announced.iter().map(Vec::as_slice).collect();
+                let commands = self.commands.get();
+                let enable = to_enable(commands.admission().enabled(), announced.iter().copied());
+                (leader.queued() || !enable.is_empty()).then(|| {
+                    leader.turn(
+                        math,
+                        c,
+                        commands.admission(),
+                        &announced,
+                        term,
+                        next_index,
+                        now,
+                    )
+                })
+            });
+            for (id, why) in turn.iter().flat_map(|t| &t.refused) {
+                self.intake.answer(*id, Err(Forward::Refused(*why)));
+            }
+            entries.extend(turn.into_iter().flat_map(|t| t.entries));
             for entry in entries {
                 if stop.load(Ordering::Acquire) {
                     return;
@@ -683,7 +755,17 @@ impl Replica {
                 // every engine, does not hold the thread past `stop`.
                 let write =
                     async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
-                if let Ok(Ok(written)) = self.runtime.block_on(write) {
+                let written = self.runtime.block_on(write);
+                if let Body::Commands(commands) = &entry.body {
+                    for (envelope, stamp) in commands {
+                        let answer = match &written {
+                            Ok(Ok(_)) => Ok(*stamp),
+                            _ => Err(Forward::NotLeading),
+                        };
+                        self.intake.answer(envelope.id, answer);
+                    }
+                }
+                if let Ok(Ok(written)) = written {
                     leader.written(math, written.log_id.index, &entry, tai_now());
                 }
             }
@@ -825,7 +907,11 @@ impl Replica {
 
     /// Seeds a replay of this replica's log ([`Replay::seed`]).
     pub fn seed(&self) -> Result<Option<Replay>, mfdk_replica::Error> {
-        let empty = Commands::new(self.known.clone(), self.config_hash, Default::default());
+        let empty = Commands::new(
+            self.known.clone(),
+            self.config_hash,
+            self.intake.decls.clone(),
+        );
         Replay::seed(&self.store, empty)
     }
 

@@ -24,7 +24,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::entry::{Envelope, Stamp};
 use crate::join::{CoreHead, CoreRefused, CoreRequest};
+use crate::leader::Forward;
 use crate::{Error, NodeId, TypeConfig};
 
 /// The largest frame either side writes or reads. A snapshot or a core
@@ -89,6 +91,8 @@ pub enum Call {
     Append(AppendEntriesRequest<TypeConfig>),
     Snapshot(InstallSnapshotRequest<TypeConfig>),
     Core(CoreRequest),
+    /// A command the receiving replica forwards to the leader.
+    Command(Envelope),
 }
 
 /// The answer to a [`Call`] of the same kind. A `Core` call takes several:
@@ -101,6 +105,8 @@ pub enum Answer {
     Snapshot(Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>),
     Core(Result<CoreHead, CoreRefused>),
     CoreChunk(Vec<u8>),
+    /// The command's stamp, or why it got none.
+    Command(Result<Stamp, Forward>),
 }
 
 /// A [`Call`] with the id its [`Response`] carries back.

@@ -219,6 +219,7 @@ The engine's environment:
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
 | `MFDK_MARKER` | the bootstrap marker ConfigMap |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
+| `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port, at n and 2w |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |

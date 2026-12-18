@@ -1377,6 +1377,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "mfdk",
+ "mfdk-api",
  "mfdk-describe",
  "mfdk-mxl",
  "mfdk-obs",

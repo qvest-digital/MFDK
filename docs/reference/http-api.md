@@ -5,6 +5,13 @@ HTTP/2. It checks each request before it reaches the log and hands it
 to a backend, the replica that received it, which takes it to the log
 and answers with the command's record.
 
+A replica serves it at `MFDK_API_LISTEN` when that is set. Its backend
+takes a command to the leader and follows it to its answer, as
+[Commands in the log](../concepts/commands.md) describes. A record is
+kept only by the replica that received the command, so another replica
+answers 404 for its id: the log holds no records. The runtime builds no
+authenticator yet, so a replica refuses every write 401.
+
 ## Routes
 
 | Method and path | Answer |
