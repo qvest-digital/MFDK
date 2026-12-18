@@ -323,7 +323,8 @@ change.
 A replica in shadow computes and hashes every tick and commits none:
 `withhold::step` withholds each, so its peers commit through on that.
 Its own resume does not wait for those ticks. The first unit that
-started at or after the first tick it reported in shadow, and whose hash
+started at or after the first tick of its output it reported in shadow,
+each output counted on its own, and whose hash
 equals a committed one, resumes it and ends shadow, and so does a rank
 order learned in time that names it first (`Contact::set_shadow`). A
 unit that started earlier, such as an audio page the joiner entered
