@@ -889,6 +889,17 @@ where
         // The arrival observer measures how late each input becomes
         // readable, for the margin the replica reports it needs.
         if let Some((r, _)) = &replica {
+            // A grain arrives each index, audio each tick.
+            r.exchange.with(|c, now| {
+                for (i, spec) in (0..).zip(&watched) {
+                    let every = if spec.format.discrete() {
+                        tick_ns(rate, 1)
+                    } else {
+                        tau
+                    };
+                    c.arrival_period(i, every, now);
+                }
+            });
             let (stop, libmxl, watched) = (&stop, &libmxl, &watched);
             let path = booking.domain.as_path();
             let spawned = control.spawn(s, ARRIVALS, move || {

@@ -10,7 +10,7 @@
 
 use heapless::Vec as Fixed;
 use mfdk_time::IndexMath;
-use mfdk_time::window::{Histogram, Window};
+use mfdk_time::window::{Histogram, MEASURED, Window};
 use openraft::{EntryPayload, LogId};
 use serde::{Deserialize, Serialize};
 
@@ -1037,6 +1037,20 @@ impl Contact {
             }
         };
         self.arrivals[i].1.record(late_ns, now);
+    }
+
+    /// Sets the window of input `input`, whose indices arrive every
+    /// `every` ns, dropping what it held: it keeps each arrival for at
+    /// least the time [`MEASURED`] of them take, and at least the 270 s
+    /// every window keeps, so that an input arriving fewer than
+    /// [`MEASURED`] times in 270 s still requires a measured margin.
+    pub fn arrival_period(&mut self, input: u16, every: u64, now: u64) {
+        let keep = every.saturating_mul(MEASURED);
+        let window = Window::keeping(Histogram::log(ARRIVAL_BUCKET), now, keep);
+        match self.arrivals.iter_mut().find(|(n, _)| *n == input) {
+            Some((_, w)) => *w = window,
+            None => self.arrivals.push((input, window)),
+        }
     }
 
     /// Sets which inputs this voter reads: bit i for input i.
@@ -3465,6 +3479,24 @@ mod tests {
         c.period(mfdk_time::window::MEASURED, |_, _| {});
         let own = c.requirements(mfdk_time::window::MEASURED);
         assert_eq!(own[0].1.m, 32 * MS);
+    }
+
+    // A 25p input arrives fewer times in 270 s than a window needs to
+    // count as measured. Its window keeps the time 10^4 arrivals take, so
+    // from the 10^4th on every period reports the margin it requires.
+    #[test]
+    fn a_25p_input_requires_a_measured_margin() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let every = 40 * MS;
+        c.arrival_period(0, every, 0);
+        for i in 0..20_000 {
+            let now = i * every;
+            c.record_arrival(0, 29_500_000, now);
+            if i + 1 >= MEASURED && i % 100 == 0 {
+                c.period(now, |_, _| {});
+                assert_eq!(c.requirements(now)[0].1.m, 32 * MS, "arrival {i}");
+            }
+        }
     }
 
     // 2's clock runs 30 ms behind, beyond the silence time of 18 ms, yet
