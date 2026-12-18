@@ -71,7 +71,9 @@ flowchart TD
   c -->|returns| a[this handler is set again]
   b -->|ignored, and a process sent the signal| i[ignored]
   b -->|the default, or ignored but raised by the kernel| d[the default action]
-  h -->|yes| e{a call entered?}
+  h -->|yes| o{another process sent it?}
+  o -->|yes| d
+  o -->|no| e{a call entered?}
   e -->|yes| w[the call's fault, with the signal]
   e -->|no| k{the record holds a call's fault?}
   k -->|yes| d
@@ -108,6 +110,15 @@ stack of `AT_MINSIGSTKSZ` plus `SIGSTKSZ` from `arm`, the size the
 kernel's documentation gives, in place of a smaller one until the slot
 is freed.
 
+A handler from before install that raises another of the five signals
+itself, on a thread that holds no slot, nests a second pass of the
+record's handler, and a second signal frame, on the stack the first
+signal arrived on. On std's stack the two frames with AVX-512 state and
+the handlers do not fit either, and the kernel kills the process with
+SIGSEGV, where without the record the handler's own outcome would have
+stood. No record is lost: a thread that holds a slot never passes a
+signal on.
+
 A fault of no call never replaces a call's fault: one an earlier run
 left, one this run wrote until `Record::clear`, or one being written at
 the same time. A replica halted at a call's tick that then faults in the
@@ -116,10 +127,17 @@ runtime's own code still halts there on restart.
 A SIGSEGV the kernel raised for an access in the guard page below the
 thread's stack is recorded as a stack overflow, and the handler also
 writes one line to stderr, such as `mfdk: stack overflow in process`. A
-SIGSEGV a process sent, with `kill`, `raise` or a queued signal, is a
-signal like any other, whatever its address field holds. The process
-then dies of the signal with its default action. On a thread that holds
-a slot the handler replaces Rust's own stack-overflow message.
+SIGSEGV the process sent itself, with `raise` or `kill`, is a signal
+like any other, whatever its address field holds. The process then dies
+of the signal with its default action. On a thread that holds a slot the
+handler replaces Rust's own stack-overflow message.
+
+A signal another process sent, with `kill`, `tgkill` or a queued signal,
+is no fault of the call it interrupts, though it can land on a thread
+that holds a slot: the record stays as it was, so a restart does not
+halt at that call's tick, and the process dies of the signal's default
+action. The kernel raises a fault with a positive `si_code`; a signal
+sent by a process carries a code of 0 or below and the sender's pid.
 
 A record holds the cause (a panic, a signal by number, or a stack
 overflow) and the call, if one was entered: the stage, the tick, the

@@ -149,6 +149,37 @@ fn a_segfault_records_the_faulting_threads_call() {
     assert!(!died.stderr.contains("stack overflow"), "{}", died.stderr);
 }
 
+// An operator's kill can land on a thread running the function's code.
+// It is no fault of the call there, so it must not halt a restart at the
+// call's tick: the record stays empty, and the signal kills.
+#[test]
+fn a_signal_another_process_sent_records_nothing() {
+    if child(|r| {
+        in_call(r, || {
+            // SAFETY: getpid and gettid cannot fail. The forked process
+            // calls only async-signal-safe functions, then exits.
+            unsafe {
+                let (pid, tid) = (libc::getpid(), libc::gettid());
+                match libc::fork() {
+                    0 => {
+                        libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGSEGV);
+                        libc::_exit(0);
+                    }
+                    -1 => panic!("fork failed"),
+                    _ => loop {
+                        libc::pause();
+                    },
+                }
+            }
+        })
+    }) {
+        return;
+    }
+    let died = parent("a_signal_another_process_sent_records_nothing");
+    assert_eq!(died.signal, Some(libc::SIGSEGV));
+    assert_eq!(died.fault, None);
+}
+
 // A thread that runs the function's code takes its set-up first, which
 // blocks the asynchronous signals. The kernel forces a hardware fault the
 // thread blocks to its default action, past the handler; one the set-up
@@ -276,7 +307,8 @@ fn queue_segv_at(addr: usize) {
 
 // Only a SIGSEGV the kernel raised for an access is a stack overflow: one
 // a process queued carries an address of its choosing, here one in the
-// guard page.
+// guard page. The address lies where a sent signal holds the sender's
+// pid, which here is not this process's, so nothing is recorded.
 #[test]
 fn a_queued_sigsegv_at_a_guard_address_is_no_stack_overflow() {
     if child(|r| in_call(r, || queue_segv_at(guard_address()))) {
@@ -284,7 +316,7 @@ fn a_queued_sigsegv_at_a_guard_address_is_no_stack_overflow() {
     }
     let died = parent("a_queued_sigsegv_at_a_guard_address_is_no_stack_overflow");
     assert_eq!(died.signal, Some(libc::SIGSEGV));
-    assert_eq!(died.fault, in_the_call(Cause::Signal(libc::SIGSEGV)));
+    assert_eq!(died.fault, None);
     assert!(!died.stderr.contains("stack overflow"), "{}", died.stderr);
 }
 
