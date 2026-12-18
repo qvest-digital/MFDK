@@ -24,13 +24,14 @@ use mfdk_rt::donor::{Copier, donor};
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
+use mfdk_rt::host::{Class3, Class3Step};
 use mfdk_rt::params::{Change, Flow, Slot, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
 use mfdk_rt::{hard, pull};
 
 use mfdk_describe::describe::{Audio, Fill, In, Out, Video};
-use mfdk_describe::tick::{Outcome, Read};
+use mfdk_describe::tick::{Outcome, Read, Tick};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
 use mfdk_mxl::member_flow_id;
@@ -293,7 +294,9 @@ fn video() -> Essence {
 // The hard-rt host's loop on libmxl, on a virtual clock: each tick waits
 // for its instant, reads an input whose flow was written ahead, live but
 // on the last tick, and one whose flow is absent, so its repeat fill, and
-// writes and commits an output grain. The loop neither allocates nor,
+// writes and commits an output grain. It runs a class-3 replica's step,
+// which takes the handed-over state at the second tick and copies the
+// state after the fourth for a donor. The loop neither allocates nor,
 // under RealtimeSanitizer, blocks but in the libmxl calls allowed by call
 // site.
 #[test]
@@ -372,27 +375,43 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     lane.prefault();
     let stop = AtomicBool::new(false);
     let clock = Lockstep::new(now, 1);
+    // A class-3 joiner: its state is handed over for the second tick, and
+    // a donor's request takes a copy of the state after the fourth.
+    let (mut giver, handoff) = mfdk_rt::handoff::slot();
+    giver.offer(first + 1, Box::new([7u8; 8]));
+    let (mut donor, copier) = donor(64);
+    assert!(donor.request(schedule.times(first + 4).unwrap().start));
     let (mut ticks, mut live) = (0, 0);
-    let (stopped, n) = rt(|| {
-        hard::run(
-            &mut lane,
-            |_, t, _| {
-                let (ins, mut outs) = t.split();
-                live += usize::from(matches!(ins.get(LIVE), Read::Ready(g) if g[0] == 0x3f));
-                let filled = matches!(ins.get(IN), Read::Filled(_));
-                outs.get_mut(OUT).fill(u8::from(filled));
-                ticks += 1;
-                stop.store(ticks == 10, Ordering::Release);
-                Outcome::Write
-            },
-            &clock,
-            &stop,
-        )
-    });
+    let mut step = Class3Step {
+        class3: Class3 {
+            copier,
+            taker: handoff,
+            snapshot: |s| Some(s),
+            built: Arc::new(AtomicBool::new(false)),
+        },
+        state: Box::new([0u8; 8]),
+        process: |s: &mut [u8; 8], t: &mut Tick<'_>, _: &u8| {
+            s[0] += 1;
+            let (ins, mut outs) = t.split();
+            live += usize::from(matches!(ins.get(LIVE), Read::Ready(g) if g[0] == 0x3f));
+            let filled = matches!(ins.get(IN), Read::Filled(_));
+            outs.get_mut(OUT).fill(u8::from(filled));
+            ticks += 1;
+            stop.store(ticks == 10, Ordering::Release);
+            Outcome::Write
+        },
+    };
+    let (stopped, n) = rt(|| hard::run_step(&mut lane, &mut step, &clock, &stop));
+    drop(step);
     assert_eq!(n, 0);
     assert_eq!(stopped, Stop::Stopped);
-    assert_eq!(live, 9);
+    assert_eq!(live, 8, "the first tick ran no process");
     assert!(committed(&mut reports) >= 8);
+    assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if *old == [0; 8]));
+    let copied = donor.copied().unwrap().unwrap();
+    let mut held = [0u8; 8];
+    restore(&mut held, copied.bytes).unwrap();
+    assert_eq!((copied.k0, held[0]), (first + 3, 10));
 }
 
 // The production clock, libmxl's, read and slept on as a host does on

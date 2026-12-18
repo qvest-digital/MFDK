@@ -10,6 +10,7 @@ use mfdk_describe::tick::{Entry, Outcome, Tick};
 
 use crate::donor::Copier;
 use crate::handoff::Taker;
+use crate::hard::Step;
 
 /// The signal state of a function, the `self` of its `process`, built
 /// with `Default` before the first tick. Its `process` calls the entry
@@ -34,10 +35,11 @@ impl<F: Entry> Signal<F> {
 /// joiner takes the replayed state over (`docs/concepts/joins.md`).
 ///
 /// ```text
-/// tick k, built:      copy the state after k - 1 if a request admits it,
-///                     then process
+/// tick k, built:      process
 /// tick k, not built:  ask the hand-off slot for k: taken -> built, then
 ///                     process; else Suspect, process not run
+/// after tick k:       built: copy the state after k if a request admits
+///                     the start of k + 1
 /// ```
 ///
 /// Until the hand-off the tick thread still takes each tick's params and
@@ -48,7 +50,8 @@ pub struct Class3<S> {
     /// The state as a [`Snapshot`]; `None` copies nothing.
     pub snapshot: fn(&mut S) -> Option<&mut dyn Snapshot>,
     /// Whether the state is the set's: from the start on the replica that
-    /// started the set, from the hand-off on a joiner. Read off RT.
+    /// started the set, from the hand-off on a joiner. Read on the tick
+    /// thread, and off RT by the contact and the decider.
     pub built: Arc<AtomicBool>,
 }
 
@@ -57,26 +60,58 @@ pub struct Class3<S> {
 pub const JOINING: &str = "no state before the hand-off";
 
 impl<S> Class3<S> {
-    /// Tick `tick`, which starts at `start`, TAI ns, on `state`:
-    /// `process` runs it once the state is the set's. Never waits, and
-    /// allocates and frees nothing.
+    /// Tick `tick` on `state`: `process` runs it once the state is the
+    /// set's. Never waits, and allocates and frees nothing.
     pub fn step(
         &mut self,
         state: &mut Box<S>,
         tick: u64,
-        start: u64,
         process: impl FnOnce(&mut S) -> Outcome,
     ) -> Outcome {
-        if self.built.load(Ordering::Relaxed) {
-            if let (Some(k0), Some(s)) = (tick.checked_sub(1), (self.snapshot)(state)) {
-                self.copier.copy(k0, start, s);
+        if !self.built.load(Ordering::Relaxed) {
+            if !self.taker.take(tick, state) {
+                return Outcome::Suspect(JOINING);
             }
-        } else if self.taker.take(tick, state) {
             self.built.store(true, Ordering::Release);
-        } else {
-            return Outcome::Suspect(JOINING);
         }
         process(state)
+    }
+
+    /// Copies `state`, the state after tick `k0`, for a donor's request
+    /// whose horizon `next`, the start of tick `k0 + 1`, reached, once the
+    /// state is the set's. Run right after tick `k0` is computed
+    /// ([`Step::computed`]), so the copy takes the idle time after it and
+    /// delays no later tick's compute. Allocates and frees nothing.
+    pub fn copy(&mut self, state: &mut S, k0: u64, next: u64) {
+        if self.built.load(Ordering::Relaxed)
+            && let Some(s) = (self.snapshot)(state)
+        {
+            self.copier.copy(k0, next, s);
+        }
+    }
+}
+
+/// A class-3 replica's ticks on its signal state for
+/// [`crate::hard::run_step`]: [`Class3::step`] runs each tick through
+/// `process`, and [`Class3::copy`] runs after it.
+pub struct Class3Step<S, F> {
+    pub class3: Class3<S>,
+    pub state: Box<S>,
+    pub process: F,
+}
+
+impl<S, P, F> Step<P> for Class3Step<S, F>
+where
+    F: FnMut(&mut S, &mut Tick<'_>, &P) -> Outcome,
+{
+    fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
+        let process = &mut self.process;
+        self.class3
+            .step(&mut self.state, tick, |s| process(s, t, p))
+    }
+
+    fn computed(&mut self, tick: u64, next: u64) {
+        self.class3.copy(&mut self.state, tick, next);
     }
 }
 
@@ -140,11 +175,11 @@ mod tests {
         (class3, donor, giver)
     }
 
-    // A replica whose state is the set's copies it between two ticks for
-    // a donor's request, the state after the tick before, then runs the
-    // tick.
+    // A replica whose state is the set's copies it after a tick for a
+    // donor's request whose horizon the next tick's start reached: the
+    // state after that tick, before the next one runs.
     #[test]
-    fn a_built_replica_copies_its_state_before_the_next_tick() {
+    fn a_built_replica_copies_its_state_after_the_tick_before_the_horizon() {
         let (mut c, mut donor, _giver) = class3(true);
         let mut state = Box::new(vec![1u8]);
         assert!(donor.request(40));
@@ -152,19 +187,22 @@ mod tests {
             s.push(s.len() as u8 + 1);
             Outcome::Write
         };
-        assert_eq!(c.step(&mut state, 4, 20, ran), Outcome::Write);
+        assert_eq!(c.step(&mut state, 3, ran), Outcome::Write);
+        c.copy(&mut state, 3, 20);
         assert!(donor.copied().is_none(), "tick 4 starts before the horizon");
-        assert_eq!(c.step(&mut state, 5, 40, ran), Outcome::Write);
+        assert_eq!(c.step(&mut state, 4, ran), Outcome::Write);
+        c.copy(&mut state, 4, 40);
         let copied = donor.copied().unwrap().unwrap();
         let mut held: Vec<u8> = vec![];
         mfdk_describe::signal::restore(&mut held, copied.bytes).unwrap();
-        assert_eq!((copied.k0, copied.next, held), (4, 40, vec![1, 2]));
-        assert_eq!(*state, [1, 2, 3]);
+        assert_eq!((copied.k0, copied.next, held), (4, 40, vec![1, 2, 3]));
+        assert_eq!(c.step(&mut state, 5, ran), Outcome::Write);
+        assert_eq!(*state, [1, 2, 3, 4]);
     }
 
-    // A joiner runs no tick on its own state: each is withheld as this
-    // replica's alone until the tick the replay offered its state for,
-    // which runs on that state.
+    // A joiner runs no tick on its own state and copies none: each tick is
+    // withheld as this replica's alone until the tick the replay offered
+    // its state for, which runs on that state.
     #[test]
     fn a_joiner_runs_ticks_only_from_the_hand_off() {
         let (mut c, mut donor, mut giver) = class3(false);
@@ -174,19 +212,21 @@ mod tests {
             s.push(9);
             Outcome::Write
         };
-        assert_eq!(c.step(&mut state, 6, 60, ran), Outcome::Suspect(JOINING));
+        assert_eq!(c.step(&mut state, 6, ran), Outcome::Suspect(JOINING));
+        c.copy(&mut state, 6, 70);
         giver.offer(8, Box::new(vec![7]));
-        assert_eq!(c.step(&mut state, 7, 70, ran), Outcome::Suspect(JOINING));
+        assert_eq!(c.step(&mut state, 7, ran), Outcome::Suspect(JOINING));
+        c.copy(&mut state, 7, 80);
         assert!(!c.built.load(Ordering::Acquire));
-        assert_eq!(c.step(&mut state, 8, 80, ran), Outcome::Write);
-        assert!(c.built.load(Ordering::Acquire));
-        assert_eq!(*state, [7, 9]);
-        assert!(matches!(giver.answer(), Some(handoff::Answer::Taken(old)) if old.is_empty()));
         assert!(
             donor.copied().is_none(),
             "nothing copied before the hand-off"
         );
-        c.step(&mut state, 9, 90, ran);
+        assert_eq!(c.step(&mut state, 8, ran), Outcome::Write);
+        assert!(c.built.load(Ordering::Acquire));
+        assert_eq!(*state, [7, 9]);
+        assert!(matches!(giver.answer(), Some(handoff::Answer::Taken(old)) if old.is_empty()));
+        c.copy(&mut state, 8, 90);
         assert_eq!(donor.copied().unwrap().unwrap().k0, 8);
     }
 
