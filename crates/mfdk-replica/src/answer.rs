@@ -6,7 +6,8 @@
 //! given in time can still be revised: a decision moves or voids a
 //! command nobody had applied yet, and then the client gets the revised
 //! answer. Once this replica processed past a command's apply point the
-//! answer stands for good. A client that asked to wait for the output
+//! answer stands for good, also against a fault verdict that voids the
+//! command afterwards. A client that asked to wait for the output
 //! gets its answer only once the output flow consumers read holds the tick
 //! with the apply point.
 //!
@@ -20,7 +21,8 @@
 use std::collections::BTreeMap;
 
 use crate::admission::Admitted;
-use crate::entry::{CommandId, Verdict, Void};
+use crate::decide::Stage;
+use crate::entry::{CommandId, Verdict};
 use crate::timeline::Slot;
 
 /// What the client waits for.
@@ -103,19 +105,38 @@ impl Answers {
         }
         for (id, why, answered) in voided {
             self.waiting.remove(&id);
-            let code = match why {
-                Void::Late => "command_late",
-                Void::Superseded => "superseded",
-            };
-            let refused = Answer::Refused(code);
-            let answer = if answered {
-                Answer::Revised(Box::new(refused))
-            } else {
-                refused
-            };
-            self.out.push((id, answer));
+            self.refuse(id, why.reason(), answered);
         }
         self.answer(None);
+    }
+
+    /// The leader's verdict on the command at `position` of the entry at
+    /// `of`, which an engine voter faulted on, committed: `void` names the
+    /// stage it is voided for, `None` lets it stand.
+    pub fn fault_verdict(&mut self, of: u64, position: u32, void: Option<Stage>) {
+        let at = |w: &Waiting| w.slot.1 == of && w.slot.2 == position;
+        let Some((&id, w)) = self.waiting.iter_mut().find(|(_, w)| at(w)) else {
+            return;
+        };
+        match void {
+            None => w.fixed = true,
+            Some(stage) => {
+                let answered = w.answered.is_some();
+                self.waiting.remove(&id);
+                self.refuse(id, stage.reason(), answered);
+            }
+        }
+        self.answer(None);
+    }
+
+    fn refuse(&mut self, id: CommandId, reason: &'static str, answered: bool) {
+        let refused = Answer::Refused(reason);
+        let answer = if answered {
+            Answer::Revised(Box::new(refused))
+        } else {
+            refused
+        };
+        self.out.push((id, answer));
     }
 
     /// The output flow consumers read holds the ticks with apply points up
@@ -159,6 +180,7 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entry::Void;
 
     const ID: CommandId = CommandId([1; 16]);
     const A: u64 = 1_000;
@@ -219,6 +241,29 @@ mod tests {
         assert_eq!(a.take(), [(ID, revised)]);
         a.decided(12, 9, &[Verdict::Void(Void::Superseded)]);
         let refused = Answer::Revised(Box::new(Answer::Refused("superseded")));
+        assert_eq!(a.take(), [(ID, refused)]);
+    }
+
+    // A command voided for a fault is refused with the stage's reason,
+    // after an answer given in time too; one that stands is answered at
+    // its point. A verdict on another position of the entry leaves it.
+    #[test]
+    fn a_fault_verdict_answers_by_its_stage() {
+        let mut a = answers(Wait::Scheduled);
+        a.fault_verdict(5, 1, Some(Stage::Process));
+        assert!(a.take().is_empty(), "another position");
+        a.fault_verdict(5, 0, None);
+        assert_eq!(a.take(), [(ID, Answer::Scheduled(A))]);
+
+        let mut a = answers(Wait::Scheduled);
+        a.fault_verdict(5, 0, Some(Stage::Reduce));
+        assert_eq!(a.take(), [(ID, Answer::Refused("reduce_fault"))]);
+
+        let mut a = answers(Wait::Scheduled);
+        a.held_in_time(5);
+        a.take();
+        a.fault_verdict(5, 0, Some(Stage::Derive));
+        let refused = Answer::Revised(Box::new(Answer::Refused("derive_fault")));
         assert_eq!(a.take(), [(ID, refused)]);
     }
 

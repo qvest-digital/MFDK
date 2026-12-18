@@ -9,6 +9,8 @@ use openraft::LogId;
 use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
+use crate::decide::Stage;
+use crate::timeline::Slot;
 
 /// The most voters in one configuration.
 pub const MEMBERS: usize = 7;
@@ -30,7 +32,7 @@ pub const UNITS: usize = 16;
 /// The most input records one report carries.
 pub const INPUTS: usize = 16;
 /// The largest frame of a report, length included. A report with every
-/// field at capacity takes about 11.8 KiB, more than 8 KiB.
+/// field at capacity takes about 11.9 KiB, more than 8 KiB.
 pub const MAX_REPORT: usize = 12 << 10;
 
 /// Voter ids, as many as a joint configuration holds.
@@ -88,6 +90,29 @@ pub struct Report {
     /// witness purges its log only below the lowest an engine voter
     /// reports, so either engine can catch up from it.
     pub snapshot_index: Option<u64>,
+    /// The fault in the function's code the sender halted on, until the
+    /// leader's verdict on each command it falls on commits.
+    pub fault: Option<Fault>,
+}
+
+/// A fault a replica raised in `reduce`, `derive` or `process`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub stage: Stage,
+    /// The tick boundary it was raised for, TAI ns.
+    pub at: u64,
+    /// The first and the last command it falls on, by slot: the command
+    /// `reduce` faulted on, or the commands the tick applied. `None` for a
+    /// tick that applied none.
+    pub commands: Option<(Slot, Slot)>,
+}
+
+impl Fault {
+    /// Whether the fault falls on the command at `slot`.
+    pub fn covers(&self, slot: &Slot) -> bool {
+        self.commands
+            .is_some_and(|(first, last)| first <= *slot && *slot <= last)
+    }
 }
 
 /// One engine's view of one input.
@@ -386,6 +411,12 @@ pub(crate) fn full() -> Report {
             })
             .unwrap();
     }
+    let slot = (u64::MAX, u64::MAX, u32::MAX);
+    r.fault = Some(Fault {
+        stage: Stage::Process,
+        at: u64::MAX,
+        commands: Some((slot, slot)),
+    });
     for i in 0..HEARD as u64 {
         r.heard
             .push(Heard {
@@ -409,7 +440,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_107, 181));
+        assert_eq!((len, MAX_REPORT - len), (12_170, 118));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

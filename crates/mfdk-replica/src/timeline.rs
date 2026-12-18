@@ -12,25 +12,56 @@
 //!
 //! ```text
 //! snapshot: SNAPSHOT_FORMAT | config hash | admission | pending |
-//!           boundary | function state | restamps | diverged | observed
+//!           boundary | function state | last applied | restamps |
+//!           fault Voids | diverged | observed
 //! ```
 //!
 //! A replica refuses a snapshot of another format or another config hash
 //! before it writes anything, exit 78.
+//!
+//! A fault in the function's code halts the replica's processing at the
+//! tick it was raised for, and it reports the fault until the leader's
+//! verdict on each command the fault falls on commits ([`Commands::fault`]).
+//! A `reduce` fault falls on the command it was raised on, which is held
+//! back; a `derive` or `process` fault on the commands its tick applied.
+//! The state from before each tick's commands is kept until the tick is
+//! processed, or past that while a fault falls on the tick, so a Void
+//! restores it. A Void applies at its apply point A_v: processing halts
+//! until the tick at A_v, also on a replica that retried, so every replica
+//! that faulted alike resumes at that tick on equal state. A replica that
+//! learned a Void past its apply deadline holds it unresolved, as any
+//! entry, and halts until the leader's decision on it:
+//!
+//! ```text
+//! fault at tick t --> halted at t, reported
+//!   a command applies at a later tick u --> processing retries at u
+//!   a Void for every command it falls on, at A_v:
+//!     reduce            --> the command leaves
+//!     derive, process   --> the state from before t, the commands
+//!                           applied since pending again
+//!     then              --> halted from t
+//!       held in time    --> until A_v, resumed there
+//!       held unresolved --> restamped: until the new A_v, resumed there
+//!                           stands:    diverged
+//!   any of them stands --> diverged
+//!   it falls on no command, a later tick processed --> resumed
+//! ```
 
 use crate::observe::Observed;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use openraft::LogId;
 
 use crate::admission::{Admission, Admitted, entry_lacking};
-use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope, Verdict, Void};
+use crate::decide::Stage;
+use crate::entry::{Body, CommandDigest, CommandId, Entry, Envelope, Verdict};
+use crate::report::Fault;
 use crate::state::State;
 use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 1;
+pub const SNAPSHOT_FORMAT: u16 = 2;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -49,22 +80,117 @@ pub struct Commands {
     /// function's state there, as the function encodes it.
     through: u64,
     product: Vec<u8>,
+    /// The id of the last command applied to that state.
+    last: Option<CommandId>,
     /// Restamp counts of the commands restamped, by (log index, position)
     /// of their slot.
     restamps: BTreeMap<(u64, u32), u8>,
+    /// The fault Voids still to take effect, by the log index they apply
+    /// under, at their apply point A_v, with how often they were
+    /// restamped. One takes effect once [`Commands::advance`] reaches A_v,
+    /// unless this replica holds it unresolved; the leader then restamps it
+    /// or lets it stand.
+    voids: BTreeMap<u64, (u64, u8)>,
     /// A decision contradicted what this state already holds.
     diverged: bool,
     observed: Observed,
     /// What admission did with each command since the last
-    /// [`Commands::take_outcomes`], by log index. Not part of a snapshot.
+    /// [`Commands::take_outcomes`], by log index. Not part of a snapshot,
+    /// nor is anything below.
     outcomes: Vec<(u64, CommandId, Admitted)>,
+    /// The state from before each tick that applied commands, oldest
+    /// first, until the tick is processed or a fault on it is decided.
+    kept: Vec<Kept>,
+    /// The fault that awaits the leader's verdict.
+    fault: Option<Halt>,
+    /// The commands `reduce` faulted on, held back until a verdict.
+    held: BTreeSet<Slot>,
+    /// Processing halts from the first tick boundary, and retries from the
+    /// second: the first a command applied at after the fault.
+    halt: Option<(u64, Option<u64>)>,
+    /// The hold after the Voids that ended a fault; a later fault's
+    /// Voids extend it while it still halts processing.
+    hold: Option<Hold>,
+    /// The highest tick boundary processed, as [`Commands::processed`]
+    /// reports it.
+    processed: u64,
+    /// The Voids for a fault of commands this replica had applied.
+    reversals: u64,
+}
+
+/// The state from before the commands of the tick at `through`.
+struct Kept {
+    through: u64,
+    /// The boundary, state and last command before them; `None` for a
+    /// tick after one a fault awaiting its verdict falls on, whose Void
+    /// restores the earlier state.
+    before: Option<(u64, Vec<u8>, Option<CommandId>)>,
+    taken: Vec<(Slot, Envelope)>,
+}
+
+/// A fault this replica raised, until the leader's verdict on each
+/// command it falls on commits.
+struct Halt {
+    stage: Stage,
+    /// The tick boundary it was raised for.
+    at: u64,
+    /// The commands it falls on that await their verdict, by slot: the one
+    /// `reduce` faulted on, or those the tick applied.
+    awaited: Vec<Slot>,
+    /// Those voided so far.
+    voided: Vec<Slot>,
+    /// Their Voids, by the log index each applies under, at its apply
+    /// point A_v.
+    voids: Vec<(u64, u64)>,
+}
+
+/// Processing halts from the earliest faulted tick's boundary `from` until
+/// the tick at `until`, the latest apply point A_v of the Voids that ended
+/// the faults, and past it while this replica holds one of them
+/// unresolved.
+struct Hold {
+    from: u64,
+    until: u64,
+    /// Those Voids still to take effect, by log index.
+    voids: Vec<u64>,
+}
+
+impl Halt {
+    /// Whether `slot` lies between the first and the last command the
+    /// fault falls on.
+    fn spans(&self, slot: &Slot) -> bool {
+        let all = || self.awaited.iter().chain(&self.voided);
+        all().min().is_some_and(|first| first <= slot)
+            && all().max().is_some_and(|last| slot <= last)
+    }
+}
+
+/// What `reduce` made of the commands [`Commands::advance`] hands it: the
+/// function's state after them, as the function encodes it, and the
+/// position of the command it faulted on, if one did. A fault stops it
+/// there: the state holds the commands before it.
+pub struct Reduced {
+    pub state: Vec<u8>,
+    pub fault: Option<usize>,
+}
+
+impl From<Vec<u8>> for Reduced {
+    fn from(state: Vec<u8>) -> Reduced {
+        Reduced { state, fault: None }
+    }
 }
 
 /// A snapshot's fields after its format and config hash and before the
 /// function state, and those after the function state, in the order
 /// [`Commands::encode`] writes them. Every reader takes them from here.
 type Before = (Admission, BTreeMap<Slot, Envelope>, u64);
-type After = (BTreeMap<(u64, u32), u8>, bool, Observed);
+type After = (
+    Option<CommandId>,
+    BTreeMap<(u64, u32), u8>,
+    BTreeMap<u64, (u64, u8)>,
+    bool,
+    Observed,
+);
 
 fn undecodable(e: postcard::Error) -> Error {
     Error::StateUndecodable(e.to_string())
@@ -114,7 +240,7 @@ fn whole(bytes: &[u8]) -> Result<Head<'_>, Error> {
 pub fn observed(bytes: &[u8]) -> Result<Observed, Error> {
     let (_, rest): (&[u8], _) =
         postcard::take_from_bytes(whole(bytes)?.rest).map_err(undecodable)?;
-    let (_, _, observed): After = postcard::from_bytes(rest).map_err(undecodable)?;
+    let (_, _, _, _, observed): After = postcard::from_bytes(rest).map_err(undecodable)?;
     Ok(observed)
 }
 
@@ -261,10 +387,19 @@ impl Commands {
             pending: BTreeMap::new(),
             through: 0,
             product: Vec::new(),
+            last: None,
             restamps: BTreeMap::new(),
+            voids: BTreeMap::new(),
             diverged: false,
             observed: Observed::default(),
             outcomes: Vec::new(),
+            kept: Vec::new(),
+            fault: None,
+            held: BTreeSet::new(),
+            halt: None,
+            hold: None,
+            processed: 0,
+            reversals: 0,
         }
     }
 
@@ -283,27 +418,218 @@ impl Commands {
     /// one call, so a snapshot never holds a state without the commands
     /// that led to it, or the commands twice. A command of an entry
     /// `unresolved` names by log index stays until the leader decides it:
-    /// a tick from its apply point is computed without it.
-    pub fn advance(
+    /// a tick from its apply point is computed without it. So does one
+    /// `reduce` faulted on, and a fault in `reduce` stops the call there:
+    /// the commands from it on stay, and processing halts at `through`.
+    /// While a fault on a tick ahead of the state awaits its verdict, the
+    /// call goes no further than that tick, so its state before it is kept.
+    /// A fault Void whose apply point the call reaches takes effect, unless
+    /// `unresolved` names it.
+    pub fn advance<R: Into<Reduced>>(
         &mut self,
         through: u64,
         unresolved: impl Fn(u64) -> bool,
-        reduce: impl FnOnce(&[(Slot, Envelope)]) -> Vec<u8>,
+        reduce: impl FnOnce(&[(Slot, Envelope)]) -> R,
     ) -> Vec<(Slot, Envelope)> {
+        let mut took = Vec::new();
+        self.voids.retain(|index, (a_v, _)| {
+            let waits = *a_v > through || unresolved(*index);
+            if !waits {
+                took.push(*index);
+            }
+            waits
+        });
+        for index in took {
+            self.took(index);
+        }
+        let through = match &self.fault {
+            Some(f) if f.stage != Stage::Reduce && self.through < f.at => through.min(f.at),
+            _ => through,
+        };
         let mut later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
         let mut due = Vec::new();
         for (slot, envelope) in std::mem::take(&mut self.pending) {
-            if unresolved(slot.1) {
+            if unresolved(slot.1) || self.held.contains(&slot) {
                 later.insert(slot, envelope);
             } else {
                 due.push((slot, envelope));
             }
         }
+        let Reduced { state, fault } = reduce(&due).into();
+        let faulted = fault.map(|k| {
+            let slot = due[k].0;
+            later.extend(due.drain(k..));
+            slot
+        });
         self.pending = later;
-        self.product = reduce(&due);
+        let before = std::mem::replace(&mut self.product, state);
+        if let Some((_, envelope)) = due.last() {
+            let last = self.last.replace(envelope.id);
+            // A Void of the fault awaiting its verdict restores the state
+            // from before the fault's tick, so a later one is not kept.
+            let restores = self
+                .fault
+                .as_ref()
+                .is_some_and(|f| f.stage != Stage::Reduce && !f.awaited.is_empty());
+            self.kept.push(Kept {
+                through,
+                before: (!restores).then_some((self.through, before, last)),
+                taken: due.clone(),
+            });
+            if let Some((from, retry)) = &mut self.halt
+                && through > *from
+            {
+                retry.get_or_insert(through);
+            }
+            if let Some(f) = &mut self.fault
+                && f.stage != Stage::Reduce
+                && f.at == through
+                && f.awaited.is_empty()
+            {
+                f.awaited = due.iter().map(|(s, _)| *s).collect();
+            }
+        }
+        if let Some(slot) = faulted {
+            self.held.insert(slot);
+            self.halted(Stage::Reduce, through, vec![slot]);
+        }
         self.through = self.through.max(through);
         self.observed.prune(self.through);
         due
+    }
+
+    /// The id of the last command the function's state applied: a fault
+    /// record names the one applied before the faulted tick, and a replica
+    /// restarting with a record halts only on that state
+    /// ([`Commands::halt`]).
+    pub fn last(&self) -> Option<CommandId> {
+        self.last
+    }
+
+    /// A fault raised in `stage` for the tick at boundary `at`: processing
+    /// halts there. For `reduce`, `command` names the pending command it
+    /// faulted on, which is held back; one no longer pending halts
+    /// nothing. For `derive` or `process` the fault falls on the commands
+    /// the tick applied. A tick the state has not reached yet is reduced to
+    /// first; `command` then names the first command the tick applied, and
+    /// one no longer pending, voided by a verdict that committed since,
+    /// halts nothing.
+    ///
+    /// A replica restarting with a fault record first reduces up to the
+    /// tick boundary before the record's tick, then halts with the record's
+    /// stage, tick and first command if [`Commands::last`] is the record's
+    /// last command: only then is its state the one the fault was raised
+    /// on. The reducer runs ahead of processing, so its snapshot can sit
+    /// past that boundary, and a state restored from it cannot be reduced
+    /// back to it. Unless no command applied from the faulted tick up to
+    /// the snapshot's boundary, [`Commands::last`] is then not the
+    /// record's, and the replica restarts unhalted with the commands the
+    /// fault fell on applied. That is bounded and does not crash-loop: a
+    /// Void of one of them diverges the replica.
+    pub fn halt(&mut self, stage: Stage, at: u64, command: Option<CommandId>) {
+        let pending = self
+            .pending
+            .iter()
+            .find(|(_, e)| Some(e.id) == command)
+            .map(|(s, _)| *s);
+        let awaited = match stage {
+            Stage::Reduce => {
+                let Some(slot) = pending else {
+                    return;
+                };
+                self.held.insert(slot);
+                vec![slot]
+            }
+            _ if at > self.through => {
+                if command.is_some() && pending.is_none() {
+                    return;
+                }
+                Vec::new()
+            }
+            _ => self
+                .kept
+                .iter()
+                .find(|k| k.through == at)
+                .map(|k| k.taken.iter().map(|(s, _)| *s).collect())
+                .unwrap_or_default(),
+        };
+        self.halted(stage, at, awaited);
+    }
+
+    /// Halts processing at `at`, and retries from the first later tick the
+    /// reducer already applied commands at. The fault awaiting a verdict
+    /// stays the first one until it is decided; a later one halts again.
+    fn halted(&mut self, stage: Stage, at: u64, awaited: Vec<Slot>) {
+        let retry = self.kept.iter().map(|k| k.through).find(|t| *t > at);
+        self.halt = Some((at, retry));
+        self.fault.get_or_insert(Halt {
+            stage,
+            at,
+            awaited,
+            voided: Vec::new(),
+            voids: Vec::new(),
+        });
+    }
+
+    /// Whether processing halts at the tick at boundary `t`: a fault halted
+    /// it at or before `t`, and no command applied after the fault at a
+    /// boundary up to `t`; or the Voids that ended a fault at or before `t`
+    /// apply after `t`, or one of them is held unresolved. The replica
+    /// withholds such a tick.
+    pub fn halts(&self, t: u64) -> bool {
+        self.halt
+            .is_some_and(|(from, retry)| from <= t && retry.is_none_or(|r| t < r))
+            || self
+                .hold
+                .as_ref()
+                .is_some_and(|h| h.from <= t && (t < h.until || !h.voids.is_empty()))
+    }
+
+    /// The fault this replica reports: the earliest that awaits the
+    /// leader's verdict, once the state reached its tick.
+    pub fn fault(&self) -> Option<Fault> {
+        let f = self.fault.as_ref().filter(|f| f.at <= self.through)?;
+        Some(Fault {
+            stage: f.stage,
+            at: f.at,
+            commands: f
+                .awaited
+                .first()
+                .zip(f.awaited.last())
+                .map(|(a, b)| (*a, *b)),
+        })
+    }
+
+    /// The tick at boundary `t` was processed without a fault: the states
+    /// kept from before it and earlier ticks go, unless a fault falls on
+    /// their tick or an earlier one.
+    /// A fault that falls on no command awaits no verdict, so it ends
+    /// once a tick at or after it is processed.
+    pub fn processed(&mut self, t: u64) {
+        self.processed = self.processed.max(t);
+        if self
+            .fault
+            .as_ref()
+            .is_some_and(|f| f.awaited.is_empty() && f.voided.is_empty() && f.at <= t)
+        {
+            self.fault = None;
+        }
+        let keep = match &self.fault {
+            Some(f) if f.stage != Stage::Reduce => f.at,
+            _ => u64::MAX,
+        };
+        self.kept.retain(|k| k.through > t || k.through >= keep);
+    }
+
+    /// How many commands this state had applied were voided for a fault
+    /// once a tick at or after their apply point was processed: the ticks
+    /// computed from them were on air with them. A replica whose own fault
+    /// does not span a voided slot cannot tell a command it applied from
+    /// one admission refused or took as a duplicate there, so it also
+    /// counts those that lie between two commands of another voter's fault
+    /// it applied.
+    pub fn reversals(&self) -> u64 {
+        self.reversals
     }
 
     /// The slots of the pending commands that apply at or before `t`.
@@ -311,6 +637,12 @@ impl Commands {
         self.pending
             .range(..=(t, u64::MAX, u32::MAX))
             .map(|(s, _)| s)
+    }
+
+    /// The apply point of the fault Void at log index `index` and how often
+    /// it was restamped, while it is still to take effect here.
+    pub(crate) fn void_at(&self, index: u64) -> Option<(u64, u8)> {
+        self.voids.get(&index).copied()
     }
 
     /// The pending commands of the entry at log index `index`, by position.
@@ -327,7 +659,37 @@ impl Commands {
     /// itself, and all replicas admit alike, so one no longer pending here
     /// was taken out and applied: this state diverged. So did it when a
     /// command stands that this replica held back past its apply point.
+    ///
+    /// A fault Void still to take effect here is restamped the same way,
+    /// and a restamp moves the hold of the fault it ended to the new apply
+    /// point. One that stands takes effect; where it ended this replica's
+    /// fault and was held back past its apply point, this state diverged.
     fn decide(&mut self, index: u64, of: u64, verdicts: &[Verdict]) {
+        if let Some((a_v, _)) = self.voids.remove(&of) {
+            let mut own = self.fault.iter_mut().flat_map(|f| &mut f.voids);
+            let own = own.find(|(i, _)| *i == of);
+            match verdicts.first() {
+                Some(&Verdict::Restamp { apply_ns, count }) => {
+                    self.voids.insert(index, (apply_ns, count));
+                    if let Some(v) = own {
+                        *v = (index, apply_ns);
+                    }
+                    if let Some(h) = &mut self.hold
+                        && let Some(i) = h.voids.iter_mut().find(|i| **i == of)
+                    {
+                        *i = index;
+                        h.until = h.until.max(apply_ns);
+                    }
+                }
+                _ => {
+                    let held =
+                        own.is_some() || self.hold.as_ref().is_some_and(|h| h.voids.contains(&of));
+                    self.diverged |= held && a_v <= self.through;
+                    self.took(of);
+                }
+            }
+            return;
+        }
         let slots: Vec<Slot> = self.pending_of(of).map(|(s, _)| *s).collect();
         let taken = verdicts.iter().enumerate().any(|(position, v)| {
             *v != Verdict::Stands && !slots.iter().any(|s| s.2 as usize == position)
@@ -345,12 +707,9 @@ impl Commands {
                     Some((apply_ns, index, slot.2))
                 }
                 Verdict::Void(why) => {
-                    let code = match why {
-                        Void::Late => "command_late",
-                        Void::Superseded => "superseded",
-                    };
                     let id = self.pending[&slot].id;
-                    self.outcomes.push((of, id, Admitted::Refused(code)));
+                    self.outcomes
+                        .push((of, id, Admitted::Refused(why.reason())));
                     None
                 }
             };
@@ -361,6 +720,149 @@ impl Commands {
                 self.pending.insert(to, envelope);
             }
         }
+    }
+
+    /// Applies the leader's verdict on the command at `slot`, which an
+    /// engine voter faulted on. Admission drops a voided command at the
+    /// verdict, whatever this state holds, so admission stays a function of
+    /// the log.
+    ///
+    /// ```text
+    /// the fault this replica awaits a verdict for falls on it:
+    ///   stands -> diverged
+    ///   voided -> once every command the fault falls on is: resumed at
+    ///             the latest A_v of their Voids
+    /// pending here: voided -> it leaves; stands -> diverged if held back
+    ///                                     past its apply point
+    /// between two commands of this replica's fault, or past its state:
+    ///   never applied here -> nothing
+    /// applied here: voided -> diverged, a reversal once a tick from its
+    ///                         apply point was processed
+    ///               stands -> nothing
+    /// ```
+    ///
+    /// A slot between two commands of a fault that its tick did not take
+    /// holds a command admission refused or took as a duplicate. A voter
+    /// whose own fault spans it leaves it alone, so a fault on every voter
+    /// diverges none of them.
+    ///
+    /// The Void at log index `index` takes effect at its apply point A_v
+    /// ([`Commands::advance`]).
+    fn fault_verdict(&mut self, index: u64, slot: Slot, void: Option<(Stage, u64)>) {
+        if let Some((_, a_v)) = void {
+            self.admission.decided(&slot, None);
+            self.restamps.remove(&(slot.1, slot.2));
+            self.voids.insert(index, (a_v, 0));
+        }
+        let own = self
+            .fault
+            .as_mut()
+            .and_then(|f| Some((f.awaited.iter().position(|s| *s == slot)?, f)));
+        if let Some((i, f)) = own {
+            f.awaited.remove(i);
+            let Some((_, apply_ns)) = void else {
+                self.diverged = true;
+                return;
+            };
+            f.voided.push(slot);
+            f.voids.push((index, apply_ns));
+            if f.awaited.is_empty() {
+                self.resume();
+            }
+            return;
+        }
+        let spanned = self.fault.as_ref().is_some_and(|f| f.spans(&slot));
+        match (self.pending.get(&slot).map(|e| e.id), void) {
+            (Some(id), Some((stage, _))) => {
+                self.pending.remove(&slot);
+                self.void(slot, id, stage);
+            }
+            (Some(_), None) => self.diverged |= slot.0 <= self.through,
+            (None, _) if spanned || slot.0 > self.through => {}
+            (None, Some(_)) => {
+                self.diverged = true;
+                self.reversals += u64::from(self.processed >= slot.0);
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Ends the fault every command of which was voided: a `reduce` fault's
+    /// command leaves; a tick's commands leave, the state from before the
+    /// tick returns, and the commands applied since are pending again.
+    /// Either way processing halts from the fault's tick until the tick at
+    /// the latest apply point A_v of the Voids, also where a retry had
+    /// resumed it, so every replica that faulted alike processes again from
+    /// that tick on, on equal state. It halts past A_v while it holds one
+    /// of them unresolved: a Void learned past its apply deadline takes
+    /// effect only at the leader's decision on it, a restamp to a later
+    /// A_v or a verdict that it stands, which diverges this replica.
+    /// The hold of an earlier fault that still halts processing stays: the
+    /// two merge, from the earlier tick until the later A_v and past it
+    /// while any of their Voids is held unresolved.
+    fn resume(&mut self) {
+        let Some(f) = self.fault.take() else {
+            return;
+        };
+        let stage = f.stage;
+        // The first kept tick at or after a fault that falls on commands
+        // holds the state from before it ([`Commands::advance`]).
+        if stage != Stage::Reduce
+            && let Some(i) = self.kept.iter().position(|k| k.through >= f.at)
+            && let Some((through, product, last)) = self.kept[i].before.take()
+        {
+            for k in self.kept.drain(i..) {
+                self.pending.extend(k.taken);
+            }
+            (self.through, self.product, self.last) = (through, product, last);
+        }
+        let reversed = stage != Stage::Reduce && self.processed >= f.at;
+        for slot in f.voided {
+            if let Some(envelope) = self.pending.remove(&slot) {
+                self.void(slot, envelope.id, stage);
+                self.reversals += u64::from(reversed);
+            }
+        }
+        self.held.clear();
+        self.halt = None;
+        let voids = f.voids.iter().map(|(i, _)| *i);
+        let mut hold = Hold {
+            from: f.at,
+            until: f.voids.iter().map(|(_, a_v)| *a_v).max().unwrap_or(0),
+            voids: voids.filter(|i| self.voids.contains_key(i)).collect(),
+        };
+        let processed = self.processed;
+        if let Some(h) = self
+            .hold
+            .take()
+            .filter(|h| !h.voids.is_empty() || processed < h.until)
+        {
+            hold.from = hold.from.min(h.from);
+            hold.until = hold.until.max(h.until);
+            hold.voids.extend(h.voids);
+        }
+        self.hold = Some(hold);
+    }
+
+    /// The fault Void at log index `index` took effect: past its apply
+    /// point it no longer holds processing. Once every Void of the hold
+    /// did, a replica that processed the tick at their latest apply point
+    /// already cannot resume there: it diverged.
+    fn took(&mut self, index: u64) {
+        if let Some(h) = &mut self.hold
+            && let Some(i) = h.voids.iter().position(|v| *v == index)
+        {
+            h.voids.remove(i);
+            self.diverged |= h.voids.is_empty() && self.processed >= h.until;
+        }
+    }
+
+    /// Records the Void of the command `id` at `slot` for a fault in
+    /// `stage`.
+    fn void(&mut self, slot: Slot, id: CommandId, stage: Stage) {
+        self.outcomes
+            .push((slot.1, id, Admitted::Refused(stage.reason())));
+        self.held.remove(&slot);
     }
 
     /// Whether a committed decision contradicted what this state already
@@ -416,6 +918,7 @@ impl State for Commands {
                 index: of,
                 verdicts,
             } => self.decide(index, of, &verdicts),
+            Body::FaultVerdict { slot, void } => self.fault_verdict(index, slot, void),
             body => self.observed.apply(&body),
         }
         Ok(())
@@ -429,7 +932,9 @@ impl State for Commands {
             &self.pending,
             self.through,
             &self.product,
+            self.last,
             &self.restamps,
+            &self.voids,
             self.diverged,
             &self.observed,
         );
@@ -446,7 +951,7 @@ impl State for Commands {
             return Err(Error::ConfigHash { of: "snapshot" });
         }
         let (product, rest): (Vec<u8>, _) = postcard::take_from_bytes(rest).map_err(undecodable)?;
-        let (restamps, diverged, observed): After =
+        let (last, restamps, voids, diverged, observed): After =
             postcard::from_bytes(rest).map_err(undecodable)?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
@@ -455,10 +960,17 @@ impl State for Commands {
         self.pending = pending;
         self.through = through;
         self.product = product;
+        self.last = last;
         self.restamps = restamps;
+        self.voids = voids;
         self.diverged = diverged;
         self.observed = observed;
         self.outcomes.clear();
+        self.kept.clear();
+        self.fault = None;
+        self.held.clear();
+        self.halt = None;
+        self.hold = None;
         Ok(())
     }
 }
@@ -468,7 +980,7 @@ pub(crate) mod tests {
     use openraft::CommittedLeaderId;
 
     use super::*;
-    use crate::entry::{Idem, Late, Principal, Receipt, Stamp, When};
+    use crate::entry::{Idem, Late, Principal, Receipt, Stamp, Void, When};
 
     const S: u64 = 1_000_000_000;
 
@@ -706,6 +1218,536 @@ pub(crate) mod tests {
         assert!(decided(3, Verdict::Stands), "held back past its point");
     }
 
+    fn fault_verdict(c: &mut Commands, index: u64, slot: Slot, void: Option<(Stage, u64)>) {
+        let verdict = body(Body::FaultVerdict { slot, void });
+        c.apply(at(index), Some(&verdict)).unwrap();
+    }
+
+    fn ids(due: &[(Slot, Envelope)]) -> Vec<u8> {
+        due.iter().map(|(_, e)| e.id.0[0]).collect()
+    }
+
+    // A panic in reduce on command 2 leaves the state after command 1;
+    // command 2 is held back and processing halts at S, while command 3
+    // applies at the next call and processing retries from there.
+    #[test]
+    fn a_reduce_fault_holds_its_command_and_halts_until_a_later_one_applies() {
+        let mut c = enabled();
+        let three = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, S),
+            command(3, None, S),
+        ]));
+        c.apply(at(2), Some(&three)).unwrap();
+        let reduced = |due: &[(Slot, Envelope)]| Reduced {
+            state: ids(&due[..1]),
+            fault: Some(1),
+        };
+        assert_eq!(ids(&c.advance(S, |_| false, reduced)), [1]);
+        assert_eq!(c.last(), Some(CommandId([1; 16])));
+        let slot = (S, 2, 1);
+        let fault = Fault {
+            stage: Stage::Reduce,
+            at: S,
+            commands: Some((slot, slot)),
+        };
+        assert_eq!(c.fault(), Some(fault));
+        assert!(c.halts(S) && c.halts(2 * S));
+        assert_eq!(ids(&c.advance(2 * S, |_| false, ids)), [3]);
+        assert!(c.halts(S) && !c.halts(2 * S), "retries where 3 applied");
+        assert_eq!(c.fault(), Some(fault), "until its verdict");
+        fault_verdict(&mut c, 3, slot, Some((Stage::Reduce, 4 * S)));
+        assert_eq!(c.fault(), None);
+        assert!(c.advance(4 * S, |_| false, |_| vec![]).is_empty());
+        assert!(
+            c.halts(3 * S) && !c.halts(4 * S),
+            "until A_v, past the retry"
+        );
+        let refused = (2, CommandId([2; 16]), Admitted::Refused("reduce_fault"));
+        assert!(c.take_outcomes().contains(&refused));
+        assert!(!c.diverged());
+    }
+
+    // A panic in process at 2 S, the tick that applied commands 1 and 2.
+    // Command 3 applies at 3 S, so processing retries there. Once both of
+    // the tick's commands are voided, the state from before 2 S returns
+    // and command 3 is pending again; processed past the tick, the Void
+    // reversed ticks on air.
+    #[test]
+    fn a_void_for_each_command_of_a_faulted_tick_restores_the_state_before_it() {
+        let mut c = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, 2 * S),
+            command(2, None, 2 * S),
+            command(3, None, 3 * S),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        c.advance(S, |_| false, |_| b"before".to_vec());
+        c.processed(S);
+        c.advance(2 * S, |_| false, |_| b"after".to_vec());
+        c.halt(Stage::Process, 2 * S, None);
+        assert!(c.halts(2 * S));
+        let fault = c.fault().unwrap();
+        assert_eq!(fault.commands, Some(((2 * S, 2, 0), (2 * S, 2, 1))));
+        c.advance(3 * S, |_| false, |_| b"three".to_vec());
+        assert!(!c.halts(3 * S));
+        let kept = c.kept.iter().filter(|k| k.before.is_some()).count();
+        assert_eq!(kept, 1, "only the state from before the faulted tick");
+        c.processed(3 * S);
+        fault_verdict(&mut c, 3, (2 * S, 2, 0), Some((Stage::Process, 4 * S)));
+        assert_eq!(c.product(), (3 * S, &b"three"[..]), "one of two voided");
+        fault_verdict(&mut c, 4, (2 * S, 2, 1), Some((Stage::Process, 4 * S)));
+        assert_eq!(c.product(), (S, &b"before"[..]));
+        assert_eq!(c.last(), None);
+        assert_eq!(c.reversals(), 2);
+        let due = c.advance(4 * S, |_| false, |_| vec![]);
+        assert_eq!(ids(&due), [3]);
+        assert_eq!(
+            (c.fault(), c.halts(4 * S), c.diverged()),
+            (None, false, false)
+        );
+    }
+
+    /// Reduces `c` up to `t`: its state lists the commands it applied.
+    fn reduce_to(c: &mut Commands, t: u64) {
+        reduce_holding(c, t, &[]);
+    }
+
+    /// [`reduce_to`], holding the entries at the log indices `held`
+    /// unresolved.
+    fn reduce_holding(c: &mut Commands, t: u64, held: &[u64]) {
+        let mut state = c.product().1.to_vec();
+        c.advance(
+            t,
+            |index| held.contains(&index),
+            |due: &[(Slot, Envelope)]| {
+                state.extend(ids(due));
+                state
+            },
+        );
+    }
+
+    /// Commands 1 at S, 2 at 2 S and 3 at 3 S, a fault in `stage` at 2 S,
+    /// the tick of command 2, and the reducer through `reduced`.
+    fn faulted_at_two(stage: Stage, reduced: u64) -> Commands {
+        let mut c = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+            command(3, None, 3 * S),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        reduce_to(&mut c, S);
+        c.processed(S);
+        reduce_to(&mut c, 2 * S);
+        c.halt(stage, 2 * S, None);
+        reduce_to(&mut c, reduced);
+        c
+    }
+
+    // A fault in derive or process on every replica at 2 S. The Void
+    // commits with one replica's reducer at the faulted tick and another's
+    // past command 3, where processing would retry. Each restores the state
+    // from before 2 S and halts until A_v at 4 S, and both resume there on
+    // the state of commands 1 and 3; neither diverges.
+    #[test]
+    fn a_fault_on_every_replica_resumes_each_at_a_v_on_equal_state() {
+        let a_v = 4 * S;
+        for stage in [Stage::Derive, Stage::Process] {
+            let mut states = Vec::new();
+            for reduced in [2 * S, 3 * S] {
+                let mut c = faulted_at_two(stage, reduced);
+                fault_verdict(&mut c, 3, (2 * S, 2, 1), Some((stage, a_v)));
+                reduce_to(&mut c, a_v);
+                assert!(c.halts(3 * S) && !c.halts(a_v), "{stage:?} {reduced}");
+                assert_eq!((c.fault(), c.diverged()), (None, false));
+                states.push(c.product().1.to_vec());
+            }
+            assert_eq!(states, [[1, 3], [1, 3]], "{stage:?}");
+        }
+    }
+
+    // A process fault at 2 S. One replica stayed halted; another retried
+    // at 3 S, where command 3 applied, and processed that tick before the
+    // Void. The Void restores both and halts both until A_v at 5 S, past
+    // the retry; both resume there on the state of commands 1 and 3, and
+    // neither diverges. A third held the Void in time but processed the
+    // tick at A_v before the Void took effect: it cannot resume there, and
+    // diverges.
+    #[test]
+    fn a_replica_resumed_by_a_retry_is_restored_and_resumes_at_a_v() {
+        let a_v = 5 * S;
+        let mut halted = faulted_at_two(Stage::Process, 2 * S);
+        let mut retried = faulted_at_two(Stage::Process, 3 * S);
+        assert!(!retried.halts(3 * S), "retries at 3 S");
+        retried.processed(3 * S);
+        let mut late = faulted_at_two(Stage::Process, a_v);
+        late.processed(a_v);
+        for c in [&mut halted, &mut retried, &mut late] {
+            fault_verdict(c, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+            reduce_to(c, a_v);
+        }
+        assert!(late.diverged(), "processed the tick at A_v already");
+        for c in [&mut halted, &mut retried] {
+            assert!(c.halts(4 * S) && !c.halts(a_v));
+            assert_eq!(c.product(), (a_v, &[1u8, 3][..]));
+            assert!(!c.diverged());
+        }
+    }
+
+    // The Void of command 2 at A_v 6 S restores the state from before 2 S
+    // and pends command 3 again, which processing had taken at its retry.
+    // Re-reduced, command 3 faults in reduce at 5 S. That halts from 5 S
+    // on; the hold until A_v from the faulted tick stays. The Void of
+    // command 3 at 9 S extends it to 9 S rather than replacing it, which
+    // would let the replica process the ticks before 5 S again.
+    #[test]
+    fn a_reduce_fault_after_a_restore_keeps_the_hold_until_a_v() {
+        let a_v = 6 * S;
+        let mut c = faulted_at_two(Stage::Process, 3 * S);
+        c.processed(3 * S);
+        fault_verdict(&mut c, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+        c.advance(5 * S, |_| false, faults_on_first);
+        assert_eq!(c.fault().map(|f| f.at), Some(5 * S));
+        assert!(c.halts(4 * S), "held until A_v");
+        reduce_to(&mut c, a_v);
+        assert!(c.halts(4 * S), "held until A_v");
+        fault_verdict(&mut c, 4, (3 * S, 2, 2), Some((Stage::Reduce, 9 * S)));
+        assert!(c.halts(4 * S) && c.halts(8 * S), "held until the later A_v");
+        reduce_to(&mut c, 9 * S);
+        assert!(c.halts(8 * S) && !c.halts(9 * S));
+        assert!(!c.diverged());
+    }
+
+    // As above, but the replica processed past A_v at 4 S before the Void
+    // of command 2 reached it, so it holds that Void unresolved. The Void
+    // of command 3 at 7 S takes effect and the hold keeps the unresolved
+    // one: the leader's restamp of it moves the hold, and a verdict that
+    // it stands diverges the replica.
+    #[test]
+    fn a_later_faults_void_keeps_an_unresolved_void_in_the_hold() {
+        let late = |verdict| {
+            let mut c = faulted_at_two(Stage::Process, 3 * S);
+            c.processed(5 * S);
+            fault_verdict(&mut c, 3, (2 * S, 2, 1), Some((Stage::Process, 4 * S)));
+            c.advance(5 * S, |index| index == 3, faults_on_first);
+            fault_verdict(&mut c, 4, (3 * S, 2, 2), Some((Stage::Reduce, 7 * S)));
+            reduce_holding(&mut c, 7 * S, &[3]);
+            assert!(c.halts(8 * S), "held past A_v");
+            let decision = body(Body::Decide {
+                index: 3,
+                verdicts: vec![verdict],
+            });
+            c.apply(at(5), Some(&decision)).unwrap();
+            c
+        };
+        let mut c = late(Verdict::Restamp {
+            apply_ns: 9 * S,
+            count: 1,
+        });
+        reduce_to(&mut c, 9 * S);
+        assert!(c.halts(8 * S) && !c.halts(9 * S));
+        assert!(!c.diverged());
+        assert!(late(Verdict::Stands).diverged(), "held it past A_v");
+    }
+
+    /// A reduce from the state of command 1 that faults on the first
+    /// command due.
+    fn faults_on_first(_: &[(Slot, Envelope)]) -> Reduced {
+        Reduced {
+            state: vec![1],
+            fault: Some(0),
+        }
+    }
+
+    // A process fault at 2 S on every replica; each retried at 3 S and
+    // processed past A_v at 4 S before the Void of command 2 reached it,
+    // past its deadline. Each holds the Void unresolved: restored, halted
+    // past A_v, not diverged. The leader restamps the Void to 9 S, and each
+    // resumes there on the state of commands 1 and 3; had the Void stood,
+    // each would diverge. A replica the fault did not fall on, and one
+    // restored from its snapshot past the Void, take the restamp alike.
+    #[test]
+    fn a_void_held_unresolved_waits_for_the_leaders_decision() {
+        let (a_v, restamped) = (4 * S, 9 * S);
+        let decide = |c: &mut Commands, verdict| {
+            let decision = body(Body::Decide {
+                index: 3,
+                verdicts: vec![verdict],
+            });
+            c.apply(at(4), Some(&decision)).unwrap();
+        };
+        let restamp = Verdict::Restamp {
+            apply_ns: restamped,
+            count: 1,
+        };
+        let late = || {
+            let mut c = faulted_at_two(Stage::Process, 3 * S);
+            c.processed(5 * S);
+            fault_verdict(&mut c, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+            reduce_holding(&mut c, 5 * S, &[3]);
+            assert!(c.halts(5 * S) && c.halts(8 * S), "held past A_v");
+            assert!(!c.diverged());
+            c
+        };
+        let mut c = late();
+        decide(&mut c, restamp);
+        reduce_to(&mut c, restamped);
+        assert!(c.halts(8 * S) && !c.halts(restamped));
+        assert_eq!(c.product(), (restamped, &[1u8, 3][..]));
+        assert!(!c.diverged());
+        let mut stands = late();
+        decide(&mut stands, Verdict::Stands);
+        assert!(stands.diverged(), "held it unresolved past A_v");
+
+        let mut other = enabled();
+        let entry = body(Body::Commands(vec![command(2, None, 2 * S)]));
+        other.apply(at(2), Some(&entry)).unwrap();
+        fault_verdict(&mut other, 3, (2 * S, 2, 0), Some((Stage::Process, a_v)));
+        let mut restored = known();
+        restored.decode(&other.encode()).unwrap();
+        for c in [&mut other, &mut restored] {
+            decide(c, restamp);
+            assert!(!c.diverged());
+            assert!(c.advance(restamped, |_| false, |_| vec![]).is_empty());
+        }
+    }
+
+    // A process fault at 2 S on commands 1 and 2, which the leader voids
+    // in two calls, the later Void at the earlier apply point: processing
+    // halts until the latest A_v of the two.
+    #[test]
+    fn voids_of_one_fault_from_two_calls_hold_until_the_latest_a_v() {
+        let mut c = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, 2 * S),
+            command(2, None, 2 * S),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        c.advance(2 * S, |_| false, |_| vec![]);
+        c.halt(Stage::Process, 2 * S, None);
+        fault_verdict(&mut c, 3, (2 * S, 2, 0), Some((Stage::Process, 5 * S)));
+        fault_verdict(&mut c, 4, (2 * S, 2, 1), Some((Stage::Process, 4 * S)));
+        c.advance(5 * S, |_| false, |_| vec![]);
+        assert!(c.halts(4 * S) && !c.halts(5 * S));
+        assert!(!c.diverged());
+    }
+
+    // A replica that faulted on a command the set lets stand diverges and
+    // resyncs. One that applied a command the set voids diverges too, and
+    // counts the reversal once it processed a tick from the command's
+    // apply point; one that held it pending drops it.
+    #[test]
+    fn a_fault_verdict_contradicting_this_state_diverges_it() {
+        let slot = (S, 2, 0);
+        let setup = |fault: bool| {
+            let mut c = enabled();
+            let one = body(Body::Commands(vec![command(1, None, S)]));
+            c.apply(at(2), Some(&one)).unwrap();
+            c.advance(S, |_| false, |_| vec![]);
+            if fault {
+                c.halt(Stage::Derive, S, None);
+            }
+            c
+        };
+        let mut c = setup(true);
+        fault_verdict(&mut c, 3, slot, None);
+        assert!(c.diverged(), "faulted, stands");
+        let mut c = setup(false);
+        fault_verdict(&mut c, 3, slot, None);
+        assert!(!c.diverged(), "applied, stands");
+        fault_verdict(&mut c, 4, slot, Some((Stage::Derive, 9 * S)));
+        assert!(c.diverged(), "applied, voided");
+        assert_eq!(c.reversals(), 0, "no tick from it processed");
+        let mut c = setup(false);
+        c.processed(S);
+        fault_verdict(&mut c, 3, slot, Some((Stage::Derive, 9 * S)));
+        assert_eq!((c.diverged(), c.reversals()), (true, 1), "on air");
+        let mut c = enabled();
+        let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        fault_verdict(&mut c, 3, (2 * S, 2, 0), Some((Stage::Derive, 9 * S)));
+        assert!(c.advance(2 * S, |_| false, |_| vec![]).is_empty());
+        assert!(!c.diverged(), "pending, voided");
+    }
+
+    // Command 1 is held back as unresolved past its apply point S, so the
+    // state at 2 S lacks it. Another voter faulted on it: a verdict letting
+    // it stand contradicts this state; one on command 2, not reached yet,
+    // does not.
+    #[test]
+    fn a_pending_command_held_back_past_its_point_that_stands_diverges() {
+        let mut c = enabled();
+        for (index, (id, a)) in [(2, (1, S)), (3, (2, 9 * S))] {
+            let one = body(Body::Commands(vec![command(id, None, a)]));
+            c.apply(at(index), Some(&one)).unwrap();
+        }
+        assert!(c.advance(2 * S, |index| index == 2, |_| vec![]).is_empty());
+        fault_verdict(&mut c, 4, (9 * S, 3, 0), None);
+        assert!(!c.diverged(), "not reached yet");
+        fault_verdict(&mut c, 5, (S, 2, 0), None);
+        assert!(c.diverged(), "held back past its point");
+    }
+
+    // A tick at 2 S applies commands 1 and 4. Between them in the log are a
+    // resend of command 1 and a command reusing its key with other
+    // arguments: a duplicate and a refusal, never on the timeline. A fault
+    // on the tick spans their slots, so the leader decides them too. On a
+    // replica that faulted, as every replica does when the fault is the
+    // function's, their Voids change nothing, and the Voids of 1 and 4
+    // resume it.
+    #[test]
+    fn a_void_of_a_slot_the_faulted_tick_never_took_changes_nothing() {
+        let mut c = enabled();
+        let mut mismatch = command(3, Some("k"), 2 * S);
+        mismatch.0.idem.as_mut().unwrap().payload = [1; 32];
+        let entries = [
+            command(1, Some("k"), 2 * S),
+            command(2, Some("k"), 2 * S),
+            mismatch,
+            command(4, None, 2 * S),
+        ];
+        for (index, entry) in (2..).zip(entries) {
+            c.apply(at(index), Some(&body(Body::Commands(vec![entry]))))
+                .unwrap();
+        }
+        let outcomes: Vec<_> = c.take_outcomes().into_iter().map(|o| o.2).collect();
+        assert!(matches!(
+            outcomes[..],
+            [
+                Admitted::Yes,
+                Admitted::Duplicate(_),
+                Admitted::Refused("idempotency_mismatch"),
+                Admitted::Yes
+            ]
+        ));
+        c.advance(S, |_| false, |_| b"before".to_vec());
+        c.processed(S);
+        assert_eq!(ids(&c.advance(2 * S, |_| false, |_| vec![])), [1, 4]);
+        c.halt(Stage::Process, 2 * S, None);
+        let fault = c.fault().unwrap();
+        assert_eq!(fault.commands, Some(((2 * S, 2, 0), (2 * S, 5, 0))));
+        for (index, position) in (6..).zip(2..=5) {
+            let slot = (2 * S, position, 0);
+            fault_verdict(&mut c, index, slot, Some((Stage::Process, 3 * S)));
+            assert!(!c.diverged(), "{slot:?}");
+        }
+        assert_eq!(c.product(), (S, &b"before"[..]));
+        c.advance(3 * S, |_| false, |_| vec![]);
+        assert_eq!((c.fault(), c.halts(3 * S), c.reversals()), (None, false, 0));
+        let refused: Vec<_> = c.take_outcomes().into_iter().map(|o| o.1).collect();
+        assert_eq!(refused, [CommandId([1; 16]), CommandId([4; 16])]);
+    }
+
+    // The state from before a tick goes once the tick is processed: a
+    // fault raised afterwards falls on no command of it.
+    #[test]
+    fn the_state_before_a_tick_goes_once_the_tick_is_processed() {
+        let mut c = enabled();
+        let one = body(Body::Commands(vec![command(1, None, S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        c.advance(S, |_| false, |_| vec![]);
+        c.processed(S);
+        c.halt(Stage::Process, S, None);
+        assert_eq!(c.fault().unwrap().commands, None);
+        // A fault that falls on no command ends once a later tick is
+        // processed.
+        let two = body(Body::Commands(vec![command(2, None, 2 * S)]));
+        c.apply(at(3), Some(&two)).unwrap();
+        c.advance(2 * S, |_| false, |_| vec![]);
+        c.processed(2 * S);
+        assert_eq!(c.fault(), None);
+    }
+
+    // A replica dies of a fault in process at 3 S, on command 3; the record
+    // names command 2, applied at 2 S, as the last before the tick. Its
+    // snapshot is from S, so the restored state's last command is 1. It
+    // first reduces up to 2 S, the boundary before the faulted tick, where
+    // its last command is the record's, and halts: it reduces up to 3 S and
+    // no further, so the state from before that tick is kept, and the
+    // fault falls on the tick's command instead of killing it again.
+    #[test]
+    fn a_replica_restarted_halted_reduces_up_to_the_faulted_tick() {
+        let mut c = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+            command(3, None, 3 * S),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        c.advance(S, |_| false, |_| vec![]);
+        let snapshot = c.encode();
+        c.processed(S);
+        c.advance(2 * S, |_| false, |_| vec![]);
+        let last = c.last();
+        assert_eq!(last, Some(CommandId([2; 16])));
+
+        let mut restarted = known();
+        restarted.decode(&snapshot).unwrap();
+        assert_ne!(restarted.last(), last, "as restored");
+        restarted.advance(2 * S, |_| false, |_| vec![]);
+        assert_eq!(restarted.last(), last, "at the boundary before the tick");
+        restarted.halt(Stage::Process, 3 * S, Some(CommandId([3; 16])));
+        assert_eq!(restarted.fault(), None, "not reached yet");
+        let due = restarted.advance(9 * S, |_| false, |_| vec![]);
+        assert_eq!(ids(&due), [3]);
+        assert_eq!(restarted.product().0, 3 * S);
+        let slot = (3 * S, 2, 2);
+        assert_eq!(restarted.fault().unwrap().commands, Some((slot, slot)));
+        assert!(restarted.halts(9 * S));
+    }
+
+    // The verdicts on the faulted tick at 2 S committed before the replica
+    // restarted with the record: Voids of commands 2 and 5, which the tick
+    // applied, and of the duplicate and the refused command between them,
+    // which it never took. The snapshot is from S, so those two slots lie
+    // past the restored state and change nothing. The tick no longer
+    // applies what faulted, so the record halts nothing.
+    #[test]
+    fn a_restart_after_its_tick_was_voided_halts_nothing() {
+        let mut c = enabled();
+        let mut mismatch = command(4, Some("k"), 2 * S);
+        mismatch.0.idem.as_mut().unwrap().payload = [1; 32];
+        let entries = [
+            command(1, None, S),
+            command(2, Some("k"), 2 * S),
+            command(3, Some("k"), 2 * S),
+            mismatch,
+            command(5, None, 2 * S),
+        ];
+        for (index, entry) in (2..).zip(entries) {
+            c.apply(at(index), Some(&body(Body::Commands(vec![entry]))))
+                .unwrap();
+        }
+        c.advance(S, |_| false, |_| vec![]);
+        let mut restarted = known();
+        restarted.decode(&c.encode()).unwrap();
+        for of in 3..=6 {
+            let slot = (2 * S, of, 0);
+            fault_verdict(&mut restarted, of + 4, slot, Some((Stage::Process, 3 * S)));
+            assert!(!restarted.diverged(), "{slot:?}");
+        }
+        restarted.halt(Stage::Process, 2 * S, Some(CommandId([2; 16])));
+        assert!(restarted.advance(9 * S, |_| false, |_| vec![]).is_empty());
+        assert_eq!((restarted.fault(), restarted.halts(9 * S)), (None, false));
+    }
+
+    // The reducer applied command 2 at 2 S before process faulted at S:
+    // processing retries at 2 S, as it would had 2 applied after the fault.
+    #[test]
+    fn a_fault_behind_the_reducer_retries_where_it_applied_a_command() {
+        let mut c = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        c.advance(S, |_| false, |_| vec![]);
+        c.advance(2 * S, |_| false, |_| vec![]);
+        c.halt(Stage::Process, S, None);
+        assert!(c.halts(S) && !c.halts(2 * S));
+    }
+
     #[test]
     fn a_snapshot_enabling_a_digest_the_build_lacks_is_refused() {
         let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]), [0; 32]);
@@ -809,8 +1851,9 @@ pub(crate) mod tests {
 
     // The caps bound the MFDK's part while the replica's engine lags E by
     // up to one lead. A full dedup set, a full pending set E has passed
-    // but the engine has not taken out, and a full pending set at the
-    // floor and an hour ahead encode to at most 1 MiB for every envelope
+    // but the engine has not taken out, a full pending set at the floor
+    // and an hour ahead, and a fault Void still to take effect for every
+    // command of one full set encode to at most 1 MiB for every envelope
     // size. The smallest envelopes fill the most slots; larger ones the
     // most bytes.
     #[test]
@@ -838,6 +1881,10 @@ pub(crate) mod tests {
             let counted = fill(&mut c, &mut index, (e, e + lead), args, ahead);
             assert!(passed > 0 && counted > 0);
             assert_eq!(c.pending.len(), passed + counted);
+            // Each Void at its largest encoding.
+            for i in 0..passed as u64 {
+                c.voids.insert(u64::MAX - i, (u64::MAX, u8::MAX));
+            }
             let bytes = c.encode().len() as u64;
             assert!(
                 bytes <= crate::store::MFDK_STATE_MAX,

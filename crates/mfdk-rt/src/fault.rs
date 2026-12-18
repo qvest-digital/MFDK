@@ -145,9 +145,11 @@ pub struct Recorded {
 
 impl Recorded {
     /// The tick a replica restarting with this record starts halted at:
-    /// the faulted call's, when `last`, the command its restored state
-    /// applied last, is the one the call names. A replica whose state
-    /// moved on, or a fault of no call, halts nothing.
+    /// the faulted call's, when `last` is the one the call names. `last`
+    /// is the command applied last by the replica's state reduced up to
+    /// the tick boundary before the call's tick, not by the restored
+    /// snapshot, which may be older. A replica whose state differs there,
+    /// or a fault of no call, halts nothing.
     ///
     /// ```
     /// use mfdk_rt::fault::{Call, Cause, Recorded, Stage};

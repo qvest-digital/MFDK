@@ -1126,6 +1126,7 @@ async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
             digest: 0,
             may_commit_through: true,
             rank: 0,
+            halted: false,
             diverged: false,
             clock_verified: true,
             unit_start: Some(tick.start),
@@ -2411,5 +2412,500 @@ mod two_plus_w {
         for x in v {
             x.stop().await;
         }
+    }
+}
+
+/// How far ahead the fault cases stamp their commands: past the apply
+/// guard w + 2g by enough for the commit to reach every voter in time.
+const AHEAD: u64 = TIMING.w + 2 * TIMING.g + 1000 * MS;
+
+/// Three voters on the command timeline, in contact, with one entry
+/// applying at A: command 1, or with `spanning` commands 1 to 4, of which
+/// admission takes 2 as a duplicate of 1 and refuses 3, which reuses its
+/// key with other arguments. The voters in `faulted` raise a fault in
+/// `stage` at A, the others apply the entry and process past A. The leader
+/// decides from their reports alone, and returns its verdicts, by
+/// position in the entry, once every voter applied them, with each
+/// voter's timeline afterwards. A Void carries its apply point A_v,
+/// stamped with the lead and the extra lead of a decision.
+async fn fault_case(
+    stage: mfdk_replica::decide::Stage,
+    faulted: &[NodeId],
+    spanning: bool,
+) -> (
+    Vec<Option<(mfdk_replica::decide::Stage, u64)>>,
+    Vec<Shared<mfdk_replica::timeline::Commands>>,
+) {
+    use mfdk_replica::decide::Stage;
+    use mfdk_replica::entry::{Body, Entry};
+    use mfdk_replica::exchange::tai_now;
+    use mfdk_replica::leader::Leader;
+    use mfdk_replica::stamp::Lead;
+    use mfdk_replica::timeline::{Commands, Reduced};
+    use mfdk_time::{Harness, Rate};
+
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| TempDir::new().unwrap());
+    let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+    let v = voters_with(&ca, &dirs, || {
+        Shared::new(Commands::new(known.clone(), [0; 32]))
+    })
+    .await;
+    let contacts = Contacts::start(&ca, &v, false).await;
+    for x in &v {
+        contacts.of(x.id).follow(&x.store);
+    }
+    let all: Vec<_> = v.iter().collect();
+    let enable = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::EnableCommands(vec![("cut".into(), [1; 32])]),
+    };
+    write(&v[0].raft, &all, &enable.encode().unwrap()).await;
+    let tai = tai_now();
+    let a = tai + AHEAD;
+    let entries = match spanning {
+        false => vec![command(1, None, 0, 1, tai, AHEAD)],
+        true => vec![
+            command(1, Some("k"), 1, 1, tai, AHEAD),
+            command(2, Some("k"), 1, 1, tai, AHEAD),
+            command(3, Some("k"), 2, 1, tai, AHEAD),
+            command(4, None, 0, 1, tai, AHEAD),
+        ],
+    };
+    let commands = entries
+        .iter()
+        .flat_map(|b| match Entry::decode(b).unwrap().body {
+            Body::Commands(commands) => commands,
+            body => panic!("{body:?}"),
+        })
+        .collect();
+    let entry = Entry {
+        e_ns: tai,
+        floor_ns: tai,
+        body: Body::Commands(commands),
+    };
+    let body = entry.encode().unwrap();
+    let index = v[0]
+        .raft
+        .client_write(body.clone())
+        .await
+        .unwrap()
+        .log_id
+        .index;
+    for x in &v {
+        let at = Some(index);
+        x.raft
+            .wait(WAIT)
+            .applied_index_at_least(at, "applied")
+            .await
+            .unwrap();
+    }
+    until("A passed", || tai_now() > a).await;
+
+    for x in &v {
+        let faults = faulted.contains(&x.id);
+        let mut c = x.log.get();
+        let reduce = |_: &[_]| match faults && stage == Stage::Reduce {
+            true => Reduced {
+                state: vec![],
+                fault: Some(0),
+            },
+            false => b"after".to_vec().into(),
+        };
+        c.advance(a, |_| false, reduce);
+        if faults && stage != Stage::Reduce {
+            c.halt(stage, a, None);
+        } else if !faults {
+            c.processed(a);
+        }
+        let fault = c.fault();
+        contacts.of(x.id).with(|contact, now| {
+            contact.set_fault(fault);
+            contact.set_processed(Some(if faults { a - 1 } else { now }), None);
+        });
+    }
+    let slot = (a, index, 0);
+    until("1 hears every voter's report of it", || {
+        contacts.of(1).with(|c, now| {
+            let seen = c.seen(&slot, now);
+            seen.len() == 3
+                && !seen
+                    .iter()
+                    .any(|(_, s)| *s == mfdk_replica::decide::Seen::Pending)
+        })
+    })
+    .await;
+
+    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let log = [(index, Entry::decode(&body).unwrap())];
+    let (decided, unattributed) = contacts
+        .of(1)
+        .with(|c, now| leader.faults(&Harness, c, &log, |_| false, now));
+    assert_eq!(unattributed, None);
+    let mut voids = Vec::new();
+    for (position, decision) in (0..).zip(&decided) {
+        let Body::FaultVerdict { slot, void } = decision.body else {
+            panic!("{decision:?}");
+        };
+        assert_eq!(slot, (a, index, position));
+        if let Some((_, a_v)) = void {
+            assert!(a_v >= decision.floor_ns + mfdk_replica::stamp::EXTRA_LEAD);
+        }
+        voids.push(void);
+        write(&v[0].raft, &all, &decision.encode().unwrap()).await;
+    }
+    let timelines = v.iter().map(|x| x.log.clone()).collect();
+    drop(contacts);
+    for x in v {
+        x.stop().await;
+    }
+    (voids, timelines)
+}
+
+/// A fault every voter raises alike is the function's: the leader voids
+/// the command for its stage, and each voter resumes on a state without
+/// it, the one from before its tick where the tick had applied it. Every
+/// voter halts until the Void's apply point A_v and resumes there, so all
+/// resume at one tick on equal state.
+async fn a_fault_on_every_voter_voids_the_command(stage: mfdk_replica::decide::Stage) {
+    let (voids, timelines) = fault_case(stage, &[1, 2, 3], false).await;
+    let [Some((voided, a_v))] = voids[..] else {
+        panic!("{voids:?}");
+    };
+    assert_eq!(voided, stage);
+    for t in timelines {
+        let mut c = t.get();
+        assert_eq!(c.fault(), None);
+        assert!(c.advance(a_v, |_| false, |_| vec![]).is_empty());
+        assert!(!c.diverged());
+        assert!(c.halts(a_v - 1) && !c.halts(a_v), "halted until A_v");
+        assert_eq!(c.product().1, b"", "the state without the command");
+        assert_eq!(c.last(), None);
+        let refused = c.take_outcomes().pop().unwrap().2;
+        let reason = stage.reason();
+        assert_eq!(refused, mfdk_replica::admission::Admitted::Refused(reason));
+    }
+}
+
+/// A fault one voter raises beside two that applied the command is its
+/// own: the command stands, that voter diverges to resync from a donor,
+/// and the others keep their state.
+async fn a_fault_on_one_voter_resyncs_it(stage: mfdk_replica::decide::Stage) {
+    let (voids, timelines) = fault_case(stage, &[3], false).await;
+    assert_eq!(voids, [None]);
+    for (id, t) in (1..).zip(timelines) {
+        let c = t.get();
+        assert_eq!(c.diverged(), id == 3, "voter {id}");
+        if id != 3 {
+            assert_eq!(c.product().1, b"after");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_reduce_on_every_voter_voids_the_command() {
+    a_fault_on_every_voter_voids_the_command(mfdk_replica::decide::Stage::Reduce).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_derive_on_every_voter_voids_the_command() {
+    a_fault_on_every_voter_voids_the_command(mfdk_replica::decide::Stage::Derive).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_process_on_every_voter_voids_the_command() {
+    a_fault_on_every_voter_voids_the_command(mfdk_replica::decide::Stage::Process).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_reduce_on_one_voter_resyncs_it() {
+    a_fault_on_one_voter_resyncs_it(mfdk_replica::decide::Stage::Reduce).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_derive_on_one_voter_resyncs_it() {
+    a_fault_on_one_voter_resyncs_it(mfdk_replica::decide::Stage::Derive).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_process_on_one_voter_resyncs_it() {
+    a_fault_on_one_voter_resyncs_it(mfdk_replica::decide::Stage::Process).await;
+}
+
+/// A process fault on every voter spans the duplicate and the refused
+/// command between commands 1 and 4, which no voter applied. The leader
+/// voids all four at one A_v; every voter resumes there on the state
+/// without 1 and 4, and none diverges, so the set keeps its donors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_on_every_voter_spanning_unapplied_commands_diverges_none() {
+    use mfdk_replica::admission::Admitted;
+    use mfdk_replica::decide::Stage;
+    let (voids, timelines) = fault_case(Stage::Process, &[1, 2, 3], true).await;
+    let a_v = voids[0].unwrap().1;
+    assert_eq!(voids, [Some((Stage::Process, a_v)); 4], "one A_v");
+    for t in timelines {
+        let mut c = t.get();
+        assert_eq!(c.fault(), None);
+        c.advance(a_v, |_| false, |_| vec![]);
+        assert!(!c.diverged());
+        assert!(c.halts(a_v - 1) && !c.halts(a_v), "halted until A_v");
+        assert_eq!(c.product().1, b"");
+        let refused: Vec<_> = c
+            .take_outcomes()
+            .into_iter()
+            .filter(|o| o.2 == Admitted::Refused("process_fault"))
+            .map(|o| o.1.0[0])
+            .collect();
+        assert_eq!(refused, [1, 4]);
+    }
+}
+
+/// The same fault on two voters of three: the one that applied 1 and 4
+/// diverges, the two that faulted resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_on_a_majority_spanning_unapplied_commands_diverges_the_rest() {
+    use mfdk_replica::decide::Stage;
+    let (voids, timelines) = fault_case(Stage::Process, &[2, 3], true).await;
+    let a_v = voids[0].unwrap().1;
+    assert_eq!(voids, [Some((Stage::Process, a_v)); 4]);
+    for (id, t) in (1..).zip(timelines) {
+        assert_eq!(t.get().diverged(), id == 1, "voter {id}");
+    }
+}
+
+/// The same fault on one voter: the commands stand, and only that voter
+/// diverges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_on_one_voter_spanning_unapplied_commands_resyncs_it() {
+    use mfdk_replica::decide::Stage;
+    let (voids, timelines) = fault_case(Stage::Process, &[3], true).await;
+    assert_eq!(voids, [None; 4]);
+    for (id, t) in (1..).zip(timelines) {
+        assert_eq!(t.get().diverged(), id == 3, "voter {id}");
+    }
+}
+
+/// Voters 1, 2 and 3 of five fault in process at A, on command 1, retry at
+/// U, where command 2 applies, and process on. With 4 and 5 down and 3
+/// taking no appends, the Void leader 1 stamps is stored on 1 and 2 only
+/// and cannot commit. 1 stops; 2 leads once 3 takes appends again and 4 is
+/// back, and commits the Void past its apply point A_v, after 2 and 3
+/// processed the tick there. Both hold it unresolved, and neither diverges:
+/// the new leader restamps it, and both resume at the restamped tick on the
+/// state without command 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
+    use mfdk_replica::decide::{Seen, Stage};
+    use mfdk_replica::entry::{Body, Entry, Envelope, Verdict};
+    use mfdk_replica::exchange::tai_now;
+    use mfdk_replica::leader::Leader;
+    use mfdk_replica::stamp::Lead;
+    use mfdk_replica::timeline::{Commands, Slot};
+    use mfdk_time::{Harness, Rate};
+
+    let ca = Ca::new();
+    let dirs = [(); 5].map(|_| TempDir::new().unwrap());
+    let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+    let commands = || Shared::new(Commands::new(known.clone(), [0; 32]));
+    let mut v = voters_with(&ca, &dirs, commands).await;
+    let addrs: Vec<_> = v.iter().map(|x| x.addr.clone()).collect();
+    let contacts = Contacts::start(&ca, &v[..3], false).await;
+    for x in &v[..3] {
+        contacts.of(x.id).follow(&x.store);
+    }
+    let enable = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::EnableCommands(vec![("cut".into(), [1; 32])]),
+    };
+    let all: Vec<_> = v.iter().collect();
+    write(&v[0].raft, &all, &enable.encode().unwrap()).await;
+    let tai = tai_now();
+    let (a, u) = (tai + AHEAD, tai + 2 * AHEAD);
+    let mut log = Vec::new();
+    for (id, ahead) in [(1, AHEAD), (2, 2 * AHEAD)] {
+        let body = command(id, None, 0, 1, tai, ahead);
+        let index = v[0]
+            .raft
+            .client_write(body.clone())
+            .await
+            .unwrap()
+            .log_id
+            .index;
+        log.push((index, Entry::decode(&body).unwrap()));
+    }
+    for x in &v {
+        let at = Some(log[1].0);
+        x.raft
+            .wait(WAIT)
+            .applied_index_at_least(at, "applied")
+            .await
+            .unwrap();
+    }
+    until("U passed", || tai_now() > u).await;
+
+    let holds = |id: NodeId, index: u64| {
+        contacts.of(id).with(|c, _| {
+            c.known()
+                .iter()
+                .any(|k| k.log_id.index == index && k.held == Held::Unresolved)
+        })
+    };
+    let reduce = |c: &mut Commands, t: u64, id: NodeId| {
+        let mut state = c.product().1.to_vec();
+        c.advance(
+            t,
+            |index| holds(id, index),
+            |due: &[(Slot, Envelope)]| {
+                state.extend(due.iter().map(|(_, e)| e.id.0[0]));
+                state
+            },
+        );
+    };
+    for x in &v[..3] {
+        let mut c = x.log.get();
+        reduce(&mut c, a, x.id);
+        c.halt(Stage::Process, a, None);
+        reduce(&mut c, u, x.id);
+        assert!(!c.halts(u), "retries at U");
+        c.processed(u);
+        let fault = c.fault();
+        contacts.of(x.id).with(|contact, now| {
+            contact.set_fault(fault);
+            contact.set_processed(Some(now), None);
+        });
+    }
+    let slot = (a, log[0].0, 0);
+    until("1 hears every voter's fault", || {
+        contacts.of(1).with(|c, now| {
+            let seen = c.seen(&slot, now);
+            seen.len() == 3 && seen.iter().all(|(_, s)| matches!(s, Seen::Faulted(_)))
+        })
+    })
+    .await;
+    let lead = || Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), AHEAD));
+    let (decided, _) = contacts
+        .of(1)
+        .with(|c, now| lead().faults(&Harness, c, &log, |_| false, now));
+    let [void] = &decided[..] else {
+        panic!("{decided:?}");
+    };
+    let Body::FaultVerdict {
+        void: Some((_, a_v)),
+        ..
+    } = void.body
+    else {
+        panic!("{void:?}");
+    };
+
+    for x in v.drain(3..) {
+        x.stop().await;
+    }
+    v[2].server.abort();
+    let index = v[0].raft.metrics().borrow().last_log_index.unwrap() + 1;
+    tokio::spawn({
+        let (leader, body) = (v[0].raft.clone(), void.encode().unwrap());
+        async move { leader.client_write(body).await }
+    });
+    v[1].raft
+        .wait(WAIT)
+        .log_index_at_least(Some(index), "2 stores the Void")
+        .await
+        .unwrap();
+    v.remove(0).stop().await;
+    until("A_v passed", || tai_now() > a_v).await;
+    for x in &v {
+        x.log.get().processed(a_v);
+    }
+    for id in [1, 2, 3] {
+        contacts
+            .of(id)
+            .with(|c, now| c.set_processed(Some(now), None));
+    }
+    let listener = TcpListener::bind(&addrs[2]).await.unwrap();
+    let (acceptor, _) = ca.tls();
+    let three = &mut v[1];
+    three.server = tokio::spawn(serve(
+        listener,
+        acceptor,
+        three.raft.clone(),
+        three.endpoint.clone(),
+    ));
+    let listener = TcpListener::bind(&addrs[3]).await.unwrap();
+    let four = Voter::start_with(
+        &ca,
+        4,
+        dirs[3].path(),
+        WIRE,
+        Start::Member,
+        listener,
+        commands(),
+    )
+    .await;
+    v[0].raft.trigger().elect().await.unwrap();
+    v[0].raft
+        .wait(WAIT)
+        .state(ServerState::Leader, "2 leads")
+        .await
+        .unwrap();
+    for x in &v {
+        let at = Some(index);
+        x.raft
+            .wait(WAIT)
+            .applied_index_at_least(at, "the Void")
+            .await
+            .unwrap();
+        assert!(holds(x.id, index), "{} learned it late", x.id);
+        let mut c = x.log.get();
+        reduce(&mut c, a_v, x.id);
+        assert!(c.halts(a_v) && !c.diverged(), "{} holds it", x.id);
+    }
+
+    let term = v[0].raft.metrics().borrow().current_term;
+    let log = [(index, void.clone())];
+    let mut new = lead();
+    let mut decided = Vec::new();
+    until("2 decides the Void", || {
+        for id in [1, 2, 3] {
+            contacts
+                .of(id)
+                .with(|c, now| c.set_processed(Some(now), None));
+        }
+        let state = v[0].log.get();
+        decided = contacts
+            .of(2)
+            .with(|c, now| new.decide(&Harness, c, &state, &log, |_| vec![], term, now));
+        !decided.is_empty()
+    })
+    .await;
+    let [decision] = &decided[..] else {
+        panic!("{decided:?}");
+    };
+    let Body::Decide {
+        index: of,
+        verdicts,
+    } = &decision.body
+    else {
+        panic!("{decision:?}");
+    };
+    let [Verdict::Restamp { apply_ns, count: 1 }] = verdicts[..] else {
+        panic!("{verdicts:?}");
+    };
+    assert_eq!((*of, apply_ns > a_v), (index, true));
+    let both: Vec<_> = v.iter().collect();
+    write(&v[0].raft, &both, &decision.encode().unwrap()).await;
+    let mut states = Vec::new();
+    for x in &v {
+        let mut c = x.log.get();
+        reduce(&mut c, apply_ns, x.id);
+        assert!(!c.diverged(), "{}", x.id);
+        assert!(c.halts(apply_ns - 1) && !c.halts(apply_ns), "{}", x.id);
+        states.push(c.product().1.to_vec());
+    }
+    assert_eq!(states, [[2], [2]], "the state without command 1");
+    drop(contacts);
+    for x in v.into_iter().chain([four]) {
+        x.stop().await;
     }
 }

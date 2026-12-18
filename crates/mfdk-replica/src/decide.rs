@@ -36,6 +36,8 @@
 //! engines a split of one and one resyncs the one that faulted, whichever
 //! of them is the baseline.
 
+use serde::{Deserialize, Serialize};
+
 use crate::NodeId;
 use crate::entry::{Late, Verdict, Void};
 
@@ -92,11 +94,23 @@ pub fn covers(later: &str, key: &str) -> bool {
 
 /// The function a fault was raised in, and the reason of the Void that
 /// drops the command for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     Reduce,
     Derive,
     Process,
+}
+
+impl Stage {
+    /// The reason of a Void for a fault in this stage, as a refused
+    /// command's answer and the voided-command count name it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Stage::Reduce => "reduce_fault",
+            Stage::Derive => "derive_fault",
+            Stage::Process => "process_fault",
+        }
+    }
 }
 
 /// What one live engine voter reports of a command some engine voter

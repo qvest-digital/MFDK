@@ -24,10 +24,10 @@ use mfdk_time::IndexMath;
 use crate::admission::{Admission, to_enable, too_old};
 use crate::baseline::{Current, Naming, Splice};
 use crate::contact::Contact;
-use crate::decide::{Unresolved, verdict};
+use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
 use crate::entry::{Batch, Body, CommandDigest, CommandId, Entry, Envelope, Verdict, When};
 use crate::stamp::Lead;
-use crate::timeline::Commands;
+use crate::timeline::{Commands, Slot};
 
 /// Why the leader refused a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +59,9 @@ pub struct Leader {
     /// Entries this leader decided that some voter still reports
     /// unresolved.
     decided: BTreeSet<u64>,
+    /// Commands this leader decided for a fault, by log index and
+    /// position, while a fault still falls on them.
+    faulted: BTreeSet<(u64, u32)>,
     /// Units judged, while the baseline still reports them.
     judged: BTreeSet<(u16, u64)>,
     naming: Naming,
@@ -75,6 +78,7 @@ impl Leader {
             term: 0,
             build: 0,
             decided: BTreeSet::new(),
+            faulted: BTreeSet::new(),
             judged: BTreeSet::new(),
             naming: Naming::default(),
             granted: Vec::new(),
@@ -198,7 +202,13 @@ impl Leader {
     /// restamp would give it. Any other is decided only once every engine
     /// voter in contact that processes has processed past its apply point,
     /// so none can still apply it there, and an entry only once each of its
-    /// commands can be. A command later in this log counts against a
+    /// commands can be. A fault Void still to take effect on this leader's
+    /// timeline is decided the same way, with an engine voter that holds it
+    /// unresolved counted as past it, since one its fault halted never
+    /// processes past it; it is restamped however often it was late, never
+    /// voided. An entry with a command a reported fault falls on
+    /// is left to [`Leader::faults`], whether this leader holds it pending
+    /// or took it out. A command later in this log counts against a
     /// restamp whether or not it committed, or admission took it: that
     /// voids more, never reverts a newer command. Nothing is decided before
     /// an entry of this term committed, so a decision an earlier term
@@ -232,8 +242,41 @@ impl Leader {
             .lead
             .stamp(math, floor, build, When::Immediate, true, term)
             .apply_at;
+        let faults = contact.faults(now);
+        let placed = placed(log);
         let mut entries = Vec::new();
         'entries: for &index in unresolved.difference(&self.decided) {
+            // A fault Void stands where some voter took it in time, or at or
+            // past the restamp point, and is restamped once none can take
+            // it in time. It has no envelope and nothing supersedes it, so
+            // it is never voided, however often it was late.
+            if let Some((a_v, count)) = commands.void_at(index) {
+                let verdict = if contact.applied_by_some(index, a_v, now) || a_v >= restamp_at {
+                    Verdict::Stands
+                } else if contact.processed_or_holding(index, a_v, now) {
+                    Verdict::Restamp {
+                        apply_ns: restamp_at,
+                        count: count.saturating_add(1),
+                    }
+                } else {
+                    continue;
+                };
+                entries.push(Entry {
+                    e_ns: e,
+                    floor_ns: floor,
+                    body: Body::Decide {
+                        index,
+                        verdicts: vec![verdict],
+                    },
+                });
+                continue;
+            }
+            // A fault's verdict decides the entry's commands first, whether
+            // this leader still holds them pending or took them out.
+            let mut commands_of = placed.keys().filter(|s| s.1 == index);
+            if commands_of.any(|s| faults.iter().any(|(_, f)| f.covers(s))) {
+                continue;
+            }
             let mut verdicts = Vec::new();
             for (slot, envelope) in commands.pending_of(index) {
                 let position = slot.2 as usize;
@@ -247,7 +290,7 @@ impl Leader {
                     continue 'entries;
                 }
                 let own = keys(envelope);
-                let later = reverted(log, index, slot.0, restamp_at, &keys);
+                let later = reverted(&placed, index, slot.0, restamp_at, &keys);
                 let c = Unresolved {
                     late: envelope.late,
                     restamps: commands.restamps(slot),
@@ -268,6 +311,85 @@ impl Leader {
             }
         }
         entries
+    }
+
+    /// Decides, at `now`, each command a fault falls on that an engine
+    /// voter counted at `now` reports ([`Contact::faults`]): one
+    /// [`Body::FaultVerdict`] each, for the caller to append, by
+    /// [`on_fault`] over what each engine voter reports of it
+    /// ([`Contact::seen`]). `log` holds this leader's log in order, at least
+    /// from the lowest index a fault falls on; a command it already holds a
+    /// verdict on is not decided again. `capped` says whether the hold cap
+    /// of the tick a command at an apply point applies in has passed.
+    ///
+    /// A Void applies at A_v, stamped as a restamp is, with the lead and the
+    /// extra lead of a decision: the replicas the fault halted restore and
+    /// resume at that one tick. Every Void of one call takes the same A_v.
+    /// Without an estimate E nothing is decided.
+    ///
+    /// The second element is the tick at which a majority of the engine
+    /// voters halted on a fault that falls on no command, if one did: the
+    /// alarm `process_fault_unattributed`, with nothing to void.
+    pub fn faults(
+        &mut self,
+        math: &impl IndexMath,
+        contact: &mut Contact,
+        log: &[(u64, Entry)],
+        capped: impl Fn(u64) -> bool,
+        now: u64,
+    ) -> (Vec<Entry>, Option<u64>) {
+        let faults = contact.faults(now);
+        let engines = contact.engines();
+        let halted: Vec<u64> = faults
+            .iter()
+            .filter(|(_, f)| f.commands.is_none())
+            .map(|(_, f)| f.at)
+            .collect();
+        let alarm = unattributed(engines, &halted);
+        let placed = placed(log);
+        let decided: BTreeSet<(u64, u32)> = log
+            .iter()
+            .filter_map(|(_, e)| match e.body {
+                Body::FaultVerdict { slot, .. } => Some((slot.1, slot.2)),
+                _ => None,
+            })
+            .collect();
+        let covered: BTreeSet<Slot> = faults
+            .iter()
+            .filter_map(|(_, f)| f.commands)
+            .flat_map(|(first, last)| placed.range(first..=last).map(|(s, _)| *s))
+            .collect();
+        self.faulted
+            .retain(|d| covered.iter().any(|s| (s.1, s.2) == *d));
+        let Some(e) = contact.estimate(now).filter(|_| !covered.is_empty()) else {
+            return (Vec::new(), alarm);
+        };
+        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        contact.raise_floor(floor);
+        let build = contact.build_lead(now);
+        let apply_ns = self
+            .lead
+            .stamp(math, floor, build, When::Immediate, true, self.term)
+            .apply_at;
+        let mut entries = Vec::new();
+        for slot in covered {
+            let id = (slot.1, slot.2);
+            if decided.contains(&id) || self.faulted.contains(&id) {
+                continue;
+            }
+            let void = match on_fault(engines, &contact.seen(&slot, now), capped(slot.0)) {
+                FaultVerdict::Wait => continue,
+                FaultVerdict::Void(stage) => Some((stage, apply_ns)),
+                FaultVerdict::Stands | FaultVerdict::Resync(_) => None,
+            };
+            self.faulted.insert(id);
+            entries.push(Entry {
+                e_ns: e,
+                floor_ns: floor,
+                body: Body::FaultVerdict { slot, void },
+            });
+        }
+        (entries, alarm)
     }
 
     /// Judges, at `now`, every unit the baseline `baseline` reports once
@@ -403,18 +525,27 @@ impl Leader {
     }
 }
 
-/// The keys of each command later in `log` than index `index` that applies
-/// after `a`, at or before `restamp_at`: a restamp of a command at `a` to
-/// `restamp_at` would revert it. A command a decision restamped counts at
-/// its new point and the decision's log position; one it voided does not.
+/// The keys of each command of `placed` later in the log than index `index`
+/// that applies after `a`, at or before `restamp_at`: a restamp of a command
+/// at `a` to `restamp_at` would revert it.
 fn reverted(
-    log: &[(u64, Entry)],
+    placed: &BTreeMap<Slot, &Envelope>,
     index: u64,
     a: u64,
     restamp_at: u64,
     keys: impl Fn(&Envelope) -> Vec<String>,
 ) -> Vec<Vec<String>> {
-    // Each command by its log position and position in entry.
+    placed
+        .iter()
+        .filter(|(slot, _)| slot.1 > index && a < slot.0 && slot.0 <= restamp_at)
+        .map(|(_, envelope)| keys(envelope))
+        .collect()
+}
+
+/// Each command of `log` at the slot it applies at: a command a decision
+/// restamped at its new point and the decision's log position; one a
+/// decision voided, or the leader voided for a fault, not at all.
+fn placed(log: &[(u64, Entry)]) -> BTreeMap<Slot, &Envelope> {
     let mut placed: BTreeMap<(u64, u32), (u64, &Envelope)> = BTreeMap::new();
     for (at, entry) in log {
         match &entry.body {
@@ -442,13 +573,18 @@ fn reverted(
                     }
                 }
             }
+            Body::FaultVerdict {
+                slot,
+                void: Some(_),
+            } => {
+                placed.remove(&(slot.1, slot.2));
+            }
             _ => {}
         }
     }
     placed
-        .range((index + 1, 0)..)
-        .filter(|(_, (point, _))| a < *point && *point <= restamp_at)
-        .map(|(_, (_, envelope))| keys(envelope))
+        .into_iter()
+        .map(|((index, position), (a, envelope))| ((a, index, position), envelope))
         .collect()
 }
 
@@ -746,11 +882,33 @@ mod tests {
         // Its commit is known only past its deadline.
         c.follow(Change::Committed(&raft(2, &command)), NOW + 20 * MS);
         let log = [(1, enable.clone()), (2, command.clone())];
-        let mut decide =
-            |c: &mut Contact| l.decide(&Harness, c, &commands, &log, |_| vec![], 1, NOW);
-        assert!(decide(&mut c).is_empty(), "nobody processed past it yet");
+        let mut decide = |c: &mut Contact, commands: &Commands| {
+            l.decide(&Harness, c, commands, &log, |_| vec![], 1, NOW)
+        };
+        assert!(
+            decide(&mut c, &commands).is_empty(),
+            "nobody processed past it yet"
+        );
         c.set_processed(Some(NOW + 20 * MS), None);
-        let decided = decide(&mut c);
+        // A fault that falls on it leaves it to the fault's verdict, also on
+        // a leader that took it out of its own timeline.
+        let slot = (NOW + 20 * MS, 2, 0);
+        c.set_fault(Some(crate::report::Fault {
+            stage: crate::decide::Stage::Process,
+            at: slot.0,
+            commands: Some((slot, slot)),
+        }));
+        assert!(decide(&mut c, &commands).is_empty(), "a fault falls on it");
+        let mut taken = Commands::new(cut().into_iter().collect(), [0; 32]);
+        for (index, entry) in [(1, &enable), (2, &command)] {
+            taken
+                .apply(id(index), Some(&entry.encode().unwrap()))
+                .unwrap();
+        }
+        assert_eq!(taken.advance(slot.0, |_| false, |_| vec![]).len(), 1);
+        assert!(decide(&mut c, &taken).is_empty(), "taken out here");
+        c.set_fault(None);
+        let decided = decide(&mut c, &commands);
         let [decision] = &decided[..] else {
             panic!("{decided:?}");
         };
@@ -761,7 +919,7 @@ mod tests {
             panic!("{verdicts:?}");
         };
         assert!(apply_ns >= decision.floor_ns + crate::stamp::EXTRA_LEAD);
-        assert!(decide(&mut c).is_empty(), "decided once");
+        assert!(decide(&mut c, &commands).is_empty(), "decided once");
 
         commands
             .apply(id(3), Some(&decision.encode().unwrap()))
@@ -772,6 +930,143 @@ mod tests {
         c.follow(Change::Committed(&raft(3, decision)), NOW + 20 * MS);
         assert!(!c.known().iter().any(|k| k.log_id.index == 2));
         assert!(c.unresolved_anywhere(NOW).is_empty());
+    }
+
+    // Every engine voter's fault on a tick the Void ends halts it short of
+    // A_v, and each learned the Void past its deadline and holds it
+    // unresolved: none can take it in time, so the leader restamps it,
+    // once. While a peer short of A_v does not hold it, that peer may
+    // still take it in time and the leader waits. Where a peer took it and
+    // processed past A_v, its state applied the Void, so it stands.
+    #[test]
+    fn a_void_every_halted_voter_holds_unresolved_is_restamped() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::report::{Config, Report};
+        use crate::state::State;
+        use crate::store::Change;
+
+        let id = LogId::new(CommittedLeaderId::new(1, 1), 3);
+        let a_v = NOW;
+        let void = Entry {
+            e_ns: NOW,
+            floor_ns: NOW,
+            body: Body::FaultVerdict {
+                slot: (NOW - 20 * MS, 2, 0),
+                void: Some((crate::decide::Stage::Process, a_v)),
+            },
+        };
+        let mut commands = Commands::new(cut().into_iter().collect(), [0; 32]);
+        commands.apply(id, Some(&void.encode().unwrap())).unwrap();
+        let raft = openraft::Entry::<crate::TypeConfig> {
+            log_id: id,
+            payload: EntryPayload::Normal(void.encode().unwrap()),
+        };
+        // This voter, short of A_v, holds the Void unresolved; voter 2 is
+        // its peer.
+        let holding = || {
+            let mut c = contact();
+            let mut config = Config::default();
+            config
+                .sets
+                .push(heapless::Vec::from_slice(&[1, 2]).unwrap())
+                .unwrap();
+            c.set_config(config, &[]);
+            c.set_processed(Some(NOW - 40 * MS), None);
+            c.follow(Change::Committed(&raft), a_v);
+            c
+        };
+        let peer = |seq, processed, unresolved: &[u64]| {
+            let mut r = Report {
+                from: 2,
+                seq,
+                committed: Some(id),
+                ..Report::default()
+            };
+            r.own.processed = Some(processed);
+            for &index in unresolved {
+                r.unresolved.push(index).unwrap();
+            }
+            r
+        };
+        let log = [(3, void)];
+        let verdicts = |decided: Vec<Entry>| match &decided[..] {
+            [
+                Entry {
+                    body: Body::Decide { index: 3, verdicts },
+                    ..
+                },
+            ] => verdicts.clone(),
+            _ => panic!("{decided:?}"),
+        };
+
+        let mut c = holding();
+        let mut l = leader();
+        let mut decide =
+            |c: &mut Contact| l.decide(&Harness, c, &commands, &log, |_| vec![], 1, NOW);
+        c.fold(&peer(1, NOW - 40 * MS, &[]), NOW, NOW);
+        assert!(decide(&mut c).is_empty(), "2 may still take it in time");
+        c.fold(&peer(2, NOW - 40 * MS, &[3]), NOW, NOW);
+        let restamped = verdicts(decide(&mut c));
+        assert!(
+            matches!(restamped[..], [Verdict::Restamp { apply_ns, count: 1 }] if apply_ns > a_v),
+            "{restamped:?}"
+        );
+        assert!(decide(&mut c).is_empty(), "decided once");
+
+        let mut c = holding();
+        c.fold(&peer(1, NOW, &[]), NOW, NOW);
+        let decided = leader().decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
+        assert_eq!(verdicts(decided), [Verdict::Stands], "2 applied it");
+    }
+
+    // Without an estimate E there is no apply point to stamp a Void with:
+    // a fault on a command waits for one.
+    #[test]
+    fn a_fault_waits_for_an_estimate() {
+        let mut c = contact();
+        c.set_processed(None, None);
+        let slot = (NOW, 2, 0);
+        c.set_fault(Some(crate::report::Fault {
+            stage: crate::decide::Stage::Process,
+            at: NOW,
+            commands: Some((slot, slot)),
+        }));
+        let mut batch = Batch::new(NOW, NOW);
+        let stamp = crate::entry::Stamp {
+            apply_at: NOW,
+            floor: NOW,
+            lead: 0,
+            late_by: 0,
+            term: 1,
+        };
+        batch.push(envelope(1, None, NOW, 0), stamp).unwrap();
+        let log = [(2, batch.finish())];
+        let mut l = leader();
+        let (entries, alarm) = l.faults(&Harness, &mut c, &log, |_| true, NOW);
+        assert!(entries.is_empty() && alarm.is_none());
+        c.set_processed(Some(NOW), None);
+        let (entries, _) = l.faults(&Harness, &mut c, &log, |_| true, NOW);
+        assert_eq!(entries.len(), 1, "decided once E is known");
+    }
+
+    // A majority of the engine voters halted at a tick that applied no
+    // command: nothing to void, and the alarm names the tick.
+    #[test]
+    fn a_majority_halted_on_no_command_is_unattributed() {
+        let mut c = contact();
+        let mut config = crate::report::Config::default();
+        let one = heapless::Vec::from_slice(&[1]).unwrap();
+        config.sets.push(one).unwrap();
+        c.set_config(config, &[]);
+        c.set_fault(Some(crate::report::Fault {
+            stage: crate::decide::Stage::Process,
+            at: NOW,
+            commands: None,
+        }));
+        let (entries, alarm) = leader().faults(&Harness, &mut c, &[], |_| false, NOW);
+        assert!(entries.is_empty());
+        assert_eq!(alarm, Some(NOW));
     }
 
     #[test]
@@ -846,7 +1141,7 @@ mod tests {
             ),
         ];
         let ids = |e: &Envelope| vec![format!("/{}", e.id.0[0])];
-        let reverted = reverted(&log, 2, a, r, ids);
+        let reverted = reverted(&placed(&log), 2, a, r, ids);
         assert_eq!(reverted, [vec!["/4".to_string()]]);
     }
 

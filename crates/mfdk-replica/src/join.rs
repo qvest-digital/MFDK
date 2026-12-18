@@ -497,7 +497,10 @@ impl Replay {
         {
             return None;
         }
-        Some(self.commands.advance(start, |_| false, reduce))
+        let due = self.commands.advance(start, |_| false, reduce);
+        // A fault ends the attempt, so no state from before a tick is kept.
+        self.commands.processed(start);
+        Some(due)
     }
 
     /// The tick boundary the copy's product state was last recorded at, and
