@@ -22,6 +22,7 @@
 //!          InCall drops
 //! a panic the caller caught while the InCall lives: in_call.write()
 //! a signal, on a thread holding a slot:
+//!          sent by another process -> nothing written
 //!          in a call      -> the call's fault
 //!          outside a call -> a fault of no call
 //!          a stack overflow also writes one line to stderr
@@ -799,7 +800,16 @@ const ABORT: usize = 4;
 /// The handler runs on the thread's alternate signal stack, which
 /// [`Record::arm`] sizes for it on a thread holding a slot. A thread
 /// without one keeps the stack it has: std's is the larger of `SIGSTKSZ`
-/// and `AT_MINSIGSTKSZ`.
+/// and `AT_MINSIGSTKSZ`. A handler from before install that raises
+/// another of [`SIGNALS`] there nests a second pass, with a second signal
+/// frame, on that stack. std's does not hold two frames with AVX-512
+/// state besides the handlers, and the kernel then kills the process with
+/// SIGSEGV. No record is lost: a thread holding a slot never passes a
+/// signal on.
+///
+/// A signal another process sent is no fault of the call it interrupts:
+/// on a thread holding a slot it is not written, and the process dies of
+/// its default action.
 pub fn install(record: &'static Record) -> io::Result<()> {
     INSTALLED.store(ptr::from_ref(record).cast_mut(), Ordering::Release);
     for (i, sig) in SIGNALS.into_iter().enumerate() {
@@ -1003,6 +1013,28 @@ fn record_fault(record: &Record, slot: &Slot, sig: libc::c_int, info: *mut libc:
     }
 }
 
+/// Whether another process sent the signal, with `kill`, `tgkill` or
+/// `sigqueue`: these codes carry the pid of the process that sent the
+/// signal, and a signal the process sends itself, by `raise` and `abort`
+/// as well, carries its own. Every other code reads as the process's
+/// own: a fault the kernel raised, a source the process armed, or a
+/// negative code other than `SI_TKILL`, such as `SI_TIMER`, that any
+/// process allowed to signal this one queued with a pid of its choosing.
+/// No pid is compared for these: `SI_ASYNCIO` holds the pid of the
+/// process that started the I/O, and `SI_MESGQ` that of the process that
+/// sent the message, often another one, so comparing it would drop a
+/// notification the process armed. Async-signal-safe.
+fn sent_from_outside(info: *mut libc::siginfo_t) -> bool {
+    // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t, which
+    // holds a pid for these three codes; getpid cannot fail.
+    unsafe {
+        matches!(
+            (*info).si_code,
+            libc::SI_USER | libc::SI_TKILL | libc::SI_QUEUE
+        ) && (*info).si_pid() != libc::getpid()
+    }
+}
+
 extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     let record = INSTALLED.load(Ordering::Acquire);
     // SAFETY: `install` stored a `&'static Record`.
@@ -1025,6 +1057,8 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
                 return;
             }
         }
+        // No fault of the call: a restart must not halt at its tick.
+        Some(_) if sent_from_outside(info) => {}
         Some((record, slot)) => record_fault(record, slot, sig, info),
     }
     // The default action, then the signal again: it stays blocked while
