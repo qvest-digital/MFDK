@@ -5,7 +5,9 @@
 //!
 //! ```text
 //! KUBERNETES_SERVICE_HOST, KUBERNETES_SERVICE_PORT  the API server
-//! MFDK_SERVICE_ACCOUNT  token and ca.crt, else the service account mount
+//! MFDK_SERVICE_ACCOUNT  token and ca.crt, else the service account mount;
+//!                       the token read for each request, as the kubelet
+//!                       rotates it
 //! MFDK_NAMESPACE, MFDK_STATEFULSET, MFDK_POD_NAME, MFDK_REVISION
 //!
 //! GET /apis/apps/v1/namespaces/<ns>/statefulsets/<set>
@@ -14,6 +16,7 @@
 //!
 //! the remedy, each StatefulSet with currentRevision == updateRevision:
 //! GET /api/v1/namespaces/<ns>/pods/<set>-<ordinal>
+//!   on the update revision, deleting or ready: kept
 //!   on another revision, not deleting, not ready for T_DEL:
 //!   read the set and the pod again, then
 //! DELETE /api/v1/namespaces/<ns>/pods/<set>-<ordinal>
@@ -22,6 +25,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -41,6 +45,10 @@ pub const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount
 /// The largest answer read, headers included.
 const MAX_ANSWER: u64 = 1 << 20;
 
+/// How long a request may take, from the connect to the end of its
+/// answer.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a pod a revert left behind stays not ready before the engine
 /// leader deletes it, in ns.
 pub const T_DEL: u64 = 30_000_000_000;
@@ -51,6 +59,7 @@ pub struct Kube {
     addr: String,
     host: ServerName<'static>,
     tls: TlsConnector,
+    /// The service account token's file.
     token: String,
     namespace: String,
     /// The pod's StatefulSet.
@@ -63,8 +72,7 @@ pub struct Kube {
 impl Kube {
     /// The API of the pod `var` describes, `None` outside a cluster, where
     /// `KUBERNETES_SERVICE_HOST` is unset. A pod name without an ordinal,
-    /// another variable unset, or a service account it cannot read is an
-    /// error.
+    /// another variable unset, or a CA it cannot read is an error.
     pub fn from_env(
         var: impl Fn(&str) -> Option<String>,
         provider: Arc<CryptoProvider>,
@@ -85,8 +93,6 @@ impl Kube {
             .ok_or_else(|| format!("MFDK_POD_NAME {pod}: no ordinal"))?;
         let account = var("MFDK_SERVICE_ACCOUNT").unwrap_or_else(|| SERVICE_ACCOUNT.into());
         let file = |n: &str| format!("{account}/{n}");
-        let token = std::fs::read_to_string(file("token"))
-            .map_err(|e| format!("{}: {e}", file("token")))?;
         let mut roots = RootCertStore::empty();
         let ca = CertificateDer::pem_file_iter(file("ca.crt"))
             .map_err(|e| format!("{}: {e}", file("ca.crt")))?;
@@ -112,7 +118,7 @@ impl Kube {
             addr,
             host: name,
             tls: TlsConnector::from(Arc::new(config)),
-            token: token.trim().into(),
+            token: file("token"),
             namespace,
             set,
             revision: need("MFDK_REVISION")?,
@@ -198,8 +204,18 @@ impl Kube {
     }
 
     /// The status and body of the answer to `method` on `path` with the
-    /// JSON `body`, none if empty.
+    /// JSON `body`, none if empty, within [`REQUEST_TIMEOUT`].
     async fn request(&self, method: &str, path: &str, body: &str) -> io::Result<(u16, Vec<u8>)> {
+        let answer = tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(method, path, body));
+        answer.await.unwrap_or_else(|_| {
+            let e = format!("{method} {path}: no answer within {REQUEST_TIMEOUT:?}");
+            Err(io::Error::new(io::ErrorKind::TimedOut, e))
+        })
+    }
+
+    async fn exchange(&self, method: &str, path: &str, body: &str) -> io::Result<(u16, Vec<u8>)> {
+        let token = std::fs::read_to_string(&self.token)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.token)))?;
         let tcp = TcpStream::connect(&self.addr).await?;
         let mut tls = self.tls.connect(self.host.clone(), tcp).await?;
         let content = match body.is_empty() {
@@ -212,7 +228,8 @@ impl Kube {
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
              Accept: application/json\r\n{content}Connection: close\r\n\r\n{body}",
-            self.addr, self.token
+            self.addr,
+            token.trim()
         );
         tls.write_all(request.as_bytes()).await?;
         tls.flush().await?;
@@ -248,21 +265,24 @@ fn left_behind(current: &str, update: &str, pod: &Pod) -> bool {
 
 /// The engine leader's remedy at 2 + W for a pod a revert left behind,
 /// which the StatefulSet controller does not replace: once one stayed
-/// not ready for [`T_DEL`], the leader reads its set and the pod again
-/// and deletes it, with the pod's own grace and `preconditions.uid` set
-/// to the pod it judged, so a stale judgement never deletes its
-/// successor. It covers the pods `<set>-<ordinal>` of each set, below
-/// the set's replicas.
+/// not ready for `t_del` ([`T_DEL`]), the leader reads its set and the
+/// pod again and deletes it, with the pod's own grace and
+/// `preconditions.uid` set to the pod it judged, so a stale judgement
+/// never deletes its successor. It covers the pods `<set>-<ordinal>` of
+/// each set, below the set's replicas.
 pub struct Remedy {
     sets: Vec<String>,
+    /// In ns.
+    t_del: u64,
     /// Each pod judged left behind, by uid, and since when.
     behind: Vec<(String, u64)>,
 }
 
 impl Remedy {
-    pub fn new(sets: Vec<String>) -> Remedy {
+    pub fn new(sets: Vec<String>, t_del: u64) -> Remedy {
         Remedy {
             sets,
+            t_del,
             behind: Vec::new(),
         }
     }
@@ -272,36 +292,57 @@ impl Remedy {
         self.behind.clear();
     }
 
-    /// One turn at `now`: returns the pods it deleted.
-    pub async fn turn(&mut self, kube: &Kube, now: u64) -> io::Result<Vec<String>> {
-        let (mut behind, mut deleted) = (Vec::new(), Vec::new());
+    /// One turn at `now`, a monotonic time in ns: returns the pods it
+    /// deleted and the API errors. Each set is judged on its own; one
+    /// whose reads failed keeps no judgement, so its pods' `t_del`
+    /// starts again.
+    pub async fn turn(&mut self, kube: &Kube, now: u64) -> (Vec<String>, Vec<io::Error>) {
+        let (mut behind, mut deleted, mut failed) = (Vec::new(), Vec::new(), Vec::new());
         for set in &self.sets {
-            let (current, update, replicas) = kube.revisions(set).await?;
-            for ordinal in 0..replicas {
-                let name = format!("{set}-{ordinal}");
-                let Some(pod) = kube.pod(&name).await? else {
-                    continue;
-                };
-                if !left_behind(&current, &update, &pod) {
-                    continue;
-                }
-                let since = self.behind.iter().find(|(u, _)| *u == pod.uid);
-                let since = since.map_or(now, |&(_, at)| at);
-                behind.push((pod.uid.clone(), since));
-                if now.saturating_sub(since) < T_DEL {
-                    continue;
-                }
-                let (current, update, _) = kube.revisions(set).await?;
-                let again = kube.pod(&name).await?;
-                if again.is_some_and(|p| p.uid == pod.uid && left_behind(&current, &update, &p))
-                    && kube.delete(&name, &pod.uid).await?
-                {
-                    deleted.push(name);
-                }
+            let mut judged = Vec::new();
+            match self.judge(kube, set, now, &mut judged, &mut deleted).await {
+                Ok(()) => behind.append(&mut judged),
+                Err(e) => failed.push(io::Error::new(e.kind(), format!("{set}: {e}"))),
             }
         }
         self.behind = behind;
-        Ok(deleted)
+        (deleted, failed)
+    }
+
+    /// Judges the pods of `set` at `now` into `behind`, and deletes each
+    /// left behind for `t_del` into `deleted`.
+    async fn judge(
+        &self,
+        kube: &Kube,
+        set: &str,
+        now: u64,
+        behind: &mut Vec<(String, u64)>,
+        deleted: &mut Vec<String>,
+    ) -> io::Result<()> {
+        let (current, update, replicas) = kube.revisions(set).await?;
+        for ordinal in 0..replicas {
+            let name = format!("{set}-{ordinal}");
+            let Some(pod) = kube.pod(&name).await? else {
+                continue;
+            };
+            if !left_behind(&current, &update, &pod) {
+                continue;
+            }
+            let since = self.behind.iter().find(|(u, _)| *u == pod.uid);
+            let since = since.map_or(now, |&(_, at)| at);
+            behind.push((pod.uid.clone(), since));
+            if now.saturating_sub(since) < self.t_del {
+                continue;
+            }
+            let (current, update, _) = kube.revisions(set).await?;
+            let again = kube.pod(&name).await?;
+            if again.is_some_and(|p| p.uid == pod.uid && left_behind(&current, &update, &p))
+                && kube.delete(&name, &pod.uid).await?
+            {
+                deleted.push(name);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -492,7 +533,8 @@ mod tests {
 
     // The read sends the service account's token to the API server the
     // CA vouches for, and takes the StatefulSet's replicas, its update
-    // revision against the pod's own and whether it is being deleted.
+    // revision against the pod's own and whether it is being deleted. The
+    // token is read for each request: the kubelet rotates it in place.
     #[tokio::test]
     async fn the_statefulset_is_read_over_the_service_account() {
         let dir = tempfile::tempdir().unwrap();
@@ -511,77 +553,258 @@ mod tests {
             deleting: false,
         };
         assert_eq!(kube.statefulset().await.unwrap(), roll);
+        std::fs::write(dir.path().join("token"), "rotated\n").unwrap();
         let deleting = Api {
             current: true,
             deleting: true,
             ..roll
         };
         assert_eq!(kube.statefulset().await.unwrap(), deleting);
-        for request in requests.lock().unwrap().iter() {
+        let requests = requests.lock().unwrap();
+        for (request, token) in requests.iter().zip(["secret", "rotated"]) {
             assert!(
                 request.starts_with("GET /apis/apps/v1/namespaces/ns/statefulsets/tc HTTP/1.1\r\n"),
                 "{request}"
             );
-            assert!(request.contains("\r\nAuthorization: Bearer secret\r\n"));
+            let bearer = format!("\r\nAuthorization: Bearer {token}\r\n");
+            assert!(request.contains(&bearer), "{request}");
         }
+        assert_eq!(requests.len(), 2);
+    }
+
+    // A request the API server takes and never answers ends at
+    // REQUEST_TIMEOUT with an error, so the remedy's next turn runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_an_answer_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (var, _) = api(dir.path(), |_| (200, String::new())).await;
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = mute.local_addr().unwrap().port().to_string();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = mute.accept().await {
+                held.push(tcp);
+            }
+        });
+        let var = move |n: &str| match n {
+            "KUBERNETES_SERVICE_PORT" => Some(port.clone()),
+            _ => var(n),
+        };
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let read = tokio::time::timeout(2 * REQUEST_TIMEOUT, kube.statefulset());
+        let e = read.await.expect("bounded").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+    }
+
+    const SETS: &str = "GET /apis/apps/v1/namespaces/ns/statefulsets/";
+    const PODS: &str = "GET /api/v1/namespaces/ns/pods/";
+
+    fn set(current: &str, update: &str, replicas: u32) -> (u16, String) {
+        let status = format!(r#""currentRevision":"{current}","updateRevision":"{update}""#);
+        let set = format!(r#"{{"spec":{{"replicas":{replicas}}},"status":{{{status}}}}}"#);
+        (200, set)
+    }
+
+    fn pod(uid: &str, revision: &str, ready: bool, deleting: bool) -> (u16, String) {
+        let deleting = match deleting {
+            true => r#","deletionTimestamp":"2026-01-01T00:00:00Z""#,
+            false => "",
+        };
+        let meta = format!(
+            r#""uid":"{uid}","labels":{{"controller-revision-hash":"{revision}"}}{deleting}"#
+        );
+        let ready = match ready {
+            true => "True",
+            false => "False",
+        };
+        let ready = format!(r#""conditions":[{{"type":"Ready","status":"{ready}"}}]"#);
+        (
+            200,
+            format!(r#"{{"metadata":{{{meta}}},"status":{{{ready}}}}}"#),
+        )
+    }
+
+    /// The DELETEs among `requests`.
+    fn deletes(requests: &Requests) -> Vec<String> {
+        let requests = requests.lock().unwrap();
+        let deletes = requests.iter().filter(|r| r.starts_with("DELETE "));
+        deletes.cloned().collect()
+    }
+
+    /// The remedy over the engines' set `tc` and the witness's `tc-w`, at
+    /// the API server `answer` gives.
+    async fn remedy(
+        dir: &std::path::Path,
+        answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (Remedy, Kube, Requests) {
+        let (var, requests) = api(dir, answer).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        let sets = ["tc", "tc-w"].map(str::to_owned).to_vec();
+        (Remedy::new(sets, T_DEL), kube, requests)
     }
 
     // A revert made the witness set's revisions equal again, and its pod
     // stayed on the reverted revision, not ready: the remedy deletes it
     // once T_DEL passed since it first judged so, and only the pod with
-    // the uid it judged. An engine pod that is ready, or one of a set in
-    // a forward roll, stays.
+    // the uid it judged. An engine pod that is ready, one still starting
+    // on the update revision, one already deleting, or one of a set in a
+    // forward roll, stays.
     #[tokio::test]
     async fn the_remedy_deletes_a_pod_a_revert_left_behind() {
         let dir = tempfile::tempdir().unwrap();
-        let answer = |line: &str| {
-            let set = |current: &str, update: &str, replicas: u32| {
-                let status =
-                    format!(r#""currentRevision":"{current}","updateRevision":"{update}""#);
-                format!(r#"{{"spec":{{"replicas":{replicas}}},"status":{{{status}}}}}"#)
-            };
-            let pod = |uid: &str, revision: &str, ready: &str| {
-                let meta = format!(
-                    r#""uid":"{uid}","labels":{{"controller-revision-hash":"{revision}"}}"#
-                );
-                let ready = format!(r#""conditions":[{{"type":"Ready","status":"{ready}"}}]"#);
-                format!(r#"{{"metadata":{{{meta}}},"status":{{{ready}}}}}"#)
-            };
-            let sets = "GET /apis/apps/v1/namespaces/ns/statefulsets/";
-            let pods = "GET /api/v1/namespaces/ns/pods/";
-            match line {
-                l if l == format!("{sets}tc") => (200, set("tc-1", "tc-1", 2)),
-                l if l == format!("{sets}roll") => (200, set("roll-1", "roll-2", 1)),
-                l if l == format!("{sets}tc-w") => (200, set("w-1", "w-1", 1)),
-                l if l == format!("{pods}tc-0") => (200, pod("e0", "tc-1", "True")),
-                l if l == format!("{pods}tc-1") => (200, pod("e1", "tc-0", "True")),
-                l if l == format!("{pods}roll-0") => (200, pod("r0", "roll-1", "False")),
-                l if l == format!("{pods}tc-w-0") => (200, pod("w0", "w-2", "False")),
-                "DELETE /api/v1/namespaces/ns/pods/tc-w-0" => (200, "{}".into()),
-                _ => (404, String::new()),
-            }
+        let answer = |line: &str| match line {
+            l if l == format!("{SETS}tc") => set("tc-1", "tc-1", 3),
+            l if l == format!("{SETS}roll") => set("roll-1", "roll-2", 1),
+            l if l == format!("{SETS}gone") => set("g-1", "g-1", 1),
+            l if l == format!("{SETS}tc-w") => set("w-1", "w-1", 1),
+            l if l == format!("{PODS}tc-0") => pod("e0", "tc-1", true, false),
+            l if l == format!("{PODS}tc-1") => pod("e1", "tc-0", true, false),
+            l if l == format!("{PODS}tc-2") => pod("e2", "tc-1", false, false),
+            l if l == format!("{PODS}roll-0") => pod("r0", "roll-1", false, false),
+            l if l == format!("{PODS}gone-0") => pod("g0", "g-2", false, true),
+            l if l == format!("{PODS}tc-w-0") => pod("w0", "w-2", false, false),
+            "DELETE /api/v1/namespaces/ns/pods/tc-w-0" => (200, "{}".into()),
+            _ => (404, String::new()),
         };
         let (var, requests) = api(dir.path(), answer).await;
         let kube = Kube::from_env(var, provider()).unwrap().unwrap();
-        let sets = ["tc", "roll", "tc-w"].map(str::to_owned).to_vec();
-        let mut remedy = Remedy::new(sets);
+        let sets = ["tc", "roll", "gone", "tc-w"].map(str::to_owned).to_vec();
+        let mut remedy = Remedy::new(sets, T_DEL);
         let t0 = 7;
-        assert!(remedy.turn(&kube, t0).await.unwrap().is_empty());
-        let deletes = || {
-            let requests = requests.lock().unwrap();
-            let deletes = requests.iter().filter(|r| r.starts_with("DELETE "));
-            deletes.cloned().collect::<Vec<_>>()
-        };
-        assert!(deletes().is_empty());
-        assert!(remedy.turn(&kube, t0 + T_DEL - 1).await.unwrap().is_empty());
-        assert_eq!(remedy.turn(&kube, t0 + T_DEL).await.unwrap(), ["tc-w-0"]);
-        let deleted = deletes();
-        assert_eq!(deleted.len(), 1);
+        let nothing = (Vec::new(), Vec::new());
+        let turn = |r: (Vec<String>, Vec<io::Error>)| (r.0, r.1.len());
+        assert_eq!(turn(remedy.turn(&kube, t0).await), (Vec::new(), 0));
+        assert!(deletes(&requests).is_empty());
+        let before = remedy.turn(&kube, t0 + T_DEL - 1).await;
+        assert_eq!(turn(before), turn(nothing));
+        let at = remedy.turn(&kube, t0 + T_DEL).await;
+        assert_eq!(turn(at), (vec!["tc-w-0".to_owned()], 0));
+        let deleted = deletes(&requests);
+        assert_eq!(deleted.len(), 1, "{deleted:#?}");
         assert!(deleted[0].starts_with("DELETE /api/v1/namespaces/ns/pods/tc-w-0 HTTP/1.1\r\n"));
         assert!(deleted[0].ends_with("\r\n\r\n{\"preconditions\":{\"uid\":\"w0\"}}"));
         // A voter that stops leading forgets, and judges anew.
         remedy.forget();
-        assert!(remedy.turn(&kube, t0 + 2 * T_DEL).await.unwrap().is_empty());
+        let (deleted, _) = remedy.turn(&kube, t0 + 2 * T_DEL).await;
+        assert!(deleted.is_empty());
+    }
+
+    // The judgement belongs to the pod's uid: a pod replaced under the
+    // same name before T_DEL is judged from its own first sight.
+    #[tokio::test]
+    async fn a_replaced_pod_is_judged_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = Arc::new(Mutex::new("w0"));
+        let now = uid.clone();
+        let answer = move |line: &str| match line {
+            l if l == format!("{SETS}tc") => set("tc-1", "tc-1", 0),
+            l if l == format!("{SETS}tc-w") => set("w-1", "w-1", 1),
+            l if l == format!("{PODS}tc-w-0") => pod(&now.lock().unwrap(), "w-2", false, false),
+            l if l.starts_with("DELETE ") => (200, "{}".into()),
+            _ => (404, String::new()),
+        };
+        let (mut remedy, kube, requests) = remedy(dir.path(), answer).await;
+        remedy.turn(&kube, 0).await;
+        *uid.lock().unwrap() = "w1";
+        remedy.turn(&kube, T_DEL / 2).await;
+        let (deleted, _) = remedy.turn(&kube, T_DEL).await;
+        assert!(deleted.is_empty(), "{deleted:?}");
+        let (deleted, _) = remedy.turn(&kube, T_DEL / 2 + T_DEL).await;
+        assert_eq!(deleted, ["tc-w-0"]);
+        let deleted = deletes(&requests);
+        assert!(deleted[0].ends_with("{\"preconditions\":{\"uid\":\"w1\"}}"));
+    }
+
+    // Before it deletes, the remedy reads the pod again: one that turned
+    // ready since its first read this turn stays.
+    #[tokio::test]
+    async fn a_pod_ready_again_at_the_second_read_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let answer = move |line: &str| match line {
+            l if l == format!("{SETS}tc") => set("tc-1", "tc-1", 0),
+            l if l == format!("{SETS}tc-w") => set("w-1", "w-1", 1),
+            l if l == format!("{PODS}tc-w-0") => {
+                // Ready from the third read on: the one before the delete.
+                let n = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pod("w0", "w-2", n >= 2, false)
+            }
+            l if l.starts_with("DELETE ") => (200, "{}".into()),
+            _ => (404, String::new()),
+        };
+        let (mut remedy, kube, requests) = remedy(dir.path(), answer).await;
+        remedy.turn(&kube, 0).await;
+        let (deleted, failed) = remedy.turn(&kube, T_DEL).await;
+        assert!(deleted.is_empty() && failed.is_empty(), "{failed:?}");
+        assert!(deletes(&requests).is_empty());
+    }
+
+    // A DELETE answered 409, the pod replaced since, or 404, the pod gone,
+    // deletes nothing and is no error.
+    #[tokio::test]
+    async fn a_delete_of_a_pod_replaced_or_gone_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(409));
+        let answered = status.clone();
+        let answer = move |line: &str| match line {
+            l if l == format!("{SETS}tc") => set("tc-1", "tc-1", 0),
+            l if l == format!("{SETS}tc-w") => set("w-1", "w-1", 1),
+            l if l == format!("{PODS}tc-w-0") => pod("w0", "w-2", false, false),
+            l if l.starts_with("DELETE ") => (
+                answered.load(std::sync::atomic::Ordering::Relaxed),
+                String::new(),
+            ),
+            _ => (404, String::new()),
+        };
+        let (mut remedy, kube, requests) = remedy(dir.path(), answer).await;
+        remedy.turn(&kube, 0).await;
+        for answer in [409, 404] {
+            status.store(answer, std::sync::atomic::Ordering::Relaxed);
+            let (deleted, failed) = remedy.turn(&kube, T_DEL).await;
+            assert!(
+                deleted.is_empty() && failed.is_empty(),
+                "{answer}: {failed:?}"
+            );
+        }
+        assert_eq!(deletes(&requests).len(), 2);
+    }
+
+    // A set whose read fails is reported and keeps no judgement, so its
+    // pod's T_DEL starts again at the next turn that reads it; the other
+    // set is judged meanwhile.
+    #[tokio::test]
+    async fn a_failed_read_drops_its_sets_judgements_and_spares_the_other_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let failing = Arc::new(Mutex::new(""));
+        let fails = failing.clone();
+        let answer = move |line: &str| match line {
+            l if l == format!("{SETS}{}", fails.lock().unwrap()) => (500, String::new()),
+            l if l == format!("{SETS}tc") => set("tc-1", "tc-1", 0),
+            l if l == format!("{SETS}tc-w") => set("w-1", "w-1", 1),
+            l if l == format!("{PODS}tc-w-0") => pod("w0", "w-2", false, false),
+            l if l.starts_with("DELETE ") => (200, "{}".into()),
+            _ => (404, String::new()),
+        };
+        let (mut remedy, kube, requests) = remedy(dir.path(), answer).await;
+        let reads = || {
+            let requests = requests.lock().unwrap();
+            let pod = format!("{PODS}tc-w-0 ");
+            requests.iter().filter(|r| r.starts_with(&pod)).count()
+        };
+        remedy.turn(&kube, 0).await;
+        *failing.lock().unwrap() = "tc";
+        let (_, failed) = remedy.turn(&kube, 1).await;
+        let failed: Vec<String> = failed.iter().map(|e| e.to_string()).collect();
+        assert_eq!(failed, ["tc: the API answered 500"]);
+        assert_eq!(reads(), 2, "the witness's set was not judged");
+        *failing.lock().unwrap() = "tc-w";
+        let (_, failed) = remedy.turn(&kube, 2).await;
+        assert_eq!(failed.len(), 1);
+        *failing.lock().unwrap() = "";
+        let (deleted, _) = remedy.turn(&kube, T_DEL).await;
+        assert!(deleted.is_empty(), "{deleted:?}");
+        let (deleted, _) = remedy.turn(&kube, 2 * T_DEL).await;
+        assert_eq!(deleted, ["tc-w-0"]);
     }
 
     // Outside a cluster there is no API to read; inside one, every
