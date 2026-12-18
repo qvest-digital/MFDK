@@ -266,8 +266,9 @@ pub struct Contact {
     /// shadow, or else the start of the first tick of that output it
     /// reported in shadow: a unit of the output that started before it is
     /// not wholly this voter's. Each output keeps its own, since the first
-    /// ticks of outputs of different tick lengths start apart.
-    withheld_end: Fixed<(u16, u64), UNITS>,
+    /// ticks of outputs of different tick lengths start apart; past
+    /// [`UNITS`] outputs, one allocates.
+    withheld_end: Vec<(u16, u64)>,
     /// The units this voter, withdrawn or in shadow, decided before any
     /// peer that committed them had reported them, as (output, unit, unit
     /// start), oldest first: each report that arrives compares them again.
@@ -339,7 +340,7 @@ impl Contact {
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
             units: Fixed::new(),
-            withheld_end: Fixed::new(),
+            withheld_end: Vec::with_capacity(UNITS),
             awaited: Fixed::new(),
             shadow: false,
             inputs: Fixed::new(),
@@ -1718,8 +1719,8 @@ impl Contact {
         match bound {
             Some((_, e)) if !self.shadow && kind == Kind::Withheld => *e = (*e).max(tick.end),
             Some(_) => {}
-            None if self.shadow => drop(self.withheld_end.push((tick.output, tick.start))),
-            None if kind == Kind::Withheld => drop(self.withheld_end.push((tick.output, tick.end))),
+            None if self.shadow => self.withheld_end.push((tick.output, tick.start)),
+            None if kind == Kind::Withheld => self.withheld_end.push((tick.output, tick.end)),
             None => {}
         }
         let same = |s: &&mut Status| s.output == tick.output && s.index == tick.index;
@@ -3672,6 +3673,32 @@ mod tests {
         cs[1].record_unit(unit(6, 6));
         round(&mut cs, 0, &[]);
         assert_eq!(cs[0].unit_resume(&tick, page), Resume::Diverged);
+    }
+
+    // Every output keeps its withheld bound, the seventeenth too: a unit
+    // of it that began before its last withheld tick ended waits, and one
+    // that began after resumes.
+    #[test]
+    fn a_withheld_bound_holds_past_sixteen_outputs() {
+        use crate::verify::Resume;
+        let mut cs = mesh(2);
+        let last = Tick { output: 16, ..TICK };
+        cs[0].withdraw(0);
+        for output in 0..=16 {
+            let tick = Tick { output, ..TICK };
+            cs[0].set_status(&tick, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        }
+        cs[1].set_status(&last, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        let record = UnitRecord {
+            output: 16,
+            ..unit(TICK.index, 5)
+        };
+        cs[1].record_unit(record);
+        cs[0].record_unit(record);
+        round(&mut cs, 0, &[]);
+        let begun = |start| cs[0].unit_resume(&last, Unit::at(TICK.index, start));
+        assert_eq!(begun(TICK.start), Resume::Wait);
+        assert_eq!(begun(TICK.end), Resume::Resume);
     }
 
     // The shadow bound is each output's own. A joiner's first tick of a
