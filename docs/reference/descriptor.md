@@ -246,6 +246,10 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 - an `unbounded` component whose type does not derive
   `mfdk::Snapshot`, by which a donor copies its signal state, refused at
   start with exit 78 as well;
+- an `unbounded` component offering lockstep or 2 + W on a domain above
+  depth 1 (`depth`), refused at start with exit 78 as well: its donor
+  copies once a tick has settled and before the next one computes, and
+  above depth 1 a tick settles at the earliest at the next one's due;
 - an `unbounded` component without `signal_state_max_bytes`, a
   `stateless` one with it, or a value of zero; on a profile offering
   lockstep or 2 + W, a value above 256 MiB, the largest core a donor
@@ -284,6 +288,7 @@ accepted block; a smaller block takes it scaled linearly.
 | latency | C + J <= the latency bound below, J taken as 0 | `computeUs` |
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
+| donor at depth 1 | an `unbounded` component offering lockstep or 2 + W is at depth 1 | `depth` |
 | donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack `min(tau - C, tau + b - 2C)` | `state/signalMaxBytes` |
 
 The copy check is `Admission::check_copy`. A donor's tick thread copies

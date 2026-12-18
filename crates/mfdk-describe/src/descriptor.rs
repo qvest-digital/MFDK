@@ -315,7 +315,7 @@ pub struct Admission {
     /// depth above 1.
     pub discrete: bool,
     /// The component is `unbounded` and offers lockstep or 2 + W, so a
-    /// joiner replays at twice real time.
+    /// joiner replays at twice real time and a donor copies at depth 1.
     pub half_tick: bool,
 }
 
@@ -331,7 +331,11 @@ impl Admission {
     /// every depth above 1, and the time f from the end of the compute to
     /// the fence is taken at its bound w. An audio commit returns once the
     /// block is in the ring, so audio keeps K + D and C <= tau at every
-    /// depth. A product too large for 128 bits is refused at `rate`.
+    /// depth. An `unbounded` component offering lockstep or 2 + W is
+    /// refused above depth 1: its donor copies once a tick has settled and
+    /// before the next one computes, and above depth 1 a tick settles at
+    /// the earliest at the next one's due. A product too large for 128 bits
+    /// is refused at `rate`.
     pub fn check(&self, rate: Rational, block: u64) -> Result<(), (&'static str, String)> {
         self.check_jitter(rate, block, 0)
     }
@@ -368,6 +372,15 @@ impl Admission {
         };
         if num <= 0 || den <= 0 {
             return Err(("rate", format!("a rate above zero, at {at}")));
+        }
+        if self.half_tick && self.depth > 1 {
+            return Err((
+                "depth",
+                "an unbounded component offering lockstep or 2 + W runs at depth 1: its \
+                 donor copies once a tick settled and before the next one computes, and \
+                 above depth 1 a tick settles at the earliest at the next one's due"
+                    .to_owned(),
+            ));
         }
         let tau_ns = product(&[b, 1_000_000_000, den])? / num;
         let w = CONTACT_WINDOW_NS;
@@ -767,15 +780,17 @@ mod tests {
         // 40 ms - 8 ms at 25/1 and 20 ms - 8 ms at 50/1, at depth 2 and 3
         // alike. A discrete hold at 60000/1001: 16.683 ms - 8 ms =
         // 8.683 ms. Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick
-        // at 50/1 is 10 ms, below the 30 ms audio at depth 2 allows there.
+        // at 100/1 is 5 ms, below the 10 ms audio holds. An unbounded
+        // component offering lockstep or 2 + W runs at depth 1 only.
         // Audio at depth 2 and block 256 allows 5.33 ms + 10 ms of
         // latency, but its tick bounds the compute at 5.33 ms.
-        let (latency, blocked, throughput, half, held) = (
+        let (latency, blocked, throughput, half, held, deep) = (
             Err(("computeUs", "latency bound C + J <= K + D")),
             Err(("computeUs", "latency bound C + J <= tau - w")),
             Err(("computeUs", "throughput")),
             Err(("computeUs", "half a tick")),
             Err(("depth", "holds a grain")),
+            Err(("depth", "runs at depth 1")),
         );
         for (admission, rate, expected) in [
             (a(32_000, 2, true, false), r(25, 1), Ok(())),
@@ -788,8 +803,10 @@ mod tests {
             (a(1, 1, true, false), r(63, 1), held),
             (a(1, 1, false, false), r(63, 1), Ok(())),
             (a(1, 2, true, false), r(63, 1), Ok(())),
-            (a(10_000, 2, false, true), r(50, 1), Ok(())),
-            (a(10_001, 2, false, true), r(50, 1), half),
+            (a(5_000, 1, false, true), r(100, 1), Ok(())),
+            (a(5_001, 1, false, true), r(100, 1), half),
+            (a(1, 2, false, true), r(50, 1), deep),
+            (a(1, 3, true, true), r(25, 1), deep),
             (a(20_000, 2, false, false), r(50, 1), Ok(())),
             (a(20_001, 2, false, false), r(50, 1), throughput),
             (block_48(1_000), r(48_000, 1), Ok(())),

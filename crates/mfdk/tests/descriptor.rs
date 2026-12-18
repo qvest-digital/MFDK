@@ -209,43 +209,33 @@ fn a_state_whose_default_is_not_its_declared_default_is_refused() {
 const SIGNAL: u64 = 64 << 10;
 
 /// An `unbounded` component of `profile` on a hard-rt domain at `rate`,
-/// one grain per tick, computing `compute_us` per tick, two ticks in
-/// flight at 25/1 so the latency bound lies above half a tick.
+/// one grain per tick, computing `compute_us` per tick.
 fn replay(d: &mut Describe, profile: Profile, rate: Rate, compute_us: u32) {
     base(d);
     d.state_class(StateClass::Unbounded)
         .signal_state_max_bytes(SIGNAL)
         .profile(profile);
-    let depth = if rate == Rate::lit(25, 1) { 2 } else { 1 };
     d.domain(TICK)
         .rate(rate)
         .execution(Exec::HardRt)
-        .depth(depth)
         .compute_us(compute_us);
 }
 
 const LOCKSTEP: Profile = Profile::per_booking(Mode::Lockstep);
 
-// At 25/1 half a tick is 20000 us; the latency bound at depth 2 is 32 ms.
-component!(Replay, St, |d: &mut Describe| replay(
-    d,
-    LOCKSTEP,
-    Rate::lit(25, 1),
-    20_001
-));
+// At 60000/1001 half a tick is 8341.7 us, below the 8.68 ms hold there.
 component!(ReplayWithin, St, |d: &mut Describe| replay(
     d,
     Profile::lockstep().witness(),
-    Rate::lit(25, 1),
-    20_000
+    Rate::lit(60_000, 1001),
+    8_341
 ));
 component!(ReplayWitness, St, |d: &mut Describe| replay(
     d,
     Profile::per_booking(Mode::TwoPlusWitness),
-    Rate::lit(25, 1),
-    20_001
+    Rate::lit(60_000, 1001),
+    8_342
 ));
-// At 60000/1001 half a tick is 8341.7 us.
 component!(Replay5994Within, St, |d: &mut Describe| replay(
     d,
     LOCKSTEP,
@@ -291,7 +281,6 @@ component!(StatelessReplicated, St, |d: &mut Describe| {
 fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
     let at = "/components/0/domains/tick/computeUs";
     for e in [
-        descriptor::descriptor::<Replay>(),
         descriptor::descriptor::<ReplayWitness>(),
         descriptor::descriptor::<Replay5994Over>(),
         descriptor::descriptor::<ReplayAtRates>(),
@@ -303,6 +292,39 @@ fn an_unbounded_component_offering_redundancy_computes_within_half_a_tick() {
     descriptor::descriptor::<ReplayWithin>().unwrap();
     descriptor::descriptor::<Replay5994Within>().unwrap();
     descriptor::descriptor::<ReplaySingleton>().unwrap();
+    descriptor::descriptor::<StatelessReplicated>().unwrap();
+}
+
+/// An `unbounded` component of `profile` at 25/1 with two ticks in flight.
+fn deep(d: &mut Describe, profile: Profile) {
+    replay(d, profile, Rate::lit(25, 1), 1_000);
+    d.domain(TICK).depth(2);
+}
+component!(DeepLockstep, St, |d: &mut Describe| deep(d, LOCKSTEP));
+component!(DeepWitness, St, |d: &mut Describe| deep(
+    d,
+    Profile::per_booking(Mode::TwoPlusWitness)
+));
+component!(DeepSingleton, St, |d: &mut Describe| deep(
+    d,
+    Profile::singleton()
+));
+
+// A donor copies once a tick settled and before the next one computes,
+// and above depth 1 a tick settles at the earliest at the next one's due,
+// so an unbounded component offering lockstep or 2 + W runs at depth 1. A
+// singleton has no donor, and a stateless component copies nothing.
+#[test]
+fn an_unbounded_component_offering_redundancy_runs_at_depth_1() {
+    for e in [
+        descriptor::descriptor::<DeepLockstep>(),
+        descriptor::descriptor::<DeepWitness>(),
+    ] {
+        let e = e.unwrap_err();
+        assert_eq!(e.at, "/components/0/domains/tick/depth");
+        assert!(e.reason.contains("runs at depth 1"), "{e}");
+    }
+    descriptor::descriptor::<DeepSingleton>().unwrap();
     descriptor::descriptor::<StatelessReplicated>().unwrap();
 }
 
