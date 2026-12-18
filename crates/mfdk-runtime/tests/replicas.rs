@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Set, TIMING, decide, fences, formed};
+use common::{KEY, Set, TIMING, decide, fences, formed};
 use mfdk_replica::NodeId;
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::observe::COMMIT_NS;
@@ -68,6 +68,16 @@ fn three_lockstep_engines_form_a_set() {
         tick += 1;
     }
     assert_eq!(decide(&mut fences, tick + 1, [5, 5, 6]).0, [false; 3]);
+    // Each engine reports the key it computes under, which the leader
+    // names a baseline by.
+    for r in &replicas {
+        let candidates = r.exchange.with(|c, now| c.candidates(now));
+        assert!(!candidates.is_empty());
+        assert!(
+            candidates.iter().all(|c| c.key == Some(KEY)),
+            "{candidates:?}"
+        );
+    }
     drop(fences);
     let mut replicas = replicas;
     replicas.pop().unwrap().stop();

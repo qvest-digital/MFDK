@@ -291,7 +291,7 @@ impl Replica {
         let unbounded = component["state"]["class"] == "unbounded";
         let state_missing = unbounded && !starts;
         let mut contact = Contact::new(id, Role::Engine, s.timing);
-        contact.set_config_hash(s.replica.config_hash);
+        contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
         // Default and every engine reports itself built from its start,
