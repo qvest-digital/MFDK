@@ -102,7 +102,8 @@ impl Candidate {
 
     /// Whether it computes under `key` and `versions`. One that reports
     /// none, an engine that sets only its config hash, differs from no
-    /// key, as in the contact core.
+    /// key, as in the contact core; it is named only in a set where no
+    /// candidate reports a key.
     fn of(&self, (key, versions): ([u8; 32], Versions)) -> bool {
         self.key.is_none_or(|k| k == key) && self.versions.is_none_or(|v| v == versions)
     }
@@ -217,10 +218,14 @@ impl Naming {
             return None;
         }
         let target = self.target(candidates, current, target, now);
+        // A keyless one is named only in a set where none reports a key,
+        // so no naming carries a key nobody computes under.
+        let keyed = candidates.iter().any(|c| c.key.is_some());
         let pool = {
             let mut pool: Vec<&Candidate> = candidates
                 .iter()
                 .filter(|c| c.eligible())
+                .filter(|c| !keyed || c.key.is_some())
                 .filter(|c| target.is_none_or(|t| c.of(t)))
                 .collect();
             pool.sort_by_key(|c| c.rank());
@@ -515,13 +520,31 @@ mod tests {
             ..committing(1)
         };
         let n = Naming::default().name(&[keyless, ready(2), committing(3)], None, None, 0, 0);
-        assert_eq!(n.map(|n| n.order), Some(vec![3, 1, 2]));
+        assert_eq!(n.map(|n| n.order), Some(vec![3, 2]));
         let none = Candidate {
             key: None,
             ..ready(1)
         };
         let n = Naming::default().name(&[none, keyless_of(2)], None, None, 0, 0);
         assert_eq!(n.map(|n| n.order), Some(vec![2, 1]), "any when none does");
+    }
+
+    // A naming carries its first's key. A keyless replica in a set where
+    // another reports a key is not named, first or later, with or without
+    // a naming in force, so no naming carries the key [0; 32] that every
+    // keyed replica would then mismatch.
+    #[test]
+    fn a_keyless_replica_beside_a_keyed_one_is_not_named() {
+        let mixed = [keyless_of(1), ready(2), keyless_of(3)];
+        let first = Naming::default().name(&mixed, None, None, 0, 0).unwrap();
+        assert_eq!(first, named(&[2], K1, V1));
+        let base = named(&[1, 2], K1, V1);
+        let stalled = Current {
+            stalled: true,
+            ..current(&base)
+        };
+        let to = Naming::default().name(&mixed, Some(stalled), None, 0, 0);
+        assert_eq!(to, Some(named(&[2], K1, V1)));
     }
 
     fn keyless_of(id: NodeId) -> Candidate {
