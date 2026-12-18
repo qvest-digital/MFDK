@@ -24,7 +24,7 @@ use mfdk_rt::donor::{Copier, donor};
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
-use mfdk_rt::params::{Change, Flow, Slot, feed};
+use mfdk_rt::params::{Change, Flow, Slot, Take, feed};
 use mfdk_rt::ring::ring;
 use mfdk_rt::token::{Holder, Token};
 use mfdk_rt::{hard, pull};
@@ -73,7 +73,7 @@ fn taking_params_frees_nothing() {
     for (from, len) in [(0, 8), (2, 16)] {
         let slot = Slot {
             from,
-            params: Box::new(vec![0; len]),
+            params: Some(Box::new(vec![0; len])),
         };
         assert!(feeder.push(slot, 0, 0).is_ok());
     }
@@ -91,7 +91,10 @@ fn taking_params_frees_nothing() {
     assert!(feeder.change(absent.clone()).is_ok());
     feeder.cover(3);
     let ((lens, changes), n) = rt(|| {
-        let lens = [0, 1, 2].map(|k| taker.take(k).map(Vec::len));
+        let lens = [0, 1, 2].map(|k| match taker.take(k) {
+            Take::Params(p) => Some(p.len()),
+            _ => None,
+        });
         (lens, [0, 1, 2].map(|k| taker.change(k)))
     });
     assert_eq!(n, 0);
@@ -315,7 +318,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     let start = schedule.times(first).unwrap().start;
     let slot = Slot {
         from: first,
-        params: Box::new(1),
+        params: Some(Box::new(1)),
     };
     assert!(feeder.push(slot, start, now).is_ok());
     feeder.cover(u64::MAX);
@@ -435,7 +438,7 @@ fn the_pull_guard_on_libmxl_does_not_block() {
     let start = schedule.times(first).unwrap().start;
     let slot = Slot {
         from: first,
-        params: Box::new(1),
+        params: Some(Box::new(1)),
     };
     assert!(feeder.push(slot, start, now).is_ok());
     feeder.cover(u64::MAX);
@@ -527,7 +530,7 @@ fn the_pull_clock_thread_on_libmxl_does_not_block() {
     let start = schedule.times(first).unwrap().start;
     let slot = Slot {
         from: first,
-        params: Box::new(1),
+        params: Some(Box::new(1)),
     };
     assert!(feeder.push(slot, start, now).is_ok());
     feeder.cover(u64::MAX);

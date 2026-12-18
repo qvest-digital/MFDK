@@ -2,6 +2,8 @@
 //! that carry them.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use mfdk::{ApplyCtx, Component, Data, Describe, EntryPoints, Function, Out, Reject};
 use mfdk_describe::codec;
@@ -28,6 +30,56 @@ pub enum Cmd {
     Set { to: u32 },
     #[mfdk(name = "add", keys = ["/value"], affects = [OUT])]
     Add { by: u32 },
+    /// Waits at [`REDUCE`] in `reduce` for `at` 0; else leaves a state
+    /// whose `derive` waits at [`DERIVE`].
+    #[mfdk(name = "park", keys = ["/value"], affects = [OUT])]
+    Park { at: u32 },
+}
+
+/// The state a `park` leaves for `derive` to wait on.
+const PARKED: u64 = u32::MAX as u64 - 1;
+
+/// Where a `park` command waits, until the test opens it.
+pub struct Gate {
+    parked: AtomicUsize,
+    open: AtomicBool,
+}
+
+pub static REDUCE: Gate = Gate::new();
+pub static DERIVE: Gate = Gate::new();
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate {
+            parked: AtomicUsize::new(0),
+            open: AtomicBool::new(false),
+        }
+    }
+
+    /// Waits until the gate opens, or 60 s, which ends a stuck test.
+    fn wait(&self) {
+        self.parked.fetch_add(1, Ordering::AcqRel);
+        let end = Instant::now() + Duration::from_secs(60);
+        while !self.open.load(Ordering::Acquire) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// How many calls wait or waited here.
+    pub fn parked(&self) -> usize {
+        self.parked.load(Ordering::Acquire)
+    }
+
+    /// Opens the gate once dropped, also by a failed assertion.
+    pub fn opener(&'static self) -> impl Drop {
+        struct Opener(&'static Gate);
+        impl Drop for Opener {
+            fn drop(&mut self) {
+                self.0.open.store(true, Ordering::Release);
+            }
+        }
+        Opener(self)
+    }
 }
 
 #[derive(mfdk::State, Clone, PartialEq, Debug)]
@@ -37,6 +89,7 @@ pub struct St {
 }
 
 /// Its params are its state's value; `derive` faults on `u32::MAX`.
+/// `park` waits at a [`Gate`].
 pub struct Counter;
 
 impl Function for Counter {
@@ -56,12 +109,17 @@ impl Component for Counter {
         match cmd {
             Cmd::Set { to } => s.value = u64::from(*to),
             Cmd::Add { by } => s.value += u64::from(*by),
+            Cmd::Park { at: 0 } => REDUCE.wait(),
+            Cmd::Park { .. } => s.value = PARKED,
         }
         Ok(())
     }
 
     fn derive(s: &St, _: &Config) -> u64 {
         assert_ne!(s.value, u64::from(u32::MAX), "derive faults on u32::MAX");
+        if s.value == PARKED {
+            DERIVE.wait();
+        }
         s.value
     }
 
@@ -82,7 +140,8 @@ impl EntryPoints for Counter {
 
 /// The names and digests the log enables.
 pub fn known() -> BTreeMap<String, [u8; 32]> {
-    BTreeMap::from([("set".into(), DIGEST), ("add".into(), DIGEST)])
+    let names = ["set", "add", "park"];
+    names.into_iter().map(|n| (n.into(), DIGEST)).collect()
 }
 
 /// The entry that enables every command.

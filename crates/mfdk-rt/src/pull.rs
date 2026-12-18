@@ -57,6 +57,7 @@ use crate::lane::{
     self, Commits, Fate, Fence, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop,
     TickInputs, TickOutputs, Verdict,
 };
+use crate::params::Take;
 use crate::schedule::{Next, Profile, Schedule};
 use crate::token::Holder;
 
@@ -342,7 +343,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
 
     /// Runs `process` over the tick's views and params, once. A tick runs
     /// only with params covering it: without them it is withheld, and runs
-    /// into scratch once they arrive. A late tick, or one the clock thread
+    /// into scratch once they arrive. A tick the reducer halted is
+    /// withheld and does not run. A late tick, or one the clock thread
     /// claimed first, runs into scratch too. Fails when `stop` is set or
     /// the domain is beyond its catch-up budget while it waits for params,
     /// and when `process` panics; the tick is then withheld.
@@ -357,7 +359,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         self.lane.swap_readers(now);
         self.lane.prepare(tick, now);
         let mut withheld = self.late.then_some(Reason::Late);
-        if self.lane.params.take(tick).is_none() {
+        let mut halted = matches!(self.lane.params.take(tick), Take::Halted);
+        if matches!(self.lane.params.take(tick), Take::Uncovered) {
             // The outputs stay unclaimed: the clock thread withholds the
             // tick at its last instant.
             withheld = withheld.or(Some(Reason::Preparation));
@@ -369,20 +372,34 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                 digest: 0,
                 done: now,
             });
-            if !self.await_params()? {
-                return Ok(());
+            match self.await_params()? {
+                Some(h) => halted = h,
+                None => return Ok(()),
             }
-        } else if withheld.is_none() && self.lane.audio {
+        } else if !halted && withheld.is_none() && self.lane.audio {
             // Ring k is free once every output's ring passed tick k - len.
             let free = |o: &Output<'_, '_>| tick < o.token.turn().saturating_add(o.ring());
             if !self.lane.outputs.iter().all(free) {
                 withheld = Some(Reason::Late);
             }
-        } else if withheld.is_none() {
+        } else if !halted && withheld.is_none() {
             self.held = self.claim();
             if !self.held {
                 withheld = Some(Reason::Late);
             }
+        }
+        if halted {
+            // Withheld unprocessed, its outputs unclaimed, as above.
+            self.lane.commit_inputs(tick);
+            self.pending = Some(Pending {
+                tick,
+                times,
+                outcome: Outcome::Invalid,
+                withheld: withheld.or(Some(Reason::Halted)),
+                digest: 0,
+                done: now,
+            });
+            return Ok(());
         }
         let lane = &mut *self.lane;
         let place = if withheld.is_some() {
@@ -391,7 +408,9 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             lane.place()
         };
         lane.commit_inputs(tick);
-        let params = lane.params.take(tick).expect("params covering the tick");
+        let Take::Params(params) = lane.params.take(tick) else {
+            unreachable!("params covering the tick");
+        };
         let inputs = TickInputs(&lane.inputs);
         let mut outputs = TickOutputs {
             outputs: &lane.outputs,
@@ -429,12 +448,13 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         result
     }
 
-    /// Waits until the params cover the tick: true once they do, false
-    /// when a singleton passed its catch-up budget and resumed past it.
-    fn await_params(&mut self) -> Result<bool, Stop> {
+    /// Waits until the params cover the tick: whether the reducer halted
+    /// it once they do, `None` when a singleton passed its catch-up budget
+    /// and resumed past it.
+    fn await_params(&mut self) -> Result<Option<bool>, Stop> {
         let lane = &mut *self.lane;
         let tick = self.tick;
-        while lane.params.take(tick).is_none() {
+        while matches!(lane.params.take(tick), Take::Uncovered) {
             if self.stop.load(Ordering::Acquire) {
                 return Err(Stop::Stopped);
             }
@@ -448,11 +468,11 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
                     to: newest,
                 });
                 lane.next = newest;
-                return Ok(false);
+                return Ok(None);
             }
             self.clock.sleep_until(now.saturating_add(POLL_NS));
         }
-        Ok(true)
+        Ok(Some(matches!(lane.params.take(tick), Take::Halted)))
     }
 
     /// Claims every output's token for the tick, once the clock thread

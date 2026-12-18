@@ -2523,8 +2523,8 @@ async fn fault_case(
         let mut c = x.log.get();
         let reduce = |_: &[_]| match faults && stage == Stage::Reduce {
             true => Reduced {
-                state: vec![],
                 fault: Some(0),
+                ..Reduced::default()
             },
             false => b"after".to_vec().into(),
         };

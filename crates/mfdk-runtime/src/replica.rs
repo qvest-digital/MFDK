@@ -127,6 +127,12 @@ impl Live {
     pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// The timeline itself, which the reducer locks only to take commands
+    /// out and to record what they led to.
+    pub(crate) fn timeline(&self) -> &Mutex<Commands> {
+        &self.0
+    }
 }
 
 impl State for Live {

@@ -151,7 +151,7 @@ fn params<M: IndexMath>(
     let (mut feeder, taker) = feed::<u8>();
     let slot = Slot {
         from: first,
-        params: Box::new(1),
+        params: Some(Box::new(1)),
     };
     let start = schedule.times(first).unwrap().start;
     assert!(feeder.push(slot, start, now).is_ok());

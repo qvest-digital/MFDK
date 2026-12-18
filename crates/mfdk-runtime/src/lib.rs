@@ -331,7 +331,8 @@ struct Threads {
     clock: Thread,
     /// A thread asked for SCHED_FIFO and runs without it.
     fifo_lost: AtomicBool,
-    /// The first refusal under `rt.strict`.
+    /// The first refusal a thread stops the process with: a degraded step
+    /// under `rt.strict`, or a state the reducer cannot load.
     refused: OnceLock<Exit>,
 }
 
@@ -765,15 +766,14 @@ where
                 .and_then(|b| usize::try_from(b).ok())
                 .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
             let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
-            let product = r.commands.get().product().1.to_vec();
             let at = (max_bytes, domain, rate);
+            let commands = r.commands.get();
             Some(Reducer::<F>::new(
-                &product,
+                &commands,
                 &booking.config,
                 at,
                 &math,
                 feeder,
-                first,
             )?)
         }
         None => {
@@ -786,7 +786,7 @@ where
             let start = schedule.times(first).map_or(now, |t| t.start);
             let slot = Slot {
                 from: first,
-                params: Box::new(params),
+                params: Some(Box::new(params)),
             };
             if feeder.push(slot, start, now).is_err() {
                 return Err(Exit::error("the first params were not armed"));
@@ -917,7 +917,9 @@ where
                     stop.store(true, Ordering::Release);
                     return;
                 }
-                reducer::run(reducer, r, &ticks, first, stop);
+                if let Err(refused) = reducer::run(reducer, r, &ticks, first, stop) {
+                    let _ = threads.refused.set(refused);
+                }
             });
             if let Err(e) = spawned {
                 return e;

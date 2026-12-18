@@ -50,7 +50,11 @@ pub const TIMING: Timing = Timing {
 
 pub fn descriptor(class: &str) -> Value {
     let digest = format!("sha256:{}", "09".repeat(32));
-    let commands = json!({"set": {"digest": digest}, "add": {"digest": digest}});
+    let commands = json!({
+        "set": {"digest": digest},
+        "add": {"digest": digest},
+        "park": {"digest": digest},
+    });
     json!({"components": [{
         "state": {"class": class, "maxBytes": MAX_STATE},
         "commands": commands,

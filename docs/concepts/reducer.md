@@ -14,22 +14,31 @@ log apply (control runtime)
         |
         v
 reducer thread, once per tick k, at T(k) - (w + 2g)
-  Commands::advance(T(k)): every command applying at or before T(k),
-    in apply order, but those of held entries
-  each command: its arguments decoded with the declared type
-    (from_args), applied on a copy of the state (apply), bound by
-    the state's maxBytes
-  derive, if a command changed the state
+  locked:   Commands::take(T(k)): every command applying at or before
+            T(k), in apply order, but those of held entries
+  unlocked: each command: its arguments decoded with the declared type
+            (from_args), applied on a copy of the state (apply), bound
+            by the state's maxBytes
+  locked:   Commands::record: the state at T(k)
+  unlocked: derive, if the state changed
   push Slot { from: k, params } ----params ring----> tick thread:
   cover tick k                                        take(k) at k
-  Horizon: reduced through T(k)                       process
+                                                      process
         ^
         | replaced params return on the return ring, freed here
 ```
 
 `T(k)` is the start of tick k. A tick runs only with params that cover
 it; params missing at its due time withhold it with reason
-`preparation`, and it is computed once they arrive.
+`preparation`, and it is computed once they arrive. A slot without
+params halts: each tick it covers is withheld with reason `halted` and
+not processed, until a slot with params.
+
+The command timeline is locked only to take the commands out and to
+record the state they lead to, never while `reduce` or `derive` runs, so
+the log's apply, snapshots, the leader and the fence's decider never
+wait on the function's code. A snapshot taken in between holds the
+commands taken as pending, with the state from before them.
 
 ## When a tick is reduced
 
@@ -46,7 +55,11 @@ back the commands of two kinds of entry:
 | entry | held until |
 | --- | --- |
 | unresolved: its commit was known only after its apply deadline | the leader decides it: a restamp moves its commands to the new apply point, a void removes them |
-| committed after the reducer read the contact core | the next tick, when the contact core holds it unresolved |
+| committed after the reducer read the contact core | the leader decides it: the contact core holds it unresolved |
+
+The log's apply files an entry in the command timeline before it tells
+the contact core of the commit, so an entry the reducer reads as
+committed is always filed.
 
 The order is apply point, then log index, then position in the entry,
 whatever order the log holds the entries in.
@@ -59,10 +72,16 @@ snapshot also holds the commands still pending at its boundary, so the
 reducer applies each command once. A stored state that does not decode
 refuses the start, exit 78.
 
+A snapshot install on a running engine, and the restore after a fault
+Void, replace the timeline's state and pending commands. The reducer
+then loads that state, takes the tick it was reducing again, and goes
+on from there. A tick that starts before the boundary of the state it
+loaded gets no params and is withheld.
+
 ## What other threads read
 
-- `Horizon::through`: the start, TAI ns, of the newest tick the live
-  state is reduced through, read without a lock.
+- `Commands::product`: the tick boundary the live state is recorded
+  at, and the state there.
 - The fence's decider records each tick it is handed that is not halted
   as processed (`Commands::processed`). The state from before a tick
   that applied commands is kept until then, for a fault verdict.
@@ -70,9 +89,17 @@ refuses the start, exit 78.
 ## Faults
 
 A fault in `reduce` leaves the state before the command and holds the
-command back; processing halts at the tick. A fault in `derive` halts
-processing at the tick, and no params are pushed for it. See
+command back; processing halts at the tick. A fault in `derive`, also
+on the state restored at start, halts processing at the tick without an
+exit. Every tick the timeline halts gets a slot without params, so the
+tick thread withholds it and does not process it, until a later tick
+that applies a command derives again. See
 [Common-mode faults](faults.md).
+
+A command whose arguments do not decode as its declared type changes
+nothing and is recorded failed, `args_invalid`, on every replica, as is
+a command `reduce` refuses, with its code. One whose apply point lies
+past its `expires` leaves without applying, recorded `expired`.
 
 ## Not done yet
 
@@ -80,5 +107,5 @@ processing at the tick, and no params are pushed for it. See
   core's timing does, and so does each later apply deadline.
 - A singleton has no log yet: it runs every tick with the params of the
   default state.
-- After a fault Void the reducer does not reload the state the command
-  timeline restores.
+- The reset plan's swap of a `Default` signal state at a restart
+  empty.
