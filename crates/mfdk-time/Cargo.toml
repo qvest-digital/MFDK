@@ -18,3 +18,6 @@ mxl-sys = { path = "../mxl-sys" }
 [dev-dependencies]
 # Turns on the harness feature for this crate's own integration tests.
 mfdk-time = { path = ".", features = ["harness"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(mfdk_rtsan)"] }

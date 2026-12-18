@@ -20,6 +20,48 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod rtsan {
+    //! RealtimeSanitizer scopes. Built with `-Zsanitizer=realtime --cfg
+    //! mfdk_rtsan`, RealtimeSanitizer aborts on a blocking call inside a
+    //! nonblocking function; [`allow`] takes one libmxl call whose blocking
+    //! is bounded, such as a sleep or a commit's wake of its readers, out
+    //! of that check. Any other build runs it unchanged.
+
+    #[cfg(mfdk_rtsan)]
+    unsafe extern "C" {
+        fn __rtsan_disable();
+        fn __rtsan_enable();
+    }
+
+    /// Runs `f` with RealtimeSanitizer's checks off on this thread, and
+    /// returns its result.
+    ///
+    /// ```
+    /// assert_eq!(mfdk_time::rtsan::allow(|| 6 * 7), 42);
+    /// ```
+    #[inline(always)]
+    pub fn allow<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(mfdk_rtsan)]
+        {
+            /// Enables the checks again, also when `f` unwinds.
+            struct Enable;
+            impl Drop for Enable {
+                fn drop(&mut self) {
+                    // SAFETY: pairs the disable below.
+                    unsafe { __rtsan_enable() };
+                }
+            }
+            // SAFETY: every mfdk_rtsan build links RealtimeSanitizer's
+            // runtime; the enable runs when `_enable` drops.
+            unsafe { __rtsan_disable() };
+            let _enable = Enable;
+            f()
+        }
+        #[cfg(not(mfdk_rtsan))]
+        f()
+    }
+}
+
 use std::ops::Range;
 
 use mxl_sys::{Libmxl, mxlRational};
@@ -135,7 +177,7 @@ impl<'a> Mxl<'a> {
     /// Sleeps until the TAI time `t`: `mxlSleepUntil`.
     pub fn sleep_until(&self, t: u64) {
         // SAFETY: mxlSleepUntil takes a time by value and only sleeps.
-        unsafe { self.libmxl.mxlSleepUntil(t) }
+        rtsan::allow(|| unsafe { self.libmxl.mxlSleepUntil(t) })
     }
 }
 

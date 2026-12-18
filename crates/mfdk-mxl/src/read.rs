@@ -12,6 +12,7 @@
 //! writer opens the slot for a later index, `grainCount` grains on, or
 //! writes the same ring positions, a ring on: it is read within its tick.
 
+use mfdk_time::rtsan;
 use std::ops::Range;
 use std::ptr;
 
@@ -187,7 +188,9 @@ impl<'d, 'l> Reader<'d, 'l> {
         // flow has a grain slot, which `Domain::reader` checked, for
         // libmxl to take `index` modulo the slot count. ANY asks for no
         // minimum of valid slices, which the checks below judge.
-        let status = unsafe {
+        // A read updates the flow's access time, and one libmxl answers
+        // TOO_EARLY checks the flow with a `stat()` and an allocation.
+        let status = rtsan::allow(|| unsafe {
             self.domain.libmxl.mxlFlowReaderGetGrainSliceNonBlocking(
                 self.raw,
                 index,
@@ -195,7 +198,7 @@ impl<'d, 'l> Reader<'d, 'l> {
                 &mut info,
                 &mut payload,
             )
-        };
+        });
         match status {
             MXL_STATUS_OK => {}
             MXL_ERR_OUT_OF_RANGE_TOO_EARLY => return Err(Failure::HeadBackwards),
@@ -271,14 +274,16 @@ impl<'d, 'l> Reader<'d, 'l> {
         let mut slices = mxlWrappedMultiBufferSlice::default();
         // SAFETY: the reader is live and `slices` is a valid out-pointer.
         // `sample_count` admitted the range.
-        let status = unsafe {
+        // A read libmxl answers TOO_EARLY checks the flow with a `stat()`
+        // and an allocation.
+        let status = rtsan::allow(|| unsafe {
             self.domain.libmxl.mxlFlowReaderGetSamplesNonBlocking(
                 self.raw,
                 range.end,
                 count,
                 &mut slices,
             )
-        };
+        });
         match status {
             MXL_STATUS_OK => Ok(SampleView {
                 slices,

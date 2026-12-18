@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use mfdk_rt::clock::Clock;
+use mfdk_time::rtsan;
 
 /// A virtual clock that `threads` threads sleep on, such as the pull
 /// host's two. It moves only while all of them sleep, to the earliest
@@ -44,19 +45,22 @@ impl Clock for Lockstep {
     }
 
     fn sleep_until(&self, t: u64) {
-        let mut state = self.state.lock().unwrap();
-        state.asleep.push(t);
-        while self.now() < t && !state.left {
-            let earliest = state.asleep.iter().copied().min().unwrap();
-            if state.asleep.len() == self.threads && earliest > self.now() {
-                self.now.store(earliest, Ordering::SeqCst);
-                self.moved.notify_all();
-            } else {
-                state = self.moved.wait(state).unwrap();
+        // The lock and the wait are the test's, not the host's.
+        rtsan::allow(|| {
+            let mut state = self.state.lock().unwrap();
+            state.asleep.push(t);
+            while self.now() < t && !state.left {
+                let earliest = state.asleep.iter().copied().min().unwrap();
+                if state.asleep.len() == self.threads && earliest > self.now() {
+                    self.now.store(earliest, Ordering::SeqCst);
+                    self.moved.notify_all();
+                } else {
+                    state = self.moved.wait(state).unwrap();
+                }
             }
-        }
-        let i = state.asleep.iter().position(|&a| a == t).unwrap();
-        state.asleep.swap_remove(i);
+            let i = state.asleep.iter().position(|&a| a == t).unwrap();
+            state.asleep.swap_remove(i);
+        });
     }
 }
 
