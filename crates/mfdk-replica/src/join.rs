@@ -554,6 +554,12 @@ impl Replay {
         Some(due)
     }
 
+    /// The tick boundaries the copy's commands halt at
+    /// ([`Commands::halt_intervals`]), as a tick thread reads them.
+    pub fn halt_intervals(&self) -> [Option<(u64, u64)>; 2] {
+        self.commands.halt_intervals()
+    }
+
     /// The tick boundary the copy's product state was last recorded at, and
     /// that state as the function encoded it.
     pub fn product(&self) -> (u64, &[u8]) {

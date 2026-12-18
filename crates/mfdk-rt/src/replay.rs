@@ -66,6 +66,10 @@ pub trait Log {
     fn advance(&mut self, k: u64, start: u64) -> Result<bool, Self::Failed>;
     /// The params of the tick the copy advanced to last.
     fn params(&self) -> &Self::Params;
+    /// Whether the commands halt the tick the copy advanced to last: the
+    /// tick thread does not process such a tick, so the replay does not
+    /// either.
+    fn halts(&self) -> bool;
     /// The next change of an input's committed state in force at tick `k`
     /// that the copy holds, in the order the reducer pushes them
     /// ([`crate::params::Taker::change`]): before the first `advance`,
@@ -218,19 +222,21 @@ where
             }
             clock.sleep(POLL_NS);
         }
-        let mode = fpenv::is_set();
-        let (ins, outs) = a.history.views();
-        let mut tick = Tick::new(range, times.start, ins, outs);
-        let params = a.log.params();
-        // The state is dropped on a panic, so none of it is seen again.
-        let ran = catch_unwind(AssertUnwindSafe(|| {
-            process(&mut *state, &mut tick, params);
-        }));
-        if ran.is_err() {
-            return End::Fault { tick: k };
-        }
-        if !(mode && fpenv::is_set()) {
-            return End::Fpenv { tick: k };
+        if !a.log.halts() {
+            let mode = fpenv::is_set();
+            let (ins, outs) = a.history.views();
+            let mut tick = Tick::new(range, times.start, ins, outs);
+            let params = a.log.params();
+            // The state is dropped on a panic, so none of it is seen again.
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                process(&mut *state, &mut tick, params);
+            }));
+            if ran.is_err() {
+                return End::Fault { tick: k };
+            }
+            if !(mode && fpenv::is_set()) {
+                return End::Fpenv { tick: k };
+            }
         }
         ticks += 1;
         input += times.end - times.start;
@@ -432,12 +438,14 @@ mod tests {
     }
 
     /// A copy that cannot take each tick in `waits` once per entry, fails
-    /// at tick `fails`, and judges the replay too slow from `slow` ticks.
+    /// at tick `fails`, halts the ticks in `halts`, and judges the replay
+    /// too slow from `slow` ticks.
     #[derive(Default)]
     struct Script {
         advanced: Vec<u64>,
         waits: Vec<u64>,
         fails: Option<u64>,
+        halts: Vec<u64>,
         slow: Option<u64>,
         judged: RefCell<Vec<(u64, u64, u64)>>,
         params: u64,
@@ -464,6 +472,10 @@ mod tests {
 
         fn params(&self) -> &u64 {
             &self.params
+        }
+
+        fn halts(&self) -> bool {
+            self.halts.contains(&self.params)
         }
 
         fn change(&mut self, k: u64) -> Option<Change> {
@@ -714,6 +726,23 @@ mod tests {
         assert_eq!(end, End::Failed(13));
         assert_eq!(log.advanced, [11, 12, 12, 12, 13]);
         assert_eq!(ran, [(11, Some(11)), (12, Some(12))]);
+    }
+
+    // A tick the commands halt is not processed on the tick thread, so the
+    // replay reads its inputs and keeps pace through it but does not run
+    // `process`: the state it hands on is the set's.
+    #[test]
+    fn a_tick_the_commands_halt_is_not_processed() {
+        let log = Script {
+            halts: vec![12, 13],
+            ..fails(15)
+        };
+        let clock = clocked(due(100), true);
+        let (end, ran, log, _) = replay(&[input(0)], log, ring(0, 100), 11, &clock);
+        assert_eq!(end, End::Failed(15));
+        assert_eq!(log.advanced, [11, 12, 13, 14, 15]);
+        assert_eq!(ran, [(11, Some(11)), (14, Some(14))]);
+        assert_eq!(log.judged.borrow().len(), 4);
     }
 
     /// TAI ns, which a sleep moves on by the time slept before it runs

@@ -207,7 +207,7 @@ sequenceDiagram
         end
         R->>R: advance the copy to k: reduce, derive
         R->>H: read tick k's inputs
-        R->>R: process
+        R->>R: process, unless the commands halt k
         alt process panicked
             R-->>R: a fault at k
         end
@@ -215,6 +215,9 @@ sequenceDiagram
     end
 ```
 
+- **Halts.** A tick the commands halt is not processed on the tick
+  thread, so the replay reads its inputs but runs no `process` on it
+  either (`replay::Log::halts`), and hands on the state the set holds.
 - **Prefault.** Before each offer the replay thread writes once every
   page of the state that `restore` left unwritten, a list's spare
   capacity included (`Snapshot::prefault`), so the tick thread takes no

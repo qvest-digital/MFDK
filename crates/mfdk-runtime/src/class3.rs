@@ -16,6 +16,7 @@ use mfdk_replica::net::CoreCall;
 use mfdk_replica::observe::read_window;
 use mfdk_rt::clock::Clock;
 use mfdk_rt::donor::Donor;
+use mfdk_rt::halt::Halts;
 use mfdk_rt::handoff::{Giver, Offer};
 use mfdk_rt::lane::{ReplayLane, Replayed};
 use mfdk_rt::params::Change;
@@ -99,6 +100,8 @@ struct Copy<'a, P> {
     budget: Budget,
     /// Set once the budget judged the replay to keep it.
     kept: &'a Cell<bool>,
+    /// Whether the commands halt the tick advanced to last.
+    halts: bool,
 }
 
 /// The bound a replay takes no tick past ([`Replay::advance`]'s `live`):
@@ -123,11 +126,18 @@ impl<P> Log for Copy<'_, P> {
             || r.applied(),
             |_| product,
         );
+        // The tick thread's own test, over the same commands state.
+        let halts = Halts::new(self.replay.halt_intervals());
+        self.halts = taken.is_some() && halts.halts(start);
         Ok(taken.is_some())
     }
 
     fn params(&self) -> &P {
         self.params
+    }
+
+    fn halts(&self) -> bool {
+        self.halts
     }
 
     fn change(&mut self, _: u64) -> Option<Change> {
@@ -308,6 +318,7 @@ where
             params: &j.params,
             budget,
             kept,
+            halts: false,
         },
         history: replayed,
         started,
