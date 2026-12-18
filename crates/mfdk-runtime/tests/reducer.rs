@@ -181,22 +181,27 @@ fn an_install_ahead_of_the_reducer_halts_the_ticks_before_it() {
 // A snapshot installed while `reduce` runs replaces the state the
 // reducer took the tick's commands from: nothing of that take is
 // recorded, and the reducer loads the installed state and takes the tick
-// again from it.
+// again from it. The reducer's own state is 1 and the installed one 0, so
+// the installed add gives 5 only on the installed state, 6 on its own.
 #[test]
 fn an_install_while_reduce_runs_makes_the_reducer_take_the_tick_again() {
-    let c = holding(&[commands(0, 1, &[(Cmd::Park { at: 2 }, t(1))])]);
+    let c = holding(&[commands(
+        0,
+        1,
+        &[(Cmd::Set { to: 1 }, t(0)), (Cmd::Park { at: 2 }, t(1))],
+    )]);
     let (mut r, mut rx) = reducer(&c);
-    let donor = holding(&[commands(0, 1, &[(Cmd::Set { to: 5 }, t(1))])]);
+    let donor = holding(&[commands(0, 1, &[(Cmd::Add { by: 5 }, t(1))])]);
     let snapshot = donor.lock().unwrap().encode();
     let params = std::thread::scope(|s| {
         let open = RETAKE.opener();
-        let stepped = s.spawn(|| run(&mut r, &mut rx, &c, 1..2, |_| false));
+        let stepped = s.spawn(|| run(&mut r, &mut rx, &c, 0..2, |_| false));
         wait("the reduce parks", || RETAKE.parked() >= 1);
         c.lock().unwrap().decode(&snapshot).unwrap();
         drop(open);
         stepped.join().unwrap()
     });
-    assert_eq!(params, [Some(5)]);
+    assert_eq!(params, [Some(1), Some(5)]);
 }
 
 // An entry this replica holds unresolved, its commit known only after
