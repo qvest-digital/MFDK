@@ -4,9 +4,9 @@ The domain runtime is libmxl built from one source revision, once per arch.
 Every process on an MXL domain loads libmxl from the same domain runtime,
 so processes of different MFDK builds on one domain run the same libmxl.
 
-`bom/bom.yaml`, the bill of materials, pins that revision and the CPU
-baseline per arch. `schemas/bom.schema.json` describes the file and
-refuses unknown keys.
+`bom/bom.yaml`, the bill of materials, pins that revision, the CPU
+baseline per arch and the content pins. `schemas/bom.schema.json`
+describes the file and refuses unknown keys.
 
 | key | value |
 |---|---|
@@ -15,6 +15,7 @@ refuses unknown keys.
 | `libmxl.commit` | the commit the tag resolves to, the source digest |
 | `baselines.amd64` | the amd64 CPU baseline: `x86-64` or `x86-64-v2` to `x86-64-v4` |
 | `baselines.arm64` | the arm64 CPU baseline: `armv8-a` or `armv9-a`, or either with a minor version, such as `armv8.5-a` |
+| `contentPins.<crate>` | a crate whose code decides a function's output bits: its `version`, crates.io `checksum` and `license`; `Cargo.lock` holds exactly these, which CI checks. `libm` is the one pinned, see [C ABI](c-abi.md#floating-point) |
 
 Each baseline is passed to libmxl's build as `MXL_TARGET_ARCH`. They are
 x86-64-v3 and armv8.5-a, the defaults libmxl's build picks itself.

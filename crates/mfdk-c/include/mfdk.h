@@ -34,6 +34,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Fast math reorders and approximates floating point and sends libm
+ * calls to the CPU-dispatched vector library, so the bits of a function
+ * built with it differ between compilers and nodes. */
+#if defined(__FAST_MATH__)
+#error "mfdk.h: a function is not built with fast math (-ffast-math, -Ofast)"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -12,3 +12,14 @@ libmxl:
 baselines:
   amd64: x86-64-v3
   arm64: armv8.5-a
+
+# The crates whose code decides a function's output bits, by version and
+# crates.io checksum; Cargo.lock holds exactly these. libm is the software
+# libm Rust functions call and C functions link as the mfdk-libm archive,
+# built with default features off and force-soft-floats on, so it takes
+# the same code path on every arch. Its licence is MIT.
+contentPins:
+  libm:
+    version: 0.2.16
+    checksum: b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981
+    license: MIT

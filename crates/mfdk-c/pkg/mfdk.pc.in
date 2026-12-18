@@ -6,4 +6,4 @@ Name: mfdk
 Description: The MFDK C ABI
 Version: @version@
 Libs: -L${libdir} -lmfdk
-Cflags: -I${includedir}
+Cflags: -I${includedir} @fp@

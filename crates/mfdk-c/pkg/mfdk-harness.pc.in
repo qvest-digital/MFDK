@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: mfdk-harness
+Description: The MFDK offline harness for functions in C, with the C ABI and the pinned libm
+Version: @version@
+Libs: ${libdir}/libmfdk_harness.a @native@
+Cflags: -I${includedir} @fp@ @nobuiltin@

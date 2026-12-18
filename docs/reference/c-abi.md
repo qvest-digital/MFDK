@@ -83,16 +83,66 @@ hints, devices and extensions in a declaration.
   later with `-Wfunction-effects` refuse a `process` that calls a
   function without it, such as `malloc`.
 
+## Floating point
+
+A C function's compute code is built with `-ffp-contract=off` and
+`-fno-fast-math`, which `mfdk::mfdk`, `mfdk::libm`, `mfdk::harness` and
+their pkg-config modules all carry, and `mfdk.h` stops the build with
+fast math on. It links `libmfdk_libm.a` (crate `mfdk-libm`) ahead of the
+system libm. The archive defines `sin`, `pow` and the other
+transcendental functions listed in `crates/mfdk-libm/functions.txt` by
+calling the `libm` crate, version 0.2.16 (MIT licence, installed as
+`share/doc/mfdk/libm-LICENSE.txt`), with `force-soft-floats`, so they
+compute the same bits on every arch and the same as a Rust function. The
+compute code is built with `-fno-builtin-<f>` for each of them, so the
+compiler does not replace a call; `sqrt`, `fabs` and the other exact
+functions stay inline. `bom/bom.yaml` pins the crate under
+`contentPins`, and CI checks that `Cargo.lock` holds that version and
+checksum.
+
+`mfdk-libm-check <binary>` reads the binary and each shared library it
+loads at start, except the C library's and `libmfdk.so`, and fails when
+one of them:
+
+| Refused | Because |
+|---|---|
+| imports a function of `libm.so.6` that is not exact | its code is picked by the CPU |
+| imports a vector function (`_ZGV*`) or loads `libmvec.so.1` | the same |
+| defines a function of the archive with another size, or as an IFUNC | it is not the archive's, such as glibc's static `libm.a` |
+| is a shared library exporting a function of the archive | its own calls can bind to another definition |
+
+A shared library holding the archive passes with
+`-Wl,--exclude-libs,libmfdk_libm.a`, which keeps it local. The check
+reads symbol tables, so it does not see the definitions of a stripped
+binary, nor a library opened later with `dlopen`. The CMake function
+`mfdk_check_libm(<target>)` runs it after each build of the target.
+
+## Harness
+
+`libmfdk_harness.a` (crate `mfdk-c-harness`) runs a C function offline,
+as `mfdk::test::Harness` runs a Rust one: the parameters as JSON,
+commands at chosen indices, inputs fed with `index-stamp@1`, and the
+outcome and output bytes of each tick. The archive holds the C ABI and
+the pinned libm too, so a test links it alone. `mfdk_harness.h` declares
+it. `mfdk_harness_new` takes the ABI major and minor and refuses them as
+`mfdk_runtime_create` does.
+
 ## Building and linking
 
 ```sh
-cargo build --release -p mfdk-c
-crates/mfdk-c/install.sh target/release/libmfdk_c.so <prefix>
+cargo build --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
+crates/mfdk-c/install.sh target/release <prefix>
 ```
 
-The prefix then holds `lib/libmfdk.so.0`, `include/mfdk.h`, the
-pkg-config module `mfdk` and the CMake package `mfdk` with the target
-`mfdk::mfdk`. `src/bindings.rs` is `mfdk.h` as bindgen reads it;
+| Installed | pkg-config | CMake target |
+|---|---|---|
+| `lib/libmfdk.so.0`, `include/mfdk.h` | `mfdk` | `mfdk::mfdk` |
+| `lib/libmfdk_libm.a` | `mfdk-libm` | `mfdk::libm` |
+| `lib/libmfdk_harness.a`, `include/mfdk_harness.h` | `mfdk-harness` | `mfdk::harness` |
+| `bin/mfdk-libm-check` | | `MFDK_LIBM_CHECK`, `mfdk_check_libm()` |
+
+The `mfdk-libm` and `mfdk-harness` modules and targets carry the
+compute flags above. `src/bindings.rs` is `mfdk.h` as bindgen reads it;
 `bindings.sh` regenerates it, CI checks that it matches, and the library
 does not compile if a function it exports differs from the header's.
 
@@ -102,3 +152,8 @@ does not compile if a function it exports differs from the header's.
 cmake -S crates/mfdk-c/tests/c -B build -DCMAKE_PREFIX_PATH=<prefix>
 cmake --build build && ctest --test-dir build
 ```
+
+With `-DMFDK_C_GOLDEN=ON` they also run the timecode generator built for
+hard-rt through golden mode on each scenario of `examples/timecode`, and
+check that each row it writes is one of the Rust function's. Golden mode
+needs a release build and libmxl at `/opt/mxl/lib/libmxl.so.1`.
