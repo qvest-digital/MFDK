@@ -24,12 +24,17 @@ pub trait Step<P> {
     /// Runs tick `tick` on `t` with the tick's params.
     fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome;
 
-    /// Runs once tick `tick`, the last tick computed, has settled,
+    /// Runs when tick `tick`, the last tick computed, has settled,
     /// committed or withheld, before the thread computes another, `next`
-    /// being the start of the tick after it, TAI ns: in the idle time
-    /// before that tick, delaying no tick's commit and counted in no
-    /// tick's compute. A class-3 donor copies its state here
-    /// ([`crate::host::Class3Step`]).
+    /// being the start of the tick after it, TAI ns. It delays no commit
+    /// and counts in no tick's compute, but the next tick computes once it
+    /// returns. A lane holding one tick, at depth 1 with a video, data or
+    /// event output, computes no tick before the one before it settled, so
+    /// this runs after every tick. An audio lane computes the next tick at
+    /// its due whether this one settled or not, so this runs after a tick
+    /// that settled by then; above depth 1 a tick settles at the earliest
+    /// at the next one's due. A class-3 donor copies its state here
+    /// ([`crate::host::Class3Step`]), at depth 1.
     fn settled(&mut self, tick: u64, next: u64) {
         let _ = (tick, next);
     }

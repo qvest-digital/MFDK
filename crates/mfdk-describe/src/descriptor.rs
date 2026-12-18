@@ -21,6 +21,7 @@ use crate::vocab::{Docs, Refs, Type, VocabError};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 pub const FORMAT: &str = "mfdk-descriptor/v1";
@@ -142,7 +143,9 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
                 admission
                     .check(*rate, block)
                     .map_err(|(key, reason)| DescribeError::new(format!("{at}/{key}"), reason))?;
-                if let Some(bytes) = copied {
+            }
+            if let Some(bytes) = copied {
+                for block in admission.copy_blocks(*rate, &blocks) {
                     admission
                         .check_copy(*rate, block, bytes)
                         .map_err(|reason| DescribeError::new(signal_at, reason))?;
@@ -280,7 +283,8 @@ pub const MAX_HOLD_NS: i128 = 10_000_000;
 /// The admission checks of one clock domain. The build checks every rate a
 /// booking can choose at the smallest and the largest block; the bounds
 /// are linear in the block or the minimum of linear terms, so those two
-/// blocks hold the extremes.
+/// blocks hold the extremes. The donor's copy is checked at
+/// [`Admission::copy_blocks`] as well.
 ///
 /// ```
 /// use mfdk_describe::declare::Rational;
@@ -449,15 +453,27 @@ impl Admission {
 
     /// Checks that a class-3 donor's copy of `bytes` of signal state on its
     /// tick thread, at [`CORE_COPY_BYTES_PER_S`], fits the tick's slack at
-    /// `rate` and the booked `block`, so the copy makes no tick late:
-    /// `s = min(tau - C, tau + b - 2 C)`, b the latency bound of
-    /// [`Admission::check`]. The donor copies once the tick it copies after
-    /// has settled, so the copy withholds no tick of its own: the first
-    /// term is the idle time between that tick's compute and the next
-    /// tick's release, the second keeps the next tick within b when the
-    /// compute exceeds b. J is taken as zero, as [`Admission::check`] takes
-    /// it. The slack is a minimum of linear terms in the block, so the
-    /// smallest and the largest block hold its extremes. A refusal says
+    /// `rate` and the booked `block`, so the tick after the copy keeps its
+    /// latency bound b of [`Admission::check`]. The donor runs at depth 1,
+    /// which [`Admission::check`] holds it to. It copies once tick k0 has
+    /// settled, committed or withheld, and before tick k0 + 1 computes,
+    /// which then computes from the end of the copy:
+    ///
+    /// - video and data, `s = tau - C - w`: tick k0 + 1 waits for k0 to
+    ///   settle, at the latest at k0's withhold instant, w after its bound,
+    ///   so the copy and k0 + 1's compute end by k0 + 1's bound;
+    /// - audio, `s = min(tau, max(b, tau - w)) - C`: tick k0 + 1 computes
+    ///   at its due whether k0 settled or not, so the copy runs only after
+    ///   k0 settled by that due, or by its withhold instant, `b + w` after
+    ///   its due, where that comes first. From the later of the two,
+    ///   `max(b - C, tau - C - w)` keeps k0 + 1 within b, and tau - C has it
+    ///   done by the due of k0 + 2: tau - C up to a tick of b, b - C up to
+    ///   b + w, tau - C - w above it.
+    ///
+    /// The catch-up term `(1 + budget) tau - C` never binds: it exceeds
+    /// tau - C, which bounds both. J is taken as zero, as [`Admission::check`] takes it. Between
+    /// the smallest and the largest block, the audio slack is least where
+    /// the tick is b + w long ([`Admission::copy_blocks`]). A refusal says
     /// why.
     ///
     /// ```
@@ -476,6 +492,16 @@ impl Admission {
     /// let rate = Rational::new(48_000, 1);
     /// assert!(audio.check_copy(rate, 48, 1_000_000).is_ok());
     /// assert!(audio.check_copy(rate, 48, 1_000_001).is_err());
+    /// // 50/1 video at half a tick: 20 ms - 10 ms - 8 ms, 4 MB.
+    /// let video = Admission {
+    ///     compute_us: 10_000,
+    ///     block_max: 1,
+    ///     discrete: true,
+    ///     ..audio
+    /// };
+    /// let rate = Rational::new(50, 1);
+    /// assert!(video.check_copy(rate, 1, 4_000_000).is_ok());
+    /// assert!(video.check_copy(rate, 1, 4_000_001).is_err());
     /// ```
     pub fn check_copy(&self, rate: Rational, block: u64, bytes: u64) -> Result<(), String> {
         let at = format!(
@@ -493,13 +519,13 @@ impl Admission {
             / num;
         let compute_ns = i128::try_from(compute_at(self.compute_us, block, self.block_max))
             .map_err(|_| overflow())?;
-        let slack = self
-            .latency_bound(tau_ns)
-            .and_then(|(bound, _)| {
-                let next = tau_ns.checked_add(bound)? - 2 * compute_ns;
-                Some(next.min(tau_ns - compute_ns))
-            })
-            .ok_or_else(overflow)?;
+        let w = CONTACT_WINDOW_NS;
+        let slack = if self.discrete {
+            tau_ns - compute_ns - w
+        } else {
+            let (bound, _) = self.latency_bound(tau_ns).ok_or_else(overflow)?;
+            tau_ns.min(bound.max(tau_ns - w)) - compute_ns
+        };
         let rate_copy = i128::from(CORE_COPY_BYTES_PER_S);
         let copy_ns = (i128::from(bytes) * 1_000_000_000 + rate_copy - 1) / rate_copy;
         if copy_ns > slack {
@@ -509,6 +535,43 @@ impl Admission {
             ));
         }
         Ok(())
+    }
+
+    /// The blocks of `blocks` at which the slack of
+    /// [`Admission::check_copy`] at `rate` is least: the smallest and the
+    /// largest, and on an audio domain at depth 1 the last block whose tick
+    /// is at most b + w long and the one after it, where the slack stops
+    /// falling.
+    ///
+    /// ```
+    /// use mfdk_describe::declare::Rational;
+    /// use mfdk_describe::descriptor::Admission;
+    ///
+    /// // 18 ms at 48 kHz is 864 samples.
+    /// let audio = Admission {
+    ///     compute_us: 9_000,
+    ///     block_max: 1024,
+    ///     depth: 1,
+    ///     discrete: false,
+    ///     half_tick: true,
+    /// };
+    /// let rate = Rational::new(48_000, 1);
+    /// assert_eq!(audio.copy_blocks(rate, &(512..=1024)), [512, 1024, 864, 865]);
+    /// assert_eq!(audio.copy_blocks(rate, &(48..=480)), [48, 480]);
+    /// ```
+    pub fn copy_blocks(&self, rate: Rational, blocks: &RangeInclusive<u64>) -> Vec<u64> {
+        let mut at = vec![*blocks.start(), *blocks.end()];
+        let (num, den) = (i128::from(rate.numerator), i128::from(rate.denominator));
+        if !self.discrete && self.depth == 1 && num > 0 && den > 0 {
+            let edge = (MAX_HOLD_NS + CONTACT_WINDOW_NS) * num / (1_000_000_000 * den);
+            at.extend(
+                [edge, edge + 1]
+                    .into_iter()
+                    .filter_map(|b| u64::try_from(b).ok())
+                    .filter(|b| blocks.contains(b)),
+            );
+        }
+        at
     }
 }
 
@@ -871,9 +934,10 @@ mod tests {
     }
 
     // The slack of each kind of tick, at its edge in bytes copied at
-    // 2 GB/s, one byte per half ns: the idle time after the tick binds,
-    // unless the compute exceeds the latency bound, when the next tick's
-    // bound does.
+    // 2 GB/s, one byte per half ns, on domains `check` admits. Video and
+    // data: the next tick's bound past the withhold instant of the tick
+    // copied after, tau - C - w. Audio: tau - C up to a tick of b, b - C
+    // up to b + w, and tau - C - w above it.
     #[test]
     fn the_donors_copy_fits_the_ticks_slack_at_its_edge() {
         let a = |compute_us, block_max, discrete| Admission {
@@ -884,30 +948,57 @@ mod tests {
             half_tick: true,
         };
         let audio = Rational::new(48_000, 1);
-        let video = Rational::new(25, 1);
         // 1 ms blocks at half a tick: 1 ms - 0.5 ms.
-        // 16-sample blocks at 167 us: 333_333 - 167_000 ns.
-        // 25p at half a tick, past the 10 ms bound: 40 + 10 - 2 x 20 = 10 ms.
-        // 25p at 1 ms of compute: 40 - 1 = 39 ms, not the 48 ms the next
-        // tick's bound leaves.
+        // 512-sample blocks at 5 ms: 10 ms - 5 ms, not 10.67 ms - 5 ms.
+        // 1024-sample blocks at 5 ms: 21.33 ms - 5 ms - 8 ms, not 10 ms - 5 ms.
+        // 50/1 at half a tick: 20 ms - 10 ms - 8 ms.
+        // 25/1 at 1 ms of compute: 40 ms - 1 ms - 8 ms.
+        // 60000/1001 at half a tick: 16_683_333 - 8_341_000 - 8_000_000 ns.
         for (admission, rate, block, edge) in [
             (a(500, 48, false), audio, 48, 1_000_000),
-            (a(167, 16, false), audio, 16, 332_666),
-            (a(20_000, 1, true), video, 1, 20_000_000),
-            (a(1_000, 1, true), video, 1, 78_000_000),
+            (a(5_000, 512, false), audio, 512, 10_000_000),
+            (a(5_000, 1024, false), audio, 1024, 16_666_666),
+            (a(10_000, 1, true), Rational::new(50, 1), 1, 4_000_000),
+            (a(1_000, 1, true), Rational::new(25, 1), 1, 62_000_000),
+            (a(8_341, 1, true), Rational::new(60_000, 1001), 1, 684_666),
         ] {
+            assert_eq!(admission.check(rate, block), Ok(()), "{admission:?}");
             assert!(admission.check_copy(rate, block, edge).is_ok(), "{edge}");
             let over = admission.check_copy(rate, block, edge + 1).unwrap_err();
             assert!(over.contains("more than the tick's slack"), "{over}");
         }
-        // Two ticks of audio: a deeper domain has no more idle time.
-        let deep = Admission {
-            depth: 2,
-            ..a(500, 48, false)
-        };
-        assert!(deep.check_copy(audio, 48, 1_000_000).is_ok());
-        assert!(deep.check_copy(audio, 48, 1_000_001).is_err());
         let zero = a(500, 48, false).check_copy(Rational::new(0, 1), 48, 1);
         assert!(zero.unwrap_err().contains("above zero"));
+    }
+
+    // Audio in blocks of 512 to 1024 samples, 9 ms of compute at 1024: the
+    // copy's slack falls to 2_406_250 ns at 864 samples, an 18 ms tick,
+    // below its 5.5 ms at 512 and its 4.33 ms at 1024, so the two extremes
+    // alone admit a copy that makes the tick after it late at 864.
+    #[test]
+    fn the_audio_copy_is_checked_where_its_slack_is_least() {
+        let audio = Admission {
+            compute_us: 9_000,
+            block_max: 1024,
+            depth: 1,
+            discrete: false,
+            half_tick: true,
+        };
+        let rate = Rational::new(48_000, 1);
+        let blocks = audio.copy_blocks(rate, &(512..=1024));
+        assert_eq!(blocks, [512, 1024, 864, 865]);
+        for block in blocks {
+            assert_eq!(audio.check(rate, block), Ok(()), "{block}");
+        }
+        for block in [512, 865, 1024] {
+            assert!(audio.check_copy(rate, block, 4_812_501).is_ok(), "{block}");
+        }
+        assert!(audio.check_copy(rate, 864, 4_812_500).is_ok());
+        assert!(audio.check_copy(rate, 864, 4_812_501).is_err());
+        let video = Admission {
+            discrete: true,
+            ..audio
+        };
+        assert_eq!(video.copy_blocks(rate, &(512..=1024)), [512, 1024]);
     }
 }

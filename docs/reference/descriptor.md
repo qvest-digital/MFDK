@@ -277,10 +277,11 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 `Admission::check` takes one domain at one rate and one block, in
 integers. The descriptor runs it at the literal rate or at each value
 of the rate parameter's allowed-rate set, each at the smallest and the
-largest accepted block. Each bound is linear in the
-block or the minimum of linear terms, so those two blocks hold the
-extremes. `computeUs` is the p99.99 compute per tick at the largest
-accepted block; a smaller block takes it scaled linearly.
+largest accepted block. Each bound is linear in the block or the
+minimum of linear terms, so those two blocks hold the extremes; the
+donor's copy below is checked at two more. `computeUs` is the p99.99
+compute per tick at the largest accepted block; a smaller block takes
+it scaled linearly.
 
 | Check | Holds when | Refused at |
 |---|---|---|
@@ -289,19 +290,31 @@ accepted block; a smaller block takes it scaled linearly.
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
 | donor at depth 1 | an `unbounded` component offering lockstep or 2 + W is at depth 1 | `depth` |
-| donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack `min(tau - C, tau + b - 2C)` | `state/signalMaxBytes` |
+| donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack s below | `state/signalMaxBytes` |
 
 The copy check is `Admission::check_copy`. A donor's tick thread copies
-its signal state once the tick it copies after has settled, committed or
-withheld, so the copy withholds no tick of its own. tau - C is the idle
-time between that tick's compute and the next tick's release; b is the
-latency bound below, and the second term keeps the tick after the copy
-within it when C exceeds b. At 48 kHz with 1 ms blocks and half a tick
-of compute the slack is 0.5 ms, a copy of 1 MB; at 25/1 with 20 ms of
-compute it is 10 ms, 20 MB, and with 1 ms of compute 39 ms, 78 MB.
-2 GB/s is the rate of a `memcpy`; a list of a type deriving `Snapshot`
-copies slower, which the check does not see
-([Declarations](declarations.md#field-types)).
+its signal state once tick k0 has settled, committed or withheld, and
+before tick k0 + 1 computes, so the copy delays no commit of k0. Tick
+k0 + 1 computes from the end of the copy and is on time when it is done
+by its bound, a tick after k0's; b is the latency bound below.
+
+- Video and data, `s = tau - C - w`. Tick k0 + 1 waits for k0 to
+  settle, at the latest at k0's withhold instant, w after k0's bound.
+- Audio, `s = min(tau, max(b, tau - w)) - C`. Tick k0 + 1 computes at
+  its due whether k0 settled or not, so the copy runs only after k0
+  settled by then, or by its withhold instant where that comes first:
+  tau - C up to a tick of b, b - C up to b + w, tau - C - w above it.
+  tau - C has k0 + 1 done by the due of k0 + 2.
+
+The catch-up budget's term `(1 + budget) tau - C` never binds: it
+exceeds tau - C. The audio slack falls from a tick of b to one of
+b + w, so `Admission::copy_blocks` adds the last block whose tick is at
+most b + w and the one after it to the two blocks checked. At 50/1 with
+half a tick of compute the slack is 2 ms, a copy of 4 MB; at 25/1 with
+1 ms of compute 31 ms, 62 MB; at 48 kHz with 1 ms blocks and half a
+tick of compute 0.5 ms, 1 MB. 2 GB/s is the rate of a `memcpy`; a list
+of a type deriving `Snapshot` copies slower, which the check does not
+see ([Declarations](declarations.md#field-types)).
 
 w is the contact window, 8 ms, and tau the tick. A domain with a video,
 data or event output is discrete; any other is audio.

@@ -3212,13 +3212,33 @@ impl Fence for Until {
     }
 }
 
-/// A step that runs `step` and records each tick's number beside the
-/// tick's first index, and each settled tick with the next one's start;
-/// after tick `copying` settles, `copy` ns pass on `clock`, as a donor's
-/// copy of that tick's state takes.
+/// A fence that commits a tick on the pass after the one it was first
+/// asked on, as an answer from off the tick thread comes, and decides
+/// nothing for tick `silent`, which is withheld at its withhold instant.
+struct Later {
+    asked: Option<u64>,
+    silent: Option<u64>,
+}
+
+impl Fence for Later {
+    fn decide(&mut self, held: &Held, _: u64) -> Option<bool> {
+        if self.silent == Some(held.tick) {
+            return None;
+        }
+        let answer = (self.asked == Some(held.tick)).then_some(true);
+        self.asked = Some(held.tick);
+        answer
+    }
+}
+
+/// A step that runs `step` for `compute` ns on `clock` and records each
+/// tick's number beside the tick's first index, and each settled tick
+/// with the next one's start; after tick `copying` settles, `copy` ns
+/// pass on `clock`, as a donor's copy of that tick's state takes.
 struct Copying<'c, S, C> {
     step: S,
     clock: &'c C,
+    compute: u64,
     copying: u64,
     copy: u64,
     ticks: Vec<(u64, u64)>,
@@ -3228,7 +3248,9 @@ struct Copying<'c, S, C> {
 impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
     fn process(&mut self, tick: u64, t: &mut Tick<'_>, p: &P) -> Outcome {
         self.ticks.push((tick, t.index()));
-        self.step.process(tick, t, p)
+        let outcome = self.step.process(tick, t, p);
+        self.clock.sleep_until(self.clock.now() + self.compute);
+        outcome
     }
 
     fn settled(&mut self, tick: u64, next: u64) {
@@ -3240,21 +3262,55 @@ impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
     }
 }
 
-// A class-3 donor copies the state after tick k0 once k0 has settled, in
-// the idle time before tick k0 + 1's release: a copy of 15 ms and one of
-// 18 ms, all the idle time a 20 ms tick with 2 ms of compute has, leave
-// every tick committed, where the same copy before k0 settles withholds
-// k0. The tick thread passes each tick's number and, once it settles,
-// the next tick's start.
+/// The largest copy admission leaves a donor at 50/1 with 2 ms of compute,
+/// one grain per tick: tau - C - w, 20 - 2 - 8 = 10 ms.
+const ADMITTED_COPY: u64 = 10 * MS;
+
+// A class-3 donor copies the state after tick k0 once k0 has settled, and
+// tick k0 + 1 computes from the end of the copy. On a 20 ms tick with
+// 2 ms of compute:
+// - k0 settled on the pass its compute ends: an 18 ms copy, all the idle
+//   time, leaves every tick committed;
+// - k0 settled a pass after its compute: the copy still runs;
+// - k0 settled at its withhold instant, 18 ms past its due, the latest
+//   there is: the copy admission allows keeps k0 + 1 within its bound,
+//   one ns more withholds it.
+// The tick thread passes each tick's number and, once it settles, the
+// next tick's start.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-fn a_donor_copies_its_state_in_the_idle_time_after_the_tick() {
-    for copy_ms in [15, 18] {
-        donor_copy(copy_ms * MS);
-    }
+fn a_donor_copies_its_state_once_the_tick_settled() {
+    use mfdk_describe::declare::Rational;
+    use mfdk_describe::descriptor::Admission;
+    let admission = Admission {
+        compute_us: 2_000,
+        block_max: 1,
+        depth: 1,
+        discrete: true,
+        half_tick: true,
+    };
+    let rate = Rational::new(50, 1);
+    assert_eq!(admission.check(rate, 1), Ok(()));
+    let bytes = 2 * ADMITTED_COPY;
+    assert!(admission.check_copy(rate, 1, bytes).is_ok());
+    assert!(admission.check_copy(rate, 1, bytes + 1).is_err());
+    let late = Fate::Withheld(Reason::Late);
+    let (fenced, committed) = (Fate::Withheld(Reason::Fence), Fate::Committed);
+    let later = |silent| Later {
+        asked: None,
+        silent,
+    };
+    donor_copy(18 * MS, |_| Box::new(Until), [committed, committed]);
+    donor_copy(ADMITTED_COPY, |_| Box::new(later(None)), [committed; 2]);
+    let silent = |k0| Box::new(later(Some(k0))) as Box<dyn Fence + Send>;
+    donor_copy(ADMITTED_COPY, silent, [fenced, committed]);
+    donor_copy(ADMITTED_COPY + 1, silent, [fenced, late]);
 }
 
-fn donor_copy(copy_ns: u64) {
+/// Runs a donor that copies after tick k0 for `copy_ns` under the fence
+/// `fence(k0)` gives, and checks that k0 and k0 + 1 become `fates`, and
+/// every other tick is committed.
+fn donor_copy(copy_ns: u64, fence: impl Fn(u64) -> Box<dyn Fence + Send>, fates_k0: [Fate; 2]) {
     let libmxl = libmxl();
     let dir = domain_dir(&libmxl, &format!("class3-copy-{copy_ns}"));
     let domain = Domain::open(&libmxl, &dir.0).unwrap();
@@ -3263,6 +3319,7 @@ fn donor_copy(copy_ns: u64) {
     let start = math.now();
     let first = schedule.first_tick(start, 20 * MS).unwrap();
     let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let k0 = first + 4;
     let (mut lane, mut reports, _opener) = Lane::new(
         &domain,
         schedule,
@@ -3271,10 +3328,9 @@ fn donor_copy(copy_ns: u64) {
         taker,
         vec![],
         vec![output(Fill::None)],
-        Some(Box::new(Until)),
+        Some(fence(k0)),
     )
     .unwrap();
-    let k0 = first + 4;
     let next = schedule.times(k0 + 1).unwrap().start;
     let (mut donor, copier) = donor::donor(64);
     assert!(donor.request(next));
@@ -3298,6 +3354,7 @@ fn donor_copy(copy_ns: u64) {
             },
         },
         clock: &clock,
+        compute: 2 * MS,
         copying: k0,
         copy: copy_ns,
         ticks: vec![],
@@ -3330,7 +3387,11 @@ fn donor_copy(copy_ns: u64) {
     let fates = fates(&mut reports);
     assert!(fates.len() >= 8, "{fates:?}");
     for &(tick, fate) in &fates {
-        assert_eq!(fate, Fate::Committed, "tick {tick}, a copy of {copy_ns} ns");
+        let expected = match tick.checked_sub(k0) {
+            Some(i @ (0 | 1)) => fates_k0[i as usize],
+            _ => Fate::Committed,
+        };
+        assert_eq!(fate, expected, "tick {tick}, a copy of {copy_ns} ns");
     }
 }
 

@@ -33,6 +33,8 @@ pub struct Config {
     pub free_block: u16,
     #[mfdk(change = breaking, default = 8, range = 0..=8)]
     pub zero_block: u16,
+    #[mfdk(change = breaking, default = 1024, range = 512..=1024)]
+    pub long_block: u16,
     #[mfdk(change = key, default = 0)]
     pub level: u8,
     #[mfdk(change = breaking, default = 2, range = 1..=16, provisional)]
@@ -366,6 +368,29 @@ component!(SingletonAboveTheCeiling, St, |d: &mut Describe| short_tick(
     Profile::singleton(),
     1 << 30
 ));
+/// An `unbounded` 48 kHz lockstep component in blocks of 512 to 1024
+/// samples computing 9 ms at 1024, with `signal` bytes of signal state.
+/// The donor's copy has 5.5 ms of slack at 512 and 4.33 ms at 1024, but
+/// 2_406_250 ns at 864, an 18 ms tick: 4_812_500 bytes at 2 GB/s.
+fn long_tick(d: &mut Describe, signal: u64) {
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(signal)
+        .profile(LOCKSTEP);
+    d.domain(TICK)
+        .rate(Rate::lit(48_000, 1))
+        .block(Expr::param(Config::LONG_BLOCK))
+        .execution(Exec::HardRt)
+        .compute_us(9_000);
+    d.output(Out::<Audio>::new("mix"))
+        .domain(TICK)
+        .format("audio/float32")
+        .identity(Identity::L3)
+        .geometry(Geometry::audio(Expr::lit(2)));
+}
+component!(LongCopyWithin, St, |d: &mut Describe| long_tick(
+    d, 4_812_500
+));
+component!(LongCopyOver, St, |d: &mut Describe| long_tick(d, 4_812_501));
 component!(UnboundedUndeclared, St, |d: &mut Describe| {
     base(d);
     d.state_class(StateClass::Unbounded);
@@ -375,10 +400,10 @@ component!(StatelessDeclared, St, |d: &mut Describe| {
     d.signal_state_max_bytes(SIGNAL);
 });
 
-// A donor's tick thread copies its signal state in the idle time after a
-// tick, so a redundant profile declares no more than the shortest tick's
-// slack lets it copy at 2 GB/s, and no more than 256 MiB. A singleton has
-// no donor.
+// A donor's tick thread copies its signal state once a tick settled and
+// before the next one computes, so a redundant profile declares no more
+// than the least slack lets it copy at 2 GB/s, and no more than 256 MiB.
+// A singleton has no donor.
 #[test]
 fn the_largest_signal_state_fits_the_donors_copy() {
     let at = "/components/0/state/signalMaxBytes";
@@ -392,6 +417,13 @@ fn the_largest_signal_state_fits_the_donors_copy() {
     assert!(e.reason.contains("256 MiB"), "{e}");
     descriptor::descriptor::<CopyOverSingleton>().unwrap();
     descriptor::descriptor::<SingletonAboveTheCeiling>().unwrap();
+    // An audio tick settles by the next one's due or by its own withhold
+    // instant, b + w after its due, so the slack is least between the
+    // smallest and the largest block, where the tick is b + w long.
+    descriptor::descriptor::<LongCopyWithin>().unwrap();
+    let e = descriptor::descriptor::<LongCopyOver>().unwrap_err();
+    assert_eq!(e.at, at);
+    assert!(e.reason.contains("block 864"), "{e}");
     for e in [
         descriptor::descriptor::<UnboundedUndeclared>(),
         descriptor::descriptor::<StatelessDeclared>(),

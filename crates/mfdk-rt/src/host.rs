@@ -80,9 +80,11 @@ impl<S> Class3<S> {
     /// Copies `state`, the state after tick `k0`, for a donor's request
     /// whose horizon `next`, the start of tick `k0 + 1`, reached, once the
     /// state is the set's. Run once tick `k0` has settled
-    /// ([`Step::settled`]), so the copy takes the idle time before tick
-    /// `k0 + 1` and delays neither tick `k0`'s commit nor a later tick's
-    /// compute. Allocates and frees nothing.
+    /// ([`Step::settled`]), so the copy delays no commit of tick `k0`; tick
+    /// `k0 + 1` computes from its end, within its latency bound for a copy
+    /// admission bounds
+    /// ([`mfdk_describe::descriptor::Admission::check_copy`]). Allocates
+    /// and frees nothing.
     pub fn copy(&mut self, state: &mut S, k0: u64, next: u64) {
         if self.built.load(Ordering::Relaxed)
             && let Some(s) = (self.snapshot)(state)
