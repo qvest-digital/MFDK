@@ -75,8 +75,9 @@ sequenceDiagram
   of the joiner's key and config hash, built and not diverged, a
   committing one first. The core travels on the transfer channel
   (`Network::core`, `Endpoint::donate`): a head, then the bytes in
-  chunks of 1 MiB. A core of more than `CORE_MAX` bytes (256 MiB), or
-  of another `COMPUTE_VERSION`, or one that does not decode, is refused
+  chunks of 1 MiB. A core of more than the declared
+  `state.signalMaxBytes`, which is at most `CORE_MAX` (256 MiB), or of
+  another `COMPUTE_VERSION`, or one that does not decode, is refused
   for good and the joiner rebuilds.
 - **Replay.** The replay's copy of the command log takes the seed's
   state and every committed entry above it, tick by tick in apply order
@@ -121,6 +122,42 @@ sequenceDiagram
   copy fail the attempt too. Each of these retries on a fresh seed and
   core after the backoff; a refused core and an error the live state
   refuses as well do not.
+
+### The donor's copy
+
+The core is the signal state's raw bytes as `Snapshot` copies them
+([Declarations](../reference/declarations.md#field-types)). The donor's
+tick thread takes the copy between two ticks, and the control side
+encodes the core from it off RT (`mfdk_rt::donor`):
+
+```mermaid
+sequenceDiagram
+    participant C as donor's control side
+    participant T as donor's tick thread
+    C->>T: request(horizon), with the buffer
+    T->>T: boundary after k0, next tick before the horizon: nothing
+    T->>T: boundary after k0, next tick at or after it: copy
+    T-->>C: k0, next, the bytes or too large, with the buffer
+    C->>C: Core { k0, next, COMPUTE_VERSION, bytes }, sent in chunks
+```
+
+- **Buffer.** One buffer of `state.signalMaxBytes`, allocated with
+  every page written at start, before the process locks its memory, so
+  the copy allocates nothing and takes no page fault. It travels with
+  the request and back with the copy: one core at a time.
+- **No late tick.** The tick thread never waits for a request.
+  Admission bounds the declared size so that its copy at 2 GB/s fits
+  the tick's slack ([Descriptor](../reference/descriptor.md#admission)).
+- **Too large.** A state whose copy needs more than the buffer is not
+  copied; the answer carries its size, and the donor refuses the core.
+- **Install.** The joiner checks the version (`Core::check`) and reads
+  the core over a state built with `Default` (`signal::restore`), off
+  RT: a skipped field keeps its default, a list takes the core's length
+  and capacity, and a boxed slice the core's length. The tick thread
+  allocates nothing but may move an allocation between fields, so a
+  list's capacity and a boxed slice's length need not be the ones its
+  own `Default` gave it. A core refused there leaves the state partly
+  overwritten, no state to run.
 
 ### The replay thread and the hand-off
 

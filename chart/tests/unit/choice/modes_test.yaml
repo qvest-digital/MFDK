@@ -31,3 +31,13 @@ tests:
     asserts:
       - equal: {path: spec.preference, value: Ordered}
       - equal: {path: spec.skewBudget, value: 60.4ms}
+  - it: holds three copies of the signal state at lockstep N
+    values: [modes/choice/n.yaml]
+    documentSelector: *engine
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits.memory', value: 294Mi}
+  - it: holds one copy of the signal state as a singleton, which transfers no core
+    values: [modes/choice/1.yaml]
+    documentSelector: *engine
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].resources.limits.memory', value: 268Mi}

@@ -1091,6 +1091,8 @@ version = "0.0.0"
 dependencies = [
  "heapless",
  "libc",
+ "mfdk",
+ "mfdk-rt",
  "mfdk-time",
  "openraft",
  "postcard",

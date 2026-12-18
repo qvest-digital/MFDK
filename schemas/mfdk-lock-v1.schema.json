@@ -20,6 +20,7 @@
         "computeVersion": {"type": "integer", "minimum": 0},
         "derivationVersion": {"type": "integer", "minimum": 0},
         "stateMaxBytes": {"type": "integer", "minimum": 1},
+        "signalMaxBytes": {"type": "integer", "minimum": 1},
         "depths": {"type": "object", "additionalProperties": {"enum": [1, 2, 3]}},
         "extensions": {"type": "array"},
         "backends": {"type": "array"}

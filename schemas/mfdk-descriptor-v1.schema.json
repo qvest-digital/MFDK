@@ -332,8 +332,12 @@
             "class": {"enum": ["stateless", "unbounded"]},
             "version": {"$ref": "#/$defs/count"},
             "maxBytes": {"type": "integer", "minimum": 1},
+            "signalMaxBytes": {"type": "integer", "minimum": 1},
             "type": {"$ref": "#/$defs/type"}
-          }
+          },
+          "if": {"properties": {"class": {"const": "unbounded"}}},
+          "then": {"required": ["signalMaxBytes"]},
+          "else": {"properties": {"signalMaxBytes": false}}
         },
         "domains": {
           "type": "object",

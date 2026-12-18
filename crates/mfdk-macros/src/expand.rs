@@ -757,6 +757,74 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
     })
 }
 
+/// `#[derive(Snapshot)]`.
+pub fn snapshot(input: &DeriveInput) -> Result<TokenStream> {
+    no_generics(input)?;
+    let name = &input.ident;
+    if let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("mfdk")) {
+        return Err(Error::new_spanned(
+            attr,
+            "Snapshot takes `#[mfdk(skip)]` on a field only",
+        ));
+    }
+    let Data::Struct(data) = &input.data else {
+        return Err(Error::new(name.span(), "Snapshot derives on a struct"));
+    };
+    let krate = krate();
+    let k = quote!(#krate::signal);
+    let (mut copies, mut restores) = (Vec::new(), Vec::new());
+    for (i, f) in data.fields.iter().enumerate() {
+        let mut skip = false;
+        attrs::each(&f.attrs, &["skip"], |_, _| {
+            skip = true;
+            Ok(())
+        })?;
+        if skip {
+            continue;
+        }
+        let member = match &f.ident {
+            Some(ident) => quote!(#ident),
+            None => {
+                let index = syn::Index::from(i);
+                quote!(#index)
+            }
+        };
+        let ty = &f.ty;
+        let (field, field_mut) = (quote!(&self.#member), quote!(&mut self.#member));
+        copies.push(quote_spanned!(ty.span()=> <#ty as #k::Snapshot>::copy(#field, out);));
+        restores
+            .push(quote_spanned!(ty.span()=> <#ty as #k::Snapshot>::restore(#field_mut, input)?;));
+    }
+    let (out, input) = if copies.is_empty() {
+        (quote!(_), quote!(_))
+    } else {
+        (quote!(out), quote!(input))
+    };
+    // A joiner builds a signal state, and a list grows by an item, with
+    // `Default`.
+    let blank = quote_spanned!(name.span()=> <#name as ::core::default::Default>::default());
+    Ok(quote! {
+        #[automatically_derived]
+        impl #k::Snapshot for #name {
+            fn copy(&self, #out: &mut #k::Writer<'_>) {
+                #(#copies)*
+            }
+
+            fn restore(
+                &mut self,
+                #input: &mut #k::Reader<'_>,
+            ) -> ::core::result::Result<(), #k::Undecodable> {
+                #(#restores)*
+                ::core::result::Result::Ok(())
+            }
+
+            fn blank() -> #name {
+                #blank
+            }
+        }
+    })
+}
+
 /// `#[mfdk::function(name = "..", compute_version = N)]`.
 pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     let mut name: Option<LitStr> = None;

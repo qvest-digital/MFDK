@@ -20,13 +20,14 @@ mfdk:
   component:
     name: "choice"
     replicas: 3
-  descriptorDigest: "sha256:7c84c95db0dcb31c79ce178f1f84812b41d7bc7a3e7c054ae1e28ea9ddfbd837"
+  descriptorDigest: "sha256:9dd98922011b25b16bc218eb21b9be1585659cc4995463ca7378f2c22e51d0c3"
   devices: []
   function: "choice"
-  hardRtDomains: 0
+  hardRtDomains: 1
   io: []
   memory:
     heapMiB: 10
+    signalMiB: 1
     storeMiB: 24
   nmos: true
   outputs:
@@ -65,7 +66,7 @@ resources:
   cpu: ""
   memoryBaseMiB: 256
 rt:
-  mode: "none"
+  mode: "capabilities"
   smt: true
 startup:
   maxSeconds: 60

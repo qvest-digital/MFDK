@@ -178,6 +178,7 @@ two files.
 | profile | singleton |
 | replicas | 3 within 3 to 7, written only where lockstep is offered |
 | state class, maxBytes | `stateless`, 1048576 |
+| state signalMaxBytes | none: an `unbounded` component declares it |
 | domain block, depth | 1, 1 |
 | domain execution | `soft-rt-pull` for a tick of 10 ms or more, else `hard-rt` |
 | domain paramsPool maxBytes | 16777216 |
@@ -242,6 +243,10 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   60, or a reference essence that names no output;
 - an `unbounded` component on a `soft-rt-pull` domain, which has no
   tick boundary to snapshot its signal state at;
+- an `unbounded` component without `signal_state_max_bytes`, a
+  `stateless` one with it, or a value of zero; on a profile offering
+  lockstep or 2 + W, a value above 256 MiB, the largest core a donor
+  sends, or one whose copy fails the copy check below;
 - an audio output of a profile offering lockstep or 2 + W that is not
   at L3, a followed video input without a static frame cap, an event
   output whose envelope, `8 + capacity x (2 + maxEventBytes)` bytes,
@@ -276,6 +281,17 @@ accepted block; a smaller block takes it scaled linearly.
 | latency | C + J <= the latency bound below, J taken as 0 | `computeUs` |
 | throughput | C + f <= tau: the compute and the fence fit the tick | `computeUs` |
 | half tick | an `unbounded` component offering lockstep or 2 + W computes within half a tick | `computeUs` |
+| donor's copy | an `unbounded` component offering lockstep or 2 + W copies `signalMaxBytes` at 2 GB/s within the slack `min(tau + b - 2C, (1 + budget) tau - C)` | `state/signalMaxBytes` |
+
+The copy check is `Admission::check_copy`. A donor's tick thread copies
+its signal state between two ticks and no tick is withheld for it: b is
+the latency bound below, so the tick after the copy keeps it, and the
+catch-up budget is 1 tick for a discrete domain and 2 for audio, which
+the donor keeps. At 48 kHz with 1 ms blocks and half a tick of compute
+the slack is 2.5 ms, a copy of 5 MB; at 25/1 with 20 ms of compute it is
+10 ms, 20 MB. 2 GB/s is the rate of a `memcpy`; a list of a type
+deriving `Snapshot` copies slower, which the check does not see
+([Declarations](declarations.md#field-types)).
 
 w is the contact window, 8 ms, and tau the tick. A domain with a video,
 data or event output is discrete; any other is audio.
@@ -354,7 +370,8 @@ out. An omitted and an explicit default hash alike, and a doc edit keeps
 the digest.
 
 `key::key_components` reads the compute version, the state derivation
-version and `maxBytes`, each domain's depth, the names of the
+version and `maxBytes`, an `unbounded` component's `signalMaxBytes`,
+each domain's depth, the names of the
 content-affecting extensions and the device backends from a descriptor.
 `key::compatibility_key` adds the booking's `key` values and the facts
 of the core and the binary, which the caller passes as `key::Core`; its

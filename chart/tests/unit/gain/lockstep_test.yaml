@@ -43,7 +43,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].resources
-          value: {requests: {cpu: "4", memory: 291Mi}, limits: {cpu: "4", memory: 291Mi}}
+          value: {requests: {cpu: "4", memory: 297Mi}, limits: {cpu: "4", memory: 297Mi}}
       - equal:
           path: spec.template.spec.containers[0].securityContext
           value: {allowPrivilegeEscalation: true, readOnlyRootFilesystem: true, capabilities: {drop: [ALL], add: [SYS_NICE, IPC_LOCK]}}
@@ -62,7 +62,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].resources
-          value: {requests: {cpu: "1", memory: 291Mi}, limits: {memory: 291Mi}}
+          value: {requests: {cpu: "1", memory: 297Mi}, limits: {memory: 297Mi}}
       - equal: {path: 'spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation', value: false}
       - notExists: {path: 'spec.template.spec.containers[0].securityContext.capabilities.add'}
   - it: merges an L3 audio output in member order without a skew budget

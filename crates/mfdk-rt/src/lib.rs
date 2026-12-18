@@ -17,6 +17,8 @@
 //!   before the process exits.
 //! - [`replay`]: the replay thread of a class-3 join, and [`handoff`],
 //!   the slot that hands its signal state to the tick thread.
+//! - [`donor`]: a class-3 donor's copy of its signal state on the tick
+//!   thread.
 //!
 //! `docs/concepts/scheduler.md` describes the threads and rings.
 
@@ -33,6 +35,7 @@
 
 pub mod accept;
 pub mod clock;
+pub mod donor;
 pub mod fault;
 pub mod fpenv;
 pub mod gate;

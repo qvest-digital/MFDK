@@ -4,7 +4,8 @@
 //! ```text
 //!   descriptor --+-- each command entry, docs left out ------> command digest
 //!                |
-//!                +-- versions, maxBytes, depths, content-
+//!                +-- versions, maxBytes, signalMaxBytes,
+//!                |   depths, content-
 //!                |   affecting extensions, devices
 //!                |   (the lock's key components) ----------+
 //!   booking -----+-- `key` values -------------------------+--> compatibility key
@@ -66,7 +67,8 @@ pub fn command_digest(command: &Command) -> Result<String, VocabError> {
 
 /// The components of the compatibility key a descriptor fixes: the
 /// compute and derivation versions, the state bound, each domain's depth,
-/// the names of the content-affecting extensions and the device backends.
+/// the names of the content-affecting extensions and the device backends,
+/// and an `unbounded` component's largest signal state.
 ///
 /// ```
 /// use mfdk_describe::key::key_components;
@@ -107,14 +109,18 @@ pub fn key_components(descriptor: &Value) -> Value {
         .map(|devices| devices.iter().map(|d| d["backend"].clone()).collect())
         .unwrap_or_default();
     let extensions: Vec<&Value> = content_affecting(descriptor).collect();
-    json!({
+    let mut key = json!({
         "computeVersion": descriptor["function"]["computeVersion"],
         "derivationVersion": component["state"]["version"],
         "stateMaxBytes": component["state"]["maxBytes"],
         "depths": depths,
         "extensions": extensions,
         "backends": backends,
-    })
+    });
+    if let Some(bytes) = component["state"].get("signalMaxBytes") {
+        key["signalMaxBytes"] = bytes.clone();
+    }
+    key
 }
 
 /// The names of the extensions of `descriptor` that change content; one
@@ -449,10 +455,11 @@ mod tests {
             "breaking"
         );
 
-        let edits: [fn(&mut Value); 7] = [
+        let edits: [fn(&mut Value); 8] = [
             |d| d["function"]["computeVersion"] = 2.into(),
             |d| d["components"][0]["state"]["version"] = 2.into(),
             |d| d["components"][0]["state"]["maxBytes"] = 2048.into(),
+            |d| d["components"][0]["state"]["signalMaxBytes"] = 4096.into(),
             |d| d["components"][0]["domains"]["audio"]["depth"] = 2.into(),
             |d| d["extensions"][0]["contentAffecting"] = false.into(),
             |d| d["extensions"][1]["contentAffecting"] = true.into(),

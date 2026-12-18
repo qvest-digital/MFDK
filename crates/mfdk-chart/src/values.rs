@@ -292,6 +292,11 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "storeMiB": mib(mul("the store", 2, store_bound)?),
         },
     }));
+    // An engine of a redundant booking holds the live signal state, a core
+    // in transfer and the replay's copy; a singleton holds the live one.
+    if let Some(signal) = component["state"]["signalMaxBytes"].as_u64() {
+        fixed["memory"]["signalMiB"] = mib(signal).into();
+    }
     if let [only] = d["platforms"]["values"]
         .as_array()
         .map(Vec::as_slice)

@@ -1,5 +1,6 @@
 //! The RT halves of the rings, the params feed with its input changes, the
-//! hand-off slot and the writer token make no allocation and no free. Under
+//! hand-off slot, the donor's copy and the writer token make no allocation
+//! and no free. Under
 //! RealtimeSanitizer (`--cfg mfdk_rtsan`) the same code also makes no
 //! blocking call, and an allocation aborts.
 
@@ -12,7 +13,9 @@
 
 use std::hint::black_box;
 
+use mfdk_describe::signal::restore;
 use mfdk_describe::tick::InputState;
+use mfdk_rt::donor::donor;
 use mfdk_rt::fault::{Record, Stage};
 use mfdk_rt::gate::{Counting, rt};
 use mfdk_rt::handoff::{Answer, slot};
@@ -94,6 +97,44 @@ fn handing_the_state_over_frees_nothing_on_the_tick_thread() {
     assert_eq!(n, 0);
     assert!(!taken);
     assert!(matches!(giver.answer(), Some(Answer::Missed(o)) if o.at == 4));
+}
+
+/// The minor page faults the calling thread took so far.
+fn minor_faults() -> i64 {
+    // SAFETY: a zeroed rusage is valid, and getrusage only writes it.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid out-pointer for the call.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
+        0
+    );
+    usage.ru_minflt
+}
+
+// The tick thread copies a signal state into the donor's buffer of 8 MiB,
+// filling it to its last byte; every page the buffer spans was written
+// when it was made, which the allocator may place off a page boundary.
+// No allocation, no free and no page fault, so the copy costs only its
+// bytes.
+#[test]
+fn the_donors_copy_allocates_nothing_and_takes_no_page_fault() {
+    // The list's length and capacity take 16 bytes of the core.
+    let len = (8 << 20) - 16;
+    let mut state: Vec<u8> = Vec::with_capacity(len);
+    state.extend((0..len).map(|i| (i % 251) as u8));
+    let (mut donor, mut copier) = donor(8 << 20);
+    assert!(donor.request(40));
+    let before = minor_faults();
+    let ((early, copied), n) = rt(|| (copier.copy(0, 20, &state), copier.copy(1, 40, &state)));
+    let faults = minor_faults() - before;
+    assert_eq!(n, 0);
+    assert_eq!(faults, 0, "the copy faulted pages in");
+    assert!(!early && copied);
+    let core = donor.copied().unwrap().unwrap();
+    assert_eq!(core.bytes.len(), 8 << 20);
+    let mut joiner: Vec<u8> = Vec::new();
+    restore(&mut joiner, core.bytes).unwrap();
+    assert!(joiner == state);
 }
 
 // The tick thread enters each call of `process` on its slot of the fault

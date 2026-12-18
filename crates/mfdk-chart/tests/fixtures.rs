@@ -8,7 +8,7 @@
 
 use mfdk::{
     Arch, Audio, Backend, Caps, Component, Data, Describe, Device, Domain, Exec, Expr, Geometry,
-    Identity, In, Mode, Nmos, Out, OutFamily, Platform, Profile, Rate, Video,
+    Identity, In, Mode, Nmos, Out, OutFamily, Platform, Profile, Rate, StateClass, Video,
 };
 use mfdk_chart::{CONTRACT, Options, readiness, render};
 use mfdk_describe::descriptor::descriptor;
@@ -91,6 +91,8 @@ fixture!(single::Single, "single", |d| {
 
 fixture!(gain::Gain, "gain", |d| {
     d.profile(Profile::lockstep()).replicas(3, 3..=5);
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(2 << 20);
     d.domain(TICK)
         .rate(Rate::lit(48_000, 1))
         .block(48)
@@ -106,8 +108,13 @@ fixture!(gain::Gain, "gain", |d| {
 
 fixture!(choice::Choice, "choice", |d| {
     d.profile(Profile::per_booking(Mode::Lockstep));
+    d.state_class(StateClass::Unbounded)
+        .signal_state_max_bytes(1 << 20);
     d.nmos(Nmos::on());
-    d.domain(TICK).rate(Rate::lit(25, 1)).compute_us(1_000);
+    d.domain(TICK)
+        .rate(Rate::lit(25, 1))
+        .execution(Exec::HardRt)
+        .compute_us(1_000);
     d.output(Out::<Data>::new("score"))
         .domain(TICK)
         .format("video/smpte291")
