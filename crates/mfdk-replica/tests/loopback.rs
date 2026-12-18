@@ -136,7 +136,7 @@ impl<S: State + Clone> Voter<S> {
 /// A listener on a reserved address, which a voter restarted on it binds
 /// again once the listener closed.
 async fn listener() -> TcpListener {
-    TcpListener::bind(port::reserve()).await.unwrap()
+    TcpListener::bind(port::free()).await.unwrap()
 }
 
 /// Voters 1, 2 and 3: 1 starts the set alone and promotes the others from
@@ -830,7 +830,7 @@ impl Contacts {
     async fn start<S>(ca: &Ca, voters: &[Voter<S>], links: bool) -> Contacts {
         let listeners: Vec<_> = voters
             .iter()
-            .map(|_| std::net::TcpListener::bind(port::reserve()).unwrap())
+            .map(|_| std::net::TcpListener::bind(port::free()).unwrap())
             .collect();
         let addrs: Vec<_> = listeners
             .iter()
@@ -1945,7 +1945,7 @@ mod two_plus_w {
     }
 
     fn bind() -> (std::net::TcpListener, String) {
-        let l = std::net::TcpListener::bind(port::reserve()).unwrap();
+        let l = std::net::TcpListener::bind(port::free()).unwrap();
         let addr = l.local_addr().unwrap().to_string();
         (l, addr)
     }

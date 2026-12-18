@@ -22,7 +22,7 @@ use mfdk_rt::schedule::Times;
 use mfdk_runtime::replica::{ContactFence, Decider, Replica, Setup};
 use mfdk_runtime::start;
 use mfdk_time::Harness;
-use port::reserve;
+pub use port::free;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -79,7 +79,7 @@ impl Set {
                 };
                 let store = Store::open(&dir.path().join(&slot), store_bound(MAX_STATE)).unwrap();
                 let incarnation = store.incarnation(|| u64::from(k) + 1).unwrap();
-                (node_id(CLUSTER, &slot, incarnation), reserve(), reserve())
+                (node_id(CLUSTER, &slot, incarnation), free(), free())
             })
             .collect();
         Set {

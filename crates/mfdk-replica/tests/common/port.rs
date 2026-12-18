@@ -20,7 +20,7 @@ fn ephemeral() -> u32 {
 /// outgoing connection. This one lies below that range, and no two calls
 /// of one process return it: each takes the next port from an offset of
 /// the process id, and skips one a probe bind finds taken.
-pub fn reserve() -> String {
+pub fn free() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let span = ephemeral()
         .checked_sub(FIRST)
@@ -44,7 +44,7 @@ pub fn reserve() -> String {
 #[test]
 fn reserved_addresses_are_distinct_and_below_the_ephemeral_range() {
     let ports: Vec<u16> = (0..256)
-        .map(|_| reserve().parse::<std::net::SocketAddr>().unwrap().port())
+        .map(|_| free().parse::<std::net::SocketAddr>().unwrap().port())
         .collect();
     let low = ephemeral();
     assert!(ports.iter().all(|&p| u32::from(p) < low), "{ports:?}");

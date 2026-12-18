@@ -25,7 +25,7 @@ use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlGrainInfo};
 use openraft::{EntryPayload, RaftLogReader};
-use port::reserve;
+use port::free;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
@@ -350,7 +350,7 @@ impl Set {
             .map(|(slot, incarnation)| {
                 let store = Store::open(&dir.join(slot), store_bound(1 << 20)).unwrap();
                 let incarnation = store.incarnation(|| incarnation).unwrap();
-                (node_id(CLUSTER, slot, incarnation), reserve(), reserve())
+                (node_id(CLUSTER, slot, incarnation), free(), free())
             })
             .collect();
         let peers = |k: usize| {
