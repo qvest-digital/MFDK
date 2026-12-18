@@ -112,11 +112,14 @@ An L2 output is not hashed: its replicas compute alike, not bit for
 bit, so it records no unit and no verdict judges it. Once the lane
 finds another writer of an output's member flow, no more units of that
 output are recorded. A member flow that does not read back is logged
-and not hashed; the process runs on. The supervisor queues committed
-ticks for the verifier, at most the ticks of as many units as a report
-carries, and never waits on it. It counts each tick it could not queue
-and logs the count at most once a second, `<n>` the ticks since the
-line before:
+and not hashed, and the process runs on. The output then records no
+unit on this replica, so while the replica has not withdrawn the
+leader gives no unit verdict on that output for the whole set, and no
+hash of that output resumes the replica. The supervisor queues
+committed ticks for the verifier, at most the ticks of as many units as
+a report carries, and never waits on it. It counts each tick it could
+not queue and logs the count at most once a second, `<n>` the ticks
+since the line before:
 `mfdk: <n> committed ticks not hashed: the verifier fell behind`.
 
 ### Verdicts
