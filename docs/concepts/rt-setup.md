@@ -62,7 +62,7 @@ decides what each costs.
 | `slack` | timer slack 1 ns | every thread |
 | `pin` | the thread's CPU from the plan | hard-rt tick threads, when the plan pins |
 | `fifo` | SCHED_FIFO at the thread's priority (see the scheduler's priorities) | tick, clock and contact threads |
-| `signals` | every signal blocked | every thread |
+| `signals` | every signal blocked but SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, which a fault raises: the kernel forces a blocked hardware fault to its default action, past the fault record's handler | every thread |
 
 A refused SCHED_FIFO tells its cause apart: no CAP_SYS_NICE and an RT
 priority limit below the priority, or the permission held and the kernel

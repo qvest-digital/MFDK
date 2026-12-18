@@ -19,8 +19,8 @@ use std::ffi::CStr;
 use std::path::Path;
 use std::{env, fmt, fs, io, mem, ptr};
 
-use crate::fpenv;
 use crate::host::{Class, run_fifo};
+use crate::{fault, fpenv};
 
 /// What became of one step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,17 +217,23 @@ pub fn thread(t: &Thread, r: &mut Report) {
             },
         );
     }
-    // SAFETY: `all` is a valid sigset_t that sigfillset initialises before
-    // pthread_sigmask reads it, and no old set is asked for.
+    // The asynchronous signals only: the kernel forces a hardware fault
+    // the thread blocks to its default action, past the fault record's
+    // handler.
+    // SAFETY: `set` is a valid sigset_t that sigfillset initialises before
+    // sigdelset and pthread_sigmask read it, and no old set is asked for.
     let blocked = unsafe {
-        let mut all = mem::zeroed::<libc::sigset_t>();
-        libc::sigfillset(&mut all);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &all, ptr::null_mut())
+        let mut set = mem::zeroed::<libc::sigset_t>();
+        libc::sigfillset(&mut set);
+        for sig in fault::SIGNALS {
+            libc::sigdelset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &set, ptr::null_mut())
     };
     r.push(
         "signals",
         match blocked {
-            0 => Step::Active("all blocked".into()),
+            0 => Step::Active("all but the fault signals blocked".into()),
             errno => Step::Degraded(format!(
                 "pthread_sigmask: {}",
                 io::Error::from_raw_os_error(errno)
