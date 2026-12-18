@@ -12,6 +12,7 @@ use mfdk_replica::NodeId;
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::observe::COMMIT_NS;
+use mfdk_replica::report::UnitRecord;
 use mfdk_rt::lane::Fence;
 use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
@@ -339,6 +340,85 @@ fn the_leader_names_a_ready_engine_first() {
         until("a ready engine stayed behind one that is not", &|| {
             rank(mid) == 1 && rank(low) == 2
         });
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The leader judges each unit the baseline reports once every engine
+// reported it. The engines withdraw on the ticks they withhold at the
+// start, and each resumes once a naming puts it first or a unit it hashed
+// equals every peer's that committed it. Once a baseline is named and no
+// engine is withdrawn, the engine whose hash of a unit differs from the
+// other two is named alone in a `UnitVerdict` for that unit and diverges,
+// and the two stay in. Every wait is for an event; the one deadline
+// catches a hang.
+#[test]
+fn the_leader_diverges_the_engine_whose_unit_differs() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let rate = mfdk_time::Rate::new(50, 1).unwrap();
+    let splices = [mfdk_replica::baseline::Splice::new(0, rate, 1, false)];
+    let lead_min = COMMIT_NS + TIMING.w + 2 * TIMING.g + TIMING.m;
+    let stop = AtomicBool::new(false);
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within 120 s");
+    // Each engine hashes the grain of each tick before deciding it; the
+    // tick and whether each engine committed it.
+    let mut tick = 0;
+    let mut next = |fences: &mut _, hashes: [u64; 3]| {
+        tick += 1;
+        for (r, hash) in replicas.iter().zip(hashes) {
+            let record = UnitRecord {
+                output: 0,
+                unit: tick,
+                hash,
+                fingerprint: 1,
+                whole: true,
+            };
+            r.exchange.with(|c, _| c.record_unit(record));
+        }
+        (tick, decide(fences, tick, [0, 0, 0]).0)
+    };
+    while next(&mut fences, [0, 0, 0]).1 != [true; 3] {
+        alive("a tick every engine committed");
+    }
+    let state = |k: usize| {
+        replicas[k]
+            .exchange
+            .with(|c, now| (c.baseline(now), c.withdrawn(), c.diverged()))
+    };
+    let ids: Vec<NodeId> = replicas.iter().map(|r| r.id).collect();
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        for r in &replicas {
+            let (splices, stop) = (&splices, &stop);
+            s.spawn(move || r.lead(&mfdk_time::Harness, splices, (rate, lead_min), stop));
+        }
+        while (0..3).any(|k| matches!(state(k), (None, ..) | (_, Some(_), _))) {
+            alive("a baseline with every engine in");
+            next(&mut fences, [0, 0, 0]);
+        }
+        let (unit, _) = next(&mut fences, [5, 5, 6]);
+        while !state(2).2 {
+            alive("engine 2 diverged");
+            next(&mut fences, [0, 0, 0]);
+        }
+        let verdicts: Vec<(u64, Vec<NodeId>)> = log(&replicas[2])
+            .iter()
+            .filter_map(|e| match &e.payload {
+                EntryPayload::Normal(bytes) => match Entry::decode(bytes).ok()?.body {
+                    Body::UnitVerdict { unit, diverged, .. } => Some((unit, diverged)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verdicts, [(unit, vec![ids[2]])]);
+        assert!(!state(0).2 && !state(1).2);
     });
     for r in replicas {
         r.stop();

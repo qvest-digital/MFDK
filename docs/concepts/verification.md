@@ -92,9 +92,10 @@ The leader judges a unit once every engine that has not withdrawn
 reported it. Among the replicas whose entry digest equals the
 baseline's, a strict majority hash wins and the others are named in a
 `UnitVerdict`; without one, as always with two engines, the baseline's
-hash wins and the disagreement is alarmed. A replica named diverges on
-the commit and withholds until a resync. A withdrawn replica's hash
-takes no part, so it is not named again.
+hash wins and the disagreement is alarmed, logged as
+`mfdk: output <o> unit <u>: no strict majority hash`. A replica named
+diverges on the commit and withholds until a resync. A withdrawn
+replica's hash takes no part, so it is not named again.
 
 ### Resume
 

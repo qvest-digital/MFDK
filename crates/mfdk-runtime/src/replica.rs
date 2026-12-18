@@ -400,6 +400,15 @@ impl Replica {
                 .with(|c, now| leader.name(math, c, splices, None, now))
                 .into_iter()
                 .collect();
+            // Each unit the baseline reports, once every engine did.
+            let (verdicts, alarms) = self.exchange.with(|c, now| match c.baseline(now) {
+                Some(baseline) => leader.verify(c, baseline, now),
+                None => Default::default(),
+            });
+            for (output, unit) in alarms {
+                eprintln!("mfdk: output {output} unit {unit}: no strict majority hash");
+            }
+            entries.extend(verdicts);
             let unresolved = self
                 .exchange
                 .with(|c, now| !c.unresolved_anywhere(now).is_empty());

@@ -790,11 +790,9 @@ impl Contact {
             .unwrap_or_default()
     }
 
-    /// The records of `unit` of `output` held by the peers whose status
-    /// shows they committed that tick: what a voter withdrawn or in shadow
-    /// compares its own record with to resume.
     /// The records of unit `unit` of `output` from the peers that
-    /// committed tick `tick`, the tick that completes it.
+    /// committed tick `tick`, the tick that completes it: what a voter
+    /// withdrawn or in shadow compares its own record with to resume.
     fn committed_records(
         &self,
         output: u16,
@@ -1985,6 +1983,11 @@ impl Contact {
             && self
                 .baseline_at(t)
                 .is_some_and(|o| o.at >= w && !o.late && o.ids.first() == Some(&self.me))
+    }
+
+    /// The baseline of the naming in force at `now`, its first voter.
+    pub fn baseline(&self, now: u64) -> Option<NodeId> {
+        self.baseline_at(now)?.ids.first().copied()
     }
 
     fn baseline_at(&self, t: u64) -> Option<&Order> {
