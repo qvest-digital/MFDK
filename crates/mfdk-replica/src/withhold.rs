@@ -53,7 +53,7 @@
 //!
 //! [`Commands::diverged`]: crate::timeline::Commands::diverged
 
-use crate::contact::{Contact, Evidence, Tick};
+use crate::contact::{Contact, Evidence, Tick, Timing};
 use crate::report::{Ids, Kind};
 use crate::verify::Resume;
 
@@ -121,6 +121,15 @@ pub enum Decision {
     Withheld,
 }
 
+/// The hold cap of a tick due at `due` with compute allowance `k`, under
+/// the `timing` in force at its start: its hold end `due + K + D + w`,
+/// kept by the clock offset `2g`. [`step`] keeps the tick's status in the
+/// reports until then, so past it on the leader's clock every voter has
+/// held or withheld the tick.
+pub fn hold_cap(timing: &Timing, due: u64, k: u64) -> u64 {
+    due + k + timing.d + timing.w + 2 * timing.g
+}
+
 /// Decides `c` at `now`, or `None` while it waits. A decided tick's status
 /// goes to the reports, and the entries held in time up to its start,
 /// applied by then, leave the contact core.
@@ -134,7 +143,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     let hold_end = bound + timing.w;
     // Kept past the hold end by the clock offset 2g, so every other voter
     // still sees it until it has decided the tick.
-    let until = hold_end + 2 * timing.g;
+    let until = hold_cap(&timing, t.due, c.k);
     if now < t.due + c.k {
         return None;
     }
@@ -244,7 +253,7 @@ mod tests {
 
     use super::*;
     use crate::NodeId;
-    use crate::contact::{PERIOD, Timing};
+    use crate::contact::PERIOD;
     use crate::report::{Config, Role};
 
     const MS: u64 = 1_000_000;

@@ -319,8 +319,10 @@ impl Leader {
     /// [`on_fault`] over what each engine voter reports of it
     /// ([`Contact::seen`]). `log` holds this leader's log in order, at least
     /// from the lowest index a fault falls on; a command it already holds a
-    /// verdict on is not decided again. `capped` says whether the hold cap
-    /// of the tick a command at an apply point applies in has passed.
+    /// verdict on is not decided again. `capped`, given the contact core,
+    /// says whether the hold cap ([`crate::withhold::hold_cap`]) of the tick
+    /// a command at an apply point applies in has passed. The Voids are
+    /// stamped in `term`.
     ///
     /// A Void applies at A_v, stamped as a restamp is, with the lead and the
     /// extra lead of a decision: the replicas the fault halted restore and
@@ -335,9 +337,11 @@ impl Leader {
         math: &impl IndexMath,
         contact: &mut Contact,
         log: &[(u64, Entry)],
-        capped: impl Fn(u64) -> bool,
+        capped: impl Fn(&Contact, u64) -> bool,
+        term: u64,
         now: u64,
     ) -> (Vec<Entry>, Option<u64>) {
+        self.enter(term);
         let faults = contact.faults(now);
         let engines = contact.engines();
         let halted: Vec<u64> = faults
@@ -377,7 +381,7 @@ impl Leader {
             if decided.contains(&id) || self.faulted.contains(&id) {
                 continue;
             }
-            let void = match on_fault(engines, &contact.seen(&slot, now), capped(slot.0)) {
+            let void = match on_fault(engines, &contact.seen(&slot, now), capped(contact, slot.0)) {
                 FaultVerdict::Wait => continue,
                 FaultVerdict::Void(stage) => Some((stage, apply_ns)),
                 FaultVerdict::Stands | FaultVerdict::Resync(_) => None,
@@ -1103,11 +1107,22 @@ mod tests {
         batch.push(envelope(1, None, NOW, 0), stamp).unwrap();
         let log = [(2, batch.finish())];
         let mut l = leader();
-        let (entries, alarm) = l.faults(&Harness, &mut c, &log, |_| true, NOW);
+        let (entries, alarm) = l.faults(&Harness, &mut c, &log, |_, _| true, 1, NOW);
         assert!(entries.is_empty() && alarm.is_none());
         c.set_processed(Some(NOW), None);
-        let (entries, _) = l.faults(&Harness, &mut c, &log, |_| true, NOW);
+        let (entries, _) = l.faults(&Harness, &mut c, &log, |_, _| true, 1, NOW);
         assert_eq!(entries.len(), 1, "decided once E is known");
+    }
+
+    // A leader whose first call in a new term decides faults enters that
+    // term, so its next stamp does not read the slack history and the cap
+    // mark of the term before.
+    #[test]
+    fn deciding_faults_enters_the_term() {
+        let mut l = leader();
+        l.enter(1);
+        let _ = l.faults(&Harness, &mut contact(), &[], |_, _| false, 2, NOW);
+        assert_eq!(l.term, 2);
     }
 
     // A majority of the engine voters halted at a tick that applied no
@@ -1124,7 +1139,7 @@ mod tests {
             at: NOW,
             commands: None,
         }));
-        let (entries, alarm) = leader().faults(&Harness, &mut c, &[], |_| false, NOW);
+        let (entries, alarm) = leader().faults(&Harness, &mut c, &[], |_, _| false, 1, NOW);
         assert!(entries.is_empty());
         assert_eq!(alarm, Some(NOW));
     }

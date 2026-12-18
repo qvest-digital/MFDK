@@ -585,6 +585,24 @@ impl Commands {
                 .is_some_and(|h| h.from <= t && (t < h.until || !h.voids.is_empty()))
     }
 
+    /// The tick boundaries [`Commands::halts`] is true at, as at most two
+    /// intervals `[from, to)`, `to` being `u64::MAX` while open: what a
+    /// tick thread reads instead of taking the state's lock.
+    pub fn halt_intervals(&self) -> [Option<(u64, u64)>; 2] {
+        let halt = self
+            .halt
+            .map(|(from, retry)| (from, retry.unwrap_or(u64::MAX)));
+        let hold = self.hold.as_ref().map(|h| {
+            let to = if h.voids.is_empty() {
+                h.until
+            } else {
+                u64::MAX
+            };
+            (h.from, to)
+        });
+        [halt, hold]
+    }
+
     /// The fault this replica reports: the earliest that awaits the
     /// leader's verdict, once the state reached its tick.
     pub fn fault(&self) -> Option<Fault> {
@@ -1365,6 +1383,38 @@ pub(crate) mod tests {
             }
             assert_eq!(states, [[1, 3], [1, 3]], "{stage:?}");
         }
+    }
+
+    // A tick thread reads the halt as intervals, never the state behind its
+    // lock: they halt exactly the ticks `halts` does, a retry, a hold until
+    // A_v and a hold past it while a Void is held unresolved included.
+    #[test]
+    fn the_halt_intervals_halt_the_ticks_halts_does() {
+        let agree = |c: &Commands, case: &str| {
+            for t in (0..=20).map(|i| i * S / 2) {
+                let inside = c
+                    .halt_intervals()
+                    .iter()
+                    .flatten()
+                    .any(|(from, to)| (*from..*to).contains(&t));
+                assert_eq!(inside, c.halts(t), "{case} at {t}");
+            }
+        };
+        agree(&enabled(), "no fault");
+        let halted = faulted_at_two(Stage::Process, 2 * S);
+        agree(&halted, "halted");
+        let mut retried = faulted_at_two(Stage::Process, 3 * S);
+        agree(&retried, "retrying");
+        fault_verdict(
+            &mut retried,
+            3,
+            (2 * S, 2, 1),
+            Some((Stage::Process, 6 * S)),
+        );
+        agree(&retried, "held to A_v");
+        retried.advance(7 * S, |i| i == 3, faults_on_first);
+        assert!(retried.halts(8 * S), "the Void held unresolved");
+        agree(&retried, "held past A_v");
     }
 
     // A process fault at 2 S. One replica stayed halted; another retried
