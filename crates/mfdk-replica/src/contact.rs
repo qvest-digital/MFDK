@@ -763,12 +763,14 @@ impl Contact {
     }
 
     /// Records this voter's hash of a unit for its reports, dropping the
-    /// oldest once [`UNITS`] are held.
+    /// oldest once [`UNITS`] are held, and compares the units it awaits
+    /// ([`Contact::await_unit`]) again.
     pub fn record_unit(&mut self, record: UnitRecord) {
         if self.units.is_full() {
             self.units.remove(0);
         }
         let _ = self.units.push(record);
+        self.compare_awaited();
     }
 
     /// The record of unit `unit` of `output` from each engine counted at
@@ -871,21 +873,23 @@ impl Contact {
 
     /// This voter, withdrawn or in shadow, decided `tick`, which completes
     /// `unit`, while [`Contact::unit_resume`]
-    /// waited, as it does until a peer that committed the tick reported
-    /// the unit. In shadow a tick is decided at once, before the
-    /// committers' reports of it arrive. A whole unit is compared again on
-    /// each report folded from then on, until the voter resumes, diverges
-    /// or installs a snapshot, or the unit is older than its newest
-    /// [`UNITS`] records. A unit that started before the end of the last
-    /// withheld tick, or in shadow before the first tick reported there,
-    /// is not kept: that bound never moves earlier, so it would wait for
-    /// good.
+    /// waited, as it does until this voter recorded the unit and a peer
+    /// that committed the tick reported it. A unit is hashed from what was
+    /// committed, so only once its tick is decided, and in shadow a tick
+    /// is decided at once, before the committers' reports of it arrive. A
+    /// unit is compared again on each record and each report folded from
+    /// then on, until the voter resumes, diverges or installs a snapshot,
+    /// or the unit is older than its newest [`UNITS`] records. A unit
+    /// recorded sampled, not whole, is not kept: it never decides. Nor is
+    /// one that started before the end of the last withheld tick, or in
+    /// shadow before the first tick reported there: that bound never moves
+    /// earlier, so it would wait for good.
     pub fn await_unit(&mut self, tick: &Tick, unit: Unit) {
-        let whole = |u: &UnitRecord| u.output == tick.output && u.unit == unit.index && u.whole;
+        let sampled = |u: &UnitRecord| u.output == tick.output && u.unit == unit.index && !u.whole;
         let early = self
             .withheld_end(tick.output)
             .is_some_and(|e| unit.start < e);
-        if !self.units.iter().any(whole) || early {
+        if self.units.iter().any(sampled) || early {
             return;
         }
         if self.awaited.is_full() {
@@ -3790,6 +3794,34 @@ mod tests {
             assert_eq!(cs[0].diverged(), diverged, "{hashes:?}");
             assert_eq!(cs[0].withdrawn(), diverged.then_some(0), "{hashes:?}");
         }
+    }
+
+    // A unit is hashed from what was committed, so the withdrawn voter
+    // records its own after deciding the tick, and after the committer's
+    // report arrived: its record alone decides then, equal resuming it and
+    // different diverging it. A unit it recorded sampled is not awaited.
+    #[test]
+    fn a_unit_recorded_after_its_tick_is_decided_resumes_the_voter() {
+        for (hash, diverged) in [(5, false), (6, true)] {
+            let mut cs = mesh(2);
+            cs[0].withdraw(0);
+            cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+            cs[1].record_unit(unit(TICK.index, 5));
+            cs[0].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+            round(&mut cs, 0, &[]);
+            assert_eq!(cs[0].withdrawn(), Some(0), "no record of its own yet");
+            cs[0].record_unit(unit(TICK.index, hash));
+            assert_eq!(cs[0].diverged(), diverged, "{hash}");
+            assert_eq!(cs[0].withdrawn(), diverged.then_some(0), "{hash}");
+        }
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.withdraw(0);
+        c.record_unit(UnitRecord {
+            whole: false,
+            ..unit(TICK.index, 5)
+        });
+        c.await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        assert!(c.awaited.is_empty());
     }
 
     // The end of the last withheld tick only moves later, so a unit that

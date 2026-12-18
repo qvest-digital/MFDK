@@ -129,9 +129,9 @@ pub struct InputRecord {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnitRecord {
     pub output: u16,
-    /// The index of the tick that completes the unit: a grain's own tick,
-    /// or the tick that holds an audio page's last sample. A peer's status
-    /// of that tick says whether it committed the unit.
+    /// The unit's index: a grain's tick, or an audio page's index. A
+    /// peer's status of the tick that completes the unit, the tick that
+    /// holds its last sample, says whether it committed the unit.
     pub unit: u64,
     pub hash: u64,
     /// A digest of the log entries applied in the tick.
