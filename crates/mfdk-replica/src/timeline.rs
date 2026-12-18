@@ -1888,11 +1888,11 @@ pub(crate) mod tests {
     }
 
     // A replica that faulted at 2 S and one that never did, behind when
-    // the Void of command 2 committed, reach A_v on the same state. At the
-    // same log index and the same reduced boundary their snapshots are
-    // equal: in the hold, both at S, before either takes command 3, and
-    // past it, both at 6 S. The hold is the faulted replica's own and is
-    // not in a snapshot.
+    // the Void of command 2 committed. Reduced to 4 S, inside the hold,
+    // their snapshots differ: the faulted one takes nothing in its hold,
+    // the other takes command 3. From A_v on they hold the same state, and
+    // their snapshots are equal: the hold is the faulted replica's own and
+    // is not in a snapshot.
     #[test]
     fn snapshots_of_a_faulted_and_an_unfaulted_replica_are_equal() {
         let a_v = 5 * S;
@@ -1907,8 +1907,13 @@ pub(crate) mod tests {
         behind.apply(at(2), Some(&entry)).unwrap();
         reduce_to(&mut behind, S);
         fault_verdict(&mut behind, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
-        assert!(faulted.halts(3 * S) && !behind.halts(3 * S));
-        assert_eq!(faulted.encode(), behind.encode(), "in the hold");
+        for c in [&mut faulted, &mut behind] {
+            reduce_to(c, 4 * S);
+        }
+        assert!(faulted.halts(4 * S) && !behind.halts(4 * S));
+        assert_eq!(faulted.product(), (S, &[1][..]));
+        assert_eq!(behind.product(), (4 * S, &[1, 3][..]));
+        assert_ne!(faulted.encode(), behind.encode(), "in the hold");
         for c in [&mut faulted, &mut behind] {
             reduce_to(c, 6 * S);
             c.processed(6 * S);
