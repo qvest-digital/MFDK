@@ -99,7 +99,9 @@ sequenceDiagram
   first inputs it read stay in the history less the read window:
   `prepared + lag / (speed - 1) <= history`. A replay that misses it,
   or reads an input index the history no longer holds, fails as
-  `replay_too_slow`: the joiner stays running and unready.
+  `replay_too_slow`: the joiner stays running and unready. A replay
+  judged to keep the budget ends the report (`Attempts::kept`); no
+  failure that ran no measurement does.
 - **Purge hold.** The replay holds the joiner's own purges while it
   lives, so its store keeps the entries above the seed. A snapshot of
   its own that comes due meanwhile ends the attempt: the store's log
@@ -113,13 +115,15 @@ sequenceDiagram
   than the backoff does not starve the join; only one shorter than an
   attempt does. A run of attempts in a row that each end this way
   reports join progress, the state not built and no reason, until the
-  run outlasts the history less the read window, counted from the
-  first attempt's core request: the bound the speed rule holds one
-  attempt to. From then on it reports `replay_too_slow`, as a replay
-  that cannot catch up does (`Attempts::too_slow`). A joiner that
-  reports it backs off before every attempt, whatever ended the last
-  one, so a joiner too slow to join costs its donor at most one core
-  copy per 30 s.
+  attempts of the run, each counted from its core request to its end,
+  together outlast the history less the read window: the bound the
+  speed rule holds one attempt to. From then on it reports
+  `replay_too_slow`, as a replay that cannot catch up does
+  (`Attempts::too_slow`).
+- **Backoff once too slow.** A joiner judged too slow either way backs
+  off before every later attempt until the hand-off, whatever ended
+  the last one, so it costs its donor at most one core copy per 30 s.
+  A snapshot that ends such an attempt also waits for the save.
 - **Failures.** A snapshot install, an entry the store lacks, a donor
   without a core, a transfer that failed, a decision against the copy,
   and a replayed tick that read apart, ran without the denormal mode or
