@@ -1034,6 +1034,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-example-count"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "mfdk",
+ "mfdk-mxl",
+ "mfdk-replica",
+ "mfdk-time",
+ "mxl-sys",
+ "openraft",
+ "rcgen",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [
