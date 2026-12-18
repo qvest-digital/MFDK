@@ -537,10 +537,12 @@ fn depart(
     tick: &mut u64,
 ) -> Vec<Step> {
     let r = &replicas[k];
-    // A skew budget for the departure at the design's timing, where the
-    // test's would be 100 times as long.
+    // A skew budget of 1 s, where the test's timing would give 100 times
+    // the design's. Each step below is one decided tick apart, about
+    // 40 ms, so a departure that left at A without the budget is seen
+    // well within it.
     let set = mfdk_replica::depart::Set {
-        skew: 40 * MS,
+        skew: 1000 * MS,
         ..r.departure
     };
     let mut drain = r.depart(|_| None, set);
@@ -552,10 +554,14 @@ fn depart(
             steps.push(step);
         }
         if let Step::Leave(_) = step {
-            break match steps.iter().find(|s| matches!(s, Step::Write { .. })) {
+            let a = match steps.iter().find(|s| matches!(s, Step::Write { .. })) {
                 Some(Step::Write { until }) => *until,
                 _ => panic!("no Departure committed: {steps:?}"),
             };
+            // It writes until A and withholds for the skew budget past
+            // it before it leaves.
+            assert!(tai_now() >= a + set.skew, "left within the skew budget");
+            break a;
         }
         *tick += 1;
         decide(fences, *tick, [0; 3]);
@@ -591,9 +597,16 @@ fn a_follower_departs_through_the_gate_and_the_set_commits_on() {
     leading(&replicas, || {
         let k = (leader(&replicas) + 1) % 3;
         let steps = depart(&replicas, k, &mut fences, &mut tick);
-        assert_eq!(steps[0], Step::Wait { gated: true }, "{steps:?}");
-        assert!(matches!(steps[1], Step::Write { .. }), "{steps:?}");
-        assert_eq!(steps[2..], [Step::Leave(None)]);
+        // The leader may stamp the Departure before the first step.
+        let write = steps.iter().position(|s| matches!(s, Step::Write { .. }));
+        let write = write.unwrap();
+        assert!(
+            steps[..write]
+                .iter()
+                .all(|s| *s == Step::Wait { gated: true }),
+            "{steps:?}"
+        );
+        assert_eq!(steps[write + 1..], [Step::Leave(None)]);
     });
     for r in replicas {
         r.stop();

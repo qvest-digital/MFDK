@@ -723,9 +723,10 @@ fn an_engine_outside_the_set_the_profile_allows_is_refused() {
 // A roll SIGTERMs one engine of three. The API says its pod does not run
 // the update revision, so it departs through the gate: it turns unready,
 // its Departure commits, it writes until A and leaves with exit 0, its
-// member flow removed. Every grain two engines committed is the same,
-// and the other two commit through A and on, so the merge reads no
-// splice.
+// member flow removed. If it leads, it hands the leadership over first,
+// and its successor may stamp the Departure before it waits. Every grain
+// two engines committed is the same, and the other two commit through A
+// and on, so the merge reads no splice.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn an_engine_rolled_departs_while_the_set_commits_on() {
@@ -744,16 +745,10 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
             domain.reader(&member, Format::Data, rate).unwrap()
         })
         .collect();
-    let k = 2;
-    let (child, lines) = &mut children.0[k];
-    let sent = Instant::now();
-    // SAFETY: kill reads its two integer arguments.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     // The grains each engine committed, by tick, from the SIGTERM until
     // ten ticks the other two committed after the exit.
     let mut grains: BTreeMap<u64, [Option<Vec<u8>>; 3]> = BTreeMap::new();
-    let mut exited = None;
-    loop {
+    let read = |grains: &mut BTreeMap<u64, [Option<Vec<u8>>; 3]>| {
         for (i, r) in readers.iter().enumerate() {
             let Ok(head) = r.head() else { continue };
             for t in head.saturating_sub(8)..=head {
@@ -762,42 +757,78 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
                 }
             }
         }
-        if exited.is_none()
-            && let Some(status) = child.try_wait().unwrap()
-        {
-            exited = Some((status.code(), mxl.index_at(rate, mxl.now())));
+    };
+    let k = 2;
+    let (child, lines) = &mut children.0[k];
+    // Only a hang reaches it: a departure ends within its grace, 150 s.
+    let hang = Duration::from_secs(300);
+    let sent = Instant::now();
+    // SAFETY: kill reads its two integer arguments.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let status = loop {
+        read(&mut grains);
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
         }
-        if let Some((_, at)) = exited {
-            let both = grains
-                .range(at..)
-                .filter(|(_, g)| g[0].is_some() && g[1].is_some());
-            if both.count() >= 10 {
-                break;
-            }
+        assert!(sent.elapsed() < hang, "engine {k} hangs in its departure");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let exited = mxl.index_at(rate, mxl.now());
+    // Ten ticks take 200 ms; a thousand reads take 10 s at least.
+    for n in 0.. {
+        read(&mut grains);
+        let both = grains
+            .range(exited..)
+            .filter(|(_, g)| g[0].is_some() && g[1].is_some())
+            .count();
+        if both >= 10 {
+            break;
         }
-        // A departure ends within its grace, T_gate + T_drain + 10 s.
-        assert!(
-            exited.is_some() || sent.elapsed() < Duration::from_secs(150),
-            "engine {k} still departs past its grace"
-        );
+        assert!(n < 1000, "the others committed {both} ticks after the exit");
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(exited.unwrap().0, Some(0));
-    // It turns unready at the gate, before its Departure commits.
+    assert_eq!(status.code(), Some(0));
     let said: Vec<String> = lines.iter().collect();
-    let mut order = [
-        "mfdk: departing: roll, gated",
-        "mfdk: departure: waiting at the gate",
-        "mfdk: not ready",
-        "mfdk: departure: its Departure committed, writing until ",
-        "mfdk: departure: leaving",
-    ]
-    .into_iter()
-    .peekable();
-    for l in &said {
-        order.next_if(|&p| l.starts_with(p));
-    }
-    assert_eq!(order.next(), None, "{said:#?}");
+    let departing = said
+        .iter()
+        .position(|l| l == "mfdk: departing: roll, gated")
+        .unwrap_or_else(|| panic!("{said:#?}"));
+    let steps: Vec<(usize, &str)> = said
+        .iter()
+        .enumerate()
+        .skip(departing)
+        .filter_map(|(i, l)| Some((i, l.strip_prefix("mfdk: departure: ")?)))
+        .map(
+            |(i, l)| match l.starts_with("its Departure committed, writing until ") {
+                true => (i, "write"),
+                false => (i, l),
+            },
+        )
+        .collect();
+    let names: Vec<&str> = steps.iter().map(|&(_, l)| l).collect();
+    let handed = names.first() == Some(&"handing the leadership over");
+    let rest = &names[usize::from(handed)..];
+    assert!(
+        rest == ["waiting at the gate", "write", "leaving"]
+            || (handed && rest == ["write", "leaving"]),
+        "{said:#?}"
+    );
+    // Unready from its first Wait or Write on, and so until it leaves.
+    let first = steps[usize::from(handed)].0;
+    let next = steps[usize::from(handed) + 1].0;
+    let readiness = said[departing..next]
+        .iter()
+        .rev()
+        .find(|l| l.as_str() == "mfdk: ready" || l.as_str() == "mfdk: not ready");
+    assert_eq!(
+        readiness.map(String::as_str),
+        Some("mfdk: not ready"),
+        "{said:#?}"
+    );
+    assert!(
+        !said[first..].iter().any(|l| l == "mfdk: ready"),
+        "{said:#?}"
+    );
     assert!(!said.iter().any(|l| l.contains("unfinished")), "{said:#?}");
     let a: u64 = said
         .iter()
