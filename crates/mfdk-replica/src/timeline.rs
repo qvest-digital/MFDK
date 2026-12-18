@@ -1859,6 +1859,60 @@ pub(crate) mod tests {
         assert!(c.diverged());
     }
 
+    // A fault at 2 S falls on commands 2 and 4, voided in two calls, at
+    // 4 S and at 6 S. The hold their Voids start ends at the later one:
+    // the take reaches command 3 in it at 6 S, and not at 5 S, past the
+    // earlier A_v.
+    #[test]
+    fn a_hold_of_two_voids_is_taken_into_at_the_later_a_v() {
+        let mut c = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+            command(4, None, 2 * S),
+            command(3, None, 3 * S),
+        ]));
+        c.apply(at(2), Some(&entry)).unwrap();
+        reduce_to(&mut c, S);
+        c.processed(S);
+        reduce_to(&mut c, 2 * S);
+        c.halt(Stage::Process, 2 * S, None);
+        fault_verdict(&mut c, 3, (2 * S, 2, 1), Some((Stage::Process, 4 * S)));
+        fault_verdict(&mut c, 4, (2 * S, 2, 2), Some((Stage::Process, 6 * S)));
+        reduce_to(&mut c, 5 * S);
+        assert_eq!(c.product(), (S, &[1][..]));
+        assert!(c.halts(5 * S));
+        reduce_to(&mut c, 6 * S);
+        assert_eq!(c.product(), (6 * S, &[1, 3][..]));
+        assert!(!c.halts(6 * S) && !c.diverged());
+    }
+
+    // A replica that faulted at 2 S and one that never did, behind when
+    // the Void of command 2 committed, reach A_v on the same state. Past
+    // the hold, at the same log index, their snapshots are equal: the
+    // hold is the faulted replica's own and is not in a snapshot.
+    #[test]
+    fn snapshots_of_a_faulted_and_an_unfaulted_replica_are_equal() {
+        let a_v = 5 * S;
+        let mut faulted = faulted_at_two(Stage::Process, 2 * S);
+        fault_verdict(&mut faulted, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+        let mut behind = enabled();
+        let entry = body(Body::Commands(vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+            command(3, None, 3 * S),
+        ]));
+        behind.apply(at(2), Some(&entry)).unwrap();
+        reduce_to(&mut behind, S);
+        fault_verdict(&mut behind, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+        for c in [&mut faulted, &mut behind] {
+            reduce_to(c, 6 * S);
+            c.processed(6 * S);
+        }
+        assert_eq!(faulted.product(), (6 * S, &[1, 3][..]));
+        assert_eq!(faulted.encode(), behind.encode());
+    }
+
     // The hold of a resumed fault ends at A_v: the take there reaches
     // every command in the hold in one step and the tick at A_v is
     // processed, as is every tick after it.
