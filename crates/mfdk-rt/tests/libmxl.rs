@@ -3199,17 +3199,30 @@ fn a_replicas_scheduler_hands_over_the_clock_steps_it_detects() {
     }
 }
 
+/// A fence that commits a tick from its earliest instant until its
+/// withhold instant and decides nothing after it, so a tick whose commit
+/// wake comes later is withheld.
+struct Until;
+
+impl Fence for Until {
+    fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
+        (held.times.earliest..held.times.withhold)
+            .contains(&now)
+            .then_some(true)
+    }
+}
+
 /// A step that runs `step` and records each tick's number beside the
-/// tick's first index, and each computed tick with the next one's start;
-/// after tick `copying` is computed, `copy` ns pass on `clock`, as a
-/// donor's copy of that tick's state takes.
+/// tick's first index, and each settled tick with the next one's start;
+/// after tick `copying` settles, `copy` ns pass on `clock`, as a donor's
+/// copy of that tick's state takes.
 struct Copying<'c, S, C> {
     step: S,
     clock: &'c C,
     copying: u64,
     copy: u64,
     ticks: Vec<(u64, u64)>,
-    computed: Vec<(u64, u64)>,
+    settled: Vec<(u64, u64)>,
 }
 
 impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
@@ -3218,26 +3231,32 @@ impl<P, S: hard::Step<P>, C: Clock> hard::Step<P> for Copying<'_, S, C> {
         self.step.process(tick, t, p)
     }
 
-    fn computed(&mut self, tick: u64, next: u64) {
-        self.computed.push((tick, next));
-        self.step.computed(tick, next);
+    fn settled(&mut self, tick: u64, next: u64) {
+        self.settled.push((tick, next));
+        self.step.settled(tick, next);
         if tick == self.copying {
             self.clock.sleep_until(self.clock.now() + self.copy);
         }
     }
 }
 
-// A class-3 donor copies the state after tick k0 right after computing
-// it, in the idle time before tick k0 + 1 is due: a copy of 15 ms, past
-// the 10 ms hold of a 20 ms tick, leaves every tick committed, where
-// copying at tick k0 + 1's release would make that tick late. The tick
-// thread passes each tick's number and, once computed, the next tick's
-// start.
+// A class-3 donor copies the state after tick k0 once k0 has settled, in
+// the idle time before tick k0 + 1's release: a copy of 15 ms and one of
+// 18 ms, all the idle time a 20 ms tick with 2 ms of compute has, leave
+// every tick committed, where the same copy before k0 settles withholds
+// k0. The tick thread passes each tick's number and, once it settles,
+// the next tick's start.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_donor_copies_its_state_in_the_idle_time_after_the_tick() {
+    for copy_ms in [15, 18] {
+        donor_copy(copy_ms * MS);
+    }
+}
+
+fn donor_copy(copy_ns: u64) {
     let libmxl = libmxl();
-    let dir = domain_dir(&libmxl, "class3-copy");
+    let dir = domain_dir(&libmxl, &format!("class3-copy-{copy_ns}"));
     let domain = Domain::open(&libmxl, &dir.0).unwrap();
     let math = Mxl::new(&libmxl);
     let schedule = Schedule::new(math, rate(), 1, 1, false, Profile::Replicated, timing()).unwrap();
@@ -3252,7 +3271,7 @@ fn a_donor_copies_its_state_in_the_idle_time_after_the_tick() {
         taker,
         vec![],
         vec![output(Fill::None)],
-        Some(Box::new(After(0))),
+        Some(Box::new(Until)),
     )
     .unwrap();
     let k0 = first + 4;
@@ -3280,9 +3299,9 @@ fn a_donor_copies_its_state_in_the_idle_time_after_the_tick() {
         },
         clock: &clock,
         copying: k0,
-        copy: 15 * MS,
+        copy: copy_ns,
         ticks: vec![],
-        computed: vec![],
+        settled: vec![],
     };
     // A replica's tick thread computes under the denormal mode.
     assert!(mfdk_rt::fpenv::set());
@@ -3296,7 +3315,7 @@ fn a_donor_copies_its_state_in_the_idle_time_after_the_tick() {
     for &(tick, index) in &step.ticks {
         assert_eq!(tick, index, "a tick of one index is numbered by it");
     }
-    for &(tick, start) in &step.computed {
+    for &(tick, start) in &step.settled {
         assert_eq!(
             start,
             schedule.times(tick + 1).unwrap().start,
@@ -3311,7 +3330,7 @@ fn a_donor_copies_its_state_in_the_idle_time_after_the_tick() {
     let fates = fates(&mut reports);
     assert!(fates.len() >= 8, "{fates:?}");
     for &(tick, fate) in &fates {
-        assert_eq!(fate, Fate::Committed, "tick {tick}");
+        assert_eq!(fate, Fate::Committed, "tick {tick}, a copy of {copy_ns} ns");
     }
 }
 

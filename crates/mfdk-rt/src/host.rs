@@ -79,9 +79,10 @@ impl<S> Class3<S> {
 
     /// Copies `state`, the state after tick `k0`, for a donor's request
     /// whose horizon `next`, the start of tick `k0 + 1`, reached, once the
-    /// state is the set's. Run right after tick `k0` is computed
-    /// ([`Step::computed`]), so the copy takes the idle time after it and
-    /// delays no later tick's compute. Allocates and frees nothing.
+    /// state is the set's. Run once tick `k0` has settled
+    /// ([`Step::settled`]), so the copy takes the idle time before tick
+    /// `k0 + 1` and delays neither tick `k0`'s commit nor a later tick's
+    /// compute. Allocates and frees nothing.
     pub fn copy(&mut self, state: &mut S, k0: u64, next: u64) {
         if self.built.load(Ordering::Relaxed)
             && let Some(s) = (self.snapshot)(state)
@@ -110,7 +111,7 @@ where
             .step(&mut self.state, tick, |s| process(s, t, p))
     }
 
-    fn computed(&mut self, tick: u64, next: u64) {
+    fn settled(&mut self, tick: u64, next: u64) {
         self.class3.copy(&mut self.state, tick, next);
     }
 }
