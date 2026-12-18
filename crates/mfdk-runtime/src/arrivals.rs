@@ -1,0 +1,706 @@
+//! The arrival observer: how late each input became readable after the
+//! end of what it holds, polled off RT about every millisecond, for the
+//! margin each replica reports it needs (`Contact::record_arrival`).
+//!
+//! An index arrives when it first meets the policy the lane reads its
+//! input by: a video grain once all its slices are valid, a data grain
+//! once one is, samples once the head has passed them. libmxl records the
+//! time of a discrete flow's newest write, but stores the head and the
+//! grain's header before it, so a grain found arrived is timed by that
+//! record as the next poll reads it: the time of the commit that completed
+//! the grain, or of a later one. libmxl records no write time for a
+//! continuous flow, so each tick end an audio input's head passed is timed
+//! by a clock read after the poll read the head. Every index the head
+//! passed between two polls is timed, as far back as the flow's ring holds
+//! it; a grain flagged invalid, or still partial once a later one
+//! committed, never arrives.
+//!
+//! ```text
+//! poll p  --grain i arrived------------> poll p + 1: late = newest write - T(i + 1)
+//! poll p  --head passed tick end e-----> late = clock after the head read - T(e)
+//!         --(input, late)--> Contact::record_arrival --> margin in reports
+//! ```
+//!
+//! The observer reads on a libmxl instance of its own. libmxl keeps one
+//! reader per flow and instance, so a reader on the lane's instance would
+//! keep the one the lane's opener releases registered, and the opener's
+//! reopen of a flow created again would get the old one back. As the
+//! opener does, the observer opens a flow only once a directory listing
+//! names it, and lists it again while the input's head stays still, at
+//! most every 100 ms: a flow whose data file changed is opened again.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use mfdk_mxl::domain::{Domain, Error};
+use mfdk_mxl::read::{Failure, Reader};
+use mfdk_rt::lane::{InputSpec, data_inode, reader};
+use mfdk_time::{IndexMath, Mxl, Rate};
+use mxl_sys::Libmxl;
+
+/// How long an input waits for the next listing of its flow, in ns: one
+/// whose flow is not open, or whose head stayed still since the last.
+const LIST_NS: u64 = 100_000_000;
+
+/// The sleep between two polls.
+const POLL: Duration = Duration::from_millis(1);
+
+/// Polls `inputs`, in the lane's order, of a domain at `rate` in ticks of
+/// `block`, on a libmxl instance of its own on the domain directory
+/// `path`, until `stop`, and hands `record` each arrival as
+/// [`Arrivals::poll`] does.
+pub fn observe(
+    libmxl: &Libmxl,
+    path: &Path,
+    inputs: &[InputSpec],
+    (rate, block): (Rate, u64),
+    stop: &AtomicBool,
+    mut record: impl FnMut(u16, u64),
+) -> Result<(), Error> {
+    let domain = Domain::open(libmxl, path)?;
+    let math = Mxl::new(libmxl);
+    let mut arrivals = Arrivals::new(&domain, inputs, math, (rate, block));
+    while !stop.load(Ordering::Acquire) {
+        arrivals.poll(|| math.now(), &mut record);
+        thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+struct Watched<'d, 'l> {
+    spec: InputSpec,
+    open: Option<Open<'d, 'l>>,
+    /// When the flow is listed next.
+    list_at: u64,
+    /// The head at the last listing.
+    listed: Option<u64>,
+}
+
+struct Open<'d, 'l> {
+    reader: Reader<'d, 'l>,
+    /// The rate of the flow's indices.
+    rate: Rate,
+    /// The inode of the data file the reader opened.
+    inode: u64,
+    /// The head the last poll found; `None` before the first.
+    head: Option<u64>,
+    /// A discrete flow's first index no poll settled.
+    next: u64,
+    /// The newest write time the last poll of a discrete flow read.
+    written: u64,
+    /// The grains the last poll found arrived, which this one times.
+    arrived: Vec<u64>,
+}
+
+/// The heads of a replica's inputs, on one domain.
+struct Arrivals<'d, 'l> {
+    domain: &'d Domain<'l>,
+    math: Mxl<'l>,
+    rate: Rate,
+    block: u64,
+    inputs: Vec<Watched<'d, 'l>>,
+}
+
+impl<'d, 'l> Arrivals<'d, 'l> {
+    fn new(
+        domain: &'d Domain<'l>,
+        inputs: &[InputSpec],
+        math: Mxl<'l>,
+        (rate, block): (Rate, u64),
+    ) -> Self {
+        let inputs = inputs
+            .iter()
+            .map(|spec| Watched {
+                spec: spec.clone(),
+                open: None,
+                list_at: 0,
+                listed: None,
+            })
+            .collect();
+        Arrivals {
+            domain,
+            math,
+            rate,
+            block,
+            inputs,
+        }
+    }
+
+    /// Polls every input once and hands `record` how late, in ns, each
+    /// index that arrived became readable: `(input, late)`. `clock` reads
+    /// the time, TAI ns. The first poll of a flow only takes its head, and
+    /// so does the first after the head stepped back.
+    fn poll(&mut self, mut clock: impl FnMut() -> u64, mut record: impl FnMut(u16, u64)) {
+        let (math, rate, block) = (self.math, self.rate, self.block);
+        for (i, w) in (0u16..).zip(&mut self.inputs) {
+            if clock() >= w.list_at {
+                let head = w.open.as_ref().and_then(|o| o.head);
+                if w.open.is_none() || head == w.listed {
+                    w.list(self.domain, rate, block);
+                }
+                w.listed = w.open.as_ref().and_then(|o| o.head);
+                w.list_at = clock().saturating_add(LIST_NS);
+            }
+            let Some(open) = &mut w.open else {
+                continue;
+            };
+            let kept = if w.spec.format.discrete() {
+                open.grains(math, |late| record(i, late))
+            } else {
+                open.samples(math, (rate, block), &mut clock, |late| record(i, late))
+            };
+            if !kept {
+                w.open = None;
+            }
+        }
+    }
+}
+
+impl<'d, 'l> Watched<'d, 'l> {
+    /// Opens the flow a listing names, and opens it again once its data
+    /// file changed.
+    fn list(&mut self, domain: &'d Domain<'l>, rate: Rate, block: u64) {
+        let inode = data_inode(domain, &self.spec.flow);
+        if self.open.as_ref().is_some_and(|o| o.inode == inode) {
+            return;
+        }
+        // The old reader goes first: the instance would return it for
+        // the reopen.
+        self.open = None;
+        if inode == 0 {
+            return;
+        }
+        self.open = reader(domain, &self.spec, rate, block)
+            .ok()
+            .map(|(reader, rate, _)| Open {
+                reader,
+                rate,
+                inode,
+                head: None,
+                next: 0,
+                written: 0,
+                arrived: Vec::new(),
+            });
+    }
+}
+
+impl Open<'_, '_> {
+    /// Times the grains the last poll found arrived by the newest write,
+    /// then finds which grains up to the head arrived since. A still head
+    /// with no write since the last poll leaves nothing to find: every
+    /// commit sets the write time after the grain's header, so a partial
+    /// head grain is read again only after a write. `false` when the
+    /// reader is to be dropped.
+    fn grains(&mut self, math: Mxl<'_>, mut record: impl FnMut(u64)) -> bool {
+        let (head, written) = match self.reader.runtime() {
+            Ok((head, _)) if head == u64::MAX => return true,
+            Ok(runtime) => runtime,
+            Err(_) => return false,
+        };
+        for index in self.arrived.drain(..) {
+            record(written.saturating_sub(math.time_of(self.rate, index + 1)));
+        }
+        if self.head == Some(head) && written == self.written {
+            return true;
+        }
+        self.written = written;
+        let from = match self.head {
+            Some(h) if head >= h => self.next,
+            _ => head + 1,
+        };
+        self.head = Some(head);
+        self.next = head + 1;
+        let from = from.max((head + 1).saturating_sub(self.reader.ring()));
+        for index in from..=head {
+            match self.reader.grain(index) {
+                Ok(_) => self.arrived.push(index),
+                // The head's grain may still complete.
+                Err(Failure::Partial { .. } | Failure::TooEarly | Failure::HeadBackwards)
+                    if index == head =>
+                {
+                    self.next = head;
+                }
+                Err(Failure::FlowInvalid) => return false,
+                Err(_) => {}
+            }
+        }
+        true
+    }
+
+    /// Times each tick end the head passed since the last poll by a clock
+    /// read after the head, as far back as the ring holds readable samples.
+    fn samples(
+        &mut self,
+        math: Mxl<'_>,
+        (rate, block): (Rate, u64),
+        clock: &mut impl FnMut() -> u64,
+        mut record: impl FnMut(u64),
+    ) -> bool {
+        let head = match self.reader.head() {
+            Ok(head) if head == u64::MAX => return true,
+            Ok(head) => head,
+            Err(_) => return false,
+        };
+        let at = clock();
+        if let Some(h) = self.head
+            && head > h
+        {
+            let from = h.max(head.saturating_sub(self.reader.ring() / 2));
+            // From the first tick whose end lies past `from`; each tick
+            // holds a sample, so no more ticks end up to the head than it
+            // passed samples.
+            let after = math.time_of(self.rate, from).saturating_add(1);
+            let first = math.first_index_from(rate, after).div_ceil(block);
+            let most = usize::try_from(head - from).unwrap_or(usize::MAX);
+            for tick in (first..=u64::MAX).take(most) {
+                let Some(index) = tick.checked_mul(block) else {
+                    break;
+                };
+                let end = math.first_index_from(self.rate, math.time_of(rate, index));
+                if end > head {
+                    break;
+                }
+                record(at.saturating_sub(math.time_of(self.rate, end)));
+            }
+        }
+        self.head = Some(head);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::ffi::CString;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::{Instant, SystemTime};
+    use std::{env, fs, ptr};
+
+    use mfdk_describe::describe::Fill;
+    use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
+    use mfdk_mxl::member_flow_id;
+    use mxl_sys::{MXL_STATUS_OK, mxlFlowWriter, mxlGrainInfo, mxlInstance};
+
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    fn libmxl() -> Libmxl {
+        let runtime = env::var_os("MFDK_DOMAIN_RUNTIME").expect("a runtime prefix");
+        // SAFETY: the path names libmxl, whose initialisers need nothing
+        // from the caller.
+        unsafe { Libmxl::new(PathBuf::from(runtime).join("lib/libmxl.so.1")) }.unwrap()
+    }
+
+    /// A domain directory of the test's own, removed when dropped.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let id = std::process::id();
+            let dir = PathBuf::from(format!("/dev/shm/mfdk-arrivals-{id}-{name}"));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Dir(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Sets the stop when dropped, so that a failed check ends the
+    /// observer and its scope joins it.
+    struct Stop<'a>(&'a AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// A libmxl writer on an instance of its own, as another process
+    /// holds one, that commits grain headers as given.
+    struct Upstream<'l> {
+        libmxl: &'l Libmxl,
+        instance: mxlInstance,
+        writer: mxlFlowWriter,
+    }
+
+    impl<'l> Upstream<'l> {
+        fn new(libmxl: &'l Libmxl, dir: &Path, def: &FlowDef) -> Self {
+            let path = CString::new(dir.to_str().unwrap()).unwrap();
+            // SAFETY: both arguments are NUL-terminated and outlive the
+            // call.
+            let instance = unsafe { libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr()) };
+            assert!(!instance.is_null());
+            let json = CString::new(def.to_json()).unwrap();
+            let mut writer = ptr::null_mut();
+            // SAFETY: the instance is live, `json` is NUL-terminated,
+            // `writer` is a valid out-pointer and the optional ones are
+            // null.
+            let status = unsafe {
+                libmxl.mxlCreateFlowWriter(
+                    instance,
+                    json.as_ptr(),
+                    ptr::null(),
+                    &mut writer,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(status, MXL_STATUS_OK);
+            Upstream {
+                libmxl,
+                instance,
+                writer,
+            }
+        }
+
+        /// Opens grain `index` and returns the header libmxl hands out.
+        fn open(&self, index: u64) -> mxlGrainInfo {
+            let mut info = mxlGrainInfo::default();
+            let mut payload = ptr::null_mut();
+            // SAFETY: the writer is live and the out-pointers are valid.
+            let status = unsafe {
+                self.libmxl
+                    .mxlFlowWriterOpenGrain(self.writer, index, &mut info, &mut payload)
+            };
+            assert_eq!(status, MXL_STATUS_OK);
+            info
+        }
+
+        /// Commits the open grain with the header `info`, as given.
+        fn commit(&self, info: &mxlGrainInfo) {
+            // SAFETY: the writer is live and holds grain `info.index` open.
+            let status = unsafe { self.libmxl.mxlFlowWriterCommitGrain(self.writer, info) };
+            assert_eq!(status, MXL_STATUS_OK);
+        }
+    }
+
+    impl Drop for Upstream<'_> {
+        fn drop(&mut self) {
+            // SAFETY: the writer and the instance are live and released
+            // once.
+            unsafe {
+                self.libmxl.mxlReleaseFlowWriter(self.instance, self.writer);
+                self.libmxl.mxlDestroyInstance(self.instance);
+            }
+        }
+    }
+
+    fn def(slot: u32, rate: Rate, essence: Essence) -> FlowDef {
+        FlowDef {
+            id: member_flow_id("3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b", slot),
+            label: "in".into(),
+            group_hint: "test:in".into(),
+            lateness: None,
+            rate,
+            essence,
+        }
+    }
+
+    /// Four lines of 64 pixels: a grain of four slices.
+    fn video() -> Essence {
+        Essence::Video {
+            media_type: "video/v210".into(),
+            width: 64,
+            height: 4,
+            scan: Scan::Progressive,
+            colorspace: "BT709".into(),
+            transfer: "SDR".into(),
+        }
+    }
+
+    fn spec(def: &FlowDef, format: Format) -> InputSpec {
+        InputSpec {
+            name: "in".into(),
+            flow: def.id.clone(),
+            format,
+            events: false,
+            rate: Rate::new(50, 1).unwrap(),
+            offset: 0,
+            floor: None,
+            fill: Fill::None,
+            constant: vec![],
+            channels: 0,
+            frame: None,
+        }
+    }
+
+    /// One poll by libmxl's clock: what it timed, `(input, late)`.
+    fn poll(arrivals: &mut Arrivals<'_, '_>, math: Mxl<'_>) -> Vec<(u16, u64)> {
+        let mut late = Vec::new();
+        arrivals.poll(|| math.now(), |input, ns| late.push((input, ns)));
+        late
+    }
+
+    // A video grain arrives once all its slices are valid: one committed
+    // in two slices, with a poll between them, is timed by the write of
+    // the second, which the poll after the one that finds it whole reads.
+    // An input whose frame cap the flow exceeds is never opened, as the
+    // lane never opens it. The bounds are taken around the second write.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_video_grain_is_timed_by_the_write_that_completes_it() {
+        let libmxl = libmxl();
+        let dir = Dir::new("slices");
+        let rate = Rate::new(50, 1).unwrap();
+        let flow = def(0, rate, video());
+        let upstream = Upstream::new(&libmxl, &dir.0, &flow);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let capped = InputSpec {
+            frame: Some((32, 4)),
+            ..spec(&flow, Format::Video)
+        };
+        let inputs = [spec(&flow, Format::Video), capped];
+        let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+        // Grain j ends at least 30 ms ago.
+        let j = math.first_index_from(rate, math.now() - 30 * MS) - 2;
+        let mut info = upstream.open(j - 1);
+        info.validSlices = info.totalSlices;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        let mut info = upstream.open(j);
+        assert_eq!(info.totalSlices, 4);
+        info.validSlices = 2;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        let before = math.now();
+        info.validSlices = 4;
+        upstream.commit(&info);
+        let after = math.now();
+        assert_eq!(poll(&mut arrivals, math), []);
+        let late = poll(&mut arrivals, math);
+        let end = math.time_of(rate, j + 1);
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert_eq!(late[0].0, 0);
+        assert!(
+            (before - end..=after - end).contains(&late[0].1),
+            "{late:?}"
+        );
+        assert_eq!(poll(&mut arrivals, math), []);
+    }
+
+    // A partial head grain is read again only after a write. libmxl sets
+    // the access time of the flow's access file at each grain read it
+    // answers, so a time set into the past stays through a poll with no
+    // write since the last, and goes with the poll after the write that
+    // completes the grain, which the next poll times.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_partial_head_grain_is_read_again_only_after_a_write() {
+        let libmxl = libmxl();
+        let dir = Dir::new("partial");
+        let rate = Rate::new(50, 1).unwrap();
+        let flow = def(0, rate, video());
+        let upstream = Upstream::new(&libmxl, &dir.0, &flow);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let inputs = [spec(&flow, Format::Video)];
+        let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+        let j = math.first_index_from(rate, math.now());
+        let mut info = upstream.open(j - 1);
+        info.validSlices = info.totalSlices;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        let mut info = upstream.open(j);
+        info.validSlices = 2;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        let access = domain.flow_path(&flow.id).join("access");
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let file = fs::File::options().write(true).open(&access).unwrap();
+        file.set_times(fs::FileTimes::new().set_accessed(past))
+            .unwrap();
+        let accessed = || fs::metadata(&access).unwrap().accessed().unwrap();
+        assert_eq!(poll(&mut arrivals, math), []);
+        assert_eq!(accessed(), past);
+        info.validSlices = 4;
+        upstream.commit(&info);
+        assert_eq!(poll(&mut arrivals, math), []);
+        assert_ne!(accessed(), past);
+        assert_eq!(poll(&mut arrivals, math).len(), 1);
+    }
+
+    // Every index the head passed between two polls is timed: two grains
+    // committed together each by the newest write, so the earlier one a
+    // grain period later, and two tick ends of audio committed together
+    // each by one clock read in the poll. Every bound is taken around a
+    // write or a poll.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn every_index_the_head_passed_is_timed() {
+        let libmxl = libmxl();
+        let dir = Dir::new("burst");
+        let (rate, samples) = (Rate::new(50, 1).unwrap(), Rate::new(48_000, 1).unwrap());
+        let data = def(0, rate, Essence::Data { max_bytes: 16 });
+        let audio = def(1, samples, Essence::Audio { channels: 1 });
+        // The writers' instance, as another process holds one.
+        let writers = Domain::open(&libmxl, &dir.0).unwrap();
+        let mut grains = writers.grain_writer(&data).unwrap();
+        let mut pcm = writers.sample_writer(&audio).unwrap();
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let inputs = [spec(&data, Format::Data), spec(&audio, Format::Audio)];
+        let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+        // Grain j and tick j end at least 30 ms ago; a tick at 50p holds
+        // 960 samples.
+        let j = math.first_index_from(rate, math.now() - 30 * MS) - 2;
+        grains.open(j - 2).unwrap().commit().unwrap();
+        let ticks = |from: u64, to: u64| 960 * from..960 * to;
+        pcm.open(ticks(j - 3, j - 2)).unwrap().commit().unwrap();
+        assert_eq!(poll(&mut arrivals, math), []);
+        let before = math.now();
+        grains.open(j - 1).unwrap().commit().unwrap();
+        grains.open(j).unwrap().commit().unwrap();
+        let after = math.now();
+        pcm.open(ticks(j - 2, j)).unwrap().commit().unwrap();
+        let late = poll(&mut arrivals, math);
+        let polled = math.now();
+        let end = |e| math.time_of(samples, e);
+        assert_eq!(late.len(), 2, "{late:?}");
+        for (&(input, ns), e) in late.iter().zip([960 * (j - 1), 960 * j]) {
+            assert_eq!(input, 1);
+            assert!((after - end(e)..=polled - end(e)).contains(&ns), "{late:?}");
+        }
+        assert_eq!(late[0].1 - late[1].1, end(960 * j) - end(960 * (j - 1)));
+        // The grains, by the poll after the one that found them.
+        let late = poll(&mut arrivals, math);
+        let end = |i| math.time_of(rate, i);
+        assert_eq!(late.len(), 2, "{late:?}");
+        for (&(input, ns), i) in late.iter().zip([j - 1, j]) {
+            assert_eq!(input, 0);
+            assert!(
+                (before - end(i + 1)..=after - end(i + 1)).contains(&ns),
+                "{late:?}"
+            );
+        }
+        assert_eq!(late[0].1 - late[1].1, end(j + 1) - end(j));
+        assert_eq!(poll(&mut arrivals, math), []);
+    }
+
+    // Audio is timed by a clock read after the poll read its head: the
+    // clock commits the next tick of samples each time it is read, after
+    // it read the time, so a time read before the head would time samples
+    // before they were readable. Each tick end is timed once, in order.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn audio_is_never_timed_before_it_was_readable() {
+        let libmxl = libmxl();
+        let dir = Dir::new("clock");
+        let (rate, samples) = (Rate::new(50, 1).unwrap(), Rate::new(48_000, 1).unwrap());
+        let audio = def(0, samples, Essence::Audio { channels: 1 });
+        let writers = Domain::open(&libmxl, &dir.0).unwrap();
+        let mut pcm = writers.sample_writer(&audio).unwrap();
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let mut arrivals = Arrivals::new(&domain, &[spec(&audio, Format::Audio)], math, (rate, 1));
+        // Ticks a second old.
+        let mut k = math.first_index_from(rate, math.now()) - 50;
+        pcm.open(960 * (k - 1)..960 * k).unwrap().commit().unwrap();
+        assert_eq!(poll(&mut arrivals, math), []);
+        // Each tick end and when its samples were committed.
+        let committed = std::cell::RefCell::new(Vec::new());
+        let armed = Cell::new(true);
+        let mut clock = || {
+            let t = math.now();
+            if armed.get() {
+                pcm.open(960 * k..960 * (k + 1)).unwrap().commit().unwrap();
+                k += 1;
+                committed.borrow_mut().push((960 * k, math.now()));
+            }
+            t
+        };
+        let mut late = Vec::new();
+        arrivals.poll(&mut clock, |_, ns| late.push(ns));
+        armed.set(false);
+        arrivals.poll(&mut clock, |_, ns| late.push(ns));
+        let committed = committed.into_inner();
+        assert!(!committed.is_empty());
+        assert_eq!(late.len(), committed.len(), "{late:?} {committed:?}");
+        for (ns, (e, at)) in late.iter().zip(&committed) {
+            assert!(
+                *ns >= at - math.time_of(samples, *e),
+                "{late:?} {committed:?}"
+            );
+        }
+    }
+
+    // The observer reads on an instance of its own, so the lane reopens an
+    // input whose flow was deleted and created again, as its opener does:
+    // on the lane's instance, a reader the observer held would be handed
+    // back for the reopen, still on the deleted flow. The observer opens
+    // the new flow as well once a listing finds its data file changed: the
+    // old flow's grains lie ahead of the clock and are timed 0, the new
+    // flow's lie behind it. The deadline only ends a stuck test.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn a_recreated_input_is_reopened_by_the_lane_and_the_observer() {
+        let libmxl = libmxl();
+        let dir = Dir::new("recreated");
+        let rate = Rate::new(50, 1).unwrap();
+        let flow = def(0, rate, Essence::Data { max_bytes: 16 });
+        let input = spec(&flow, Format::Data);
+        let writers = Domain::open(&libmxl, &dir.0).unwrap();
+        let lane = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let now = math.first_index_from(rate, math.now());
+        let mut w = writers.grain_writer(&flow).unwrap();
+        w.open(now + 1000).unwrap().commit().unwrap();
+        let read = reader(&lane, &input, rate, 1).unwrap().0;
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        thread::scope(|s| {
+            let _stop = Stop(&stop);
+            let inputs = std::slice::from_ref(&input);
+            let observer = s.spawn(|| {
+                observe(&libmxl, &dir.0, inputs, (rate, 1), &stop, |_, late| {
+                    let _ = tx.send(late);
+                })
+            });
+            // A grain is timed once the observer has the flow open.
+            let mut i = now + 1000;
+            let late = loop {
+                i += 1;
+                w.open(i).unwrap().commit().unwrap();
+                if let Ok(late) = rx.recv_timeout(Duration::from_millis(10)) {
+                    break late;
+                }
+                assert!(Instant::now() < deadline, "the flow was not timed");
+            };
+            assert_eq!(late, 0);
+            // The opener releases the lane's reader before it opens the
+            // flow created again.
+            drop(read);
+            drop(w);
+            let _ = fs::remove_dir_all(writers.flow_path(&flow.id));
+            let past = now - 1000;
+            let mut w = writers.grain_writer(&flow).unwrap();
+            w.open(past).unwrap().commit().unwrap();
+            let read = reader(&lane, &input, rate, 1).unwrap().0;
+            assert_eq!(read.head(), Ok(past));
+            let mut i = past;
+            loop {
+                i += 1;
+                w.open(i).unwrap().commit().unwrap();
+                if rx
+                    .recv_timeout(Duration::from_millis(10))
+                    .is_ok_and(|late| late > 0)
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the new flow was not timed");
+            }
+            stop.store(true, Ordering::Release);
+            observer.join().unwrap().unwrap();
+        });
+    }
+}

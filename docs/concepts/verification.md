@@ -171,9 +171,35 @@ requires:
 
 A clock farther than g from a majority leaves its engine unverified; it
 raises no g. The p99.99 values look back over 300 s, from 10 000
-samples. An input's arrivals count in 1 ms buckets up to 64 ms and in 32
-buckets per doubling from there, up to 4.096 s; an input later than that
-requires a margin no timing meets.
+samples. An input's arrivals are also kept for at least 11 000 times
+its period rounded down to the ns (`Window::keeping`): an input arriving
+fewer than 10 000 times in 270 s still counts as measured, with 1 000
+arrivals to spare for the rounding, the jitter of the times arrivals are
+recorded at, and arrivals never recorded. At 25p each arrival counts for
+440 s to 489 s. An input's arrivals count in 1 ms buckets up to 64 ms
+and in 32 buckets per doubling from there, up to 4.096 s; an input later
+than that requires a margin no timing meets.
+
+A replica's arrival observer (`mfdk-runtime`'s `arrivals`) polls the
+heads of its inputs about every millisecond, off RT, on a libmxl
+instance of its own. An index arrives when it first meets the policy
+the lane reads its input by: a video grain once all its slices are
+valid, a data grain once one is, samples once the head has passed them.
+libmxl records the time of a discrete flow's newest write after it
+stores the head and the grain's header, so a grain is timed by that
+record as the poll after the one that found it arrived reads it: the
+time of the commit that completed the grain, or of a later one. libmxl
+records no write time for a continuous flow, so each tick end an audio
+input's head passed is timed by a clock read after the poll read the
+head, late by at most the poll period: a 1 ms sleep, the poll, and the
+thread's wake-up. Every index the head passed between two polls is
+timed, each by the newest write or the clock read.
+
+```text
+poll p --grain i arrived---------> poll p + 1: newest write - T(i + 1)
+poll p --head passed tick end e--> clock after the head read - T(e)
+       --> Contact::record_arrival --> M required, in the reports
+```
 
 The leader enters the first timing from the floor, w from the table and
 g and M from the descriptor. It takes the requirements in the order of

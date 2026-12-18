@@ -108,6 +108,12 @@ impl Reader<'_, '_> {
     pub fn slot(&self) -> u32 {
         self.slot
     }
+
+    /// The indices the flow's ring holds: the grains of a discrete flow,
+    /// the samples of each channel of an audio flow.
+    pub fn ring(&self) -> u64 {
+        self.ring
+    }
 }
 
 impl mfdk_describe::tick::Samples for SampleView<'_> {
@@ -128,7 +134,8 @@ pub struct Reader<'d, 'l> {
     /// The payload bytes of each grain slot of a discrete flow, which
     /// [`Domain::reader`] checked every slot's mapped file holds.
     pub(crate) slot: u32,
-    /// The samples of each channel's ring of an audio flow.
+    /// The grains of a discrete flow, the samples of each channel's ring
+    /// of an audio flow.
     pub(crate) ring: u64,
 }
 
@@ -162,6 +169,14 @@ impl<'d, 'l> Reader<'d, 'l> {
 
     /// The flow's head index: a copy of its runtime header, no syscall.
     pub fn head(&self) -> Result<u64, Failure> {
+        self.runtime().map(|(head, _)| head)
+    }
+
+    /// The flow's head index and the TAI time of its newest write, in ns,
+    /// from its runtime header. libmxl sets the time when it creates the
+    /// flow and at each commit of a discrete flow, every slice included;
+    /// no commit of a continuous flow sets it.
+    pub fn runtime(&self) -> Result<(u64, u64), Failure> {
         let mut runtime = mxlFlowRuntimeInfo::default();
         // SAFETY: the reader is live and `runtime` is a valid out-pointer.
         match unsafe {
@@ -169,7 +184,7 @@ impl<'d, 'l> Reader<'d, 'l> {
                 .libmxl
                 .mxlFlowReaderGetRuntimeInfo(self.raw, &mut runtime)
         } {
-            MXL_STATUS_OK => Ok(runtime.headIndex),
+            MXL_STATUS_OK => Ok((runtime.headIndex, runtime.lastWriteTime)),
             status => Err(failure(status)),
         }
     }

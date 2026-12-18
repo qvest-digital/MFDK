@@ -46,7 +46,9 @@ use mfdk_describe::tick::{
     InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source,
 };
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, black, check_frame, digest, sample_rate};
+use mfdk_mxl::flow::{
+    Essence, FlowDef, Format, Mismatch, black, black_planes, check_frame, digest, sample_rate,
+};
 use mfdk_mxl::read::{Failure, Reader, SampleView, input_range};
 use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
@@ -733,22 +735,19 @@ pub(crate) struct Opened<'d, 'l> {
     margin: u64,
 }
 
-/// Opens `spec`'s flow, whose data file has `inode`, off RT, for a domain
-/// at `rate` with ticks of `block` indices. A discrete input reads it at
-/// the domain's rate and a continuous one at its own ([`continuous_rate`]);
-/// a flow of another rate, or a video flow above the input's frame cap,
-/// is refused. The held slot and the silence are written once and locked,
-/// being allocated after the memory lock; a lock refused is counted in
-/// `unlocked`.
+/// A reader on `spec`'s flow, off RT, for a domain at `rate` with ticks of
+/// `block` indices, the rate the input reads the flow at, and the flow's
+/// definition. A discrete input reads the flow at the domain's rate and a
+/// continuous one at its own ([`continuous_rate`]); a flow of another
+/// rate, a video flow above the input's frame cap, or one a black fill
+/// cannot render, is refused. No black grain is rendered.
 #[expect(clippy::disallowed_methods, reason = "a reader is opened off RT")]
-pub(crate) fn open<'d, 'l>(
+pub fn reader<'d, 'l>(
     domain: &'d Domain<'l>,
     spec: &InputSpec,
     rate: Rate,
     block: u64,
-    inode: u64,
-    unlocked: &AtomicU64,
-) -> Result<Opened<'d, 'l>, Absent> {
+) -> Result<(Reader<'d, 'l>, Rate, String), Absent> {
     let def = domain.flow_def(&spec.flow).map_err(|e| match e {
         DomainError::Mxl { status, .. } if status == mxl_sys::MXL_ERR_FLOW_NOT_FOUND => {
             Absent::NotFound
@@ -765,15 +764,35 @@ pub(crate) fn open<'d, 'l>(
     if let Some(cap) = spec.frame {
         check_frame(&def, cap).map_err(Absent::Mismatch)?;
     }
+    if spec.fill == Fill::Black && black_planes(&def).is_none() {
+        return Err(Absent::Mismatch(Mismatch {
+            field: "media_type",
+            expected: "video/v210 or video/v210a".into(),
+            found: "another".into(),
+        }));
+    }
+    Ok((reader, at, def))
+}
+
+/// Opens `spec`'s flow, whose data file has `inode`, off RT, for a domain
+/// at `rate` with ticks of `block` indices, refusing what [`reader`]
+/// refuses. The held slot and the silence are written once and locked,
+/// being allocated after the memory lock; a lock refused is counted in
+/// `unlocked`.
+#[expect(clippy::disallowed_methods, reason = "a reader is opened off RT")]
+pub(crate) fn open<'d, 'l>(
+    domain: &'d Domain<'l>,
+    spec: &InputSpec,
+    rate: Rate,
+    block: u64,
+    inode: u64,
+    unlocked: &AtomicU64,
+) -> Result<Opened<'d, 'l>, Absent> {
+    let (reader, at, def) = reader(domain, spec, rate, block)?;
     let mut held = match spec.fill {
         Fill::Repeat if spec.format.discrete() => vec![0; reader.slot() as usize],
-        Fill::Black => black(&def).ok_or_else(|| {
-            Absent::Mismatch(Mismatch {
-                field: "media_type",
-                expected: "video/v210 or video/v210a".into(),
-                found: "another".into(),
-            })
-        })?,
+        // `reader` refused a flow black renders no grain of.
+        Fill::Black => black(&def).unwrap_or_default(),
         _ => Vec::new(),
     };
     let mut zeros = match spec.fill {
@@ -2025,7 +2044,7 @@ const SAMPLE_BYTES: usize = 4;
 /// a flow deleted and created again has another. Each name is taken from
 /// a directory listing, never looked up, so an absent flow costs no lookup
 /// a mount may hold until the name appears.
-pub(crate) fn data_inode(domain: &Domain<'_>, id: &str) -> u64 {
+pub fn data_inode(domain: &Domain<'_>, id: &str) -> u64 {
     use std::os::unix::fs::DirEntryExt;
     let listed = |dir: &Path, name: &OsStr| {
         std::fs::read_dir(dir)

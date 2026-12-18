@@ -4,7 +4,9 @@
 //! takes the p99.99 of its samples over the last 300 s: it rises at once
 //! when slow samples arrive, and falls only once they are older than the
 //! window. [`Window`] keeps one [`Histogram`] per 30 s slot, so a sample
-//! leaves it between 270 s and 300 s after it was recorded.
+//! leaves it between 270 s and 300 s after it was recorded. A window of
+//! samples that come less often than [`MEASURED`] in 270 s keeps them
+//! longer ([`Window::keeping`]), or it would never count as measured.
 
 /// p99.99, in parts per million.
 pub const P9999: u64 = 999_900;
@@ -156,11 +158,14 @@ impl Histogram {
 }
 
 /// A [`Histogram`] of the samples recorded in the last [`SLOTS`] slots of
-/// [`SLOT`]. Time is the owner's clock in ns; it does not allocate.
+/// [`SLOT`], or of the longer span [`Window::keeping`] sets. Time is the
+/// owner's clock in ns; it does not allocate.
 #[derive(Clone, Debug)]
 pub struct Window {
     slots: [Histogram; SLOTS],
     total: Histogram,
+    /// The span of each slot, in ns.
+    slot: u64,
     /// The slot samples go to now, and the start of its span.
     current: usize,
     start: u64,
@@ -176,9 +181,18 @@ impl Window {
     /// An empty window of histograms like `empty`, which holds no sample,
     /// its first slot starting at `now`.
     pub fn of(empty: Histogram, now: u64) -> Window {
+        Window::keeping(empty, now, 0)
+    }
+
+    /// As [`Window::of`], a window that also keeps each sample for at
+    /// least `keep` ns: its slots are [`SLOT`] long, or longer where
+    /// [`SLOTS`] - 1 of them would span less than `keep`. A sample leaves
+    /// it between `SLOTS - 1` and `SLOTS` slots after it was recorded.
+    pub fn keeping(empty: Histogram, now: u64, keep: u64) -> Window {
         Window {
             slots: std::array::from_fn(|_| empty.clone()),
             total: empty,
+            slot: SLOT.max(keep.div_ceil(SLOTS as u64 - 1)),
             current: 0,
             start: now,
         }
@@ -188,13 +202,13 @@ impl Window {
     /// the window ago is emptied. A `now` before the current slot changes
     /// nothing.
     pub fn advance(&mut self, now: u64) {
-        let mut moves = now.saturating_sub(self.start) / SLOT;
+        let mut moves = now.saturating_sub(self.start) / self.slot;
         if moves >= SLOTS as u64 {
             for s in &mut self.slots {
                 s.clear();
             }
             self.total.clear();
-            self.start = self.start.saturating_add(moves.saturating_mul(SLOT));
+            self.start = self.start.saturating_add(moves.saturating_mul(self.slot));
             return;
         }
         while moves > 0 {
@@ -202,7 +216,7 @@ impl Window {
             let old = &mut self.slots[self.current];
             self.total.subtract(old);
             old.clear();
-            self.start = self.start.saturating_add(SLOT);
+            self.start = self.start.saturating_add(self.slot);
             moves -= 1;
         }
     }
@@ -305,6 +319,23 @@ mod tests {
         assert_eq!(w.p9999(), None);
         w.record(100 * US, MEASURED);
         assert_eq!(w.p9999(), Some(150 * US));
+    }
+
+    // A 25p input arrives 25 times a second, 6750 times in the 270 s a
+    // window of 30 s slots surely keeps: kept for as long as 10^4 of its
+    // arrivals take, its window counts as measured from the 10^4th on, at
+    // every arrival.
+    #[test]
+    fn a_window_keeping_ten_thousand_25p_arrivals_stays_measured() {
+        let period = 40_000_000;
+        let mut kept = Window::keeping(Histogram::log(1_000_000), 0, MEASURED * period);
+        let mut default = Window::of(Histogram::log(1_000_000), 0);
+        for i in 0..30_000 {
+            kept.record(1_000_000, i * period);
+            default.record(1_000_000, i * period);
+            assert_eq!(kept.p9999().is_some(), i + 1 >= MEASURED, "arrival {i}");
+            assert_eq!(default.p9999(), None);
+        }
     }
 
     #[test]

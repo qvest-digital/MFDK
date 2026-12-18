@@ -10,7 +10,7 @@
 
 use heapless::Vec as Fixed;
 use mfdk_time::IndexMath;
-use mfdk_time::window::{Histogram, Window};
+use mfdk_time::window::{Histogram, MEASURED, Window};
 use openraft::{EntryPayload, LogId};
 use serde::{Deserialize, Serialize};
 
@@ -1037,6 +1037,22 @@ impl Contact {
             }
         };
         self.arrivals[i].1.record(late_ns, now);
+    }
+
+    /// Sets the window of input `input`, whose indices arrive every
+    /// `every` ns, dropping what it held: it keeps each arrival for at
+    /// least [`MEASURED`] and a tenth more times `every`, and at least the
+    /// 270 s every window keeps, so that an input arriving fewer than
+    /// [`MEASURED`] times in 270 s still requires a measured margin. The
+    /// tenth, 10^3 arrivals, covers an `every` rounded down, the jitter of
+    /// the times arrivals are recorded at, and arrivals never recorded.
+    pub fn arrival_period(&mut self, input: u16, every: u64, now: u64) {
+        let keep = every.saturating_mul(MEASURED + MEASURED / 10);
+        let window = Window::keeping(Histogram::log(ARRIVAL_BUCKET), now, keep);
+        match self.arrivals.iter_mut().find(|(n, _)| *n == input) {
+            Some((_, w)) => *w = window,
+            None => self.arrivals.push((input, window)),
+        }
     }
 
     /// Sets which inputs this voter reads: bit i for input i.
@@ -3465,6 +3481,54 @@ mod tests {
         c.period(mfdk_time::window::MEASURED, |_, _| {});
         let own = c.requirements(mfdk_time::window::MEASURED);
         assert_eq!(own[0].1.m, 32 * MS);
+    }
+
+    // A 25p input arrives fewer times in 270 s than a window needs to
+    // count as measured. Its window keeps longer than 10^4 arrivals take,
+    // so from the 10^4th on every period reports the margin it requires.
+    #[test]
+    fn a_25p_input_requires_a_measured_margin() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let every = 40 * MS;
+        c.arrival_period(0, every, 0);
+        for i in 0..20_000 {
+            let now = i * every;
+            c.record_arrival(0, 29_500_000, now);
+            if i + 1 >= MEASURED && i % 100 == 0 {
+                c.period(now, |_, _| {});
+                assert_eq!(c.requirements(now)[0].1.m, 32 * MS, "arrival {i}");
+            }
+        }
+    }
+
+    // A 29.97p period is no whole number of ns, so the one the window is
+    // set with is rounded down; each arrival is recorded up to 1 ms after
+    // it became readable, and one is never recorded. From the 10^4th
+    // arrival recorded on, every report still requires a measured margin.
+    #[test]
+    fn a_2997p_input_stays_measured_through_jitter_and_a_missed_arrival() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        let end = |i: u64| i * 1_001_000_000_000 / 30_000;
+        c.arrival_period(0, end(1), 0);
+        let (late, missed) = (29_500_000, 12_345);
+        let mut recorded = 0;
+        let mut report = 0;
+        for i in 0..25_000u64 {
+            let jitter = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) % MS;
+            let at = end(i + 1) + late + jitter;
+            while report < at {
+                if recorded >= MEASURED {
+                    c.period(report, |_, _| {});
+                    let m = c.requirements(report)[0].1.m;
+                    assert_eq!(m, 32 * MS, "arrival {i}, report at {report}");
+                }
+                report += PERIOD;
+            }
+            if i != missed {
+                c.record_arrival(0, late, at);
+                recorded += 1;
+            }
+        }
     }
 
     // 2's clock runs 30 ms behind, beyond the silence time of 18 ms, yet

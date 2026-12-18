@@ -367,6 +367,10 @@ impl<'l> Domain<'l> {
         })?;
         check_input(&config, format, rate).map_err(Absent::Mismatch)?;
         let slot = if format.discrete() {
+            // SAFETY: both variants of the union are plain integers, so any
+            // bytes are a valid value; a discrete flow's hold the discrete
+            // one.
+            reader.ring = u64::from(unsafe { config.__bindgen_anon_1.discrete }.grainCount);
             let def = self.get_flow_def(id).map_err(|status| Absent::Mxl {
                 call: "mxlGetFlowDef",
                 status,
