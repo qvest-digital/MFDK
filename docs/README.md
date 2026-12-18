@@ -29,13 +29,14 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [MXL I/O](concepts/mxl-io.md): reading inputs by index, input state,
   source and fills, committed flows and `accept`, writing member flows
   with INVALID grains and zero blocks, member flow ids, the process's
-  own flows, and the event envelope.
+  own flows and their take-over, and the event envelope.
 - [Commit and withhold](concepts/commit-and-withhold.md): one tick's
   commit, hold or withhold, the evidence for a commit through, the
   rank order, the leader's turn and decisions, and the answers.
 - [Scheduler](concepts/scheduler.md): a tick's instants, write lateness,
   the params feed, the writer token, the rings, the tick loop of the
-  hard-rt and pull hosts, and the tick threads' priorities.
+  hard-rt and pull hosts, foreign-writer detection, and the tick
+  threads' priorities.
 - [Verification and observations](concepts/verification.md): the clock
   guard and clock steps, unit hashes and verdicts, resume after a
   withdrawal, the timing values the leader observes, input liveness,

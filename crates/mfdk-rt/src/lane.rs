@@ -111,7 +111,11 @@ pub enum Report {
     /// the pending queue takes, are written with each output's fill, and
     /// so is any the pull host's clock thread withheld.
     Gap { from: u64, to: u64 },
-    /// Another writer moved output `output`'s head; the output stopped.
+    /// Another process committed to output `output`'s member flow after
+    /// the lane's first commit on it, found at tick `tick`: the output
+    /// writes no more and the lane stops with [`Stop::Foreign`]. The ticks
+    /// settled from `tick` on still report a fate, `Committed` included,
+    /// though the output wrote none of them.
     Foreign { output: usize, tick: u64 },
     /// A write of output `output` failed.
     WriteFailed { output: usize, tick: u64 },
@@ -130,6 +134,10 @@ pub enum Stop {
     Fault { tick: u64 },
     /// The next tick has no instants on the timeline.
     Timeline,
+    /// Another process committed to output `output`'s member flow, found
+    /// at tick `tick`. The process ends with [`Lane::foreign_writer`],
+    /// exit 73: nothing in it can end a second producer of the flow id.
+    Foreign { output: usize, tick: u64 },
 }
 
 /// A replicated tick waiting for its commit, as its fence sees it.
@@ -681,9 +689,16 @@ pub(crate) struct Writing<'d, 'l> {
     /// A reader of the output's own flow: its head, and the last good
     /// grain a repeat fill writes again.
     own: Reader<'d, 'l>,
-    /// The head after this writer's last commit.
-    seen: u64,
-    /// Another writer moved the head: this one writes no more.
+    /// The last-committed-index guard: the head the newest own commit
+    /// moves the flow to, the grain's index or the samples' exclusive end,
+    /// set before libmxl commits. Unset until the first own commit, so the
+    /// commits of a writer the output took over before it are not another
+    /// writer's.
+    guard: Option<u64>,
+    /// The head the last successful own commit moved the flow to.
+    done: Option<u64>,
+    /// Another writer moved the head past the guard or behind `done`: this
+    /// one writes no more.
     foreign: bool,
     /// The control side was told of the other writer.
     reported: bool,
@@ -709,6 +724,11 @@ pub(crate) struct Output<'d, 'l> {
     /// The last tick the pull host's clock thread failed to write, or
     /// `u64::MAX`; the step reports it.
     pub(crate) failed: AtomicU64,
+    /// The tick at which the pull host's clock thread found another
+    /// writer, or `u64::MAX`; the step reports it.
+    pub(crate) foreign: AtomicU64,
+    /// The member flow id.
+    flow: String,
     cell: UnsafeCell<Writing<'d, 'l>>,
 }
 
@@ -737,9 +757,18 @@ impl Writing<'_, '_> {
     /// Checks the head for another writer's commit, before every write and
     /// at every wake of the hard-rt host.
     pub(crate) fn check_foreign(&mut self) {
-        if !self.foreign && self.own.head().is_ok_and(|head| head != self.seen) {
+        if !self.foreign && moved_by_another(self.guard, self.done, self.own.head()) {
             self.foreign = true;
         }
+    }
+
+    /// Sets the guard to the head the commit of tick `k` over `range`
+    /// moves the flow to, before it is made.
+    fn arm(&mut self, k: u64, range: &Range<u64>) {
+        self.guard = Some(match self.writer {
+            Writer::Grains(_) => k,
+            Writer::Samples(..) => range.end,
+        });
     }
 
     /// True once, when another writer was found.
@@ -800,6 +829,7 @@ impl Writing<'_, '_> {
         if self.foreign {
             return Ok(());
         }
+        self.arm(k, &range);
         let opened = self.opened == Some(k);
         let result = match &mut self.writer {
             Writer::Grains(w) if w.held() == Some(k) => w.finish(valid && opened),
@@ -811,7 +841,7 @@ impl Writing<'_, '_> {
             }
             Writer::Samples(w, _) => w.write_zeros(range.clone()),
         };
-        self.committed(k, range, result, valid && opened)
+        self.committed(k, result, valid && opened)
     }
 
     /// Withholds tick `k`: INVALID or zeros, or for a singleton its fill.
@@ -825,6 +855,7 @@ impl Writing<'_, '_> {
         if self.foreign {
             return Ok(());
         }
+        self.arm(k, &range);
         let mut valid = false;
         let result = match (&mut self.writer, fill) {
             (Writer::Grains(w), Some((Fill::Repeat, _))) if self.last_valid.is_some() => {
@@ -869,28 +900,33 @@ impl Writing<'_, '_> {
             (Writer::Grains(w), _) => invalid(w, k),
             (Writer::Samples(w, _), _) => w.write_zeros(range.clone()),
         };
-        self.committed(k, range, result, valid)
+        self.committed(k, result, valid)
     }
 
     fn committed(
         &mut self,
         k: u64,
-        range: Range<u64>,
         result: Result<(), WriteError>,
         valid: bool,
     ) -> Result<(), WriteError> {
         result?;
-        match &self.writer {
-            Writer::Grains(_) => {
-                self.seen = k;
-                if valid {
-                    self.last_valid = Some(k);
-                }
-            }
-            Writer::Samples(..) => self.seen = range.end,
+        self.done = self.guard;
+        if valid && matches!(self.writer, Writer::Grains(_)) {
+            self.last_valid = Some(k);
         }
         Ok(())
     }
+}
+
+/// Whether another writer committed, from the head and the output's guard
+/// and `done`, unset until its first own commit and its first successful
+/// one. Own commits move the head up: the token passes in index order. A
+/// head past the guard or behind `done` is therefore another writer's; one
+/// between them is the head an own write that failed left.
+fn moved_by_another(guard: Option<u64>, done: Option<u64>, head: Result<u64, Failure>) -> bool {
+    head.is_ok_and(|head| {
+        guard.is_some_and(|guard| head > guard) || done.is_some_and(|done| head < done)
+    })
 }
 
 /// Grain `k` held open in `w`, opened now unless it already is.
@@ -1108,6 +1144,8 @@ pub struct Lane<'d, 'l, P, M> {
     /// at its due time, and computed once they do.
     pub(crate) unprepared: Option<u64>,
     pub(crate) fence: Option<Box<dyn Fence + Send>>,
+    /// The lane's stop once an output found another writer.
+    pub(crate) foreign: Option<Stop>,
     reports: Producer<Report>,
     dropped: Arc<AtomicU64>,
     links: Links<'d, 'l>,
@@ -1270,6 +1308,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             gate: if audio { capacity } else { usize::from(depth) },
             unprepared: None,
             fence,
+            foreign: None,
             reports,
             dropped: dropped.clone(),
             links: Links {
@@ -1293,6 +1332,22 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     pub(crate) fn report(&mut self, report: Report) {
         if self.reports.push(report).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Reports another writer of output `output`'s flow, found at tick
+    /// `tick`, and stops the lane: the first one found is its stop.
+    pub(crate) fn found_foreign(&mut self, output: usize, tick: u64) {
+        self.report(Report::Foreign { output, tick });
+        self.foreign.get_or_insert(Stop::Foreign { output, tick });
+    }
+
+    /// The error the process ends with once the lane stopped with
+    /// [`Stop::Foreign`] for output `output`:
+    /// [`DomainError::ForeignWriter`] naming its member flow, exit 73.
+    pub fn foreign_writer(&self, output: usize) -> DomainError {
+        DomainError::ForeignWriter {
+            flow: self.outputs[output].flow.clone(),
         }
     }
 
@@ -1489,10 +1544,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 });
             }
             if w.foreign_found() {
-                self.report(Report::Foreign {
-                    output: i,
-                    tick: p.tick,
-                });
+                self.found_foreign(i, p.tick);
             }
         }
         match verdict {
@@ -1649,7 +1701,6 @@ fn output<'d, 'l>(
                 status: mxl_sys::MXL_ERR_FLOW_NOT_FOUND,
             })
         })?;
-    let seen = own.head().unwrap_or(u64::MAX);
     let (grain, channels) = match &writer {
         Writer::Grains(w) => (w.size() as usize, 0),
         Writer::Samples(_, blocks) => (0, blocks[0].channels),
@@ -1672,10 +1723,13 @@ fn output<'d, 'l>(
         audio: format == Format::Audio,
         token: Token::new(first),
         failed: AtomicU64::new(u64::MAX),
+        foreign: AtomicU64::new(u64::MAX),
+        flow: spec.def.id,
         cell: UnsafeCell::new(Writing {
             writer,
             own,
-            seen,
+            guard: None,
+            done: None,
             foreign: false,
             reported: false,
             scratch: vec![0; grain],
@@ -1695,6 +1749,28 @@ fn output<'d, 'l>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Before the output's first own commit no head is another writer's,
+    // so the commits of a writer it took over pass. From it on, a head past
+    // the guard is, and from the first successful own commit on, a head
+    // behind it too, such as a grain still in flight from a writer that
+    // should be gone. A head from the last successful own commit up to the
+    // guard is the output's own, the newer writes failed.
+    #[test]
+    fn a_head_past_the_guard_or_behind_the_last_own_commit_is_another_writers() {
+        assert!(!moved_by_another(None, None, Ok(0)));
+        assert!(!moved_by_another(None, None, Ok(u64::MAX - 1)));
+        // The first own commit, of 7, failed.
+        assert!(!moved_by_another(Some(7), None, Ok(3)));
+        assert!(moved_by_another(Some(7), None, Ok(8)));
+        // The commit of 5 succeeded, those of 6 and 7 failed.
+        assert!(moved_by_another(Some(7), Some(5), Ok(4)));
+        assert!(!moved_by_another(Some(7), Some(5), Ok(5)));
+        assert!(!moved_by_another(Some(7), Some(5), Ok(6)));
+        assert!(!moved_by_another(Some(7), Some(5), Ok(7)));
+        assert!(moved_by_another(Some(7), Some(5), Ok(8)));
+        assert!(!moved_by_another(Some(7), Some(7), Err(Failure::TooLate)));
+    }
 
     const T: Times = Times {
         start: 1000,
