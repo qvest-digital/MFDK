@@ -984,11 +984,13 @@ impl Decider {
         if let Some(at) = self.clock.take() {
             self.exchange.with(|c, _| c.clock_step(at));
         }
-        self.exchange.with(|c, now| {
-            if c.clock_verified(now) && self.clock.fences(u64::MAX) {
-                self.clock.release(steps, now);
-            }
-        });
+        if self.clock.fences(u64::MAX) {
+            self.exchange.with(|c, now| {
+                if c.clock_verified(now) {
+                    self.clock.release(steps, now);
+                }
+            });
+        }
         // After the asks: a fault the tick thread raised before it asked
         // for a tick is in by then, so that tick is halted when decided.
         let (fault, halted, diverged) = {
