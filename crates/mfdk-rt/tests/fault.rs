@@ -275,9 +275,9 @@ fn guard_address() -> usize {
     }
 }
 
-/// Queues SIGSEGV to the calling thread as a process would, with `addr`
-/// in the field the kernel fills for an access.
-fn queue_segv_at(addr: usize) {
+/// Queues SIGSEGV with `code` to the calling thread as a process would,
+/// with `addr` in the field the kernel fills for an access.
+fn queue_segv_at(code: libc::c_int, addr: usize) {
     // The fields a SIGSEGV's siginfo_t starts with.
     #[repr(C)]
     struct Fault {
@@ -293,7 +293,7 @@ fn queue_segv_at(addr: usize) {
         let mut info: libc::siginfo_t = mem::zeroed();
         let fault = ptr::from_mut(&mut info).cast::<Fault>();
         (*fault).signo = libc::SIGSEGV;
-        (*fault).code = libc::SI_QUEUE;
+        (*fault).code = code;
         (*fault).addr = ptr::without_provenance_mut(addr);
         libc::syscall(
             libc::SYS_rt_tgsigqueueinfo,
@@ -307,17 +307,51 @@ fn queue_segv_at(addr: usize) {
 
 // Only a SIGSEGV the kernel raised for an access is a stack overflow: one
 // a process queued carries an address of its choosing, here one in the
-// guard page. The address lies where a sent signal holds the sender's
-// pid, which here is not this process's, so nothing is recorded.
+// guard page. The code is SI_ASYNCIO, as glibc's AIO queues to its own
+// process, which carries no sender's pid, so the signal is recorded.
 #[test]
 fn a_queued_sigsegv_at_a_guard_address_is_no_stack_overflow() {
-    if child(|r| in_call(r, || queue_segv_at(guard_address()))) {
+    if child(|r| in_call(r, || queue_segv_at(libc::SI_ASYNCIO, guard_address()))) {
         return;
     }
     let died = parent("a_queued_sigsegv_at_a_guard_address_is_no_stack_overflow");
     assert_eq!(died.signal, Some(libc::SIGSEGV));
-    assert_eq!(died.fault, None);
+    assert_eq!(died.fault, in_the_call(Cause::Signal(libc::SIGSEGV)));
     assert!(!died.stderr.contains("stack overflow"), "{}", died.stderr);
+}
+
+// A POSIX timer the process armed raises its signal with SI_TIMER, whose
+// siginfo_t holds the timer's id where a sent signal holds a pid. It is
+// the process's own signal, and recorded.
+#[test]
+fn a_timer_the_process_armed_records_the_call() {
+    if child(|r| {
+        // SAFETY: a zeroed sigevent and itimerspec are valid; the timer
+        // targets this thread, which exists while it waits; pause only
+        // waits for the signal.
+        in_call(r, || unsafe {
+            let mut event: libc::sigevent = mem::zeroed();
+            event.sigev_notify = libc::SIGEV_THREAD_ID;
+            event.sigev_signo = libc::SIGSEGV;
+            event.sigev_notify_thread_id = libc::gettid();
+            let mut timer: libc::timer_t = ptr::null_mut();
+            assert_eq!(
+                libc::timer_create(libc::CLOCK_MONOTONIC, &mut event, &mut timer),
+                0
+            );
+            let mut at: libc::itimerspec = mem::zeroed();
+            at.it_value.tv_nsec = 1;
+            assert_eq!(libc::timer_settime(timer, 0, &at, ptr::null_mut()), 0);
+            loop {
+                libc::pause();
+            }
+        })
+    }) {
+        return;
+    }
+    let died = parent("a_timer_the_process_armed_records_the_call");
+    assert_eq!(died.signal, Some(libc::SIGSEGV));
+    assert_eq!(died.fault, in_the_call(Cause::Signal(libc::SIGSEGV)));
 }
 
 fn deep(n: u64) -> u64 {

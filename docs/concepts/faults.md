@@ -136,8 +136,13 @@ A signal another process sent, with `kill`, `tgkill` or a queued signal,
 is no fault of the call it interrupts, though it can land on a thread
 that holds a slot: the record stays as it was, so a restart does not
 halt at that call's tick, and the process dies of the signal's default
-action. The kernel raises a fault with a positive `si_code`; a signal
-sent by a process carries a code of 0 or below and the sender's pid.
+action. A signal sent with `kill` or `tgkill` carries `SI_USER` or
+`SI_TKILL` and the sender's pid, which the kernel sets. A queued signal
+carries `SI_QUEUE` and the pid its sender wrote, which any process may
+set to the receiver's own; such a signal is recorded. Every other code
+is recorded: the kernel raises a fault with a positive one, and a timer
+or another source the process armed itself sets a negative one with no
+sender's pid.
 
 A record holds the cause (a panic, a signal by number, or a stack
 overflow) and the call, if one was entered: the stage, the tick, the
