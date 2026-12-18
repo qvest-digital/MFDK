@@ -171,9 +171,14 @@ requires:
 
 A clock farther than g from a majority leaves its engine unverified; it
 raises no g. The p99.99 values look back over 300 s, from 10 000
-samples. An input's arrivals count in 1 ms buckets up to 64 ms and in 32
-buckets per doubling from there, up to 4.096 s; an input later than that
-requires a margin no timing meets.
+samples. An input's arrivals are also kept for at least 11 000 times
+its period rounded down to the ns (`Window::keeping`): an input arriving
+fewer than 10 000 times in 270 s still counts as measured, with 1 000
+arrivals to spare for the rounding, the jitter of the times arrivals are
+recorded at, and arrivals never recorded. At 25p each arrival counts for
+440 s to 489 s. An input's arrivals count in 1 ms buckets up to 64 ms
+and in 32 buckets per doubling from there, up to 4.096 s; an input later
+than that requires a margin no timing meets.
 
 A replica's arrival observer (`mfdk-runtime`'s `arrivals`) polls the
 heads of its inputs about every millisecond, off RT, on a libmxl
