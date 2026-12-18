@@ -458,14 +458,23 @@ impl Commands {
     /// whose apply point lies past its `expires` leaves without applying,
     /// `expired`. While a fault on a tick ahead of the state awaits its
     /// verdict, the take goes no further than that tick, so its state
-    /// before it is kept. A fault Void whose apply point the take reaches
-    /// takes effect at the record, unless `unresolved` names it.
+    /// before it is kept. Once its verdicts resumed it, the take reaches
+    /// into the hold they started only at the hold's end, the latest A_v
+    /// among them: a later verdict of the same fault, each stamped the
+    /// lead before its own A_v, commits before then and finds the commands
+    /// in the hold pending, as on a replica that applied it with the
+    /// others. A fault Void whose apply point the take reaches takes
+    /// effect at the record, unless `unresolved` names it.
     pub fn take(
         &mut self,
         through: u64,
         unresolved: impl Fn(u64) -> bool,
     ) -> Vec<(Slot, Envelope)> {
         self.cancel();
+        let through = match &self.hold {
+            Some(h) if h.from <= through && through < h.until => through.min(self.through),
+            _ => through,
+        };
         let voids = self
             .voids
             .iter()
@@ -1660,21 +1669,24 @@ pub(crate) mod tests {
 
     // The Void of command 2 at A_v 6 S restores the state from before 2 S
     // and pends command 3 again, which processing had taken at its retry.
-    // Re-reduced, command 3 faults in reduce at 5 S. That halts from 5 S
-    // on; the hold until A_v from the faulted tick stays. The Void of
+    // The take reaches into the hold only at A_v, where command 3 faults in
+    // reduce. That halts from A_v on; the hold before it stays. The Void of
     // command 3 at 9 S extends it to 9 S rather than replacing it, which
-    // would let the replica process the ticks before 5 S again.
+    // would let the replica process the ticks before A_v again.
     #[test]
     fn a_reduce_fault_after_a_restore_keeps_the_hold_until_a_v() {
         let a_v = 6 * S;
         let mut c = faulted_at_two(Stage::Process, 3 * S);
         c.processed(3 * S);
         fault_verdict(&mut c, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
-        c.advance(5 * S, |_| false, faults_on_first);
-        assert_eq!(c.fault().map(|f| f.at), Some(5 * S));
-        assert!(c.halts(4 * S), "held until A_v");
-        reduce_to(&mut c, a_v);
-        assert!(c.halts(4 * S), "held until A_v");
+        reduce_to(&mut c, 5 * S);
+        assert_eq!(c.product().0, S, "no take into the hold before A_v");
+        c.advance(a_v, |_| false, faults_on_first);
+        assert_eq!(c.fault().map(|f| f.at), Some(a_v));
+        assert!(
+            c.halts(4 * S) && c.halts(a_v),
+            "held until A_v, halted from it"
+        );
         fault_verdict(&mut c, 4, (3 * S, 2, 2), Some((Stage::Reduce, 9 * S)));
         assert!(c.halts(4 * S) && c.halts(8 * S), "held until the later A_v");
         reduce_to(&mut c, 9 * S);
@@ -1795,6 +1807,54 @@ pub(crate) mod tests {
         c.advance(5 * S, |_| false, |_| vec![]);
         assert!(c.halts(4 * S) && !c.halts(5 * S));
         assert!(!c.diverged());
+    }
+
+    // A process fault at 2 S falls on command 2. The leader voids it and,
+    // in a second entry of the same batch, command 3 at 3 S, which another
+    // voter's fault fell on. A reducer that takes between the two entries
+    // reaches no further into the hold the first one started than its
+    // state: the second finds command 3 pending, as on a replica that
+    // applied both together, and both resume at A_v on the same state.
+    #[test]
+    fn verdicts_of_one_fault_apply_alike_with_a_take_between_them() {
+        let a_v = 5 * S;
+        let resumed = |between: bool| {
+            let mut c = faulted_at_two(Stage::Process, 2 * S);
+            fault_verdict(&mut c, 3, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+            if between {
+                reduce_to(&mut c, 3 * S);
+            }
+            fault_verdict(&mut c, 4, (3 * S, 2, 2), Some((Stage::Process, a_v)));
+            reduce_to(&mut c, a_v);
+            (c.product().1.to_vec(), c.diverged(), c.halts(a_v))
+        };
+        assert_eq!(resumed(false), (vec![1], false, false));
+        assert_eq!(resumed(true), resumed(false));
+    }
+
+    // The hold of a resumed fault ends at A_v: the take there reaches
+    // every command in the hold in one step and the tick at A_v is
+    // processed, as is every tick after it.
+    #[test]
+    fn the_tick_at_a_v_and_after_are_taken_and_processed() {
+        let a_v = 5 * S;
+        let mut c = faulted_at_two(Stage::Process, 2 * S);
+        let later = body(Body::Commands(vec![
+            command(4, None, a_v),
+            command(5, None, 6 * S),
+        ]));
+        c.apply(at(3), Some(&later)).unwrap();
+        fault_verdict(&mut c, 4, (2 * S, 2, 1), Some((Stage::Process, a_v)));
+        reduce_to(&mut c, 4 * S);
+        assert_eq!(c.product(), (S, &[1][..]));
+        assert!(c.halts(4 * S));
+        reduce_to(&mut c, a_v);
+        assert_eq!(c.product(), (a_v, &[1, 3, 4][..]));
+        assert!(!c.halts(a_v));
+        c.processed(a_v);
+        reduce_to(&mut c, 6 * S);
+        assert_eq!(c.product(), (6 * S, &[1, 3, 4, 5][..]));
+        assert!(!c.halts(6 * S) && !c.diverged());
     }
 
     // A replica that faulted on a command the set lets stand diverges and
