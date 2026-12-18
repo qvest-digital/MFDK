@@ -536,6 +536,8 @@ mod tests {
         fn events(&mut self, _: &str) -> EnvelopeWriter<'_> {
             unimplemented!("no event output")
         }
+
+        fn grains<'s>(&'s mut self, _: &[&str], _: &mut [&'s mut [u8]]) {}
     }
 
     impl History for Ring {

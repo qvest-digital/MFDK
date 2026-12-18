@@ -281,6 +281,9 @@ mod tests {
         fn events(&mut self, _: &str) -> mfdk::EnvelopeWriter<'_> {
             unreachable!("the generator has no event output")
         }
+        fn grains<'s>(&'s mut self, _: &[&str], _: &mut [&'s mut [u8]]) {
+            unreachable!("the generator takes one output")
+        }
     }
 
     fn tick(p: &super::Params, index: u64, time: u64) -> (u32, u32) {

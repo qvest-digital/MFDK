@@ -44,6 +44,9 @@ impl Outputs for Grain {
     fn events(&mut self, _: &str) -> EnvelopeWriter<'_> {
         unreachable!("no event output")
     }
+    fn grains<'s>(&'s mut self, _: &[&str], _: &mut [&'s mut [u8]]) {
+        unreachable!("one output")
+    }
 }
 
 #[test]
