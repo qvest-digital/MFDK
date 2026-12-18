@@ -148,6 +148,36 @@ fn an_install_resets_the_live_state_to_the_snapshot() {
     assert_eq!(params, [5, 6, 6].map(Some));
 }
 
+// A snapshot from a replica that reduced further than this one holds a
+// state past the next ticks this one reduces. It cannot compute them: they
+// get no params, never the installed state's, and the tick at the
+// installed boundary and those after it run with the installed state.
+#[test]
+fn an_install_ahead_of_the_reducer_halts_the_ticks_before_it() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 1 }, t(1))])]);
+    let (mut r, mut rx) = reducer(&c);
+    assert_eq!(
+        run(&mut r, &mut rx, &c, 0..3, |_| false),
+        [0, 1, 1].map(Some)
+    );
+    let donor = holding(&[commands(
+        0,
+        1,
+        &[
+            (Cmd::Set { to: 5 }, t(1)),
+            (Cmd::Add { by: 1 }, t(4)),
+            (Cmd::Add { by: 2 }, t(7)),
+        ],
+    )]);
+    let (mut d, mut drx) = reducer(&donor);
+    run(&mut d, &mut drx, &donor, 0..6, |_| false);
+    let snapshot = donor.lock().unwrap().encode();
+    c.lock().unwrap().decode(&snapshot).unwrap();
+    assert_eq!(c.lock().unwrap().product().0, t(5));
+    let params = run(&mut r, &mut rx, &c, 3..8, |_| false);
+    assert_eq!(params, [None, None, Some(6), Some(6), Some(8)]);
+}
+
 // An entry this replica holds unresolved, its commit known only after
 // its apply deadline, is not applied at its apply point: the ticks from
 // there run without it until the leader restamps it, and from the new
