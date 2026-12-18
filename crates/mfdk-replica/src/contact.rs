@@ -1520,6 +1520,29 @@ impl Contact {
         self.departures
             .retain(|(id, _, committed)| *committed || id.index > last.index);
         self.note_commit(last);
+        self.undiverge();
+    }
+
+    /// This engine took a signal state replayed to the set's state and
+    /// reports it built. Missing its state, the voter diverged on every
+    /// tick it decided; with the set's state it no longer is. Its
+    /// divergence ends as on an install, and it is withdrawn from tick 0:
+    /// it commits again only once it resumes on a unit that matches the
+    /// set's ([`Contact::resume`]).
+    pub fn took_state(&mut self) {
+        self.set_built(true, false);
+        self.undiverge();
+        self.withdraw(0);
+    }
+
+    /// Whether this voter holds its signal state: reported built at its
+    /// start ([`Contact::set_built`]) or since it took the set's state
+    /// ([`Contact::took_state`]).
+    pub fn built(&self) -> bool {
+        self.own.built
+    }
+
+    fn undiverge(&mut self) {
         self.diverged = false;
         self.own.diverged = false;
         self.awaited.clear();
@@ -4344,6 +4367,40 @@ mod tests {
         assert_eq!(c.withdrawn(), Some(0));
         c.resume();
         assert_eq!(c.withdrawn(), None);
+    }
+
+    // A joiner missing its signal state diverges on each tick it decides.
+    // Taking the set's state replayed ends that and withdraws the voter,
+    // whether or not it decided a tick before: it resumes on a matching
+    // unit as after an install.
+    #[test]
+    fn taking_a_replayed_state_ends_a_divergence() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_built(false, false);
+        c.diverge();
+        c.took_state();
+        assert!(!c.diverged());
+        assert!(c.built() && !c.own.diverged);
+        assert_eq!(c.withdrawn(), Some(0));
+        c.resume();
+        assert_eq!(c.withdrawn(), None);
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_built(false, false);
+        c.took_state();
+        assert_eq!(c.withdrawn(), Some(0));
+    }
+
+    // A divergence found after the hand-off is the voter's own and stays:
+    // taking the state ends only the one its missing state caused.
+    #[test]
+    fn a_divergence_after_taking_the_state_is_kept() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_built(false, false);
+        c.took_state();
+        c.diverge();
+        c.resume();
+        assert!(c.diverged());
+        assert_eq!(c.withdrawn(), Some(0));
     }
 
     // Six orders restored into four slots: the newest four stay, and an

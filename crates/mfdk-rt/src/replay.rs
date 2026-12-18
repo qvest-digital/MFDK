@@ -66,6 +66,15 @@ pub trait Log {
     fn advance(&mut self, k: u64, start: u64) -> Result<bool, Self::Failed>;
     /// The params of the tick the copy advanced to last.
     fn params(&self) -> &Self::Params;
+    /// Whether the commands halt the tick the copy advanced to last: the
+    /// tick thread does not process such a tick, so the replay does not
+    /// either.
+    fn halts(&self) -> bool;
+    /// Takes how `process` ended the tick the copy advanced to last, one
+    /// it does not halt: `faulted` if it panicked. As on the tick thread,
+    /// a fault halts the copy's commands there, and the state goes on as
+    /// the panic left it.
+    fn ran(&mut self, faulted: bool);
     /// The next change of an input's committed state in force at tick `k`
     /// that the copy holds, in the order the reducer pushes them
     /// ([`crate::params::Taker::change`]): before the first `advance`,
@@ -131,8 +140,6 @@ pub enum End<F> {
     Apart { tick: u64, input: usize },
     /// Tick `tick` ran without the denormal mode, or `process` changed it.
     Fpenv { tick: u64 },
-    /// `process` panicked in tick `tick`.
-    Fault { tick: u64 },
     /// Asked to. An offer for tick `out` may still be out: the tick thread
     /// may take it, so before another attempt runs on the same giver the
     /// caller waits for its answer ([`Giver::answer`]), and counts a
@@ -146,10 +153,14 @@ pub enum End<F> {
 /// offered for tick `k0 + 1`, through `process`, a
 /// [`crate::host::Signal`]'s as a rule, until the tick thread takes the
 /// state over `giver`, the attempt fails, or `stop` is set.
+/// `touch` runs on the state before each offer, off RT: a state's
+/// [`mfdk_describe::signal::Snapshot::prefault`] as a rule, so the tick
+/// thread that takes it over takes no page fault on it.
 pub fn run<M, L, H, S>(
     a: &mut Attempt<'_, M, L, H>,
     core: Offer<S>,
     mut process: impl FnMut(&mut S, &mut Tick<'_>, &L::Params) -> Outcome,
+    mut touch: impl FnMut(&mut S),
     giver: &mut Giver<S>,
     clock: &impl Clock,
     stop: &AtomicBool,
@@ -186,6 +197,7 @@ where
                 return End::Stopped { out: None };
             }
             if giver.asked().is_some_and(|asked| asked < k) {
+                touch(&mut state);
                 match hand(giver, k, state, clock, stop) {
                     Hand::Taken => return End::Handed { at: k },
                     Hand::Missed(back) => state = back,
@@ -213,19 +225,20 @@ where
             }
             clock.sleep(POLL_NS);
         }
-        let mode = fpenv::is_set();
-        let (ins, outs) = a.history.views();
-        let mut tick = Tick::new(range, times.start, ins, outs);
-        let params = a.log.params();
-        // The state is dropped on a panic, so none of it is seen again.
-        let ran = catch_unwind(AssertUnwindSafe(|| {
-            process(&mut *state, &mut tick, params);
-        }));
-        if ran.is_err() {
-            return End::Fault { tick: k };
-        }
-        if !(mode && fpenv::is_set()) {
-            return End::Fpenv { tick: k };
+        if !a.log.halts() {
+            let mode = fpenv::is_set();
+            let (ins, outs) = a.history.views();
+            let mut tick = Tick::new(range, times.start, ins, outs);
+            let params = a.log.params();
+            // A panic leaves the state as it leaves the tick thread's, which
+            // goes on with it once its commands no longer halt.
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                process(&mut *state, &mut tick, params);
+            }));
+            a.log.ran(ran.is_err());
+            if !(mode && fpenv::is_set()) {
+                return End::Fpenv { tick: k };
+            }
         }
         ticks += 1;
         input += times.end - times.start;
@@ -427,12 +440,17 @@ mod tests {
     }
 
     /// A copy that cannot take each tick in `waits` once per entry, fails
-    /// at tick `fails`, and judges the replay too slow from `slow` ticks.
+    /// at tick `fails`, halts the ticks in `halts`, and after a fault the
+    /// ticks up to `retry`, and judges the replay too slow from `slow`
+    /// ticks. It records the ticks `process` ran and faulted in.
     #[derive(Default)]
     struct Script {
         advanced: Vec<u64>,
         waits: Vec<u64>,
         fails: Option<u64>,
+        halts: Vec<u64>,
+        retry: Option<u64>,
+        ran: Vec<(u64, bool)>,
         slow: Option<u64>,
         judged: RefCell<Vec<(u64, u64, u64)>>,
         params: u64,
@@ -459,6 +477,17 @@ mod tests {
 
         fn params(&self) -> &u64 {
             &self.params
+        }
+
+        fn halts(&self) -> bool {
+            let k = self.params;
+            let faulted = self.ran.iter().find(|r| r.1).map(|r| r.0);
+            let held = faulted.is_some_and(|f| f < k && self.retry.is_none_or(|r| k < r));
+            self.halts.contains(&k) || held
+        }
+
+        fn ran(&mut self, faulted: bool) {
+            self.ran.push((self.params, faulted));
         }
 
         fn change(&mut self, k: u64) -> Option<Change> {
@@ -625,6 +654,7 @@ mod tests {
             &mut a,
             core,
             process,
+            |_| {},
             &mut giver,
             clock,
             &AtomicBool::new(false),
@@ -710,6 +740,23 @@ mod tests {
         assert_eq!(ran, [(11, Some(11)), (12, Some(12))]);
     }
 
+    // A tick the commands halt is not processed on the tick thread, so the
+    // replay reads its inputs and keeps pace through it but does not run
+    // `process`: the state it hands on is the set's.
+    #[test]
+    fn a_tick_the_commands_halt_is_not_processed() {
+        let log = Script {
+            halts: vec![12, 13],
+            ..fails(15)
+        };
+        let clock = clocked(due(100), true);
+        let (end, ran, log, _) = replay(&[input(0)], log, ring(0, 100), 11, &clock);
+        assert_eq!(end, End::Failed(15));
+        assert_eq!(log.advanced, [11, 12, 13, 14, 15]);
+        assert_eq!(ran, [(11, Some(11)), (14, Some(14))]);
+        assert_eq!(log.judged.borrow().len(), 4);
+    }
+
     /// TAI ns, which a sleep moves on by the time slept before it runs
     /// `sleep`, and which panics past 1000 sleeps, so an attempt that never
     /// ends fails its test.
@@ -767,7 +814,7 @@ mod tests {
             at: 11,
             state: Box::new(11),
         };
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Stopped { out: Some(11) });
         assert!(a.log.advanced.is_empty());
         assert!(giver.answer().is_none());
@@ -778,7 +825,7 @@ mod tests {
             at: 12,
             state: Box::new(12),
         };
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Stopped { out: None });
         assert!(!taker.take(12, &mut live), "nothing offered");
     }
@@ -818,7 +865,7 @@ mod tests {
             Outcome::Write
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Handed { at: 13 });
         assert_eq!(handed.load(Ordering::SeqCst), 13);
         assert_eq!(a.log.advanced, [11, 12]);
@@ -857,7 +904,7 @@ mod tests {
             Outcome::Write
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::TooSlow);
         let judged = a.log.judged.into_inner();
         assert_eq!(
@@ -897,17 +944,19 @@ mod tests {
             }
             Outcome::Write
         };
-        let end = run(&mut a, core(11), clears, &mut giver, &clock, &stop);
+        let end = run(&mut a, core(11), clears, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Fpenv { tick: 12 });
         let keeps = |_: &mut (), _: &mut Tick<'_>, _: &u64| Outcome::Write;
-        let end = run(&mut a, core(13), keeps, &mut giver, &clock, &stop);
+        let end = run(&mut a, core(13), keeps, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Fpenv { tick: 13 });
     }
 
-    // A panic in `process` on the replay thread is a fault, as on the tick
-    // thread: it ends the attempt at that tick, on the replay thread.
+    // A panic in `process` on the replay thread is taken as the tick
+    // thread takes it: the copy's commands halt at that tick, the state
+    // goes on as the panic left it, and the ticks the commands halt are
+    // not processed until they resume. The state handed on is the set's.
     #[test]
-    fn a_panic_in_process_ends_the_attempt_as_a_fault() {
+    fn a_panic_in_process_halts_the_copy_until_its_commands_resume() {
         fpenv::set();
         let s = schedule();
         let clock = clocked(due(100), true);
@@ -915,23 +964,37 @@ mod tests {
         let mut a = Attempt {
             schedule: &s,
             inputs: &inputs,
-            log: fails(20),
+            log: Script {
+                retry: Some(15),
+                ..fails(17)
+            },
             history: ring(0, 100),
             started: 0,
         };
         let (mut giver, _taker) = slot();
         let core = Offer {
             at: 11,
-            state: Box::new(()),
+            state: Box::new(0u64),
         };
-        let panics = |_: &mut (), t: &mut Tick<'_>, _: &u64| {
+        let mut seen = Vec::new();
+        let counts = |n: &mut u64, t: &mut Tick<'_>, _: &u64| {
+            *n += 1;
+            seen.push((t.index(), *n));
             assert_ne!(t.index(), 13, "process faults at 13");
             Outcome::Write
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, panics, &mut giver, &clock, &stop);
-        assert_eq!(end, End::Fault { tick: 13 });
-        assert_eq!(a.log.advanced, [11, 12, 13]);
+        let end = run(&mut a, core, counts, |_| {}, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Failed(17));
+        assert_eq!(seen, [(11, 1), (12, 2), (13, 3), (15, 4), (16, 5)]);
+        let ran = [
+            (11, false),
+            (12, false),
+            (13, true),
+            (15, false),
+            (16, false),
+        ];
+        assert_eq!(a.log.ran, ran);
     }
 
     // The replay runs off the tick thread, which takes the state after the
@@ -967,7 +1030,7 @@ mod tests {
                     state.push(seen(t));
                     Outcome::Write
                 };
-                run(&mut a, core, process, &mut giver, &clock, &stop)
+                run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop)
             });
             thread::sleep(Duration::from_millis(20));
             let mut k = 21;
@@ -1050,7 +1113,7 @@ mod tests {
             state: Box::new(()),
         };
         let stop = AtomicBool::new(false);
-        let end = run(&mut a, core, process, &mut giver, &clock, &stop);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Failed(16));
         assert_eq!(
             ran,

@@ -53,6 +53,7 @@ use mfdk_replica::decide::Stage;
 use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
+use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
 use mfdk_replica::kube::{Kube, Remedy};
 use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
@@ -239,6 +240,13 @@ pub struct Replica {
     pub recorded: Option<Recorded>,
     refusals: Mutex<UnboundedReceiver<Refusal>>,
     endpoint: Endpoint,
+    /// A class-3 joiner's way to its donor.
+    network: Network,
+    peers: Vec<Peer>,
+    /// The command digests this build knows, and the booking's config
+    /// hash: a replay's empty command log.
+    known: BTreeMap<String, CommandDigest>,
+    config_hash: [u8; 32],
     runtime: Runtime,
     /// The keys each command writes, by name, from the descriptor.
     keys: BTreeMap<String, Vec<String>>,
@@ -341,11 +349,12 @@ impl Replica {
         let joining = fresh && !starts;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
         let commands = Live(Arc::new(Mutex::new(Commands::new(
-            known,
+            known.clone(),
             s.replica.config_hash,
         ))));
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
         let network = Network::new(connector.clone(), endpoint.clone());
+        let core_network = network.clone();
         let raft = runtime
             .block_on(Raft::new(
                 id,
@@ -406,7 +415,7 @@ impl Replica {
             endpoint: joining.then(|| endpoint.clone()),
             exchange: exchange.clone(),
             commands: commands.clone(),
-            peers,
+            peers: peers.clone(),
             target,
             timing: s.timing,
         };
@@ -437,6 +446,10 @@ impl Replica {
             keys,
             refusals: Mutex::new(refusals),
             endpoint,
+            network: core_network,
+            peers,
+            known,
+            config_hash: s.replica.config_hash,
             runtime,
             leader: Mutex::new(None),
         })
@@ -640,6 +653,48 @@ impl Replica {
     /// The step of `drain` now, taken ([`depart::drive`]).
     pub fn drain(&self, drain: &mut Drain) -> Step {
         depart::drive(drain, &self.raft, &self.exchange)
+    }
+
+    /// Asks the donor the contact names now for its core, for `request`,
+    /// of at most `max` bytes, waiting for the answer until `stop` is set.
+    pub fn core(
+        &self,
+        request: CoreRequest,
+        max: usize,
+        stop: &AtomicBool,
+    ) -> Result<Core, Failed> {
+        let donor = self
+            .exchange
+            .with(|c, now| c.donor(now))
+            .ok_or(Failed::NoCore)?;
+        let addr = self
+            .peers
+            .iter()
+            .find(|p| p.id == donor)
+            .ok_or(Failed::NoCore)?;
+        self.runtime.block_on(async {
+            let mut core = std::pin::pin!(self.network.core(donor, &addr.log, request, max));
+            loop {
+                if let Ok(answer) = tokio::time::timeout(crate::POLL, core.as_mut()).await {
+                    return Ok(answer??);
+                }
+                if stop.load(Ordering::Acquire) {
+                    return Err(Failed::NoCore);
+                }
+            }
+        })
+    }
+
+    /// Seeds a replay of this replica's log ([`Replay::seed`]).
+    pub fn seed(&self) -> Result<Option<Replay>, mfdk_replica::Error> {
+        let empty = Commands::new(self.known.clone(), self.config_hash);
+        Replay::seed(&self.store, empty)
+    }
+
+    /// The index of the last entry applied to the live state: committed.
+    pub fn applied(&self) -> u64 {
+        let applied = self.raft.metrics().borrow().last_applied;
+        applied.map_or(0, |id| id.index)
     }
 
     /// Hands the core requests peers make of this replica to `cores`, for
@@ -909,7 +964,6 @@ pub struct ContactFence {
 pub struct Decider {
     exchange: Arc<Exchange>,
     commands: Live,
-    built: Arc<AtomicBool>,
     /// Where each output may switch keys.
     splices: Vec<Splice>,
     /// Whether each output's units are grains, each completed at its own
@@ -975,7 +1029,6 @@ pub fn fence(
     let decider = Decider {
         exchange: replica.exchange.clone(),
         commands: replica.commands.clone(),
-        built: replica.built.clone(),
         decided: vec![None; splices.len()],
         splices,
         discrete,
@@ -1125,8 +1178,7 @@ impl Decider {
             if let (Some((held, _)), Some(false)) = (open, halted) {
                 c.processed(held.times.start);
             }
-            let missing = !self.built.load(Ordering::Acquire);
-            (c.fault(), halted, c.diverged() || missing)
+            (c.fault(), halted, c.diverged())
         };
         // A tick at or after the recorded fault ran `process`: the state
         // moved past it, so a restart no longer halts on it.
@@ -1146,6 +1198,10 @@ impl Decider {
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
         let (block, clock) = (self.block, &self.clock);
         let now = self.exchange.with(|contact, now| {
+            // A replica missing its state diverges on every tick it
+            // decides. It is read under the lock `took_state` takes, so a
+            // hand-off that came after the commands were read counts.
+            let diverged = diverged || !contact.built();
             clock.set_g(contact.timing(now).g);
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.

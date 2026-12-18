@@ -29,6 +29,7 @@ use std::any::Any;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mfdk_describe::tick::Outcome;
 use mfdk_rt::fault::{APPLIED, Armed, Id, Record, Stage};
@@ -94,6 +95,9 @@ pub struct Catch {
     /// The tick this thread faulted at, halted here until the decider has
     /// the commands halted there.
     faulted: Option<u64>,
+    /// Whether the last call halted its tick, shared with the donor
+    /// thread ([`Catch::halted_flag`]).
+    halted: Arc<AtomicBool>,
 }
 
 impl Catch {
@@ -116,6 +120,7 @@ impl Catch {
             told: Applied::default(),
             next: None,
             faulted: None,
+            halted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -150,7 +155,10 @@ impl Catch {
             let caught = catch_unwind(AssertUnwindSafe(process));
             drop(in_call);
             match caught {
-                Ok(outcome) => return outcome,
+                Ok(outcome) => {
+                    self.halted.store(false, Ordering::Release);
+                    return outcome;
+                }
                 Err(payload) => {
                     self.faulted = Some(start);
                     // The latch lets `process` run again only after the
@@ -171,7 +179,20 @@ impl Catch {
         // those up to its tick, so it fills only once 64 skipped ticks in
         // a row reach no fence ask.
         let _ = self.skips.push(start);
+        self.halted.store(true, Ordering::Release);
         HALTED
+    }
+
+    /// Whether the last [`Catch::call`] halted its tick: a panic, or the
+    /// commands halt there. The state is then none a donor copies.
+    pub fn halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
+    }
+
+    /// What [`Catch::halted`] reads, for a thread beside the tick thread:
+    /// a donor answers no core request while it is set.
+    pub fn halted_flag(&self) -> Arc<AtomicBool> {
+        self.halted.clone()
     }
 
     /// Whether processing halts at `start`: halted since this thread's

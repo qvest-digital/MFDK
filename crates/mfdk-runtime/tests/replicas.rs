@@ -213,9 +213,9 @@ fn a_learner_of_another_config_hash_is_not_promoted() {
 
 // In a set of an unbounded component only the engine that started the
 // set, slot 0 on an empty store, computes from the set's state. The
-// others compute from a Default state the set never had, and no join
-// hands them the set's state yet, so they withhold every tick while
-// slot 0 commits.
+// others hold no state until a join hands them the set's, and no join
+// runs in this process, so they withhold every tick while slot 0
+// commits.
 #[test]
 fn only_the_engine_that_started_an_unbounded_set_commits() {
     let set = Set::of("unbounded", 3, false);
@@ -681,6 +681,27 @@ fn a_turn_decides_every_tick_due_by_it() {
     let late = replicas[1].committed_late.load(Ordering::Relaxed) - late;
     assert_eq!(late, 1);
     assert_eq!(withdrawn(flood), Some(short(last, 0).times.start));
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A decider turn that read the commands before a joiner's hand-off and
+// steps after `took_state` must not diverge the joiner again: nothing
+// would end that divergence. The replica's own flag reads unbuilt here,
+// as such a turn read it; the decider takes the missing state from the
+// contact, under the lock `took_state` takes.
+#[test]
+fn a_turn_straddling_the_hand_off_leaves_the_joiner_undiverged() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    replicas[2].built.store(false, Ordering::Release);
+    replicas[2].exchange.with(|c, _| c.took_state());
+    leading(&replicas, || decide(&mut fences, 0, [0; 3]));
+    assert!(!replicas[2].exchange.with(|c, _| c.diverged()));
     drop(fences);
     for r in replicas {
         r.stop();

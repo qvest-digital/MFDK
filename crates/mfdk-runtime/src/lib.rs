@@ -99,6 +99,18 @@ const ARRIVALS: &str = "arrivals";
 pub type Pull<'a, 'd, 'l, F> =
     Puller<'a, 'd, 'l, <F as mfdk_describe::describe::Component>::Params, Mxl<'l>, Mxl<'l>>;
 
+/// The params `F` derives from its default state, or the exit naming how
+/// `derive` failed there.
+fn derived_default<F: EntryPoints>(config: &F::Config) -> Result<F::Params, Exit>
+where
+    F::State: Default,
+{
+    derive::<F>(&F::State::default(), config).map_err(|e| match e {
+        Fault::Panicked => Exit::error("derive panicked on the default state"),
+        Fault::Build(e) => Exit::error(format!("derive: {e}")),
+    })
+}
+
 /// Runs `F`'s hard-rt domain: a tick thread calls its `process` for every
 /// tick. Golden mode is the facade's.
 pub fn run<F>(args: impl IntoIterator<Item = String>) -> std::process::ExitCode
@@ -124,8 +136,9 @@ where
     })
 }
 
-/// A step whose `process` runs under the fault record's catch, its
-/// settling as it is.
+/// A step whose `process` runs under the fault record's catch, and which
+/// settles, a class-3 donor's copy among it, only after a tick the catch
+/// did not halt.
 struct Caught<'a, S> {
     step: &'a mut S,
     catch: Catch,
@@ -140,7 +153,9 @@ impl<P, S: hard::Step<P>> hard::Step<P> for Caught<'_, S> {
     }
 
     fn settled(&mut self, tick: u64, next: u64) {
-        self.step.settled(tick, next);
+        if !self.catch.halted() {
+            self.step.settled(tick, next);
+        }
     }
 }
 
@@ -750,14 +765,16 @@ where
     // A class-3 replica copies its state for a peer's core request, and a
     // joiner takes the set's state over, both on the tick thread. The
     // donor's buffer is made before the memory lock.
-    let mut donation = None;
+    let (mut donation, mut joining) = (None, None);
     if let Some((r, _)) = &replica
         && component["state"]["class"] == "unbounded"
     {
         let max = component["state"]["signalMaxBytes"].as_u64().unwrap_or(0) as usize;
         let (d, copier) = donor::donor(max);
-        // No replay offers a joiner the set's state yet.
-        let (_, taker) = handoff::slot();
+        let (giver, taker) = handoff::slot();
+        if !r.built.load(Ordering::Acquire) {
+            joining = Some((giver, max));
+        }
         signal = Signal::class3(Class3 {
             copier,
             taker,
@@ -833,11 +850,7 @@ where
         }
         None => {
             let mut feeder = feeder;
-            let params =
-                derive::<F>(&F::State::default(), &booking.config).map_err(|e| match e {
-                    Fault::Panicked => Exit::error("derive panicked on the default state"),
-                    Fault::Build(e) => Exit::error(format!("derive: {e}")),
-                })?;
+            let params = derived_default::<F>(&booking.config)?;
             let start = schedule.times(first).map_or(now, |t| t.start);
             let slot = Slot {
                 from: first,
@@ -888,12 +901,14 @@ where
         }
         None => (None, None, None),
     };
+    let halted = catch.as_ref().map(Catch::halted_flag);
     // A replica's fence counts the steps its scheduler detects; a
     // singleton's lane counts them here.
     let steps = fence
         .as_ref()
         .and_then(|f| f.clock())
         .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
+    let replay_schedule = schedule;
     let (mut lane, mut reports, opener_end) = lane(
         &domain,
         schedule,
@@ -915,6 +930,27 @@ where
         return Err(refused);
     }
     lane.open_inputs(&domain);
+    // A joiner's replay reads the inputs through a libmxl instance of its
+    // own: an instance holds one reader per flow.
+    let replay_domain = match joining {
+        Some(_) => Some(
+            Domain::open(&libmxl, &booking.domain)
+                .map_err(|e| Exit::new(UNREACHABLE, format!("MXL domain: {e}")))?,
+        ),
+        None => None,
+    };
+    let mut joiner = match (joining, &replay_domain, &replica) {
+        (Some((giver, max)), Some(domain), Some((r, _))) => Some(class3::Joiner {
+            replica: r,
+            schedule: &replay_schedule,
+            lane: lane.replay(),
+            domain,
+            giver,
+            params: derived_default::<F>(&booking.config)?,
+            max,
+        }),
+        _ => None,
+    };
 
     let stop = AtomicBool::new(false);
     let joined = AtomicBool::new(false);
@@ -988,10 +1024,37 @@ where
                 return e;
             }
         }
-        if let (Some((d, calls)), Some((r, _))) = (donation.as_mut(), &replica) {
+        if let (Some((d, calls)), Some((r, _)), Some(halted)) =
+            (donation.as_mut(), &replica, &halted)
+        {
             let (stop, built) = (&stop, &r.built);
             let spawned = control.spawn(s, "donor", move || {
-                class3::donate(calls, d, F::COMPUTE_VERSION, built, stop)
+                class3::donate(calls, d, F::COMPUTE_VERSION, (built, halted), stop)
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
+        if let Some(j) = joiner.as_mut() {
+            let (stop, math, threads) = (&stop, &math, &threads);
+            let spawned = control.spawn(s, "replay", move || {
+                let set_up = Thread {
+                    denormal: true,
+                    cpu: None,
+                    priority: None,
+                };
+                let joined = match threads.set_up(&set_up) {
+                    Some(refused) => Err(refused),
+                    None => class3::join(j, math, stop),
+                };
+                if let Err(exit) = joined {
+                    let _ = threads.refused.set(exit);
+                    stop.store(true, Ordering::Release);
+                }
+                // A control thread runs until the stop.
+                while !stop.load(Ordering::Acquire) {
+                    thread::sleep(POLL);
+                }
             });
             if let Err(e) = spawned {
                 return e;
@@ -1530,6 +1593,11 @@ fn schedules<M: IndexMath + Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use mfdk_rt::fault::Record;
+    use mfdk_rt::halt::{HaltView, Halts};
+    use mfdk_rt::ring::ring;
     use mfdk_time::Harness;
     use serde_json::json;
 
@@ -1728,6 +1796,45 @@ mod tests {
             }
         });
         assert_eq!((exit.code, exit.message.as_str()), (70, "broken"));
+    }
+
+    // A donor copies its state once a tick has settled. Inside a halt
+    // after a panic the state is not the one the set goes on with, and a
+    // joiner's replay could not see the halt, so the donor copies nothing
+    // until a tick settles the catch did not halt.
+    #[test]
+    fn a_donor_inside_a_halt_copies_only_once_a_tick_settles_unhalted() {
+        struct Settles(Vec<u64>);
+        impl hard::Step<()> for Settles {
+            fn process(&mut self, _: u64, _: &mut Tick<'_>, _: &()) -> Outcome {
+                Outcome::Write
+            }
+            fn settled(&mut self, tick: u64, _: u64) {
+                self.0.push(tick);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (record, _) = Record::open(&dir.path().join("fault")).unwrap();
+        let record: &'static Record = Box::leak(Box::new(record));
+        let view = Arc::new(HaltView::default());
+        let (faults, _faults) = ring(4);
+        let (skips, _skips) = ring(8);
+        let (_applied, applied) = ring(1);
+        let catch = Catch::new(record, view.clone(), (faults, skips), applied);
+        let armed = catch.arm().unwrap();
+        let mut step = Settles(Vec::new());
+        let mut caught = Caught {
+            step: &mut step,
+            catch,
+            armed,
+        };
+        view.publish(Halts::new([Some((20, 40)), None]), None);
+        for (tick, start) in (1..).zip([10, 20, 30, 40]) {
+            let Caught { catch, armed, .. } = &mut caught;
+            catch.call(armed, start, || Outcome::Write);
+            hard::Step::<()>::settled(&mut caught, tick, tick + 1);
+        }
+        assert_eq!(step.0, [1, 4]);
     }
 
     // The lane sets the stop when it exits on its own, as past its

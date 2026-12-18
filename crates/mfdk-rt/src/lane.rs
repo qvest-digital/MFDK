@@ -55,7 +55,7 @@ use mfdk_mxl::write::{GrainWriter, SampleWriter, WriteError};
 use mfdk_time::{IndexMath, Rate};
 
 use crate::clock::{ClockSteps, Watch};
-use crate::params::{Flow, Taker};
+use crate::params::{Change, Flow, Taker};
 use crate::ring::{Consumer, Producer, ring};
 use crate::schedule::{Profile, Schedule, Times};
 use crate::token::Token;
@@ -667,6 +667,30 @@ impl<'d, 'l> Input<'d, 'l> {
         }
     }
 
+    /// Takes the input's committed state and flow from `change`. A
+    /// committed flow's black grain replaces a black fill's held slot;
+    /// returns what goes back, a grain no input renders, or an empty slot.
+    fn take_change(&mut self, change: Change) -> Vec<u8> {
+        self.state = change.state;
+        match change.flow {
+            None => Vec::new(),
+            Some(Flow::Unjudged) => {
+                self.flow = SetFlow::Unjudged;
+                Vec::new()
+            }
+            Some(Flow::Judged { digest, black }) => {
+                self.flow = SetFlow::Digest(digest);
+                if self.spec.fill == Fill::Black {
+                    self.held_len.set(black.len());
+                    self.held_index.set(None);
+                    std::mem::replace(self.held.get_mut(), black)
+                } else {
+                    black
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn failed(&self) -> bool {
         matches!(self.read(), Got::Failed | Got::Alien)
@@ -684,30 +708,12 @@ fn take_changes<P>(
     k: u64,
 ) {
     while let Some(change) = params.change(k) {
-        let input = inputs.get_mut(change.input);
-        let spent = match (input, change.flow) {
-            (None, Some(Flow::Judged { black, .. })) => black,
-            (None, _) => continue,
-            (Some(input), flow) => {
-                input.state = change.state;
-                match flow {
-                    None => continue,
-                    Some(Flow::Unjudged) => {
-                        input.flow = SetFlow::Unjudged;
-                        continue;
-                    }
-                    Some(Flow::Judged { digest, black }) => {
-                        input.flow = SetFlow::Digest(digest);
-                        if input.spec.fill == Fill::Black {
-                            input.held_len.set(black.len());
-                            input.held_index.set(None);
-                            std::mem::replace(input.held.get_mut(), black)
-                        } else {
-                            black
-                        }
-                    }
-                }
-            }
+        let spent = match inputs.get_mut(change.input) {
+            Some(input) => input.take_change(change),
+            None => match change.flow {
+                Some(Flow::Judged { black, .. }) => black,
+                _ => continue,
+            },
         };
         if spent.capacity() > 0 {
             links.hand_back(Spent::Slot(spent));
@@ -1185,8 +1191,8 @@ pub(crate) enum Place {
 /// The views of one tick's inputs.
 pub(crate) struct TickInputs<'a, 'd, 'l>(pub(crate) &'a [Input<'d, 'l>]);
 
-impl TickInputs<'_, '_, '_> {
-    fn find(&self, port: &str) -> Option<&Input<'_, '_>> {
+impl<'a, 'd, 'l> TickInputs<'a, 'd, 'l> {
+    fn find(&self, port: &str) -> Option<&'a Input<'d, 'l>> {
         self.0.iter().find(|i| i.spec.name == port)
     }
 }
@@ -1365,6 +1371,161 @@ impl<'d, 'l> Links<'d, 'l> {
         if let Err(spent) = self.spent.push(spent) {
             std::mem::forget(spent);
             self.leaked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What a class-3 replay of the lane's ticks needs of the lane: its
+/// inputs, the lane's outputs, and scratch slots of their sizes, which
+/// the replay writes into and nothing reads. Made from the lane off RT
+/// ([`Lane::replay`]) and kept on the replay thread.
+pub struct ReplayLane<'d, 'l> {
+    rate: Rate,
+    block: u64,
+    inputs: Vec<InputSpec>,
+    outputs: Arc<[Output<'d, 'l>]>,
+    scratch: Vec<Scratch>,
+}
+
+impl<'d, 'l> ReplayLane<'d, 'l> {
+    /// The lane's inputs.
+    pub fn inputs(&self) -> &[InputSpec] {
+        &self.inputs
+    }
+
+    /// The history of one replay attempt ([`crate::replay::History`]):
+    /// its inputs read by index from readers of `domain`, a libmxl
+    /// instance of the replay's own on the lane's domain, since an
+    /// instance holds one reader per flow and the lane's are the tick
+    /// thread's. Each opens at its first read; every attempt starts with
+    /// none held.
+    pub fn history<'a, 'r>(&'a mut self, domain: &'r Domain<'l>) -> Replayed<'a, 'r, 'd, 'l> {
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|spec| Input::new(spec.clone(), Vec::new()));
+        Replayed {
+            domain,
+            rate: self.rate,
+            block: self.block,
+            unlocked: AtomicU64::new(0),
+            inputs: ReplayInputs(inputs.collect()),
+            outputs: TickOutputs {
+                outputs: &self.outputs,
+                scratch: &mut self.scratch,
+                tick: 0,
+                place: Place::Scratch,
+            },
+        }
+    }
+}
+
+/// A replay attempt's inputs, viewed as [`TickInputs`] views the lane's.
+struct ReplayInputs<'r, 'l>(Vec<Input<'r, 'l>>);
+
+impl Inputs for ReplayInputs<'_, '_> {
+    fn grain(&self, port: &str) -> Read<&[u8]> {
+        TickInputs(&self.0)
+            .find(port)
+            .map_or(Read::Missing, Input::grain)
+    }
+
+    fn samples(&self, port: &str) -> Read<&dyn Samples> {
+        TickInputs(&self.0)
+            .find(port)
+            .map_or(Read::Missing, Input::samples)
+    }
+
+    fn events(&self, port: &str) -> Read<Envelope<'_>> {
+        TickInputs(&self.0)
+            .find(port)
+            .map_or(Read::Missing, Input::events)
+    }
+
+    fn state(&self, port: &str) -> InputState {
+        TickInputs(&self.0).state(port)
+    }
+
+    fn source(&self, port: &str) -> Option<Source<'_>> {
+        let input = TickInputs(&self.0).find(port)?;
+        Some(Source {
+            flow: &input.spec.flow,
+            offset: input.spec.offset,
+        })
+    }
+}
+
+/// One replay attempt's history: see [`ReplayLane::history`].
+pub struct Replayed<'a, 'r, 'd, 'l> {
+    domain: &'r Domain<'l>,
+    rate: Rate,
+    block: u64,
+    unlocked: AtomicU64,
+    inputs: ReplayInputs<'r, 'l>,
+    outputs: TickOutputs<'a, 'd, 'l>,
+}
+
+impl Replayed<'_, '_, '_, '_> {
+    /// How long every input's history holds an index past the read
+    /// `window` gives the input, in ns: the least readable depth of the
+    /// rings ([`Reader::depth`]), each at the rate its input reads at, less
+    /// the input's window; `u64::MAX` with no inputs. Opens each input's
+    /// reader as its first read would; an input whose flow does not open
+    /// is left out, as each of its reads fails at once.
+    pub fn reach(&mut self, window: impl Fn(&InputSpec) -> u64) -> u64 {
+        let mut reach = u64::MAX;
+        for input in 0..self.inputs.0.len() {
+            self.open(input);
+            let i = &self.inputs.0[input];
+            if let Some(depth) = i.reader.as_ref().and_then(Reader::depth) {
+                let ns = crate::schedule::tick_ns(i.spec.rate, depth).unwrap_or(u64::MAX);
+                reach = reach.min(ns.saturating_sub(window(&i.spec)));
+            }
+        }
+        reach
+    }
+
+    /// Opens `input`'s reader unless it holds one.
+    fn open(&mut self, input: usize) {
+        let (domain, rate, block) = (self.domain, self.rate, self.block);
+        let i = &mut self.inputs.0[input];
+        if i.reader.is_none()
+            && let Ok(opened) = open(domain, &i.spec, rate, block, 0, &self.unlocked)
+        {
+            i.attach(opened, 0);
+        }
+    }
+}
+
+impl crate::replay::History for Replayed<'_, '_, '_, '_> {
+    fn read(&mut self, input: usize, range: Range<u64>) -> Result<(), Failure> {
+        self.open(input);
+        let i = &mut self.inputs.0[input];
+        i.clear();
+        self.outputs.tick = range.start;
+        i.range = range.clone();
+        // Without a reader the read fails at once, as on the tick thread,
+        // and the input's fill stands in.
+        let read = match &i.reader {
+            None => Err(Failure::Late),
+            Some(reader) if i.spec.format == Format::Audio => reader.samples(range).map(drop),
+            Some(reader) => reader.grain(range.start).map(drop),
+        };
+        i.arrived = read.is_ok();
+        read
+    }
+
+    fn digest(&self, input: usize) -> Option<u64> {
+        self.inputs.0[input].own
+    }
+
+    fn views(&mut self) -> (&dyn Inputs, &mut dyn Outputs) {
+        (&self.inputs, &mut self.outputs)
+    }
+
+    fn change(&mut self, change: Change) {
+        if let Some(input) = self.inputs.0.get_mut(change.input) {
+            input.take_change(change);
         }
     }
 }
@@ -1692,6 +1853,26 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             if let Ok(opened) = open(domain, spec, rate, block, inode, &self.unlocked) {
                 self.attach(i, opened, 0);
             }
+        }
+    }
+
+    /// What a class-3 replay of the lane's ticks needs of the lane. Made
+    /// off RT, before the tick thread takes the lane.
+    pub fn replay(&self) -> ReplayLane<'d, 'l> {
+        let scratch = self.scratch.iter().map(|s| Scratch {
+            grain: vec![0; s.grain.len()],
+            block: Block {
+                bytes: vec![0; s.block.bytes.len()],
+                channels: s.block.channels,
+                tick: u64::MAX,
+            },
+        });
+        ReplayLane {
+            rate: self.schedule.rate(),
+            block: self.block(),
+            inputs: self.inputs.iter().map(|i| i.spec.clone()).collect(),
+            outputs: self.outputs.clone(),
+            scratch: scratch.collect(),
         }
     }
 

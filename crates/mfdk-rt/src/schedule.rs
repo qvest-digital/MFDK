@@ -334,7 +334,7 @@ pub struct Lateness {
 
 /// The period of a tick of `block` indices at `rate`, rounded up to a whole
 /// nanosecond.
-fn tick_ns(rate: Rate, block: u64) -> Option<u64> {
+pub(crate) fn tick_ns(rate: Rate, block: u64) -> Option<u64> {
     let n = u128::from(rate.numerator().unsigned_abs());
     let ns = u128::from(block)
         .checked_mul(1_000_000_000)?

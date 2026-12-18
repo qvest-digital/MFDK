@@ -34,8 +34,9 @@ mfdk-describe refuses to build with `panic = "abort"`, which CI checks.
 The offline harness and golden mode take a panic in `reduce` as a fault
 too: the run ends with `Error::Fault`, naming the command's index
 ([Golden rows](goldens.md#golden-mode)). The replay thread of a join
-catches a panic in `process` and ends the attempt as a fault at that
-tick ([Joins](joins.md#the-replay-thread-and-the-hand-off)).
+catches a panic in `process` and halts the copy's commands at that
+tick, as the decider halts the set's for a panic on the tick thread
+([Joins](joins.md#the-replay-thread-and-the-hand-off)).
 
 ## The fault record
 

@@ -129,8 +129,8 @@ sequenceDiagram
   period.
 - **Failures.** A snapshot install, an entry the store lacks, a donor
   without a core, a transfer that failed, a decision against the copy,
-  and a replayed tick that read apart, ran without the denormal mode or
-  panicked fail the attempt too. Each of these retries on a fresh seed and
+  and a replayed tick that read apart or ran without the denormal mode
+  fail the attempt too. Each of these retries on a fresh seed and
   core after the backoff; a refused core and an error the live state
   refuses as well do not.
 
@@ -196,6 +196,7 @@ sequenceDiagram
     end
     loop each tick k, holding the state after k - 1
         alt the tick thread last asked below k
+            R->>R: prefault the state
             R->>T: offer (k, state) over the hand-off slot
             alt T asks for k
                 T-->>R: taken: the state it replaced, dropped here
@@ -206,14 +207,26 @@ sequenceDiagram
         end
         R->>R: advance the copy to k: reduce, derive
         R->>H: read tick k's inputs
-        R->>R: process
+        R->>R: process, unless the commands halt k
         alt process panicked
-            R-->>R: a fault at k
+            R->>R: halt the copy's commands at k
         end
         R->>R: judge the pace
     end
 ```
 
+- **Faults.** A panic in `process` is taken as the tick thread takes
+  it: the copy's commands halt at that tick, as the decider halts the
+  set's (`Replay::ran`), and the state goes on as the panic left it.
+- **Halts.** A tick the commands halt is not processed on the tick
+  thread, so the replay reads its inputs but runs no `process` on it
+  either (`replay::Log::halts`), and hands on the state the set holds.
+  It asks the same test the tick thread asks, over the copy's commands
+  (`Commands::halt_intervals`).
+- **Prefault.** Before each offer the replay thread writes once every
+  page of the state that `restore` left unwritten, a list's spare
+  capacity included (`Snapshot::prefault`), so the tick thread takes no
+  page fault when a list grows into it.
 - **Copy.** `replay::Log` is the replay's copy of the command log: the
   replica crate's `Replay`, which takes tick `k`'s commands, runs
   `reduce`, and whose product state `derive` turns into the params.
@@ -248,9 +261,6 @@ sequenceDiagram
 - **Denormal mode.** A tick run without the mode, or one `process` left
   changed, ends the attempt: its state would differ from the other
   replicas'.
-- **Fault.** A panic in `process` is caught and ends the attempt as a
-  fault at that tick (`End::Fault`). The signal state is dropped on the
-  replay thread; no offer is out while `process` runs.
 
 A stop ends the attempt (`End::Stopped`), and names the tick of an
 offer still out: the tick thread may still take it, so the next attempt
@@ -266,6 +276,60 @@ from it. The tick thread neither allocates, frees nor blocks in the
 slot. The replay offers only while the tick thread last asked below the
 tick, so it offers once it caught up, and the hand-off is at the first
 tick boundary the tick thread had not reached.
+
+### In the runtime
+
+A replica of a function whose signal state is unbounded joins on the
+hard-rt host. Its tick thread, a donor thread and, on a joiner, a
+replay thread share the replica's `built` flag:
+
+```mermaid
+flowchart LR
+    T[tick thread] -- copy after each tick --> D[donor thread]
+    D -- core --> P[joiner]
+    R[replay thread] -- offer --> T
+    P -. core .-> R
+```
+
+- **Built.** A replica that starts the set is built from its start: its
+  tick thread copies the signal state into the donor buffer once a
+  tick settled that no fault or command halted, while a core request
+  waits whose horizon the tick's boundary reaches, and the donor thread
+  answers the request with it. While its last tick halted, the donor
+  refuses a request as not built, and the joiner asks again later. A
+  joiner starts unbuilt. Its tick thread takes each tick's params but
+  runs no `process`, and withholds the tick as suspect (`no state
+  before the hand-off`) until it takes the replay's offer; from that
+  tick on it is built like any other.
+- **Replay.** The replay thread runs the attempts: it seeds a replay of
+  its own store, asks the donor `Contact::donor` names for a core,
+  installs it on a fresh `Default` and runs `mfdk_rt::replay::run`. The
+  copy of the command log applies no command yet: it derives every
+  tick's params from the default state and takes every tick, without the
+  live reducer's horizon, so a replay across a command runs its ticks
+  with other params than the set. The history reads the inputs through a
+  libmxl instance of the replay's own, since an instance holds one
+  reader per flow, and the outputs go to scratch.
+- **Ends.** A hand-off marks the replica built and reports it to the
+  peers (`Contact::took_state`). Missing its state, the joiner counted
+  as diverged on every tick it decided; the hand-off ends that
+  divergence, as a snapshot install ends one, and withdraws the voter
+  until a unit it committed matches the set's. The decider reads the
+  missing state under the lock the hand-off takes, so a tick decided
+  across the hand-off does not diverge the joiner again. A stop ends the
+  join. Every other end fails the attempt into `Attempts`. A seed or a
+  replayed entry this binary cannot read, a snapshot of another config
+  hash, an entry or a stored state that does not decode, or a command
+  digest it does not carry, exits the process with that error's code,
+  78, as a start on the same store does. A core refused for good leaves
+  the replica running unbuilt.
+- **History.** No engine reports an input's readable history into the
+  log, so `Observed::join_history` has no input to bound the budget by.
+  The joiner takes it from its own rings: the least span an input ring
+  holds, `grainCount - 1` grains or half the samples, at the rate the
+  input reads at, less its read window `(catchup + 2) tau + M + |d|`.
+  An input whose flow does not open bounds nothing, and with no inputs
+  the history has no bound.
 
 ## What a snapshot carries
 
