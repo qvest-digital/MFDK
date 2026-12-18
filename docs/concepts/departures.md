@@ -179,3 +179,30 @@ there is no answer, and the class comes from contact.
 
 A `Leave` that a deadline cut short exits 0 with a termination message
 naming the step; a release past its bound names that step as well.
+
+## The pod a revert left behind
+
+When a failed upgrade is reverted, the StatefulSet's current and update
+revisions are equal again, and a pod still on the failed revision that
+never turned ready is not replaced by the controller. At 2 + W the
+engine that leads within its quorum removes it (`kube::Remedy`, every
+5 s):
+
+```text
+each StatefulSet, engines' and witness's, currentRevision == updateRevision
+  each pod <set>-<ordinal> below spec.replicas
+    on another revision, no deletionTimestamp, not ready
+      since T_DEL (30 s) on the monotonic clock, as this leader judged it
+        read the set and the pod again, still so with the same uid
+          DELETE with preconditions.uid, the pod's own grace
+```
+
+In a forward roll the two revisions differ, so it deletes nothing, and
+a pod still starting on the update revision is never judged. A voter
+that does not lead within its quorum forgets what it judged, and a new
+leader starts its `T_DEL` anew; so does a StatefulSet whose reads failed
+in a turn, while the other set is still judged. Each request reads the
+service account token anew, as the kubelet rotates it, and has 10 s to
+answer; the errors go to stderr as they change. The chart grants the
+pods get and delete only at 2 + W, for the engines' two pods and the
+witness's one.

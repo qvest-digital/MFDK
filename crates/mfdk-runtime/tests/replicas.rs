@@ -746,3 +746,93 @@ fn a_rolled_witness_departs_once_its_departure_committed() {
         r.stop();
     }
 }
+
+// A revert left the witness pod of a 2 + W set on another revision, not
+// ready, while its StatefulSet's revisions are equal again: the engine
+// that leads deletes it, once, for the uid it judged, and the follower
+// reads nothing. An engine pod still starting on the update revision
+// stays. The follower and the witness hold no election, so the leader
+// stays the same under any load, and the remedy runs at 100 ms turns
+// with a T_DEL of 1 s.
+#[test]
+fn the_leader_deletes_a_witness_pod_a_revert_left_behind() {
+    let set = Set::new(2, true);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let witness = set.witness(&runtime);
+    let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let l = leader(&replicas);
+    replicas[1 - l].raft.runtime_config().elect(false);
+    witness.raft.runtime_config().elect(false);
+    // A deleted pod is gone.
+    let gone = AtomicBool::new(false);
+    let answer = move |line: &str| {
+        let sets = "GET /apis/apps/v1/namespaces/ns/statefulsets/";
+        let pods = "GET /api/v1/namespaces/ns/pods/";
+        let set = |r: &str, n: u32| {
+            let status = format!(r#""currentRevision":"{r}","updateRevision":"{r}""#);
+            format!(r#"{{"spec":{{"replicas":{n}}},"status":{{{status}}}}}"#)
+        };
+        let pod = |uid: &str, r: &str, ready: &str| {
+            let meta = format!(r#""uid":"{uid}","labels":{{"controller-revision-hash":"{r}"}}"#);
+            let ready = format!(r#""conditions":[{{"type":"Ready","status":"{ready}"}}]"#);
+            format!(r#"{{"metadata":{{{meta}}},"status":{{{ready}}}}}"#)
+        };
+        match line {
+            l if l == format!("{sets}tc") => (200, set("tc-1", 2)),
+            l if l == format!("{sets}tc-w") => (200, set("tc-w-1", 1)),
+            l if l == format!("{pods}tc-w-0") && !gone.load(Ordering::Acquire) => {
+                (200, pod("w0", "tc-w-2", "False"))
+            }
+            l if l == format!("{pods}tc-0") => (200, pod("e0", "tc-1", "True")),
+            l if l == format!("{pods}tc-1") => (200, pod("e1", "tc-1", "False")),
+            "DELETE /api/v1/namespaces/ns/pods/tc-w-0" => {
+                gone.store(true, Ordering::Release);
+                (200, "{}".into())
+            }
+            _ => (404, String::new()),
+        }
+    };
+    let dir = set.path("");
+    let (var, requests) = common::api(&dir, &runtime, answer);
+    let turn = Duration::from_millis(100);
+    // Each engine with a token of its own, which names it to the API.
+    for (k, r) in replicas.iter().enumerate() {
+        let sa = dir.join(format!("sa-{k}"));
+        std::fs::create_dir_all(&sa).unwrap();
+        std::fs::copy(dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
+        std::fs::write(sa.join("token"), format!("engine-{k}")).unwrap();
+        let sa = sa.display().to_string();
+        let var = |n: &str| match n {
+            "MFDK_SERVICE_ACCOUNT" => Some(sa.clone()),
+            _ => var(n),
+        };
+        r.remedy(var, (turn, Duration::from_secs(1)));
+    }
+    let deletes = || {
+        let requests = requests.lock().unwrap();
+        let deletes = requests.iter().filter(|r| r.starts_with("DELETE "));
+        deletes.cloned().collect::<Vec<_>>()
+    };
+    // Only a hang reaches the bound.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while deletes().is_empty() {
+        assert!(Instant::now() < deadline, "no pod deleted");
+        std::thread::sleep(turn / 2);
+    }
+    // Ten more turns.
+    std::thread::sleep(turn * 10);
+    let deleted = deletes();
+    assert_eq!(deleted.len(), 1, "{deleted:#?}");
+    assert!(deleted[0].starts_with("DELETE /api/v1/namespaces/ns/pods/tc-w-0 HTTP/1.1\r\n"));
+    assert!(deleted[0].ends_with(r#"{"preconditions":{"uid":"w0"}}"#));
+    assert_eq!(leader(&replicas), l);
+    let token = format!("\r\nAuthorization: Bearer engine-{l}\r\n");
+    for request in requests.lock().unwrap().iter() {
+        assert!(request.contains(&token), "{request}");
+    }
+    for r in replicas {
+        r.stop();
+    }
+    drop(witness);
+}

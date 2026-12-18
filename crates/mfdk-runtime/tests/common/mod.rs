@@ -311,3 +311,98 @@ pub fn decide_hashed(
         allocations,
     )
 }
+
+/// The requests an API server took, each in full.
+pub type Requests = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// An API server on `runtime`, on loopback under the set's CA in `dir`:
+/// it answers each request with what `answer` returns for its method and
+/// path. Returns the variables of pod `tc-0` of StatefulSet `tc`, whose
+/// witness is `tc-w`, in namespace `ns`, and the requests.
+pub fn api(
+    dir: &Path,
+    runtime: &tokio::runtime::Runtime,
+    answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+) -> (impl Fn(&str) -> Option<String>, Requests) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let sa = dir.join("sa");
+    fs::create_dir_all(&sa).unwrap();
+    fs::copy(dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
+    fs::write(sa.join("token"), "token").unwrap();
+    let chain = CertificateDer::pem_file_iter(dir.join("cert.pem"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(dir.join("key.pem")).unwrap();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(ring::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Requests::default();
+    let took = requests.clone();
+    runtime.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let mut request = Vec::new();
+            // The headers, then the body by its length.
+            loop {
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |n| n.parse().unwrap());
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+                let mut buf = [0; 1024];
+                match tls.read(&mut buf).await {
+                    Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let line = request.split(" HTTP/1.1").next().unwrap().to_owned();
+            took.lock().unwrap().push(request);
+            let (status, body) = answer(&line);
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(reply.as_bytes()).await;
+            let _ = tls.shutdown().await;
+        }
+    });
+    let sa = sa.display().to_string();
+    let var = move |n: &str| {
+        Some(match n {
+            "KUBERNETES_SERVICE_HOST" => "127.0.0.1".to_owned(),
+            "KUBERNETES_SERVICE_PORT" => port.to_string(),
+            "MFDK_SERVICE_ACCOUNT" => sa.clone(),
+            "MFDK_NAMESPACE" => "ns".into(),
+            "MFDK_STATEFULSET" => "tc".into(),
+            "MFDK_WITNESS_STATEFULSET" => "tc-w".into(),
+            "MFDK_POD_NAME" => "tc-0".into(),
+            "MFDK_REVISION" => "tc-1".into(),
+            _ => return None,
+        })
+    };
+    (var, requests)
+}
