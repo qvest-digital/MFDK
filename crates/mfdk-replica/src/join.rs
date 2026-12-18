@@ -244,8 +244,9 @@ pub enum Retry {
     Saved,
     /// After this wait. After a [`Failed::SnapshotDue`], also not before
     /// the store saved the snapshot that came due, as for
-    /// [`Retry::Saved`]: an attempt seeded before then fails at its first
-    /// append, its core requested for nothing.
+    /// [`Retry::Saved`]: no attempt seeds while [`Store::snapshot_due`] is
+    /// true, since it would fail at its first append, its core requested
+    /// for nothing.
     After(Duration),
     /// Never: the joiner rebuilds, or exits with the error's code.
     Never,
@@ -265,8 +266,6 @@ pub struct Attempts {
     /// [`Failed::SnapshotDue`] ran, each from its core request to its end,
     /// ns: a wait between two of them counts toward none.
     cut: Option<u64>,
-    /// Judged too slow since the first attempt: every later one backs off.
-    slow: bool,
     too_slow: bool,
 }
 
@@ -278,7 +277,6 @@ impl Attempts {
             history,
             backoffs: 0,
             cut: None,
-            slow: false,
             too_slow: false,
         }
     }
@@ -287,15 +285,14 @@ impl Attempts {
     /// in `failed` at `now`, TAI ns, and says when the next one seeds. A
     /// snapshot that came due counts toward no backoff, so a steady
     /// snapshot period shorter than the backoff cannot starve the join:
-    /// the next attempt seeds as soon as the store saved it. Once the
-    /// joiner was judged too slow, by [`Failed::TooSlow`] or by a run of
-    /// snapshot ends that outlasted the history ([`Attempts::too_slow`]),
-    /// every later attempt of the join backs off like every other failure
-    /// that retries, whatever ended the last one, so it costs its donor at
-    /// most one core per [`retry_after`]'s cap until the hand-off. Each
-    /// failure that backs off waits [`retry_after`] the failures that
-    /// backed off so far, and a [`Failed::SnapshotDue`] that backs off
-    /// also waits for the save ([`Retry::After`]).
+    /// the next attempt seeds as soon as the store saved it. While the
+    /// joiner reports `replay_too_slow` ([`Attempts::too_slow`]), a
+    /// snapshot end backs off too, like every other failure that retries,
+    /// so each attempt costs its donor a core copy at most once a wait,
+    /// once per 30 s when the backoff reached its cap. Each failure that
+    /// backs off waits [`retry_after`] the failures that backed off so far,
+    /// and a [`Failed::SnapshotDue`] that backs off also waits for the
+    /// save ([`Retry::After`]).
     ///
     /// ```
     /// use std::time::Duration;
@@ -324,9 +321,8 @@ impl Attempts {
                 matches!(other, Failed::TooSlow)
             }
         };
-        self.slow |= judged;
         self.too_slow |= judged;
-        if !self.slow && matches!(failed, Failed::SnapshotDue) {
+        if !self.too_slow && matches!(failed, Failed::SnapshotDue) {
             return Retry::Saved;
         }
         self.backoffs += 1;
@@ -335,8 +331,9 @@ impl Attempts {
 
     /// Records that the running attempt's replay was judged to keep its
     /// budget ([`Pace::Keeping`]): a measurement passed, so the joiner no
-    /// longer reports `replay_too_slow`. It still backs off before every
-    /// later attempt of the join.
+    /// longer reports `replay_too_slow`, and its next snapshot end seeds as
+    /// soon as the store saved the snapshot. A run of snapshot ends keeps
+    /// the time it ran.
     pub fn kept(&mut self) {
         self.too_slow = false;
     }
@@ -854,22 +851,22 @@ mod tests {
         assert_eq!(attempts.failed(&Failed::SnapshotDue, 0, S), Retry::Saved);
         assert_eq!(attempts.failed(&Failed::NoCore, S, 2 * S), wait(1));
         assert_eq!(
-            attempts.failed(&Failed::SnapshotDue, 3 * S, 4 * S),
+            attempts.failed(&Failed::SnapshotDue, 3 * S, 4 * S + S / 2),
             Retry::Saved
         );
-        assert!(!attempts.too_slow());
-        assert_eq!(attempts.failed(&Failed::TooSlow, 4 * S, 5 * S), wait(2));
+        assert!(!attempts.too_slow(), "1.5 s, the run from 3 s");
+        assert_eq!(attempts.failed(&Failed::TooSlow, 5 * S, 6 * S), wait(2));
         assert!(attempts.too_slow());
     }
 
-    // Once judged too slow, a joiner backs off before every later attempt
-    // of the join, whatever ended the last one, so its donor copies at
-    // most one core a wait. It reports replay_too_slow until a replay
-    // keeps its budget, which no failure that ran no measurement shows,
-    // and a run of snapshot ends counts the time its attempts ran, not the
-    // waits between them.
+    // A joiner that reports replay_too_slow backs off before every
+    // attempt, whatever ended the last one, so its donor copies at most
+    // one core a wait. It reports it until a replay keeps its budget,
+    // which no failure that ran no measurement shows; a snapshot end then
+    // seeds again at once. A run of snapshot ends counts the time its
+    // attempts ran, not the waits between them.
     #[test]
-    fn a_joiner_judged_too_slow_backs_off_before_every_attempt_until_the_hand_off() {
+    fn a_joiner_backs_off_before_every_attempt_while_it_reports_too_slow() {
         let mut attempts = Attempts::new(2 * S);
         let mut at = 0;
         // Each attempt runs 200 ms, far within the history, and the next
@@ -904,13 +901,48 @@ mod tests {
             );
             assert!(attempts.too_slow(), "a snapshot after {name}");
         }
-        // A replay that keeps its budget ends the report, not the backoff.
+        // A replay that keeps its budget ends the report and the backoff
+        // on a snapshot end.
         attempts.kept();
         assert!(!attempts.too_slow());
-        assert_eq!(fail(&mut attempts, Failed::SnapshotDue), waits(18));
+        assert_eq!(fail(&mut attempts, Failed::SnapshotDue), Retry::Saved);
         assert!(!attempts.too_slow(), "two cuts of 200 ms, minutes apart");
-        assert_eq!(fail(&mut attempts, Failed::NoCore), waits(19));
+        assert_eq!(fail(&mut attempts, Failed::NoCore), waits(18));
         assert!(!attempts.too_slow());
+    }
+
+    // A joiner at the backoff's cap that speeds up hands off: snapshots
+    // come due every 8 s and an attempt needs 4 s, so a seed 30 s after
+    // each cut would land 2 s before the next snapshot, every time. Once
+    // a replay keeps its budget, a snapshot end seeds at once, and the
+    // next attempt has the whole period.
+    #[test]
+    fn a_joiner_that_speeds_up_is_not_held_out_of_phase_with_the_snapshots() {
+        const PERIOD: u64 = 8 * S;
+        const NEEDS: u64 = 4 * S;
+        let mut attempts = Attempts::new(5 * S);
+        let mut at = 0;
+        while retry_after(attempts.backoffs + 1) < retry_after(u32::MAX) {
+            let Retry::After(wait) = attempts.failed(&Failed::TooSlow, at, at + S) else {
+                panic!("a replay too slow retries");
+            };
+            at += S + wait.as_nanos() as u64;
+        }
+        // The first fast attempt seeds 2 s before a snapshot comes due.
+        at = (at / PERIOD + 1) * PERIOD - 2 * S;
+        for _ in 0..10 {
+            let due = (at / PERIOD + 1) * PERIOD;
+            if at + NEEDS <= due {
+                return;
+            }
+            attempts.kept();
+            at = match attempts.failed(&Failed::SnapshotDue, at, due) {
+                Retry::Saved => due,
+                Retry::After(wait) => due + wait.as_nanos() as u64,
+                Retry::Never => panic!("a snapshot end retries"),
+            };
+        }
+        panic!("cut by every snapshot, at {at}");
     }
 
     #[test]
