@@ -10,7 +10,7 @@ mod tls;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
@@ -730,6 +730,11 @@ struct Link {
     addr: String,
     cut: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
+    /// How long, in ms, a new connection waits before the link connects it
+    /// to the far end, which delays its handshake by as much.
+    slow: Arc<AtomicU64>,
+    /// When, in TAI ns, the link took its newest connection.
+    dialed: Arc<AtomicU64>,
 }
 
 async fn link(to: String) -> Link {
@@ -739,14 +744,19 @@ async fn link(to: String) -> Link {
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
-    let (is_cut, is_held) = (cut.clone(), held.clone());
+    let (slow, dialed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (is_cut, is_held, is_slow) = (cut.clone(), held.clone(), slow.clone());
+    let was_dialed = dialed.clone();
     tokio::spawn(async move {
         while let Ok((a, _)) = near.accept().await {
             if is_cut.load(Ordering::Relaxed) {
                 continue;
             }
+            was_dialed.store(mfdk_replica::exchange::tai_now(), Ordering::Relaxed);
             let (to, cut, held) = (to.clone(), is_cut.clone(), is_held.clone());
+            let slow = Duration::from_millis(is_slow.load(Ordering::Relaxed));
             tokio::spawn(async move {
+                tokio::time::sleep(slow).await;
                 let Ok(b) = TcpStream::connect(&to).await else {
                     return;
                 };
@@ -758,7 +768,13 @@ async fn link(to: String) -> Link {
             });
         }
     });
-    Link { addr, cut, held }
+    Link {
+        addr,
+        cut,
+        held,
+        slow,
+        dialed,
+    }
 }
 
 async fn pump(
@@ -919,6 +935,35 @@ async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3], links: bool) -> (Vec<Vot
     let contacts = Contacts::start(ca, &v, links).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     (v, contacts)
+}
+
+// Each peer has a sender of its own: while a dial of voter 1 to 2 hangs,
+// until the 5 s a dial has end it, voter 3 hears a report 1 sent during
+// it. A contact dial has as long for its handshake and `Hello` as the
+// acceptor gives it, not only the pause between two dials: voter 2 hears 1
+// again over a link whose every handshake takes 3 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_slow_to_greet_is_heard_and_holds_up_no_other() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (_v, contacts) = three_in_contact(&ca, &dirs, true).await;
+    let hears = |voter: NodeId, from| contacts.of(voter).with(|c, now| c.in_contact(from, now));
+    let link = &contacts.links[&(1, 2)];
+    link.slow.store(3_600_000, Ordering::Relaxed);
+    contacts.cut(1, 2, true);
+    until("2 no longer hears 1", || !hears(2, 1)).await;
+    link.dialed.store(0, Ordering::Relaxed);
+    contacts.cut(1, 2, false);
+    until("3 hears a report 1 sent while it dialed 2", || {
+        let dialed = link.dialed.load(Ordering::Relaxed);
+        let sent = contacts
+            .of(3)
+            .with(|c, _| c.heard(1).map_or(0, |(at, _)| at));
+        dialed != 0 && (dialed..dialed + 4000 * MS).contains(&sent)
+    })
+    .await;
+    link.slow.store(3000, Ordering::Relaxed);
+    until("2 hears 1 again", || hears(2, 1)).await;
 }
 
 // The fence reads only the contact exchange: a voter cut off from both
