@@ -578,8 +578,10 @@ impl Sim<'_> {
             lag: from.saturating_sub(ORIGIN + (k0 + 1) * tau),
             history: c3.history,
         };
-        if budget.judge(target, target * tau, elapsed) == Pace::TooSlow {
-            self.fail(v, Failed::TooSlow);
+        match budget.judge(target, target * tau, elapsed) {
+            Pace::TooSlow => self.fail(v, Failed::TooSlow),
+            Pace::Keeping => j.attempts.kept(),
+            Pace::Judging => {}
         }
     }
 

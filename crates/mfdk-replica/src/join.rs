@@ -242,7 +242,10 @@ pub enum Retry {
     /// [`Store::snapshot_due`] turning false shows, with no wait: the next
     /// attempt then has the log's whole snapshot period.
     Saved,
-    /// After this wait.
+    /// After this wait. After a [`Failed::SnapshotDue`], also not before
+    /// the store saved the snapshot that came due, as for
+    /// [`Retry::Saved`]: an attempt seeded before then fails at its first
+    /// append, its core requested for nothing.
     After(Duration),
     /// Never: the joiner rebuilds, or exits with the error's code.
     Never,
@@ -250,16 +253,20 @@ pub enum Retry {
 
 /// The failed attempts of one join, from its first attempt to its
 /// hand-off: when the next one seeds, and whether the joiner reports
-/// `replay_too_slow`.
+/// `replay_too_slow`. The hand-off ends the join; the next join starts
+/// with new `Attempts`.
 #[derive(Clone, Copy, Debug)]
 pub struct Attempts {
     /// The [`Budget::history`] every attempt of the join keeps within.
     history: u64,
     /// The failures that backed off.
     backoffs: u32,
-    /// The core request of the first of the attempts in a row that each
-    /// ended [`Failed::SnapshotDue`], TAI ns.
-    cut_since: Option<u64>,
+    /// How long the attempts in a row that each ended
+    /// [`Failed::SnapshotDue`] ran, each from its core request to its end,
+    /// ns: a wait between two of them counts toward none.
+    cut: Option<u64>,
+    /// Judged too slow since the first attempt: every later one backs off.
+    slow: bool,
     too_slow: bool,
 }
 
@@ -270,7 +277,8 @@ impl Attempts {
         Attempts {
             history,
             backoffs: 0,
-            cut_since: None,
+            cut: None,
+            slow: false,
             too_slow: false,
         }
     }
@@ -279,13 +287,15 @@ impl Attempts {
     /// in `failed` at `now`, TAI ns, and says when the next one seeds. A
     /// snapshot that came due counts toward no backoff, so a steady
     /// snapshot period shorter than the backoff cannot starve the join:
-    /// the next attempt seeds as soon as the store saved it. A joiner that
-    /// reported `replay_too_slow` ([`Attempts::too_slow`]) while the
-    /// attempt ran, or reports it from its end on, as a run of them that
-    /// outlasted the history does, backs off like every other failure that
-    /// retries, whatever ended the attempt, so it costs its donor at most
-    /// one core per [`retry_after`]'s cap. Each failure that backs off waits
-    /// [`retry_after`] the failures that backed off so far.
+    /// the next attempt seeds as soon as the store saved it. Once the
+    /// joiner was judged too slow, by [`Failed::TooSlow`] or by a run of
+    /// snapshot ends that outlasted the history ([`Attempts::too_slow`]),
+    /// every later attempt of the join backs off like every other failure
+    /// that retries, whatever ended the last one, so it costs its donor at
+    /// most one core per [`retry_after`]'s cap until the hand-off. Each
+    /// failure that backs off waits [`retry_after`] the failures that
+    /// backed off so far, and a [`Failed::SnapshotDue`] that backs off
+    /// also waits for the save ([`Retry::After`]).
     ///
     /// ```
     /// use std::time::Duration;
@@ -295,36 +305,51 @@ impl Attempts {
     /// let wait = |s| Retry::After(Duration::from_secs(s));
     /// assert_eq!(attempts.failed(&Failed::NoCore, 0, S), wait(1));
     /// assert_eq!(attempts.failed(&Failed::SnapshotDue, 2 * S, 3 * S), Retry::Saved);
-    /// assert_eq!(attempts.failed(&Failed::NoCore, 3 * S, 4 * S), wait(2));
-    /// assert_eq!(attempts.failed(&Failed::Refused, 6 * S, 7 * S), Retry::Never);
+    /// assert_eq!(attempts.failed(&Failed::TooSlow, 3 * S, 4 * S), wait(2));
+    /// assert_eq!(attempts.failed(&Failed::SnapshotDue, 6 * S, 7 * S), wait(4));
+    /// assert_eq!(attempts.failed(&Failed::Refused, 11 * S, 12 * S), Retry::Never);
     /// ```
     pub fn failed(&mut self, failed: &Failed, requested: u64, now: u64) -> Retry {
         if !failed.retries() {
             return Retry::Never;
         }
-        let reported = self.too_slow;
-        if let Failed::SnapshotDue = failed {
-            let since = *self.cut_since.get_or_insert(requested);
-            self.too_slow = now.saturating_sub(since) > self.history;
-            if !(reported || self.too_slow) {
-                return Retry::Saved;
+        let judged = match failed {
+            Failed::SnapshotDue => {
+                let ran = self.cut.unwrap_or(0) + now.saturating_sub(requested);
+                self.cut = Some(ran);
+                ran > self.history
             }
-        } else {
-            self.cut_since = None;
-            self.too_slow = matches!(failed, Failed::TooSlow);
+            other => {
+                self.cut = None;
+                matches!(other, Failed::TooSlow)
+            }
+        };
+        self.slow |= judged;
+        self.too_slow |= judged;
+        if !self.slow && matches!(failed, Failed::SnapshotDue) {
+            return Retry::Saved;
         }
         self.backoffs += 1;
         Retry::After(retry_after(self.backoffs))
     }
 
-    /// Whether the joiner reports `replay_too_slow` until its next attempt
-    /// ends: the last one was judged too slow ([`Failed::TooSlow`]), or it
-    /// ended a run of attempts in a row that each ended
-    /// [`Failed::SnapshotDue`] and that, from the first one's core request,
-    /// outlasted the history, the bound [`Budget::judge`] holds one attempt
-    /// to: the replay does not finish within the log's snapshot period.
-    /// Otherwise a joiner that has not handed off reports join progress,
-    /// its state not built.
+    /// Records that the running attempt's replay was judged to keep its
+    /// budget ([`Pace::Keeping`]): a measurement passed, so the joiner no
+    /// longer reports `replay_too_slow`. It still backs off before every
+    /// later attempt of the join.
+    pub fn kept(&mut self) {
+        self.too_slow = false;
+    }
+
+    /// Whether the joiner reports `replay_too_slow`: from an attempt judged
+    /// too slow ([`Failed::TooSlow`]), or from the end of a run of attempts
+    /// in a row that each ended [`Failed::SnapshotDue`] and that together
+    /// ran longer than the history, the bound [`Budget::judge`] holds one
+    /// attempt to: the replay does not finish within the log's snapshot
+    /// period. It reports so until a later replay keeps its budget
+    /// ([`Attempts::kept`]) or the hand-off; a failure that measured
+    /// nothing ends no report. Otherwise a joiner that has not handed off
+    /// reports join progress, its state not built.
     ///
     /// ```
     /// use mfdk_replica::join::{Attempts, Failed};
@@ -335,6 +360,10 @@ impl Attempts {
     /// assert!(!attempts.too_slow(), "two seconds of history");
     /// attempts.failed(&Failed::SnapshotDue, 2 * S, 3 * S);
     /// assert!(attempts.too_slow());
+    /// attempts.failed(&Failed::NoCore, 4 * S, 5 * S);
+    /// assert!(attempts.too_slow(), "no replay ran");
+    /// attempts.kept();
+    /// assert!(!attempts.too_slow());
     /// ```
     pub fn too_slow(&self) -> bool {
         self.too_slow
@@ -806,9 +835,9 @@ mod tests {
         }
     }
 
-    // A run of attempts cut short by snapshots reports join progress until
-    // it outlasts the history, counts toward no backoff, and ends with any
-    // other failure; a replay judged too slow reports at once.
+    // A run of attempts cut short by snapshots reports join progress and
+    // counts toward no backoff until it outlasts the history; a replay
+    // judged too slow reports at once.
     #[test]
     fn a_run_of_snapshot_ends_is_too_slow_once_it_outlasts_the_history() {
         let wait = |s| Retry::After(Duration::from_secs(s));
@@ -818,25 +847,69 @@ mod tests {
             assert_eq!(retry, Retry::Saved);
             assert!(!attempts.too_slow(), "after {k} s");
         }
-        // Too slow from here: it backs off on the snapshot that ends the
-        // run and on the next, so a donor copies at most one core a wait.
         assert_eq!(attempts.failed(&Failed::SnapshotDue, 2 * S, 3 * S), wait(1));
         assert!(attempts.too_slow());
-        assert_eq!(attempts.failed(&Failed::SnapshotDue, 4 * S, 5 * S), wait(2));
-        assert_eq!(attempts.failed(&Failed::NoCore, 7 * S, 8 * S), wait(4));
-        assert!(!attempts.too_slow());
+        // Another failure ends the run: the next one starts afresh.
+        let mut attempts = Attempts::new(2 * S);
+        assert_eq!(attempts.failed(&Failed::SnapshotDue, 0, S), Retry::Saved);
+        assert_eq!(attempts.failed(&Failed::NoCore, S, 2 * S), wait(1));
         assert_eq!(
-            attempts.failed(&Failed::SnapshotDue, 12 * S, 13 * S),
+            attempts.failed(&Failed::SnapshotDue, 3 * S, 4 * S),
             Retry::Saved
         );
-        assert!(!attempts.too_slow(), "a new run from 12 s");
-        assert_eq!(attempts.failed(&Failed::TooSlow, 13 * S, 14 * S), wait(8));
+        assert!(!attempts.too_slow());
+        assert_eq!(attempts.failed(&Failed::TooSlow, 4 * S, 5 * S), wait(2));
         assert!(attempts.too_slow());
-        // Reported while it ran: the snapshot that ended it backs off too.
-        assert_eq!(
-            attempts.failed(&Failed::SnapshotDue, 22 * S, 23 * S),
-            wait(16)
-        );
+    }
+
+    // Once judged too slow, a joiner backs off before every later attempt
+    // of the join, whatever ended the last one, so its donor copies at
+    // most one core a wait. It reports replay_too_slow until a replay
+    // keeps its budget, which no failure that ran no measurement shows,
+    // and a run of snapshot ends counts the time its attempts ran, not the
+    // waits between them.
+    #[test]
+    fn a_joiner_judged_too_slow_backs_off_before_every_attempt_until_the_hand_off() {
+        let mut attempts = Attempts::new(2 * S);
+        let mut at = 0;
+        // Each attempt runs 200 ms, far within the history, and the next
+        // one asks a minute later.
+        let mut fail = |attempts: &mut Attempts, failed: Failed| {
+            let retry = attempts.failed(&failed, at, at + S / 5);
+            at += 60 * S;
+            retry
+        };
+        let waits = |backoffs| Retry::After(retry_after(backoffs));
+        assert_eq!(fail(&mut attempts, Failed::TooSlow), waits(1));
+        let dropped = io::Error::from(io::ErrorKind::ConnectionAborted);
+        let others = [
+            Failed::NoCore,
+            Failed::Transfer(dropped),
+            Failed::Installed,
+            Failed::MissingEntry(7),
+            Failed::Diverged,
+            Failed::Fpenv { tick: 3 },
+            Failed::Apart { tick: 3, input: 0 },
+            Failed::Fault { tick: 3 },
+        ];
+        for (n, failed) in others.into_iter().enumerate() {
+            let name = format!("{failed:?}");
+            let backoffs = 2 * n as u32 + 2;
+            assert_eq!(fail(&mut attempts, failed), waits(backoffs), "{name}");
+            assert!(attempts.too_slow(), "{name} ran no measurement");
+            assert_eq!(
+                fail(&mut attempts, Failed::SnapshotDue),
+                waits(backoffs + 1),
+                "a snapshot after {name}"
+            );
+            assert!(attempts.too_slow(), "a snapshot after {name}");
+        }
+        // A replay that keeps its budget ends the report, not the backoff.
+        attempts.kept();
+        assert!(!attempts.too_slow());
+        assert_eq!(fail(&mut attempts, Failed::SnapshotDue), waits(18));
+        assert!(!attempts.too_slow(), "two cuts of 200 ms, minutes apart");
+        assert_eq!(fail(&mut attempts, Failed::NoCore), waits(19));
         assert!(!attempts.too_slow());
     }
 
