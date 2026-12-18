@@ -158,7 +158,8 @@ impl Histogram {
 }
 
 /// A [`Histogram`] of the samples recorded in the last [`SLOTS`] slots of
-/// [`SLOT`]. Time is the owner's clock in ns; it does not allocate.
+/// [`SLOT`], or of the longer span [`Window::keeping`] sets. Time is the
+/// owner's clock in ns; it does not allocate.
 #[derive(Clone, Debug)]
 pub struct Window {
     slots: [Histogram; SLOTS],
