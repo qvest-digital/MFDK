@@ -571,9 +571,10 @@ impl Form {
     /// then declined, no longer a refusal it exits on. A leader within its
     /// quorum then enters the first timing entry, adds every peer the
     /// configuration lacks as a learner and promotes learners by
-    /// [`membership::next`], each that reports the set's config hash. Two
-    /// voters whose scale-in `Departure` committed lower the voter count
-    /// it steps towards by two, and are removed.
+    /// [`membership::next`], each that reports the set's config hash.
+    /// Voters whose scale-in `Departure` committed are removed two at a
+    /// time and never added back, though `MFDK_PEERS` names them
+    /// ([`next_voters`]).
     async fn turn(&mut self) {
         let m = self.raft.metrics().borrow().clone();
         let timing_known = !self.commands.get().observed().timing.is_empty();
@@ -612,7 +613,9 @@ impl Form {
         }
         let membership = m.membership_config.membership().clone();
         let nodes: BTreeSet<NodeId> = membership.nodes().map(|(id, _)| *id).collect();
-        for p in self.peers.iter().filter(|p| !nodes.contains(&p.id)) {
+        let scaled_in: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
+        let added = |id: &NodeId| nodes.contains(id) || scaled_in.contains(id);
+        for p in self.peers.iter().filter(|p| !added(&p.id)) {
             let node = BasicNode {
                 addr: p.log.clone(),
             };
@@ -636,17 +639,41 @@ impl Form {
                 .collect()
         });
         let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
-        let leaving: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
-        let leaving: Vec<NodeId> = leaving.into_iter().filter(|v| voters.contains(v)).collect();
-        let target = match leaving.is_empty() {
-            true => self.target,
-            false => self.target.min(voters.len() - leaving.len()),
-        };
-        let to = membership::next(&voters, &learners, &leaving, target, timing_known);
+        let to = next_voters(&voters, &learners, &scaled_in, self.target, timing_known);
         if let Some(to) = to {
             let _ = self.raft.change_membership(to, false).await;
         }
     }
+}
+
+/// The voters to change to from `voters` by [`membership::next`], towards
+/// the booking's `target`. `scaled_in` are the voters whose scale-in
+/// `Departure` committed: none of them is promoted again, and while some
+/// are still voters the target is the voters that stay, so they are
+/// removed. Once all are removed the booking's target holds again, and
+/// the other learners are promoted towards it.
+fn next_voters(
+    voters: &BTreeSet<NodeId>,
+    learners: &[Learner],
+    scaled_in: &[NodeId],
+    target: usize,
+    timing: bool,
+) -> Option<BTreeSet<NodeId>> {
+    let learners: Vec<Learner> = learners
+        .iter()
+        .copied()
+        .filter(|l| !scaled_in.contains(&l.id))
+        .collect();
+    let leaving: Vec<NodeId> = scaled_in
+        .iter()
+        .copied()
+        .filter(|v| voters.contains(v))
+        .collect();
+    let target = match leaving.is_empty() {
+        true => target,
+        false => target.min(voters.len() - leaving.len()),
+    };
+    membership::next(voters, &learners, &leaving, target, timing)
 }
 
 /// The fence of a replica's lane, on its tick thread: it hands each tick
@@ -1017,6 +1044,34 @@ mod tests {
         assert_eq!(skew(&t), 60_400_000);
         assert_eq!(skew(&Timing { g: 6 * MS + 1, ..t }), 60_500_000);
         assert_eq!(skew(&Timing { g: 0, ..t }), 40 * MS);
+    }
+
+    // A set scaled from 5 to 3 grows back to 5 by two new slots. The two
+    // voters scaled in are removed once both Departures committed, and
+    // never promoted again, though they still run, caught up and report
+    // the config hash; once they are out, the booking's 5 holds again.
+    #[test]
+    fn a_set_scaled_in_grows_again_by_new_slots_only() {
+        let learner = |id| Learner {
+            id,
+            caught_up: true,
+            same_config: true,
+        };
+        let five = BTreeSet::from([1, 2, 3, 4, 5]);
+        let three = BTreeSet::from([1, 2, 3]);
+        assert_eq!(next_voters(&five, &[], &[], 5, true), None);
+        assert_eq!(next_voters(&five, &[], &[4], 5, true), None);
+        assert_eq!(
+            next_voters(&five, &[], &[4, 5], 5, true),
+            Some(three.clone())
+        );
+        let removed = [learner(4), learner(5)];
+        assert_eq!(next_voters(&three, &removed, &[4, 5], 5, true), None);
+        let grown = [learner(4), learner(5), learner(6), learner(7)];
+        assert_eq!(
+            next_voters(&three, &grown, &[4, 5], 5, true),
+            Some(BTreeSet::from([1, 2, 3, 6, 7]))
+        );
     }
 
     // A store digest is the hex of a command's sha256 entry.

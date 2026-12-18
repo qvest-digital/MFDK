@@ -639,7 +639,10 @@ fn a_departing_leader_hands_over_and_its_successor_stamps_its_departure() {
 }
 
 // Two engines whose scale-in Departure committed leave the voter set:
-// the leader stamps both, ungated, and steps the set down by two.
+// the leader stamps both, ungated, and steps the set down by two. They
+// stay out while they still run, though the peer list names them: from
+// then on the configuration, not the engine count of the booking, sets
+// the voter count, and the leader adds neither back as a learner.
 #[test]
 fn engines_scaled_in_are_removed_from_the_voters() {
     let set = Set::new(3, false);
@@ -654,17 +657,35 @@ fn engines_scaled_in_are_removed_from_the_voters() {
             r.exchange
                 .with(|c, _| c.depart(Some(Class::ScaleIn), false));
         }
-        let alone = BTreeSet::from([replicas[l].id]);
-        for _ in 0..3000 {
+        let members = || {
             let m = replicas[l].raft.metrics().borrow().clone();
-            let voters: BTreeSet<NodeId> = m.membership_config.membership().voter_ids().collect();
-            if voters == alone {
-                return;
+            let config = m.membership_config.membership();
+            let voters: BTreeSet<NodeId> = config.voter_ids().collect();
+            let learners: BTreeSet<NodeId> = config.learner_ids().collect();
+            (voters, learners)
+        };
+        let alone = (BTreeSet::from([replicas[l].id]), BTreeSet::new());
+        let mut removed = false;
+        for _ in 0..3000 {
+            if members().0 == alone.0 {
+                removed = true;
+                break;
             }
             tick += 1;
             decide(&mut fences, tick, [0; 3]);
         }
-        panic!("the engines scaled in are still voters");
+        assert!(removed, "the engines scaled in are still voters");
+        // Held for 50 ticks, and for 20 of the leader's turns at least:
+        // a turn would add them back at once.
+        let held = Instant::now();
+        for n in 0.. {
+            if n >= 50 && held.elapsed() >= Duration::from_secs(2) {
+                break;
+            }
+            tick += 1;
+            decide(&mut fences, tick, [0; 3]);
+            assert_eq!(members(), alone, "{n} ticks after the removal");
+        }
     });
     for r in replicas {
         r.stop();

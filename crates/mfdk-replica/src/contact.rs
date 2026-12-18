@@ -294,6 +294,9 @@ pub struct Contact {
     /// The `Departure` entries this voter's log holds for voters of its
     /// newest configuration, and whether each committed.
     departures: Fixed<(LogId<NodeId>, Departure, bool), DEPARTURES>,
+    /// The voters whose scale-in `Departure` committed in this voter's
+    /// log, kept once the configuration no longer names them.
+    scaled_in: Ids,
     /// The last entry of the newest snapshot this voter's store holds.
     snapshot_index: Option<u64>,
     /// The fault this voter halted on, for its reports.
@@ -350,6 +353,7 @@ impl Contact {
             revision: None,
             departing: None,
             departures: Fixed::new(),
+            scaled_in: Ids::new(),
             snapshot_index: None,
             fault: None,
             out: Box::default(),
@@ -413,6 +417,13 @@ impl Contact {
         ) {
             d.committed = true;
         }
+        let voter = departure.voter;
+        if committed && departure.class == Class::ScaleIn && !self.scaled_in.contains(&voter) {
+            if self.scaled_in.is_full() {
+                self.scaled_in.remove(0);
+            }
+            let _ = self.scaled_in.push(voter);
+        }
     }
 
     /// This voter's own `Departure`: its apply point A, and whether it
@@ -425,14 +436,11 @@ impl Contact {
             .max_by_key(|&(_, committed)| committed)
     }
 
-    /// The voters whose scale-in `Departure` committed, for the leader's
-    /// [`crate::membership::next`].
+    /// The voters whose scale-in `Departure` committed, also once the
+    /// configuration no longer names them: the leader removes them with
+    /// [`crate::membership::next`] and never adds them back.
     pub fn leaving(&self) -> Vec<NodeId> {
-        self.departures
-            .iter()
-            .filter(|(_, d, committed)| *committed && d.class == Class::ScaleIn)
-            .map(|(_, d, _)| d.voter)
-            .collect()
+        self.scaled_in.to_vec()
     }
 
     /// Whether the newest configuration names `voter`.
@@ -4495,21 +4503,22 @@ mod departures {
         let mut c = mesh(None).remove(0);
         c.depart(Some(Class::ScaleIn), false);
         c.note_departure(id(4), departure(1, Class::ScaleIn), false);
-        c.note_departure(id(5), departure(3, Class::ScaleIn), true);
+        c.note_departure(id(5), departure(3, Class::ScaleIn), false);
         assert_eq!(c.departure(), Some((0, false)));
-        assert_eq!(c.leaving(), [3]);
+        assert!(c.leaving().is_empty());
         c.note_departure(id(4), departure(1, Class::ScaleIn), true);
         assert_eq!(c.departure(), Some((0, true)));
         assert!(c.departing.unwrap().committed);
-        c.truncated(5);
         assert_eq!(c.leaving(), [1]);
+        c.truncated(5);
         c.note_departure(id(6), departure(2, Class::Roll), false);
         c.installed(id(6));
         assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
         // Removed from the configuration, it keeps its own Departure, so it
         // withholds from A and leaves once it committed; another voter's
-        // goes.
+        // goes. A voter scaled in stays leaving, so no leader adds it back.
         c.note_departure(id(7), departure(3, Class::Roll), true);
+        c.note_departure(id(8), departure(6, Class::ScaleIn), true);
         let mut config = Config::default();
         config
             .sets
@@ -4518,6 +4527,7 @@ mod departures {
         c.set_config(config, &[]);
         assert_eq!(c.departure(), Some((0, true)));
         assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
+        assert_eq!(c.leaving(), [1, 6]);
     }
 
     #[test]

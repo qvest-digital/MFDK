@@ -51,7 +51,9 @@ all departing or `Unknown`.
 A witness classifies against its own StatefulSet of one replica or
 none, so it never scales in. A committed scale-in `Departure` puts its
 voter in `Contact::leaving`, which the leader passes to
-`membership::next` to remove voters in pairs.
+`membership::next` to remove voters in pairs. The voter stays there once
+removed, for as long as the voter holding the list runs, so no leader
+adds it back as a learner though `MFDK_PEERS` still names it.
 
 ## The gate
 
@@ -153,7 +155,12 @@ SIGTERM
 
 The leader's turn stamps every `Departure` the gate grants
 (`Leader::depart`), and its membership turn passes `Contact::leaving` to
-`membership::next` with the target lowered by the voters leaving.
+`membership::next`. While a voter scaled in is still a voter, the voter
+count it steps towards is the configuration's less those voters, at most
+`MFDK_ENGINES`, so they are removed. Once they are out, `MFDK_ENGINES`
+holds again: other learners that caught up and report the set's config
+hash are promoted towards it, the voters removed never are. A set scaled
+from 5 to 3 stays at 3 while it has no such learner.
 
 `mfdk_replica::kube` reads the pod's StatefulSet from the API server
 named by `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, with
