@@ -54,6 +54,10 @@ struct Running {
 }
 
 fn run(dir: &std::path::Path) -> Running {
+    start(dir, [1; 32]).ok().expect("starts")
+}
+
+fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime::exit::Exit> {
     let descriptor = Box::leak(Box::new(descriptor("stateless")));
     let var = |name: &str| {
         Some(match name {
@@ -72,6 +76,7 @@ fn run(dir: &std::path::Path) -> Running {
         },
         tick_rate: rate(),
         tau: 20_000_000,
+        config_hash: hash,
         followed: Vec::new(),
         // Every request to the command API is the operator's.
         authenticate: std::sync::Arc::new(|_: &mfdk_api::HeaderMap| {
@@ -86,7 +91,7 @@ fn run(dir: &std::path::Path) -> Running {
             outputs: vec!["out".into()],
         },
     };
-    let single = Single::start(start, var).unwrap();
+    let single = Single::start(start, var)?;
     let api = single.api.unwrap();
     let timing = Timing {
         margin: 0,
@@ -115,13 +120,13 @@ fn run(dir: &std::path::Path) -> Running {
         let run = reducer::run_single(reducer, single, &seen, ticks, || tai_now(), stop);
         run.unwrap();
     });
-    Running {
+    Ok(Running {
         api,
         taker,
         stop,
         thread: Some(thread),
         first,
-    }
+    })
 }
 
 impl Running {
@@ -174,4 +179,57 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     let mut again = run(dir.path());
     assert_eq!(again.params(again.first), 5);
     again.end();
+}
+
+/// Posts `body` to the command `name` until the leader enabled its digest,
+/// and returns the status and record it answers.
+fn post(api: std::net::SocketAddr, name: &str, body: &str) -> (u16, Value) {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let (status, record) = http(api, &format!("/api/v1/commands/{name}"), body);
+        if status != 409 && status != 503 {
+            return (status, record);
+        }
+        assert!(Instant::now() < deadline, "{status} {record}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// A command that faults `reduce` halts the ticks until the singleton, its
+// own leader, journals the fault Void from its own report. The state is
+// then the one before the command, the ticks run on, and a restart on the
+// same directory replays the Void and does not fault again.
+#[test]
+fn a_fault_in_reduce_is_voided_in_the_journal_and_a_restart_does_not_repeat_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = run(dir.path());
+    let (status, _) = post(first.api, "set", r#"{"args": {"to": 4}}"#);
+    assert_eq!(status, 200);
+    // `at` 3 panics in reduce.
+    post(first.api, "park", r#"{"args": {"at": 3}}"#);
+    assert_eq!(
+        first.params(first.first + 150),
+        4,
+        "the Void let ticks run on"
+    );
+    first.end();
+
+    let mut again = run(dir.path());
+    assert_eq!(
+        again.params(again.first),
+        4,
+        "the replay skips the voided command"
+    );
+    assert_eq!(again.params(again.first + 100), 4);
+    again.end();
+}
+
+// A journal of another booking's config is refused, exit 78, before
+// anything of it is replayed.
+#[test]
+fn a_journal_of_another_config_hash_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path()).end();
+    let refused = start(dir.path(), [2; 32]).err().expect("refused");
+    assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
 }

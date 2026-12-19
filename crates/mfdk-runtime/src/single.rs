@@ -44,6 +44,8 @@ pub struct Start<'a> {
     pub timing: Timing,
     pub tick_rate: Rate,
     pub tau: u64,
+    /// The booking's config hash: a journal of another one is refused.
+    pub config_hash: [u8; 32],
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,
     pub authenticate: mfdk_api::Authenticate,
@@ -65,10 +67,31 @@ pub struct Single {
     applied: Arc<AtomicU64>,
     me: u64,
     lead: (Rate, u64),
+    /// The entries journaled since the snapshot, by index: what a fault
+    /// Void looks its command up in.
+    log: Vec<(u64, Entry)>,
     /// Serves the command API; none without `MFDK_API_LISTEN`.
     runtime: Option<Runtime>,
     /// Where the command API listens, with `MFDK_API_LISTEN` set.
     pub api: Option<std::net::SocketAddr>,
+}
+
+/// Binds the journal in `dir` to the config hash `hash`: written once, then
+/// checked at every start.
+fn bind(dir: &std::path::Path, hash: &[u8; 32]) -> Result<(), Exit> {
+    let file = dir.join("config");
+    let io = |e: std::io::Error| Exit::error(format!("journal config {}: {e}", file.display()));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    match std::fs::read(&file) {
+        Ok(found) if found == hash => Ok(()),
+        Ok(_) => Err(exit(mfdk_replica::Error::ConfigHash { of: "journal" })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let tmp = dir.join("config.tmp");
+            std::fs::write(&tmp, hash).map_err(io)?;
+            std::fs::rename(&tmp, &file).map_err(io)
+        }
+        Err(e) => Err(io(e)),
+    }
 }
 
 fn at(index: u64) -> LogId<u64> {
@@ -90,15 +113,18 @@ impl Single {
             .filter_map(|(name, c)| Some((name.clone(), digest(c["digest"].as_str()?)?)))
             .collect();
         let decls = api::decls(component);
-        let mut commands = Commands::new(known.clone(), [0; 32], decls.clone());
+        let mut commands = Commands::new(known.clone(), start.config_hash, decls.clone());
         commands.follow(start.followed.clone());
+        bind(&dir, &start.config_hash)?;
         let (journal, found) = Journal::open(&dir)
             .map_err(|e| Exit::error(format!("journal {}: {e}", dir.display())))?;
         if let Some((index, state)) = &found.snapshot {
             commands.install(state, Some(at(*index))).map_err(exit)?;
         }
+        let mut log = Vec::new();
         for (index, body) in &found.entries {
             commands.apply(at(*index), Some(body)).map_err(exit)?;
+            log.push((*index, Entry::decode(body).map_err(exit)?));
         }
         let me = mfdk_replica::draw();
         let (own, calls) = mpsc::channel(1024);
@@ -116,6 +142,7 @@ impl Single {
             decls,
             me,
             lead: (start.tick_rate, start.timing.lead_min()),
+            log,
             runtime: None,
             api: None,
         };
@@ -193,9 +220,12 @@ impl Single {
         let mut commands = self.commands.get();
         commands.apply(at(index), Some(&bytes)).map_err(exit)?;
         self.applied.store(index, Ordering::Relaxed);
+        self.contact.note_commit(at(index));
+        self.log.push((index, entry.clone()));
         if self.journal.due() {
             (self.journal.compact(&commands.encode()))
                 .map_err(|e| Exit::error(format!("journal compact: {e}")))?;
+            self.log.clear();
         }
         Ok(index)
     }
@@ -285,6 +315,16 @@ impl Single {
                 for (envelope, stamp) in commands {
                     self.answer(envelope.id, Ok(*stamp));
                 }
+            }
+        }
+        // A fault of the state on a command: the leader of one decides its
+        // Void from its own report, as a lockstep leader does, and the
+        // journaled verdict moves every replay past the entry.
+        self.contact.set_fault(self.commands.get().fault());
+        let (verdicts, _) = leader.faults(math, &mut self.contact, &self.log, |_, _| true, 1, now);
+        for entry in verdicts {
+            if written.is_ok() {
+                written = self.write(&entry).map(drop);
             }
         }
         self.leader = Some(leader);

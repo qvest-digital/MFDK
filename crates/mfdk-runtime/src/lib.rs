@@ -1173,6 +1173,7 @@ where
                 timing,
                 tick_rate,
                 tau,
+                config_hash: booking.config_hash,
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
