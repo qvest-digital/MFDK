@@ -63,7 +63,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 4;
+pub const SNAPSHOT_FORMAT: u16 = 5;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -98,6 +98,9 @@ pub struct Commands {
     /// A decision contradicted what this state already holds.
     diverged: bool,
     observed: Observed,
+    /// The inputs an output takes its geometry from, whose flows build the
+    /// lane ([`Observed::record_build`]).
+    followed: Vec<u16>,
     /// What became of each command since the last
     /// [`Commands::take_outcomes`], by log index: admission's answer, and
     /// a refusal by a decision or at the apply point. Not part of a
@@ -442,6 +445,7 @@ impl Commands {
             voids: BTreeMap::new(),
             diverged: false,
             observed: Observed::default(),
+            followed: Vec::new(),
             outcomes: Vec::new(),
             kept: Vec::new(),
             fault: None,
@@ -454,6 +458,12 @@ impl Commands {
             resets: 0,
             applied: 0,
         }
+    }
+
+    /// Sets the inputs an output takes its geometry from, before any entry
+    /// applies.
+    pub fn follow(&mut self, followed: Vec<u16>) {
+        self.followed = followed;
     }
 
     /// The observations and clock verdicts committed so far.
@@ -1181,7 +1191,12 @@ impl State for Commands {
             }
             Body::Decide { .. } => {}
             Body::FaultVerdict { slot, void } => self.fault_verdict(index, slot, void),
-            body => self.observed.apply(&body),
+            body => {
+                self.observed.apply(&body);
+                if matches!(body, Body::InputFlow { .. }) {
+                    self.observed.record_build(&self.followed);
+                }
+            }
         }
         Ok(())
     }
@@ -1706,6 +1721,47 @@ pub(crate) mod tests {
             [(3, _, Admitted::Duplicate(_))]
         ));
         assert_eq!(restored.advance(9 * S, |_| false, |_| vec![]).len(), 1);
+    }
+
+    // The lane builds where a followed input's first flow applies. A later
+    // flow, also one stamped before it, does not move the build, and a
+    // replica restored from a snapshot pruned past the change builds where
+    // its peers did, on the flow they built on.
+    #[test]
+    fn a_snapshot_carries_the_build_past_a_changed_followed_flow() {
+        use crate::observe::{Built, Flow};
+
+        let flow = |digest, definition: &str, apply_ns| {
+            body(Body::InputFlow {
+                input: 0,
+                digest,
+                definition: Some(definition.to_string()),
+                apply_ns,
+            })
+        };
+        let built = Built {
+            at: 9 * S,
+            flows: vec![Flow {
+                digest: 1,
+                definition: Some("1080p".to_string()),
+            }],
+        };
+        let mut c = enabled();
+        c.follow(vec![0]);
+        c.apply(at(2), Some(&flow(1, "1080p", 9 * S))).unwrap();
+        assert_eq!(c.observed().built, Some(built.clone()));
+        c.apply(at(3), Some(&flow(2, "720p", 10 * S))).unwrap();
+        c.apply(at(4), Some(&flow(3, "576p", 8 * S))).unwrap();
+        c.advance(11 * S, |_| false, |_| vec![]);
+        let mut restored = known();
+        restored.follow(vec![0]);
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(
+            restored.observed().flow[&0].len(),
+            1,
+            "pruned past the change"
+        );
+        assert_eq!(restored.observed().built, Some(built));
     }
 
     // A replica restored from a snapshot reads the inputs down that the

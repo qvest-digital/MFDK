@@ -378,6 +378,19 @@ pub struct Observed {
     /// The restart empty that formed the group, if one did: why, when its
     /// proposer formed it and the instant its engines start from, in ns.
     pub restarted: Option<(crate::restart::Cause, u64, u64)>,
+    /// The lane's build on its followed inputs, once recorded. Never
+    /// pruned: a replica that starts later builds on it, whatever flows
+    /// were entered since.
+    pub built: Option<Built>,
+}
+
+/// A lane's build on its followed inputs: the apply point of the entry
+/// that gave the last of them a flow, and each one's flow there, in the
+/// order of the followed inputs.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Built {
+    pub at: u64,
+    pub flows: Vec<Flow>,
 }
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
@@ -572,6 +585,31 @@ impl Observed {
             least = least.min(have - window);
         }
         Ok(least)
+    }
+
+    /// Records the build once each input in `followed` has a flow with its
+    /// definition: at the latest of their apply points, as the entries
+    /// that gave them apply in log order. The leader enters a followed
+    /// flow that does not pass without its definition, so the first
+    /// record is the build; later flows, or a later entry stamped before
+    /// it, do not move it.
+    pub fn record_build(&mut self, followed: &[u16]) {
+        if self.built.is_some() || followed.is_empty() {
+            return;
+        }
+        let last = |input| {
+            self.flow
+                .get(input)?
+                .last()
+                .filter(|(_, f)| f.definition.is_some())
+        };
+        let Some(lasts) = followed.iter().map(last).collect::<Option<Vec<_>>>() else {
+            return;
+        };
+        self.built = Some(Built {
+            at: lasts.iter().map(|(at, _)| *at).max().unwrap_or(0),
+            flows: lasts.into_iter().map(|(_, f)| f.clone()).collect(),
+        });
     }
 
     /// Drops the changes that no tick from `through` on reads: the state

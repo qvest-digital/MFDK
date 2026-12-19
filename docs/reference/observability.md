@@ -188,6 +188,7 @@ and not written. A line stdout refuses is counted in
 | `clock.stepped` | warn | the clock stepped |
 | `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back |
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
+| `output.built` | info | a lane whose outputs follow inputs builds: `tick`, its start tick from the committed flows, and `first`, the tick it starts at |
 | `rt.records_dropped` | warn | the tick thread's ring was full |
 | `function.records_dropped` | warn | once, the first metric write or log record of the function that names nothing it declared |
 | `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |
