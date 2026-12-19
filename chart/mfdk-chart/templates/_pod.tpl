@@ -203,7 +203,6 @@ spec:
         - {name: tmp, mountPath: /tmp}
         {{- if $replicated }}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
-        - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
         {{- end }}
         {{- with include "mfdk.authMounts" . | trim }}{{ . | nindent 8 }}{{- end }}
         - {name: mxl, mountPath: /run/mxl}
@@ -226,8 +225,6 @@ spec:
     {{- if $replicated }}
     - name: peer-ca
       secret: {secretName: {{ include "mfdk.caName" . }}}
-    - name: peer-tls
-      secret: {secretName: {{ include "mfdk.tlsName" . }}}
     {{- end }}
     {{- with include "mfdk.authVolumes" . | trim }}{{ . | nindent 4 }}{{- end }}
     - name: mxl
@@ -295,7 +292,6 @@ spec:
         - {name: store, mountPath: /var/lib/mfdk/store}
         - {name: tmp, mountPath: /tmp}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
-        - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
   volumes:
     - name: store
       emptyDir: {medium: Memory, sizeLimit: 32Mi}
@@ -303,6 +299,4 @@ spec:
       emptyDir: {sizeLimit: 64Mi}
     - name: peer-ca
       secret: {secretName: {{ include "mfdk.caName" . }}}
-    - name: peer-tls
-      secret: {secretName: {{ include "mfdk.tlsName" . }}}
 {{- end -}}
