@@ -394,8 +394,9 @@ impl Api {
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or_default().to_owned();
         if path.starts_with("/auth/")
-            && req.method() == Method::GET
-            && let Some(answer) = self.authenticate.sign_in(req.uri(), req.headers())
+            && let Some(answer) = self
+                .authenticate
+                .sign_in(req.method(), req.uri(), req.headers())
         {
             return answer.await;
         }
@@ -612,14 +613,15 @@ pub trait Authenticator: Send + Sync + 'static {
         headers: &'a header::HeaderMap,
     ) -> Answer<'a, Option<Principal>>;
 
-    /// The answer to a GET of `uri` under `/auth/`, or `None` where no
-    /// sign-in is served.
+    /// The answer to a request with `method` for `uri` under `/auth/`,
+    /// or `None` where no sign-in is served.
     fn sign_in<'a>(
         &'a self,
+        method: &'a Method,
         uri: &'a Uri,
         headers: &'a header::HeaderMap,
     ) -> Option<Answer<'a, Response<Full<Bytes>>>> {
-        let _ = (uri, headers);
+        let _ = (method, uri, headers);
         None
     }
 }
@@ -715,7 +717,7 @@ pub(crate) fn problem(p: &Problem) -> Response<Full<Bytes>> {
     response
 }
 
-fn not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
+pub(crate) fn not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
     let mut response = problem(&Problem::new("method_not_allowed"));
     response
         .headers_mut()

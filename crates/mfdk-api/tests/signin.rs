@@ -11,7 +11,7 @@ use hyper::body::Bytes;
 use hyper::{HeaderMap, Method, Response, Uri, header};
 use mfdk_api::Authenticator;
 use mfdk_api::issuer::Issuer;
-use mfdk_api::signin::{Keyring, LOGIN_COOKIE, SESSION_COOKIE, Session, SignIn};
+use mfdk_api::signin::{Keyring, LOGIN_COOKIE, RENEW_LEEWAY, SESSION_COOKIE, Session, SignIn};
 use mfdk_replica::entry::Principal;
 use serde_json::Value;
 
@@ -46,7 +46,19 @@ fn headers(cookies: &[&str], extra: &[(&'static str, &str)]) -> HeaderMap {
 
 async fn get(a: &SignIn, path: &str, cookies: &[&str]) -> Response<Full<Bytes>> {
     let uri: Uri = path.parse().unwrap();
-    a.sign_in(&uri, &headers(cookies, &[])).unwrap().await
+    let h = headers(cookies, &[]);
+    a.sign_in(&Method::GET, &uri, &h).unwrap().await
+}
+
+async fn post(
+    a: &SignIn,
+    path: &str,
+    cookies: &[&str],
+    extra: &[(&'static str, &str)],
+) -> Response<Full<Bytes>> {
+    let uri: Uri = path.parse().unwrap();
+    let h = headers(cookies, extra);
+    a.sign_in(&Method::POST, &uri, &h).unwrap().await
 }
 
 /// The cookies a response sets: name -> (`name=value`, attributes).
@@ -164,17 +176,27 @@ async fn a_callback_needs_its_own_state_and_login_cookie() {
 async fn the_return_path_stays_on_this_origin() {
     let ti = TestIssuer::start().await;
     let a = replica(&ti);
-    for back in [
+    // A browser drops a tab or a line break inside a URL, so `/\t/host`
+    // would reach `//host`; every byte below 0x21 and 0x7f is refused.
+    let refused = (0..0x21u8)
+        .chain([0x7f])
+        .map(|b| format!("/%{b:02X}/evil.test"));
+    let backs = [
         "//evil.test/x",
         "https://evil.test/",
         "/%5Cevil.test",
-        "/ok",
-    ] {
-        let (login, callback) = start(&ti, &a, back).await;
+        "/%2F/evil.test",
+        "/%09/evil.test",
+        "/%0D%0A/evil.test",
+    ];
+    for back in backs.into_iter().map(str::to_owned).chain(refused) {
+        let (login, callback) = start(&ti, &a, &back).await;
         let done = get(&a, &callback, &[&login]).await;
-        let want = if back == "/ok" { "/ok" } else { "/" };
-        assert_eq!(location(&done), want, "{back}");
+        assert_eq!(location(&done), "/", "{back}");
     }
+    let (login, callback) = start(&ti, &a, "/ok/a-b_c.d~e").await;
+    let done = get(&a, &callback, &[&login]).await;
+    assert_eq!(location(&done), "/ok/a-b_c.d~e");
 }
 
 // A state change by cookie comes from the function's own origin; any
@@ -217,7 +239,18 @@ async fn sign_out_revokes_the_session_here_and_ends_it_at_the_issuer() {
     let ti = TestIssuer::start().await;
     let (a, b) = (replica(&ti), replica(&ti));
     let session = sign_in(&ti, &a).await;
-    let out = get(&a, "/auth/logout", &[&session]).await;
+    // Only a POST of this origin signs out, so another site cannot.
+    assert_eq!(get(&a, "/auth/logout", &[&session]).await.status(), 405);
+    let elsewhere = [("origin", "https://evil.test")];
+    let refused = post(&a, "/auth/logout", &[&session], &elsewhere).await;
+    assert_eq!(refused.status(), 403);
+    assert!(
+        who(&a, Method::GET, headers(&[&session], &[]))
+            .await
+            .is_some()
+    );
+    let own = [("origin", ORIGIN)];
+    let out = post(&a, "/auth/logout", &[&session], &own).await;
     assert_eq!(out.status(), 302);
     let to = format!(
         "{}/logout?client_id=mfdk&post_logout_redirect_uri=https%3A%2F%2Ffn.test%2F",
@@ -264,4 +297,49 @@ async fn a_session_past_renew_by_is_renewed_with_the_role_held_now() {
     let again = get(&a, "/auth/session", &[&stale]).await;
     assert_eq!(again.status(), 401);
     assert!(set(&again)[SESSION_COOKIE].1.contains("Max-Age=0"));
+}
+
+// A session reports renewBy a minute before its ID token expires and
+// renews from then on, so a browser whose clock runs behind still
+// renews before its requests are refused.
+#[tokio::test]
+async fn a_session_reports_renew_by_a_leeway_before_it_expires() {
+    let ti = TestIssuer::start().await;
+    let a = replica(&ti);
+    ti.set_lifetime(300);
+    let session = sign_in(&ti, &a).await;
+    let r = get(&a, "/auth/session", &[&session]).await;
+    assert!(!set(&r).contains_key(SESSION_COOKIE), "not renewed yet");
+    let renew_by = body(r).await["renewBy"].as_u64().unwrap();
+    let exp = common::now() + 300;
+    assert!((exp - RENEW_LEEWAY - 5..=exp - RENEW_LEEWAY).contains(&renew_by));
+    ti.set_lifetime(30);
+    let short = sign_in(&ti, &a).await;
+    let r = get(&a, "/auth/session", &[&short]).await;
+    assert_eq!(r.status(), 200);
+    assert!(
+        set(&r).contains_key(SESSION_COOKIE),
+        "renewed within the leeway"
+    );
+}
+
+// While the issuer cannot be reached, a session past its ID token serves
+// API requests too, once /auth/session took the grace.
+#[tokio::test]
+async fn an_issuer_outage_keeps_a_session_serving_for_the_grace() {
+    let ti = TestIssuer::start().await;
+    let a = replica(&ti);
+    ti.set_lifetime(-30);
+    let stale = sign_in(&ti, &a).await;
+    ti.down();
+    let r = get(&a, "/auth/session", &[&stale]).await;
+    assert_eq!(r.status(), 200);
+    let held = set(&r)[SESSION_COOKIE].0.clone();
+    assert!(
+        who(&a, Method::GET, headers(&[&stale], &[]))
+            .await
+            .is_none()
+    );
+    let p = who(&a, Method::GET, headers(&[&held], &[])).await;
+    assert_eq!(p.unwrap().sub, "u1");
 }

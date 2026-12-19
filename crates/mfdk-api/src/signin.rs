@@ -10,7 +10,8 @@
 //!                             -> session cookie, 302 the return path
 //! GET /auth/session           {sub, name, role, ends, renewBy}; past renewBy
 //!                             the refresh token renews the session and role
-//! GET /auth/logout            session revoked on this replica, cookie cleared
+//! POST /auth/logout           own origin only; session revoked on this
+//!                             replica, cookie cleared
 //!                             -> 302 the issuer's end-session endpoint
 //! ```
 //!
@@ -33,7 +34,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 
 use crate::issuer::{Issuer, bearer, now};
-use crate::{Answer, Authenticator, HeaderMap, Problem, problem};
+use crate::{Answer, Authenticator, HeaderMap, Problem, not_allowed, problem};
 
 pub const LOGIN_COOKIE: &str = "__Host-mfdk_login";
 pub const SESSION_COOKIE: &str = "__Host-mfdk_session";
@@ -53,6 +54,10 @@ pub const MAX_SESSION: u64 = 7 * 24 * 3600;
 /// Seconds past its `renewBy` a session holds while the issuer cannot be
 /// reached to renew it.
 pub const RENEW_GRACE: u64 = 15 * 60;
+
+/// How long before its ID token expires a session reports `renewBy`, so
+/// a browser whose clock runs behind still renews in time, seconds.
+pub const RENEW_LEEWAY: u64 = 60;
 
 /// The largest session cookie; a larger one drops its refresh token and
 /// cannot be renewed.
@@ -99,8 +104,10 @@ impl Keyring {
         Ok(Keyring(ring))
     }
 
+    /// Seals with the greatest kid, its digit runs compared as numbers,
+    /// so `k10` follows `k9`.
     fn seal(&self, aad: &str, value: &Value) -> Option<String> {
-        let (kid, key) = self.0.last_key_value()?;
+        let (kid, key) = self.0.iter().max_by_key(|(kid, _)| ordinal(kid))?;
         let mut nonce = [0; NONCE_LEN];
         SystemRandom::new().fill(&mut nonce).ok()?;
         let mut data = value.to_string().into_bytes();
@@ -124,6 +131,36 @@ impl Keyring {
         let plain = key.open_in_place(nonce, Aad::from(aad), &mut data).ok()?;
         serde_json::from_slice(plain).ok()
     }
+}
+
+/// `kid` as runs of text and of digits, a digit run ordered by its value.
+fn ordinal(kid: &str) -> Vec<(bool, usize, &str)> {
+    let mut runs = Vec::new();
+    let mut rest = kid;
+    while let Some(c) = rest.chars().next() {
+        let digits = c.is_ascii_digit();
+        let end = rest
+            .find(|c: char| c.is_ascii_digit() != digits)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        let run = if digits {
+            run.trim_start_matches('0')
+        } else {
+            run
+        };
+        runs.push((digits, if digits { run.len() } else { 0 }, run));
+        rest = tail;
+    }
+    runs
+}
+
+/// Whether `path`, decoded, is a path on this origin: one leading `/`
+/// and only characters a browser keeps as they stand. A browser drops a
+/// tab or a line break while it parses a URL, so `/\t/host` would reach
+/// `//host`.
+fn own_path(path: &str) -> bool {
+    let kept = |b: u8| b.is_ascii_alphanumeric() || b"._~!$&'()*+,;=:@/%?#-".contains(&b);
+    path.starts_with('/') && !path.starts_with("//") && path.bytes().all(kept)
 }
 
 fn random() -> Option<String> {
@@ -296,13 +333,14 @@ impl SignIn {
     }
 
     /// The cookie of session `s`. A cookie larger than [`MAX_COOKIE`]
-    /// drops the refresh token and lasts [`SESSION_TTL`] from sign-in.
+    /// drops the refresh token and lasts [`SESSION_TTL`] from now, within
+    /// [`MAX_SESSION`] of sign-in.
     fn seal_session(&self, s: &mut Value) -> Option<String> {
         let keys = self.keys.lock().unwrap();
         let aad = self.aad("session");
         let mut sealed = keys.seal(&aad, s)?;
         if sealed.len() > MAX_COOKIE {
-            let ends = s["signed_in"].as_u64()? + SESSION_TTL;
+            let ends = (now() + SESSION_TTL).min(s["signed_in"].as_u64()? + MAX_SESSION);
             s["refresh"] = Value::Null;
             s["ends"] = json!(ends);
             s["inner_exp"] = json!(ends);
@@ -353,7 +391,7 @@ impl SignIn {
         let q = query(uri);
         let back = q
             .get("return")
-            .filter(|r| r.starts_with('/') && !r.starts_with("//") && !r.contains('\\'))
+            .filter(|r| own_path(r))
             .map_or("/", String::as_str);
         let m = match self.issuer.metadata().await {
             Ok(m) => m,
@@ -458,7 +496,12 @@ impl SignIn {
         let Some(mut s) = self.session_of(headers) else {
             return refused("signed out", &clear);
         };
-        let (now, renew_by) = (now(), s["inner_exp"].as_u64().unwrap_or_default());
+        let now = now();
+        let inner_exp = s["inner_exp"].as_u64().unwrap_or_default();
+        let renew_by = match s["refresh"].is_string() {
+            true => inner_exp.saturating_sub(RENEW_LEEWAY),
+            false => inner_exp,
+        };
         let mut cookies = Vec::new();
         if now >= renew_by {
             let refresh = s["refresh"].as_str().unwrap_or_default().to_owned();
@@ -473,6 +516,7 @@ impl SignIn {
                     let lifetime = tokens["expires_in"].as_u64().unwrap_or_default();
                     s["roles"] = json!(p.roles);
                     s["inner_exp"] = json!(now + lifetime);
+                    s["grace_until"] = Value::Null;
                     s["renewed_at"] = json!(now);
                     s["ends"] = json!(Self::ends(&tokens, signed_in, now));
                     if let Some(r) = tokens["refresh_token"].as_str() {
@@ -483,7 +527,15 @@ impl SignIn {
                     };
                     cookies.push(c);
                 }
-                Err(Exchange::Unreachable(_)) if now < renew_by + RENEW_GRACE => {}
+                // The issuer is down: the session serves on, API requests
+                // included, until the grace ends.
+                Err(Exchange::Unreachable(_)) if now < inner_exp + RENEW_GRACE => {
+                    s["grace_until"] = json!(inner_exp + RENEW_GRACE);
+                    let Some(c) = self.seal_session(&mut s) else {
+                        return problem(&Problem::new("internal").detail("no session key"));
+                    };
+                    cookies.push(c);
+                }
                 Err(Exchange::Refused(e) | Exchange::Unreachable(e)) => {
                     return refused(&format!("the session was not renewed: {e}"), &clear);
                 }
@@ -491,7 +543,10 @@ impl SignIn {
         }
         let body = json!({
             "sub": s["sub"], "name": s["name"], "role": s["roles"][0],
-            "ends": s["ends"], "renewBy": s["inner_exp"],
+            "ends": s["ends"], "renewBy": match s["inner_exp"].as_u64() {
+                Some(exp) if s["refresh"].is_string() => exp.saturating_sub(RENEW_LEEWAY),
+                _ => s["inner_exp"].as_u64().unwrap_or_default(),
+            },
         });
         let response = Response::builder()
             .status(200)
@@ -502,6 +557,9 @@ impl SignIn {
     }
 
     async fn logout(&self, headers: &HeaderMap) -> Response<Full<Bytes>> {
+        if !self.same_origin(headers) {
+            return problem(&Problem::new("forbidden").detail("not from this origin"));
+        }
         if let Some(s) = self.session_of(headers) {
             let mut revoked = self.revoked.lock().unwrap();
             let sid = s["sid"].as_str().unwrap_or_default().to_owned();
@@ -552,7 +610,8 @@ impl Authenticator for SignIn {
                 return self.issuer.verify(token).await.ok();
             }
             let s = self.session_of(headers)?;
-            if now() >= s["inner_exp"].as_u64()? {
+            let grace = s["grace_until"].as_u64().unwrap_or_default();
+            if now() >= s["inner_exp"].as_u64()?.max(grace) {
                 return None;
             }
             let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
@@ -565,14 +624,20 @@ impl Authenticator for SignIn {
 
     fn sign_in<'a>(
         &'a self,
+        method: &'a Method,
         uri: &'a Uri,
         headers: &'a HeaderMap,
     ) -> Option<Answer<'a, Response<Full<Bytes>>>> {
+        let get = *method == Method::GET;
         let answer: Answer<'a, Response<Full<Bytes>>> = match uri.path() {
-            "/auth/login" => Box::pin(self.login(uri)),
-            "/auth/callback" => Box::pin(self.callback(uri, headers)),
-            "/auth/session" => Box::pin(self.current(headers)),
-            "/auth/logout" => Box::pin(self.logout(headers)),
+            "/auth/login" if get => Box::pin(self.login(uri)),
+            "/auth/callback" if get => Box::pin(self.callback(uri, headers)),
+            "/auth/session" if get => Box::pin(self.current(headers)),
+            "/auth/logout" if *method == Method::POST => Box::pin(self.logout(headers)),
+            "/auth/logout" => Box::pin(std::future::ready(not_allowed("POST"))),
+            "/auth/login" | "/auth/callback" | "/auth/session" => {
+                Box::pin(std::future::ready(not_allowed("GET")))
+            }
             _ => return None,
         };
         Some(answer)
@@ -606,6 +671,36 @@ mod tests {
         let mut forged = sealed.clone();
         forged.push('A');
         assert_eq!(both.open("ctx", &forged), None);
+    }
+
+    // Digit runs order as numbers, so a tenth key follows a ninth.
+    #[test]
+    fn the_newest_kid_seals_by_its_number() {
+        let ring = keyring(&["k9", "k10", "k2"]);
+        assert!(ring.seal("ctx", &json!(1)).unwrap().starts_with("k10."));
+        let ring = keyring(&["key-009", "key-10a", "key-10"]);
+        assert!(ring.seal("ctx", &json!(1)).unwrap().starts_with("key-10a."));
+    }
+
+    // A cookie too large for a browser drops the refresh token and lasts
+    // SESSION_TTL from now, even long after sign-in.
+    #[test]
+    fn an_oversized_cookie_lasts_from_now() {
+        let settings = crate::oidc::Settings {
+            issuer: "https://issuer.test".into(),
+            ..Default::default()
+        };
+        let issuer = Issuer::new(settings, b"").unwrap();
+        let a = SignIn::new(issuer, Session::default(), keyring(&["k"]));
+        let now = now();
+        let mut s = json!({
+            "signed_in": now - 9 * 3600, "ends": now + 3600, "inner_exp": now + 300,
+            "refresh": "r".repeat(MAX_COOKIE),
+        });
+        let cookie = a.seal_session(&mut s).unwrap();
+        assert!(s["refresh"].is_null());
+        assert!(s["ends"].as_u64().unwrap() >= now + SESSION_TTL);
+        assert!(!cookie.contains("Max-Age=0;") && !cookie.ends_with("Max-Age=0"));
     }
 
     #[test]
