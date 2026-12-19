@@ -2552,6 +2552,16 @@ impl Decider {
                 && held.digest == 0
                 && held.may_commit_through
                 && contact.unresolved_digest(t.start, now) == 0;
+            // With no output hashed, a withdrawn voter has no hash to
+            // resume on, and a naming may never put it first: it goes into
+            // shadow, which it leaves unverified below.
+            if !hashed.contains(&true)
+                && contact.withdrawn().is_some()
+                && !contact.diverged()
+                && !contact.version_mismatch(t.start)
+            {
+                contact.set_shadow(true);
+            }
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
                 let switch = splices[output].switch_at(held.tick);
                 let computed = Computed {
