@@ -53,6 +53,7 @@ use crate::observe::Observed;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use openraft::LogId;
+use serde::{Deserialize, Serialize};
 
 use crate::admission::{Admission, Admitted, KEY_BYTES, RETENTION, entry_lacking};
 use crate::decide::Stage;
@@ -113,9 +114,9 @@ pub struct Commands {
     /// Whether outcomes and settled commands are kept for a taker; without
     /// one, they are dropped as they come.
     keep: bool,
-    /// What this replica's log and timeline say of each command admission
-    /// took, oldest first by the floor it was admitted at, kept as long as
-    /// admission keeps idempotency keys.
+    /// What this replica's log and timeline say of each keyless command
+    /// admission took, oldest first by the floor it was admitted at, kept
+    /// as long as admission keeps idempotency keys.
     records: BTreeMap<CommandId, CommandRecord>,
     record_order: VecDeque<(u64, CommandId)>,
     record_bytes: u64,
@@ -232,14 +233,18 @@ pub struct Reduced {
     pub unchanged: Vec<usize>,
 }
 
-/// What this replica's log and timeline say of a command admission took.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the log and timeline say of a command admission took. A keyed
+/// command's record is part of admission's state and of every snapshot;
+/// a keyless one's is this replica's own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CommandRecord {
     /// The log index of the entry that carried it.
     pub index: u64,
     pub name: String,
     pub requested: When,
-    /// The idempotency key it was sent under.
+    /// The idempotency key it was sent under; admission keeps it once,
+    /// with the key's record.
+    #[serde(skip)]
     pub key: Option<String>,
     /// Its apply point, moved by each restamp.
     pub apply_at: u64,
@@ -253,19 +258,43 @@ pub struct CommandRecord {
 }
 
 impl CommandRecord {
+    /// The record of `envelope`, admitted at log index `index` with
+    /// `stamp`.
+    pub(crate) fn new(index: u64, envelope: &Envelope, stamp: &Stamp) -> CommandRecord {
+        CommandRecord {
+            index,
+            name: envelope.name.clone(),
+            requested: envelope.requested,
+            key: envelope.idem.as_ref().map(|i| i.key.clone()),
+            apply_at: stamp.apply_at,
+            late_by: stamp.late_by,
+            lead: stamp.lead,
+            restamps: 0,
+            fate: None,
+        }
+    }
+
+    /// A decision moved it to `at`.
+    pub(crate) fn restamp(&mut self, at: u64) {
+        self.late_by += at.saturating_sub(self.apply_at);
+        self.apply_at = at;
+        self.restamps += 1;
+    }
+
     /// The bytes it holds, for the bound on all of them.
     fn bytes(&self) -> u64 {
         64 + self.name.len() as u64 + self.key.as_ref().map_or(0, |k| k.len() as u64)
     }
 }
 
-/// What became of an admitted command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What became of an admitted command. A cancel that took its target
+/// out is `Applied`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Fate {
     Applied,
     Unchanged,
     /// Refused by a decision or at its apply point, with the code.
-    Refused(&'static str),
+    Refused(String),
 }
 
 /// What became of an admitted command after admission, short of a
@@ -690,7 +719,24 @@ impl Commands {
                 self.pending.insert(slot, cancel);
                 self.pending.extend(target);
             } else if let Some((at, t)) = target {
-                self.restamps.remove(&(at.1, at.2));
+                let restamps = self.restamps.remove(&(at.1, at.2));
+                // A target admitted before this replica's state was
+                // installed has no record here: it is kept from its
+                // envelope, its lead and lateness unknown.
+                if self.record_of(t.id).is_none() {
+                    let stamp = Stamp {
+                        apply_at: at.0,
+                        floor: 0,
+                        lead: 0,
+                        late_by: 0,
+                        term: 0,
+                    };
+                    self.remember(at.1, &t, &stamp);
+                    if let Some(r) = self.records.get_mut(&t.id) {
+                        r.restamps = restamps.unwrap_or(0).into();
+                    }
+                }
+                self.settle((cancel.id, Settled::Applied));
                 self.outcome((at.1, t.id, Admitted::Refused("cancelled")));
             } else {
                 self.outcome((slot.1, cancel.id, Admitted::Refused("too_late")));
@@ -1238,61 +1284,58 @@ impl Commands {
 
     /// The record of the command `id`, if admission took it and it is
     /// still kept.
-    pub fn record_of(&self, id: CommandId) -> Option<&CommandRecord> {
-        self.records.get(&id)
+    pub fn record_of(&self, id: CommandId) -> Option<CommandRecord> {
+        let keyless = self.records.get(&id).cloned();
+        keyless.or_else(|| self.admission.record_of(id))
     }
 
-    /// Every record kept, oldest first.
-    pub fn records(&self) -> impl Iterator<Item = (CommandId, &CommandRecord)> {
-        let records = &self.records;
-        self.record_order
-            .iter()
-            .filter_map(move |(_, id)| Some((*id, records.get(id)?)))
+    /// Every record kept, in log order.
+    pub fn records(&self) -> Vec<(CommandId, CommandRecord)> {
+        let mut all: Vec<_> = self.admission.records().collect();
+        all.extend(self.records.iter().map(|(id, r)| (*id, r.clone())));
+        all.sort_by_key(|(_, r)| r.index);
+        all
     }
 
     fn outcome(&mut self, (index, id, admitted): (u64, CommandId, Admitted)) {
-        if let Admitted::Refused(code) = admitted
-            && let Some(r) = self.records.get_mut(&id)
-        {
-            r.fate = Some(Fate::Refused(code));
+        if let Admitted::Refused(code) = admitted {
+            self.fate(id, Fate::Refused(code.into()));
         }
         if self.keep {
             self.outcomes.push((index, id, admitted));
         }
     }
 
+    fn fate(&mut self, id: CommandId, fate: Fate) {
+        match self.records.get_mut(&id) {
+            Some(r) => r.fate = Some(fate),
+            None => self.admission.settle(id, fate),
+        }
+    }
+
     fn settle(&mut self, (id, settled): (CommandId, Settled)) {
-        if let Some(r) = self.records.get_mut(&id) {
-            match settled {
-                Settled::Applied => r.fate = Some(Fate::Applied),
-                Settled::Unchanged => r.fate = Some(Fate::Unchanged),
-                Settled::Restamped(at) => {
-                    r.late_by += at.saturating_sub(r.apply_at);
-                    r.apply_at = at;
-                    r.restamps += 1;
-                }
-            }
+        match settled {
+            Settled::Applied => self.fate(id, Fate::Applied),
+            Settled::Unchanged => self.fate(id, Fate::Unchanged),
+            Settled::Restamped(at) => match self.records.get_mut(&id) {
+                Some(r) => r.restamp(at),
+                None => self.admission.restamped(id, at),
+            },
         }
         if self.keep {
             self.settled.push((id, settled));
         }
     }
 
-    /// Records the command `envelope` admission took at log index `index`,
-    /// and lets go of those older than [`RETENTION`] behind the floor or
-    /// past [`KEY_BYTES`], as admission does with idempotency keys.
+    /// Records the keyless command `envelope` admission took at log index
+    /// `index`, and lets go of those older than [`RETENTION`] behind the
+    /// floor or past [`KEY_BYTES`], as admission does with idempotency
+    /// keys. Admission keeps a keyed command's record.
     fn remember(&mut self, index: u64, envelope: &Envelope, stamp: &Stamp) {
-        let record = CommandRecord {
-            index,
-            name: envelope.name.clone(),
-            requested: envelope.requested,
-            key: envelope.idem.as_ref().map(|i| i.key.clone()),
-            apply_at: stamp.apply_at,
-            late_by: stamp.late_by,
-            lead: stamp.lead,
-            restamps: 0,
-            fate: None,
-        };
+        if envelope.idem.is_some() {
+            return;
+        }
+        let record = CommandRecord::new(index, envelope, stamp);
         self.record_bytes += record.bytes();
         let floor = self.admission.floor();
         self.record_order.push_back((floor, envelope.id));

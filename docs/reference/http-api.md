@@ -8,7 +8,9 @@ and answers with the command's record.
 A replica serves it at `MFDK_API_LISTEN` when that is set. Its backend
 takes a command to the leader and follows it to its answer, as
 [Commands in the log](../concepts/commands.md) describes. Every
-replica keeps the records, so any one answers for any command. The
+replica keeps the records, so any one answers for any command; a
+keyless one admitted before a replica started from a snapshot reads 404
+there. The
 runtime builds no
 authenticator yet, so a replica refuses every request 401.
 

@@ -230,11 +230,11 @@ fn status_of(code: &str) -> Status {
 /// The API's record of the command `id` from what the log and timeline
 /// of this replica say of it.
 fn to_record(id: CommandId, r: &CommandRecord) -> Record {
-    let (status, reason) = match r.fate {
+    let (status, reason) = match &r.fate {
         None => (Status::Scheduled, None),
         Some(Fate::Applied) => (Status::Applied, None),
         Some(Fate::Unchanged) => (Status::Unchanged, None),
-        Some(Fate::Refused(code)) => (status_of(code), Some(code.to_owned())),
+        Some(Fate::Refused(code)) => (status_of(code), Some(code.clone())),
     };
     Record {
         id,
@@ -333,7 +333,7 @@ impl Served {
 
     /// What this replica's log and timeline say of the command `id`.
     fn known(&self, id: CommandId) -> Option<CommandRecord> {
-        self.commands.get().record_of(id).cloned()
+        self.commands.get().record_of(id)
     }
 
     /// Hands `envelope` to the leader as this replica knows it.
@@ -499,17 +499,14 @@ impl Backend for Served {
             Err(p) if p.code() == "too_late" => return Err(self.too_late(target)),
             Err(p) => return Err(p),
         };
-        let cancelled = |r: &CommandRecord| r.fate == Some(Fate::Refused("cancelled"));
-        let took = |r: &CommandRecord| {
-            r.fate.is_some() || self.known(target).is_some_and(|t| cancelled(&t))
-        };
-        match self.follow(cancel, took).await {
+        match self.follow(cancel, |r| r.fate.is_some()).await {
             None => Err(not_applied("the cancel's record is not kept here")),
             Some((_, false)) => Err(not_applied("the cancel did not take effect in time")),
-            Some(_) => match self.known(target).filter(|t| cancelled(t)) {
+            Some((r, _)) if r.fate == Some(Fate::Applied) => match self.known(target) {
                 Some(t) => Ok(to_record(target, &t)),
-                None => Err(self.too_late(target)),
+                None => Err(not_applied("the target's record is not kept here")),
             },
+            Some(_) => Err(self.too_late(target)),
         }
     }
 
@@ -525,8 +522,9 @@ impl Backend for Served {
         };
         let c = self.commands.get();
         c.records()
+            .into_iter()
             .filter(|(_, r)| r.name != CANCEL)
-            .map(|(id, r)| to_record(id, r))
+            .map(|(id, r)| to_record(id, &r))
             .filter(|r| status.is_none_or(|s| r.status.name() == s))
             .filter(|r| key.is_none_or(|k| sets(&r.name, k)))
             .collect()
