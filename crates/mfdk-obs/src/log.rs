@@ -86,6 +86,7 @@ pub mod events {
     pub const REPLICA_COMMITTED_LATE: Event = event("replica.committed_late", Warn);
     pub const REPLICA_RESTART_WAIT: Event = event("replica.restart_wait", Warn);
     pub const REPLICA_NO_MAJORITY_HASH: Event = event("replica.no_majority_hash", Error);
+    pub const REPLICA_SHADOW_UNRECORDED: Event = event("replica.shadow_unrecorded", Warn);
     pub const FAULT_RECORD: Event = event("fault.record", Warn);
     pub const FAULT_RECORD_NOT_CLEARED: Event = event("fault.record_not_cleared", Warn);
     pub const FAULT_UNATTRIBUTED: Event = event("fault.unattributed", Error);
@@ -125,6 +126,7 @@ pub mod events {
         REPLICA_COMMITTED_LATE,
         REPLICA_RESTART_WAIT,
         REPLICA_NO_MAJORITY_HASH,
+        REPLICA_SHADOW_UNRECORDED,
         FAULT_RECORD,
         FAULT_RECORD_NOT_CLEARED,
         FAULT_UNATTRIBUTED,

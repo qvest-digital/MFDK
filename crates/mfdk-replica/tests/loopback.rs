@@ -1220,8 +1220,10 @@ async fn a_commit_arriving_while_the_core_is_held_counts_at_its_arrival() {
 
 // A voter in shadow decides each tick at once. 3 decides every tick here
 // before 1 and 2 commit it, so no committer's unit is there to compare
-// when it does. Their reports, folded on 3's contact thread, resume it on
-// its first unit equal to theirs, and it commits again.
+// when it does. Each voter records its unit after its decision, as the
+// runtime hashes it: 1 and 2 what they committed, 3 what it computed and
+// withheld in shadow. Their reports, folded on 3's contact thread, resume
+// it on its first unit equal to theirs, and it commits again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
     let ca = Ca::new();
@@ -1255,14 +1257,18 @@ async fn a_shadow_voter_resumes_once_the_committers_reports_arrive() {
         };
         let [three, one, two] = [3, 1, 2].map(|voter| {
             contacts.of(voter).with(|c, _| {
-                c.record_unit(UnitRecord {
-                    output: 0,
-                    unit: index,
-                    hash: index,
-                    fingerprint: 0,
-                    whole: true,
-                });
-                (c.shadow(), withhold::step(c, &computed, tick.due))
+                let shadow = c.shadow();
+                let decided = withhold::step(c, &computed, tick.due);
+                if shadow || decided == Some(Decision::Committed) {
+                    c.record_unit(UnitRecord {
+                        output: 0,
+                        unit: index,
+                        hash: index,
+                        fingerprint: 0,
+                        whole: true,
+                    });
+                }
+                (shadow, decided)
             })
         });
         for decided in [one.1, two.1] {

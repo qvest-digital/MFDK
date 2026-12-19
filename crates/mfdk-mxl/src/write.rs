@@ -231,6 +231,13 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
         buffer
     }
 
+    /// Tick `index`'s staging buffer as last written. Panics without
+    /// [`GrainWriter::stage_depth`].
+    pub fn staging(&self, index: u64) -> &[u8] {
+        let n = self.staging.len() as u64;
+        &self.staging[(index % n) as usize]
+    }
+
     /// Copies tick `index`'s staging buffer into grain `index` and commits
     /// it. Ticks commit in index order. Panics without
     /// [`GrainWriter::stage_depth`].

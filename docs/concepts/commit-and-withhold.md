@@ -158,6 +158,7 @@ stateDiagram-v2
   mismatched --> shadow: a naming of its key names another first
   withdrawn --> shadow: a naming of its key names another first
   shadow --> committing: a whole unit equal to the committed one
+  shadow --> committing: no output hashed, a whole unit computed in shadow
   shadow --> committing: a later naming of its key, learned in time, names it first
 ```
 

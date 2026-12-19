@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    KEY, Lane, MS, STUCK, Set, TIMING, decide, decide_at, decide_from, decide_hashed, fences,
-    formed,
+    DATA_BYTES, KEY, Lane, MS, STUCK, Set, TIMING, all_commit, decide, decide_at, decide_computed,
+    decide_from, decide_hashed, fences, fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
@@ -23,6 +23,7 @@ use mfdk_rt::schedule::{Profile, Schedule, Times};
 use mfdk_runtime::catch::HALTED;
 use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
+use mfdk_runtime::verifier::{Hashed, Shadow};
 use openraft::{EntryPayload, RaftLogReader};
 
 type LogEntry = openraft::Entry<mfdk_replica::TypeConfig>;
@@ -582,6 +583,7 @@ fn a_turn_decides_every_tick_due_by_it() {
                 vec![false],
                 16,
                 mfdk_rt::ring::ring(1).1,
+                Shadow::new(vec![Some(Hashed::Audio)], 0, tick_rate),
             );
             (fence, decider, r.exchange.clone())
         })
@@ -1096,6 +1098,7 @@ fn a_panic_in_process_withholds_the_engines_ticks_from_its_tick_on() {
                 vec![true],
                 1,
                 mfdk_rt::ring::ring(1).1,
+                common::shadow(),
             );
             catches.push(catch);
             (fence, decider, r.exchange.clone())
@@ -1140,6 +1143,7 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
                 vec![true],
                 1,
                 mfdk_rt::ring::ring(1).1,
+                common::shadow(),
             );
             catches.push(catch);
             (fence, decider, r.exchange.clone())
@@ -1151,6 +1155,7 @@ fn a_tick_the_catch_skipped_is_withheld_and_not_processed() {
         vec![true],
         1,
         mfdk_rt::ring::ring(1).1,
+        common::shadow(),
     );
     leading(&replicas, || {
         let deadline = Instant::now() + STUCK;
@@ -1357,4 +1362,185 @@ fn a_fault_record_is_cleared_once_a_tick_past_its_fault_ran() {
     });
     assert_eq!(Record::open(&record(0)).unwrap().1, None);
     assert!(Record::open(&record(1)).unwrap().1.is_some());
+}
+
+/// Whether the rank order in force names voter `id` first, which resumes
+/// it from shadow without a unit.
+fn named_first(lane: &Lane, id: NodeId) -> bool {
+    lane.2.with(|c, now| c.baseline(now)) == Some(id)
+}
+
+// A voter put in shadow withholds every tick, and its peers commit them.
+// The lane shows each tick it withholds there to the fence, which hashes
+// what the tick computed as the voter's own unit. The first such unit
+// equal to the one its peers committed resumes it without any naming,
+// and it commits again. Without that hash nothing would resume it.
+#[test]
+fn a_shadow_voter_resumes_on_the_units_it_computed() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let mut tick = all_commit(&mut lanes, 0);
+    let s = 2;
+    lanes[s].2.with(|c, _| c.set_shadow(true));
+    let deadline = Instant::now() + STUCK;
+    let (first, mut withheld) = (tick, 0);
+    loop {
+        assert!(Instant::now() < deadline, "the shadow voter never resumed");
+        let committed = decide_computed(&mut lanes, tick, &[tick as u8; DATA_BYTES], [0; 3]).0;
+        let peers = (0..3).filter(|&k| k != s);
+        assert!(peers.into_iter().all(|k| committed[k]), "tick {tick}");
+        if committed[s] {
+            break;
+        }
+        withheld += 1;
+        tick += 1;
+    }
+    assert!(withheld > 0, "the voter in shadow withheld no tick");
+    assert!(!named_first(&lanes[s], replicas[s].id));
+    lanes[s].2.with(|c, now| {
+        assert!(!c.shadow() && !c.diverged());
+        assert_eq!(c.withdrawn(), None);
+        // Its hashes of the ticks it withheld are in no report.
+        let reported = c.units_by(replicas[s].id, now);
+        assert!(reported.iter().all(|u| !(first..tick).contains(&u.unit)));
+    });
+}
+
+// A voter in shadow hashes a tick only when shadow alone withholds it: a
+// tick it computed degraded is not hashed, so no unit of one resumes it,
+// though its grain equals the committed one. It resumes once it computes
+// a tick clean.
+#[test]
+fn a_shadow_voter_hashes_no_tick_it_computed_degraded() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut lanes = fences(&replicas);
+    let mut tick = all_commit(&mut lanes, 0);
+    let s = 2;
+    lanes[s].2.with(|c, _| c.set_shadow(true));
+    for _ in 0..10 {
+        let grain = [tick as u8; DATA_BYTES];
+        let committed = decide_computed(&mut lanes, tick, &grain, [0, 0, 5]).0;
+        assert_eq!(committed, [true, true, false], "tick {tick}");
+        tick += 1;
+    }
+    assert!(
+        lanes[s].2.with(|c, _| c.shadow()),
+        "resumed on a degraded tick"
+    );
+    let deadline = Instant::now() + STUCK;
+    while lanes[s].2.with(|c, _| c.shadow()) {
+        assert!(Instant::now() < deadline, "the shadow voter never resumed");
+        decide_computed(&mut lanes, tick, &[tick as u8; DATA_BYTES], [0; 3]);
+        tick += 1;
+    }
+    assert!(!named_first(&lanes[s], replicas[s].id));
+}
+
+// A voter whose outputs are all L2 has no hash to resume on. In shadow it
+// withholds the first tick, a whole grain computed there, leaves shadow
+// unverified at once, and commits the next tick. The set first commits
+// on hashed lanes, where a withdrawn voter resumes on its units.
+#[test]
+fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let tick = all_commit(&mut fences(&replicas), 0);
+    let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
+    let s = 2;
+    lanes[s].2.with(|c, _| c.set_shadow(true));
+    let grain = [0; DATA_BYTES];
+    let mut first = vec![true; 3];
+    first[s] = false;
+    assert_eq!(decide_computed(&mut lanes, tick, &grain, [0; 3]).0, first);
+    assert!(!named_first(&lanes[s], replicas[s].id));
+    lanes[s].2.with(|c, _| {
+        assert!(!c.shadow(), "still in shadow after a whole unit");
+        assert_eq!(c.withdrawn(), None);
+    });
+    assert_eq!(
+        decide_computed(&mut lanes, tick + 1, &grain, [0; 3]).0,
+        [true; 3]
+    );
+}
+
+// A class-3 voter whose outputs are all L2 audio takes the set's state by
+// hand-off while in shadow, each page of its output two ticks long. The
+// page begun before the hand-off holds samples computed without that
+// state, so completing it does not take the voter out of shadow: it
+// leaves at the end of a page begun after the hand-off, and commits the
+// next tick.
+#[test]
+fn an_unverified_shadow_voter_leaves_on_no_page_begun_before_its_hand_off() {
+    use mfdk_replica::baseline::{PAGE, Splice};
+    use mfdk_time::{Harness, IndexMath};
+
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    all_commit(&mut fences(&replicas), 0);
+    let rate = common::rate();
+    let mut lanes: Vec<Lane> = replicas
+        .iter()
+        .map(|r| {
+            let (fence, decider, _) = mfdk_runtime::replica::fence(
+                r,
+                vec![Splice::new(0, rate, 1, false)],
+                vec![false],
+                PAGE / 2,
+                mfdk_rt::ring::ring(1).1,
+                Shadow::new(vec![None], 0, rate),
+            );
+            (fence, decider, r.exchange.clone())
+        })
+        .collect();
+    let times = |tick| {
+        let (start, end) = (Harness.time_of(rate, tick), Harness.time_of(rate, tick + 1));
+        Times {
+            start,
+            end,
+            due: end,
+            earliest: end,
+            bound: end + TIMING.d,
+            withhold: end + TIMING.d + TIMING.w,
+        }
+    };
+    let s = 2;
+    lanes[s].2.with(|c, _| {
+        c.set_built(false, false);
+        c.set_shadow(true);
+    });
+    let withheld = [true, true, false];
+    let page = Harness
+        .first_index_from(rate, tai_now() + 20 * MS)
+        .next_multiple_of(2);
+    assert_eq!(decide_at(&mut lanes, page, times(page), [0; 3]).0, withheld);
+    let handed = tai_now();
+    lanes[s].2.with(|c, _| c.took_state());
+    let deadline = Instant::now() + STUCK;
+    while !lanes[s].2.with(|c, now| c.established(now)) {
+        assert!(Instant::now() < deadline, "not joined since the hand-off");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let end = page + 1;
+    assert_eq!(decide_at(&mut lanes, end, times(end), [0; 3]).0, withheld);
+    assert!(
+        lanes[s].2.with(|c, _| c.shadow()),
+        "left on a page begun before the hand-off"
+    );
+    let mut tick = end + 1;
+    while lanes[s].2.with(|c, _| c.shadow()) {
+        assert!(Instant::now() < deadline, "never left shadow");
+        assert_eq!(decide_at(&mut lanes, tick, times(tick), [0; 3]).0, withheld);
+        tick += 1;
+    }
+    assert!(Harness.time_of(rate, tick - 2) >= handed);
+    assert_eq!(
+        decide_at(&mut lanes, tick, times(tick), [0; 3]).0,
+        [true; 3]
+    );
 }

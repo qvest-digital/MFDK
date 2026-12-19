@@ -20,10 +20,11 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
-use mfdk_rt::lane::{Fence, Held};
+use mfdk_rt::lane::{Content, Fence, Held};
 use mfdk_rt::schedule::Times;
 use mfdk_runtime::replica::{ContactFence, Decider, Replica, Setup};
 use mfdk_runtime::start;
+use mfdk_runtime::verifier::{Hashed, Shadow};
 use mfdk_time::Harness;
 pub use port::free;
 use rcgen::{
@@ -247,8 +248,15 @@ pub fn formed(replicas: &[Replica], voters: &std::collections::BTreeSet<NodeId>)
 /// its contact core, where the replica records its hash of each grain.
 pub type Lane = (ContactFence, Decider, Arc<Exchange>);
 
-/// The lane of each replica, with one grain output.
+/// The lane of each replica, with one grain output hashed as [`shadow`]
+/// says.
 pub fn fences(replicas: &[Replica]) -> Vec<Lane> {
+    fences_hashing(replicas, shadow)
+}
+
+/// The lane of each replica, with one grain output whose shadow ticks
+/// `shadow` hashes.
+pub fn fences_hashing(replicas: &[Replica], shadow: impl Fn() -> Shadow) -> Vec<Lane> {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();
     let splice = mfdk_replica::baseline::Splice::new(0, rate, 1, false);
     replicas
@@ -260,10 +268,27 @@ pub fn fences(replicas: &[Replica]) -> Vec<Lane> {
                 vec![true],
                 1,
                 mfdk_rt::ring::ring(1).1,
+                shadow(),
             );
             (fence, decider, r.exchange.clone())
         })
         .collect()
+}
+
+/// The data output the lanes here hash, up to its first [`DATA_BYTES`].
+pub const DATA: Hashed = Hashed::Data {
+    max_bytes: DATA_BYTES,
+};
+pub const DATA_BYTES: usize = 64;
+
+/// The shadow hasher of a lane with one [`DATA`] output.
+/// The domain rate of the outputs of [`shadow`].
+pub fn rate() -> mfdk_time::Rate {
+    mfdk_time::Rate::new(50, 1).unwrap()
+}
+
+pub fn shadow() -> Shadow {
+    Shadow::new(vec![Some(DATA)], 0, rate())
 }
 
 /// [`decide_hashed`] with each engine's hash of the grain equal to the
@@ -457,4 +482,63 @@ pub fn api(
         })
     };
     (var, requests)
+}
+
+/// Decides tick `tick`, due 40 ms from now, as each engine's lane does
+/// with grain `grain` computed alike on all three under `digests`:
+/// the verifier hashes a committed grain, and the lane shows a withheld
+/// one to its fence before writing it INVALID. Returns whether each
+/// committed it and the allocations the fences made on the calling
+/// thread, as [`decide_at`] does.
+pub fn decide_computed(
+    lanes: &mut [Lane],
+    tick: u64,
+    grain: &[u8],
+    digests: [u64; 3],
+) -> (Vec<bool>, u64) {
+    let start = tai_now() + 20 * MS;
+    let end = start + 20 * MS;
+    let times = Times {
+        start,
+        end,
+        due: end,
+        earliest: end,
+        bound: end + TIMING.d,
+        withhold: end + TIMING.d + TIMING.w,
+    };
+    let (committed, mut allocations) = decide_at(lanes, tick, times, digests);
+    let (hash, whole) = DATA.grain(0, tick, false, grain).unwrap();
+    let record = UnitRecord {
+        output: 0,
+        unit: tick,
+        hash,
+        fingerprint: 0,
+        whole,
+    };
+    for ((fence, _, exchange), &c) in lanes.iter_mut().zip(&committed) {
+        if c {
+            exchange.with(|x, _| x.record_unit(record));
+        } else {
+            allocations += rt(|| fence.withheld(tick, 0, Content::Grain(grain))).1;
+        }
+    }
+    (committed, allocations)
+}
+
+/// Decides ticks from `tick` on until every engine commits one and none
+/// is withdrawn, and returns the tick after it. A voter withdrawn when it
+/// enters shadow could resume on a unit it awaited from before.
+pub fn all_commit(lanes: &mut [Lane], mut tick: u64) -> u64 {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        assert!(Instant::now() < deadline, "the engines never all committed");
+        let committed = decide(lanes, tick, [0; 3]).0;
+        tick += 1;
+        let withdrawn = lanes
+            .iter()
+            .any(|l| l.2.with(|c, _| c.withdrawn().is_some()));
+        if committed == [true; 3] && !withdrawn {
+            return tick;
+        }
+    }
 }

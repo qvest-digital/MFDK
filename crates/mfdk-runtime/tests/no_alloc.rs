@@ -4,9 +4,13 @@
 
 mod common;
 
-use common::{Set, decide, fences, formed};
-use mfdk_rt::gate::Counting;
+use std::time::Instant;
+
+use common::{DATA_BYTES, STUCK, Set, all_commit, decide, decide_computed, fences, formed};
+use mfdk_rt::gate::{Counting, rt};
+use mfdk_rt::lane::Content;
 use mfdk_runtime::replica::Replica;
+use mfdk_runtime::verifier::{Hashed, Shadow};
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -32,6 +36,54 @@ fn the_fence_decides_without_allocating() {
     for r in replicas {
         r.stop();
     }
+}
+
+// A voter in shadow withholds every tick, and its fence hashes each from
+// the grain `process` computed, on the tick thread, until its own unit
+// resumes it: without allocating.
+#[test]
+fn the_fence_hashes_a_tick_withheld_in_shadow_without_allocating() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = all_commit(&mut fences, 0);
+    fences[2].2.with(|c, _| c.set_shadow(true));
+    let (mut allocations, mut withheld) = (0, 0);
+    let deadline = Instant::now() + STUCK;
+    while fences[2].2.with(|c, _| c.shadow()) {
+        assert!(Instant::now() < deadline, "the shadow voter never resumed");
+        let (decided, n) = decide_computed(&mut fences, tick, &[tick as u8; DATA_BYTES], [0; 3]);
+        allocations += n;
+        withheld += u32::from(!decided[2]);
+        tick += 1;
+    }
+    assert!(withheld > 0, "no tick withheld in shadow");
+    assert_eq!(allocations, 0);
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The pages of audio ticks withheld in shadow are hashed as the ticks
+// come in, without allocating.
+#[test]
+fn a_shadow_page_is_hashed_without_allocating() {
+    let mut shadow = Shadow::new(vec![Some(Hashed::Audio)], 0, common::rate());
+    let bytes = vec![0u8; 2 * 480 * 4];
+    let mut pages = 0;
+    let ((), allocations) = rt(|| {
+        for tick in 0..8 {
+            let content = Content::Samples {
+                bytes: &bytes,
+                channels: 2,
+            };
+            shadow.unit(tick, false, 0, content, |_| pages += 1);
+        }
+    });
+    assert_eq!(pages, 3);
+    assert_eq!(allocations, 0);
 }
 
 // The reducer pushes new params at every tick, more than the rings hold:

@@ -30,7 +30,8 @@ use mfdk_rt::accept::{Refusal, judge};
 use mfdk_rt::clock::{Clock, ClockSteps};
 use mfdk_rt::host::{Class3, Class3Step};
 use mfdk_rt::lane::{
-    Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report, Reports, Stop,
+    Content, Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report,
+    Reports, Stop,
 };
 use mfdk_rt::params::{Change, Feeder, Slot, feed};
 use mfdk_rt::replay::History;
@@ -1766,6 +1767,75 @@ fn a_lockstep_thread_that_panics_fails_the_test() {
     });
 }
 
+// The pull host's clock thread shows the fence each audio tick it
+// withholds on the fence's answer, the block as process rendered it,
+// before it writes zeros.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_audio_tick_the_fence_withholds_is_shown_to_it_as_computed() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "pull-shown");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 480, 1, true, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let shown = Shown::default();
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        1,
+        first,
+        taker,
+        vec![],
+        vec![audio_output()],
+        Some(Box::new(Withholds(shown.clone()))),
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(start, 2);
+    let byte = |tick: u64| 0x30 + (tick % 8) as u8;
+    let ended = pull::run(
+        &mut lane,
+        &clock,
+        &stop,
+        || clock.thread(),
+        |puller| {
+            let _leave = Leave(&clock);
+            assert!(mfdk_rt::fpenv::set());
+            for _ in 0..6 {
+                let mut tick = puller.next_tick()?;
+                let b = byte(tick.index());
+                tick.run(|t, _| {
+                    let (_, mut outs) = t.split();
+                    for part in outs.samples(AUDIO).channel(0) {
+                        part.fill(b);
+                    }
+                    Outcome::Write
+                })?;
+                assert_eq!(tick.commit(), None);
+            }
+            clock.sleep(80 * MS);
+            Ok::<_, Stop>(())
+        },
+    );
+    assert_eq!(ended, Ok(()));
+    let fates = fates(&mut reports);
+    let want: Vec<_> = (first..first + 6)
+        .map(|t| (t, Fate::Withheld(Reason::Fence)))
+        .collect();
+    assert_eq!(fates, want);
+    let shown = shown.lock().unwrap();
+    assert_eq!(shown.len(), 6);
+    for (tick, bytes, channels) in shown.iter() {
+        let channel = &bytes[..bytes.len() / channels];
+        assert_eq!(channel.len(), 480 * 4, "tick {tick}");
+        assert!(channel.iter().all(|&b| b == byte(*tick)), "tick {tick}");
+    }
+}
+
 /// An audio singleton's pull lane of `block` samples a tick at 48 kHz on
 /// a virtual clock, its function rendering 0x3f; `body` runs on its
 /// function thread with the schedule, and the reports it gives back.
@@ -2123,6 +2193,102 @@ fn a_replica_withholds_a_tick_computed_without_the_denormal_mode() {
             };
             assert_eq!(fate, want, "{name} tick {tick}");
         }
+    }
+}
+
+/// Each tick shown, with its bytes and channels: one for a grain.
+type Shown = Arc<Mutex<Vec<(u64, Vec<u8>, usize)>>>;
+
+/// Withholds every tick, and keeps each tick's content shown.
+struct Withholds(Shown);
+
+impl Fence for Withholds {
+    fn decide(&mut self, _: &Held, _: u64) -> Option<bool> {
+        Some(false)
+    }
+
+    fn withheld(&mut self, tick: u64, output: usize, content: Content<'_>) {
+        assert_eq!(output, 0);
+        let (bytes, channels) = match content {
+            Content::Grain(grain) => (grain, 1),
+            Content::Samples { bytes, channels } => (bytes, channels),
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .push((tick, bytes.to_vec(), channels));
+    }
+}
+
+// A tick the fence withholds is shown to it as process computed it,
+// before the lane writes it INVALID, at depth 1 and staged. One withheld
+// for its result is not.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_tick_the_fence_withholds_is_shown_to_it_as_computed() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    for depth in [1, 2] {
+        let dir = domain_dir(&libmxl, &format!("shown-{depth}"));
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let profile = Profile::Replicated;
+        let schedule = Schedule::new(math, rate(), 1, depth, false, profile, timing()).unwrap();
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+        let shown = Shown::default();
+        let fence = Box::new(Withholds(shown.clone())) as Box<dyn Fence + Send>;
+        let (mut lane, mut reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            depth,
+            first,
+            taker,
+            vec![],
+            vec![output(Fill::None)],
+            Some(fence),
+        )
+        .unwrap();
+        let end = schedule.times(first + 8).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let fates = thread::scope(|s| {
+            s.spawn(|| {
+                assert!(mfdk_rt::fpenv::set());
+                let stopped = hard::run(
+                    &mut lane,
+                    |_, t, _| {
+                        let index = t.index();
+                        t.split().1.get_mut(OUT).fill(index as u8);
+                        match index - first {
+                            2 => Outcome::Suspect("suspect"),
+                            _ => Outcome::Write,
+                        }
+                    },
+                    &clock,
+                    &stop,
+                );
+                assert_eq!(stopped, Stop::Stopped);
+                fates(&mut reports)
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(fates.len() >= 4, "{fates:?}");
+        let shown = shown.lock().unwrap();
+        for &(tick, fate) in &fates {
+            let grain = shown.iter().find(|(t, ..)| *t == tick).map(|(_, g, _)| g);
+            match fate {
+                Fate::Withheld(Reason::Fence) => {
+                    let g = grain.unwrap_or_else(|| panic!("tick {tick} not shown"));
+                    assert!(g.iter().all(|&b| b == tick as u8), "tick {tick}");
+                }
+                _ => assert_eq!(grain, None, "tick {tick} {fate:?}"),
+            }
+        }
+        let suspect = (first + 2, Fate::Withheld(Reason::Suspect));
+        assert!(fates.contains(&suspect), "{fates:?}");
+        assert!(fates.contains(&(first + 3, Fate::Withheld(Reason::Fence))));
     }
 }
 

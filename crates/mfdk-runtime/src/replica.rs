@@ -60,18 +60,19 @@ use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Network, Refusal, serve};
 use mfdk_replica::observe::{Requirement, derive as timing_for};
-use mfdk_replica::report::Role;
+use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::{self, Commands};
+use mfdk_replica::verify;
 use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
 use mfdk_replica::{Error, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
-use mfdk_rt::lane::{Fence, Held, InputSpec};
+use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
@@ -84,6 +85,7 @@ use tokio_rustls::rustls::crypto::ring;
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::start;
+use crate::verifier::Shadow;
 
 /// How often the leader's remedy reads the API, and how long a pod a
 /// revert left behind stays not ready before it deletes it
@@ -105,8 +107,8 @@ const TURN: Duration = Duration::from_millis(100);
 const D_MAX: u64 = 10 * MS;
 const J_W: u64 = MS / 5;
 const SKEW: u64 = 40 * MS;
-/// The ticks and the answers in flight between a lane's fence and its
-/// decider.
+/// The ticks, the answers and the shadow units in flight between a lane's
+/// fence and its decider.
 const IN_FLIGHT: usize = 64;
 
 /// The timing a set starts with: w from the table, g from the descriptor,
@@ -879,7 +881,9 @@ struct Form {
 impl Form {
     /// A joiner has joined once its log holds the known commit and it
     /// knows the timing in force: a peer of no common wire version is
-    /// then declined, no longer a refusal it exits on. A leader within its
+    /// then declined, no longer a refusal it exits on. Every replica's
+    /// contact core takes its join as done once its log is applied
+    /// through the known commit ([`Contact::set_joined`]). A leader within its
     /// quorum then enters the first timing entry, adds every peer the
     /// configuration lacks as a learner and promotes learners by
     /// [`membership::next`], each that reports the set's config hash.
@@ -889,9 +893,13 @@ impl Form {
     async fn turn(&mut self) {
         let m = self.raft.metrics().borrow().clone();
         let timing_known = !self.commands.get().observed().timing.is_empty();
-        let caught_up = self
-            .exchange
-            .with(|c, _| c.known_commit().is_some_and(|k| m.last_applied >= Some(k)));
+        let caught_up = self.exchange.with(|c, now| {
+            let caught_up = c.known_commit().is_some_and(|k| m.last_applied >= Some(k));
+            if caught_up {
+                c.set_joined(now);
+            }
+            caught_up
+        });
         if timing_known
             && caught_up
             && let Some(endpoint) = self.endpoint.take()
@@ -993,12 +1001,22 @@ fn next_voters(
 pub struct ContactFence {
     /// Each tick, and whether the tick thread's [`Catch`] skipped it.
     asks: Producer<(Held, bool)>,
-    answers: Consumer<(u64, bool)>,
+    answers: Consumer<(u64, Answer)>,
     /// An answer for a tick after the one asked about last, kept until
     /// the lane asks about that tick.
-    ahead: Option<(u64, bool)>,
+    ahead: Option<(u64, Answer)>,
     /// The tick handed over last.
     asked: Option<u64>,
+    /// The tick last answered [`Answer::Shadow`], and whether its grains
+    /// are the first of their TAI second.
+    shadowed: Option<(u64, bool)>,
+    /// Hashes what `process` computed of a tick withheld in shadow.
+    shadow: Shadow,
+    /// The units [`ContactFence::shadow`] hashed, for the decider to
+    /// record. A unit the ring has no room for is not recorded, as one
+    /// never hashed, and counted in `unrecorded`.
+    units: Producer<UnitRecord>,
+    unrecorded: Arc<AtomicU64>,
     /// The starts of the ticks the catch skipped, in order, and the one
     /// taken from them last.
     skips: Consumer<u64>,
@@ -1007,6 +1025,20 @@ pub struct ContactFence {
     late: Arc<AtomicU64>,
     /// Where the lane's scheduler hands over the clock steps it detects.
     clock: Arc<ClockSteps>,
+}
+
+/// The decider's answer on a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Commit,
+    Withhold,
+    /// Withheld in shadow and for nothing else: computed, from a state
+    /// that did not diverge, on a verified clock and not degraded, so what
+    /// `process` computed is hashed ([`Shadow`]). `whole_second`: the
+    /// tick's grains are the first of their TAI second.
+    Shadow {
+        whole_second: bool,
+    },
 }
 
 /// The decider of a replica's lane, off RT: each [`Decider::turn`] steps
@@ -1021,10 +1053,20 @@ pub struct Decider {
     /// Whether each output's units are grains, each completed at its own
     /// tick, or audio pages ([`page`]).
     discrete: Vec<bool>,
+    /// Whether each output is hashed: not at L2. A unit of an output not
+    /// hashed is never compared.
+    hashed: Vec<bool>,
     /// The samples of an audio tick.
     block: u64,
     asks: Consumer<(Held, bool)>,
-    answers: Producer<(u64, bool)>,
+    answers: Producer<(u64, Answer)>,
+    /// The units the fence hashed of ticks withheld in shadow.
+    units: Consumer<UnitRecord>,
+    /// The domain rate, at whose TAI seconds a grain is hashed whole.
+    rate: Rate,
+    /// The units the fence dropped on a full ring, and how many of them
+    /// were logged.
+    unrecorded: (Arc<AtomicU64>, u64),
     /// The clock steps the lane's scheduler detects, and the clock guard g
     /// it detects them by.
     clock: Arc<ClockSteps>,
@@ -1052,27 +1094,36 @@ pub struct Decider {
 /// The fence of `replica`'s lane, its decider and its tick thread's
 /// [`Catch`], for outputs that switch keys at `splices` and whose units
 /// are grains where `discrete` says, each in output order, else audio
-/// pages of ticks of `block` samples. The catch reads the commands each
-/// tick applies from `applied`, which the reducer feeds.
+/// pages of ticks of `block` samples. `shadow` hashes what `process`
+/// computed of a tick withheld in shadow. The catch reads the commands
+/// each tick applies from `applied`, which the reducer feeds.
 pub fn fence(
     replica: &Replica,
     splices: Vec<Splice>,
     discrete: Vec<bool>,
     block: u64,
     applied: Consumer<Applied>,
+    shadow: Shadow,
 ) -> (ContactFence, Decider, Catch) {
     let (ask, asks) = ring(IN_FLIGHT);
     let (answer, answers) = ring(IN_FLIGHT);
+    let (unit, units) = ring(IN_FLIGHT);
     let (fault, faults) = ring(4);
     let (skip, skips) = ring(IN_FLIGHT);
     let view = Arc::new(HaltView::default());
     let g = replica.exchange.with(|c, now| c.timing(now).g);
     let clock = Arc::new(ClockSteps::new(g));
+    let hashed = (0..splices.len()).map(|o| shadow.hashes(o)).collect();
+    let (rate, unrecorded) = (shadow.rate(), Arc::new(AtomicU64::new(0)));
     let fence = ContactFence {
         asks: ask,
         answers,
         ahead: None,
         asked: None,
+        shadowed: None,
+        shadow,
+        units: unit,
+        unrecorded: unrecorded.clone(),
         skips,
         skip: None,
         late: replica.committed_late.clone(),
@@ -1084,9 +1135,13 @@ pub fn fence(
         decided: vec![None; splices.len()],
         splices,
         discrete,
+        hashed,
         block,
         asks,
         answers: answer,
+        units,
+        rate,
+        unrecorded: (unrecorded, 0),
         clock,
         open: VecDeque::with_capacity(IN_FLIGHT),
         faults,
@@ -1106,17 +1161,21 @@ pub fn fence(
 impl Fence for ContactFence {
     fn decide(&mut self, held: &Held, _now: u64) -> Option<bool> {
         self.ask(held);
-        while let Some((tick, commit)) = self.ahead.take().or_else(|| self.answers.pop()) {
+        while let Some((tick, answer)) = self.ahead.take().or_else(|| self.answers.pop()) {
             if tick == held.tick {
-                return Some(commit);
+                self.shadowed = match answer {
+                    Answer::Shadow { whole_second } => Some((tick, whole_second)),
+                    _ => None,
+                };
+                return Some(answer == Answer::Commit);
             }
             // The decider answers ahead of the lane: an answer for a later
             // tick waits until the lane asks about it.
             if tick > held.tick {
-                self.ahead = Some((tick, commit));
+                self.ahead = Some((tick, answer));
                 return None;
             }
-            if commit {
+            if answer == Answer::Commit {
                 self.late.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1142,6 +1201,24 @@ impl Fence for ContactFence {
 
     fn clock_fenced(&self, earliest: u64) -> bool {
         self.clock.fences(earliest)
+    }
+
+    /// Hashes the units `content` completes when the decider withheld
+    /// tick `tick` in shadow alone, for the decider to record as this
+    /// replica's own: a unit equal to the committed one resumes it.
+    fn withheld(&mut self, tick: u64, output: usize, content: Content<'_>) {
+        let Some((shadowed, whole_second)) = self.shadowed else {
+            return;
+        };
+        if shadowed == tick {
+            let units = &mut self.units;
+            let unrecorded = &self.unrecorded;
+            self.shadow.unit(tick, whole_second, output, content, |u| {
+                if units.push(u).is_err() {
+                    unrecorded.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
     }
 }
 
@@ -1180,6 +1257,26 @@ impl Decider {
             && let Some(ask) = self.asks.pop()
         {
             self.open.push_back(ask);
+        }
+        // The fence's hashes of the ticks withheld in shadow, this
+        // replica's own units: each compares the units it awaits.
+        if let Some(first) = self.units.pop() {
+            let units = &mut self.units;
+            self.exchange.with(|c, _| {
+                c.record_shadow_unit(first);
+                while let Some(u) = units.pop() {
+                    c.record_shadow_unit(u);
+                }
+            });
+        }
+        let unrecorded = self.unrecorded.0.load(Ordering::Relaxed);
+        if unrecorded > self.unrecorded.1 {
+            self.unrecorded.1 = unrecorded;
+            log::log(
+                events::REPLICA_SHADOW_UNRECORDED,
+                &format!("{unrecorded} units withheld in shadow not recorded: ring full"),
+                json!({"units": unrecorded}),
+            );
         }
         // Read before the take: a step counted later is taken later, and
         // keeps its fence until then.
@@ -1259,7 +1356,8 @@ impl Decider {
         };
         let t = held.times;
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
-        let (block, clock) = (self.block, &self.clock);
+        let (hashed, block, clock) = (&self.hashed, self.block, &self.clock);
+        let mut shadow = false;
         let now = self.exchange.with(|contact, now| {
             // A replica missing its state diverges on every tick it
             // decides. It is read under the lock `took_state` takes, so a
@@ -1269,6 +1367,19 @@ impl Decider {
             // E, the estimate the leader stamps and names from, is the
             // most advanced processed end of the set.
             contact.set_processed(Some(t.end), None);
+            let clock_verified = contact.clock_verified(now) && !clock.fences(t.earliest);
+            // Withheld in shadow and for nothing else, the tick is hashed
+            // as computed: not halted, from a state that did not diverge,
+            // on a verified clock, not degraded by an input or an entry,
+            // and on no output departed, named at, or held with a digest.
+            let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
+            let mut alone = !halted
+                && !diverged
+                && !departed
+                && clock_verified
+                && held.digest == 0
+                && held.may_commit_through
+                && contact.unresolved_digest(t.start, now) == 0;
             for (output, d) in decided.iter_mut().enumerate().filter(|(_, d)| d.is_none()) {
                 let switch = splices[output].switch_at(held.tick);
                 let computed = Computed {
@@ -1285,20 +1396,43 @@ impl Decider {
                     rank: contact.rank(t.start),
                     halted,
                     diverged,
-                    clock_verified: contact.clock_verified(now) && !clock.fences(t.earliest),
-                    unit: unit(discrete[output], &splices[output], block, &held, math),
+                    clock_verified,
+                    unit: unit(discrete[output], &splices[output], block, &held, math)
+                        .filter(|_| hashed[output]),
                     boundary: if switch == held.tick {
                         t.start
                     } else {
                         math.time_of(splices[output].rate, switch)
                     },
                 };
+                alone &= !contact.named_at(&computed.tick)
+                    && contact.held(&computed.tick).is_none_or(|d| d == 0);
                 *d = withhold::step(contact, &computed, now).map(|d| d != Decision::Withheld);
+            }
+            // Read after the step, which may have ended shadow.
+            shadow = alone
+                && contact.shadow()
+                && !contact.diverged()
+                && !contact.version_mismatch(t.start);
+            // With no output hashed, no hash resumes the replica: it
+            // leaves shadow unverified once a tick withheld there completes
+            // a unit on every output, each computed whole there once its
+            // state was established.
+            if shadow && !hashed.contains(&true) && verdict(decided) == Some(false) {
+                let units = (0..decided.len())
+                    .map(|o| (o as u16, unit(discrete[o], &splices[o], block, &held, math)));
+                contact.leave_shadow_unverified(units);
             }
             now
         });
-        let commit = verdict(&self.decided);
-        let answered = commit.is_some_and(|commit| self.answers.push((held.tick, commit)).is_ok());
+        let answer = verdict(&self.decided).map(|commit| match commit {
+            true => Answer::Commit,
+            false if shadow && self.hashed.contains(&true) => Answer::Shadow {
+                whole_second: verify::whole_second(math, self.rate, held.tick),
+            },
+            false => Answer::Withhold,
+        });
+        let answered = answer.is_some_and(|a| self.answers.push((held.tick, a)).is_ok());
         let dropped = !answered && now >= t.withhold;
         if dropped {
             // The lane withheld it unanswered, so its member flows hold
@@ -1360,6 +1494,7 @@ fn verdict(decided: &[Option<bool>]) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::catch::HALTED;
+    use crate::verifier::Hashed;
     use mfdk_describe::tick::Outcome;
     use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
@@ -1530,6 +1665,10 @@ mod tests {
             answers,
             ahead: None,
             asked: Some(4),
+            shadowed: None,
+            shadow: Shadow::new(Vec::new(), 0, Rate::new(50, 1).unwrap()),
+            units: ring(1).0,
+            unrecorded: Arc::new(AtomicU64::new(0)),
             skips,
             skip: None,
             late: late.clone(),
@@ -1549,7 +1688,11 @@ mod tests {
             digest: 0,
             may_commit_through: true,
         };
-        for a in [(4, true), (4, false), (5, true)] {
+        for a in [
+            (4, Answer::Commit),
+            (4, Answer::Withhold),
+            (5, Answer::Commit),
+        ] {
             answer.push(a).unwrap();
         }
         assert_eq!(fence.decide(&held(5), 0), Some(true));
@@ -1570,6 +1713,10 @@ mod tests {
             answers,
             ahead: None,
             asked: None,
+            shadowed: None,
+            shadow: Shadow::new(Vec::new(), 0, Rate::new(50, 1).unwrap()),
+            units: ring(1).0,
+            unrecorded: Arc::new(AtomicU64::new(0)),
             skips,
             skip: None,
             late: Arc::new(AtomicU64::new(0)),
@@ -1600,6 +1747,70 @@ mod tests {
             .map(|(h, _)| h.tick)
             .collect();
         assert_eq!(handed, [2, 3]);
+    }
+
+    // The fence hashes what a tick computed only when the decider withheld
+    // that tick in shadow alone: not a tick withheld otherwise, and not
+    // another tick shown after it.
+    #[test]
+    fn only_a_tick_withheld_in_shadow_is_hashed() {
+        let (ask, _asks) = ring(IN_FLIGHT);
+        let (mut answer, answers) = ring(IN_FLIGHT);
+        let (unit, mut units) = ring(IN_FLIGHT);
+        let (_skip, skips) = ring(IN_FLIGHT);
+        let data = Hashed::Data { max_bytes: 8 };
+        let mut fence = ContactFence {
+            asks: ask,
+            answers,
+            ahead: None,
+            asked: None,
+            shadowed: None,
+            shadow: Shadow::new(vec![Some(data), None], 0, Rate::new(50, 1).unwrap()),
+            units: unit,
+            unrecorded: Arc::new(AtomicU64::new(0)),
+            skips,
+            skip: None,
+            late: Arc::new(AtomicU64::new(0)),
+            clock: Arc::new(ClockSteps::new(0)),
+        };
+        let held = |tick| Held {
+            tick,
+            times: mfdk_rt::schedule::Times {
+                start: tick * 10,
+                end: 0,
+                due: 0,
+                earliest: 0,
+                bound: 0,
+                withhold: 0,
+            },
+            allowance: 0,
+            digest: 0,
+            may_commit_through: true,
+        };
+        let grain = [7u8; 8];
+        let shadow = Answer::Shadow {
+            whole_second: false,
+        };
+        for a in [(1, Answer::Withhold), (2, shadow), (3, Answer::Commit)] {
+            answer.push(a).unwrap();
+        }
+        for tick in 1..=3 {
+            assert_eq!(fence.decide(&held(tick), 0), Some(tick == 3));
+            for output in 0..2 {
+                fence.withheld(tick, output, Content::Grain(&grain));
+            }
+            fence.withheld(tick + 1, 0, Content::Grain(&grain));
+        }
+        let (hash, whole) = data.grain(0, 2, false, &grain).unwrap();
+        let expected = UnitRecord {
+            output: 0,
+            unit: 2,
+            hash,
+            fingerprint: 0,
+            whole,
+        };
+        assert_eq!(units.pop(), Some(expected));
+        assert_eq!(units.pop(), None);
     }
 
     // A departing engine withholds past A for the largest skew budget a
@@ -1670,6 +1881,10 @@ mod tests {
             answers,
             ahead: None,
             asked: None,
+            shadowed: None,
+            shadow: Shadow::new(Vec::new(), 0, Rate::new(50, 1).unwrap()),
+            units: ring(1).0,
+            unrecorded: Arc::new(AtomicU64::new(0)),
             skips,
             skip: None,
             late: Arc::new(AtomicU64::new(0)),
