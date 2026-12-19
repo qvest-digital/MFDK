@@ -175,3 +175,153 @@ fn a_user_sync_writes_mfdk_new_and_leaves_the_users_skills_alone() {
         "mine\n"
     );
 }
+
+// A manifest naming a path outside the skills directory, by `..` or
+// absolute, refuses the sync before anything is written or removed,
+// even where the file there holds the digest it records.
+#[test]
+fn a_manifest_naming_a_path_outside_the_skills_refuses_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    fs::create_dir_all(&root).unwrap();
+    let victim = tmp.path().join("victim.md");
+    fs::write(&victim, "kept").unwrap();
+    let sum = mfdk_describe::descriptor::sha256(b"kept");
+    // From f/.agents/skills, three levels up is the temporary directory.
+    for key in [
+        "../../../victim.md".to_owned(),
+        victim.display().to_string(),
+    ] {
+        let m = serde_json::json!({"format": "mfdk-skills/v1", "files": {&key: &sum}});
+        fs::write(root.join(".mfdk-skills.json"), m.to_string()).unwrap();
+        let out = sync(&root, &home, &[]);
+        exit(&out, 3);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not a path below the skills directory"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept", "{key}");
+        assert!(!root.join(".agents").exists(), "{key}");
+    }
+}
+
+// A skill directory that is a symbolic link refuses the sync: a write
+// through it would land outside the skills.
+#[test]
+fn a_symlinked_skill_directory_refuses_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".agents/skills/mfdk-check")).unwrap();
+    let out = sync(&root, &home, &[]);
+    exit(&out, 3);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mfdk-check is a symbolic link"), "{stderr}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!root.join(".mfdk-skills.json").exists());
+}
+
+// A manifest that is a symbolic link, here a dangling one, refuses the
+// sync: read as no manifest, it would be written through to its target.
+#[test]
+fn a_manifest_that_is_a_symbolic_link_refuses_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    fs::create_dir_all(&root).unwrap();
+    let target = tmp.path().join("outside.json");
+    std::os::unix::fs::symlink(&target, root.join(".mfdk-skills.json")).unwrap();
+    let out = sync(&root, &home, &[]);
+    exit(&out, 3);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(".mfdk-skills.json is a symbolic link"),
+        "{stderr}"
+    );
+    assert!(!target.exists());
+    assert!(!root.join(".agents").exists());
+}
+
+// A .claude that is a symbolic link refuses the sync: the skills link
+// would be made in its target.
+#[test]
+fn a_claude_directory_that_is_a_symbolic_link_refuses_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".claude")).unwrap();
+    let out = sync(&root, &home, &[]);
+    exit(&out, 3);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(".claude is a symbolic link"), "{stderr}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!root.join(".agents").exists());
+}
+
+// A project whose .agents or .agents/skills links outside the project
+// refuses the sync: a cloned repository would otherwise have the skills
+// written, and manifest-listed files removed, wherever it points.
+#[test]
+fn a_skills_directory_linked_outside_the_project_refuses_the_sync() {
+    for linked in [".agents/skills", ".agents"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join(".agents")).unwrap();
+        if linked == ".agents" {
+            fs::remove_dir(root.join(".agents")).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, root.join(linked)).unwrap();
+        let out = sync(&root, &home, &[]);
+        exit(&out, 3);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("does not resolve to a directory inside"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "{linked}");
+        assert!(!root.join(".mfdk-skills.json").exists(), "{linked}");
+        assert!(!root.join(".claude").exists(), "{linked}");
+    }
+}
+
+// The user's skills directory may be a link anywhere: it is the user's
+// own, and the skills land where it points.
+#[test]
+fn a_linked_user_skills_directory_takes_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    let dotfiles = tmp.path().join("dotfiles");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&dotfiles).unwrap();
+    fs::create_dir_all(home.join(".agents")).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, home.join(".agents/skills")).unwrap();
+    exit(&sync(&root, &home, &["--user"]), 0);
+    assert!(dotfiles.join(".mfdk-skills.json").exists());
+}
+
+// A project whose skills directory is a dangling link refuses the sync
+// and writes nothing: where the link points is not inside the project.
+#[test]
+fn a_dangling_skills_directory_link_refuses_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    let gone = tmp.path().join("gone");
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    std::os::unix::fs::symlink(&gone, root.join(".agents/skills")).unwrap();
+    let out = sync(&root, &home, &[]);
+    exit(&out, 3);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("does not resolve to a directory inside"),
+        "{stderr}"
+    );
+    assert!(!gone.exists());
+    assert!(!root.join(".mfdk-skills.json").exists());
+    assert!(!root.join(".claude").exists());
+}
