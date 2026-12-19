@@ -400,8 +400,8 @@ impl Set {
             .collect();
         self.commit_alike(self.engines.len());
         // Each engine's /replicas names every engine of the set, itself
-        // among them once, and its /status, with its replica section,
-        // follows the schema.
+        // among them once, in one committed voter set, and its /status,
+        // with its replica section, follows the schema.
         let schema =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/mfdk-status-v1.schema.json");
         let schema: serde_json::Value = serde_json::from_slice(&fs::read(schema).unwrap()).unwrap();
@@ -412,28 +412,36 @@ impl Set {
                 .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
-            let voters = loop {
+            let page = loop {
                 let page = ops_get(addr, "/replicas");
-                if let Some(v) = serde_json::from_str::<serde_json::Value>(&page)
+                if let Some(p) = serde_json::from_str::<serde_json::Value>(&page)
                     .ok()
-                    .and_then(|p| p["voters"].as_array().cloned())
-                    .filter(|v| v.len() >= self.engines.len())
+                    .filter(|p| {
+                        (p["voters"].as_array()).is_some_and(|v| v.len() >= self.engines.len())
+                    })
                 {
-                    break v;
+                    break p;
                 }
                 assert!(Instant::now() < deadline, "{page}");
                 thread::sleep(Duration::from_millis(50));
             };
+            let voters = page["voters"].as_array().unwrap();
             assert_eq!(
                 voters.iter().filter(|v| v["self"] == true).count(),
                 1,
                 "{voters:?}"
             );
+            let ids: Vec<&serde_json::Value> = voters.iter().map(|v| &v["id"]).collect();
+            let configuration =
+                serde_json::json!({"halves": [ids], "learners": [], "committed": true});
+            assert_eq!(page["configuration"], configuration, "{page:#}");
             let status: serde_json::Value =
                 serde_json::from_str(&ops_get(addr, "/status")).unwrap();
             let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
             assert!(errors.is_empty(), "{errors:#?}\n{status:#}");
             assert!(status["replica"].is_object(), "{status:#}");
+            let halves = &status["replica"]["membership"]["halves"];
+            assert_eq!(halves.as_array().map(Vec::len), Some(1), "{status:#}");
         }
         (children, said)
     }

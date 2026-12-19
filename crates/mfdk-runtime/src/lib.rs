@@ -2136,6 +2136,7 @@ where
             in_force = Some(timing);
             let mut verified = true;
             let mut voters = Vec::new();
+            let mut configuration = Value::Null;
             if let Some((r, _)) = &replica {
                 r.read_inputs(read_inputs);
                 let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
@@ -2149,11 +2150,18 @@ where
                     was_withdrawn = withdrawn;
                 }
                 let m = r.raft.metrics().borrow().clone();
-                voters = m
-                    .membership_config
-                    .membership()
-                    .voter_ids()
-                    .collect::<Vec<_>>();
+                let config = m.membership_config.membership();
+                voters = config.voter_ids().collect::<Vec<_>>();
+                let halves = config
+                    .get_joint_config()
+                    .iter()
+                    .map(|half| half.iter().map(|id| id.to_string()).collect::<Vec<_>>());
+                let learners = config.learner_ids().map(|id| id.to_string());
+                configuration = json!({
+                    "halves": halves.collect::<Vec<_>>(),
+                    "learners": learners.collect::<Vec<_>>(),
+                    "committed": m.last_applied >= *m.membership_config.log_id(),
+                });
                 let sample = r.exchange.with(|c, at| obs::ReplicaSample {
                     role: role_name(m.state),
                     term: m.current_term,
@@ -2174,6 +2182,7 @@ where
                 });
                 verified = sample.verified;
                 obs.replica(sample);
+                obs.membership(configuration.clone());
             }
             let clock = ClockStatus::read(&math).ok();
             obs.sample(obs::Sample {
@@ -2245,7 +2254,12 @@ where
                     let ready = obs.health.ready();
                     obs.health.publish(
                         "/replicas",
-                        json!({ "ready": ready, "voters": set, "unheard": r.exchange.unheard() }),
+                        json!({
+                            "ready": ready,
+                            "voters": set,
+                            "configuration": configuration,
+                            "unheard": r.exchange.unheard(),
+                        }),
                     );
                 }
             }

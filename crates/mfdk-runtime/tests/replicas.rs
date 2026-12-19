@@ -1811,6 +1811,122 @@ fn engines_scaled_in_are_removed_from_the_voters() {
     }
 }
 
+/// The voters of `r`'s newest configuration: one set, or the old and the
+/// new half of a joint one.
+fn halves(r: &Replica) -> Vec<BTreeSet<NodeId>> {
+    let m = r.raft.metrics().borrow().clone();
+    m.membership_config.membership().get_joint_config().clone()
+}
+
+// openraft leaves a change in its joint configuration when the leader
+// that began it loses leadership before the second step commits; here
+// the change of the leader to itself alone is dropped after its first
+// step, which leaves the same: a committed joint configuration and no
+// change in flight. The leader completes it to its new half, and the
+// set then grows back to three as at a first start. Left joint, every
+// election and commit needs a majority of both halves.
+#[test]
+fn a_committed_joint_configuration_is_completed() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let uniform = |r: &Replica, voters: &BTreeSet<NodeId>| {
+        let m = r.raft.metrics().borrow().clone();
+        halves(r) == [voters.clone()] && m.last_applied >= *m.membership_config.log_id()
+    };
+    let l = &replicas[leader(&replicas)];
+    let deadline = Instant::now() + STUCK;
+    while !uniform(l, &set.ids()) {
+        assert!(Instant::now() < deadline, "the set never formed uniform");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let alone = BTreeSet::from([l.id]);
+    {
+        // Polled once, the change sends its first step; dropped, it never
+        // sends the second.
+        let change = std::pin::pin!(l.raft.change_membership(alone.clone(), false));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(change.poll(&mut cx).is_pending());
+    }
+    while halves(l) != [set.ids(), alone.clone()] {
+        assert!(Instant::now() < deadline, "never joint: {:?}", halves(l));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (mut was_alone, deadline) = (false, Instant::now() + STUCK);
+    while !(was_alone && replicas.iter().all(|r| uniform(r, &set.ids()))) {
+        assert!(
+            Instant::now() < deadline,
+            "never completed: {:?}",
+            replicas.iter().map(halves).collect::<Vec<_>>()
+        );
+        was_alone |= uniform(l, &alone);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The same, with the leader that began the change lost before its
+// second step: the leader of three changes to the other two, and stops
+// once both hold the joint configuration, which they may not know
+// committed yet. Either then leads under it and completes it, once its
+// own term commits it. When the lost leader completed it first, the set
+// is formed again.
+#[test]
+fn a_joint_configuration_its_leader_left_is_completed_by_the_next() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for _ in 0..5 {
+        let set = Set::new(3, false);
+        let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+        formed(&replicas, &set.ids());
+        let uniform = |r: &Replica, voters: &BTreeSet<NodeId>| {
+            let m = r.raft.metrics().borrow().clone();
+            halves(r) == [voters.clone()] && m.last_applied >= *m.membership_config.log_id()
+        };
+        let l = leader(&replicas);
+        let deadline = Instant::now() + STUCK;
+        while !uniform(&replicas[l], &set.ids()) {
+            assert!(Instant::now() < deadline, "the set never formed uniform");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lost = replicas[l].id;
+        let rest: BTreeSet<NodeId> = set.ids().into_iter().filter(|&id| id != lost).collect();
+        let others = || replicas.iter().filter(|r| r.id != lost);
+        {
+            let change = std::pin::pin!(replicas[l].raft.change_membership(rest.clone(), false));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(change.poll(&mut cx).is_pending());
+        }
+        while !others().all(|r| halves(r) == [set.ids(), rest.clone()]) {
+            assert!(Instant::now() < deadline, "never joint");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        runtime.block_on(replicas[l].raft.shutdown()).unwrap();
+        let deadline = Instant::now() + STUCK;
+        while !others().all(|r| uniform(r, &rest)) {
+            assert!(
+                Instant::now() < deadline,
+                "never completed: {:?}",
+                others().map(halves).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let by = |r: &Replica| {
+            let m = r.raft.metrics().borrow().clone();
+            m.membership_config.log_id().map(|id| id.leader_id.node_id)
+        };
+        let completed_by = others().map(by).collect::<Vec<_>>();
+        for r in replicas {
+            r.stop();
+        }
+        if completed_by.iter().all(|&by| by != Some(lost)) {
+            return;
+        }
+    }
+    panic!("the lost leader completed its change each time");
+}
+
 // A roll departs the witness of a 2 + W set first. Its own StatefulSet
 // names another revision, so it classifies as a roll, waits at the gate,
 // the leading engine stamps its Departure, and it leaves with nothing
