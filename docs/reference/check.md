@@ -39,9 +39,11 @@ and the golden rows are read from the checkout; `mfdk bless` writes them.
 
 The other declared triple's `unit` and `golden` results are `skip` with
 reason `ci`: they run only natively, in the CI cell of that arch, and
-`--merge` checks that cell's report passes them.
-Building that triple needs its target and a linker for it, which the
-builder image holds.
+`--merge` checks that cell's report passes them. Its build is `skip`
+with reason `ci` too where this machine cannot build it: a toolchain
+without its target, or the host builder, whose linker refuses the other
+arch. `observed` says which, and that the CI cell of that triple builds
+it. A first run off the builder where everything else passes exits 0.
 
 ## Results
 
@@ -57,7 +59,7 @@ status, a one-line reason, and what was expected and observed.
 
 | skip reason | when |
 |---|---|
-| `ci` | the other triple's native results, which its own CI cell reports |
+| `ci` | the other triple's native results, and its build where this machine cannot build it, which its own CI cell reports |
 | `build` | the host's triple did not build |
 | `first_release` | no `vX.Y.Z` tag below HEAD |
 | `provisional` | a provisional mark remains |

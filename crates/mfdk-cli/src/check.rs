@@ -544,6 +544,49 @@ fn installed(triple: &str) -> Result<bool, String> {
         .is_dir())
 }
 
+/// What the host builder's linker prints for the other arch, whose
+/// domain runtime it does not hold.
+const HOST_BUILDER: &str = "mfdk-builder: this builder holds the ";
+
+/// The outcome of `triple`'s release build. The other arch's, which its
+/// own CI cell builds natively, skips with reason `ci` where this machine
+/// cannot build it: no target in the toolchain, or the host builder's
+/// linker refusing it. The host's fails on any failure.
+fn build_outcome(
+    triple: &str,
+    other: bool,
+    installed: bool,
+    build: impl FnOnce() -> Result<(), String>,
+) -> Outcome {
+    let step = Step::Build;
+    let ci = |why: &str| {
+        Outcome::new(step, None, Status::Skip, "ci").saw(
+            "a release build",
+            &format!("{why}; the {triple} cell of CI builds it natively"),
+        )
+    };
+    if !installed && other {
+        return ci(&format!("the toolchain here has no {triple} target"));
+    }
+    if !installed {
+        return Outcome::new(
+            step,
+            None,
+            Status::Error,
+            &format!("the toolchain has no {triple} target"),
+        );
+    }
+    match build() {
+        Ok(()) => Outcome::new(step, None, Status::Pass, ""),
+        Err(message) if other && message.contains(HOST_BUILDER) => {
+            ci("this builder links the host's arch only")
+        }
+        Err(message) => {
+            Outcome::new(step, None, Status::Fail, &message).saw("a release build", &message)
+        }
+    }
+}
+
 /// Builds every declared triple and lints; whether the host's triple
 /// built.
 fn build(function: &Function, triples: &[&str], report: &mut Report) -> bool {
@@ -562,21 +605,14 @@ fn build(function: &Function, triples: &[&str], report: &mut Report) -> bool {
                 &format!("{var} makes the build another than the release; unset it"),
             ),
             (_, Err(e)) => Outcome::new(step, None, Status::Error, &e),
-            (_, Ok(false)) => Outcome::new(
-                step,
-                None,
-                Status::Error,
-                &format!("the toolchain has no {triple} target; run in the builder image"),
-            ),
-            (None, Ok(true)) => match function.build_runner(triple) {
-                Ok(_) => {
-                    built |= *triple == host;
-                    Outcome::new(step, None, Status::Pass, "")
-                }
-                Err(Fail(_, message)) => Outcome::new(step, None, Status::Fail, &message)
-                    .saw("a release build", &message),
-            },
+            (None, Ok(has)) => build_outcome(triple, *triple != host, has, || {
+                function
+                    .build_runner(triple)
+                    .map(drop)
+                    .map_err(|Fail(_, message)| message)
+            }),
         };
+        built |= *triple == host && outcome.status == Status::Pass;
         report.push(outcome.on(triple));
     }
 
@@ -1248,6 +1284,58 @@ dependencies = [
         let b = cell(arm, json!([r("fail", "", arm), r("skip", "ci", x86)]));
         assert_eq!(unmet_ci(&[a.clone(), b]).len(), 1);
         assert_eq!(unmet_ci(std::slice::from_ref(&a)).len(), 1);
+
+        // The other arch's build, skipped where it cannot be built, needs
+        // its own cell's build to pass.
+        let build = |status: &str, reason: &str, triple: &str| json!({"step": "build", "id": null, "triple": triple, "status": status, "reason": reason});
+        let a = cell(
+            x86,
+            json!([build("pass", "", x86), build("skip", "ci", arm)]),
+        );
+        let b = cell(
+            arm,
+            json!([build("fail", "x", arm), build("pass", "", x86)]),
+        );
+        assert_eq!(unmet_ci(&[a.clone(), b]).len(), 1);
+        let b = cell(arm, json!([build("pass", "", arm), build("pass", "", x86)]));
+        assert!(unmet_ci(&[a, b]).is_empty());
+    }
+
+    // Where the other arch cannot be built here, its build skips with
+    // reason ci, naming the cell that builds it; the host's fails.
+    #[test]
+    fn the_other_archs_build_skips_as_ci_where_it_cannot_be_built_here() {
+        let t = "aarch64-unknown-linux-gnu";
+        let unreachable = || -> Result<(), String> { panic!("built without its target") };
+        let o = build_outcome(t, true, false, unreachable);
+        assert_eq!((o.status, o.reason.as_str()), (Status::Skip, "ci"));
+        assert!(
+            o.observed.contains("no aarch64-unknown-linux-gnu target"),
+            "{}",
+            o.observed
+        );
+        assert!(
+            o.observed.contains("cell of CI builds it"),
+            "{}",
+            o.observed
+        );
+
+        let refused = "error: linking with `aarch64-unknown-linux-gnu-clang` failed\n\
+                       mfdk-builder: this builder holds the x86_64 domain runtime only; \
+                       a build for aarch64 needs the builder of images/build.sh builder";
+        let o = build_outcome(t, true, true, || Err(refused.into()));
+        assert_eq!((o.status, o.reason.as_str()), (Status::Skip, "ci"));
+        assert!(o.observed.contains("host's arch only"), "{}", o.observed);
+
+        // Any other failure, and every failure of the host's own build,
+        // fails.
+        let o = build_outcome(t, true, true, || Err("error[E0308]".into()));
+        assert_eq!(o.status, Status::Fail);
+        let o = build_outcome(t, false, true, || Err(refused.into()));
+        assert_eq!(o.status, Status::Fail);
+        let o = build_outcome(t, false, false, unreachable);
+        assert_eq!(o.status, Status::Error);
+        assert_eq!(build_outcome(t, true, true, || Ok(())).status, Status::Pass);
     }
 
     #[test]
