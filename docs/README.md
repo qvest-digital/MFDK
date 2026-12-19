@@ -77,7 +77,10 @@ The documentation of the MFDK is indexed here, one entry per document.
   `log_stranded` and a fresh incarnation, its readiness, and the static
   `mfdk-witness` binary.
 - [C ABI](reference/c-abi.md): `mfdk.h` and `libmfdk.so`, declaring a
-  function with field tables, running it, the tick calls of each port
-  kind, the signal state, the pull loop, struct growth and the ABI
-  check, the pinned libm and its link check, the C harness, and
-  building, installing and linking.
+  function with field tables, devices and extensions, running it, the
+  tick calls of each port kind, the signal state, the pull loop, struct
+  growth and the ABI check, the pinned libm and its link check, the C
+  harness, and building, installing and linking.
+- [Extensions and devices](concepts/extensions.md): the hooks and their
+  order and deadlines, metric families and the staging hook, devices,
+  their backends and a device absent at start.
