@@ -1,7 +1,10 @@
 //! A replica set in one process, over loopback TLS, for the tests of its
 //! control plane and its fence.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test binary that includes this module uses a part of it"
+)]
 
 pub mod function;
 #[path = "../../../mfdk-replica/tests/common/port.rs"]
@@ -212,7 +215,10 @@ impl Set {
     /// Starts the witness on `runtime`.
     pub fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
         let (_, log, contact) = self.voters.last().unwrap();
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = std::sync::Arc::new(ring::default_provider());
         let file = |n: &str| self.path(n).display().to_string();
         let (acceptor, connector) = mfdk_replica::net::tls(
@@ -459,7 +465,10 @@ pub fn api(
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_file(dir.join("key.pem")).unwrap();
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
     let provider = std::sync::Arc::new(ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

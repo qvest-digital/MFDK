@@ -160,7 +160,10 @@ async fn lead_in_slot_0<S: State + Send + Sync + 'static>(
 ) -> Raft {
     let file = |n: &str| set.dir.join(n).display().to_string();
     // ring builds with a C compiler alone, as the engines use it.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let tls = net::tls(
         provider,

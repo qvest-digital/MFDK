@@ -22,6 +22,8 @@
 //!
 //! [`Contact::grant`]: crate::contact::Contact::grant
 
+use std::{mem, ptr};
+
 use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
@@ -29,6 +31,23 @@ use crate::exchange::{Exchange, tai_now};
 use crate::report::Role;
 
 const S: u64 = 1_000_000_000;
+
+/// Blocks SIGTERM, SIGINT and SIGHUP on the calling thread, before any
+/// other thread exists, so every thread inherits the mask and only a
+/// `sigtimedwait` on the returned set takes them.
+pub fn block_signals() -> libc::sigset_t {
+    // SAFETY: `set` is initialised by sigemptyset before any other call
+    // reads it; pthread_sigmask copies it.
+    unsafe {
+        let mut set = mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, s);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
+        set
+    }
+}
 
 /// How long the API read that classifies a departure may take, in ns;
 /// past it the departure is [`Class::Unknown`].
@@ -540,6 +559,33 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    // On a thread of its own, since the mask stays on the thread that
+    // blocks.
+    #[test]
+    fn block_signals_masks_and_returns_the_three_termination_signals() {
+        std::thread::spawn(|| {
+            let set = block_signals();
+            // SAFETY: `mask` is initialised by pthread_sigmask, which reads
+            // no set when the new set is null.
+            let mask = unsafe {
+                let mut mask = mem::zeroed::<libc::sigset_t>();
+                libc::pthread_sigmask(libc::SIG_BLOCK, ptr::null(), &mut mask);
+                mask
+            };
+            for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                // SAFETY: both sets are initialised.
+                unsafe {
+                    assert_eq!(libc::sigismember(&set, s), 1, "set: {s}");
+                    assert_eq!(libc::sigismember(&mask, s), 1, "mask: {s}");
+                }
+            }
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::sigismember(&mask, libc::SIGUSR1) }, 0);
+        })
+        .join()
+        .unwrap();
+    }
 
     fn api(current: bool, replicas: u32, ordinal: u32, deleting: bool) -> Api {
         Api {

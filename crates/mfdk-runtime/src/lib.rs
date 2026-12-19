@@ -261,28 +261,11 @@ where
         ("namespace", &var("MFDK_NAMESPACE")),
         ("pod", &var("MFDK_POD_NAME")),
     ]);
-    let signals = block_signals();
+    let signals = mfdk_replica::depart::block_signals();
     let host: Box<Host<'s, F>> = Box::new(host);
     supervise::<F>(execution, host, &signals)
         .unwrap_or_else(|e| e)
         .finish()
-}
-
-/// Blocks SIGTERM, SIGINT and SIGHUP on the calling thread, before any
-/// other thread exists, so every thread inherits the mask and only
-/// [`wait_signal`] takes them.
-fn block_signals() -> libc::sigset_t {
-    // SAFETY: `set` is initialised by sigemptyset before any other call
-    // reads it; pthread_sigmask copies it.
-    unsafe {
-        let mut set = mem::zeroed::<libc::sigset_t>();
-        libc::sigemptyset(&mut set);
-        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, s);
-        }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
-        set
-    }
 }
 
 /// The signal of `set` that arrived within `timeout`, if any.

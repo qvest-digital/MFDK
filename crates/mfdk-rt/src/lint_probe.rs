@@ -10,7 +10,10 @@ pub fn probe() {
     let _ = std::sync::Condvar::wait::<u8>;
     let _ = std::sync::Condvar::wait_while::<u8, fn(&mut u8) -> bool>;
     let _ = std::sync::Condvar::wait_timeout::<u8>;
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "clippy.toml denies deprecated std items too, so the probe names them"
+    )]
     let _ = std::sync::Condvar::wait_timeout_ms::<u8>;
     let _ = std::sync::Condvar::wait_timeout_while::<u8, fn(&mut u8) -> bool>;
     let _ = std::sync::Barrier::wait;
