@@ -88,7 +88,10 @@ pub struct Page {
 
 impl Page {
     /// Reads a page; a missing field is an error, which fails the gate.
-    pub fn read(v: &Value, witness: bool) -> Result<Page, String> {
+    /// The page of a replica that is no voter of its own configuration, a
+    /// learner, an engine not yet added or one waiting for a restart
+    /// empty, is `None`: taking it down costs the voters nothing.
+    pub fn read(v: &Value, witness: bool) -> Result<Option<Page>, String> {
         let field = |o: &Value, name: &str| -> Result<Value, String> {
             o.get(name).cloned().ok_or(format!("no {name}"))
         };
@@ -106,12 +109,13 @@ impl Page {
             }
             voters.push((vid, flag(voter, "direct")?));
         }
-        Ok(Page {
-            ready: flag(v, "ready")?,
-            measuring: witness && flag(v, "measuring")?,
-            id: id.ok_or("no voter is itself")?,
+        let (ready, measuring) = (flag(v, "ready")?, witness && flag(v, "measuring")?);
+        Ok(id.map(|id| Page {
+            ready,
+            measuring,
+            id,
             voters,
-        })
+        }))
     }
 
     fn hears(&self, id: &str) -> bool {
@@ -173,14 +177,17 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
     Ok(())
 }
 
-/// The voter's `/replicas` page; `Ok(None)` when it gives no answer.
+/// The voter's `/replicas` page; `Ok(None)` when it gives no answer or
+/// is no voter.
 fn fetch(addr: &str, witness: bool) -> Result<Option<Page>, String> {
     let get = || -> Option<String> {
         let to = addr.to_socket_addrs().ok()?.next()?;
         let mut s = TcpStream::connect_timeout(&to, Duration::from_secs(1)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
         s.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
-        s.write_all(b"GET /replicas HTTP/1.1\r\n\r\n").ok()?;
+        let request =
+            format!("GET /replicas HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(request.as_bytes()).ok()?;
         let mut out = String::new();
         s.read_to_string(&mut out).ok()?;
         let (head, body) = out.split_once("\r\n\r\n")?;
@@ -190,9 +197,7 @@ fn fetch(addr: &str, witness: bool) -> Result<Option<Page>, String> {
         return Ok(None);
     };
     let page: Value = serde_json::from_str(&body).map_err(|e| format!("{addr}: {e}"))?;
-    Page::read(&page, witness)
-        .map(Some)
-        .map_err(|e| format!("{addr}: /replicas: {e}"))
+    Page::read(&page, witness).map_err(|e| format!("{addr}: /replicas: {e}"))
 }
 
 /// One poll of every voter.
@@ -373,6 +378,52 @@ mod tests {
         );
     }
 
+    // A replica that answers but is no voter of its own configuration
+    // costs the voters nothing when it goes, so it counts as absent.
+    #[test]
+    fn a_replica_that_is_no_voter_counts_as_absent() {
+        let page = |id: &str, config: &[&str], witness: bool| {
+            let voters: Vec<Value> = config
+                .iter()
+                .map(|v| json!({"id": v, "self": *v == id, "direct": true}))
+                .collect();
+            let page = json!({"ready": true, "measuring": false, "voters": voters});
+            Page::read(&page, witness).unwrap()
+        };
+        // A learner joining at N = 3 in place of C's old incarnation.
+        let joining = [
+            page("A", &["A", "B", "C0"], false),
+            page("B", &["A", "B", "C0"], false),
+            page("C1", &["A", "B", "C0"], false),
+        ];
+        assert!(joining[2].is_none());
+        assert_eq!(decide(&n3("engines"), &joining, None), Ok(()), "learner");
+        // An engine not yet added at 2 + W, while the engines roll.
+        let fresh = [
+            page("A", &["A", "B0", "W"], false),
+            page("B1", &["A", "B0", "W"], false),
+        ];
+        let w = page("W", &["A", "B0", "W"], true);
+        assert_eq!(
+            decide(&w2("engines"), &fresh, w.as_ref()),
+            Ok(()),
+            "fresh engine"
+        );
+        // Every replica waiting for a restart empty: the roll is the remedy.
+        let none = |id| page(id, &["A0", "B0", "W0"], false);
+        let waiting = [none("A"), none("B")];
+        let w = page("W", &["A0", "B0", "W0"], true);
+        assert_eq!(
+            decide(&w2("engines,witness"), &waiting, w.as_ref()),
+            Ok(()),
+            "restart_wait"
+        );
+        assert_eq!(
+            decide(&n3("engines"), &[none("A"), none("B"), none("C")], None),
+            Ok(())
+        );
+    }
+
     // Version 1 of the token form: an unknown --name=value token is
     // skipped, so a newer chart's Job runs on an older binary.
     #[test]
@@ -395,8 +446,13 @@ mod tests {
     #[test]
     fn a_page_without_a_field_fails() {
         let v = json!({"ready": true, "voters": [{"id": "1", "self": true, "direct": true}]});
-        assert!(Page::read(&v, false).is_ok());
+        assert!(Page::read(&v, false).unwrap().is_some());
         assert!(Page::read(&v, true).is_err(), "a witness's measuring");
+        // A learner, an engine not yet added, or one in restart_wait:
+        // no voter is itself.
+        let mut learner = v.clone();
+        learner["voters"][0]["self"] = json!(false);
+        assert_eq!(Page::read(&learner, false), Ok(None));
         let mut no_direct = v.clone();
         no_direct["voters"][0]
             .as_object_mut()
@@ -428,9 +484,19 @@ mod tests {
         };
         let a = serve_page("A", "B", healed.clone());
         let b = serve_page("B", "A", healed.clone());
+        // C answers, but as a learner of A and B's configuration.
+        let routes: Arc<Routes> = Arc::new(|_| {
+            let page = json!({"ready": false, "voters": [
+                {"id": "A", "self": false, "direct": true},
+                {"id": "B", "self": false, "direct": true},
+            ]});
+            Some(Response::json(200, &page))
+        });
+        let c = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
         let args = Args::parse(&[
             "--rolling=engines".to_string(),
-            format!("--engines={a},{b},127.0.0.1:1"),
+            format!("--engines={a},{b},{c},127.0.0.1:1"),
+            "--voters=2".to_string(),
         ])
         .unwrap();
         let ms = Duration::from_millis;
