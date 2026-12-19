@@ -489,6 +489,11 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let mut gate = CheckQuorum::new(raft.config().election_timeout_min);
     let witness = lock(&shared.contact).role() == Role::Witness;
     let mut silence = Silence::new(witness);
+    // A hand-over by silence takes up to two election timeouts: the
+    // successor's first campaign can fall inside the leader lease,
+    // openraft's `election_timeout_max`, and be refused, and it wins on
+    // its next. A third leaves the vote's round trip and the periods room.
+    let hand_over = 3 * raft.config().election_timeout_max * 1_000_000;
     let mut seen = None;
     let mut booking = Ids::new();
     let started = std::time::Instant::now();
@@ -580,7 +585,16 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
             }
         }
         let majority_contact = contact.majority_contact(now);
+        if contact.rebuild(now) {
+            mfdk_obs::log::log(
+                mfdk_obs::log::events::REPLICA_REBUILT,
+                "rebuilt in place: no donor commits on its key",
+                serde_json::json!({}),
+            );
+        }
+        contact.ask_resync(now);
         let (leads, successor, caught_up) = led(raft, &contact, now);
+        let diverged = contact.diverged() && contact.committing_donor(now);
         periods += 1;
         if let Ok(mut load) = shared.load.try_lock() {
             contact.stats(&mut load.stats);
@@ -592,11 +606,13 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         if shared.departing.load(Ordering::Relaxed) {
             silence.depart();
         }
+        silence.diverge(diverged);
         // The silence's heartbeat setting goes after the gate's, which may
         // turn them on at a term's start; its election setting goes before
         // both, so a leader whose successor went quiet campaigns again if
         // its heartbeats bring back a newer term.
-        let heartbeat = silence.observe(leads, successor, caught_up);
+        let lapsed = silence.lapse(now, hand_over);
+        let heartbeat = silence.observe(leads, successor, caught_up).or(lapsed);
         if let Some(on) = silence.elect() {
             raft.runtime_config().elect(on);
         }

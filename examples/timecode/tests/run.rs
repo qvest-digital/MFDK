@@ -477,7 +477,7 @@ fn a_replica_without_its_majority_turns_unready_after_t_unready() {
                 while let Ok(l) = lines.recv_timeout(Duration::from_secs(5)) {
                     said += &(l + "\n");
                 }
-                let stalled = past_budget(status.code(), &said, false);
+                let stalled = past_budget(status.code(), &said, false, false);
                 assert!(stalled, "engine 2 exited {status}; it said:\n{said}");
                 break None;
             }

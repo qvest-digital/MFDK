@@ -197,6 +197,16 @@ impl Rejoin {
         });
         exchange.with(|c, _| c.set_names(names));
         self.keep()?;
+        // A diverged follower whose resync Departure committed joins again
+        // as a fresh incarnation, which takes the set's state; a diverged
+        // leader hands over by silence first.
+        if !me.leader && exchange.with(|c, now| c.resynced(now)) {
+            let _ = raft.shutdown().await;
+            self.store.empty()?;
+            return Err(rejoin(
+                "diverged: a donor commits on its key, a fresh incarnation joins",
+            ));
+        }
         match refused.or(turn.act) {
             None if me.leads && !turn.empty => {
                 self.swap(raft, &newest, &heard);

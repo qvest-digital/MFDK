@@ -500,7 +500,7 @@ message naming the step.
 | 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
-| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules emptied a replica's store to join fresh, the termination message `rejoin: <cause>` naming the rule ([replication](replication.md#restart-empty)) |
+| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, the termination message `rejoin: <cause>` naming the rule or `diverged` ([replication](replication.md#restart-empty)) |
 | 78 | a start check refused the booking, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
 
 A lane that builds on its followed inputs does not exit 78 when its

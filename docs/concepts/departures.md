@@ -25,7 +25,8 @@ stateDiagram-v2
 ```
 
 A successor is an engine voter of the newest configuration, not held
-silent, that does not depart (`Contact::successor`). `Drain` returns the
+silent, that neither departs nor reports itself diverged
+(`Contact::successor`). `Drain` returns the
 step for each instant: `HandOver`, `Wait` (unready, the departure
 reported in the contact reports), `Write { until: A }`, or `Leave`,
 naming the step a deadline cut short. A voter whose own `Departure`
@@ -48,6 +49,7 @@ all departing or `Unknown`.
 | scale-in | ordinal at or above `spec.replicas` | no | yes | yes, then the voter is removed |
 | eviction | any other API answer: eviction, drain, node shutdown | no | yes | yes |
 | unknown | no API answer within the budget | yes | if another engine produces | yes |
+| resync | a diverged engine beside a donor, not a signal ([replication](replication.md#restart-empty)) | yes | by silence, as diverged | yes, then it exits 75 |
 
 A witness classifies against its own StatefulSet of one replica or
 none, so it never scales in. A committed scale-in `Departure` puts its
@@ -65,11 +67,16 @@ each request `Contact::grant` passes:
 
 ```text
 ungated request ----------------------------------------> Departure
-gated request --(every voter of the newest configuration
-                 in contact, none outstanding)----------> one Departure:
+gated request --(none outstanding; a roll or unknown:
+                 every voter of the newest configuration
+                 in contact; a resync: the voters heard
+                 without it a majority of every set, a
+                 donor commits, every other engine heard,
+                 built and committing or diverged)------> one Departure:
                                                           witness first,
                                                           then lowest id
 the leader's own, while another voter asks -------------> waits
+a resync while a voter departs for another cause -------> not asking
 ```
 
 A gated `Departure` is outstanding while the configuration still names
@@ -101,7 +108,9 @@ matches its last log index, it turns its heartbeats and its own
 election off. An engine whose log is as new as the leader's can then
 win the election; at 2 + W the witness may win first and hand over
 again. A witness that leads hands over the same way once a successor
-caught up. Without a successor a departing leader leads on, appending
+caught up, and so does a diverged engine leader beside an engine that
+commits on its key ([replication](replication.md#restart-empty)).
+Without a successor a departing leader leads on, appending
 and stamping, and its quorum gate keeps running.
 
 ```mermaid
@@ -120,7 +129,14 @@ sequenceDiagram
 `Silence` runs on the contact thread beside the quorum gate, which
 leaves the heartbeats to it while a hand-over runs. Its heartbeats come
 back on once another voter leads, or once no successor is left, one held
-silent counting as gone, until one catches up again.
+silent counting as gone, until one catches up again. A silence that no
+other leader ended within three election timeouts at their longest (3 x
+`election_timeout_max`, 1.8 s) ends too, the election on again: a
+successor's first campaign can fall inside the leader lease, openraft's
+`election_timeout_max`, and be refused, so it wins on its next, and the
+third leaves the vote's round trip room. Then the leader leads on,
+appending, for as long before it hands over anew, so a successor that
+never campaigns leaves the set led.
 
 A departing leader with no successor left also turns its election back
 on. A successor that lost a campaign while the leader was silent holds
@@ -134,6 +150,7 @@ once the successor caught up.
 leads, a successor caught up --> silent: heartbeats and election off
 silent, another leads        --> heartbeats on, election stays off
 leads, no successor left     --> heartbeats on, election on
+silent for a hand-over       --> heartbeats and election on, leads on
 ```
 
 ## In the runtime

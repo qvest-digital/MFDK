@@ -82,6 +82,11 @@ pub struct Candidate {
     pub ready: bool,
     /// Its unit hash differed from a committing peer's.
     pub diverged: bool,
+    /// A committed verdict agreed with it ([`crate::contact::Contact::verified`]).
+    pub verified: bool,
+    /// Its hash differed from the baseline's on the last unit the leader
+    /// judged, or it was not compared there.
+    pub off_base: bool,
     /// It commits its ticks: it processes, is not withdrawn, and computes
     /// under the key of the naming in force.
     pub committing: bool,
@@ -96,8 +101,16 @@ impl Candidate {
         self.heard && self.clock_verified && !self.excluded && self.built
     }
 
-    fn rank(&self) -> (bool, bool, bool, NodeId) {
-        (self.filling, !self.ready, self.diverged, self.id)
+    /// A fresh incarnation, or one that rebuilt its state, ranks after
+    /// every engine a verdict agreed with until one agrees with it too.
+    fn rank(&self) -> (bool, bool, bool, bool, NodeId) {
+        (
+            self.filling,
+            !self.ready,
+            self.diverged,
+            !self.verified,
+            self.id,
+        )
     }
 
     /// Whether it computes under `key` and `versions`. One that reports
@@ -245,21 +258,44 @@ impl Naming {
                     .iter()
                     .find(|c| Some(&c.id) == base)
                     .filter(|c| !c.diverged && !cur.silent && !cur.stalled);
+                // A baseline that left, fell silent or stalled passes to an
+                // engine that agreed with it on the last unit judged; one
+                // that diverged passes by rank, as none agreed with it.
+                let base_diverged = (candidates.iter()).any(|c| Some(&c.id) == base && c.diverged);
                 kept.or_else(|| {
-                    let others = pool.iter().filter(|c| Some(&c.id) != base);
+                    let others = (pool.iter())
+                        .filter(|c| Some(&c.id) != base && (base_diverged || !c.off_base));
                     let mut others = others.peekable();
                     let top = others.peek().copied();
                     others.find(committing).or(top)
                 })
             }
             Some(_) => pool.iter().find(|c| c.ready && !c.diverged),
-        }?;
-        let mut order = vec![first.id];
-        order.extend(pool.iter().map(|c| c.id).filter(|&id| id != first.id));
-        let named = Named {
-            order,
-            key: first.key.unwrap_or_default(),
-            versions: first.versions.unwrap_or_default(),
+        };
+        let named = match (first, current) {
+            (Some(first), _) => {
+                let mut order = vec![first.id];
+                order.extend(pool.iter().map(|c| c.id).filter(|&id| id != first.id));
+                Named {
+                    order,
+                    key: first.key.unwrap_or_default(),
+                    versions: first.versions.unwrap_or_default(),
+                }
+            }
+            // A baseline that left while every other engine of its key is
+            // off base, none having agreed with it: the
+            // set has none, and judges by strict majority alone until a
+            // unit one agrees on names the next from that majority.
+            (None, Some(cur))
+                if target == Some((cur.named.key, cur.named.versions))
+                    && (pool.iter()).any(|c| cur.named.order.first() != Some(&c.id)) =>
+            {
+                Named {
+                    order: Vec::new(),
+                    ..cur.named.clone()
+                }
+            }
+            _ => return None,
         };
         let in_flight = self.lost_at.is_some_and(|at| now < at);
         if Some(&named) == current.map(|c| c.named) || in_flight {
@@ -493,6 +529,104 @@ mod tests {
     fn the_start_bound_adds_d_w_and_the_lead_to_the_unit_end_and_refuses_overflow() {
         assert_eq!(start_bound(30, 3, 2, 5), Some(40));
         assert_eq!(start_bound(u64::MAX - 9, 3, 2, 5), None);
+    }
+
+    // A fresh incarnation draws a NodeId of its own, which can be the
+    // lowest. Until a committed verdict agrees with it, it ranks after
+    // every engine one agreed with and takes the baseline from none of
+    // them, named afresh or in place of a lost baseline; once one agrees,
+    // the lowest id goes first again.
+    #[test]
+    fn a_fresh_incarnation_ranks_after_verified_engines() {
+        let running = Candidate {
+            verified: true,
+            ..committing(9)
+        };
+        let unverified = committing(1);
+        let lost = named(&[5, 9, 1], K1, V1);
+        let lost = Current {
+            silent: true,
+            ..current(&lost)
+        };
+        for (fresh, first) in [
+            (unverified, 9),
+            (
+                Candidate {
+                    verified: true,
+                    ..unverified
+                },
+                1,
+            ),
+        ] {
+            let set = [fresh, running];
+            let afresh = Naming::default().name(&set, None, None, 0, 0);
+            assert_eq!(afresh.map(|n| n.order[0]), Some(first), "{fresh:?}");
+            let replaced = Naming::default().name(&set, Some(lost), None, 0, 0);
+            assert_eq!(replaced.map(|n| n.order[0]), Some(first), "{fresh:?}");
+        }
+    }
+
+    // The baseline 1 falls silent while 2, next by id, computes on an
+    // input that differs: 2's hash did not equal 1's on the last unit
+    // judged, so the baseline passes to 3, which agreed with 1. A diverged
+    // baseline passes by rank as before, since none agreed with it.
+    #[test]
+    fn a_lost_baseline_passes_to_an_engine_that_agreed_with_it() {
+        let agreed = |id| Candidate {
+            verified: true,
+            ..committing(id)
+        };
+        let two = Candidate {
+            off_base: true,
+            ..agreed(2)
+        };
+        let order = named(&[1, 2, 3], K1, V1);
+        let silent = Current {
+            silent: true,
+            ..current(&order)
+        };
+        let set = [agreed(1), two, agreed(3)];
+        let n = Naming::default().name(&set, Some(silent), None, 0, 0);
+        assert_eq!(n.map(|n| n.order[0]), Some(3));
+        let diverged = Candidate {
+            diverged: true,
+            ..agreed(1)
+        };
+        let set = [diverged, two, agreed(3)];
+        let n = Naming::default().name(&set, Some(current(&order)), None, 0, 0);
+        assert_eq!(n.map(|n| n.order[0]), Some(2));
+    }
+
+    // The baseline 1 falls silent while 2 and 3 are both off base: the set
+    // keeps no silent baseline in force but names none. Once a unit a
+    // strict majority agreed on clears 2 and 3, the next naming takes its
+    // baseline from them.
+    #[test]
+    fn a_lost_baseline_none_agreed_with_leaves_the_set_without_one() {
+        let off = |id| Candidate {
+            verified: true,
+            off_base: true,
+            ..committing(id)
+        };
+        let order = named(&[1, 2, 3], K1, V1);
+        let silent = Current {
+            silent: true,
+            ..current(&order)
+        };
+        let base = Candidate {
+            off_base: false,
+            ..off(1)
+        };
+        let none = Naming::default().name(&[base, off(2), off(3)], Some(silent), None, 0, 0);
+        assert_eq!(none, Some(named(&[], K1, V1)));
+        let none = none.unwrap();
+        let agreed = |id| Candidate {
+            off_base: false,
+            ..off(id)
+        };
+        let set = [agreed(2), agreed(3)];
+        let next = Naming::default().name(&set, Some(current(&none)), None, 0, 0);
+        assert_eq!(next.map(|n| n.order[0]), Some(2));
     }
 
     #[test]

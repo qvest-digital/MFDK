@@ -251,15 +251,38 @@ termination message, and the next start joins fresh:
 rule 6, newer epoch          -> leave: empty the log, keep the record -> exit 75
 rule 4, forming, holds a log -> leave                                  -> exit 75
 rule 5, floor lapsed, fresh  -> empty the store, incarnation dropped    -> exit 75
+diverged, a donor commits    -> empty the store, incarnation dropped    -> exit 75
 rule 4, forming, fresh       -> take the epoch, initialise every slot
 ```
 
-Each exit 75 counts its cause in the restart record before the store
-empties: `fresh` for rule 5, `leave` for rule 6, `form` for rule 4. The
-record outlives the exit, so `mfdk_replica_rejoins_total{cause}`, which
-each start exports from it, rises across the container's restarts, and
-`MfdkReplicaRejoining` fires on a pod that rejoins more than twice in
-30 min.
+Each exit 75 of the restart rules counts its cause in the restart
+record before the store empties: `fresh` for rule 5, `leave` for rule
+6, `form` for rule 4. The record outlives the exit, so
+`mfdk_replica_rejoins_total{cause}`, which each start exports from it,
+rises across the container's restarts, and `MfdkReplicaRejoining` fires
+on a pod that rejoins more than twice in 30 min.
+
+A built engine that diverged takes the set's state again as a fresh
+incarnation. While an engine peer of its key and config hash commits, it
+asks for a resync `Departure`, and the leader commits one through the
+departure gate ([departures](departures.md)) while the voters it hears
+other than that engine, itself, the witness and diverged voters
+included, are a majority of every set, since a diverged voter keeps its
+store and its vote, another engine of its key commits, and every other
+engine is heard, built and committing, or diverged and waiting for its
+own resync. An engine down, filling or withdrawn holds the resync, and
+so does one that departs for another cause: a pending roll goes first.
+The gate holds every other gated `Departure`, a roll's included, until
+the configuration swaps that slot's new incarnation in or removes the
+slot, so voters leave one at a time on every view. At the apply of its own
+resync `Departure`, diverged or not by then, the engine empties its
+store in place and leaves with the cause `diverged`, and its next start
+joins through a snapshot or, for an unbounded state, a core. A diverged
+leader hands the lead over by silence first, as a departing leader
+does, to an engine voter that is not diverged, and leaves once it
+follows. A diverged engine with no such peer, and that does not depart,
+rebuilds in place instead: it takes its own state as the set's,
+withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
 
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.

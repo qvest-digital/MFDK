@@ -670,10 +670,7 @@ impl Replica {
                     .into_iter()
                     .collect();
                 // Each unit the baseline reports, once every engine did.
-                let (verdicts, alarms) = self.exchange.with(|c, now| match c.baseline(now) {
-                    Some(baseline) => leader.verify(c, baseline, now),
-                    None => Default::default(),
-                });
+                let (verdicts, alarms) = self.exchange.with(|c, now| leader.judge(c, now));
                 for (output, unit) in alarms {
                     if let Some(obs) = crate::obs::get() {
                         obs.no_majority_hash(usize::from(output));
@@ -1427,6 +1424,9 @@ pub struct Decider {
     /// after it is processed: that fault has ended, and the record is
     /// cleared. 0 for a fault in no call.
     recorded: Option<u64>,
+    /// Whether the divergence in force was logged, at the first tick
+    /// withheld under it.
+    told_diverged: bool,
 }
 
 /// The fence of `replica`'s lane, its decider and its tick thread's
@@ -1491,6 +1491,7 @@ pub fn fence(
             .recorded
             .as_ref()
             .map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
+        told_diverged: false,
     };
     let catch = Catch::new(replica.record, view, (fault, skip), applied);
     (fence, decider, catch)
@@ -1696,6 +1697,7 @@ impl Decider {
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
         let (hashed, block, clock) = (&self.hashed, self.block, &self.clock);
         let mut shadow = false;
+        let (mut divergence, mut withheld) = (None, false);
         let now = self.exchange.with(|contact, now| {
             // A replica missing its state diverges on every tick it
             // decides. It is read under the lock `took_state` takes, so a
@@ -1745,7 +1747,9 @@ impl Decider {
                 };
                 alone &= !contact.named_at(&computed.tick)
                     && contact.held(&computed.tick).is_none_or(|d| d == 0);
-                *d = withhold::step(contact, &computed, now).map(|d| d != Decision::Withheld);
+                let decision = withhold::step(contact, &computed, now);
+                withheld |= decision == Some(Decision::Withheld);
+                *d = decision.map(|d| d != Decision::Withheld);
             }
             // Read after the step, which may have ended shadow.
             shadow = alone
@@ -1761,8 +1765,25 @@ impl Decider {
                     .map(|o| (o as u16, unit(discrete[o], &splices[o], block, &held, math)));
                 contact.leave_shadow_unverified(units);
             }
+            divergence = contact.diverged().then(|| contact.diverged_by());
             now
         });
+        match divergence {
+            None => self.told_diverged = false,
+            Some(by) if !self.told_diverged && withheld => {
+                self.told_diverged = true;
+                let (unit, index) = by.unzip();
+                log::log(
+                    events::REPLICA_DIVERGED,
+                    &format!(
+                        "diverged: withholds every tick from tick {} until a resync",
+                        held.tick
+                    ),
+                    json!({"tick": held.tick, "unit": unit, "log_index": index}),
+                );
+            }
+            Some(_) => {}
+        }
         let answer = verdict(&self.decided).map(|commit| match commit {
             true => Answer::Commit,
             false if shadow && self.hashed.contains(&true) => Answer::Shadow {

@@ -155,9 +155,19 @@ reported it. Among the replicas whose entry fingerprint equals the
 baseline's, a strict majority hash wins and the others are named in a
 `UnitVerdict`; without one, as always with two engines, the baseline's
 hash wins and the disagreement is alarmed, logged as `replica.no_majority_hash`,
-`output <o> unit <u>: no strict majority hash`. A replica named
-diverges on the commit and withholds until a resync. A withdrawn
-replica's hash takes no part, so it is not named again.
+`output <o> unit <u>: no strict majority hash`. The verdict lists the
+replicas named and those whose hash won, and whether that hash is a
+strict majority of the configured engines, which a set of two engines
+always counts as. A replica named in one that is diverges on the commit
+and withholds until a resync; named in one that is not, as when one of
+three engines was out and two were compared, it only withdraws, and
+resumes as below. A verdict that agrees with an engine no committed
+verdict agreed with yet is committed even when it names none. While the
+set has no baseline ([commit and withhold](commit-and-withhold.md)),
+only a hash a strict majority of the configured engines computed wins;
+a unit without one names nobody, so at 2 + W no verdict falls until the
+baseline returns or another is named. A
+withdrawn replica's hash takes no part, so it is not named again.
 
 ### Resume
 
@@ -165,7 +175,13 @@ Each tick a withdrawn replica decides that completes a unit started
 after its last withheld tick ended, it compares its hash of that unit
 with those of the peers that committed the tick. Equal to every one on a
 whole unit, it commits the tick and resumes from the next unit's
-boundary; different from one, it diverges. A sampled video hash never
+boundary. Different from one, it diverges only when the peers it
+compared with agree with each other and are a strict majority of the
+configured engines, or, in a set of two engines, when the one is the
+baseline in force at that unit and a committed verdict agreed with it.
+Short of that it stays withdrawn, and no equal unit resumes it in the
+same comparison: a single peer that is itself wrong, while the others
+are withdrawn, diverges nobody. A sampled video hash never
 decides. The verifier hashes a unit only after its tick is committed,
 so the replica keeps the unit with the peers it saw committing the
 tick, and compares it each time it records a hash or folds a report,

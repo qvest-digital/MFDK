@@ -134,6 +134,13 @@ pub struct Leader {
     faulted: BTreeSet<(u64, u32)>,
     /// Units judged, while the baseline still reports them.
     judged: BTreeSet<(u16, u64)>,
+    /// The engines whose hash equalled the baseline's on the last unit
+    /// judged, or, while the set has none, the engines of the first unit
+    /// a strict majority agreed on; `None` before one.
+    with_base: Option<Vec<crate::NodeId>>,
+    /// Whether `with_base` holds the first majority unit judged while
+    /// the set has no baseline.
+    majority_base: bool,
     naming: Naming,
     /// The departures stamped in this term, of voters the configuration
     /// still names.
@@ -146,6 +153,16 @@ pub struct Leader {
     /// The latest apply point of a followed flow this leader stamped in its
     /// term while the lane was building.
     followed_at: Option<u64>,
+}
+
+/// Marks each candidate off base whose hash differed from the baseline's
+/// on the last unit judged, `with_base` the engines whose hash equalled it,
+/// or that was not compared there; every one before a unit is judged, as
+/// a leader that judged none knows no engine that agreed.
+fn off_base(candidates: &mut [crate::baseline::Candidate], with_base: Option<&[crate::NodeId]>) {
+    for c in candidates {
+        c.off_base = with_base.is_none_or(|w| !w.contains(&c.id));
+    }
 }
 
 impl Leader {
@@ -163,6 +180,8 @@ impl Leader {
             decided: BTreeSet::new(),
             faulted: BTreeSet::new(),
             judged: BTreeSet::new(),
+            with_base: None,
+            majority_base: false,
             naming: Naming::default(),
             granted: Vec::new(),
             liveness: None,
@@ -609,13 +628,81 @@ impl Leader {
                 continue;
             };
             self.judged.insert((output, unit));
+            if let Some((_, b)) = records.iter().find(|(v, _)| *v == baseline) {
+                let same = |r: &crate::report::UnitRecord| {
+                    r.fingerprint == b.fingerprint && r.hash == b.hash
+                };
+                let ids = records.iter().filter(|(_, r)| same(r)).map(|(v, _)| *v);
+                self.with_base = Some(ids.collect());
+                self.majority_base = false;
+            }
             let Some(v) = crate::verify::verdict(&records, baseline) else {
                 continue;
             };
             if v.disagreement {
                 alarms.push((output, unit));
             }
-            if !v.diverged.is_empty() {
+            // A verdict that agrees with an engine no committed verdict
+            // agreed with yet is committed too: it ranks that engine.
+            let verifies = v.agreed.iter().any(|&a| !contact.verified(a));
+            if !v.diverged.is_empty() || verifies {
+                let engines = contact.engines();
+                entries.push(Entry {
+                    e_ns: contact.estimate(now).unwrap_or(0),
+                    floor_ns: contact.floor().unwrap_or(0),
+                    body: Body::UnitVerdict {
+                        output,
+                        unit,
+                        majority: engines <= 2 || 2 * v.agreed.len() > engines,
+                        diverged: v.diverged,
+                        agreed: v.agreed,
+                    },
+                });
+            }
+        }
+        (entries, alarms)
+    }
+
+    /// The verdicts at `now`: on each unit the baseline reports
+    /// ([`Leader::verify`]), or, while the set has no baseline, by strict
+    /// majority alone ([`Leader::verify_unnamed`]); none before a naming.
+    pub fn judge(&mut self, contact: &Contact, now: u64) -> (Vec<Entry>, Vec<(u16, u64)>) {
+        match contact.baseline(now) {
+            Some(baseline) => self.verify(contact, baseline, now),
+            None if contact.unnamed(now) => (self.verify_unnamed(contact, now), Vec::new()),
+            None => Default::default(),
+        }
+    }
+
+    /// Judges, at `now` while the set has no baseline
+    /// ([`Contact::unnamed`]), each unit an engine reports once every
+    /// engine producing reports it too, by strict majority of the
+    /// configured engines alone ([`crate::verify::majority`]): a unit
+    /// without one names nobody. The engines of the last that has one are
+    /// those the next naming takes its baseline from.
+    pub fn verify_unnamed(&mut self, contact: &Contact, now: u64) -> Vec<Entry> {
+        let mut units = BTreeSet::new();
+        for v in contact.engine_voters().into_iter().chain([contact.me()]) {
+            units.extend(contact.units_by(v, now).iter().map(|r| (r.output, r.unit)));
+        }
+        self.judged.retain(|u| units.contains(u));
+        let engines = contact.engines();
+        let mut entries = Vec::new();
+        let pending: Vec<_> = units.difference(&self.judged).copied().collect();
+        for (output, unit) in pending {
+            let Some(records) = contact.unit_records(output, unit, now) else {
+                continue;
+            };
+            let Some(v) = crate::verify::majority(&records, engines) else {
+                continue;
+            };
+            self.judged.insert((output, unit));
+            if !self.majority_base {
+                self.with_base = Some(v.agreed.clone());
+                self.majority_base = true;
+            }
+            let verifies = v.agreed.iter().any(|&a| !contact.verified(a));
+            if !v.diverged.is_empty() || verifies {
                 entries.push(Entry {
                     e_ns: contact.estimate(now).unwrap_or(0),
                     floor_ns: contact.floor().unwrap_or(0),
@@ -623,11 +710,13 @@ impl Leader {
                         output,
                         unit,
                         diverged: v.diverged,
+                        agreed: v.agreed,
+                        majority: true,
                     },
                 });
             }
         }
-        (entries, alarms)
+        entries
     }
 
     /// The `Baseline` to append at `now`, if the rank order or the key
@@ -652,7 +741,8 @@ impl Leader {
             silent: *silent,
             stalled: *stalled,
         });
-        let candidates = contact.candidates(now);
+        let mut candidates = contact.candidates(now);
+        off_base(&mut candidates, self.with_base.as_deref());
         let named = self.naming.name(&candidates, current, target, floor, now)?;
         contact.raise_floor(floor);
         Some(Entry {
@@ -1103,11 +1193,173 @@ mod tests {
             Body::UnitVerdict {
                 output: 0,
                 unit: 40,
-                diverged: vec![3]
+                diverged: vec![3],
+                agreed: vec![1, 2],
+                majority: true,
             }
         );
         assert!(alarms.is_empty());
         assert_eq!(l.verify(&cs[0], 1, NOW + MS), (vec![], vec![]));
+        // 2 computed unit 41 under another fingerprint, so only 1 and 3
+        // are compared: the baseline's hash wins short of a majority of
+        // the three engines, and the verdict says so.
+        let other = |hash, fingerprint| UnitRecord {
+            unit: 41,
+            fingerprint,
+            ..unit(hash)
+        };
+        cs[0].record_unit(other(5, 1));
+        cs[1].record_unit(other(5, 2));
+        cs[2].record_unit(other(6, 1));
+        exchange(&mut cs, NOW + 2 * MS);
+        let (entries, _) = l.verify(&cs[0], 1, NOW + 2 * MS);
+        let bodies: Vec<_> = entries.into_iter().map(|e| e.body).collect();
+        assert_eq!(
+            bodies,
+            [Body::UnitVerdict {
+                output: 0,
+                unit: 41,
+                diverged: vec![3],
+                agreed: vec![1],
+                majority: false,
+            }]
+        );
+        assert_eq!(
+            l.with_base.as_deref(),
+            Some(&[1][..]),
+            "3 differs, 2 is not compared"
+        );
+        // Unit 42 agrees everywhere: it is committed all the same, since no
+        // committed verdict agreed with any of them yet.
+        let all = |hash| UnitRecord {
+            unit: 42,
+            ..unit(hash)
+        };
+        for c in cs.iter_mut() {
+            c.record_unit(all(5));
+        }
+        exchange(&mut cs, NOW + 3 * MS);
+        let (entries, _) = l.verify(&cs[0], 1, NOW + 3 * MS);
+        let bodies: Vec<_> = entries.into_iter().map(|e| e.body).collect();
+        assert_eq!(
+            bodies,
+            [Body::UnitVerdict {
+                output: 0,
+                unit: 42,
+                diverged: vec![],
+                agreed: vec![1, 2, 3],
+                majority: true,
+            }]
+        );
+        // With no baseline, unit 43 is judged by majority alone: 2 and 3
+        // agree, so 1 is named and 2 and 3 are those the next baseline
+        // comes from. Unit 44, two of three compared, names nobody. Unit
+        // 47, judged in the same pass, names 3, and the next baseline
+        // still comes from the first unit a majority agreed on.
+        let more = |at, hash, fingerprint| UnitRecord {
+            unit: at,
+            fingerprint,
+            ..unit(hash)
+        };
+        cs[0].record_unit(more(43, 6, 1));
+        cs[1].record_unit(more(43, 5, 1));
+        cs[2].record_unit(more(43, 5, 1));
+        cs[0].record_unit(more(44, 5, 1));
+        cs[1].record_unit(more(44, 5, 2));
+        cs[2].record_unit(more(44, 6, 1));
+        cs[0].record_unit(more(47, 5, 1));
+        cs[1].record_unit(more(47, 5, 1));
+        cs[2].record_unit(more(47, 6, 1));
+        exchange(&mut cs, NOW + 4 * MS);
+        let bodies: Vec<_> = (l.verify_unnamed(&cs[0], NOW + 4 * MS).into_iter())
+            .map(|e| e.body)
+            .collect();
+        assert_eq!(
+            bodies,
+            [
+                Body::UnitVerdict {
+                    output: 0,
+                    unit: 43,
+                    diverged: vec![1],
+                    agreed: vec![2, 3],
+                    majority: true,
+                },
+                Body::UnitVerdict {
+                    output: 0,
+                    unit: 47,
+                    diverged: vec![3],
+                    agreed: vec![1, 2],
+                    majority: true,
+                }
+            ]
+        );
+        assert_eq!(l.with_base.as_deref(), Some(&[2, 3][..]));
+        // With nothing named, judge judges nothing; once a committed
+        // naming names baseline 1 it judges unit 45 under it, and once one
+        // names no baseline it judges unit 46 by majority alone.
+        cs[0].record_unit(more(45, 6, 1));
+        cs[1].record_unit(more(45, 5, 1));
+        cs[2].record_unit(more(45, 5, 1));
+        exchange(&mut cs, NOW + 5 * MS);
+        let at = NOW + 5 * MS;
+        assert_eq!(l.judge(&cs[0], at), (vec![], vec![]), "nothing named");
+        let naming = |order: Vec<crate::NodeId>, index| {
+            let entry = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::Baseline {
+                    order,
+                    key: [0; 32],
+                    versions: Default::default(),
+                    apply_ns: 0,
+                },
+            };
+            openraft::Entry {
+                log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+                payload: openraft::EntryPayload::Normal(entry.encode().unwrap()),
+            }
+        };
+        cs[0].follow(crate::store::Change::Committed(&naming(vec![1], 8)), at);
+        let (entries, _) = l.judge(&cs[0], at);
+        let units: Vec<_> = (entries.iter())
+            .filter_map(|e| match e.body {
+                Body::UnitVerdict { unit, .. } => Some(unit),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(units, [44, 45], "44 and 45 under baseline 1");
+        cs[0].record_unit(more(46, 6, 1));
+        cs[1].record_unit(more(46, 5, 1));
+        cs[2].record_unit(more(46, 5, 1));
+        exchange(&mut cs, at + MS);
+        let at = at + MS;
+        cs[0].follow(crate::store::Change::Committed(&naming(vec![], 9)), at);
+        let bodies: Vec<_> = (l.judge(&cs[0], at).0.into_iter())
+            .map(|e| e.body)
+            .collect();
+        assert_eq!(
+            bodies,
+            [Body::UnitVerdict {
+                output: 0,
+                unit: 46,
+                diverged: vec![1],
+                agreed: vec![2, 3],
+                majority: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn off_base_marks_each_engine_the_last_unit_judged_did_not_agree_with() {
+        let c = |id| crate::baseline::Candidate {
+            id,
+            ..Default::default()
+        };
+        let mut cs = [c(1), c(2), c(3)];
+        off_base(&mut cs, None);
+        assert!(cs.iter().all(|c| c.off_base), "none judged yet");
+        off_base(&mut cs, Some(&[1, 3]));
+        assert_eq!(cs.map(|c| c.off_base), [false, true, false]);
     }
 
     #[test]
@@ -1267,6 +1519,73 @@ mod tests {
         let current = cs[0].current(&Harness, &[video], lead, apply_ns);
         assert_eq!(current.map(|(n, ..)| n.order), Some(order));
         assert_eq!(namings, 1, "named again in flight");
+    }
+
+    // Engine 1 is the baseline and the leader, and falls silent. Engine
+    // 2's fresh leader has judged no unit, so it knows no engine that
+    // agreed with the baseline: it names none, and the set judges by
+    // majority, rather than by rank, which would name engine 2 whatever
+    // its input.
+    #[test]
+    fn a_fresh_leader_names_no_baseline_for_a_lost_one() {
+        use crate::store::Change;
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        let video = Splice {
+            output: 0,
+            rate: Rate::new(50, 1).unwrap(),
+            ticks: 1,
+        };
+        // Each engine of `from` processes up to `now` and hears the others.
+        let exchange = |cs: &mut Vec<Contact>, from: &[usize], now| {
+            let mut sent = Vec::new();
+            for &i in from {
+                cs[i].set_processed(Some(now), None);
+                cs[i].period(now, |to, r| sent.push((to as usize - 1, r.clone())));
+            }
+            for (to, r) in sent.into_iter().filter(|(to, _)| from.contains(to)) {
+                cs[to].fold(&r, now, now);
+            }
+        };
+        let mut cs = three_hashes([7; 32]);
+        let mut now = NOW + 10 * MS;
+        let first = leader()
+            .name(&Harness, &mut cs[0], &[video], None, now)
+            .unwrap();
+        let entry = openraft::Entry::<crate::TypeConfig> {
+            log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
+            payload: EntryPayload::Normal(first.encode().unwrap()),
+        };
+        for c in cs.iter_mut() {
+            c.follow(Change::Committed(&entry), now);
+        }
+        let Body::Baseline {
+            order, apply_ns, ..
+        } = first.body
+        else {
+            panic!("{first:?}");
+        };
+        assert_eq!(order, [1, 2, 3]);
+        while now <= apply_ns {
+            exchange(&mut cs, &[0, 1, 2], now);
+            now += crate::contact::PERIOD;
+        }
+        let mut l = leader();
+        let lead = l.lead().ns(&Harness);
+        let silent = |c: &Contact, now| {
+            c.current(&Harness, &[video], lead, now)
+                .is_some_and(|(_, s, _)| s)
+        };
+        while !silent(&cs[1], now) {
+            assert!(now < apply_ns + 60 * S, "engine 1 never fell silent");
+            exchange(&mut cs, &[1, 2], now);
+            now += crate::contact::PERIOD;
+        }
+        let next = l.name(&Harness, &mut cs[1], &[video], None, now).unwrap();
+        let Body::Baseline { order, .. } = next.body else {
+            panic!("{next:?}");
+        };
+        assert_eq!(order, Vec::<crate::NodeId>::new(), "named by rank");
     }
 
     // A digest every voter announces is enabled in an entry before the

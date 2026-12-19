@@ -102,12 +102,16 @@ pub enum Class {
     AllDeparting,
     /// The API did not answer within [`CLASSIFY_BUDGET`].
     Unknown,
+    /// A diverged engine leaves to join again as a fresh incarnation,
+    /// which takes the set's state; its slot stays
+    /// ([`Contact::resync`](crate::contact::Contact::resync)).
+    Resync,
 }
 
 impl Class {
     /// Whether the departure waits at the gate.
     pub fn gated(self) -> bool {
-        matches!(self, Class::Roll | Class::Unknown)
+        matches!(self, Class::Roll | Class::Unknown | Class::Resync)
     }
 
     /// Whether the voter asks for a [`Departure`]: a stop and all
@@ -120,7 +124,7 @@ impl Class {
     /// departure does only while another engine produces.
     pub fn hands_over(self, peer_produces: bool) -> bool {
         match self {
-            Class::Roll | Class::Eviction | Class::ScaleIn => true,
+            Class::Roll | Class::Eviction | Class::ScaleIn | Class::Resync => true,
             Class::Unknown => peer_produces,
             Class::Stop | Class::AllDeparting => false,
         }
@@ -450,9 +454,20 @@ impl Drain {
 pub struct Silence {
     witness: bool,
     departing: bool,
+    diverged: bool,
     silent: bool,
     leads: bool,
     successor: bool,
+    /// The election is off for a diverged leader's silence.
+    off: bool,
+    /// When the silence began, as [`Silence::lapse`] saw.
+    since: Option<u64>,
+    /// Until when a leader whose silence lapsed leads on.
+    retry: u64,
+    /// It leads on now: its silence lapsed less than a hand-over ago.
+    waits: bool,
+    /// Its silence lapsed: the election goes on once.
+    lapsed: bool,
 }
 
 impl Silence {
@@ -460,15 +475,55 @@ impl Silence {
         Silence {
             witness,
             departing: false,
+            diverged: false,
             silent: false,
             leads: false,
             successor: false,
+            off: false,
+            since: None,
+            retry: 0,
+            waits: false,
+            lapsed: false,
         }
     }
 
     /// This voter departs: it hands over whenever it leads.
     pub fn depart(&mut self) {
         self.departing = true;
+    }
+
+    /// Whether this engine is diverged beside a donor that commits on its
+    /// key ([`Contact::committing_donor`](crate::contact::Contact::committing_donor)),
+    /// read every period: while it is, it hands over whenever it leads, as
+    /// a departing voter does, since it commits nothing and takes no
+    /// resync while it leads.
+    pub fn diverge(&mut self, diverged: bool) {
+        self.diverged = diverged;
+    }
+
+    /// Bounds a leader's silence, whatever its cause, read every period
+    /// before [`Silence::observe`] at `now`: once it stayed silent for
+    /// `hand_over`, the length of a hand-over by silence, and no other
+    /// leader deposed it, the silence ends, its election on again, and it
+    /// leads on for as long before it hands over anew, so a successor that
+    /// never campaigns leaves the set led. The heartbeat setting to apply
+    /// then.
+    pub fn lapse(&mut self, now: u64, hand_over: u64) -> Option<bool> {
+        if !self.silent {
+            self.since = None;
+            self.waits = now < self.retry;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_sub(since) < hand_over {
+            return None;
+        }
+        self.silent = false;
+        self.since = None;
+        self.retry = now + hand_over;
+        self.waits = true;
+        self.lapsed = true;
+        Some(true)
     }
 
     /// Takes whether this voter leads, whether a successor is there
@@ -479,11 +534,12 @@ impl Silence {
     pub fn observe(&mut self, leads: bool, successor: bool, caught_up: bool) -> Option<bool> {
         self.leads = leads;
         self.successor = successor;
-        if self.silent && !(leads && successor) {
+        let hands_over = (self.departing || self.witness || self.diverged) && !self.waits;
+        if self.silent && !(leads && successor && hands_over) {
             self.silent = false;
             return Some(true);
         }
-        if leads && caught_up && (self.departing || self.witness) {
+        if leads && caught_up && hands_over {
             self.silent = true;
         }
         self.silent.then_some(false)
@@ -493,16 +549,29 @@ impl Silence {
     /// heartbeats alone, and this voter appends nothing. A departing
     /// leader without a successor leads on.
     pub fn handing_over(&self) -> bool {
-        self.silent || (self.departing && self.leads && self.successor)
+        let hands_over = (self.departing || self.diverged) && !self.waits;
+        self.silent || (hands_over && self.leads && self.successor)
     }
 
     /// The election setting a departing voter applies after
     /// [`Silence::observe`]: off while silent, on while it leads with no
-    /// successor left, and `None`, as it is, otherwise. A voter that does
-    /// not depart keeps its election.
-    pub fn elect(&self) -> Option<bool> {
+    /// successor left, and `None`, as it is, otherwise. A diverged leader's
+    /// silence turns it off too, and its end on again. Any other voter
+    /// keeps its election.
+    pub fn elect(&mut self) -> Option<bool> {
         let alone = self.leads && !self.successor;
-        (self.departing && (self.silent || alone)).then_some(!self.silent)
+        if std::mem::take(&mut self.lapsed) {
+            self.off = false;
+            return Some(true);
+        }
+        if self.departing {
+            return (self.silent || alone).then_some(!self.silent);
+        }
+        if self.diverged && self.silent {
+            self.off = true;
+            return Some(false);
+        }
+        std::mem::take(&mut self.off).then_some(true)
     }
 }
 
@@ -802,6 +871,79 @@ mod tests {
         assert_eq!(s.observe(true, true, true), Some(false));
         assert_eq!(s.observe(false, false, false), Some(true), "another leads");
         assert!(!s.handing_over());
+    }
+
+    // A diverged leader beside a committing donor hands over as a
+    // departing one does, its election off while silent, since it commits
+    // nothing and takes no resync while it leads. Once another leads it
+    // elects again, and once it no longer diverges its silence ends.
+    #[test]
+    fn a_diverged_leader_hands_over_by_silence() {
+        let mut s = Silence::new(false);
+        s.diverge(true);
+        assert_eq!(s.observe(true, true, false), None);
+        assert!(s.handing_over(), "it appends nothing");
+        assert_eq!(s.elect(), None);
+        assert_eq!(s.observe(true, true, true), Some(false));
+        assert_eq!(s.elect(), Some(false), "silent");
+        assert_eq!(s.observe(false, true, false), Some(true), "another leads");
+        assert_eq!(s.elect(), Some(true));
+        assert_eq!(s.elect(), None, "once");
+        assert_eq!(s.observe(true, true, true), Some(false), "it won again");
+        assert_eq!(s.elect(), Some(false));
+        s.diverge(false);
+        assert_eq!(s.observe(true, true, true), Some(true), "resynced");
+        assert!(!s.handing_over());
+        assert_eq!(s.elect(), Some(true));
+        assert_eq!(s.observe(true, true, true), None, "it leads on");
+    }
+
+    // A successor that never campaigns gets the diverged leader back: its
+    // silence ends after a hand-over's length, the election on again, and
+    // it leads on, appending, for as long before it hands over anew.
+    #[test]
+    fn a_diverged_leaders_silence_lapses_after_a_hand_over() {
+        let h = 1_200 * MS;
+        let mut s = Silence::new(false);
+        s.diverge(true);
+        assert_eq!(s.lapse(0, h), None);
+        assert_eq!(s.observe(true, true, true), Some(false));
+        assert_eq!(s.elect(), Some(false));
+        assert_eq!(s.lapse(100 * MS, h), None, "the silence begins");
+        assert_eq!(s.lapse(100 * MS + h - 1, h), None);
+        assert_eq!(s.observe(true, true, true), Some(false));
+        assert_eq!(s.lapse(100 * MS + h, h), Some(true), "it leads again");
+        assert_eq!(s.observe(true, true, true), None);
+        assert!(!s.handing_over(), "it appends");
+        assert_eq!(s.elect(), Some(true));
+        assert_eq!(s.lapse(100 * MS + 2 * h - 1, h), None);
+        assert_eq!(s.observe(true, true, true), None, "for a hand-over");
+        assert_eq!(s.lapse(100 * MS + 2 * h, h), None);
+        assert_eq!(s.observe(true, true, true), Some(false), "anew");
+    }
+
+    // The bound holds for every cause of a silence: a departing leader and
+    // the witness whose successor never campaigns lead again within a
+    // hand-over, the election on, and hand over anew after as long.
+    #[test]
+    fn a_departing_or_witness_leaders_silence_lapses_after_a_hand_over() {
+        let h = 1_200 * MS;
+        let mut departing = Silence::new(false);
+        departing.depart();
+        for s in [&mut departing, &mut Silence::new(true)] {
+            assert_eq!(s.observe(true, true, true), Some(false));
+            assert_eq!(s.lapse(0, h), None, "the silence begins");
+            assert_eq!(s.lapse(h - 1, h), None);
+            assert_eq!(s.observe(true, true, true), Some(false));
+            assert_eq!(s.lapse(h, h), Some(true), "it leads again");
+            assert_eq!(s.observe(true, true, true), None);
+            assert!(!s.handing_over(), "it appends");
+            assert_eq!(s.elect(), Some(true));
+            assert_eq!(s.lapse(2 * h - 1, h), None);
+            assert_eq!(s.observe(true, true, true), None);
+            assert_eq!(s.lapse(2 * h, h), None);
+            assert_eq!(s.observe(true, true, true), Some(false), "anew");
+        }
     }
 
     // Its election goes off with the heartbeats and stays off once another

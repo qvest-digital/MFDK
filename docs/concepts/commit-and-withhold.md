@@ -103,13 +103,22 @@ compared in that order).
 
 ```text
 named:     in contact, clock verified, not excluded, state built
-order:     not filling, then ready, then not diverged, then by id
+order:     not filling, then ready, then not diverged, then
+           verified, then by id; verified: a committed verdict agreed
+           with this incarnation since a verdict last named it or it
+           last reported its state unbuilt or diverged
 first:     none named yet: a committing replica that reports a key,
            else the top named
            while the baseline commits: the baseline
            once it left, diverged, fell silent, or another replica
            committed through on its silence: the top committing
-           replica, else the top named
+           replica, else the top named, among those whose hash
+           equalled its own on the last unit the leader judged,
+           unless it diverged, and none for a leader that judged no
+           unit yet; with none such, no baseline: the leader judges
+           by strict majority alone, and the engines of the first
+           unit one agrees on are those the next baseline is named
+           from
            once it stalled: the same; it stalled when it withheld for
            a cause from the apply point, or when a counted replica
            processed past the start bound while it committed nothing

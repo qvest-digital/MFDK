@@ -518,7 +518,9 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
             .iter()
             .filter_map(|e| match &e.payload {
                 EntryPayload::Normal(bytes) => match Entry::decode(bytes).ok()?.body {
-                    Body::UnitVerdict { unit, diverged, .. } => Some((unit, diverged)),
+                    Body::UnitVerdict { unit, diverged, .. } if !diverged.is_empty() => {
+                        Some((unit, diverged))
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -526,6 +528,65 @@ fn the_leader_diverges_the_engine_whose_unit_differs() {
             .collect();
         assert_eq!(verdicts, [(unit, vec![ids[2]])]);
         assert!(!state(0).2 && !state(1).2);
+    });
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A leader whose unit differs from the other two is diverged and commits
+// nothing, and a snapshot install goes to a follower only: it hands the
+// lead over by silence to an engine that is not diverged, then, a
+// follower beside two committing engines, leaves with exit 75 to join
+// again as a fresh incarnation. The two that stay keep the lead.
+#[test]
+fn a_diverged_leader_hands_over_and_leaves_to_join_fresh() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let deadline = Instant::now() + STUCK;
+    let alive = |what: &str| assert!(Instant::now() < deadline, "{what} within {STUCK:?}");
+    let mut tick = 0;
+    let mut next = |fences: &mut _, hashes: [u64; 3]| {
+        tick += 1;
+        decide_hashed(fences, tick, [0, 0, 0], hashes).0
+    };
+    let state = |k: usize| {
+        replicas[k]
+            .exchange
+            .with(|c, now| (c.baseline(now), c.withdrawn(), c.diverged()))
+    };
+    leading(&replicas, || {
+        while next(&mut fences, [0, 0, 0]) != [true; 3] {
+            alive("a tick every engine committed");
+        }
+        while (0..3).any(|k| matches!(state(k), (None, ..) | (_, Some(_), _))) {
+            alive("a baseline with every engine in");
+            next(&mut fences, [0, 0, 0]);
+        }
+        let k = leader(&replicas);
+        let mut hashes = [5; 3];
+        hashes[k] = 6;
+        next(&mut fences, hashes);
+        while !state(k).2 {
+            alive("the leader diverged");
+            next(&mut fences, [0, 0, 0]);
+        }
+        let exit = loop {
+            alive("the diverged leader left");
+            if let Some(e) = replicas[k].stopped() {
+                break e;
+            }
+            next(&mut fences, [0, 0, 0]);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(exit.code, 75, "{}", exit.message);
+        assert!(exit.message.contains("diverged"), "{}", exit.message);
+        let led = replicas
+            .iter()
+            .position(|r| r.raft.metrics().borrow().current_leader == Some(r.id));
+        assert!(led.is_some_and(|l| l != k), "{led:?} leads, not {k}");
     });
     for r in replicas {
         r.stop();
