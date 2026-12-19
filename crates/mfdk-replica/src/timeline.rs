@@ -931,10 +931,22 @@ impl Commands {
             };
             let envelope = self.pending.remove(&slot).expect("listed above");
             self.restamps.remove(&(slot.1, slot.2));
-            self.admission.decided(&slot, to);
+            let voided = self.admission.decided(&slot, to);
+            self.void_released(voided);
             if let Some(to) = to {
                 self.pending.insert(to, envelope);
             }
+        }
+    }
+
+    /// Voids `activation_late` a target its cancel's decision put back
+    /// without its lock ([`Admission::decided`]).
+    fn void_released(&mut self, voided: Option<(Slot, CommandId)>) {
+        if let Some((slot, id)) = voided {
+            self.pending.remove(&slot);
+            self.restamps.remove(&(slot.1, slot.2));
+            let late = crate::entry::Void::ActivationLate.reason();
+            self.outcomes.push((slot.1, id, Admitted::Refused(late)));
         }
     }
 
@@ -966,7 +978,8 @@ impl Commands {
     /// ([`Commands::record`]).
     fn fault_verdict(&mut self, index: u64, slot: Slot, void: Option<(Stage, u64)>) {
         if let Some((_, a_v)) = void {
-            self.admission.decided(&slot, None);
+            let voided = self.admission.decided(&slot, None);
+            self.void_released(voided);
             self.restamps.remove(&(slot.1, slot.2));
             self.voids.insert(index, (a_v, 0));
         }
@@ -1604,6 +1617,23 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!c.admission().holds_lock(&target));
         assert_eq!(c.admission().pending_slot(by), None);
+
+        // E passing the cancel released the target's lock, so a
+        // replacement before the target's time is admitted. A Void of the
+        // cancel decided late then voids the target `activation_late`.
+        let mut c = start();
+        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
+            .unwrap();
+        c.apply(at(5), Some(&commands(vec![scheduled(3, 5 * S)])))
+            .unwrap();
+        let replaced = c.take_outcomes().pop();
+        assert_eq!(replaced, Some((5, CommandId([3; 16]), Admitted::Yes)));
+        c.apply(at(6), Some(&decide(Verdict::Void(Void::Late))))
+            .unwrap();
+        let late = Admitted::Refused("activation_late");
+        assert!(c.take_outcomes().contains(&(2, by, late)));
+        assert_eq!(c.admission().pending_slot(by), None);
+        assert!(c.pending.keys().all(|s| *s != target));
     }
 
     #[test]

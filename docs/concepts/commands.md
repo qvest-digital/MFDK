@@ -139,11 +139,16 @@ claims the target in log order when it is still pending and applies
 after the cancel, and refuses the cancel `too_late` otherwise. The
 claimed target keeps its place in the pending set and its lock until
 an entry's E passes the cancel's slot; a decision on the cancel moves
-the claim, and a void drops it. A late cancel is decided only after E
-passed it, so admission keeps the target it released, with its bytes,
-until E passes the target too: a decision that restamps the cancel to
-or past the target, or voids it, puts the target back pending and
-locked.
+the claim, and a void drops it. E passing the cancel releases the
+target and its lock, so a command replacing the target before the
+target's time is admitted at once. A late cancel is decided only after
+E passed it, so admission keeps the target it released, with its bytes,
+until E passes the target too. A decision that restamps the cancel
+before the target claims it again; one that restamps it to or past the
+target, or voids it, would leave the target to apply without the lock a
+command admitted since may rely on, so the target is voided
+`activation_late` instead: it does not apply, under that outcome rather
+than `cancelled`.
 
 The cancel then waits in the timeline at its own apply point, like any
 command. When the timeline reaches it, it removes its target if the

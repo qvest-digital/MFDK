@@ -137,13 +137,13 @@ fn lock_size(slot: &Slot, lock: &(CommandId, Vec<String>)) -> u64 {
     size(&(slot, lock)) as u64
 }
 
-/// A target a cancel took once E passed the cancel: its slot, id,
-/// timeline bytes and lock.
-type Released = (Slot, CommandId, u64, Option<(CommandId, Vec<String>)>);
+/// A target a cancel took once E passed the cancel: its slot, id and
+/// timeline bytes.
+type Released = (Slot, CommandId, u64);
 
 /// The bytes a released target still holds in the state.
-fn released_size((slot, id, timeline, lock): &Released) -> u64 {
-    pending_size(slot, id, *timeline) + lock.as_ref().map_or(0, |l| lock_size(slot, l))
+fn released_size((slot, id, timeline): &Released) -> u64 {
+    pending_size(slot, id, *timeline)
 }
 
 /// The admission layer's state. It is part of every snapshot.
@@ -165,12 +165,13 @@ pub struct Admission {
     /// Each cancel that took a pending target, by the cancel's slot,
     /// with the target's id. The target stays pending and locked until E
     /// passes the cancel's slot, so a cancel restamped past its target or
-    /// voided leaves it scheduled.
+    /// voided before then leaves it scheduled.
     claims: BTreeMap<Slot, CommandId>,
     /// Each target a claim released, by the cancel's slot, kept with its
-    /// bytes until E passes the target's own slot. A late cancel is
-    /// decided only after E passed it, so its decision may still restamp
-    /// it to or past its target, or void it, and put the target back.
+    /// bytes until E passes the target's own slot. Its lock went with the
+    /// release. A late cancel is decided only after E passed it, so its
+    /// decision may still restamp it to or past its target, or void it:
+    /// the target then comes back without its lock, and is voided.
     released: BTreeMap<Slot, Released>,
     /// The bytes the pending commands, the locks and the released targets
     /// add to the state.
@@ -256,21 +257,29 @@ impl Admission {
 
     /// A decision moved the pending command at `from` to `to`, or voided
     /// it. A cancel's claim on its target moves or goes with it. A target
-    /// the cancel released comes back pending and locked, claimed again
-    /// only by a cancel still applying before it.
-    pub(crate) fn decided(&mut self, from: &Slot, to: Option<Slot>) {
+    /// the cancel released comes back pending, without its lock, claimed
+    /// again by a cancel still applying before it. Restamped to or past
+    /// it, or voided, the cancel leaves the target to apply without the
+    /// lock a command admitted since may have relied on, so the target is
+    /// voided `activation_late`: it is returned, with its slot.
+    #[must_use]
+    pub(crate) fn decided(&mut self, from: &Slot, to: Option<Slot>) -> Option<(Slot, CommandId)> {
         if let Some(target) = self.claims.remove(from)
             && let Some(to) = to
         {
             self.claims.insert(to, target);
         }
-        if let Some((slot, id, timeline, lock)) = self.released.remove(from) {
-            self.pending.insert(slot, (id, timeline));
-            if let Some(lock) = lock {
-                self.locks.insert(slot, lock);
-            }
-            if let Some(to) = to.filter(|to| *to < slot) {
-                self.claims.insert(to, id);
+        let mut voided = None;
+        if let Some((slot, id, timeline)) = self.released.remove(from) {
+            match to.filter(|to| *to < slot) {
+                Some(to) => {
+                    self.pending.insert(slot, (id, timeline));
+                    self.claims.insert(to, id);
+                }
+                None => {
+                    self.pending_bytes -= pending_size(&slot, &id, timeline);
+                    voided = Some((slot, id));
+                }
             }
         }
         let lock = self.locks.remove(from);
@@ -278,7 +287,7 @@ impl Admission {
             self.pending_bytes -= lock_size(from, lock);
         }
         let Some((id, timeline)) = self.pending.remove(from) else {
-            return;
+            return voided;
         };
         self.pending_bytes -= pending_size(from, &id, timeline);
         if let Some(to) = to {
@@ -289,6 +298,7 @@ impl Admission {
                 self.locks.insert(to, lock);
             }
         }
+        voided
     }
 
     /// The first enabled digest `known`, the digests of this build, lacks:
@@ -324,8 +334,10 @@ impl Admission {
         for (cancel, target) in std::mem::replace(&mut self.claims, claims) {
             if let Some(slot) = self.pending_slot(target) {
                 let (id, timeline) = self.pending.remove(&slot).expect("found above");
-                let lock = self.locks.remove(&slot);
-                self.released.insert(cancel, (slot, id, timeline, lock));
+                if let Some(lock) = self.locks.remove(&slot) {
+                    self.pending_bytes -= lock_size(&slot, &lock);
+                }
+                self.released.insert(cancel, (slot, id, timeline));
             }
         }
         let e = (self.e, 0, 0);
@@ -960,14 +972,14 @@ mod tests {
         let first = commands(10 * S, vec![(named(1, "cut", Some(at)), at)]);
         a.admit(2, &first, &d).unwrap();
         let moved = (30 * S, 9, 0);
-        a.decided(&(at, 2, 0), Some(moved));
+        assert_eq!(a.decided(&(at, 2, 0), Some(moved)), None);
         assert!(a.holds_lock(&moved) && !a.holds_lock(&(at, 2, 0)));
         let probe = commands(25 * S, vec![(named(2, "mix", None), 25 * S)]);
         assert!(matches!(
             a.admit(3, &probe, &d).unwrap()[0].1,
             Admitted::Locked { at, .. } if at == 30 * S
         ));
-        a.decided(&moved, None);
+        assert_eq!(a.decided(&moved, None), None);
         let probe = commands(25 * S, vec![(named(3, "mix", None), 25 * S)]);
         assert_eq!(a.admit(4, &probe, &d).unwrap()[0].1, Admitted::Yes);
     }
@@ -998,11 +1010,14 @@ mod tests {
         assert_eq!(a.admit(6, &again, &d).unwrap()[0].1, too_late);
     }
 
-    // A late cancel is decided only after E passed it. Restamped to or
-    // past its target, or voided, it leaves the target pending and
-    // locked; restamped before it, it claims the target again.
+    // A late cancel is decided only after E passed it, and E passing it
+    // released its target and the target's lock, so a command replacing
+    // the target before its time is admitted at once. Restamped to or
+    // past the target, or voided, the cancel returns the target to be
+    // voided `activation_late`; restamped before it, it claims the target
+    // again, still without its lock.
     #[test]
-    fn a_late_cancel_decided_past_its_target_leaves_it_locked() {
+    fn a_late_cancel_decided_past_its_target_voids_it() {
         let d = locking();
         let (c, t) = (3 * S, 5 * S);
         let target = CommandId([1; 16]);
@@ -1015,29 +1030,30 @@ mod tests {
             // E passes the cancel before its decision.
             a.admit(4, &stamped(4 * S, S, vec![]), &d).unwrap();
             assert_eq!(a.pending_slot(target), None);
+            let replace = stamped(4 * S, S, vec![(named(9, "cut", Some(t)), t)]);
+            assert_eq!(a.admit(5, &replace, &d).unwrap()[0].1, Admitted::Yes);
         };
-        let locked = Admitted::Locked { by: target, at: t };
         for to in [Some((7 * S, 5, 0)), Some((t, 5, 0)), None] {
             let mut a = enabled_both(&d);
             late(&mut a);
-            a.decided(&(c, 3, 0), to);
-            let probe = stamped(4 * S, S, vec![(named(3, "mix", None), 4 * S)]);
-            assert_eq!(a.admit(6, &probe, &d).unwrap()[0].1, locked, "{to:?}");
-            assert_eq!(a.pending_slot(target), Some((t, 2, 0)));
-            let again = stamped(4 * S, S, vec![(cancel(4, 1), 4 * S)]);
             assert_eq!(
-                a.admit(7, &again, &d).unwrap()[0].1,
-                Admitted::Cancels((t, 2, 0))
+                a.decided(&(c, 3, 0), to),
+                Some(((t, 2, 0), target)),
+                "{to:?}"
             );
+            assert_eq!(a.pending_slot(target), None);
+            assert!(a.released.is_empty());
         }
         let mut a = enabled_both(&d);
         late(&mut a);
-        a.decided(&(c, 3, 0), Some((4 * S + 1, 5, 0)));
+        assert_eq!(a.decided(&(c, 3, 0), Some((4 * S + 1, 5, 0))), None);
         assert_eq!(a.pending_slot(target), Some((t, 2, 0)));
+        assert!(!a.holds_lock(&(t, 2, 0)));
         a.admit(6, &stamped(4 * S + 2, S, vec![]), &d).unwrap();
         assert_eq!(a.pending_slot(target), None);
-        // E past the target frees what it held.
-        a.admit(7, &stamped(t + 1, S, vec![]), &d).unwrap();
+        // E past the target frees what it held, and the floor past the
+        // replacement its lock.
+        a.admit(7, &stamped(t + 1, t + 1, vec![]), &d).unwrap();
         assert!(a.released.is_empty());
         assert_eq!(a.pending_bytes, 0);
     }
