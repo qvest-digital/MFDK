@@ -1,27 +1,32 @@
 //! A singleton takes commands through its journal: it stamps and applies
 //! a REST command at its tick, and a restart on the same directory
-//! replays the command. A fatal signal in `reduce` is a child process
-//! that dies of it, restarted on the same directory.
+//! replays the command. A fatal signal in `reduce` or `process` is a child
+//! process that dies of it, restarted on the same directory.
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{Config, Counter};
 use common::{STUCK, TIMING, descriptor};
 use mfdk_describe::describe::Domain;
+use mfdk_describe::tick::Outcome;
 use mfdk_replica::exchange::tai_now;
 use mfdk_rt::fault::{Cause, Record, Stage};
 use mfdk_rt::params::{Take, Taker, feed};
+use mfdk_rt::ring::Producer;
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_runtime::arrivals::Seen;
+use mfdk_runtime::catch::Catch;
 use mfdk_runtime::reducer::{self, Reducer};
+use mfdk_runtime::replica::Live;
 use mfdk_runtime::replica::api::Fixed;
 use mfdk_runtime::single::{Single, Start};
 use mfdk_time::{Harness, IndexMath, Rate};
@@ -30,8 +35,10 @@ use serde_json::{Value, json};
 const CONFIG: Config = Config { level: 0 };
 /// Set in a child process to the directory it runs on.
 const CHILD: &str = "MFDK_SINGLE_CHILD";
-/// Set in a child process to `crash` or `restart`.
+/// Set in a child process to `crash`, `crash-process` or `restart`.
 const PHASE: &str = "MFDK_SINGLE_PHASE";
+/// The params on which the lane's `process` aborts the process.
+const ABORT: u64 = 4242;
 
 fn rate() -> Rate {
     Rate::new(50, 1).unwrap()
@@ -53,13 +60,18 @@ fn http(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, Value) {
 }
 
 /// A singleton on `dir` serving its API, with its tick loop running from
-/// now, until `stop`.
+/// now, until `stop`, and a lane that runs `process` under the singleton's
+/// catch and reports each tick it did not halt committed.
 struct Running {
     api: std::net::SocketAddr,
-    taker: Taker<u64>,
+    /// The params of each tick the lane ran, `None` for one halted.
+    ran: Arc<Mutex<BTreeMap<u64, Option<u64>>>>,
     stop: &'static AtomicBool,
     thread: Option<std::thread::JoinHandle<()>>,
+    lane: Option<std::thread::JoinHandle<()>>,
     first: u64,
+    /// The singleton's command state, shared with its threads.
+    live: Live,
 }
 
 fn run(dir: &std::path::Path) -> Running {
@@ -100,8 +112,9 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
             outputs: vec!["out".into()],
         },
     };
-    let single = Single::start(start, var)?;
+    let mut single = Single::start(start, var)?;
     let api = single.api.unwrap();
+    let live = single.commands.clone();
     let timing = Timing {
         margin: 0,
         hold: 0,
@@ -112,13 +125,15 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
     let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
     let first = Harness.first_index_from(rate(), tai_now() + 200_000_000);
     let (feeder, taker) = feed();
+    let (told, applied) = mfdk_rt::ring::ring(64);
+    let (catch, committed) = single.catch(applied);
     let at = (1 << 20, Domain::new("tick"), rate(), 1);
     let reducer = Reducer::<Counter>::new(
         &single.commands.timeline().lock().unwrap(),
         &CONFIG,
         at,
         &Harness,
-        (feeder, mfdk_rt::ring::ring(1).0),
+        (feeder, told),
     )
     .unwrap();
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
@@ -129,24 +144,71 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
         let run = reducer::run_single(reducer, single, &seen, ticks, tai_now, stop);
         run.unwrap();
     });
+    let ran = Arc::new(Mutex::new(BTreeMap::new()));
+    let lane = {
+        let ran = ran.clone();
+        let times =
+            Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
+        std::thread::spawn(move || lane(taker, (catch, committed), &times, first, &ran, stop))
+    };
     Ok(Running {
         api,
-        taker,
+        ran,
         stop,
         thread: Some(thread),
+        lane: Some(lane),
         first,
+        live,
     })
 }
 
+/// The lane's part from tick `first` on: `process` runs under `catch` on
+/// the params of each tick and aborts the process on [`ABORT`]; each tick
+/// neither the reducer nor the catch halted goes to `committed`.
+fn lane(
+    mut taker: Taker<u64>,
+    (mut catch, mut committed): (Catch, Producer<u64>),
+    times: &Schedule<Harness>,
+    first: u64,
+    ran: &Mutex<BTreeMap<u64, Option<u64>>>,
+    stop: &AtomicBool,
+) {
+    let mut armed = catch.arm().unwrap();
+    for k in first.. {
+        let params = loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match taker.take(k) {
+                Take::Params(p) => break Some(*p),
+                Take::Halted => break None,
+                Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let start = times.times(k).unwrap().start;
+        let done = params.filter(|&p| {
+            let outcome = catch.call(&mut armed, start, || {
+                if p == ABORT {
+                    std::process::abort();
+                }
+                Outcome::Write
+            });
+            !matches!(outcome, Outcome::Suspect(_))
+        });
+        if done.is_some() {
+            let _ = committed.push(k);
+        }
+        ran.lock().unwrap().insert(k, done);
+    }
+}
+
 impl Running {
-    /// The params of tick `k`, once the thread covers it.
+    /// The params of tick `k`, once the lane ran it.
     fn params(&mut self, k: u64) -> u64 {
         let deadline = Instant::now() + STUCK;
         loop {
-            match self.taker.take(k) {
-                Take::Params(p) => return *p,
-                Take::Halted => panic!("tick {k} halted"),
-                Take::Uncovered => {}
+            if let Some(ran) = self.ran.lock().unwrap().get(&k) {
+                return ran.unwrap_or_else(|| panic!("tick {k} halted"));
             }
             assert!(Instant::now() < deadline, "tick {k} not covered");
             std::thread::sleep(Duration::from_millis(2));
@@ -156,6 +218,7 @@ impl Running {
     fn end(mut self) {
         self.stop.store(true, Ordering::Release);
         self.thread.take().unwrap().join().unwrap();
+        self.lane.take().unwrap().join().unwrap();
     }
 }
 
@@ -291,7 +354,9 @@ fn a_journal_of_another_config_hash_is_refused() {
 
 /// In a child process: a singleton on the directory [`CHILD`] names. In
 /// the `crash` phase it sets the value to 4, then posts the command whose
-/// `reduce` aborts the process. In the `restart` phase it runs on until
+/// `reduce` aborts the process; in `crash-process`, the command that sets
+/// the [`ABORT`] value `process` aborts on. In the `restart` phase it runs
+/// on until
 /// the Void let the ticks run on, then starts again without the fault
 /// record, from the journal alone. Returns false in the parent.
 fn child() -> bool {
@@ -310,10 +375,18 @@ fn child() -> bool {
     // SAFETY: alarm only schedules the signal.
     unsafe { libc::alarm(180) };
     let mut single = run(dir);
-    if std::env::var(PHASE).unwrap() == "crash" {
+    let phase = std::env::var(PHASE).unwrap();
+    if phase.starts_with("crash") {
         assert_eq!(post(single.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
         assert_eq!(single.params(single.first + 100), 4);
-        post(single.api, "park", r#"{"args": {"at": 5}}"#);
+        match phase.as_str() {
+            "crash" => post(single.api, "park", r#"{"args": {"at": 5}}"#),
+            _ => post(
+                single.api,
+                "set",
+                &format!(r#"{{"args": {{"to": {ABORT}}}}}"#),
+            ),
+        };
         std::thread::sleep(STUCK);
     } else {
         let ran = single.params(single.first + 150);
@@ -364,4 +437,46 @@ fn a_crash_in_reduce_is_recorded_and_the_restart_voids_the_command() {
     let call = recorded.call.expect("in a call");
     assert_eq!((call.stage, call.count), (Stage::Reduce, 1));
     assert_eq!(spawn(name, dir.path(), "restart"), None, "no crash again");
+}
+
+// A tick whose `process` aborts the process is recorded in the fault
+// record with the command the tick applied, by the singleton's catch on
+// its tick thread. The restart halts that tick and the ticks after it,
+// journals the fault Void of the command as its own leader, and the ticks
+// run on with the state from before it: the restart does not die again.
+#[test]
+fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
+    if child() {
+        return;
+    }
+    let name = "a_crash_in_process_is_recorded_and_the_restart_halts_its_tick";
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        spawn(name, dir.path(), "crash-process"),
+        Some(libc::SIGABRT)
+    );
+    let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
+    let recorded = recorded.expect("the crash is recorded");
+    assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
+    let call = recorded.call.expect("in a call");
+    assert_eq!((call.stage, call.count), (Stage::Process, 1));
+    assert_eq!(spawn(name, dir.path(), "restart"), None, "no crash again");
+}
+
+// The state kept from before each tick that applied commands goes once
+// the lane committed the tick: after many applying ticks, nothing older
+// than the ticks still to run is kept.
+#[test]
+fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = run(dir.path());
+    for to in 1..=20 {
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        assert_eq!(post(s.api, "set", &body).0, 200);
+    }
+    assert_eq!(s.params(s.first + 200), 20);
+    s.params(s.first + 210);
+    let unprocessed = s.live.timeline().lock().unwrap().unprocessed();
+    assert_eq!(unprocessed, None, "a committed tick's state is still kept");
+    s.end();
 }

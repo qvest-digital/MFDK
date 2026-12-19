@@ -662,6 +662,7 @@ where
                 _ => break,
             }
         }
+        log.caught(|k| schedule.times(k).map(|t| t.start));
         let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         log.observe(&seen, clock(), start)?;
         log.turn(schedule.math(), start, clock())?;

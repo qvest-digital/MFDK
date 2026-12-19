@@ -9,6 +9,17 @@
 //! the timeline, from its snapshot when it has one. A fatal signal in
 //! `reduce` is written to a fault record beside the journal, which the
 //! restart halts on.
+//!
+//! The singleton's tick thread runs `process` under a [`Catch`], as a
+//! replica's does, and [`Single::caught`] plays the decider's part off RT:
+//!
+//! ```text
+//! tick thread                          reducer thread, each tick
+//!   enter the call in the fault record   faults -> Commands::halt(Process)
+//!   process; a panic -> faults ring      committed ticks -> processed, and
+//! lane                                     the record cleared past its fault
+//!   a committed tick -> committed ring   halt intervals -> HaltView
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -18,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
 use mfdk_replica::contact::{Contact, Timing};
+use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{Body, CommandDigest, CommandId, Decls, Entry, Stamp};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::journal::Journal;
@@ -28,6 +40,8 @@ use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
 use mfdk_rt::fault::{Record, Recorded};
+use mfdk_rt::halt::{HaltView, Halts};
+use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_time::{IndexMath, Rate};
 use openraft::{CommittedLeaderId, LogId};
 use serde_json::Value;
@@ -35,6 +49,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::arrivals::{Seen, own, records};
+use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;
 use crate::replica::api::{self, Alone, Fixed};
 use crate::replica::{Live, digest, exit, fault_record};
@@ -80,10 +95,25 @@ pub struct Single {
     /// The entries from the oldest command whose tick is not yet
     /// processed, by index: what a fault Void looks its command up in.
     log: Vec<(u64, Entry)>,
+    /// The side of the tick thread's catch, once [`Single::catch`] made it.
+    side: Option<Side>,
     /// Serves the command API; none without `MFDK_API_LISTEN`.
     runtime: Option<Runtime>,
     /// Where the command API listens, with `MFDK_API_LISTEN` set.
     pub api: Option<std::net::SocketAddr>,
+}
+
+/// What [`Single::caught`] takes from the tick thread and the lane.
+struct Side {
+    /// The ticks `process` panicked at, with the panics' payloads.
+    faults: Consumer<(u64, Payload)>,
+    /// The ticks the lane committed, by index.
+    committed: Consumer<u64>,
+    /// The halt the tick thread reads.
+    view: Arc<HaltView>,
+    /// The tick of the fault the record held at start, until a tick at or
+    /// after it commits; 0 for a fault in no call.
+    recorded: Option<u64>,
 }
 
 /// Binds the journal in `dir` to the config hash `hash`: written once, then
@@ -174,6 +204,7 @@ impl Single {
             me,
             lead: (start.tick_rate, start.timing.lead_min()),
             log,
+            side: None,
             runtime: None,
             api: None,
         };
@@ -238,6 +269,63 @@ impl Single {
     /// The observations applied so far.
     pub fn observed(&self) -> Observed {
         self.commands.get().observed().clone()
+    }
+
+    /// The catch of the tick thread, which reads the commands each tick
+    /// applies from `applied`, and where the lane hands over the index of
+    /// each tick it committed. A full ring drops the report, and a later
+    /// one covers it.
+    pub fn catch(&mut self, applied: Consumer<Applied>) -> (Catch, Producer<u64>) {
+        let (fault, faults) = ring(4);
+        let (committed, reports) = ring(64);
+        // A tick the catch skipped is Suspect, which the lane never
+        // commits, so only the committed ticks are processed.
+        let (skips, _) = ring(1);
+        let view = Arc::new(HaltView::default());
+        let catch = Catch::new(self.record, view.clone(), (fault, skips), applied);
+        let recorded = self.recorded.as_ref();
+        self.side = Some(Side {
+            faults,
+            committed: reports,
+            view,
+            recorded: recorded.map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
+        });
+        (catch, committed)
+    }
+
+    /// The decider's part for the tick thread, off RT: takes each fault
+    /// `process` raised into the commands as a halt, lets the states kept
+    /// for each committed tick go and clears the fault record once a tick
+    /// at or after its fault committed, then publishes the halt.
+    /// `start_of` gives a tick's start from its index.
+    pub fn caught(&mut self, start_of: impl Fn(u64) -> Option<u64>) {
+        let Some(side) = self.side.as_mut() else {
+            return;
+        };
+        let mut c = self.commands.get();
+        let mut taken = None;
+        while let Some((at, payload)) = side.faults.pop() {
+            drop(payload);
+            c.halt(Stage::Process, at, None);
+            taken = Some(at);
+        }
+        while let Some(start) = side.committed.pop().and_then(&start_of) {
+            if c.halts(start) {
+                continue;
+            }
+            c.processed(start);
+            if side.recorded.is_some_and(|at| start >= at) {
+                side.recorded = None;
+                if let Err(e) = self.record.clear() {
+                    log::log(
+                        events::FAULT_RECORD_NOT_CLEARED,
+                        &format!("fault record not cleared: {e}"),
+                        Value::Null,
+                    );
+                }
+            }
+        }
+        side.view.publish(Halts::new(c.halt_intervals()), taken);
     }
 
     /// Appends `entry`, applies it, and compacts the journal when it is

@@ -1242,6 +1242,9 @@ where
     // until the record settles, then started from the record's start tick
     // where the record's definitions build it, else released.
     let mut kept: Option<(Vec<String>, _)> = None;
+    // Where the supervisor hands a singleton each tick its lane committed,
+    // for the catch of the lane built last.
+    let mut reported = None;
     // An established replica's probe stays ready through T_unready
     // unhealthy, from the hold on.
     let mut probe = Readiness::default();
@@ -1547,7 +1550,12 @@ where
                     Some(catch),
                 )
             }
-            None => (None, None, None),
+            None => {
+                let alone = single.as_mut().expect("a singleton has its log");
+                let (catch, committed) = alone.catch(applied);
+                reported = Some(committed);
+                (None, None, Some(catch))
+            }
         };
         let halted = catch.as_ref().map(Catch::halted_flag);
         // A replica's fence counts the steps its scheduler detects; a
@@ -2045,6 +2053,17 @@ where
                 }
                 if let Some((end, lateness)) = commit_lateness(&schedule, &report) {
                     obs.committed(end, lateness);
+                }
+                if let (
+                    Some(r),
+                    Report::Tick {
+                        tick,
+                        fate: Fate::Committed,
+                        ..
+                    },
+                ) = (&mut reported, report)
+                {
+                    let _ = r.push(tick);
                 }
                 if let Report::Foreign { output, .. } = report {
                     verified[output].foreign.store(true, Ordering::Release);

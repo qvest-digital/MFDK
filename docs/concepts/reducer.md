@@ -183,7 +183,7 @@ input observation -----------^                        |
   the fault Void from its own report, as a lockstep leader does, and
   journals it; replay applies the Void and does not fault on the command
   again.
-- A fatal signal in `reduce` is written to the fault record,
+- A fatal signal in `reduce` or `process` is written to the fault record,
   `MFDK_STORE/fault`, before the process dies. A restart halts on it
   before the first tick and holds the command back, and the singleton
   journals the Void as above
