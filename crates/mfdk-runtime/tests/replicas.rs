@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Marker;
 use mfdk_replica::observe::COMMIT_NS;
-use mfdk_replica::report::Ballot;
+use mfdk_replica::report::{Ballot, Names};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
@@ -1099,6 +1100,184 @@ fn a_joint_configuration_its_leader_left_is_completed_by_the_next() {
         }
     }
     panic!("the lost leader completed its change each time");
+}
+
+// openraft answers an add only once its entry commits or is truncated,
+// and one a leader entered as its quorum went silent may never be: the
+// restart rules, which run at the start of every turn, would stop with
+// the turn waiting on it. Here three engines of a booking of five form a
+// set; the leader's ticks stop, so its quorum gate keeps the last
+// acknowledgement and stays open, and the other two voters' logs stop
+// while their contact runs on. Slot 3 then starts, and the leader adds it
+// by an entry nothing commits. Its next report names slot 3, which only
+// the restart rules' turn writes.
+#[test]
+fn the_restart_rules_run_on_while_an_add_cannot_commit() {
+    let set = Set::new(5, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &replicas.iter().map(|r| r.id).collect());
+    let l = leader(&replicas);
+    let followers = || replicas.iter().enumerate().filter(|(k, _)| *k != l);
+    for (_, r) in followers() {
+        r.raft.runtime_config().elect(false);
+    }
+    replicas[l].raft.runtime_config().tick(false);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (_, r) in followers() {
+        runtime.block_on(r.raft.shutdown()).unwrap();
+    }
+    let fresh = set.engine(3, [7; 32]).unwrap();
+    let m = || replicas[l].raft.metrics().borrow().clone();
+    let deadline = Instant::now() + STUCK;
+    while !m()
+        .membership_config
+        .membership()
+        .learner_ids()
+        .any(|id| id == fresh.id)
+    {
+        assert!(Instant::now() < deadline, "slot 3 was never added");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let named = || {
+        let latest = fresh.exchange.latest();
+        latest
+            .get(&l.to_string())
+            .is_some_and(|r| r.names == Names::This)
+    };
+    // Turns are 100 ms apart, and a bounded one returns within another
+    // 100 ms.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !named() {
+        assert!(
+            Instant::now() < deadline,
+            "the leader's rules stopped at the add"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let m = m();
+    assert!(
+        m.last_applied < *m.membership_config.log_id(),
+        "the add committed"
+    );
+    fresh.stop();
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A Hello to a peer that never answers hangs until its own timeout of
+// 5 s, and the turn's TURN cuts it off. Here two un-added peers of a
+// booking of five take every connection and answer none: each turn ends
+// at the one it reached, and the next dials the other first, well within
+// the 5 s a Hello alone would hold the turn.
+#[test]
+fn a_peer_a_turn_did_not_reach_is_dialled_at_the_next() {
+    let set = Set::new(5, false);
+    let silent: Vec<TcpListener> = (3..5)
+        .map(|k| {
+            let l = TcpListener::bind(set.log(k)).unwrap();
+            l.set_nonblocking(true).unwrap();
+            l
+        })
+        .collect();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    // Accepted and held open, unanswered, as the kernel's backlog would.
+    let mut held = Vec::new();
+    let mut dialled = [None; 2];
+    let deadline = Instant::now() + STUCK;
+    loop {
+        for (k, l) in silent.iter().enumerate() {
+            while let Ok((stream, _)) = l.accept() {
+                held.push(stream);
+                dialled[k].get_or_insert_with(Instant::now);
+            }
+        }
+        match dialled {
+            [Some(_), Some(_)] => break,
+            [Some(t), None] | [None, Some(t)] => assert!(
+                t.elapsed() < Duration::from_millis(2500),
+                "the turns never went on to the other peer"
+            ),
+            [None, None] => assert!(Instant::now() < deadline, "no peer dialled"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A `Restart` nothing commits is entered once: a copy entered after it
+// would commit after it, and the engines take the last one applied as
+// the start they reset at. Here the leader of an unbounded set is an
+// unbuilt joiner with no built peer to join from, and a `Restart` went
+// unheld past its start, so the leader stamps it again; the other
+// voter's log stops first, so the new copy cannot commit, and the leader
+// enters it once.
+#[test]
+fn a_restart_stamped_again_while_nothing_commits_is_entered_once() {
+    let set = Set::of("unbounded", 3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    // Slot 0 started the set: the one engine built.
+    replicas.remove(0).stop();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let l = leader(&replicas);
+    let f = 1 - l;
+    let deadline = Instant::now() + STUCK;
+    while !replicas[l].exchange.may_lead() {
+        assert!(Instant::now() < deadline, "the leader never led its quorum");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Unheld by 2g + w past its start five seconds from now, when slot 0
+    // is long silent.
+    let due = tai_now() + 5_000 * MS;
+    let restart = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::Restart {
+            timing: TIMING,
+            start_ns: due - 2 * TIMING.g - TIMING.w,
+            formed_ns: 0,
+            cause: mfdk_replica::restart::Cause::MajorityLost,
+        },
+    };
+    let restart = restart.encode().unwrap();
+    runtime
+        .block_on(replicas[l].raft.client_write(restart))
+        .unwrap();
+    // Within the quorum gate's election timeout of the last
+    // acknowledgement, 300 ms, the leader still stamps: the follower stops
+    // a turn before the restart is due, which leaves two turns past it.
+    std::thread::sleep(Duration::from_nanos(due - 100 * MS - tai_now()));
+    runtime.block_on(replicas[f].raft.shutdown()).unwrap();
+    let restarts = || {
+        let restart = |e: &LogEntry| match &e.payload {
+            EntryPayload::Normal(bytes) => {
+                matches!(
+                    Entry::decode(bytes).map(|e| e.body),
+                    Ok(Body::Restart { .. })
+                )
+            }
+            _ => false,
+        };
+        log(&replicas[l]).iter().filter(|e| restart(e)).count()
+    };
+    let deadline = Instant::now() + STUCK;
+    while restarts() < 2 {
+        assert!(Instant::now() < deadline, "never stamped again");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(restarts(), 2, "entered again");
+    let m = replicas[l].raft.metrics().borrow().clone();
+    assert!(
+        m.last_applied.map(|a| a.index) < m.last_log_index,
+        "the copy committed"
+    );
+    for r in replicas {
+        r.stop();
+    }
 }
 
 // A roll departs the witness of a 2 + W set first. Its own StatefulSet

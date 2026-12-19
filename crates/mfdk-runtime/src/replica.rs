@@ -107,7 +107,8 @@ const MS: u64 = 1_000_000;
 pub const W_NS: u64 = 8 * MS;
 /// The clock guard g a descriptor declares by default.
 pub const G_NS: u64 = 6 * MS;
-/// How often the leader takes its turn.
+/// How often the leader takes its turn, and the longest a turn waits on
+/// one write.
 const TURN: Duration = Duration::from_millis(100);
 /// The largest hold D, the writer jitter `J_w` and the default skew budget
 /// of a set's merged outputs, in ns.
@@ -552,6 +553,8 @@ impl Replica {
             built: built.clone(),
             restamps: 0,
             first_heard: BTreeMap::new(),
+            resume: 0,
+            writing: None,
         };
         runtime.spawn(async move {
             loop {
@@ -1116,6 +1119,12 @@ struct Form {
     /// For each peer slot, the incarnation this leader has yet to add and
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
+    /// The peer a turn dials first: the first one the last cut-off turn
+    /// did not reach.
+    resume: usize,
+    /// The `Timing` or `Restart` write in flight, until openraft answers
+    /// it.
+    writing: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Form {
@@ -1131,8 +1140,16 @@ impl Form {
     /// time and never added back, though `MFDK_PEERS` names them. A
     /// committed joint configuration, which a leader that lost leadership
     /// leaves, it completes to its new half, adding no learner before
-    /// ([`next_voters`]).
+    /// ([`next_voters`]). openraft answers a write only once it commits
+    /// or is truncated, which one entered after its quorum went silent may
+    /// never be, and the restart rules run at the start of every turn: the
+    /// adds and the change of a turn wait one [`TURN`] between them, from
+    /// the turn's start ([`within`]), as do the Hellos it dials; a step not
+    /// begun by then goes on at the next turn, which dials first the peers
+    /// this one did not reach. The `Timing` or `Restart` write runs on a
+    /// task of its own, one at a time, so no copy of it commits after it.
     async fn turn(&mut self) {
+        let deadline = tokio::time::Instant::now() + TURN;
         if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
             return;
         }
@@ -1170,24 +1187,30 @@ impl Form {
             !self.built.load(Ordering::Acquire)
                 && self.exchange.with(|c, now| c.donor(now).is_none())
         });
-        let restamps = match missed {
-            Some(_) => {
-                self.restamps += 1;
-                let lead = lead(&self.timing, self.restamps);
-                log::log(
-                    events::REPLICA_RESTAMPED,
-                    &format!(
-                        "restamped the restart: restamp {}, lead {} ms",
-                        self.restamps,
-                        lead / 1_000_000
-                    ),
-                    serde_json::json!({"restamps": self.restamps, "lead_ns": lead}),
-                );
-                self.restamps
-            }
-            None => 0,
-        };
         if !timing_known || missed.is_some() {
+            // One at a time: a copy entered while an earlier one is in the
+            // log unanswered would commit after it, and the engines reset
+            // at the start of the last `Restart` applied.
+            if self.writing.as_ref().is_some_and(|w| !w.is_finished()) {
+                return;
+            }
+            let restamps = match missed {
+                Some(_) => {
+                    self.restamps += 1;
+                    let lead = lead(&self.timing, self.restamps);
+                    log::log(
+                        events::REPLICA_RESTAMPED,
+                        &format!(
+                            "restamped the restart: restamp {}, lead {} ms",
+                            self.restamps,
+                            lead / 1_000_000
+                        ),
+                        serde_json::json!({"restamps": self.restamps, "lead_ns": lead}),
+                    );
+                    self.restamps
+                }
+                None => 0,
+            };
             // Off the reference grid: the leader's turn runs on the log's
             // runtime, which has no index math, and the entry carries the
             // values every engine holds from its start, so where it applies
@@ -1211,7 +1234,10 @@ impl Form {
                 },
             };
             if let Ok(bytes) = entry.encode() {
-                let _ = self.raft.client_write(bytes).await;
+                let raft = self.raft.clone();
+                self.writing = Some(tokio::spawn(async move {
+                    let _ = raft.client_write(bytes).await;
+                }));
             }
             return;
         }
@@ -1226,12 +1252,22 @@ impl Form {
             [_] => &self.peers[..],
             _ => &[],
         };
-        for p in peers {
+        let first = self.resume;
+        for k in (0..peers.len()).map(|i| (first + i) % peers.len()) {
+            // A Hello that hangs ends the turn; the peers after it go
+            // first at the next, so one that never answers holds up no
+            // other.
+            if tokio::time::Instant::now() >= deadline {
+                self.resume = k;
+                break;
+            }
+            let p = &peers[k];
             if self.exchange.peer_of(&p.slot).is_some_and(|id| added(&id)) {
                 continue;
             }
             // Its node id and incarnation are what its Hello says.
-            let Ok(hello) = self.network.hello(&p.slot, &p.log).await else {
+            let Some(Ok(hello)) = within(deadline, self.network.hello(&p.slot, &p.log)).await
+            else {
                 continue;
             };
             if added(&hello.node) {
@@ -1252,7 +1288,7 @@ impl Form {
                 slot: hello.slot,
                 incarnation_seq: hello.incarnation_seq,
             };
-            let _ = self.raft.add_learner(hello.node, node, false).await;
+            let _ = within(deadline, self.raft.add_learner(hello.node, node, false)).await;
         }
         let last = m.last_log_index;
         let matched = |id: &NodeId| {
@@ -1281,7 +1317,7 @@ impl Form {
             timing_known,
         );
         if let Some(to) = to {
-            let _ = self.raft.change_membership(to, false).await;
+            let _ = within(deadline, self.raft.change_membership(to, false)).await;
         }
     }
 }
@@ -1326,6 +1362,20 @@ fn next_voters(
         false => target.min(voters.len() - leaving.len()),
     };
     membership::next(voters, &learners, &leaving, target, timing)
+}
+
+/// `step`, cut off at `deadline`, the end of the turn it runs in: the
+/// writes a turn waits on share one [`TURN`] between them. `None` once cut
+/// off, or past `deadline` without polling `step`: `timeout_at` polls it
+/// once even then, and openraft enters a change on its first poll.
+async fn within<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    step: F,
+) -> Option<F::Output> {
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::time::timeout_at(deadline, step).await.ok()
 }
 
 /// The fence of a replica's lane, on its tick thread: it hands each tick
@@ -1872,6 +1922,28 @@ mod tests {
     use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    // A turn waits at most one TURN for all its writes together: a second
+    // write that would end past it is cut off there.
+    #[tokio::test(start_paused = true)]
+    async fn the_writes_of_a_turn_share_one_turn() {
+        let step = || tokio::time::sleep(TURN * 6 / 10);
+        let start = tokio::time::Instant::now();
+        let deadline = start + TURN;
+        assert!(within(deadline, step()).await.is_some());
+        assert!(within(deadline, step()).await.is_none(), "past the turn");
+        assert_eq!(start.elapsed(), TURN);
+    }
+
+    // A step due once the turn ended is not begun: openraft enters a
+    // change on its first poll, and the turn that waits on it is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_due_past_its_turn_is_not_begun() {
+        let begun = std::cell::Cell::new(false);
+        let deadline = tokio::time::Instant::now();
+        assert!(within(deadline, async { begun.set(true) }).await.is_none());
+        assert!(!begun.get(), "begun past the turn");
+    }
 
     // A leader writes the `Restart` once the group formed. A reducer steps
     // the start tick up to `w + 2g` before it starts, within the arming
