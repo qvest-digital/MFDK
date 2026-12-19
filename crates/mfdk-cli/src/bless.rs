@@ -434,8 +434,9 @@ impl Function {
     }
 
     /// The ref whose merge base with HEAD holds the merged rows: `given`,
-    /// else `origin/HEAD`, else, in a repository with no remote default
-    /// branch, the local `main`, with the line that says so.
+    /// else `origin/HEAD`, else, where the remote names no default
+    /// branch, `origin/main` and then the local `main`, with the line that
+    /// says so.
     pub(crate) fn base(&self, given: Option<&str>) -> Result<(String, Option<String>), Fail> {
         if let Some(base) = given {
             return Ok((base.to_owned(), None));
@@ -450,6 +451,9 @@ impl Function {
         };
         if has("refs/remotes/origin/HEAD") {
             Ok(("origin/HEAD".into(), None))
+        } else if has("refs/remotes/origin/main") {
+            let notice = "no origin/HEAD, so the merged rows are origin/main's";
+            Ok(("origin/main".into(), Some(notice.into())))
         } else if has("refs/heads/main") {
             let notice = "no origin/HEAD, so the merged rows are the local main's";
             Ok(("main".into(), Some(notice.into())))

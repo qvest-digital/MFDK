@@ -1,0 +1,388 @@
+//! `mfdk skills sync`: the skills this mfdk ships, written where an
+//! agent harness loads them, with a manifest of the digest of each file
+//! written.
+//!
+//! ```text
+//! project   <root>/.agents/skills/<skill>/...   <root>/.mfdk-skills.json
+//!           <root>/.claude/skills -> ../.agents/skills, when absent
+//! --user    $HOME/.agents/skills/mfdk-new/...   $HOME/.agents/skills/.mfdk-skills.json
+//! ```
+//!
+//! A file is replaced or removed only while it holds what the manifest
+//! says the sync wrote; any other file in the way refuses the sync,
+//! before anything is written.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use mfdk_describe::descriptor::sha256;
+use serde_json::{Value, json};
+
+use crate::bless::Fail;
+
+/// The project skills, by path below the skills directory.
+pub(crate) const PROJECT: [(&str, &str); 4] = [
+    (
+        "mfdk-check/SKILL.md",
+        include_str!("../../../skills/mfdk-check/SKILL.md"),
+    ),
+    (
+        "mfdk-develop/SKILL.md",
+        include_str!("../../../skills/mfdk-develop/SKILL.md"),
+    ),
+    (
+        "mfdk-develop/references/port.md",
+        include_str!("../../../skills/mfdk-develop/references/port.md"),
+    ),
+    (
+        "mfdk-upgrade/SKILL.md",
+        include_str!("../../../skills/mfdk-upgrade/SKILL.md"),
+    ),
+];
+
+/// The user skill, for a machine with no function checkout yet.
+const USER: [(&str, &str); 1] = [(
+    "mfdk-new/SKILL.md",
+    include_str!("../../../skills/mfdk-new/SKILL.md"),
+)];
+
+const FORMAT: &str = "mfdk-skills/v1";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Options {
+    user: bool,
+}
+
+impl Options {
+    pub fn parse(args: &[String]) -> Result<Options, String> {
+        let Some((verb, rest)) = args.split_first() else {
+            return Err("skills takes sync".into());
+        };
+        if verb != "sync" {
+            return Err(format!("skills takes sync, not {verb}"));
+        }
+        let mut options = Options { user: false };
+        for arg in rest {
+            match arg.as_str() {
+                "--user" => options.user = true,
+                other => return Err(format!("unknown argument {other}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// Where one scope's skills go.
+pub(crate) struct Place {
+    dir: PathBuf,
+    manifest: PathBuf,
+    /// The `.claude/skills` link a project gets.
+    link: Option<PathBuf>,
+    files: &'static [(&'static str, &'static str)],
+}
+
+impl Place {
+    pub(crate) fn project(root: &Path) -> Place {
+        Place {
+            dir: root.join(".agents/skills"),
+            manifest: root.join(".mfdk-skills.json"),
+            link: Some(root.join(".claude/skills")),
+            files: &PROJECT,
+        }
+    }
+
+    fn user(home: &Path) -> Place {
+        let dir = home.join(".agents/skills");
+        Place {
+            manifest: dir.join(".mfdk-skills.json"),
+            dir,
+            link: None,
+            files: &USER,
+        }
+    }
+}
+
+/// The digest of each shipped file, as the manifest holds it.
+fn digests(files: &[(&str, &str)]) -> BTreeMap<String, String> {
+    files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), sha256(text.as_bytes())))
+        .collect()
+}
+
+/// The manifest's digests; none for a missing manifest.
+fn written(manifest: &Path) -> Result<BTreeMap<String, String>, Fail> {
+    let bytes = match fs::read(manifest) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        other => other?,
+    };
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Fail(2, format!("{}: {e}", manifest.display())))?;
+    if value["format"] != FORMAT {
+        return Err(Fail(
+            2,
+            format!("{}: no {FORMAT} manifest", manifest.display()),
+        ));
+    }
+    Ok(value["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect())
+}
+
+/// The digest of the file at `path`, `None` if there is none.
+fn digest(path: &Path) -> Result<Option<String>, Fail> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(sha256(&bytes))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Fail(2, format!("{}: {e}", path.display()))),
+    }
+}
+
+/// The paths at `place` that differ from the shipped skills, the
+/// manifest included; none when the skills are current.
+pub(crate) fn stale(place: &Place) -> Result<Vec<PathBuf>, Fail> {
+    let want = digests(place.files);
+    let mut off = Vec::new();
+    for (path, sum) in &want {
+        let target = place.dir.join(path);
+        if digest(&target)?.as_ref() != Some(sum) {
+            off.push(target);
+        }
+    }
+    let had = written(&place.manifest)?;
+    for path in had.keys().filter(|p| !want.contains_key(*p)) {
+        let target = place.dir.join(path);
+        if digest(&target)?.is_some() {
+            off.push(target);
+        }
+    }
+    if had != want {
+        off.push(place.manifest.clone());
+    }
+    Ok(off)
+}
+
+/// Writes the shipped skills at `place` and returns a line per path
+/// written or removed. A file the manifest does not record as written
+/// refuses the sync with exit 3, and nothing is written.
+pub(crate) fn sync(place: &Place) -> Result<Vec<String>, Fail> {
+    let want = digests(place.files);
+    let had = written(&place.manifest)?;
+    let mut writes = Vec::new();
+    let mut removals = Vec::new();
+    let mut refused = Vec::new();
+    for (path, text) in place.files {
+        let target = place.dir.join(path);
+        match digest(&target)? {
+            Some(sum) if sum == want[*path] => {}
+            Some(sum) if had.get(*path) != Some(&sum) => refused.push(target),
+            _ => writes.push((target, *text)),
+        }
+    }
+    for (path, sum) in had.iter().filter(|(p, _)| !want.contains_key(*p)) {
+        let target = place.dir.join(path);
+        match digest(&target)? {
+            None => {}
+            Some(found) if &found == sum => removals.push(target),
+            Some(_) => refused.push(target),
+        }
+    }
+    if !refused.is_empty() {
+        let list: Vec<String> = refused.iter().map(|p| p.display().to_string()).collect();
+        return Err(Fail(
+            3,
+            format!(
+                "refused: mfdk skills sync did not write {}; move it away and run \
+                 mfdk skills sync again",
+                list.join(", ")
+            ),
+        ));
+    }
+
+    let mut done = Vec::new();
+    for (target, text) in writes {
+        fs::create_dir_all(target.parent().expect("a skill directory"))?;
+        fs::write(&target, text)?;
+        done.push(format!("wrote {}", target.display()));
+    }
+    for target in removals {
+        fs::remove_file(&target)?;
+        done.push(format!("removed {}", target.display()));
+        // The directories the file leaves empty, up to the skills
+        // directory.
+        let mut dir = target.parent();
+        while let Some(d) = dir.filter(|d| *d != place.dir) {
+            if fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
+        }
+    }
+    if let Some(link) = &place.link
+        && fs::symlink_metadata(link).is_err()
+    {
+        fs::create_dir_all(link.parent().expect("a .claude directory"))?;
+        std::os::unix::fs::symlink("../.agents/skills", link)?;
+        done.push(format!("linked {} -> ../.agents/skills", link.display()));
+    }
+    if had != want {
+        let manifest = json!({"format": FORMAT, "files": want});
+        fs::create_dir_all(place.manifest.parent().expect("a directory"))?;
+        fs::write(
+            &place.manifest,
+            format!("{}\n", serde_json::to_string_pretty(&manifest)?),
+        )?;
+        done.push(format!("wrote {}", place.manifest.display()));
+    }
+    Ok(done)
+}
+
+pub fn run(options: &Options) -> ExitCode {
+    let place = if options.user {
+        std::env::var_os("HOME")
+            .map(|home| Place::user(Path::new(&home)))
+            .ok_or_else(|| Fail(2, "HOME is not set".into()))
+    } else {
+        std::env::current_dir()
+            .map(|root| Place::project(&root))
+            .map_err(Fail::from)
+    };
+    match place.and_then(|place| sync(&place)) {
+        Ok(done) if done.is_empty() => {
+            println!("the skills are current");
+            ExitCode::SUCCESS
+        }
+        Ok(done) => {
+            for line in done {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(Fail(code, message)) => {
+            eprintln!("{message}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn options_take_sync_and_the_user_scope() {
+        assert_eq!(
+            Options::parse(&args(&["sync"])),
+            Ok(Options { user: false })
+        );
+        assert_eq!(
+            Options::parse(&args(&["sync", "--user"])),
+            Ok(Options { user: true })
+        );
+        assert!(Options::parse(&args(&[])).is_err());
+        assert!(Options::parse(&args(&["list"])).is_err());
+        assert!(Options::parse(&args(&["sync", "--force"])).is_err());
+    }
+
+    /// Every `mfdk` command a skill names: from its code blocks, which an
+    /// agent runs, and from its inline code, which names them; each
+    /// `<placeholder>` filled.
+    fn commands() -> Vec<(String, bool, Vec<String>)> {
+        let mut found = Vec::new();
+        for (path, text) in PROJECT.iter().chain(&USER) {
+            let mut block = false;
+            for line in text.lines() {
+                if line.trim_start().starts_with("```") {
+                    block = !block;
+                    continue;
+                }
+                let spans: Vec<&str> = if block {
+                    vec![line.trim()]
+                } else {
+                    line.split('`').skip(1).step_by(2).collect()
+                };
+                for span in spans.into_iter().filter(|s| s.starts_with("mfdk ")) {
+                    let words = span
+                        .split_whitespace()
+                        .skip(1)
+                        .map(|w| match w {
+                            "<name>" => "demo".to_owned(),
+                            "<step>" => "decisions".to_owned(),
+                            w if w.starts_with('<') && w.ends_with('>') => "x".to_owned(),
+                            w => w.to_owned(),
+                        })
+                        .collect();
+                    found.push(((*path).to_owned(), block, words));
+                }
+            }
+        }
+        found
+    }
+
+    // A skill that names a verb or a flag this mfdk lacks fails here: a
+    // command to run through the parser its verb runs, a command named in
+    // the text against the usage.
+    #[test]
+    fn every_command_a_skill_names_parses() {
+        let commands = commands();
+        for verb in ["new", "check", "bless", "skills"] {
+            assert!(
+                commands.iter().any(|(_, block, w)| *block && w[0] == verb),
+                "no skill runs mfdk {verb}"
+            );
+        }
+        for (path, block, words) in &commands {
+            let (verb, rest) = words.split_first().expect("a verb");
+            let parsed = match verb.as_str() {
+                _ if !*block => rest
+                    .iter()
+                    .filter(|w| w.starts_with("--"))
+                    .find(|w| !crate::USAGE.contains(w.as_str()))
+                    .map_or(Ok(()), |w| Err(format!("no flag {w}"))),
+                "new" => crate::new::Options::parse(rest).map(drop),
+                "check" => crate::check::Options::parse(rest).map(drop),
+                "bless" => crate::bless::Options::parse(rest).map(drop),
+                "skills" => Options::parse(rest).map(drop),
+                other => Err(format!("no verb {other}")),
+            };
+            let known = ["new", "check", "bless", "skills"].contains(&verb.as_str());
+            assert!(known, "{path}: mfdk {}", words.join(" "));
+            assert_eq!(parsed, Ok(()), "{path}: mfdk {}", words.join(" "));
+        }
+    }
+
+    #[test]
+    fn every_skill_has_a_name_and_a_description_that_fit_the_spec() {
+        for (path, text) in PROJECT.iter().chain(&USER) {
+            let Some((dir, "SKILL.md")) = path.split_once('/') else {
+                continue;
+            };
+            let front = text
+                .strip_prefix("---\n")
+                .and_then(|t| t.split_once("\n---\n"))
+                .map(|(f, _)| f)
+                .unwrap_or_else(|| panic!("{path}: no frontmatter"));
+            let field = |key: &str| {
+                front
+                    .lines()
+                    .find_map(|l| l.strip_prefix(key)?.strip_prefix(": "))
+                    .unwrap_or_else(|| panic!("{path}: no {key}"))
+            };
+            assert_eq!(field("name"), dir, "{path}");
+            let description = field("description");
+            assert!(description.len() <= 1024, "{path}");
+            assert!(description.contains("Use when"), "{path}");
+            assert!(text.is_ascii(), "{path}");
+        }
+    }
+}

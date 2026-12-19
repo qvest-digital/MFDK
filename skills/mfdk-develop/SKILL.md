@@ -1,0 +1,80 @@
+---
+name: mfdk-develop
+description: Change an MFDK media function - its commands, parameters, state, outputs or computation - and bless its golden rows with `mfdk bless`. Use when asked to add, change or remove behaviour of a function built with the MFDK, or to port an existing media function to the MFDK.
+---
+
+# mfdk-develop
+
+Porting an existing function: read `references/port.md` first.
+
+## Where things go
+
+| what | where |
+|---|---|
+| the computation | `compute/`: deterministic, its dependencies the allowlist, `compute/clippy.toml` what it may not call |
+| the declaration: outputs, domains, profile | `describe` in `src/lib.rs` |
+| parameters | the `#[derive(mfdk::Parameters)]` struct |
+| commands | the `#[derive(mfdk::Commands)]` enum; `reduce` applies them to the state |
+| state | the `#[derive(mfdk::State)]` struct |
+| a tick | `process`, which hands the work to `compute` |
+| golden scenarios | `tests/golden/<scenario>.json`; their rows beside them |
+
+The declaration attributes are in the MFDK's
+`docs/reference/declarations.md`.
+
+## Versions
+
+A content change takes a version bump, else `mfdk check` fails it
+against the merge base (MFDK-GLD-001) or the last release
+(MFDK-KEY-001, 002):
+
+| changed | bump |
+|---|---|
+| what an output holds for the same inputs | `compute_version` in `#[mfdk::function(...)]` |
+| the state after a command | `version` in `#[mfdk(...)]` on the state |
+
+## The loop
+
+```
+cargo test --locked
+mfdk check
+```
+
+`mfdk check` and `mfdk bless` run in the builder image the CI names.
+The other arch's tests and goldens skip with reason `ci` on a host;
+its CI cell runs them natively. A `ci` skip is no pass.
+
+## Golden rows
+
+```
+mfdk bless
+```
+
+writes the descriptor, the lock, and every golden row the merge base
+does not hold, for both arches, the other one under emulation. A row the
+merge base holds that now differs is never re-blessed: fix the code or
+bump the version. Never edit or delete a row by hand.
+
+- A row CI computes natively for the other arch that differs from the
+  emulated one: with the user's OK, download the CI run's rows on the
+  host, then bless from them:
+
+  ```
+  gh run download <run> -p 'golden-rows-*' -D <dir>
+  mfdk bless --from-ci <dir>
+  ```
+
+- A row whose scenario or triple the build no longer computes:
+
+  ```
+  mfdk bless --prune
+  ```
+
+Commit the descriptor, the lock and the rows with the change.
+
+## Never
+
+- Hand-edit `mfdk.descriptor.json`, `mfdk.lock.json`, a golden row or a
+  skill.
+- Resolve a provisional mark without the user's answer.
+- Read `skip` as `pass`, or change code for an `error`.
