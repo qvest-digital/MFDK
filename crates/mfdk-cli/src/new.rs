@@ -19,7 +19,7 @@ use crate::bless::{self, Fail, run_ok};
 
 /// The commit of the MFDK this binary was built from, which a scaffold
 /// depends on unless `--mfdk-path` names a checkout.
-const SOURCE_REV: Option<&str> = option_env!("MFDK_SOURCE_REV");
+pub(crate) const SOURCE_REV: Option<&str> = option_env!("MFDK_SOURCE_REV");
 
 /// Where a scaffold fetches the MFDK from.
 const REPOSITORY: &str = "https://github.com/qvest-digital/MFDK";
@@ -353,6 +353,50 @@ mod tests {
             committed == rendered,
             "{} is stale; MFDK_BLESS=1 cargo test rewrites it",
             path.display()
+        );
+    }
+
+    // The scaffold's CI checks the format of its own workspace: `cargo fmt
+    // --all` also takes local path dependencies, so it would flag or
+    // rewrite the MFDK checkout of a path pin.
+    #[test]
+    fn the_ci_format_check_leaves_a_path_pinned_mfdk_checkout_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let krate = tmp.path().join("mfdk/crates/mfdk");
+        fs::create_dir_all(krate.join("src")).unwrap();
+        fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"mfdk\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(krate.join("src/lib.rs"), "pub   fn unformatted( ) {}\n").unwrap();
+        let pin = Pin {
+            dependency: format!("path = {:?}", krate.to_string_lossy()),
+            rev: "0".repeat(40),
+        };
+        let dir = tmp.path().join("demo");
+        for (path, text) in render("demo", &pin) {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let ci = fs::read_to_string(dir.join(".github/workflows/ci.yml")).unwrap();
+        let fmt = ci
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("cargo fmt"))
+            .unwrap();
+        let out = Command::new("sh")
+            .args(["-c", fmt])
+            .current_dir(&dir)
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{fmt}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 

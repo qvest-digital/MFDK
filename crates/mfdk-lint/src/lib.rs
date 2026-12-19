@@ -31,6 +31,9 @@ pub struct Finding {
 /// call the system libm. Either makes content differ between nodes.
 /// Dev-dependencies, build scripts and proc macros are not in the binary,
 /// and their features, which `cargo metadata` would add, do not count.
+/// `mfdk check` prunes `mfdk`, whose runtime takes num-traits with std;
+/// a crate the function reaches still prints the features the build
+/// unifies.
 pub fn float_math(tree: &str) -> Vec<Finding> {
     let mut found = Vec::new();
     for line in tree.lines() {

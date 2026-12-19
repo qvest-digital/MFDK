@@ -1,0 +1,363 @@
+//! `mfdk check` on a function crate of its own in a git repository: each
+//! step's pass, and a failure, skip or error the step reports. The
+//! crate's binary writes a fixed golden row, standing in for golden mode,
+//! so no libmxl is needed; its descriptor declares the host's platform
+//! alone, so only the host's toolchain builds it.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use mfdk_golden::{Key, Platform, Row, Table};
+use serde_json::Value;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn rows(hash: &str) -> String {
+    let mut t = Table::default();
+    let key = Key::new("s", Platform::host().triple, [1, 1, 1]);
+    t.insert(Row::new(key, [("out", hash)], "0"));
+    t.to_text()
+}
+
+/// Writes `path` under `dir`.
+fn write(dir: &Path, path: &str, text: &str) {
+    let path = dir.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// The binary's source: golden mode's interface, `--mfdk-golden
+/// <scenario> <out>`, writing `hash` as the output's, and one test.
+fn main_rs(hash: &str) -> String {
+    format!(
+        "fn main() {{\n    let out = std::env::args().nth(3).unwrap();\n    \
+         std::fs::write(out, {:?}).unwrap();\n}}\n\n\
+         #[test]\nfn runs() {{}}\n",
+        rows(hash)
+    )
+}
+
+/// A function crate that passes every step, committed on `main`: like a
+/// scaffold, a compute crate takes the BOM's libm; an `mfdk` package by
+/// path takes num-traits with std as MFDK's runtime does; and its blessed
+/// row matches what its binary writes.
+fn repository() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(
+        dir,
+        "Cargo.toml",
+        "[package]\nname = \"f\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nmfdk = { path = \"mfdk\" }\ncompute = { path = \"compute\" }\n\n\
+         [workspace]\nmembers = [\"compute\", \"mfdk\"]\n",
+    );
+    write(
+        dir,
+        "compute/Cargo.toml",
+        "[package]\nname = \"compute\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\n\
+         libm = { version = \"=0.2.16\", default-features = false, features = [\"force-soft-floats\"] }\n",
+    );
+    write(dir, "compute/src/lib.rs", "");
+    write(
+        dir,
+        "mfdk/Cargo.toml",
+        "[package]\nname = \"mfdk\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nnum-traits = \"0.2\"\n",
+    );
+    write(dir, "mfdk/src/lib.rs", "");
+    write(dir, "src/main.rs", &main_rs("computed"));
+    write(dir, ".gitignore", "target/\n");
+    let platform = Platform::host().name;
+    write(
+        dir,
+        "mfdk.descriptor.json",
+        &format!(r#"{{"platforms": {{"values": ["{platform}"]}}}}"#),
+    );
+    write(dir, "mfdk.lock.json", r#"{"commands": {"a": "sha256:1"}}"#);
+    write(dir, "tests/golden/s.json", r#"{"range": [0, 1]}"#);
+    write(dir, "tests/golden/s.rows.json", &rows("computed"));
+    lock(dir);
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "f"]);
+    tmp
+}
+
+fn lock(dir: &Path) {
+    let status = Command::new("cargo")
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(dir.join("Cargo.toml"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn check(dir: &Path, args: &[&str]) -> (Output, Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .env_remove("RUSTFLAGS")
+        .args(["check", "--format", "json", "--base", "main"])
+        .args(["--manifest-path", &dir.join("Cargo.toml").to_string_lossy()])
+        .args(args)
+        .output()
+        .unwrap();
+    let report = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out, report)
+}
+
+/// The status and reason of the first result of `step` with `id`.
+fn result<'a>(report: &'a Value, step: &str, id: Option<&str>) -> (&'a str, &'a str) {
+    let found = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["step"] == step && r["id"].as_str() == id)
+        .unwrap_or_else(|| panic!("no {step} {id:?} in {report:#}"));
+    (
+        found["status"].as_str().unwrap(),
+        found["reason"].as_str().unwrap(),
+    )
+}
+
+fn exit(out: &Output, code: i32) {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// Every step passes, keys skips before the first release, and the report
+// on stdout is the one written under the target directory.
+#[test]
+fn a_function_that_meets_every_check_exits_0() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    assert_eq!(report["function"], "f");
+    for (step, id) in [
+        ("environment", Some("MFDK-PIN-001")),
+        ("build", None),
+        ("build", Some("MFDK-LNT-001")),
+        ("build", Some("MFDK-LNT-003")),
+        ("build", Some("MFDK-LNT-004")),
+        ("unit", None),
+        ("golden", Some("MFDK-GLD-001")),
+        ("decisions", Some("MFDK-DEC-001")),
+    ] {
+        assert_eq!(result(&report, step, id).0, "pass", "{step} {id:?}");
+    }
+    assert_eq!(
+        result(&report, "keys", Some("MFDK-KEY-003")),
+        ("skip", "first_release")
+    );
+    for step in ["rt", "budget", "kind"] {
+        assert_eq!(result(&report, step, None), ("skip", "not_built"), "{step}");
+    }
+    let written = fs::read(dir.join("target/mfdk/check/report.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&written).unwrap(), report);
+
+    // A required step that skips for any but an exempt reason exits 1,
+    // and so does one this mfdk does not run.
+    for step in ["keys", "kind"] {
+        let (out, _) = check(dir, &["--require", step]);
+        exit(&out, 1);
+    }
+}
+
+// The decisions step skips while a mark remains, which only a required
+// step counts.
+#[test]
+fn a_provisional_mark_fails_only_where_decisions_are_required() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let platform = Platform::host().name;
+    write(
+        dir,
+        "mfdk.descriptor.json",
+        &format!(
+            r#"{{"platforms": {{"values": ["{platform}"]}},
+                "components": [{{"profile": {{"default": "singleton", "provisional": true}}}}]}}"#
+        ),
+    );
+    git(dir, &["commit", "-qam", "provisional"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    assert_eq!(
+        result(&report, "decisions", Some("MFDK-DEC-001")),
+        ("skip", "provisional")
+    );
+    let (out, _) = check(dir, &["--require", "decisions"]);
+    exit(&out, 1);
+}
+
+// Against the release tag: an output at the released key that changed,
+// and a released command whose entry changed, each fail. The golden step
+// names the same output change as an unintended change.
+#[test]
+fn a_change_since_the_release_without_a_version_bump_fails_the_keys() {
+    let tmp = repository();
+    let dir = tmp.path();
+    git(dir, &["tag", "v0.1.0"]);
+    git(dir, &["checkout", "-q", "-b", "work"]);
+    write(dir, "src/main.rs", &main_rs("other"));
+    write(dir, "mfdk.lock.json", r#"{"commands": {"a": "sha256:2"}}"#);
+    git(dir, &["commit", "-qam", "change"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 1);
+    let (status, reason) = result(&report, "keys", Some("MFDK-KEY-001"));
+    assert_eq!(status, "fail");
+    assert!(
+        reason.contains("against v0.1.0 without a version bump"),
+        "{reason}"
+    );
+    assert_eq!(result(&report, "keys", Some("MFDK-KEY-002")).0, "pass");
+    assert_eq!(
+        result(&report, "keys", Some("MFDK-KEY-003")),
+        ("fail", "the command a changed against v0.1.0")
+    );
+    let (status, reason) = result(&report, "golden", Some("MFDK-GLD-001"));
+    assert_eq!(status, "fail");
+    assert!(reason.starts_with("unintended change"), "{reason}");
+}
+
+// A shallow clone holds no tag to compare with: an error, never a pass
+// or a failure.
+#[test]
+fn a_shallow_clone_has_no_baseline_for_the_keys() {
+    let tmp = repository();
+    let clone = tmp.path().join("clone");
+    let url = format!("file://{}", tmp.path().display());
+    let out = Command::new("git")
+        .args(["clone", "-q", "--depth", "1", &url])
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let (out, report) = check(&clone, &[]);
+    exit(&out, 2);
+    assert_eq!(
+        result(&report, "keys", Some("MFDK-KEY-001")),
+        ("error", "no_baseline")
+    );
+}
+
+// A lint finding fails its id: a clippy warning, a describe that
+// branches on the target in a file the build never compiles, and a
+// num-traits in the compute crate, which takes the std that mfdk's
+// enables.
+#[test]
+fn lint_findings_fail_the_build_step() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let main = main_rs("computed").replace("fn runs() {}", "fn runs() {\n    let x = 1;\n}");
+    write(dir, "src/main.rs", &main);
+    write(
+        dir,
+        "src/unused.rs",
+        "impl Component for F {\n    fn describe(d: &mut Describe) {\n        \
+         if cfg!(target_arch = \"x86_64\") {}\n    }\n}\n",
+    );
+    let manifest = fs::read_to_string(dir.join("compute/Cargo.toml")).unwrap();
+    let manifest = manifest.replace(
+        "[dependencies]\n",
+        "[dependencies]\nnum-traits = { version = \"0.2\", default-features = false }\n",
+    );
+    write(dir, "compute/Cargo.toml", &manifest);
+    lock(dir);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-qm", "lint"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 1);
+    assert_eq!(result(&report, "build", Some("MFDK-LNT-001")).0, "fail");
+    let (status, reason) = result(&report, "build", Some("MFDK-LNT-004"));
+    assert_eq!(status, "fail");
+    assert!(reason.contains("unused.rs"), "{reason}");
+    let (status, reason) = result(&report, "build", Some("MFDK-LNT-003"));
+    assert_eq!(status, "fail");
+    assert!(reason.starts_with("num-traits"), "{reason}");
+}
+
+// A function that does not build reports why, and the steps that need
+// the build skip.
+#[test]
+fn a_build_that_fails_skips_the_steps_that_need_it() {
+    let tmp = repository();
+    let dir = tmp.path();
+    write(dir, "src/main.rs", "fn main() { let _: u8 = \"no\"; }\n");
+    git(dir, &["commit", "-qam", "broken"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 1);
+    assert_eq!(result(&report, "build", None).0, "fail");
+    for step in ["unit", "golden", "keys"] {
+        assert_eq!(result(&report, step, None), ("skip", "build"), "{step}");
+    }
+}
+
+#[test]
+fn a_manifest_without_a_package_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "Cargo.toml", "[workspace]\n");
+    let (out, _) = check(tmp.path(), &[]);
+    exit(&out, 2);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.ends_with("Cargo.toml: no package\n"), "{stderr}");
+}
+
+// The CI final job: each cell's `ci` skip stands only on the other cell's
+// pass of the same result.
+#[test]
+fn merge_meets_each_ci_skip_with_the_other_cells_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu");
+    let cell = |host: &str, other: &str, status: &str| {
+        let r = |triple: &str, status: &str, reason: &str| {
+            format!(
+                r#"{{"step": "unit", "id": null, "triple": "{triple}", "status": "{status}", "reason": "{reason}"}}"#
+            )
+        };
+        let path = tmp.path().join(format!("{host}-{status}.json"));
+        let results = [r(host, status, ""), r(other, "skip", "ci")].join(",");
+        fs::write(
+            &path,
+            format!(
+                r#"{{"format": "mfdk-check-report/v1", "host": "{host}", "exit": 0, "results": [{results}]}}"#
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let merge = |x: &Path, y: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_mfdk"))
+            .args(["check", "--merge"])
+            .args([x, y])
+            .output()
+            .unwrap()
+    };
+    exit(&merge(&cell(a, b, "pass"), &cell(b, a, "pass")), 0);
+    let out = merge(&cell(a, b, "pass"), &cell(b, a, "fail"));
+    exit(&out, 1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("unit - {b}: skipped as ci on {a}")),
+        "{stdout}"
+    );
+}

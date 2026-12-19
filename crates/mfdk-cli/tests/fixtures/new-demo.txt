@@ -47,7 +47,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:0123456789abcdef0123456789abcdef01234567' }}
     steps:
@@ -61,10 +65,43 @@ jobs:
           set -eu
           # The checkout belongs to the runner's user, not the container's.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          cargo fmt --all --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
-          mfdk bless --dry-run --arch host --base origin/main
+          # Without --all, which also formats local path dependencies,
+          # the MFDK checkout of a path pin among them.
+          cargo fmt --check
+          mfdk check --base origin/main
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-report-${{ matrix.triple }}
+          path: target/mfdk/check/report.json
+          if-no-files-found: ignore
+
+      # The cell's own golden rows, which `mfdk bless --from-ci` takes for
+      # the arch a host blesses only under emulation.
+      - name: Native rows
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-rows-${{ matrix.triple }}
+          path: target/mfdk/golden/${{ matrix.triple }}/
+          if-no-files-found: ignore
+
+  # Each cell skips the other arch's tests and goldens with reason ci; the
+  # other cell's report must pass each of them.
+  ci:
+    needs: check
+    runs-on: ubuntu-24.04
+    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:0123456789abcdef0123456789abcdef01234567' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: check-report-*
+          path: reports
+
+      - name: Merge
+        run: mfdk check --merge reports/*/report.json
 ==> .dockerignore <==
 /.git
 /target
