@@ -1269,7 +1269,11 @@ where
             // A process holding its start has started: its liveness counts
             // the supervisor's heartbeat from now, and no tick's yet.
             obs.health.start(0);
-            let waits = replica.as_ref().is_none_or(|(r, _)| r.first_start);
+            let waits = match (&replica, &single) {
+                (Some((r, _)), _) => r.first_start,
+                (None, Some(s)) => s.first_start,
+                (None, None) => true,
+            };
             let waits = waits.then_some(started);
             let wait = AtomicBool::new(false);
             let built = thread::scope(|s| {

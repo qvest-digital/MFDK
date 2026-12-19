@@ -74,6 +74,8 @@ struct Running {
     first: u64,
     /// The singleton's command state, shared with its threads.
     live: Live,
+    /// Whether the singleton took this start as its first.
+    first_start: bool,
 }
 
 fn run(dir: &std::path::Path) -> Running {
@@ -117,6 +119,7 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
     let mut single = Single::start(start, var)?;
     let api = single.api.unwrap();
     let live = single.commands.clone();
+    let first_start = single.first_start;
     let timing = Timing {
         margin: 0,
         hold: 0,
@@ -161,6 +164,7 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
         lane: Some(lane),
         first,
         live,
+        first_start,
     })
 }
 
@@ -508,4 +512,24 @@ fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
     assert_eq!(post(s.api, "set", &panics).0, 200);
     assert_eq!(s.params(s.first + 250), 4, "the Void restored the state");
     s.end();
+}
+
+// A singleton whose journal held records at its start is on a later
+// start, as a replica whose store held records is, and its held lane is
+// ready at once; one on an empty journal is on its first start and waits
+// for its followed inputs.
+#[test]
+fn a_journal_with_records_makes_a_later_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = run(dir.path());
+    assert!(first.first_start, "an empty journal is a first start");
+    assert_eq!(post(first.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+    assert_eq!(first.params(first.first + 60), 4);
+    first.end();
+    let again = run(dir.path());
+    assert!(
+        !again.first_start,
+        "a journal with records is a later start"
+    );
+    again.end();
 }

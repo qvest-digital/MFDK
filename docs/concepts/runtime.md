@@ -206,11 +206,13 @@ above the frame cap or at another rate, is not read, so it shows as
 heartbeat, as no tick runs yet. It turns ready, so that an install
 completes while the lane waits, once the first start's 120 s have
 passed, and at once on a later start: a replica whose store held
-records at its start, or slot 0 that found the bootstrap marker. A
-singleton has no store, so it waits on every start, and runs its first
-read of the inputs at every start. A replica is ready
-only in majority contact. From its first ready on, a process keeps
-`/readyz` through T_unready ([The witness](witness.md#readiness))
+records at its start, or slot 0 that found the bootstrap marker, and a
+singleton whose journal or snapshot held records at its start. A
+singleton runs its first read of the inputs at every start, journal or
+not, and waits there up to 120 s for an absent input, unready; a later
+start skips only the readiness delay of the held lane after it. A
+replica is ready only in majority contact. From its first ready on, a process
+keeps `/readyz` through T_unready ([The witness](witness.md#readiness))
 unhealthy, so it stays ready while the lane builds and starts. A replica
 first turns ready only once the voters it hears directly, itself
 included, are a majority of the configured voters, a learner counting for

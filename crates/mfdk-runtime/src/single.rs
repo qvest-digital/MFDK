@@ -95,6 +95,10 @@ pub struct Single {
     /// The entries from the oldest command whose tick is not yet
     /// processed, by index: what a fault Void looks its command up in.
     log: Vec<(u64, Entry)>,
+    /// Whether this is the singleton's first start: its journal and its
+    /// snapshot held no records. Only a first start waits for its followed
+    /// inputs before it is ready, as a replica's does.
+    pub first_start: bool,
     /// The side of the tick thread's catch, once [`Single::catch`] made it.
     side: Option<Side>,
     /// Serves the command API; none without `MFDK_API_LISTEN`.
@@ -166,6 +170,8 @@ impl Single {
         let (record, recorded) = fault_record(&dir)?;
         let (journal, found) = Journal::open(&dir)
             .map_err(|e| Exit::error(format!("journal {}: {e}", dir.display())))?;
+        let first_start =
+            found.snapshot.is_none() && found.entries.is_empty() && found.retained.is_empty();
         if let Some((index, state)) = &found.snapshot {
             commands.install(state, Some(at(*index))).map_err(exit)?;
         }
@@ -204,6 +210,7 @@ impl Single {
             me,
             lead: (start.tick_rate, start.timing.lead_min()),
             log,
+            first_start,
             side: None,
             runtime: None,
             api: None,
