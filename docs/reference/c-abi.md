@@ -45,6 +45,32 @@ equals the committed one byte for byte. Run through C `reduce`, `derive`
 and `process` in the offline harness, it computes the Rust generator's
 golden rows.
 
+## Devices and extensions
+
+`mfdk_d_device` declares a device with an `mfdk_device_desc`: the node
+resource, the count, the memory and a backend,
+`MFDK_BACKEND_ACCELERATOR` with kind and arch or
+`MFDK_BACKEND_BITSTREAM` with a digest.
+
+`mfdk_d_extension` registers an `mfdk_ext_v1`, a static table of the
+extension's name, `MFDK_EXT_CONTENT_AFFECTING` or not, the ABI it was
+built at and its hooks, any of which may be NULL. Another ABI major or a
+newer minor is `MFDK_ERR_ABI`. The runtime calls the hooks as it calls a
+Rust extension's ([Extensions and devices](../concepts/extensions.md)):
+
+| hook | answers |
+|---|---|
+| `configure(user, section_json, reason)` | `MFDK_OK`, or a refusal with its reason |
+| `provision(user, reason)` | `MFDK_OK`, `MFDK_ABSENT_LATER` (exit 75) or `MFDK_ABSENT_UNMET` (exit 78) |
+| `contribute(user, registry)` | `mfdk_reg_staging` |
+| `start(user, reason)` | `MFDK_OK`, or a refusal with its reason |
+| `drain(user, reason, budget_ns)` | |
+| `stop(user)` | |
+
+`mfdk_reg_staging(r, alloc, release, user)` installs the staging hook:
+`alloc` returns `len` zeroed bytes or NULL, and `release` takes them
+back when the writer drops them.
+
 ## Running
 
 `mfdk_runtime_create` checks the ABI version, declares the function and

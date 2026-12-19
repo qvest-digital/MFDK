@@ -13,6 +13,7 @@ main thread                         other threads
   --mfdk-describe: print, exit 0
   block SIGTERM, SIGINT, SIGHUP
   start checks             exit 78
+  extensions: configure ... start      exit 75 or 78
   RT process set-up
   rt.strict: a degraded step exit 78
   open the MXL domain      exit 75
@@ -27,9 +28,13 @@ main thread                         other threads
                                     or pull thread: body(pull, signal)
   wait for a signal or the lane's end; keep readiness
   SIGTERM: not ready, stop the lane   the thread ends, the opener stops
+  extensions: drain                   one drain thread, each extension
+                                      in turn
                                       release the writers: the member
                                       flows go
   a replica's SIGTERM: its departure, then stop the lane
+  extensions: stop, last first,       exit 78
+    once the drains end
   exit 0, or the lane's exit code
 ```
 
@@ -322,8 +327,8 @@ message naming the step.
 | 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
-| 75 | the MXL domain cannot be opened at start |
-| 78 | a start check refused the booking, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+| 75 | the MXL domain cannot be opened at start, or an extension's device may still appear |
+| 78 | a start check refused the booking, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
 
 The message of every exit but a clean one is logged as `exit.failed`
 and written to `/dev/termination-log`, which Kubernetes shows as the

@@ -36,6 +36,8 @@ pub enum Error {
     /// slot shorter than a grain, or a ring file of another length than
     /// its samples.
     Layout { flow: String, mismatch: Mismatch },
+    /// The staging allocation hook gave no buffer of a grain's size.
+    Staging { flow: String },
     /// A libmxl call failed.
     Mxl {
         call: &'static str,
@@ -59,7 +61,7 @@ impl Error {
             Error::Definition { .. } | Error::Layout { .. } => 78,
             Error::SecondWriter { .. } => 70,
             Error::ForeignWriter { .. } => 73,
-            Error::Instance { .. } | Error::Mxl { .. } => 1,
+            Error::Instance { .. } | Error::Staging { .. } | Error::Mxl { .. } => 1,
         }
     }
 }
@@ -81,6 +83,10 @@ impl fmt::Display for Error {
                 )
             }
             Error::Layout { flow, mismatch } => write!(f, "flow {flow}: {mismatch}"),
+            Error::Staging { flow } => write!(
+                f,
+                "flow {flow}: the staging allocation hook gave no buffer of a grain's size"
+            ),
             Error::Mxl { call, status } => write!(f, "{call} failed with status {status}"),
         }
     }

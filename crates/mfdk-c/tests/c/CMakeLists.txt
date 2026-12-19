@@ -54,6 +54,9 @@ add_test(NAME abi COMMAND abi_test)
 add_executable(sigpipe_test sigpipe_test.c)
 target_link_libraries(sigpipe_test tcgen)
 add_test(NAME sigpipe COMMAND sigpipe_test)
+add_executable(ext_test ext_test.c)
+target_link_libraries(ext_test mfdk::mfdk)
+add_test(NAME ext COMMAND ext_test)
 
 # The same function through the runtime, linked by pkg-config.
 add_executable(run_tcgen run_tcgen.c tcgen.c)
