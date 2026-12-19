@@ -388,6 +388,17 @@ A learner is promoted only once the set's first timing entry committed,
 once its log holds the leader's commit index, and while it reports the
 leader's config hash.
 
+openraft leaves a change in its joint configuration when the leader that
+began it loses leadership before the second step commits. Every
+election, commit and clock check then needs a majority of both halves.
+After a slot swap the old half still names the replaced incarnation, so
+one more voter lost leaves that half no majority and the set no leader.
+A leader whose joint configuration committed changes it to its new half,
+and adds no learner before: a learner's entry would need both halves.
+A configuration counts as committed once the replica applied its entry,
+which only a committed entry is; one appended and not yet applied does
+not.
+
 ## The contact core after an install
 
 The contact core judges each entry it knows: awaited, held in time or

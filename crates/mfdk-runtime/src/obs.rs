@@ -412,6 +412,19 @@ impl Obs {
         m
     }
 
+    /// Takes the replica's newest configuration, as `/replicas` carries
+    /// it, into the replica section of `/status` that [`Obs::replica`]
+    /// wrote last.
+    pub fn membership(&self, configuration: Value) {
+        let mut status = self
+            .replica_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(replica) = status.as_object_mut() {
+            replica.insert("membership".into(), configuration);
+        }
+    }
+
     pub fn set_lifecycle(&self, state: &str) {
         self.lifecycle.set(state);
     }
@@ -565,13 +578,16 @@ impl Obs {
         }
     }
 
-    /// The replica's state at a turn.
+    /// The replica's state at a turn. It keeps the configuration
+    /// [`Obs::membership`] took last, so `/status` never lacks one.
     pub fn replica(&self, s: ReplicaSample) {
         let Some(r) = &self.replica else { return };
-        *self
+        let mut status = self
             .replica_status
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = json!({
+            .unwrap_or_else(|e| e.into_inner());
+        let membership = status.get_mut("membership").map(Value::take);
+        *status = json!({
             "role": s.role,
             "term": s.term,
             "commitIndex": s.commit,
@@ -581,6 +597,10 @@ impl Obs {
             "diverged": s.diverged,
             "committedLate": s.committed_late,
         });
+        if let (Some(m), Some(o)) = (membership, status.as_object_mut()) {
+            o.insert("membership".into(), m);
+        }
+        drop(status);
         r.role.set(s.role);
         r.term.set(s.term as f64);
         r.commit.set(s.commit as f64);
@@ -1094,6 +1114,24 @@ mod tests {
                 committed_late: 0,
                 restarted: None,
             });
+            // A joint configuration: the old and the new half, kept by
+            // the next sample.
+            o.membership(json!({
+                "halves": [["1", "2", "3"], ["1", "2", "4"]],
+                "learners": [],
+                "committed": true,
+            }));
+            o.replica(ReplicaSample {
+                role: "follower",
+                term: 1,
+                commit: 3,
+                applied: 3,
+                verified: false,
+                guard_ns: 0,
+                diverged: false,
+                committed_late: 0,
+                restarted: None,
+            });
             let clock = ClockStatus {
                 kernel_tai_offset_s: 37,
                 clock_offset_s: 37,
@@ -1105,6 +1143,10 @@ mod tests {
             assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
+            if profile != "singleton" {
+                let halves = &status["replica"]["membership"]["halves"];
+                assert_eq!(halves.as_array().map(Vec::len), Some(2), "{status:#}");
+            }
             let mut lost = status.clone();
             lost["replica"] = Value::Null;
             assert_eq!(schema.is_valid(&lost), profile == "singleton");

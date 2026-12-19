@@ -11,7 +11,8 @@
 //!   ballot included: waits to be added
 //! leader, every 100 ms: the first timing entry, every peer a learner,
 //!                       promotions by membership::next of learners that
-//!                       report the set's config hash
+//!                       report the set's config hash, a committed joint
+//!                       configuration completed to its new half
 //! leader thread, every 100 ms, once an entry of the leader's term
 //!   committed: a baseline when the rank order or the key changes, a
 //!   decision for each entry an engine holds unresolved
@@ -1127,7 +1128,9 @@ impl Form {
     /// configuration lacks as a learner and promotes learners by
     /// [`membership::next`], each that reports the set's config hash.
     /// Voters whose scale-in `Departure` committed are removed two at a
-    /// time and never added back, though `MFDK_PEERS` names them
+    /// time and never added back, though `MFDK_PEERS` names them. A
+    /// committed joint configuration, which a leader that lost leadership
+    /// leaves, it completes to its new half, adding no learner before
     /// ([`next_voters`]).
     async fn turn(&mut self) {
         if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
@@ -1213,10 +1216,17 @@ impl Form {
             return;
         }
         let membership = m.membership_config.membership().clone();
+        let configs = membership.get_joint_config();
         let nodes: BTreeSet<NodeId> = membership.nodes().map(|(id, _)| *id).collect();
         let scaled_in: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
         let added = |id: &NodeId| nodes.contains(id) || scaled_in.contains(id);
-        for p in &self.peers {
+        // A learner added to a joint configuration commits only on a
+        // majority of both halves, which its completion does not need.
+        let peers = match configs.as_slice() {
+            [_] => &self.peers[..],
+            _ => &[],
+        };
+        for p in peers {
             if self.exchange.peer_of(&p.slot).is_some_and(|id| added(&id)) {
                 continue;
             }
@@ -1261,27 +1271,46 @@ impl Form {
                 })
                 .collect()
         });
-        let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
-        let to = next_voters(&voters, &learners, &scaled_in, self.target, timing_known);
+        let committed = m.last_applied >= *m.membership_config.log_id();
+        let to = next_voters(
+            configs,
+            committed,
+            &learners,
+            &scaled_in,
+            self.target,
+            timing_known,
+        );
         if let Some(to) = to {
             let _ = self.raft.change_membership(to, false).await;
         }
     }
 }
 
-/// The voters to change to from `voters` by [`membership::next`], towards
+/// The voters to change to from the newest configuration, `configs`: one
+/// voter set, or the old and the new half of a joint one, and whether it
+/// is `committed`. openraft leaves a change in its joint configuration
+/// when the leader that began it loses leadership before the second step
+/// commits, and every election, commit and clock check then needs a
+/// majority of both halves: a committed joint configuration changes to
+/// its new half. One voter set changes by [`membership::next`], towards
 /// the booking's `target`. `scaled_in` are the voters whose scale-in
 /// `Departure` committed: none of them is promoted again, and while some
 /// are still voters the target is the voters that stay, so they are
 /// removed. Once all are removed the booking's target holds again, and
 /// the other learners are promoted towards it.
 fn next_voters(
-    voters: &BTreeSet<NodeId>,
+    configs: &[BTreeSet<NodeId>],
+    committed: bool,
     learners: &[Learner],
     scaled_in: &[NodeId],
     target: usize,
     timing: bool,
 ) -> Option<BTreeSet<NodeId>> {
+    let voters = match configs {
+        [voters] => voters,
+        [_, new] if committed => return Some(new.clone()),
+        _ => return None,
+    };
     let learners: Vec<Learner> = learners
         .iter()
         .copied()
@@ -2308,20 +2337,42 @@ mod tests {
             caught_up: true,
             same_config: true,
         };
-        let five = BTreeSet::from([1, 2, 3, 4, 5]);
-        let three = BTreeSet::from([1, 2, 3]);
-        assert_eq!(next_voters(&five, &[], &[], 5, true), None);
-        assert_eq!(next_voters(&five, &[], &[4], 5, true), None);
+        let five = [BTreeSet::from([1, 2, 3, 4, 5])];
+        let three = [BTreeSet::from([1, 2, 3])];
+        assert_eq!(next_voters(&five, true, &[], &[], 5, true), None);
+        assert_eq!(next_voters(&five, true, &[], &[4], 5, true), None);
         assert_eq!(
-            next_voters(&five, &[], &[4, 5], 5, true),
-            Some(three.clone())
+            next_voters(&five, true, &[], &[4, 5], 5, true),
+            Some(three[0].clone())
         );
         let removed = [learner(4), learner(5)];
-        assert_eq!(next_voters(&three, &removed, &[4, 5], 5, true), None);
+        assert_eq!(next_voters(&three, true, &removed, &[4, 5], 5, true), None);
         let grown = [learner(4), learner(5), learner(6), learner(7)];
         assert_eq!(
-            next_voters(&three, &grown, &[4, 5], 5, true),
+            next_voters(&three, true, &grown, &[4, 5], 5, true),
             Some(BTreeSet::from([1, 2, 3, 6, 7]))
+        );
+    }
+
+    // openraft leaves a change in its joint configuration when the leader
+    // that began it loses leadership before the second step commits. A
+    // slot swapped for a fresh incarnation leaves four voters, against a
+    // target of three, and nobody leaving: membership::next takes no step
+    // from their union, so the set stays joint, and one more voter of the
+    // old half lost leaves no majority there to elect, commit or verify a
+    // clock by. Committed, the joint configuration changes to its new
+    // half; while not, its own second step is still to come.
+    #[test]
+    fn a_committed_joint_configuration_changes_to_its_new_half() {
+        let (old, new) = (BTreeSet::from([1, 2, 3]), BTreeSet::from([1, 2, 4]));
+        let joint = [old.clone(), new.clone()];
+        assert_eq!(next_voters(&joint, true, &[], &[], 3, true), Some(new));
+        assert_eq!(next_voters(&joint, false, &[], &[], 3, true), None);
+        let five = BTreeSet::from([1, 2, 3, 4, 5]);
+        assert_eq!(
+            next_voters(&[five, old.clone()], true, &[], &[], 5, true),
+            Some(old),
+            "the new half, though the target is five"
         );
     }
 
