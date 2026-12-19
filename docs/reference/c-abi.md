@@ -32,6 +32,12 @@ with its own table and a type name.
 | `MFDK_T_RATIONAL` | `rational` | `mfdk_rational` |
 | `MFDK_T_STRUCT` | a named struct | a nested struct |
 
+`mfdk_d_signal_state` gives `process` a block of bytes, zero at start,
+that it keeps across ticks. With `mfdk_d_state_class(d,
+MFDK_STATE_UNBOUNDED)` a joining replica is handed those bytes from one
+in the set, so they hold no pointers; an unbounded function has no
+soft-rt pull domain.
+
 `mfdk_describe_json` returns the descriptor's canonical bytes, or the
 reason a declaration is refused. `tests/c/tcgen.c` declares the
 timecode generator of `examples/timecode` in C, and its descriptor
@@ -53,16 +59,50 @@ with the process's command line and returns its exit code, so
 `mfdk_runtime_request_stop` sends the process SIGTERM, which the runtime
 takes as its stop. One runtime exists per process.
 
-`mfdk_runtime_run` runs a hard-rt domain and refuses another before
-anything runs, unless it prints the descriptor or runs golden mode,
-which it does for every class. `mfdk_runtime_create` refuses a control
-domain, which no runtime call runs. Each reason is logged as
+`mfdk_runtime_run` runs a hard-rt domain and `mfdk_runtime_run_pull`
+a soft-rt-pull one. Each refuses another class before anything runs,
+naming the call that runs it, unless it prints the descriptor or runs
+golden mode, which every class does. `mfdk_runtime_create` refuses a
+control domain, which no runtime call runs. Each reason is logged as
 `c_abi.refused`.
 
-`process` reads inputs with `mfdk_tick_input` and writes outputs with
-`mfdk_tick_output`, for video and data ports. The ABI has no calls for
-audio or event ports, for a pull host's tick loop, or for command UI
-hints, devices and extensions in a declaration.
+`process` reaches each port by the call for its kind; a port of another
+kind is `MFDK_ERR_PORT`.
+
+| port kind | input | output |
+|---|---|---|
+| video, data | `mfdk_tick_input`: the grain | `mfdk_tick_output`: the grain |
+| audio | `mfdk_tick_input_samples`: one channel, in two parts | `mfdk_tick_output_samples`: one channel, in two parts |
+| event | `mfdk_tick_input_events`, `mfdk_tick_input_event`: the count, then each event | `mfdk_tick_output_event`: appends one event |
+
+An event output `process` wrote nothing to carries an empty envelope.
+`mfdk_tick_signal` returns the signal state. A `process` that returns
+`MFDK_SUSPECT` names the reason with `mfdk_tick_suspect`, a string of
+static storage duration.
+
+A function whose domain is soft-rt pull runs its own loop:
+`mfdk_runtime_run_pull` calls `body` on the pull thread, and `body`
+drives each tick.
+
+```mermaid
+sequenceDiagram
+    participant body as C body
+    participant lib as libmfdk
+    loop until MFDK_STOPPED
+        body->>lib: mfdk_pull_next
+        alt run
+            body->>lib: mfdk_pull_run (process)
+            body->>lib: mfdk_pull_commit
+        else leave unrun
+            body->>lib: mfdk_pull_withhold
+        end
+    end
+    body-->>lib: return MFDK_OK
+```
+
+`mfdk_pull_withhold` leaves the tick to the clock thread, which
+withholds it; a tick that ran is committed. The ABI has no calls for
+command UI hints, devices or extensions in a declaration.
 
 ## Compatibility
 

@@ -1,5 +1,6 @@
-/* C functions the Rust tests of the C ABI run through the offline
- * harness, beside tests/c/tcgen.c. */
+/* C functions the Rust tests of the C ABI run: fx_copy and fx_events
+ * through the offline harness, beside tests/c/tcgen.c, and fx_audio and
+ * its pull loop on a lane over libmxl. */
 #include <stddef.h>
 #include <string.h>
 
@@ -93,3 +94,144 @@ const mfdk_function fx_copy = {
     .derive = cp_derive,
     .process = cp_process,
 };
+
+static const mfdk_field no_fields[] = {{0}};
+
+static mfdk_fn_result reduce(void* u, void* s, const mfdk_apply_ctx* c, uint32_t t, const void* a,
+                             mfdk_buf* r) {
+    (void)u, (void)s, (void)c, (void)t, (void)a, (void)r;
+    return MFDK_FN_OK;
+}
+
+static mfdk_status derive(void* u, const void* s, const void* c, void* p) {
+    (void)u, (void)s, (void)c, (void)p;
+    return MFDK_OK;
+}
+
+/* fx_events: copies the index each input event carries and a tick count
+ * kept in the signal state into an output event, adds a second event,
+ * calls every fifth tick suspect and writes no event at tick 4. */
+static mfdk_port EV_IN, EV_OUT;
+static const char* const EV_FORMATS[] = {"video/smpte291"};
+
+static mfdk_status ev_describe(void* user, mfdk_describer* d) {
+    (void)user;
+    mfdk_d_function(d, "fx_events", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .exec = MFDK_EXEC_HARD_RT,
+                                         .compute_us = 100});
+    mfdk_d_input(d, &(mfdk_input_desc){.struct_size = sizeof(mfdk_input_desc), .kind = MFDK_KIND_EVENT,
+                                       .name = "in", .formats = EV_FORMATS, .nformats = 1},
+                 &EV_IN);
+    mfdk_d_output(d,
+                  &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                      .kind = MFDK_KIND_EVENT, .name = "out", .domain = "d",
+                                      .format = "video/smpte291", .capacity = 4, .max_event_bytes = 16},
+                  &EV_OUT);
+    mfdk_d_signal_state(d, sizeof(uint64_t));
+    mfdk_d_state_class(d, MFDK_STATE_UNBOUNDED);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+static mfdk_outcome ev_process(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING {
+    (void)user, (void)params;
+    uint64_t* count = mfdk_tick_signal(t);
+    uint32_t n = 0;
+    mfdk_view ev = {.struct_size = sizeof ev};
+    if (count == NULL || mfdk_tick_input_events(t, EV_IN, &n) != MFDK_OK || n != 1 ||
+        mfdk_tick_input_event(t, EV_IN, 0, &ev) != MFDK_OK || ev.len != 8 ||
+        mfdk_tick_input_event(t, EV_IN, 1, &ev) != MFDK_ERR_ARG)
+        return MFDK_INVALID;
+    *count += 1;
+    mfdk_tick_info info = {.struct_size = sizeof info};
+    mfdk_tick_get_info(t, &info);
+    if (info.index == 4) return MFDK_WRITE;
+    uint8_t out[16];
+    memcpy(out, ev.data, 8);
+    memcpy(out + 8, count, 8);
+    if (mfdk_tick_output_event(t, EV_OUT, out, sizeof out) != MFDK_OK ||
+        mfdk_tick_output_event(t, EV_OUT, (const uint8_t*)"x", 1) != MFDK_OK)
+        return MFDK_INVALID;
+    uint8_t big[17] = {0};
+    if (mfdk_tick_output_event(t, EV_OUT, big, sizeof big) != MFDK_ERR_EVENT) return MFDK_INVALID;
+    if (info.index % 5 == 3) {
+        mfdk_tick_suspect(t, "every fifth");
+        return MFDK_SUSPECT;
+    }
+    return MFDK_WRITE;
+}
+
+const mfdk_function fx_events = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = ev_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = ev_process,
+};
+
+/* fx_audio: writes each sample of its one channel as the tick count its
+ * signal state keeps plus the first sample of its input. */
+static mfdk_port AU_IN, AU_OUT;
+static const char* const AU_FORMATS[] = {"audio/float32"};
+
+static mfdk_status au_describe(void* user, mfdk_describer* d) {
+    (void)user;
+    mfdk_d_function(d, "fx_audio", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "a",
+                                         .rate = {48000, 1}, .block = 480,
+                                         .exec = MFDK_EXEC_SOFT_RT_PULL, .compute_us = 100});
+    mfdk_d_input(d,
+                 &(mfdk_input_desc){.struct_size = sizeof(mfdk_input_desc), .kind = MFDK_KIND_AUDIO,
+                                    .name = "in", .formats = AU_FORMATS, .nformats = 1,
+                                    .fill = MFDK_FILL_SILENCE},
+                 &AU_IN);
+    mfdk_d_output(d,
+                  &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                      .kind = MFDK_KIND_AUDIO, .name = "out", .domain = "a",
+                                      .format = "audio/float32", .channels = 1},
+                  &AU_OUT);
+    mfdk_d_signal_state(d, sizeof(float));
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+static mfdk_outcome au_process(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING {
+    (void)user, (void)params;
+    float* count = mfdk_tick_signal(t);
+    mfdk_samples_mut s = {.struct_size = sizeof s};
+    if (mfdk_tick_output_samples(t, AU_OUT, 0, &s) != MFDK_OK || s.channels != 1) return MFDK_INVALID;
+    if (mfdk_tick_output_samples(t, AU_OUT, 1, &s) != MFDK_ERR_ARG) return MFDK_INVALID;
+    mfdk_tick_output_samples(t, AU_OUT, 0, &s);
+    mfdk_samples in = {.struct_size = sizeof in};
+    if (mfdk_tick_input_samples(t, AU_IN, 1, &in) != MFDK_ERR_ARG ||
+        mfdk_tick_input_samples(t, AU_IN, 0, &in) != MFDK_OK || in.channels != 1 || in.len0 < 4)
+        return MFDK_INVALID;
+    float first;
+    memcpy(&first, in.data0, 4);
+    *count += 1;
+    float value = *count + first;
+    for (size_t i = 0; i + 4 <= s.len0; i += 4) memcpy(s.data0 + i, &value, 4);
+    for (size_t i = 0; i + 4 <= s.len1; i += 4) memcpy(s.data1 + i, &value, 4);
+    return MFDK_WRITE;
+}
+
+const mfdk_function fx_audio = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = au_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = au_process,
+};
+
+/* The pull loop: runs and commits the first tick, leaves the second
+ * unrun for the clock thread to withhold, refuses to withhold a tick
+ * that ran, and returns. *fates gets the fate of each commit. */
+mfdk_status fx_audio_loop(void* user, mfdk_pull* pull) {
+    mfdk_fate* fates = user;
+    mfdk_pull_info info = {.struct_size = sizeof info};
+    if (mfdk_pull_next(pull, &info) != MFDK_OK || mfdk_pull_run(pull) != MFDK_OK) return MFDK_ERR_ARG;
+    if (mfdk_pull_withhold(pull) != MFDK_ERR_STATE) return MFDK_ERR_ARG;
+    if (mfdk_pull_commit(pull, &fates[0]) != MFDK_OK) return MFDK_ERR_ARG;
+    if (mfdk_pull_next(pull, &info) != MFDK_OK || mfdk_pull_withhold(pull) != MFDK_OK) return MFDK_ERR_ARG;
+    if (mfdk_pull_commit(pull, &fates[1]) != MFDK_ERR_STATE) return MFDK_ERR_ARG;
+    return MFDK_OK;
+}

@@ -20,9 +20,11 @@
  * - The library frees what it allocates and never the caller's memory.
  *   Strings are NUL-terminated UTF-8.
  * - Thread tags say where a call may be made: [init] on the main thread
- *   before mfdk_runtime_run and before any other thread exists; [main]
- *   on the main thread; [any] anywhere; [signal-safe] also from a signal
- *   handler; [apply] in reduce or derive; [tick] in process. A [tick]
+ *   before mfdk_runtime_run or mfdk_runtime_run_pull and before any other
+ *   thread exists; [main] on the main thread; [pull] on the thread a pull
+ *   body runs on, with the mfdk_pull it was given, while it runs; [any]
+ *   anywhere; [signal-safe] also from a signal handler; [apply] in reduce
+ *   or derive; [tick] in process. A [tick]
  *   call never blocks, allocates or locks, and is declared
  *   MFDK_NONBLOCKING.
  * - A negative mfdk_status is an error, a positive one an outcome.
@@ -48,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 1
+#define MFDK_ABI_MINOR 2
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -66,12 +68,14 @@ typedef int32_t mfdk_status;
 #define MFDK_OK 0
 #define MFDK_FILLED 1 /* the read failed; the view is the input's fill */
 #define MFDK_MISSING 2 /* no view: the read failed or nothing is there */
+#define MFDK_STOPPED 3 /* the pull host stops: the loop returns */
 #define MFDK_ERR_ARG (-1) /* a NULL pointer, a short struct_size, a bad value */
 #define MFDK_ERR_ABI (-2) /* another ABI major or a newer minor */
 #define MFDK_ERR_PANIC (-3) /* the library failed internally; the handle is dead */
 #define MFDK_ERR_DESCRIBE (-4) /* the declaration is refused; see the buffer or the log */
 #define MFDK_ERR_STATE (-5) /* not in this state, such as a second runtime */
-#define MFDK_ERR_PORT (-6) /* no such port of this direction */
+#define MFDK_ERR_PORT (-6) /* no such port of this direction and kind */
+#define MFDK_ERR_EVENT (-7) /* the envelope is full or the event too long */
 
 typedef struct mfdk_runtime mfdk_runtime;
 typedef struct mfdk_describer mfdk_describer;
@@ -163,9 +167,9 @@ typedef struct mfdk_profile_desc {
     uint32_t replicas_max;
 } mfdk_profile_desc;
 
-/* Execution classes. mfdk_runtime_run runs a hard-rt domain; no runtime
- * call runs a control domain. Every class describes and runs golden
- * mode. */
+/* Execution classes. mfdk_runtime_run runs a hard-rt domain and
+ * mfdk_runtime_run_pull a soft-rt-pull one; no runtime call runs a
+ * control domain. Every class describes and runs golden mode. */
 typedef uint32_t mfdk_exec;
 #define MFDK_EXEC_DEFAULT 0 /* soft-rt pull for a tick of 10 ms or more, else hard-rt */
 #define MFDK_EXEC_HARD_RT 1
@@ -188,6 +192,8 @@ typedef struct mfdk_domain_desc {
 typedef uint32_t mfdk_kind;
 #define MFDK_KIND_VIDEO 1
 #define MFDK_KIND_DATA 2
+#define MFDK_KIND_AUDIO 3
+#define MFDK_KIND_EVENT 4
 
 /* Fills. */
 typedef uint32_t mfdk_fill;
@@ -196,6 +202,8 @@ typedef uint32_t mfdk_fill;
 #define MFDK_FILL_REPEAT 2
 #define MFDK_FILL_BLACK 3
 #define MFDK_FILL_EMPTY 4
+#define MFDK_FILL_SILENCE 5
+#define MFDK_FILL_CONSTANT 6
 
 typedef struct mfdk_input_desc {
     uint32_t struct_size;
@@ -242,6 +250,12 @@ typedef struct mfdk_output_desc {
     const char* height_param;
     const char* follow;
     mfdk_interlace interlace;
+    /* Audio: the channels, a parameter's name or a number. */
+    const char* channels_param;
+    uint32_t channels;
+    /* Events: at most capacity events of max_event_bytes each a tick. */
+    uint32_t capacity;
+    uint32_t max_event_bytes;
 } mfdk_output_desc;
 
 /* Apply modes, roles, locks and late handling of a command. */
@@ -291,6 +305,20 @@ mfdk_status mfdk_d_parameters(mfdk_describer* d, const mfdk_field* fields, uint3
 mfdk_status mfdk_d_state(mfdk_describer* d, uint32_t version, const mfdk_field* fields, uint32_t n,
                          size_t size);
 mfdk_status mfdk_d_state_max_bytes(mfdk_describer* d, uint64_t max_bytes);
+/* The signal state: size bytes, zero at start, that process keeps across
+ * ticks through mfdk_tick_signal; at most the state's bound,
+ * mfdk_d_state_max_bytes or 1 MiB. Only MFDK_STATE_UNBOUNDED hands it to
+ * a joining replica: a stateless function's joiner starts it at zero, so
+ * its output depends on it only under MFDK_STATE_UNBOUNDED. */
+mfdk_status mfdk_d_signal_state(mfdk_describer* d, size_t size);
+/* How a joining replica catches up: from a snapshot at the next tick, or
+ * by replaying the log after it is handed the signal state of one in the
+ * set, which therefore holds no pointers. An unbounded function has no
+ * soft-rt pull domain. */
+typedef uint32_t mfdk_state_class;
+#define MFDK_STATE_STATELESS 0
+#define MFDK_STATE_UNBOUNDED 1
+mfdk_status mfdk_d_state_class(mfdk_describer* d, mfdk_state_class class_);
 mfdk_status mfdk_d_command(mfdk_describer* d, const mfdk_command_desc* command);
 
 /* ---- The function ----------------------------------------------------- */
@@ -304,6 +332,8 @@ typedef uint32_t mfdk_outcome;
 #define MFDK_WRITE 0 /* valid content */
 #define MFDK_INVALID 1 /* invalid by the function's own rule, alike on every replica */
 #define MFDK_SUSPECT 2 /* a failure only this replica sees */
+/* Any other value is MFDK_SUSPECT. A SUSPECT tick's reason is the one
+ * mfdk_tick_suspect gave, or "suspect". */
 
 /* The state, parameters and arguments are the C structs their field
  * tables describe, in buffers the library allocates aligned to 16 bytes. */
@@ -372,8 +402,51 @@ mfdk_status mfdk_runtime_create(const mfdk_runtime_config* config, mfdk_runtime*
  * --mfdk-golden, or prints the descriptor with --mfdk-describe, reading
  * the process's arguments. Writes the code the process exits with.
  * Runs a hard-rt domain only: MFDK_ERR_STATE for another, logged as
- * c_abi.refused, unless in golden mode or printing the descriptor. */
+ * c_abi.refused with the call that runs it, unless in golden mode or
+ * printing the descriptor. */
 mfdk_status mfdk_runtime_run(mfdk_runtime* rt, int32_t* exit_code);
+/* The soft-rt pull host. body is the function's loop: it takes each tick
+ * with mfdk_pull_next, runs process with mfdk_pull_run and commits with
+ * mfdk_pull_commit, until a call returns MFDK_STOPPED, and then returns
+ * MFDK_OK. Any other return ends the process as a fault at the last tick
+ * it took. All [pull]: on the thread body runs on. */
+typedef struct mfdk_pull mfdk_pull;
+typedef mfdk_status (*mfdk_pull_body)(void* user, mfdk_pull* pull);
+
+typedef struct mfdk_pull_info {
+    uint32_t struct_size;
+    uint64_t index; /* the tick's index */
+    bool late; /* past its last instant: process runs into scratch */
+} mfdk_pull_info;
+
+/* What became of a committed tick. */
+typedef uint32_t mfdk_fate;
+#define MFDK_FATE_PENDING 0 /* the clock thread writes it and reports it */
+#define MFDK_FATE_COMMITTED 1
+#define MFDK_FATE_LATE 2 /* a singleton past its bound: a deadline miss */
+#define MFDK_FATE_INVALID 3 /* committed INVALID by the function's rule */
+#define MFDK_FATE_FILLED 4 /* written with each output's fill */
+#define MFDK_FATE_WITHHELD 5
+
+/* [main] As mfdk_runtime_run, for a function whose domain is soft-rt-pull:
+ * body runs on the pull thread. MFDK_ERR_STATE for another class, as
+ * mfdk_runtime_run. */
+mfdk_status mfdk_runtime_run_pull(mfdk_runtime* rt, mfdk_pull_body body, void* user,
+                                  int32_t* exit_code);
+/* [pull] The next tick: MFDK_OK, or MFDK_STOPPED. The tick before it is
+ * committed first, unless it was committed or withheld. */
+mfdk_status mfdk_pull_next(mfdk_pull* p, mfdk_pull_info* out);
+/* [pull] The calls below act on the tick mfdk_pull_next handed out, and
+ * return MFDK_ERR_STATE once it is committed or withheld. */
+/* [pull] Runs process over the tick, once: MFDK_OK, or MFDK_STOPPED. */
+mfdk_status mfdk_pull_run(mfdk_pull* p);
+/* [pull] Commits the tick and writes what became of it to out, if not
+ * NULL. */
+mfdk_status mfdk_pull_commit(mfdk_pull* p, mfdk_fate* out);
+/* [pull] Leaves the tick unrun: the clock thread withholds it, and
+ * reports it late. MFDK_ERR_STATE once it ran. */
+mfdk_status mfdk_pull_withhold(mfdk_pull* p);
+
 /* [signal-safe] Stops the runtime as a SIGTERM does. */
 mfdk_status mfdk_runtime_request_stop(mfdk_runtime* rt);
 /* [main] */
@@ -434,6 +507,53 @@ mfdk_status mfdk_tick_input_state(mfdk_tick* t, mfdk_port input,
 /* [tick] The input's flow and offset, or MFDK_MISSING. */
 mfdk_status mfdk_tick_input_source(mfdk_tick* t, mfdk_port input,
                                    mfdk_source* out) MFDK_NONBLOCKING;
+
+/* One channel of an audio block: 32-bit float samples as bytes, in two
+ * parts, the second empty unless the block wraps around the flow's ring. */
+typedef struct mfdk_samples {
+    uint32_t struct_size;
+    uint32_t channels; /* the port's channels */
+    const uint8_t* data0;
+    size_t len0;
+    const uint8_t* data1;
+    size_t len1;
+} mfdk_samples;
+
+typedef struct mfdk_samples_mut {
+    uint32_t struct_size;
+    uint32_t channels;
+    uint8_t* data0;
+    size_t len0;
+    uint8_t* data1;
+    size_t len1;
+} mfdk_samples_mut;
+
+/* [tick] A channel of an audio input's block: MFDK_OK, MFDK_FILLED or
+ * MFDK_MISSING; MFDK_ERR_ARG past the port's channels. */
+mfdk_status mfdk_tick_input_samples(mfdk_tick* t, mfdk_port input, uint32_t channel,
+                                    mfdk_samples* out) MFDK_NONBLOCKING;
+/* [tick] A channel of an audio output's block, written in place;
+ * MFDK_ERR_ARG past the port's channels. */
+mfdk_status mfdk_tick_output_samples(mfdk_tick* t, mfdk_port output, uint32_t channel,
+                                     mfdk_samples_mut* out) MFDK_NONBLOCKING;
+/* [tick] How many events an event input's grain holds: MFDK_OK,
+ * MFDK_FILLED or MFDK_MISSING. */
+mfdk_status mfdk_tick_input_events(mfdk_tick* t, mfdk_port input,
+                                   uint32_t* count) MFDK_NONBLOCKING;
+/* [tick] The event at index of an event input's grain; MFDK_ERR_ARG
+ * past the count. */
+mfdk_status mfdk_tick_input_event(mfdk_tick* t, mfdk_port input, uint32_t index,
+                                  mfdk_view* out) MFDK_NONBLOCKING;
+/* [tick] Appends an event to an event output's grain: MFDK_ERR_EVENT
+ * past the output's capacity or event size. A grain without one carries
+ * an empty envelope. */
+mfdk_status mfdk_tick_output_event(mfdk_tick* t, mfdk_port output, const uint8_t* data,
+                                   size_t len) MFDK_NONBLOCKING;
+/* [tick] The signal state of mfdk_d_signal_state, or NULL without one. */
+void* mfdk_tick_signal(mfdk_tick* t) MFDK_NONBLOCKING;
+/* [tick] The reason process gives with MFDK_SUSPECT. reason has static
+ * storage duration, such as a string literal. */
+mfdk_status mfdk_tick_suspect(mfdk_tick* t, const char* reason) MFDK_NONBLOCKING;
 
 #ifdef __cplusplus
 }

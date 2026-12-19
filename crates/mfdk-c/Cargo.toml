@@ -15,6 +15,8 @@ libc = "0.2.191"
 mfdk = { path = "../mfdk" }
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-obs = { path = "../mfdk-obs" }
+mfdk-rt = { path = "../mfdk-rt" }
+mfdk-time = { path = "../mfdk-time" }
 serde_json = "1"
 
 [build-dependencies]
@@ -24,3 +26,5 @@ cc = "1.14.0"
 mfdk = { path = "../mfdk", features = ["harness"] }
 mfdk-example-timecode = { path = "../../examples/timecode" }
 mfdk-time = { path = "../mfdk-time", features = ["harness"] }
+mfdk-mxl = { path = "../mfdk-mxl" }
+mxl-sys = { path = "../mxl-sys" }

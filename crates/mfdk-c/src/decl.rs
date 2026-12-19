@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use mfdk::AsValue;
 use mfdk::{
     Describe, Domain, Exec, Expr, Fill, Geometry, Identity, In, Interlace, Mode, Nmos, Out,
-    Profile, Rate, Rational, Role,
+    Profile, Rate, Rational, Role, StateClass,
 };
 use mfdk_describe::codec::Error;
 use mfdk_describe::declare::{self, ApplyMode, Command, Late, Lock, Timing};
@@ -165,6 +165,11 @@ pub struct Decl {
     pub commands: Vec<CCommand>,
     pub inputs: Vec<&'static str>,
     pub outputs: Vec<&'static str>,
+    /// Each input's and output's kind, by port.
+    pub input_kinds: Vec<mfdk_kind>,
+    pub output_kinds: Vec<mfdk_kind>,
+    /// The signal state's bytes.
+    pub signal: usize,
     pub domains: Vec<&'static str>,
 }
 
@@ -511,6 +516,15 @@ pub struct Describer {
     pub commands: Vec<CCommand>,
     pub inputs: Vec<&'static str>,
     pub outputs: Vec<&'static str>,
+    /// Each input's and output's kind, by port.
+    pub input_kinds: Vec<mfdk_kind>,
+    pub output_kinds: Vec<mfdk_kind>,
+    /// The signal state's bytes.
+    pub signal: usize,
+    /// Whether a joiner is handed the signal state.
+    pub unbounded: bool,
+    /// The state's bound, if declared.
+    pub state_max: Option<u64>,
     pub domains: Vec<&'static str>,
     pub error: Option<String>,
 }
@@ -548,6 +562,18 @@ pub fn declare(table: mfdk_function) -> Result<Decl, String> {
     }
     let (name, compute_version) = d.name.ok_or("describe calls mfdk_d_function")?;
     let (state_version, state) = d.state.ok_or("describe calls mfdk_d_state")?;
+    let bound = d
+        .state_max
+        .unwrap_or(mfdk_describe::codec::DEFAULT_MAX_STATE_BYTES);
+    if d.signal as u64 > bound {
+        return Err(format!(
+            "a signal state of {} bytes is larger than the state's bound of {bound}",
+            d.signal
+        ));
+    }
+    if d.unbounded {
+        d.describe.signal_state_max_bytes(d.signal as u64);
+    }
     Ok(Decl {
         table: Table(table),
         name,
@@ -562,6 +588,9 @@ pub fn declare(table: mfdk_function) -> Result<Decl, String> {
         commands: d.commands,
         inputs: d.inputs,
         outputs: d.outputs,
+        input_kinds: d.input_kinds,
+        output_kinds: d.output_kinds,
+        signal: d.signal,
         domains: d.domains,
     })
 }
@@ -727,8 +756,22 @@ fn fill(f: mfdk_fill) -> Result<Option<Fill>, String> {
         MFDK_FILL_REPEAT => Some(Fill::Repeat),
         MFDK_FILL_BLACK => Some(Fill::Black),
         MFDK_FILL_EMPTY => Some(Fill::Empty),
+        MFDK_FILL_SILENCE => Some(Fill::Silence),
+        MFDK_FILL_CONSTANT => Some(Fill::Constant),
         other => return Err(format!("no fill {other}")),
     })
+}
+
+/// The header's code of `f`.
+pub fn fill_code(f: Fill) -> mfdk_fill {
+    match f {
+        Fill::None => MFDK_FILL_NONE,
+        Fill::Repeat => MFDK_FILL_REPEAT,
+        Fill::Black => MFDK_FILL_BLACK,
+        Fill::Empty => MFDK_FILL_EMPTY,
+        Fill::Silence => MFDK_FILL_SILENCE,
+        Fill::Constant => MFDK_FILL_CONSTANT,
+    }
 }
 
 /// # Safety
@@ -756,6 +799,8 @@ pub unsafe extern "C" fn mfdk_d_input(
         let decl = match x.kind {
             MFDK_KIND_VIDEO => b.describe.input(In::<mfdk::Video>::new(name)),
             MFDK_KIND_DATA => b.describe.input(In::<mfdk::Data>::new(name)),
+            MFDK_KIND_AUDIO => b.describe.input(In::<mfdk::Audio>::new(name)),
+            MFDK_KIND_EVENT => b.describe.input(In::<mfdk::Event>::new(name)),
             other => return Err(format!("input {name}: no kind {other}")),
         };
         if !formats.is_empty() {
@@ -770,6 +815,7 @@ pub unsafe extern "C" fn mfdk_d_input(
         // SAFETY: out is not NULL and the caller's.
         unsafe { out.write(b.inputs.len() as mfdk_port) };
         b.inputs.push(name);
+        b.input_kinds.push(x.kind);
         Ok(())
     })
 }
@@ -803,13 +849,18 @@ pub unsafe extern "C" fn mfdk_d_output(
             let follow = opt_text(x.follow, "follow")?;
             let w = expr(x.width, x.width_param, "width_param")?;
             let h = expr(x.height, x.height_param, "height_param")?;
-            let geometry = match (follow, w, h) {
-                (Some(src), None, None) => Some(Geometry::follow(In::new(src))),
-                (None, Some(w), Some(h)) => Some(Geometry::video(w, h)),
-                (None, None, None) => None,
+            let channels = match x.kind {
+                MFDK_KIND_AUDIO => expr(x.channels, x.channels_param, "channels_param")?,
+                _ => None,
+            };
+            let geometry = match (follow, w, h, channels) {
+                (Some(src), None, None, None) => Some(Geometry::follow(In::new(src))),
+                (None, Some(w), Some(h), None) => Some(Geometry::video(w, h)),
+                (None, None, None, Some(c)) => Some(Geometry::audio(c)),
+                (None, None, None, None) => None,
                 _ => {
                     return Err(format!(
-                        "output {name}: a geometry is width and height, or follow"
+                        "output {name}: a geometry is width and height, follow, or channels"
                     ));
                 }
             };
@@ -832,6 +883,8 @@ pub unsafe extern "C" fn mfdk_d_output(
         let decl = match x.kind {
             MFDK_KIND_VIDEO => b.describe.output(Out::<mfdk::Video>::new(name)),
             MFDK_KIND_DATA => b.describe.output(Out::<mfdk::Data>::new(name)),
+            MFDK_KIND_AUDIO => b.describe.output(Out::<mfdk::Audio>::new(name)),
+            MFDK_KIND_EVENT => b.describe.output(Out::<mfdk::Event>::new(name)),
             other => return Err(format!("output {name}: no kind {other}")),
         };
         if let Some(domain) = domain {
@@ -862,12 +915,16 @@ pub unsafe extern "C" fn mfdk_d_output(
         if let Some(g) = geometry {
             decl.geometry(g);
         }
+        if x.kind == MFDK_KIND_EVENT && (x.capacity != 0 || x.max_event_bytes != 0) {
+            decl.capacity(x.capacity, x.max_event_bytes);
+        }
         if x.nmos {
             decl.nmos_sender();
         }
         // SAFETY: out is not NULL and the caller's.
         unsafe { out.write(b.outputs.len() as mfdk_port) };
         b.outputs.push(name);
+        b.output_kinds.push(x.kind);
         Ok(())
     })
 }
@@ -915,6 +972,36 @@ pub unsafe extern "C" fn mfdk_d_state_max_bytes(
 ) -> mfdk_status {
     describe_call!(d, |b| {
         b.describe.state_max_bytes(max_bytes);
+        b.state_max = Some(max_bytes);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_d_state_class(
+    d: *mut mfdk_describer,
+    class_: mfdk_state_class,
+) -> mfdk_status {
+    describe_call!(d, |b| {
+        let class = match class_ {
+            MFDK_STATE_STATELESS => StateClass::Stateless,
+            MFDK_STATE_UNBOUNDED => StateClass::Unbounded,
+            other => return Err(format!("no state class {other}")),
+        };
+        b.describe.state_class(class);
+        b.unbounded = class == StateClass::Unbounded;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_d_signal_state(d: *mut mfdk_describer, size: usize) -> mfdk_status {
+    describe_call!(d, |b| {
+        b.signal = size;
         Ok(())
     })
 }
@@ -1003,4 +1090,20 @@ pub unsafe extern "C" fn mfdk_d_command(
 /// The pointer C passes as `user`, for a closure that needs it as data.
 pub fn user(decl: &Decl) -> *mut c_void {
     decl.table.0.user
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // An input's fill reads back as the code it was declared with.
+    #[test]
+    fn every_fill_code_round_trips() {
+        for code in MFDK_FILL_NONE..=MFDK_FILL_CONSTANT {
+            let f = fill(code).unwrap().unwrap();
+            assert_eq!(fill_code(f), code, "{f:?}");
+        }
+        assert_eq!(fill(MFDK_FILL_DEFAULT), Ok(None));
+        assert!(fill(MFDK_FILL_CONSTANT + 1).is_err());
+    }
 }
