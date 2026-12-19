@@ -1,0 +1,435 @@
+/*
+ * mfdk.h: the C ABI of the Media Function Development Kit.
+ *
+ * A C function fills one mfdk_function: its describe callback declares
+ * what the function is, reduce applies a command to the state, derive
+ * turns the state into the parameters each tick reads, and process
+ * computes one tick. main creates a runtime over it and runs it.
+ *
+ * Rules:
+ * - Every struct starts with struct_size, which the caller sets to
+ *   sizeof the struct it was compiled with. The header grows only by
+ *   adding members at the end of a struct and by adding functions; the
+ *   library reads the members struct_size covers and takes the rest as
+ *   zero. A member added later starts at or after the struct's sizeof
+ *   in the release before it, with explicit padding where needed, so it
+ *   never lies in an older caller's tail padding; zero is its earlier
+ *   behaviour. In an array of mfdk_field, each element is struct_size
+ *   bytes long.
+ * - Handles are opaque and only the library creates and frees them.
+ * - The library frees what it allocates and never the caller's memory.
+ *   Strings are NUL-terminated UTF-8.
+ * - Thread tags say where a call may be made: [init] on the main thread
+ *   before mfdk_runtime_run and before any other thread exists; [main]
+ *   on the main thread; [any] anywhere; [signal-safe] also from a signal
+ *   handler; [apply] in reduce or derive; [tick] in process. A [tick]
+ *   call never blocks, allocates or locks, and is declared
+ *   MFDK_NONBLOCKING.
+ * - A negative mfdk_status is an error, a positive one an outcome.
+ */
+#ifndef MFDK_H
+#define MFDK_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The ABI this header declares. mfdk_runtime_create refuses another major
+ * and a newer minor than the library's. */
+#define MFDK_ABI_MAJOR 0
+#define MFDK_ABI_MINOR 1
+
+/* Clang's nonblocking function effect where the compiler has it. With
+ * -Wfunction-effects, clang warns where a function declared with it
+ * calls one without it. */
+#if defined(__has_attribute)
+#if __has_attribute(nonblocking)
+#define MFDK_NONBLOCKING __attribute__((nonblocking))
+#endif
+#endif
+#ifndef MFDK_NONBLOCKING
+#define MFDK_NONBLOCKING
+#endif
+
+typedef int32_t mfdk_status;
+#define MFDK_OK 0
+#define MFDK_FILLED 1 /* the read failed; the view is the input's fill */
+#define MFDK_MISSING 2 /* no view: the read failed or nothing is there */
+#define MFDK_ERR_ARG (-1) /* a NULL pointer, a short struct_size, a bad value */
+#define MFDK_ERR_ABI (-2) /* another ABI major or a newer minor */
+#define MFDK_ERR_PANIC (-3) /* the library failed internally; the handle is dead */
+#define MFDK_ERR_DESCRIBE (-4) /* the declaration is refused; see the buffer or the log */
+#define MFDK_ERR_STATE (-5) /* not in this state, such as a second runtime */
+#define MFDK_ERR_PORT (-6) /* no such port of this direction */
+
+typedef struct mfdk_runtime mfdk_runtime;
+typedef struct mfdk_describer mfdk_describer;
+typedef struct mfdk_apply_ctx mfdk_apply_ctx;
+typedef struct mfdk_tick mfdk_tick;
+typedef struct mfdk_buf mfdk_buf;
+
+/* A port: the number mfdk_d_input or mfdk_d_output gives it, counted per
+ * direction from 0 in declaration order. */
+typedef uint32_t mfdk_port;
+
+typedef struct mfdk_rational {
+    int64_t numerator;
+    int64_t denominator;
+} mfdk_rational;
+
+/* ---- Buffers ---------------------------------------------------------- */
+
+/* [any] An empty buffer, or NULL without memory. */
+mfdk_buf* mfdk_buf_new(void);
+/* [any] */
+void mfdk_buf_free(mfdk_buf* buf);
+/* [any] The bytes, valid until the buffer changes or is freed. */
+const uint8_t* mfdk_buf_data(const mfdk_buf* buf, size_t* len);
+/* [apply][any] Replaces the content with len bytes of text. */
+mfdk_status mfdk_buf_set(mfdk_buf* buf, const char* text, size_t len);
+
+/* ---- Declaration ------------------------------------------------------ */
+
+/* Field types: the fixed-size part of the declaration vocabulary. */
+typedef uint32_t mfdk_type;
+#define MFDK_T_BOOL 1 /* bool */
+#define MFDK_T_U8 2
+#define MFDK_T_U16 3
+#define MFDK_T_U32 4
+#define MFDK_T_U64 5
+#define MFDK_T_I8 6
+#define MFDK_T_I16 7
+#define MFDK_T_I32 8
+#define MFDK_T_I64 9
+#define MFDK_T_IDX 10 /* uint64_t, a media index */
+#define MFDK_T_RATIONAL 11 /* mfdk_rational */
+#define MFDK_T_STRUCT 12 /* a nested struct: fields, nfields, type_name */
+
+/* A parameter's change class. */
+typedef uint32_t mfdk_change;
+#define MFDK_CHANGE_ROLL 1
+#define MFDK_CHANGE_KEY 2
+#define MFDK_CHANGE_BREAKING 3
+
+/* One member of a C struct that crosses the ABI: parameters, state,
+ * command arguments. The core encodes it canonically, so a C struct and a
+ * Rust struct of the same declaration encode alike. */
+typedef struct mfdk_field {
+    uint32_t struct_size;
+    mfdk_type type;
+    const char* name;
+    size_t offset; /* offsetof the member */
+    /* The default as JSON, a rational also as "n/d"; NULL: required for
+     * an argument, the type's zero for a state field. A parameter needs
+     * one. */
+    const char* default_json;
+    mfdk_change change; /* parameters only */
+    bool has_range; /* integers: the values range_min to range_max */
+    int64_t range_min;
+    int64_t range_max;
+    const mfdk_rational* rates; /* a rational parameter's allowed rates */
+    uint32_t nrates;
+    bool provisional; /* the default is not decided yet */
+    bool view_skip; /* state: left out of the view a client reads */
+    const struct mfdk_field* fields; /* MFDK_T_STRUCT */
+    uint32_t nfields;
+    const char* type_name; /* MFDK_T_STRUCT: the name of the nested type */
+    const char* doc;
+} mfdk_field;
+
+/* Modes a booking can run in. */
+#define MFDK_MODE_SINGLETON 1u
+#define MFDK_MODE_LOCKSTEP 2u
+#define MFDK_MODE_TWO_PLUS_WITNESS 4u
+
+typedef struct mfdk_profile_desc {
+    uint32_t struct_size;
+    uint32_t modes; /* MFDK_MODE_* bits; 0: the singleton */
+    uint32_t default_mode; /* one MFDK_MODE_* bit; 0: the MFDK's default */
+    bool persistent; /* a singleton keeps its state across restarts */
+    uint32_t replicas_default; /* lockstep N; all three 0: the MFDK's */
+    uint32_t replicas_min;
+    uint32_t replicas_max;
+} mfdk_profile_desc;
+
+/* Execution classes. mfdk_runtime_run runs a hard-rt domain; no runtime
+ * call runs a control domain. Every class describes and runs golden
+ * mode. */
+typedef uint32_t mfdk_exec;
+#define MFDK_EXEC_DEFAULT 0 /* soft-rt pull for a tick of 10 ms or more, else hard-rt */
+#define MFDK_EXEC_HARD_RT 1
+#define MFDK_EXEC_SOFT_RT_PULL 2
+#define MFDK_EXEC_CONTROL 3
+
+typedef struct mfdk_domain_desc {
+    uint32_t struct_size;
+    const char* name;
+    const char* rate_param; /* a top-level rational parameter, or NULL */
+    mfdk_rational rate; /* the rate when rate_param is NULL */
+    uint32_t block; /* grains or samples per tick; 0: 1 */
+    mfdk_exec exec;
+    uint32_t depth; /* ticks in flight, 1 to 3; 0: 1 */
+    uint32_t compute_us; /* p99.99 compute per tick */
+    uint64_t params_pool_max_bytes; /* 0: the MFDK's default */
+} mfdk_domain_desc;
+
+/* Port kinds a C function reads and writes. */
+typedef uint32_t mfdk_kind;
+#define MFDK_KIND_VIDEO 1
+#define MFDK_KIND_DATA 2
+
+/* Fills. */
+typedef uint32_t mfdk_fill;
+#define MFDK_FILL_DEFAULT 0
+#define MFDK_FILL_NONE 1
+#define MFDK_FILL_REPEAT 2
+#define MFDK_FILL_BLACK 3
+#define MFDK_FILL_EMPTY 4
+
+typedef struct mfdk_input_desc {
+    uint32_t struct_size;
+    mfdk_kind kind;
+    const char* name;
+    const char* const* formats; /* the formats it takes */
+    uint32_t nformats;
+    mfdk_fill fill;
+    bool nmos; /* an NMOS receiver */
+} mfdk_input_desc;
+
+typedef uint32_t mfdk_identity;
+#define MFDK_L2 1 /* equal by fingerprint on every replica */
+#define MFDK_L3 2 /* equal bit for bit on every replica */
+
+typedef uint32_t mfdk_interlace;
+#define MFDK_PROGRESSIVE 0
+#define MFDK_TFF 1
+#define MFDK_BFF 2
+
+/* An ancillary data packet a data output carries. */
+typedef struct mfdk_anc {
+    uint8_t did;
+    uint8_t sdid;
+} mfdk_anc;
+
+typedef struct mfdk_output_desc {
+    uint32_t struct_size;
+    mfdk_kind kind;
+    const char* name;
+    const char* domain;
+    const char* format;
+    mfdk_identity identity;
+    uint32_t max_bytes; /* data: the bytes written; 0: the grain */
+    const mfdk_anc* anc; /* data: the packets written */
+    uint32_t nanc;
+    mfdk_fill fill;
+    bool nmos; /* an NMOS sender */
+    /* Video geometry: width and height, each a literal or a parameter, or
+     * that of the input named follow. */
+    uint32_t width;
+    uint32_t height;
+    const char* width_param;
+    const char* height_param;
+    const char* follow;
+    mfdk_interlace interlace;
+} mfdk_output_desc;
+
+/* Apply modes, roles, locks and late handling of a command. */
+#define MFDK_APPLY_IMMEDIATE 1u
+#define MFDK_APPLY_ABSOLUTE 2u
+#define MFDK_APPLY_RELATIVE 4u
+#define MFDK_LATE_EARLIEST 0
+#define MFDK_LATE_REJECT 1
+#define MFDK_LOCK_NONE 0
+#define MFDK_LOCK_SCHEDULED 1
+#define MFDK_ROLE_OPERATOR 0
+#define MFDK_ROLE_VIEWER 1
+#define MFDK_ROLE_ADMIN 2
+
+typedef struct mfdk_command_desc {
+    uint32_t struct_size;
+    uint32_t type_id; /* the cmd_type reduce receives */
+    const char* name;
+    const mfdk_field* args;
+    uint32_t nargs;
+    size_t args_size; /* sizeof the arguments struct */
+    const char* const* keys; /* JSON Pointers into the state it writes */
+    uint32_t nkeys;
+    const char* const* affects; /* outputs it affects; NULL: every one */
+    uint32_t naffects;
+    uint32_t modes; /* MFDK_APPLY_* bits; 0: every mode */
+    uint64_t max_ahead_ms; /* 0: 300000 */
+    uint32_t late;
+    uint32_t lock;
+    uint32_t role;
+    const char* doc;
+} mfdk_command_desc;
+
+/* [init] Each call declares as its Rust builder counterpart does. A
+ * refusal is MFDK_ERR_ARG; the declaration as a whole is checked when the
+ * describe callback returns. */
+mfdk_status mfdk_d_function(mfdk_describer* d, const char* name, uint32_t compute_version);
+#define MFDK_NMOS_IS04 1u
+#define MFDK_NMOS_IS05 2u
+#define MFDK_NMOS_IS12 4u
+mfdk_status mfdk_d_nmos(mfdk_describer* d, uint32_t interfaces);
+mfdk_status mfdk_d_profile(mfdk_describer* d, const mfdk_profile_desc* profile);
+mfdk_status mfdk_d_domain(mfdk_describer* d, const mfdk_domain_desc* domain);
+mfdk_status mfdk_d_input(mfdk_describer* d, const mfdk_input_desc* input, mfdk_port* out);
+mfdk_status mfdk_d_output(mfdk_describer* d, const mfdk_output_desc* output, mfdk_port* out);
+mfdk_status mfdk_d_parameters(mfdk_describer* d, const mfdk_field* fields, uint32_t n, size_t size);
+mfdk_status mfdk_d_state(mfdk_describer* d, uint32_t version, const mfdk_field* fields, uint32_t n,
+                         size_t size);
+mfdk_status mfdk_d_state_max_bytes(mfdk_describer* d, uint64_t max_bytes);
+mfdk_status mfdk_d_command(mfdk_describer* d, const mfdk_command_desc* command);
+
+/* ---- The function ----------------------------------------------------- */
+
+typedef uint32_t mfdk_fn_result;
+#define MFDK_FN_OK 0
+#define MFDK_FN_REJECT 1 /* the command is refused alike on every replica */
+#define MFDK_FN_FAULT 2 /* a failure of this replica: nothing is applied */
+
+typedef uint32_t mfdk_outcome;
+#define MFDK_WRITE 0 /* valid content */
+#define MFDK_INVALID 1 /* invalid by the function's own rule, alike on every replica */
+#define MFDK_SUSPECT 2 /* a failure only this replica sees */
+
+/* The state, parameters and arguments are the C structs their field
+ * tables describe, in buffers the library allocates aligned to 16 bytes. */
+typedef struct mfdk_function {
+    uint32_t struct_size;
+    void* user; /* passed to every callback */
+    size_t params_size; /* sizeof what derive writes */
+    /* [init] Declares the function; pure, reads no environment. */
+    mfdk_status (*describe)(void* user, mfdk_describer* d);
+    /* [apply] Applies one command to the state at its apply point. Writes
+     * a rejection code into reason. No clock, I/O or randomness. */
+    mfdk_fn_result (*reduce)(void* user, void* state, const mfdk_apply_ctx* ctx, uint32_t cmd_type,
+                             const void* cmd, mfdk_buf* reason);
+    /* [apply] The parameters each tick reads, from the state and the
+     * configuration; another status than MFDK_OK is a fault. */
+    mfdk_status (*derive)(void* user, const void* state, const void* config, void* params);
+    /* [tick] One tick of the domain. */
+    mfdk_outcome (*process)(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING;
+    /* [any] Refuses a configuration that cannot run with a reason, or
+     * returns MFDK_OK; NULL accepts every one. Pure. */
+    mfdk_status (*plan)(void* user, const void* config, mfdk_buf* reason);
+} mfdk_function;
+
+/* [any] The descriptor of fn, canonical JSON, the bytes a Rust function
+ * with the same declaration produces. MFDK_ERR_DESCRIBE writes the reason
+ * into out instead. MFDK_ERR_STATE while a runtime exists. */
+mfdk_status mfdk_describe_json(const mfdk_function* fn, mfdk_buf* out);
+
+/* ---- The apply context ------------------------------------------------ */
+
+/* [apply] The configuration, the C struct of the parameters. */
+const void* mfdk_apply_config(const mfdk_apply_ctx* ctx);
+/* [apply] The first index of domain at or after the apply point. */
+mfdk_status mfdk_apply_index(const mfdk_apply_ctx* ctx, const char* domain, uint64_t* index);
+/* [apply] The indices of domain that start within ms of that index. */
+mfdk_status mfdk_apply_samples(const mfdk_apply_ctx* ctx, const char* domain, uint64_t ms,
+                               uint64_t* count);
+
+/* ---- The runtime ------------------------------------------------------ */
+
+typedef struct mfdk_version {
+    uint32_t struct_size;
+    uint32_t abi_major;
+    uint32_t abi_minor;
+    const char* version; /* the MFDK release, static */
+} mfdk_version;
+
+/* [any] */
+mfdk_status mfdk_get_version(mfdk_version* out);
+
+typedef struct mfdk_runtime_config {
+    uint32_t struct_size;
+    uint32_t abi_major; /* MFDK_ABI_MAJOR */
+    uint32_t abi_minor; /* MFDK_ABI_MINOR */
+    const mfdk_function* function; /* outlives the runtime */
+} mfdk_runtime_config;
+
+/* [init] Checks the ABI, declares the function and blocks SIGTERM,
+ * SIGINT and SIGHUP, which the runtime takes. Ignores SIGPIPE unless the
+ * program set an action for it, so a write to a connection a peer closed
+ * fails with EPIPE instead of ending the process. One runtime per process.
+ * MFDK_ERR_DESCRIBE for a declaration refused, or one with a control
+ * domain; the reason is logged as c_abi.refused. */
+mfdk_status mfdk_runtime_create(const mfdk_runtime_config* config, mfdk_runtime** out);
+/* [main] Runs the function until a SIGTERM, or golden mode with
+ * --mfdk-golden, or prints the descriptor with --mfdk-describe, reading
+ * the process's arguments. Writes the code the process exits with.
+ * Runs a hard-rt domain only: MFDK_ERR_STATE for another, logged as
+ * c_abi.refused, unless in golden mode or printing the descriptor. */
+mfdk_status mfdk_runtime_run(mfdk_runtime* rt, int32_t* exit_code);
+/* [signal-safe] Stops the runtime as a SIGTERM does. */
+mfdk_status mfdk_runtime_request_stop(mfdk_runtime* rt);
+/* [main] */
+void mfdk_runtime_destroy(mfdk_runtime* rt);
+
+/* ---- Ticks ------------------------------------------------------------ */
+
+typedef struct mfdk_tick_info {
+    uint32_t struct_size;
+    uint64_t index; /* the first index of the tick */
+    uint64_t count; /* the indices it covers */
+    uint64_t tai_ns; /* TAI of the first index */
+} mfdk_tick_info;
+
+/* An input's bytes, valid until process returns. */
+typedef struct mfdk_view {
+    uint32_t struct_size;
+    const uint8_t* data;
+    size_t len;
+} mfdk_view;
+
+/* An output's bytes, valid until process returns; a data grain arrives
+ * zeroed. */
+typedef struct mfdk_slot {
+    uint32_t struct_size;
+    uint8_t* data;
+    size_t len;
+} mfdk_slot;
+
+#define MFDK_INPUT_LIVE 0 /* read at the tick's index */
+#define MFDK_INPUT_FILLED 1 /* taken down by the set; reads its fill */
+#define MFDK_INPUT_ABSENT 2 /* its flow refused; reads its fill */
+
+typedef struct mfdk_input_state {
+    uint32_t struct_size;
+    uint32_t state; /* MFDK_INPUT_* */
+    mfdk_fill fill; /* the fill of MFDK_INPUT_FILLED */
+} mfdk_input_state;
+
+/* Where an input's content comes from. */
+typedef struct mfdk_source {
+    uint32_t struct_size;
+    const char* flow; /* the flow id, len bytes, not NUL-terminated */
+    size_t flow_len;
+    uint64_t offset; /* the content offset, in input indices */
+} mfdk_source;
+
+/* [tick] */
+mfdk_status mfdk_tick_get_info(const mfdk_tick* t, mfdk_tick_info* out) MFDK_NONBLOCKING;
+/* [tick] A video or data input's grain: MFDK_OK, MFDK_FILLED or
+ * MFDK_MISSING. */
+mfdk_status mfdk_tick_input(mfdk_tick* t, mfdk_port input, mfdk_view* out) MFDK_NONBLOCKING;
+/* [tick] A video or data output's grain, written in place. */
+mfdk_status mfdk_tick_output(mfdk_tick* t, mfdk_port output, mfdk_slot* out) MFDK_NONBLOCKING;
+/* [tick] The set's decision on the input for this tick. */
+mfdk_status mfdk_tick_input_state(mfdk_tick* t, mfdk_port input,
+                                  mfdk_input_state* out) MFDK_NONBLOCKING;
+/* [tick] The input's flow and offset, or MFDK_MISSING. */
+mfdk_status mfdk_tick_input_source(mfdk_tick* t, mfdk_port input,
+                                   mfdk_source* out) MFDK_NONBLOCKING;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MFDK_H */

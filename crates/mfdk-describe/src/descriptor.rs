@@ -37,7 +37,7 @@ fn vocab(at: &str) -> impl Fn(VocabError) -> DescribeError + '_ {
 pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     let mut d = Describe::default();
     F::describe(&mut d);
-    describe::name("/function/name", F::NAME)?;
+    describe::name("/function/name", F::mfdk_name())?;
     let mut types = Refs::new();
 
     let params = F::Config::ty();
@@ -66,7 +66,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     state_entry["type"] = state_struct
         .vocabulary_refs(Docs::Include, &mut types)
         .map_err(vocab(state_fields))?;
-    let Some(version) = <F::State as State>::VERSION else {
+    let Some(version) = <F::State as State>::mfdk_version() else {
         return Err(DescribeError::new(
             "/components/0/state",
             "the state type needs #[mfdk(version = N)]",
@@ -195,7 +195,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     }
 
     let mut component = json!({
-        "name": F::NAME,
+        "name": F::mfdk_name(),
         "profile": profile,
         "rt": {
             "mode": if hard_rt { "capabilities" } else { "none" },
@@ -214,7 +214,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     }
     describe::sizes_are_breaking(&component, &params)?;
     describe::sweep::<F>(&d, &params)?;
-    describe::function_name(F::NAME)?;
+    describe::function_name(F::mfdk_name())?;
     let mut descriptor = d.function_keys()?;
     if let Some(reference) = descriptor.get("referenceEssence")
         && !component["outputs"]
@@ -231,7 +231,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     descriptor.insert("format".to_owned(), FORMAT.into());
     descriptor.insert(
         "function".to_owned(),
-        json!({"name": F::NAME, "computeVersion": F::COMPUTE_VERSION}),
+        json!({"name": F::mfdk_name(), "computeVersion": F::mfdk_compute_version()}),
     );
     descriptor.insert("parameters".to_owned(), parameters);
     descriptor.insert(

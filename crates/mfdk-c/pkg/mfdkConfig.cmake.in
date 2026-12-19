@@ -1,0 +1,9 @@
+get_filename_component(_mfdk_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+if(NOT TARGET mfdk::mfdk)
+  add_library(mfdk::mfdk SHARED IMPORTED)
+  set_target_properties(mfdk::mfdk PROPERTIES
+    IMPORTED_LOCATION "${_mfdk_prefix}/lib/libmfdk.so.@major@"
+    IMPORTED_SONAME "libmfdk.so.@major@"
+    INTERFACE_INCLUDE_DIRECTORIES "${_mfdk_prefix}/include")
+endif()
+unset(_mfdk_prefix)

@@ -115,6 +115,13 @@ pub trait State: Vocabulary {
     /// The derivation version `#[mfdk(version = N)]` gives a component's
     /// state type.
     const VERSION: Option<u32>;
+
+    /// [`State::VERSION`], or the version of a declaration made at run
+    /// time, such as a C function's.
+    #[doc(hidden)]
+    fn mfdk_version() -> Option<u32> {
+        Self::VERSION
+    }
 }
 
 /// A component's command enum, which `#[derive(Commands)]` implements.
@@ -138,6 +145,20 @@ pub trait Function {
     const NAME: &'static str;
     /// The version of its content computation.
     const COMPUTE_VERSION: u32;
+
+    /// [`Function::NAME`], or the name of a declaration made at run time,
+    /// such as a C function's.
+    #[doc(hidden)]
+    fn mfdk_name() -> &'static str {
+        Self::NAME
+    }
+
+    /// [`Function::COMPUTE_VERSION`], or the version of a declaration made
+    /// at run time.
+    #[doc(hidden)]
+    fn mfdk_compute_version() -> u32 {
+        Self::COMPUTE_VERSION
+    }
 
     /// Whether the function's type derives
     /// [`Snapshot`](crate::signal::Snapshot), as `#[mfdk::function]` finds
