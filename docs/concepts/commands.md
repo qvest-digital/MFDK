@@ -149,7 +149,8 @@ target, or voids it, voids the target `activation_late`, whether or not
 a command was admitted on its keys since: it does not apply, under that
 outcome rather than `cancelled`. No replica applies a target while its
 cancel is held unresolved, so every replica agrees that it never
-applied.
+applied, or it resyncs: a replica that took the target before the
+cancel committed diverges.
 
 The cancel then waits in the timeline at its own apply point, like any
 command. When the timeline reaches it, it removes its target if the

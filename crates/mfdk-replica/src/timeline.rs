@@ -923,7 +923,14 @@ impl Commands {
             let verdict = verdicts.get(slot.2 as usize).unwrap_or(&Verdict::Stands);
             let to = match *verdict {
                 Verdict::Stands => {
-                    self.diverged |= slot.0 <= self.reached();
+                    // A cancel held with its target changes nothing: the
+                    // target applied nowhere here.
+                    let envelope = &self.pending[&slot];
+                    let held = envelope.name == CANCEL
+                        && envelope
+                            .cancels()
+                            .is_some_and(|t| self.pending.values().any(|e| e.id == t));
+                    self.diverged |= slot.0 <= self.reached() && !held;
                     continue;
                 }
                 Verdict::Restamp { apply_ns, count } => {
@@ -1616,6 +1623,17 @@ pub(crate) mod tests {
         assert!(!c.diverged());
         let due = c.advance(8 * S, |_| false, |_| vec![]);
         assert!(due.iter().all(|(s, _)| *s != target), "{due:?}");
+        // A late cancel some voter applied in time stands: the target held
+        // with it is cancelled here too, and nothing diverged.
+        let mut c = start();
+        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
+            .unwrap();
+        c.advance(6 * S, |index| index == 3, |_| vec![]);
+        c.apply(at(5), Some(&decide(Verdict::Stands))).unwrap();
+        assert!(!c.diverged());
+        let due = c.advance(8 * S, |_| false, |_| vec![]);
+        assert!(due.iter().all(|(s, _)| *s != target), "{due:?}");
+        assert!(c.pending.is_empty());
         // A target applied here before the decision voids it diverges
         // this replica.
         let mut c = start();
