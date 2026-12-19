@@ -53,6 +53,41 @@ async fn held_keys_verify_while_the_keys_cannot_be_fetched() {
     issuer.verify(&ti.token("k1")).await.unwrap();
 }
 
+// A key set the issuer answers without a usable key leaves the keys
+// held as they are.
+#[tokio::test]
+async fn a_key_set_without_a_usable_key_keeps_the_keys_held() {
+    let ti = TestIssuer::start().await;
+    let issuer = Issuer::new(ti.settings(), &ti.trust).unwrap();
+    issuer.verify(&ti.token("k1")).await.unwrap();
+    ti.empty();
+    ti.rotate("k2");
+    tokio::time::sleep(REFETCH).await;
+    let refused = issuer.verify(&ti.token("k2")).await;
+    assert_eq!((refused, ti.fetches()), (Err(Invalid::UnknownKey), 2));
+    issuer.verify(&ti.token("k1")).await.unwrap();
+}
+
+// Requests with a new key that find its fetch under way wait for it, so
+// none is refused during a rotation.
+#[tokio::test]
+async fn requests_with_a_new_key_wait_for_the_one_fetch() {
+    let ti = TestIssuer::start().await;
+    let issuer = Issuer::new(ti.settings(), &ti.trust).unwrap();
+    issuer.verify(&ti.token("k1")).await.unwrap();
+    tokio::time::sleep(REFETCH).await;
+    ti.rotate("k2");
+    ti.slow(std::time::Duration::from_millis(300));
+    let token = ti.token("k2");
+    let all = tokio::join!(
+        issuer.verify(&token),
+        issuer.verify(&token),
+        issuer.verify(&token),
+    );
+    assert!(all.0.is_ok() && all.1.is_ok() && all.2.is_ok(), "{all:?}");
+    assert_eq!(ti.fetches(), 2);
+}
+
 // An issuer whose certificate chains to no trusted root is not reached.
 #[tokio::test]
 async fn an_issuer_outside_the_trust_is_not_reached() {

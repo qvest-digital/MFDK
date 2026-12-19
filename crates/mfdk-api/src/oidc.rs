@@ -89,6 +89,11 @@ enum Material {
 pub struct Keys(Vec<Key>);
 
 impl Keys {
+    /// Whether no key is held.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// The signing keys of a JWKS document; keys of other types or uses
     /// are left out.
     pub fn parse(jwks: &Value) -> Keys {

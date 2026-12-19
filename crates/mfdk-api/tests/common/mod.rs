@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -51,6 +51,10 @@ struct State {
     keys: Mutex<Vec<(String, EcdsaKeyPair, bool)>>,
     fetches: AtomicUsize,
     down: AtomicBool,
+    /// The keys answer without a key.
+    empty: AtomicBool,
+    /// How long the keys take to answer, ms.
+    delay: AtomicU64,
     codes: Mutex<BTreeMap<String, Grant>>,
     refresh: Mutex<BTreeMap<String, u64>>,
     issued: AtomicUsize,
@@ -188,8 +192,13 @@ impl State {
             ),
             "/jwks" => {
                 self.fetches.fetch_add(1, Ordering::Relaxed);
+                let delay = self.delay.load(Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
                 if self.down.load(Ordering::Relaxed) {
                     return json(503, json!({}));
+                }
+                if self.empty.load(Ordering::Relaxed) {
+                    return json(200, json!({"keys": []}));
                 }
                 let keys = self.keys.lock().unwrap();
                 let jwks: Vec<Value> = keys
@@ -211,6 +220,7 @@ impl State {
                     .unwrap(),
                 None => json(400, json!({"error": "invalid_request"})),
             },
+            "/token" if self.down.load(Ordering::Relaxed) => json(503, json!({})),
             "/token" => {
                 let body = req.into_body().collect().await.unwrap().to_bytes();
                 let form = pairs(std::str::from_utf8(&body).unwrap());
@@ -345,9 +355,21 @@ impl TestIssuer {
         self.state.fetches.load(Ordering::Relaxed)
     }
 
-    /// From now on, the keys answer 503.
+    /// From now on, the keys and the token endpoint answer 503.
     pub fn down(&self) {
         self.state.down.store(true, Ordering::Relaxed);
+    }
+
+    /// From now on, the keys answer 200 with no key.
+    pub fn empty(&self) {
+        self.state.empty.store(true, Ordering::Relaxed);
+    }
+
+    /// From now on, the keys answer after `delay`.
+    pub fn slow(&self, delay: Duration) {
+        self.state
+            .delay
+            .store(delay.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Where the authorization endpoint at `url` sends the signed-in user.

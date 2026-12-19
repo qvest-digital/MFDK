@@ -4,8 +4,10 @@
 //!
 //! ```text
 //! bearer token -> verify with the keys held
-//!   unknown key -> fetch the keys, unless fetched within REFETCH
-//!               -> verify again; a failed fetch keeps the keys held
+//!   unknown key -> fetch the keys, unless fetched within REFETCH, or
+//!                  wait for the fetch under way
+//!               -> verify again; a failed fetch, or one without a usable
+//!                  key, keeps the keys held
 //! ```
 
 use std::sync::{Arc, Mutex};
@@ -45,7 +47,8 @@ pub struct Issuer {
     tls: TlsConnector,
     metadata: Mutex<Option<Value>>,
     keys: Mutex<Keys>,
-    fetched: Mutex<Option<Instant>>,
+    /// When the keys were last fetched; held across a fetch.
+    fetched: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl Issuer {
@@ -70,7 +73,7 @@ impl Issuer {
             tls: TlsConnector::from(Arc::new(config)),
             metadata: Mutex::default(),
             keys: Mutex::default(),
-            fetched: Mutex::default(),
+            fetched: tokio::sync::Mutex::default(),
         })
     }
 
@@ -94,22 +97,25 @@ impl Issuer {
         Ok(m)
     }
 
-    /// Fetches the keys, unless they were fetched within [`REFETCH`].
+    /// Fetches the keys, unless they were fetched within [`REFETCH`]; a
+    /// call that finds a fetch under way returns once it ends.
     async fn refresh(&self) -> Result<(), String> {
-        {
-            let mut fetched = self.fetched.lock().unwrap();
-            if fetched.is_some_and(|t| t.elapsed() < REFETCH) {
-                return Ok(());
-            }
-            *fetched = Some(Instant::now());
+        let mut fetched = self.fetched.lock().await;
+        if fetched.is_some_and(|t| t.elapsed() < REFETCH) {
+            return Ok(());
         }
+        *fetched = Some(Instant::now());
         let m = self.metadata().await?;
         let url = m["jwks_uri"].as_str().ok_or("no jwks_uri")?;
         let (status, jwks) = self.call(Method::GET, url, None).await?;
         if !status.is_success() {
             return Err(format!("{url}: {status}"));
         }
-        *self.keys.lock().unwrap() = Keys::parse(&jwks);
+        let keys = Keys::parse(&jwks);
+        if keys.is_empty() {
+            return Err(format!("{url}: no usable key"));
+        }
+        *self.keys.lock().unwrap() = keys;
         Ok(())
     }
 
