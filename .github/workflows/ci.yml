@@ -521,6 +521,20 @@ jobs:
           cmake --build "$RUNNER_TEMP/build"
           ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
 
+      # The C generator, whose loop is the C pull host's, through the Rust
+      # example's runtime tests.
+      - name: The C generator under the runtime tests
+        env:
+          MFDK_TIMECODE_BIN: ${{ runner.temp }}/build/run_tcgen
+        run: cargo test --locked -p mfdk-example-timecode --test run -- --include-ignored
+
+      # The C pull loop and audio output of the fixtures on a lane, whose
+      # domain is on the container's /dev/shm, a tmpfs.
+      - name: The C fixtures on a lane
+        env:
+          MFDK_DOMAIN_RUNTIME: /opt/mxl
+        run: cargo test --locked -p mfdk-c -- --include-ignored
+
   ci-summary:
     needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi]
     if: ${{ always() }}

@@ -10,6 +10,7 @@ fn main() {
         .expect("mfdk.h defines MFDK_ABI_MAJOR")
         .trim();
     println!("cargo::rerun-if-changed=include/mfdk.h");
+    println!("cargo::rerun-if-changed=tests/fixture/fixture.c");
     println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libmfdk.so.{major}");
 
     // Every function of the bindings, for the signature check in lib.rs.

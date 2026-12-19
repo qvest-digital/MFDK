@@ -6,13 +6,15 @@
 use std::panic::resume_unwind;
 use std::sync::Arc;
 
+use mfdk::signal::{Reader, Undecodable, Writer};
 use mfdk::{
-    ApplyCtx, AsValue, Commands, Component, Data, Describe, EntryPoints, Function, In, InputFlows,
-    Out, Outcome, Parameters, Plan, Refuse, Reject, State, Tick, Vocabulary,
+    ApplyCtx, AsValue, Audio, Commands, Component, Data, Describe, EntryPoints, Envelope,
+    EnvelopeError, EnvelopeWriter, Event, Function, In, InputFlows, Out, Outcome, Parameters, Plan,
+    Refuse, Reject, Snapshot, State, Tick, Vocabulary,
 };
 use mfdk_describe::codec::Error;
 use mfdk_describe::declare::Command;
-use mfdk_describe::tick::{Entry, Ins, Outs};
+use mfdk_describe::tick::{Entry, Ins, Outs, Samples, SamplesMut};
 use mfdk_describe::vocab::Type;
 use serde_json::Value;
 
@@ -153,8 +155,33 @@ impl Commands for CCommand {
 /// slots one tick holds.
 pub struct CFn {
     decl: Arc<Decl>,
-    /// Each output's grain once `process` asked for it, for this tick.
+    /// The signal state of `mfdk_d_signal_state`.
+    signal: Signal,
+    /// Each output's grain, block or envelope once `process` asked for
+    /// it, for this tick.
     slots: Vec<Option<(*mut u8, usize)>>,
+    blocks: Vec<Option<*mut (dyn SamplesMut + 'static)>>,
+    writers: Vec<Option<EnvelopeWriter<'static>>>,
+}
+
+/// The signal state's bytes, copied raw: the header says they hold no
+/// pointers.
+pub struct Signal(Vec<u8>);
+
+impl Snapshot for Signal {
+    fn copy(&self, out: &mut Writer<'_>) {
+        out.put(&self.0);
+    }
+
+    fn restore(&mut self, input: &mut Reader<'_>) -> Result<(), Undecodable> {
+        let bytes = input.take(self.0.len())?;
+        self.0.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn blank() -> Self {
+        Signal(Vec::new())
+    }
 }
 
 // SAFETY: the slots are empty between ticks; the declaration's C pointers
@@ -164,8 +191,12 @@ unsafe impl Send for CFn {}
 impl Default for CFn {
     fn default() -> Self {
         let decl = decl::current();
+        let n = decl.outputs.len();
         CFn {
-            slots: vec![None; decl.outputs.len()],
+            signal: Signal(vec![0; decl.signal]),
+            slots: vec![None; n],
+            blocks: vec![None; n],
+            writers: (0..n).map(|_| None).collect(),
             decl,
         }
     }
@@ -177,6 +208,11 @@ impl Function for CFn {
 
     fn mfdk_name() -> &'static str {
         decl::current().name
+    }
+
+    /// The signal state is copied to a joiner as its raw bytes.
+    fn mfdk_snapshot() -> bool {
+        true
     }
 
     fn mfdk_compute_version() -> u32 {
@@ -278,7 +314,11 @@ impl Component for CFn {
             ins,
             outs: &mut outs,
             decl: &self.decl,
+            signal: self.signal.0.as_mut_ptr(),
+            suspect: None,
             slots: &mut self.slots,
+            blocks: &mut self.blocks,
+            writers: &mut self.writers,
         };
         // SAFETY: the C process takes its user pointer, the tick, which
         // the mfdk_tick_* calls cast back while it lives, and the params.
@@ -289,11 +329,20 @@ impl Component for CFn {
                 p.0.ptr().cast(),
             )
         };
+        let suspect = tick.suspect;
         self.slots.fill(None);
+        self.blocks.fill(None);
+        // An event output process wrote nothing to still carries an
+        // envelope: starting one writes it.
+        for (i, writer) in self.writers.iter_mut().enumerate() {
+            if writer.take().is_none() && self.decl.output_kinds[i] == MFDK_KIND_EVENT {
+                outs.events(Out::<Event>::new(self.decl.outputs[i]));
+            }
+        }
         match outcome {
             MFDK_WRITE => Outcome::Write,
             MFDK_INVALID => Outcome::Invalid,
-            _ => Outcome::Suspect("suspect"),
+            _ => Outcome::Suspect(suspect.unwrap_or("suspect")),
         }
     }
 }
@@ -316,6 +365,10 @@ impl Entry for CFn {
     fn mfdk_process(&mut self, t: &mut Tick<'_>, p: &CParams) -> Outcome {
         <CFn as Component>::process(self, t, p)
     }
+
+    fn mfdk_signal(&mut self) -> Option<&mut dyn Snapshot> {
+        Some(&mut self.signal)
+    }
 }
 
 /// What `mfdk_tick` points at while `process` runs.
@@ -326,19 +379,43 @@ pub struct CTick<'a, 't> {
     pub ins: Ins<'t>,
     pub outs: &'a mut Outs<'t>,
     pub decl: &'a Decl,
+    pub signal: *mut u8,
+    /// The reason `mfdk_tick_suspect` gave.
+    pub suspect: Option<&'static str>,
     pub slots: &'a mut [Option<(*mut u8, usize)>],
+    pub blocks: &'a mut [Option<*mut (dyn SamplesMut + 'static)>],
+    pub writers: &'a mut [Option<EnvelopeWriter<'static>>],
 }
 
+/// One channel of a block, as raw parts.
+pub type Parts = [(*mut u8, usize); 2];
+
 impl CTick<'_, '_> {
+    /// The name of input `port` if it is of one of `kinds`.
+    fn input_of(&self, port: u32, kinds: &[mfdk_kind]) -> Option<&'static str> {
+        let i = port as usize;
+        kinds
+            .contains(self.decl.input_kinds.get(i)?)
+            .then(|| self.decl.inputs[i])
+    }
+
+    /// The name of output `port` if it is of `kind`.
+    fn output_of(&self, port: u32, kinds: &[mfdk_kind]) -> Option<&'static str> {
+        let i = port as usize;
+        kinds
+            .contains(self.decl.output_kinds.get(i)?)
+            .then(|| self.decl.outputs[i])
+    }
+
     /// The input `port`'s grain.
     pub fn input(&self, port: u32) -> Option<mfdk::Read<&[u8]>> {
-        let name = *self.decl.inputs.get(port as usize)?;
+        let name = self.input_of(port, &[MFDK_KIND_VIDEO, MFDK_KIND_DATA])?;
         Some(self.ins.get(In::<Data>::new(name)))
     }
 
     /// The output `port`'s grain: borrowed from the host once per tick.
     pub fn output(&mut self, port: u32) -> Option<(*mut u8, usize)> {
-        let name = *self.decl.outputs.get(port as usize)?;
+        let name = self.output_of(port, &[MFDK_KIND_VIDEO, MFDK_KIND_DATA])?;
         let slot = self.slots.get_mut(port as usize)?;
         if slot.is_none() {
             let grain = self.outs.get_mut(Out::<Data>::new(name));
@@ -355,5 +432,108 @@ impl CTick<'_, '_> {
     pub fn source(&self, port: u32) -> Option<Option<mfdk::Source<'_>>> {
         let name = *self.decl.inputs.get(port as usize)?;
         Some(self.ins.source(In::<Data>::new(name)))
+    }
+
+    /// A channel of an audio input's block and the port's channels;
+    /// `Err(MFDK_ERR_ARG)` past them.
+    pub fn input_samples(&self, port: u32, channel: u32) -> Option<mfdk::Read<(u32, Parts)>> {
+        let name = self.input_of(port, &[MFDK_KIND_AUDIO])?;
+        let part = |s: &dyn Samples| {
+            let channels = s.channels() as u32;
+            if channel >= channels {
+                return (channels, [(std::ptr::null_mut(), 0); 2]);
+            }
+            let [a, b] = s.channel(channel as usize);
+            (
+                channels,
+                [
+                    (a.as_ptr().cast_mut(), a.len()),
+                    (b.as_ptr().cast_mut(), b.len()),
+                ],
+            )
+        };
+        Some(match self.ins.samples(In::<Audio>::new(name)) {
+            mfdk::Read::Ready(s) => mfdk::Read::Ready(part(s)),
+            mfdk::Read::Filled(s) => mfdk::Read::Filled(part(s)),
+            mfdk::Read::Missing => mfdk::Read::Missing,
+        })
+    }
+
+    /// A channel of an audio output's block and the port's channels: the
+    /// block is borrowed from the host once per tick.
+    pub fn output_samples(&mut self, port: u32, channel: u32) -> Option<(u32, Parts)> {
+        let name = self.output_of(port, &[MFDK_KIND_AUDIO])?;
+        let slot = &mut self.blocks[port as usize];
+        let block: *mut (dyn SamplesMut + '_) = match slot {
+            Some(b) => *b,
+            None => {
+                let b: *mut (dyn SamplesMut + '_) = self.outs.samples(Out::<Audio>::new(name));
+                // SAFETY: only the lifetime changes; the slot is cleared
+                // before the tick, and with it the block, ends.
+                let b = unsafe {
+                    std::mem::transmute::<*mut (dyn SamplesMut + '_), *mut (dyn SamplesMut + 'static)>(
+                        b,
+                    )
+                };
+                *slot = Some(b);
+                b
+            }
+        };
+        // SAFETY: the block lives until the tick ends, and no other
+        // reference to it exists while this one does.
+        let block = unsafe { &mut *block };
+        let channels = block.channels() as u32;
+        if channel >= channels {
+            return Some((channels, [(std::ptr::null_mut(), 0); 2]));
+        }
+        let [a, b] = block.channel(channel as usize);
+        Some((
+            channels,
+            [(a.as_mut_ptr(), a.len()), (b.as_mut_ptr(), b.len())],
+        ))
+    }
+
+    /// An event input's envelope.
+    pub fn input_events(&self, port: u32) -> Option<mfdk::Read<Envelope<'_>>> {
+        let name = self.input_of(port, &[MFDK_KIND_EVENT])?;
+        Some(self.ins.events(In::<Event>::new(name)))
+    }
+
+    /// Appends `event` to an event output's envelope, started once per
+    /// tick.
+    pub fn push_event(&mut self, port: u32, event: &[u8]) -> Option<Result<(), EnvelopeError>> {
+        let name = self.output_of(port, &[MFDK_KIND_EVENT])?;
+        let writer = &mut self.writers[port as usize];
+        if writer.is_none() {
+            let w = self.outs.events(Out::<Event>::new(name));
+            // SAFETY: only the lifetime changes; process clears the writer
+            // before the tick, and with it the grain, ends.
+            *writer = Some(unsafe {
+                std::mem::transmute::<EnvelopeWriter<'_>, EnvelopeWriter<'static>>(w)
+            });
+        }
+        writer.as_mut().map(|w| w.push(event))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mfdk::signal::{copy, restore};
+
+    // A replica joining an unbounded function takes the donor's signal
+    // state: every byte, into a state of the declared size, and a state of
+    // another size is refused rather than cut or padded.
+    #[test]
+    fn the_signal_state_hands_over_its_bytes() {
+        let donor = Signal((0..=255u8).collect());
+        let mut buf = [0u8; 300];
+        let n = copy(&donor, &mut buf).unwrap();
+        assert_eq!(n, 256);
+        let mut joiner = Signal(vec![0; 256]);
+        restore(&mut joiner, &buf[..n]).unwrap();
+        assert_eq!(joiner.0, donor.0);
+        assert!(restore(&mut Signal(vec![0; 255]), &buf[..n]).is_err());
+        assert!(restore(&mut Signal(vec![0; 257]), &buf[..n]).is_err());
     }
 }

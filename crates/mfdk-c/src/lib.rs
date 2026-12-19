@@ -23,20 +23,24 @@ pub mod decl;
 #[doc(hidden)]
 pub mod function;
 
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mfdk::{ApplyCtx, Domain, InputState, Read};
+use mfdk::{ApplyCtx, Domain, InputState, Read, Signal, Stop};
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::jcs;
 use mfdk_obs::log::{events, log};
+use mfdk_rt::clock::Clock;
+use mfdk_rt::lane::Fate;
+use mfdk_rt::pull::{PullTick, Puller};
+use mfdk_time::IndexMath;
 
 use crate::bindings::*;
 use crate::decl::Decl;
-use crate::function::{CConfig, CFn, CTick};
+use crate::function::{CConfig, CFn, CParams, CTick};
 
 /// Runs `f`, turning a panic into `MFDK_ERR_PANIC`.
 pub fn guard(f: impl FnOnce() -> mfdk_status) -> mfdk_status {
@@ -321,9 +325,15 @@ fn refused(call: &str, reason: &str) {
 fn hosts(rt: &Runtime, class: &str, call: &str) -> Result<(), mfdk_status> {
     match rt.domains.iter().find(|(_, c)| c != class) {
         Some((name, c)) if !offline() => {
+            // A control domain never gets here: create refuses it.
+            let host = if c == "hard-rt" {
+                "mfdk_runtime_run"
+            } else {
+                "mfdk_runtime_run_pull"
+            };
             refused(
                 call,
-                &format!("domain {name} is {c}, and {call} runs {class} only"),
+                &format!("domain {name} is {c}, which {host} runs, not {call}"),
             );
             Err(MFDK_ERR_STATE)
         }
@@ -604,16 +614,9 @@ pub unsafe extern "C" fn mfdk_tick_input_state(
         let Some(state) = t.input_state(input) else {
             return MFDK_ERR_PORT;
         };
-        let fill = |f: mfdk::Fill| match f {
-            mfdk::Fill::None => MFDK_FILL_NONE,
-            mfdk::Fill::Repeat => MFDK_FILL_REPEAT,
-            mfdk::Fill::Black => MFDK_FILL_BLACK,
-            mfdk::Fill::Empty => MFDK_FILL_EMPTY,
-            mfdk::Fill::Silence | mfdk::Fill::Constant => MFDK_FILL_DEFAULT,
-        };
         let (state, fill) = match state {
             InputState::Live => (MFDK_INPUT_LIVE, MFDK_FILL_DEFAULT),
-            InputState::Filled(f) => (MFDK_INPUT_FILLED, fill(f)),
+            InputState::Filled(f) => (MFDK_INPUT_FILLED, decl::fill_code(f)),
             InputState::Absent => (MFDK_INPUT_ABSENT, MFDK_FILL_DEFAULT),
         };
         let value = mfdk_input_state {
@@ -675,6 +678,478 @@ pub unsafe extern "C" fn mfdk_tick_input_source(
     })
 }
 
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_tick_input_samples(
+    t: *mut mfdk_tick,
+    input: mfdk_port,
+    channel: u32,
+    out: *mut mfdk_samples,
+) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the tick process received.
+        let Some(t) = (unsafe { tick(t) }) else {
+            return MFDK_ERR_ARG;
+        };
+        let Some(read) = t.input_samples(input, channel) else {
+            return MFDK_ERR_PORT;
+        };
+        let ((channels, [a, b]), status) = match read {
+            Read::Ready(v) => (v, OK),
+            Read::Filled(v) => (v, MFDK_FILLED as mfdk_status),
+            Read::Missing => (
+                (0, [(std::ptr::null_mut(), 0); 2]),
+                MFDK_MISSING as mfdk_status,
+            ),
+        };
+        if status != MFDK_MISSING as mfdk_status && channel >= channels {
+            return MFDK_ERR_ARG;
+        }
+        let value = mfdk_samples {
+            struct_size: 0,
+            channels,
+            data0: a.0,
+            len0: a.1,
+            data1: b.0,
+            len1: b.1,
+        };
+        // SAFETY: NULL or the caller's struct.
+        if unsafe { decl::write(out, value) } {
+            status
+        } else {
+            MFDK_ERR_ARG
+        }
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_tick_output_samples(
+    t: *mut mfdk_tick,
+    output: mfdk_port,
+    channel: u32,
+    out: *mut mfdk_samples_mut,
+) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the tick process received.
+        let Some(t) = (unsafe { tick(t) }) else {
+            return MFDK_ERR_ARG;
+        };
+        let Some((channels, [a, b])) = t.output_samples(output, channel) else {
+            return MFDK_ERR_PORT;
+        };
+        if channel >= channels {
+            return MFDK_ERR_ARG;
+        }
+        let value = mfdk_samples_mut {
+            struct_size: 0,
+            channels,
+            data0: a.0,
+            len0: a.1,
+            data1: b.0,
+            len1: b.1,
+        };
+        // SAFETY: NULL or the caller's struct.
+        if unsafe { decl::write(out, value) } {
+            OK
+        } else {
+            MFDK_ERR_ARG
+        }
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_tick_input_events(
+    t: *mut mfdk_tick,
+    input: mfdk_port,
+    count: *mut u32,
+) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the tick process received.
+        let Some(t) = (unsafe { tick(t) }) else {
+            return MFDK_ERR_ARG;
+        };
+        if count.is_null() {
+            return MFDK_ERR_ARG;
+        }
+        let Some(read) = t.input_events(input) else {
+            return MFDK_ERR_PORT;
+        };
+        let (n, status) = match read {
+            Read::Ready(e) => (e.len(), OK),
+            Read::Filled(e) => (e.len(), MFDK_FILLED as mfdk_status),
+            Read::Missing => (0, MFDK_MISSING as mfdk_status),
+        };
+        // SAFETY: the caller's uint32_t.
+        unsafe { count.write(n as u32) };
+        status
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_tick_input_event(
+    t: *mut mfdk_tick,
+    input: mfdk_port,
+    index: u32,
+    out: *mut mfdk_view,
+) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the tick process received.
+        let Some(t) = (unsafe { tick(t) }) else {
+            return MFDK_ERR_ARG;
+        };
+        let Some(read) = t.input_events(input) else {
+            return MFDK_ERR_PORT;
+        };
+        let (Read::Ready(e) | Read::Filled(e)) = read else {
+            return MFDK_MISSING as mfdk_status;
+        };
+        let Some(event) = e.events().nth(index as usize) else {
+            return MFDK_ERR_ARG;
+        };
+        let view = mfdk_view {
+            struct_size: 0,
+            data: event.as_ptr(),
+            len: event.len(),
+        };
+        // SAFETY: NULL or the caller's struct.
+        if unsafe { decl::write(out, view) } {
+            OK
+        } else {
+            MFDK_ERR_ARG
+        }
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_tick_output_event(
+    t: *mut mfdk_tick,
+    output: mfdk_port,
+    data: *const u8,
+    len: usize,
+) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the tick process received.
+        let Some(t) = (unsafe { tick(t) }) else {
+            return MFDK_ERR_ARG;
+        };
+        if data.is_null() && len != 0 {
+            return MFDK_ERR_ARG;
+        }
+        let event = if len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: the caller passes len bytes at data.
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        match t.push_event(output, event) {
+            None => MFDK_ERR_PORT,
+            Some(Ok(())) => OK,
+            Some(Err(_)) => MFDK_ERR_EVENT,
+        }
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_tick_signal(t: *mut mfdk_tick) -> *mut std::ffi::c_void {
+    // SAFETY: the tick process received.
+    match unsafe { tick(t) } {
+        Some(t) if t.decl.signal != 0 => t.signal.cast(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_tick_suspect(
+    t: *mut mfdk_tick,
+    reason: *const c_char,
+) -> mfdk_status {
+    // SAFETY: the tick process received.
+    let Some(t) = (unsafe { tick(t) }) else {
+        return MFDK_ERR_ARG;
+    };
+    if reason.is_null() {
+        return MFDK_ERR_ARG;
+    }
+    // SAFETY: the caller passes a NUL-terminated string of static storage
+    // duration, so the reference lives as long as the process.
+    let reason: &'static CStr = unsafe { CStr::from_ptr(reason) };
+    match reason.to_str() {
+        Ok(r) => {
+            t.suspect = Some(r);
+            OK
+        }
+        Err(_) => MFDK_ERR_ARG,
+    }
+}
+
+// ---- the pull host -------------------------------------------------------
+
+/// What the `mfdk_pull_*` calls do, over a puller of any index math and
+/// clock.
+trait PullOps {
+    fn next(&mut self) -> Result<(u64, bool), Stop>;
+    fn run(&mut self) -> Option<Result<(), Stop>>;
+    fn commit(&mut self) -> Option<Option<Fate>>;
+    fn withhold(&mut self) -> Option<bool>;
+    fn stop(&mut self, stop: Stop);
+}
+
+struct PullCtx<'p, 'a: 'p, 'd, 'l, M: IndexMath, C: Clock> {
+    pull: *mut Puller<'a, 'd, 'l, CParams, M, C>,
+    signal: &'p mut Signal<CFn>,
+    /// The tick handed out, and whether process ran over it.
+    tick: Option<(PullTick<'p, 'd, 'l, CParams, M, C>, bool)>,
+    /// The last tick handed out.
+    last: u64,
+    stop: Option<Stop>,
+}
+
+impl<'p, 'a: 'p, M: IndexMath + Copy + Send + Sync, C: Clock> PullOps
+    for PullCtx<'p, 'a, '_, '_, M, C>
+{
+    fn next(&mut self) -> Result<(u64, bool), Stop> {
+        // The tick before is committed as it is dropped.
+        self.tick = None;
+        // SAFETY: the puller outlives the body, and no tick borrows it now.
+        let pull: &'p mut Puller<'a, '_, '_, CParams, M, C> = unsafe { &mut *self.pull };
+        let tick = pull.next_tick()?;
+        let info = (tick.index(), tick.is_late());
+        self.last = tick.index();
+        self.tick = Some((tick, false));
+        Ok(info)
+    }
+
+    fn run(&mut self) -> Option<Result<(), Stop>> {
+        let (tick, ran) = self.tick.as_mut()?;
+        *ran = true;
+        let signal = &mut *self.signal;
+        Some(tick.run(|t, p| signal.process(t, p)))
+    }
+
+    fn commit(&mut self) -> Option<Option<Fate>> {
+        self.tick.take().map(|(tick, _)| tick.commit())
+    }
+
+    fn withhold(&mut self) -> Option<bool> {
+        match self.tick.as_ref()? {
+            (_, true) => Some(false),
+            (_, false) => {
+                // Unrun, it is the clock thread's to withhold.
+                self.tick = None;
+                Some(true)
+            }
+        }
+    }
+
+    fn stop(&mut self, stop: Stop) {
+        self.stop.get_or_insert(stop);
+    }
+}
+
+/// Runs the C loop `body` over a puller: the pull host's body for a C
+/// function, which also the lane tests drive.
+///
+/// # Safety
+/// `body` is the C function's loop, and `user` what it takes.
+#[doc(hidden)]
+pub unsafe fn pull_body<M, C>(
+    pull: &mut Puller<'_, '_, '_, CParams, M, C>,
+    signal: &mut Signal<CFn>,
+    body: mfdk_pull_body,
+    user: *mut std::ffi::c_void,
+) -> Result<(), Stop>
+where
+    M: IndexMath + Copy + Send + Sync,
+    C: Clock,
+{
+    let Some(body) = body else {
+        return Ok(());
+    };
+    let mut ctx = PullCtx {
+        pull,
+        signal,
+        tick: None,
+        last: 0,
+        stop: None,
+    };
+    let mut ops: &mut dyn PullOps = &mut ctx;
+    // SAFETY: body takes its user pointer and the handle, which the
+    // mfdk_pull_* calls cast back while body runs.
+    let status = unsafe { body(user, (&raw mut ops).cast::<mfdk_pull>()) };
+    // The tick still handed out commits as it drops.
+    ctx.tick = None;
+    match ctx.stop {
+        Some(stop) => Err(stop),
+        None if status != MFDK_OK as mfdk_status => Err(Stop::Fault { tick: ctx.last }),
+        None => Ok(()),
+    }
+}
+
+/// The handle body received.
+///
+/// # Safety
+/// `p` is the handle the library passed to body, while body runs.
+unsafe fn pull<'x>(p: *mut mfdk_pull) -> Option<&'x mut dyn PullOps> {
+    // SAFETY: as the caller's: p points to the body's `&mut dyn PullOps`.
+    unsafe { p.cast::<&'x mut dyn PullOps>().as_mut() }.map(|ops| &mut **ops)
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_pull_next(
+    p: *mut mfdk_pull,
+    out: *mut mfdk_pull_info,
+) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the handle body received.
+        let Some(p) = (unsafe { pull(p) }) else {
+            return MFDK_ERR_ARG;
+        };
+        match p.next() {
+            Ok((index, late)) => {
+                let info = mfdk_pull_info {
+                    struct_size: 0,
+                    index,
+                    late,
+                };
+                // SAFETY: NULL or the caller's struct.
+                unsafe { decl::write(out, info) };
+                OK
+            }
+            Err(stop) => {
+                p.stop(stop);
+                MFDK_STOPPED as mfdk_status
+            }
+        }
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_pull_run(p: *mut mfdk_pull) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the handle body received.
+        let Some(p) = (unsafe { pull(p) }) else {
+            return MFDK_ERR_ARG;
+        };
+        match p.run() {
+            None => MFDK_ERR_STATE,
+            Some(Ok(())) => OK,
+            Some(Err(stop)) => {
+                p.stop(stop);
+                MFDK_STOPPED as mfdk_status
+            }
+        }
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_pull_commit(p: *mut mfdk_pull, out: *mut mfdk_fate) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the handle body received.
+        let Some(p) = (unsafe { pull(p) }) else {
+            return MFDK_ERR_ARG;
+        };
+        let Some(fate) = p.commit() else {
+            return MFDK_ERR_STATE;
+        };
+        let fate = match fate {
+            None => MFDK_FATE_PENDING,
+            Some(Fate::Committed) => MFDK_FATE_COMMITTED,
+            Some(Fate::Late) => MFDK_FATE_LATE,
+            Some(Fate::Invalid) => MFDK_FATE_INVALID,
+            Some(Fate::Filled(_)) => MFDK_FATE_FILLED,
+            Some(Fate::Withheld(_)) => MFDK_FATE_WITHHELD,
+        };
+        if !out.is_null() {
+            // SAFETY: the caller's mfdk_fate.
+            unsafe { out.write(fate) };
+        }
+        OK
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_pull_withhold(p: *mut mfdk_pull) -> mfdk_status {
+    guard(|| {
+        // SAFETY: the handle body received.
+        let Some(p) = (unsafe { pull(p) }) else {
+            return MFDK_ERR_ARG;
+        };
+        match p.withhold() {
+            None | Some(false) => MFDK_ERR_STATE,
+            Some(true) => OK,
+        }
+    })
+}
+
+/// The user pointer, sent to the pull thread with body.
+struct User(*mut std::ffi::c_void);
+
+// SAFETY: the header says body runs on the pull thread with it; the
+// author's code keeps to that.
+unsafe impl Send for User {}
+
+impl User {
+    fn get(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_runtime_run_pull(
+    rt: *mut mfdk_runtime,
+    body: mfdk_pull_body,
+    user: *mut std::ffi::c_void,
+    exit_code: *mut i32,
+) -> mfdk_status {
+    // SAFETY: NULL or a runtime of the library's.
+    let Some(rt) = (unsafe { rt.cast::<Runtime>().as_mut() }) else {
+        return MFDK_ERR_ARG;
+    };
+    if exit_code.is_null() || body.is_none() {
+        return MFDK_ERR_ARG;
+    }
+    if rt.ran {
+        return MFDK_ERR_STATE;
+    }
+    if let Err(status) = hosts(rt, "soft-rt-pull", "mfdk_runtime_run_pull") {
+        return status;
+    }
+    rt.ran = true;
+    let user = User(user);
+    guard(move || {
+        let exit = code(mfdk::run_pull::<CFn, _>(move |pull, signal| {
+            // SAFETY: the caller's loop and user pointer.
+            unsafe { pull_body(pull, signal, body, user.get()) }
+        }));
+        // SAFETY: the caller's int32_t.
+        unsafe { exit_code.write(exit) };
+        OK
+    })
+}
+
 /// Each function of the header is defined here with the type the header
 /// declares: bindgen's declaration from `mfdk.h` and the definition here
 /// coerce to one function pointer type, or this does not compile.
@@ -705,6 +1180,7 @@ mod tests {
     unsafe extern "C" {
         static tcgen: mfdk_function;
         static fx_copy: mfdk_function;
+        static fx_events: mfdk_function;
     }
 
     /// The declaration is the process's: one test holds it at a time.
@@ -801,5 +1277,31 @@ mod tests {
         v.struct_size = 2;
         // SAFETY: as above.
         assert!(unsafe { decl::read(&raw const v) }.is_none());
+    }
+
+    // The pull host refuses a hard-rt function before its body runs, as
+    // mfdk_runtime_run refuses a soft-rt-pull one.
+    #[test]
+    fn run_pull_refuses_a_hard_rt_domain() {
+        unsafe extern "C" fn body(_: *mut std::ffi::c_void, _: *mut mfdk_pull) -> mfdk_status {
+            panic!("the body of a refused run");
+        }
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let config = mfdk_runtime_config {
+            struct_size: size_of::<mfdk_runtime_config>() as u32,
+            abi_major: MFDK_ABI_MAJOR,
+            abi_minor: MFDK_ABI_MINOR,
+            function: &raw const fx_events,
+        };
+        let mut rt = std::ptr::null_mut();
+        let mut code = 0;
+        // SAFETY: the config and the out pointers are live locals, and
+        // the runtime is destroyed before they go.
+        unsafe {
+            assert_eq!(mfdk_runtime_create(&config, &mut rt), OK);
+            let status = mfdk_runtime_run_pull(rt, Some(body), std::ptr::null_mut(), &mut code);
+            mfdk_runtime_destroy(rt);
+            assert_eq!(status, MFDK_ERR_STATE);
+        }
     }
 }
