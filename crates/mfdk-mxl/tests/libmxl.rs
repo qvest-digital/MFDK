@@ -687,7 +687,10 @@ fn a_withheld_audio_block_reads_back_as_zeros() {
 
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-#[allow(clippy::reversed_empty_ranges)]
+#[expect(
+    clippy::reversed_empty_ranges,
+    reason = "the range is empty on purpose"
+)]
 fn a_sample_range_libmxl_cannot_place_is_never_read() {
     let libmxl = libmxl();
     let dir = domain_dir(&libmxl, "bad-read");
@@ -729,7 +732,10 @@ fn a_sample_range_libmxl_cannot_place_is_never_read() {
 
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-#[allow(clippy::reversed_empty_ranges)]
+#[expect(
+    clippy::reversed_empty_ranges,
+    reason = "the range is empty on purpose"
+)]
 fn a_sample_range_libmxl_cannot_place_is_never_opened() {
     let libmxl = libmxl();
     let dir = domain_dir(&libmxl, "bad-open");

@@ -289,7 +289,10 @@ impl Set {
     /// Starts the witness on `runtime`.
     pub fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
         let (_, log, contact) = self.voters.last().unwrap();
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = std::sync::Arc::new(ring::default_provider());
         let file = |n: &str| self.dir.join(n).display().to_string();
         let (acceptor, connector) = mfdk_replica::net::tls(
@@ -736,7 +739,10 @@ pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
     let provider = std::sync::Arc::new(ring::default_provider());
     let chain = CertificateDer::pem_file_iter(dir.join("cert.pem"))
         .unwrap()

@@ -1343,7 +1343,10 @@ mod tests {
     }
 
     fn tls() -> TlsConnector {
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = tokio_rustls::rustls::crypto::ring::default_provider();
         let tls = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()

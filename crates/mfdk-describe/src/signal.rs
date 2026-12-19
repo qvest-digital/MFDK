@@ -224,7 +224,10 @@ pub mod probe {
     pub struct Probe<T>(PhantomData<T>);
 
     impl<T> Probe<T> {
-        #[allow(clippy::new_without_default)]
+        #[expect(
+            clippy::new_without_default,
+            reason = "the macro calls the const fn new; nothing would call a Default"
+        )]
         pub const fn new() -> Probe<T> {
             Probe(PhantomData)
         }

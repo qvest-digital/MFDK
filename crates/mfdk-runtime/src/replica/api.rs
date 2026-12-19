@@ -486,7 +486,10 @@ impl Served {
     async fn admit(&self, request: Request, gate: bool) -> Result<CommandId, Problem> {
         let deadline = tokio::time::Instant::now() + WAIT;
         let mut id = [0; 16];
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = ring::default_provider();
         provider
             .secure_random

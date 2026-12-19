@@ -894,7 +894,10 @@ mod tests {
             kind(&Type::int_in(IntKind::U16, -1..=1)),
             VocabErrorKind::Range
         );
-        #[allow(clippy::reversed_empty_ranges)]
+        #[expect(
+            clippy::reversed_empty_ranges,
+            reason = "the range is empty on purpose"
+        )]
         let empty = Type::int_in(IntKind::I32, 2..=1);
         assert_eq!(kind(&empty), VocabErrorKind::Range);
         let beyond = Type::int_in(IntKind::U64, 0..=MAX_SAFE_INTEGER + 1);
