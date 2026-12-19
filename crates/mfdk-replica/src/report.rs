@@ -95,6 +95,24 @@ pub struct Report {
     /// The fault in the function's code the sender halted on, until the
     /// leader's verdict on each command it falls on commits.
     pub fault: Option<Fault>,
+    /// What the restart rules read of the sender.
+    pub standing: Standing,
+}
+
+/// What the restart rules ([`crate::restart`]) read of a report's sender.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// When the sender's incarnation started, on its TAI clock in ns: a
+    /// slot runs a later incarnation than another of a higher one.
+    pub incarnation_seq: u64,
+    /// The sender's group epoch, `None` while it is fresh.
+    pub group_epoch: Option<u64>,
+    /// The sender's vote for a new group's epoch, while it is empty.
+    pub vote: Option<Ballot>,
+    /// While it is empty: the sender's pod held a group epoch.
+    pub held: bool,
+    /// The sender leads its group.
+    pub leads: bool,
 }
 
 /// A fault a replica raised in `reduce`, `derive` or `process`.
@@ -418,6 +436,16 @@ pub(crate) fn full() -> Report {
             .unwrap();
     }
     r.snapshot_index = Some(u64::MAX);
+    r.standing = Standing {
+        incarnation_seq: u64::MAX,
+        group_epoch: Some(u64::MAX),
+        vote: Some(Ballot {
+            epoch: u64::MAX,
+            proposer: u64::MAX,
+        }),
+        held: true,
+        leads: true,
+    };
     for _ in 0..UNITS {
         r.units
             .push(UnitRecord {
@@ -458,7 +486,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_178, 110));
+        assert_eq!((len, MAX_REPORT - len), (12_222, 66));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 

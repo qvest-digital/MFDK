@@ -169,6 +169,51 @@ A later wire version only appends fields to `Hello`. postcard ignores
 the bytes after the fields it reads, so every build reads `node`, `wire`
 and `digests` from a later build's `Hello`.
 
+## Restart empty
+
+A group is one Raft log and its voters, numbered by its epoch. A
+replica is in a group while it holds a group epoch and fresh while it
+holds none. A group that keeps a quorum never restarts: a voter that
+loses its store rejoins it as a new incarnation. When a majority of a
+group's voters lose their stores at once, the set restarts empty from
+its booking under a new epoch. `mfdk_replica::restart` holds the rules,
+fed each slot's latest report received since the slot's contact last
+broke:
+
+1. Quorum. A group commits only on a quorum, as Raft does.
+2. Join. A fresh replica joins no group of an epoch below the highest
+   group epoch it heard, in a report or a refusal.
+3. Empty. A replica is empty when it is fresh, or when every half of
+   its newest configuration lost its majority: at most half the voters
+   a half names still run the incarnation it names. A slot is gone when
+   heard running a later incarnation than the one named; the replica's
+   own slot is gone when the configuration names another incarnation of
+   it. A leader of a joint configuration not yet committed judges by the
+   old half alone. A joint configuration is also lost when one half is,
+   the replica does not lead, and every slot not gone answered a report
+   the replica sent after it saw that half lost, reporting neither a
+   newer configuration nor leading.
+4. Restart. An empty engine that heard every other slot of the booking
+   proposes an epoch: the highest epoch it heard plus an increment in
+   [1, 2^32], proposed again above every epoch heard when it did not
+   form within 10 to 20 report periods. An empty replica votes for the
+   highest proposal it hears from its proposer that is above every
+   other epoch it heard, and only upwards. A majority of the booking's
+   slots voting for a proposal forms the group: every slot of the
+   booking, by the incarnation the proposer heard it run.
+5. Floor. A vote for another replica's epoch E bars the voter from
+   every group below E and its entries, through joining E and through
+   rule 6. It lapses when that slot runs another incarnation or reports
+   neither the proposal nor E; a fresh replica whose floor lapses draws
+   a fresh incarnation.
+6. Newer epoch. A replica in a group that hears a newer group epoch, in
+   a report or a refusal, empties its store and joins fresh, keeping
+   the highest epoch it heard. An epoch heard only in a vote never does.
+
+A report carries what the rules read of its sender: its incarnation's
+start, its group epoch, its vote while it is empty, whether its pod held
+a group epoch, and whether it leads.
+
 ## What openraft 0.9.26 does
 
 Tests in `crates/mfdk-replica/tests/library_checks.rs` pin these

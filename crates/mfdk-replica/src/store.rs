@@ -146,8 +146,16 @@ pub struct Identity {
     pub seq: u64,
 }
 
+/// A vote for another replica's proposal, which bars the voter from
+/// every group below its epoch: the ballot and the proposer's slot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Floor {
+    pub ballot: Ballot,
+    pub slot: String,
+}
+
 /// What survives emptying the store.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestartRecord {
     /// `None` once the store was emptied in place: the next start draws a
     /// fresh incarnation.
@@ -161,7 +169,7 @@ pub struct RestartRecord {
     pub vote: Option<Ballot>,
     /// The vote for another replica's proposal that bars this voter from
     /// every group of a lower epoch.
-    pub floor: Option<Ballot>,
+    pub floor: Option<Floor>,
     /// The pod has held a group epoch.
     pub held: bool,
 }
@@ -367,7 +375,7 @@ impl Store {
 
     /// The restart record, `None` before an incarnation was drawn.
     pub fn record(&self) -> Option<RestartRecord> {
-        self.lock().record
+        self.lock().record.clone()
     }
 
     /// The group epoch the store's Raft records belong to; `None` on a
@@ -539,13 +547,13 @@ impl Store {
     /// assert_eq!(store.identity(|| second).unwrap(), second);
     /// ```
     pub fn identity(&self, draw: impl FnOnce() -> Identity) -> Result<Identity, Error> {
-        if let Some(identity) = self.lock().record.and_then(|r| r.identity) {
+        if let Some(identity) = self.lock().record.as_ref().and_then(|r| r.identity) {
             return Ok(identity);
         }
         self.empty()?;
         let drawn = draw();
         let mut g = self.lock();
-        let record = g.record.unwrap_or_default();
+        let record = g.record.clone().unwrap_or_default();
         g.write_record(RestartRecord {
             identity: Some(drawn),
             ..record
@@ -789,7 +797,7 @@ impl Inner {
     }
 
     fn write_record(&mut self, record: RestartRecord) -> Result<(), Error> {
-        if self.record != Some(record) {
+        if self.record.as_ref() != Some(&record) {
             let bytes = postcard::to_stdvec(&record).map_err(io::Error::other)?;
             write_by_rename(&self.dir, RESTART_FILE, &bytes)?;
             self.record = Some(record);
@@ -800,6 +808,7 @@ impl Inner {
     fn update(&mut self, f: impl FnOnce(&mut RestartRecord)) -> Result<(), Error> {
         let mut record = self
             .record
+            .clone()
             .ok_or_else(|| io::Error::other("the store holds no restart record"))?;
         f(&mut record);
         self.write_record(record)
@@ -1645,10 +1654,14 @@ mod tests {
             epoch: 20,
             proposer: 4,
         };
+        let floor = Floor {
+            ballot,
+            slot: "1".into(),
+        };
         store
             .update(|r| {
                 r.vote = Some(ballot);
-                r.floor = Some(ballot);
+                r.floor = Some(floor.clone());
                 r.heard = 20;
             })
             .unwrap();
@@ -1661,10 +1674,10 @@ mod tests {
             heard: 20,
             heard_group: 9,
             vote: Some(ballot),
-            floor: Some(ballot),
+            floor: Some(floor),
             held: true,
         };
-        assert_eq!(store.record(), Some(kept));
+        assert_eq!(store.record(), Some(kept.clone()));
 
         store.empty().unwrap();
         drop(store);

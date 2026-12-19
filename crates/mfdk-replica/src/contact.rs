@@ -20,7 +20,7 @@ use crate::depart::{Class, Departing, Departure};
 use crate::observe::{Requirement, required_margin};
 use crate::report::{
     Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Own, RUNS, Report, Role, Run,
-    SLACK, Slack, UNITS, UnitRecord,
+    SLACK, Slack, Standing, UNITS, UnitRecord,
 };
 use crate::store::Change;
 use crate::withhold::Unit;
@@ -298,6 +298,8 @@ pub struct Contact {
     clock_out: Ids,
     /// A digest of the revision this voter's pod runs.
     revision: Option<u64>,
+    /// What the restart rules read of this voter, for its reports.
+    standing: Standing,
     /// This voter departs, for its reports.
     departing: Option<Departing>,
     /// The `Departure` entries this voter's log holds for voters of its
@@ -362,6 +364,7 @@ impl Contact {
             steps: mfdk_time::Steps::default(),
             clock_out: Ids::new(),
             revision: None,
+            standing: Standing::default(),
             departing: None,
             departures: Fixed::new(),
             scaled_in: Ids::new(),
@@ -651,6 +654,11 @@ impl Contact {
     /// A digest of the revision this voter's pod runs, for its reports.
     pub fn set_revision(&mut self, revision: u64) {
         self.revision = Some(revision);
+    }
+
+    /// What the restart rules read of this voter, for its reports.
+    pub fn set_standing(&mut self, standing: Standing) {
+        self.standing = standing;
     }
 
     /// Whether this engine's function state is built, and whether it still
@@ -2533,6 +2541,7 @@ impl Contact {
         out.slack.clone_from(&self.slack);
         out.own = self.own;
         out.revision = self.revision;
+        out.standing = self.standing;
         out.departing = self.departing;
         out.snapshot_index = self.snapshot_index;
         out.fault = self.fault;
@@ -2852,6 +2861,24 @@ mod tests {
         assert!(cs[0].silent(3, now));
         let end = now - 2 * PERIOD;
         assert!(cs[0].passed(0, end, now, now));
+    }
+
+    // Every report carries what the restart rules read of its sender.
+    #[test]
+    fn a_report_carries_its_senders_standing() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+        let standing = Standing {
+            incarnation_seq: 7,
+            group_epoch: Some(9),
+            vote: None,
+            held: true,
+            leads: true,
+        };
+        c.set_standing(standing);
+        let mut sent = Vec::new();
+        c.period(0, |_, r| sent.push(r.standing));
+        assert_eq!(sent, [standing; 2]);
     }
 
     #[test]

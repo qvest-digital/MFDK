@@ -183,7 +183,7 @@ impl Epochs {
     /// in the store before it is decoded.
     pub fn of(store: &crate::store::Store) -> Epochs {
         let record = store.record().unwrap_or_default();
-        let floor = record.floor.map_or(0, |b| b.epoch);
+        let floor = record.floor.map_or(0, |f| f.ballot.epoch);
         let epochs = Epochs::default();
         let mut g = lock(&epochs.0);
         g.group = store.group_epoch();

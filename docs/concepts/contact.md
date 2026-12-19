@@ -73,6 +73,7 @@ round trip and not of the period lateness.
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
 | `unresolved` | log indices of the entries sender holds unresolved: at most 64 |
+| `standing` | what the restart rules read of the sender: its incarnation's start, group epoch, vote while empty, whether its pod held a group epoch, whether it leads ([Replication](replication.md#restart-empty)) |
 
 Every field has a fixed capacity. A report is at most 12 KiB: the
 frame header of the log's channels, length and group epoch
