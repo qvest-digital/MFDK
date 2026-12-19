@@ -31,7 +31,7 @@ for f in $files; do
         # Directories, and what Docker adds to every container.
         */ | .dockerenv | dev/* | etc/hostname | etc/hosts | etc/resolv.conf | etc/mtab) ;;
         etc/ld.so.cache | etc/nsswitch.conf | lib | lib64) ;;
-        opt/mfdk/share/mfdk/bom.json | opt/mfdk/share/mfdk/closure.cdx.json) ;;
+        opt/mfdk/share/mfdk/bom.json | opt/mfdk/share/mfdk/sbom.cdx.json) ;;
         opt/mxl/lib/libmxl.so.1* | opt/mxl/share/licenses/* | opt/mxl/share/mfdk/domain-runtime-key) ;;
         usr/bin/mfdk-preflight | usr/lib/*.so* | usr/lib64/ld-linux-*.so.* | usr/share/doc/*) ;;
         *)

@@ -191,6 +191,9 @@ jobs:
       # Gives buildx in build.sh the cache service.
       - uses: crazy-max/ghaction-github-runtime@v4
 
+      - name: SBOM fragment test
+        run: python3 -I domain-runtime/sbom_test.py
+
       - name: Build
         run: >-
           domain-runtime/build.sh runtime target/domain-runtime
@@ -461,6 +464,33 @@ jobs:
       - name: Closure test
         run: images/closure_test.sh
 
+      - name: Trivy
+        id: trivy
+        run: |
+          set -eu
+          case "$RUNNER_ARCH" in
+            X64) name=Linux-64bit sha=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 ;;
+            ARM64) name=Linux-ARM64 sha=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_$name.tar.gz"
+          echo "$sha  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/bin" trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "TRIVY_CACHE_DIR=$RUNNER_TEMP/trivy-cache" >> "$GITHUB_ENV"
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      # The vulnerability database, kept per arch and day; trivy fetches it
+      # again once the cached one is older than its update interval.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/trivy-cache
+          key: trivy-db-${{ runner.arch }}-${{ steps.trivy.outputs.day }}
+
+      - name: CVE gate test
+        run: images/cve_gate_test.sh
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         with:
           version: v0.39.1
@@ -501,6 +531,18 @@ jobs:
           images/smoke.sh mfdk-runtime:ci mfdk-witness:ci
           mfdk-smoke-timecode:ci mfdk-smoke-count:ci mfdk-smoke-c:ci
           mfdk-smoke-timecode-flavour:ci mfdk-smoke-c-flavour:ci
+
+      # Each image's SBOM against fixable HIGH and CRITICAL vulnerabilities.
+      - name: CVE gate
+        run: |
+          set -eu
+          for image in runtime witness flavour; do
+            id=$(docker create "mfdk-$image:ci" /none)
+            docker cp "$id:/opt/mfdk/share/mfdk/sbom.cdx.json" "$RUNNER_TEMP/$image.cdx.json"
+            docker rm "$id" > /dev/null
+          done
+          images/cve_gate.sh "$RUNNER_TEMP/runtime.cdx.json" "$RUNNER_TEMP/witness.cdx.json" \
+            "$RUNNER_TEMP/flavour.cdx.json"
 
       # The flavour's build fails on a base named by tag and on one whose
       # libstdc++ lacks what libmxl needs.

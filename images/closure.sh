@@ -118,16 +118,29 @@ rm -f "$root/etc/ld.so.conf"
 rm -rf "$root/var/cache/ldconfig"
 rmdir -p "$root/var/cache" 2>/dev/null || true
 
-# purl versions percent-encode ':' and '+'.
+# The fragment names the base's Debian release as its operating system
+# and each package's source package, by which Debian publishes its
+# security advisories, in the properties trivy reads them from. purl
+# versions percent-encode ':' and '+'.
+distro=$(cat /etc/debian_version)
 for pkg in $packages; do
-    dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' "$pkg"
-done | awk '
-    BEGIN { printf "{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.6\",\"components\":[" }
+    dpkg-query -W -f '${Package} ${Version} ${Architecture} ${source:Package} ${source:Version}\n' "$pkg"
+done | awk -v distro="$distro" '
+    function enc(v) { gsub(/:/, "%3A", v); gsub(/\+/, "%2B", v); return v }
+    function prop(k, v) { return sprintf(",{\"name\":\"aquasecurity:trivy:%s\",\"value\":\"%s\"}", k, v) }
+    BEGIN {
+        printf "{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.6\",\"components\":["
+        printf "{\"type\":\"operating-system\",\"name\":\"debian\",\"version\":\"%s\"}", distro
+    }
     {
-        v = $2
-        gsub(/:/, "%3A", v)
-        gsub(/\+/, "%2B", v)
-        printf "%s{\"type\":\"library\",\"name\":\"%s\",\"version\":\"%s\",\"purl\":\"pkg:deb/debian/%s@%s?arch=%s\"}", (NR > 1 ? "," : ""), $1, $2, $1, v, $3
+        src = $5; epoch = ""
+        if (src ~ /:/) { epoch = substr(src, 1, index(src, ":") - 1); src = substr(src, index(src, ":") + 1) }
+        n = split(src, part, "-"); release = part[n]; upstream = substr(src, 1, length(src) - length(release) - 1)
+        if (n == 1) { upstream = src; release = "" }
+        props = prop("SrcName", $4) prop("SrcVersion", upstream)
+        if (release != "") props = props prop("SrcRelease", release)
+        if (epoch != "") props = props prop("SrcEpoch", epoch)
+        printf ",{\"type\":\"library\",\"name\":\"%s\",\"version\":\"%s\",\"purl\":\"pkg:deb/debian/%s@%s?arch=%s&distro=debian-%s\",\"properties\":[%s]}", $1, $2, $1, enc($2), $3, distro, substr(props, 2)
     }
     END { print "]}" }
 '

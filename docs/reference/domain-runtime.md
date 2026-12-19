@@ -42,7 +42,9 @@ yq 4; further arguments go to `docker buildx build`.
 - `runtime` exports the domain runtime under `DEST/opt/mxl`: `lib/` with
   `libmxl.so*`, stripped of its symbol table, `include/mxl/`, pkg-config and CMake files, the licences of
   libmxl and of the vcpkg ports it was built with under `share/licenses/`,
-  and the key in `share/mfdk/domain-runtime-key`.
+  the key in `share/mfdk/domain-runtime-key`, and libmxl with its vcpkg
+  ports as a CycloneDX fragment in `share/mfdk/sbom.cdx.json`, which the
+  key does not cover.
 - `bindings` exports `bindings.rs` for `crates/mxl-sys/src/`.
 
 ## Key

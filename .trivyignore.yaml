@@ -1,0 +1,4 @@
+# Vulnerabilities the CVE gate (images/cve_gate.sh) accepts. Each entry
+# needs an id, a statement saying why, and an expired_at after which the
+# gate fails on it again.
+vulnerabilities: []

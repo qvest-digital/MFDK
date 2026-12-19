@@ -40,6 +40,14 @@ root=$tmp/root
 LD_LIBRARY_PATH=$tmp/lib "$here/closure.sh" -x "$tmp/lib" "$root" "$tmp/main" > "$tmp/sbom.json"
 grep -q '"name":"libc6","version":"[^"]*","purl":"pkg:deb/debian/libc6@' "$tmp/sbom.json" ||
     fail "the SBOM has no libc6: $(cat "$tmp/sbom.json")"
+# The release and libc6's source package, by which advisories name it.
+grep -qF "\"type\":\"operating-system\",\"name\":\"debian\",\"version\":\"$(cat /etc/debian_version)\"" "$tmp/sbom.json" ||
+    fail "the SBOM names no Debian release"
+src=$(dpkg-query -W -f '${source:Version}' libc6)
+props=$(printf '{"name":"aquasecurity:trivy:%s","value":"%s"},' SrcName glibc \
+    SrcVersion "$(dpkg-query -W -f '${source:Upstream-Version}' libc6)" SrcRelease "${src##*-}")
+grep -qF "distro=debian-$(cat /etc/debian_version)\",\"properties\":[${props%,}]" "$tmp/sbom.json" ||
+    fail "the SBOM names no source package and version for libc6: $(cat "$tmp/sbom.json")"
 [ -s "$root/usr/share/doc/libc6/copyright" ] || fail "no copyright of libc6"
 [ -s "$root/etc/ld.so.cache" ] || fail "no loader cache"
 [ ! -e "$root/etc/ld.so.conf" ] || fail "ld.so.conf is left"

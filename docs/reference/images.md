@@ -7,8 +7,8 @@ The builder is not.
 
 | image | content |
 |---|---|
-| `mfdk-runtime` | the dynamic loader at its arch's path and the shared libraries `libmfdk.so`, libmxl and `mfdk-preflight` load, from Debian trixie; libmxl, stripped, and its licences from the domain runtime under `/opt/mxl`; `libmfdk.so.<major>` and `mfdk-preflight`; `/etc/ld.so.cache`; `/etc/nsswitch.conf`; the in-image BOM; licences and an SBOM fragment |
-| `mfdk-witness` | `/mfdk-witness`, static against musl at the arch's generic baseline, its licence and musl's |
+| `mfdk-runtime` | the dynamic loader at its arch's path and the shared libraries `libmfdk.so`, libmxl and `mfdk-preflight` load, from Debian trixie; libmxl, stripped, and its licences from the domain runtime under `/opt/mxl`; `libmfdk.so.<major>` and `mfdk-preflight`; `/etc/ld.so.cache`; `/etc/nsswitch.conf`; the in-image BOM; licences, the crates' notices and the SBOM |
+| `mfdk-witness` | `/mfdk-witness`, static against musl at the arch's generic baseline, its licence, musl's, the crates' notices and the SBOM |
 | `mfdk-builder` | Debian trixie with the tools that build a function for both arches: [Builder](#builder) |
 
 A function image is `FROM mfdk-runtime` with one binary. A Rust
@@ -41,8 +41,8 @@ and writes `/etc/ld.so.cache` with `ldconfig`. libmxl's own tree is
 left out of that walk and copied as it is. Every library the walk copies
 must belong to a Debian package: the script fails on one that does not,
 and on one the loader does not resolve. It copies each package's
-copyright file and prints the packages as a CycloneDX fragment, which
-the image holds at `/opt/mfdk/share/mfdk/closure.cdx.json`.
+copyright file and prints the packages as a CycloneDX fragment for the
+SBOM.
 
 `/etc/nsswitch.conf` names `files` before `dns` for host names, so the
 names a container's `/etc/hosts` holds, `localhost` and the host name
@@ -56,6 +56,53 @@ exports. It writes the in-image BOM, `/opt/mfdk/share/mfdk/bom.json`:
 `libmxlSha256`, the sha256 of the domain runtime's libmxl.
 The runtime image carries the label
 `org.qvest-digital.mfdk.domain-runtime` with that key.
+
+## SBOM and notices
+
+Each image holds its SBOM at `/opt/mfdk/share/mfdk/sbom.cdx.json`, a
+CycloneDX 1.6 JSON document, whose media type is
+`application/vnd.cyclonedx+json`. Its `metadata.component` names the
+image, `mfdk-runtime` (the runtime and the flavour) or `mfdk-witness`,
+at the workspace's version. It lists:
+
+| source | components | in |
+|---|---|---|
+| `images/closure.sh` | the Debian release as the operating system, and each Debian package the image copies, with its source package and version in the `aquasecurity:trivy:Src*` properties, as Debian names packages in its advisories by their source | runtime |
+| the domain runtime | libmxl at the BOM's tag and commit, and each vcpkg port libmxl is built with, at its version and licence | runtime, flavour |
+| `images/crates.sh` | the crates both in the list cargo-auditable embeds in each Rust binary's `.dep-v0` section and in `cargo tree` for the build that made it, without build-time crates and the workspace's own | all |
+| the toolchain | `rust-std` at the Rust version, linked statically into every Rust binary | all |
+| the toolchain | `musl` at the version the Rust toolchain's musl targets are built from, linked statically into the witness | witness |
+
+The flavour's SBOM leaves out the base's packages, which belong to the
+base. The Rust artifacts are built with cargo-auditable. Its list holds
+the resolve's optional dependencies whether the build enables them or
+not, so `crates.sh` keeps only the crates `cargo tree` also lists, and
+fails on a binary without the `.dep-v0` section and on a crate of the
+tree the list lacks.
+
+`images/crates.sh` also writes `/usr/share/doc/mfdk/THIRD-PARTY-NOTICES`:
+each crate's name, version and licence, and the licence texts its
+published source holds. A crate that publishes none takes the texts in
+`images/licenses/<crate>-<version>/`, from its repository at its tag; a
+crate with neither fails the build. `images/crates_test.sh` tests it in
+the build.
+
+## CVE gate
+
+`images/cve_gate.sh SBOM...` runs trivy on each SBOM and fails on a HIGH
+or CRITICAL vulnerability that has a fixed version. It also fails where
+trivy scans none of the SBOM's Debian and crate components, or fewer
+than it lists.
+
+`.trivyignore.yaml` accepts a finding with an entry of an `id`, a
+`statement` and an `expired_at` in `YYYY-MM-DD`. The gate fails on an
+entry where one is missing or empty, and on one whose `expired_at` is
+today or earlier (UTC), so an acceptance says why and ends.
+
+The `images` CI job runs it on the runtime, the witness and the flavour
+on each arch, with trivy v0.77.0 by sha256. The vcpkg ports, the
+toolchain components and libmxl carry generic or GitHub purls, which
+trivy has no advisories for.
 
 ## Self-check
 
@@ -77,14 +124,15 @@ named by the word `/status` or the descriptor uses for what it checks.
 
 ## Accelerator flavour
 
-The `flavour` target puts libmxl, `libmfdk.so`, `mfdk-preflight` and the
-in-image BOM on a base the caller names with the build argument
+The `flavour` target puts libmxl, `libmfdk.so`, `mfdk-preflight`, the
+in-image BOM and its SBOM on a base the caller names with the build argument
 `FLAVOUR_BASE`, such as one that carries an accelerator's user-space
 runtime. The binaries then load that base's loader, glibc and
 libstdc++, so the base needs at least what libmxl needs: `GLIBC_2.34`
 and `GLIBCXX_3.4.32`. The build fails where `FLAVOUR_BASE` names no
 digest, and where the base's loader cannot start a program that needs
-libmxl and `libmfdk.so` with every symbol bound. The caller tags the result with a
+libmxl and `libmfdk.so` with `LD_BIND_NOW=1`, which binds every symbol
+of every library at start. The caller tags the result with a
 suffix of its choice. A function image on it is
 `FROM` the flavour with one binary, as on `mfdk-runtime`.
 

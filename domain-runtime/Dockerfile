@@ -88,8 +88,16 @@ RUN licences=/out/opt/mxl/share/licenses \
       install -Dm0644 "$f" "$licences/$port/copyright"; \
     done
 
+ARG LIBMXL_REPOSITORY
+ARG LIBMXL_TAG
 ARG LIBMXL_COMMIT
 COPY key.sh /usr/local/bin/domain-runtime-key
+COPY sbom.py /usr/local/bin/domain-runtime-sbom
+# libmxl and its vcpkg ports as a CycloneDX fragment for the images'
+# SBOM; the key does not cover it.
+RUN mkdir -p /out/opt/mxl/share/mfdk \
+ && python3 /usr/local/bin/domain-runtime-sbom build/Linux-Clang-Release/vcpkg_installed \
+      "$LIBMXL_REPOSITORY" "$LIBMXL_TAG" "$LIBMXL_COMMIT" > /out/opt/mxl/share/mfdk/sbom.cdx.json
 # Stripped of its symbol table first, so the key names the shipped bytes.
 RUN find /out/opt/mxl/lib -maxdepth 1 -type f -name 'libmxl.so*' -exec strip --strip-unneeded {} + \
  && mkdir -p /out/opt/mxl/share/mfdk \
