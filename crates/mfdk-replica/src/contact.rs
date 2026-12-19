@@ -23,7 +23,7 @@ use crate::report::{
     Run, SLACK, Slack, Standing, UNITS, UnitRecord,
 };
 use crate::store::Change;
-use crate::withhold::Unit;
+use crate::withhold::{Branch, Unit};
 
 /// The report period p, in ns.
 pub const PERIOD: u64 = 2_000_000;
@@ -324,6 +324,8 @@ pub struct Contact {
     snapshot_index: Option<u64>,
     /// The fault this voter halted on, for its reports.
     fault: Option<crate::report::Fault>,
+    /// The branch of [`crate::withhold::step`] that decided a tick last.
+    branch: Option<Branch>,
     out: Box<Report>,
 }
 
@@ -385,6 +387,7 @@ impl Contact {
             scaled_in: Ids::new(),
             snapshot_index: None,
             fault: None,
+            branch: None,
             out: Box::default(),
         }
     }
@@ -1965,6 +1968,18 @@ impl Contact {
             digest = mix(digest ^ 1, a);
         }
         digest
+    }
+
+    /// Records the branch of [`crate::withhold::step`] that decided a
+    /// tick.
+    pub fn set_branch(&mut self, branch: Branch) {
+        self.branch = Some(branch);
+    }
+
+    /// The branch of [`crate::withhold::step`] that decided a tick last,
+    /// taken.
+    pub fn take_branch(&mut self) -> Option<Branch> {
+        self.branch.take()
     }
 
     /// Records this voter's status of `tick` for its reports until

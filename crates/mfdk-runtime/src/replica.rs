@@ -1384,6 +1384,8 @@ pub struct Decider {
     /// far on the oldest.
     open: VecDeque<(Held, bool)>,
     decided: Vec<Option<bool>>,
+    /// Per output, the branch of the withhold step last logged.
+    branches: Vec<Option<withhold::Branch>>,
     /// The ticks `process` panicked at, from the tick thread, with the
     /// panics' payloads to drop here.
     faults: Consumer<(u64, Payload)>,
@@ -1442,6 +1444,7 @@ pub fn fence(
         exchange: replica.exchange.clone(),
         commands: replica.commands.clone(),
         decided: vec![None; splices.len()],
+        branches: vec![None; splices.len()],
         splices,
         discrete,
         hashed,
@@ -1549,6 +1552,11 @@ impl ContactFence {
 }
 
 impl Decider {
+    /// The branch of the withhold step last logged for `output`.
+    pub fn branch(&self, output: usize) -> Option<withhold::Branch> {
+        self.branches[output]
+    }
+
     /// Takes the ticks the fence handed over, steps each output of the
     /// oldest not decided yet, and answers it once it is decided, then
     /// the next, until one waits: a turn decides every tick handed over
@@ -1665,6 +1673,8 @@ impl Decider {
         };
         let t = held.times;
         let (splices, discrete, decided) = (&self.splices, &self.discrete, &mut self.decided);
+        let branches = &mut self.branches;
+        let mut changed = Vec::new();
         let (hashed, block, clock) = (&self.hashed, self.block, &self.clock);
         let mut shadow = false;
         let now = self.exchange.with(|contact, now| {
@@ -1717,6 +1727,11 @@ impl Decider {
                 alone &= !contact.named_at(&computed.tick)
                     && contact.held(&computed.tick).is_none_or(|d| d == 0);
                 *d = withhold::step(contact, &computed, now).map(|d| d != Decision::Withheld);
+                if let Some(b) = contact.take_branch()
+                    && branch_changed(&mut branches[output], b)
+                {
+                    changed.push((output, b));
+                }
             }
             // Read after the step, which may have ended shadow.
             shadow = alone
@@ -1734,6 +1749,15 @@ impl Decider {
             }
             now
         });
+        // A voter that stops committing shows why: each change of the
+        // branch that decides an output's ticks.
+        for (output, b) in changed {
+            log::log(
+                events::REPLICA_WITHHOLD_BRANCH,
+                &format!("output {output}: {}", b.as_str()),
+                json!({"output": output, "branch": b.as_str()}),
+            );
+        }
         let answer = verdict(&self.decided).map(|commit| match commit {
             true => Answer::Commit,
             false if shadow && self.hashed.contains(&true) => Answer::Shadow {
@@ -1785,6 +1809,20 @@ fn unit(
 fn page(tick: u64, block: u64) -> Option<(u64, u64)> {
     let end = tick.checked_add(1)?.checked_mul(block)? / PAGE;
     (end > 0 && end * PAGE > tick * block).then(|| (end - 1, (end - 1) * PAGE / block))
+}
+
+/// Whether `branch` changes the branch logged as `last`, which it then
+/// replaces. Committing on evidence and without count as one: ticks that
+/// now and then carry an entry unresolved at their start, or an input
+/// read that failed alike on every engine, switch between them each tick.
+fn branch_changed(last: &mut Option<withhold::Branch>, branch: withhold::Branch) -> bool {
+    use withhold::Branch::{Committed, Through};
+    let commits = |b| if b == Through { Committed } else { b };
+    if last.map(commits) == Some(commits(branch)) {
+        return false;
+    }
+    *last = Some(branch);
+    true
 }
 
 /// A tick's answer from its outputs' decisions: withheld once any output
@@ -2110,6 +2148,25 @@ mod tests {
         assert_eq!(of(false, 1920, 3), Some(Unit::at(6, 120 * MS)));
         assert_eq!(of(false, 480, 4), Some(Unit::at(1, 20 * MS)));
         assert_eq!(of(false, 480, 1), None);
+    }
+
+    // A branch is logged when it changes and not again while it holds,
+    // committing on evidence and without counting as one.
+    #[test]
+    fn a_branch_is_logged_once_until_it_changes() {
+        use withhold::Branch::{Committed, Evidence, Expired, Late, Through};
+        let mut last = None;
+        let logged: Vec<bool> = [
+            Late, Late, Through, Committed, Through, Evidence, Evidence, Expired, Committed,
+        ]
+        .into_iter()
+        .map(|b| branch_changed(&mut last, b))
+        .collect();
+        assert_eq!(
+            logged,
+            [true, false, true, false, false, true, false, true, true]
+        );
+        assert_eq!(last, Some(Committed));
     }
 
     // One output that withholds withholds the tick; it commits once every
