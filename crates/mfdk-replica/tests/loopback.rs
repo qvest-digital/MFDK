@@ -1641,10 +1641,14 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
 }
 
 // The leader's turn on three voters: it enables the digest every voter
-// announces in its Hello, then stamps a command at or above the floor it
-// takes from E. Every voter admits the command at that stamp and holds it
-// in time. Once the pending set is full, the next command is refused
-// before it reaches the log.
+// announces in its Hello, then stamps an immediate command on the first
+// tick at or above the floor it takes from E. Every voter admits the
+// command at that stamp and holds it in time. Once the pending set is
+// full, the next command is refused before it reaches the log. The lead
+// is the bound of one wait, so the floor lies that far past E. The write
+// and each voter's apply are waited for one after another, each within
+// that bound on its own; the command stays in time unless together they
+// take longer than one bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
     use mfdk_replica::entry::{
@@ -1654,7 +1658,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
     use mfdk_replica::leader::{Leader, Refused, Turn};
     use mfdk_replica::stamp::Lead;
     use mfdk_replica::timeline::Commands;
-    use mfdk_time::{Harness, Rate};
+    use mfdk_time::{Harness, IndexMath, Rate};
 
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| TempDir::new().unwrap());
@@ -1671,10 +1675,9 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
             .of(voter.id)
             .with(|c, now| c.set_processed(Some(now), None));
     }
-    let mut leader = Leader::new(
-        Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD),
-        Default::default(),
-    );
+    let rate = Rate::new(50, 1).unwrap();
+    let bound = WAIT.unwrap().as_nanos() as u64;
+    let mut leader = Leader::new(Lead::new(&Harness, rate, bound), Default::default());
     let own: Vec<_> = known.clone().into_iter().collect();
     let peers: Vec<_> = [2, 3]
         .map(|p| v[0].endpoint.peer(p).unwrap().digests)
@@ -1741,7 +1744,11 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
         panic!("{first:?}");
     };
     let apply_at = commands[0].1.apply_at;
-    assert!(apply_at >= first.entries[1].floor_ns);
+    let (floor, grain) = (first.entries[1].floor_ns, Harness.time_of(rate, 1));
+    assert!(
+        apply_at >= floor && apply_at - floor < grain,
+        "{apply_at} stamped from {floor}"
+    );
     for voter in &v {
         let slots: Vec<_> = voter.log.get().admission().pending().map(|s| s.0).collect();
         assert_eq!(slots, [apply_at], "voter {}", voter.id);
