@@ -17,6 +17,8 @@ use mfdk_time::{IndexMath, Rate};
 
 /// The last instant of the timeline: libmxl computes times as `i64`.
 const LAST_NS: u64 = i64::MAX as u64;
+/// The least wall-clock time the catch-up budget covers, in ns.
+const CATCH_UP_FLOOR_NS: u64 = 10_000_000;
 
 /// Whether the domain's ticks are fenced and held across replicas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +118,8 @@ impl<M: IndexMath> Schedule<M> {
     /// and `depth` ticks in flight, at the declared `floor`: M at its
     /// floor, the declared C, and the declared J or 0. A continuous
     /// domain, audio, may run two ticks behind before it is beyond its
-    /// catch-up budget; a discrete one, video and data, one.
+    /// catch-up budget, a discrete one, video and data, one, and either
+    /// as many as cover 10 ms where that is more.
     pub fn new(
         math: M,
         rate: Rate,
@@ -142,7 +145,9 @@ impl<M: IndexMath> Schedule<M> {
             profile,
             floor,
             timing: floor,
-            budget: if continuous { 2 } else { 1 },
+            budget: CATCH_UP_FLOOR_NS
+                .div_ceil(tick_ns)
+                .max(if continuous { 2 } else { 1 }),
         };
         // Every tick's instants are the end plus these durations.
         schedule.span(&floor).ok_or(Error::Overflow)?;
@@ -548,6 +553,38 @@ mod tests {
             audio.next(k, due),
             Some(Next::Run { behind: 0, .. })
         ));
+    }
+
+    // The budget covers at least 10 ms: at 1 ms blocks a wake 5 ms past
+    // the next tick's due runs it, one 11 ms past it is beyond the budget.
+    #[test]
+    fn the_catch_up_budget_covers_10_ms() {
+        let budget = |r, block| schedule(r, block, 1, Profile::Replicated).budget();
+        assert_eq!(budget(rate(48000, 1), 48), 10);
+        assert_eq!(budget(rate(44100, 1), 44), 11, "a tick under 1 ms");
+        assert_eq!(budget(rate(48000, 1), 256), 2);
+        assert_eq!(budget(rate(48000, 1), 1024), 2);
+        assert_eq!(budget(rate(60000, 1001), 1), 1);
+        assert_eq!(budget(rate(50, 1), 1), 1);
+        let s = schedule(rate(48000, 1), 48, 1, Profile::Replicated);
+        let k = s.first_tick(NOW, 0).unwrap();
+        let due = s.times(k).unwrap().due;
+        assert_eq!(
+            s.next(k, due + 5 * MS),
+            Some(Next::Run { tick: k, behind: 5 })
+        );
+        assert_eq!(
+            s.next(k, due + 10 * MS),
+            Some(Next::Run {
+                tick: k,
+                behind: 10
+            })
+        );
+        let beyond = Next::Beyond {
+            tick: k,
+            newest: k + 11,
+        };
+        assert_eq!(s.next(k, due + 11 * MS), Some(beyond));
     }
 
     #[test]
