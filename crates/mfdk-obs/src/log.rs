@@ -112,6 +112,7 @@ pub mod events {
     pub const AUTH_ISSUER_FAILED: Event = event("auth.issuer_failed", Warn);
     pub const AUTH_OFF: Event = event("auth.off", Warn);
     pub const AUTH_SESSION_KEYS_FAILED: Event = event("auth.session_keys_failed", Warn);
+    pub const AUTH_REFUSED: Event = event("auth.refused", Info);
 
     /// Every event, in the order the documentation lists them.
     pub const ALL: &[Event] = &[
@@ -167,6 +168,7 @@ pub mod events {
         AUTH_ISSUER_FAILED,
         AUTH_OFF,
         AUTH_SESSION_KEYS_FAILED,
+        AUTH_REFUSED,
     ];
 }
 
@@ -188,6 +190,7 @@ pub struct Logger {
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
     suppressed: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
+    audit_dropped: Arc<AtomicU64>,
 }
 
 impl Logger {
@@ -198,6 +201,7 @@ impl Logger {
             buckets: Mutex::new(HashMap::new()),
             suppressed: Arc::default(),
             dropped: Arc::default(),
+            audit_dropped: Arc::default(),
         }
     }
 
@@ -209,6 +213,12 @@ impl Logger {
     /// Lines the writer refused.
     pub fn dropped(&self) -> Arc<AtomicU64> {
         self.dropped.clone()
+    }
+
+    /// Audit records the writer refused, counted in [`Logger::dropped`]
+    /// too.
+    pub fn audit_dropped(&self) -> Arc<AtomicU64> {
+        self.audit_dropped.clone()
     }
 
     /// Writes `event` with `msg` and `fields`, unless over its rate limit.
@@ -243,18 +253,22 @@ impl Logger {
     /// object. No rate limit holds it: each request it records has one.
     pub fn audit(&self, msg: &str, fields: Value) {
         let (id, level) = (events::AUDIT.id, events::AUDIT.level);
-        self.emit(&self.line(id, level, "audit", msg, fields, SystemTime::now()));
+        if !self.emit(&self.line(id, level, "audit", msg, fields, SystemTime::now())) {
+            self.audit_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    fn emit(&self, line: &str) {
+    /// Writes `line`; false, and counted dropped, when the writer refuses.
+    fn emit(&self, line: &str) -> bool {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        if out
+        let written = out
             .write_all(line.as_bytes())
             .and_then(|()| out.flush())
-            .is_err()
-        {
+            .is_ok();
+        if !written {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        written
     }
 
     /// Whether the token bucket of event `id` holds a record at `now`.
@@ -502,6 +516,10 @@ mod tests {
         let l = Logger::new(Box::new(Broken));
         l.log(events::SIGNAL, "signal 15", Value::Null);
         assert_eq!(l.dropped().load(Ordering::Relaxed), 1);
+        assert_eq!(l.audit_dropped().load(Ordering::Relaxed), 0);
+        l.audit("command", Value::Null);
+        assert_eq!(l.dropped().load(Ordering::Relaxed), 2);
+        assert_eq!(l.audit_dropped().load(Ordering::Relaxed), 1);
     }
 
     #[test]

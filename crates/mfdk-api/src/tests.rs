@@ -308,10 +308,10 @@ fn a_cursor_reads_back_as_written_and_only_so() {
     }
 }
 
-// An audit record names who sent a write and what became of it, a
-// refusal before any identity included.
-#[test]
-fn an_audit_record_names_the_sender_and_the_outcome() {
+static AUDITED: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+
+/// The audit of a submission to `target`, written to [`AUDITED`].
+fn audit(target: &str) -> Audit {
     let p = Principal {
         iss: "https://issuer.test".into(),
         sub: "u1".into(),
@@ -319,18 +319,43 @@ fn an_audit_record_names_the_sender_and_the_outcome() {
         roles: vec!["operator".into()],
         ..Principal::default()
     };
+    let mut audit = Audit::begin(target, &p);
+    audit.write = |r| AUDITED.lock().unwrap().push(r);
+    audit
+}
+
+// An audit record names who sent a write and what it was answered; a
+// request that ends before its answer, as when its client goes away, is
+// recorded abandoned, once.
+#[test]
+fn an_audit_record_is_written_once_answered_or_abandoned() {
     let scheduled = json!({"id": "ab", "status": "scheduled"});
-    let r = audit_record("set", Some(&p), 202, &scheduled);
+    audit("set").answered(202, &scheduled);
+    let forbidden = json!({"code": "forbidden", "status": 403});
+    audit("ab:cancel").answered(403, &forbidden);
+    drop(audit("gone"));
+    let written = std::mem::take(&mut *AUDITED.lock().unwrap());
     assert_eq!(
-        r,
+        written[0],
         json!({"target": "set", "id": "ab", "status": 202, "outcome": "scheduled",
                "issuer": "https://issuer.test", "subject": "u1", "client": "mfdk",
                "roles": ["operator"]})
     );
-    let refused = json!({"code": "unauthenticated", "status": 401});
-    let r = audit_record("ab:cancel", None, 401, &refused);
+    assert_eq!(written[1]["outcome"], "forbidden");
     assert_eq!(
-        (&r["outcome"], &r["subject"]),
-        (&json!("unauthenticated"), &Value::Null)
+        (&written[2]["target"], &written[2]["outcome"]),
+        (&json!("gone"), &json!("abandoned"))
     );
+    assert_eq!(written.len(), 3);
+}
+
+// Only a submission with an identity is audited; one without is refused
+// before any backend and leaves a rate-limited access line instead.
+#[test]
+fn only_a_submission_with_an_identity_is_audited() {
+    let p = Principal::default();
+    assert!(audit_of(&Method::POST, None, "set").is_none());
+    assert!(audit_of(&Method::GET, Some(&p), "ab").is_none());
+    let mut audited = audit_of(&Method::POST, Some(&p), "set").unwrap();
+    audited.write = |_| {};
 }

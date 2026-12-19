@@ -463,17 +463,15 @@ impl Api {
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
         let principal = self.authenticate.principal(&method, req.headers()).await;
-        let sender = principal.clone();
+        let audit = audit_of(&method, principal.as_ref(), target);
         let response = self
             .answer(backend, in_flight, req, target, principal)
             .await;
-        if method == Method::POST {
+        if let Some(audit) = audit {
             let body = response.body().clone().collect().await;
             let body = body.map(|b| b.to_bytes()).unwrap_or_default();
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let status = response.status().as_u16();
-            let record = audit_record(target, sender.as_ref(), status, &body);
-            mfdk_obs::log::audit("command", record);
+            audit.answered(response.status().as_u16(), &body);
         }
         response
     }
@@ -579,25 +577,68 @@ const VIEWER_ROLE: &str = "viewer";
 /// The role a request that preempts a lock needs beside the command's.
 const PREEMPT_ROLE: &str = "preempt";
 
-/// The audit record of a POST to `target` by `principal`, answered
-/// `status` with `body`: a record's status or a problem's code is its
-/// outcome.
-pub fn audit_record(
-    target: &str,
-    principal: Option<&Principal>,
-    status: u16,
-    body: &Value,
-) -> Value {
-    json!({
-        "target": target,
-        "id": body["id"],
-        "status": status,
-        "outcome": body["status"].as_str().or(body["code"].as_str()),
-        "issuer": principal.map(|p| &p.iss),
-        "subject": principal.map(|p| &p.sub),
-        "client": principal.map(|p| &p.client_id),
-        "roles": principal.map(|p| &p.roles),
-    })
+/// The audit of a request with `method` for `target` from `principal`:
+/// each command submission with an identity has one. A request without
+/// one reaches no backend, so it is an access line under the event rate
+/// limit instead, which a client cannot flood.
+fn audit_of(method: &Method, principal: Option<&Principal>, target: &str) -> Option<Audit> {
+    match (method, principal) {
+        (&Method::POST, Some(p)) => Some(Audit::begin(target, p)),
+        (_, None) => {
+            mfdk_obs::log::log(
+                mfdk_obs::log::events::AUTH_REFUSED,
+                "a command request without a valid identity",
+                json!({"method": method.as_str(), "target": target}),
+            );
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The audit record of one command submission, written once: with its
+/// answer, or with the outcome `abandoned` when the request ends first,
+/// as when its client goes away. Its outcome is what the client was
+/// answered, not whether the command committed.
+pub struct Audit {
+    record: Option<Value>,
+    write: fn(Value),
+}
+
+impl Audit {
+    /// Starts the record of a submission to `target` by `principal`.
+    pub fn begin(target: &str, principal: &Principal) -> Audit {
+        Audit {
+            record: Some(json!({
+                "target": target,
+                "issuer": principal.iss,
+                "subject": principal.sub,
+                "client": principal.client_id,
+                "roles": principal.roles,
+            })),
+            write: |r| mfdk_obs::log::audit("command", r),
+        }
+    }
+
+    /// Writes the record, answered `status` with `body`: a record's status
+    /// or a problem's code is its outcome.
+    pub fn answered(mut self, status: u16, body: &Value) {
+        if let Some(mut r) = self.record.take() {
+            r["id"] = body["id"].clone();
+            r["status"] = json!(status);
+            r["outcome"] = json!(body["status"].as_str().or(body["code"].as_str()));
+            (self.write)(r);
+        }
+    }
+}
+
+impl Drop for Audit {
+    fn drop(&mut self) {
+        if let Some(mut r) = self.record.take() {
+            r["outcome"] = json!("abandoned");
+            (self.write)(r);
+        }
+    }
 }
 
 /// What an [`Authenticator`] answers with, later.
@@ -623,6 +664,36 @@ pub trait Authenticator: Send + Sync + 'static {
     ) -> Option<Answer<'a, Response<Full<Bytes>>>> {
         let _ = (method, uri, headers);
         None
+    }
+
+    /// Whether sign-in is off: every answer then carries
+    /// [`AUTH_HEADER`] `off`.
+    fn off(&self) -> bool {
+        false
+    }
+}
+
+/// The header naming that sign-in is off.
+pub const AUTH_HEADER: &str = "mfdk-auth";
+
+/// Sign-in off: every request is the admin's.
+pub struct Off;
+
+impl Authenticator for Off {
+    fn principal<'a>(
+        &'a self,
+        _: &'a Method,
+        _: &'a header::HeaderMap,
+    ) -> Answer<'a, Option<Principal>> {
+        Box::pin(std::future::ready(Some(Principal {
+            sub: "anonymous".into(),
+            roles: vec!["admin".into()],
+            ..Principal::default()
+        })))
+    }
+
+    fn off(&self) -> bool {
+        true
     }
 }
 
@@ -749,7 +820,14 @@ pub async fn serve<B: Backend>(
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |req| {
                 let (api, backend, in_flight) = (api.clone(), backend.clone(), in_flight.clone());
-                async move { Ok::<_, Infallible>(api.handle(&*backend, &in_flight, req).await) }
+                async move {
+                    let mut response = api.handle(&*backend, &in_flight, req).await;
+                    if api.authenticate.off() {
+                        let off = header::HeaderValue::from_static("off");
+                        response.headers_mut().insert(AUTH_HEADER, off);
+                    }
+                    Ok::<_, Infallible>(response)
+                }
             });
             let builder = auto::Builder::new(TokioExecutor::new());
             let _ = builder

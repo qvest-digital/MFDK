@@ -448,3 +448,21 @@ async fn a_write_without_an_identity_is_refused() {
         (StatusCode::FORBIDDEN, &json!("forbidden"))
     );
 }
+
+// With sign-in off every answer says so, a problem included; with it on,
+// none does.
+#[tokio::test]
+async fn every_answer_names_sign_in_off() {
+    let (addr, _) = start_as(Fake::default(), Arc::new(mfdk_api::Off)).await;
+    for (method, path) in [
+        ("GET", "/api/v1/state"),
+        ("GET", "/api/v1/nope"),
+        ("GET", "/x"),
+    ] {
+        let r = call(&addr, method, path, &[], "").await;
+        assert_eq!(r.headers[mfdk_api::AUTH_HEADER], "off", "{path}");
+    }
+    let (addr, _) = start(Fake::default()).await;
+    let r = call(&addr, "GET", "/api/v1/state", &[], "").await;
+    assert!(r.headers.get(mfdk_api::AUTH_HEADER).is_none());
+}

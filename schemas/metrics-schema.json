@@ -418,6 +418,28 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_auth_mode",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 for the command API's sign-in mode, 0 for every other; none refuses every request",
+      "labels": {
+        "mode": ["none", "off", "token", "oidc"]
+      },
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_audit_records_dropped_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Audit records stdout refused, counted in the control log records dropped too",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_telemetry_dropped_total",
       "type": "counter",
       "unit": "",

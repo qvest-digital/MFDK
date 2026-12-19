@@ -820,6 +820,8 @@ where
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
             };
+            let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
+            obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
             r.remedy(|n| env::var(n).ok(), replica::REMEDY);
             if r.emptied {

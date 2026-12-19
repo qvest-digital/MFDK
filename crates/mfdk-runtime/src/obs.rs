@@ -92,6 +92,7 @@ impl OneCounter {
 /// The replica's series.
 struct Replica {
     role: OneOf,
+    auth_mode: OneOf,
     term: Gauge,
     commit: Gauge,
     applied: Gauge,
@@ -208,6 +209,11 @@ impl Obs {
             .collect();
         let replica = replicated.then(|| Replica {
             role: r.one_of("mfdk_replica_role", &[], "role"),
+            auth_mode: {
+                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
+                mode.set("none");
+                mode
+            },
             term: r.gauge("mfdk_replica_term", &[]),
             commit: r.gauge("mfdk_replica_commit_index", &[]),
             applied: r.gauge("mfdk_replica_applied_index", &[]),
@@ -263,6 +269,10 @@ impl Obs {
             logger.dropped(),
             1.0,
         );
+        if replicated {
+            let dropped = logger.audit_dropped();
+            r.counter_on("mfdk_audit_records_dropped_total", &[], dropped, 1.0);
+        }
         let function_dropped = Arc::new(AtomicU64::new(0));
         r.counter_on(
             "mfdk_function_records_dropped_total",
@@ -418,6 +428,13 @@ impl Obs {
             m.insert("startHold".into(), hold.clone());
         }
         m
+    }
+
+    /// Sets the command API's sign-in mode, `none` when it is unset.
+    pub fn set_auth_mode(&self, mode: &str) {
+        if let Some(r) = &self.replica {
+            r.auth_mode.set(mode);
+        }
     }
 
     pub fn set_lifecycle(&self, state: &str) {
@@ -1022,7 +1039,11 @@ mod tests {
         o.reversals(2);
         o.unattributed();
         o.gate_timed_out();
+        let mode = |text: &str, m: &str| value(text, &format!("mfdk_auth_mode{{mode=\"{m}\"}}"));
+        assert_eq!(mode(&o.registry.render(), "none"), 1.0);
+        o.set_auth_mode("off");
         let text = o.registry.render();
+        assert_eq!((mode(&text, "off"), mode(&text, "none")), (1.0, 0.0));
         let v = |s: &str| value(&text, s);
         assert_eq!(v("mfdk_replica_role{role=\"leader\"}"), 1.0);
         assert_eq!(v("mfdk_replica_role{role=\"follower\"}"), 0.0);
