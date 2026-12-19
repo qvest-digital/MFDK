@@ -118,7 +118,7 @@ async fn start(fake: Fake) -> (String, Arc<Fake>) {
             ..Principal::default()
         })
     };
-    start_as(fake, operator).await
+    start_as(fake, Arc::new(operator)).await
 }
 
 async fn start_as(fake: Fake, authenticate: mfdk_api::Authenticate) -> (String, Arc<Fake>) {
@@ -421,7 +421,7 @@ async fn the_65th_unanswered_command_on_a_connection_is_refused() {
 // refused 401 before they reach the backend; a read needs `viewer`.
 #[tokio::test]
 async fn a_write_without_an_identity_is_refused() {
-    let (addr, _) = start_as(Fake::default(), |_| None).await;
+    let (addr, _) = start_as(Fake::default(), Arc::new(|_: &hyper::HeaderMap| None)).await;
     let body = r#"{"args": {"tc_frames": 1}}"#;
     let r = call(&addr, "POST", "/api/v1/commands/jam", &[], body).await;
     assert_eq!(
@@ -441,10 +441,28 @@ async fn a_write_without_an_identity_is_refused() {
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
     }
     let nobody = |_: &hyper::HeaderMap| Some(Principal::default());
-    let (addr, _) = start_as(Fake::default(), nobody).await;
+    let (addr, _) = start_as(Fake::default(), Arc::new(nobody)).await;
     let r = call(&addr, "GET", one, &[], "").await;
     assert_eq!(
         (r.status, &r.body["code"]),
         (StatusCode::FORBIDDEN, &json!("forbidden"))
     );
+}
+
+// With sign-in off every answer says so, a problem included; with it on,
+// none does.
+#[tokio::test]
+async fn every_answer_names_sign_in_off() {
+    let (addr, _) = start_as(Fake::default(), Arc::new(mfdk_api::Off)).await;
+    for (method, path) in [
+        ("GET", "/api/v1/state"),
+        ("GET", "/api/v1/nope"),
+        ("GET", "/x"),
+    ] {
+        let r = call(&addr, method, path, &[], "").await;
+        assert_eq!(r.headers[mfdk_api::AUTH_HEADER], "off", "{path}");
+    }
+    let (addr, _) = start(Fake::default()).await;
+    let r = call(&addr, "GET", "/api/v1/state", &[], "").await;
+    assert!(r.headers.get(mfdk_api::AUTH_HEADER).is_none());
 }

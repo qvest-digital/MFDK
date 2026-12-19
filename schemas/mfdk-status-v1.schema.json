@@ -118,6 +118,11 @@
         }
       ]
     },
+    "auth": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {"mode": {"enum": ["none", "off", "token", "oidc"]}}
+    },
     "witness": {
       "type": "object",
       "required": ["role", "term", "commitIndex", "appliedIndex", "clockVerified", "timing", "logBytes", "logCapBytes", "late", "measuring", "engines"],

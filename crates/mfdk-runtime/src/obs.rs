@@ -92,6 +92,7 @@ impl OneCounter {
 /// The replica's series.
 struct Replica {
     role: OneOf,
+    auth_mode: OneOf,
     term: Gauge,
     commit: Gauge,
     applied: Gauge,
@@ -208,6 +209,11 @@ impl Obs {
             .collect();
         let replica = replicated.then(|| Replica {
             role: r.one_of("mfdk_replica_role", &[], "role"),
+            auth_mode: {
+                let mode = r.one_of("mfdk_auth_mode", &[], "mode");
+                mode.set("none");
+                mode
+            },
             term: r.gauge("mfdk_replica_term", &[]),
             commit: r.gauge("mfdk_replica_commit_index", &[]),
             applied: r.gauge("mfdk_replica_applied_index", &[]),
@@ -263,6 +269,10 @@ impl Obs {
             logger.dropped(),
             1.0,
         );
+        if replicated {
+            let dropped = logger.audit_dropped();
+            r.counter_on("mfdk_audit_records_dropped_total", &[], dropped, 1.0);
+        }
         let function_dropped = Arc::new(AtomicU64::new(0));
         r.counter_on(
             "mfdk_function_records_dropped_total",
@@ -417,7 +427,17 @@ impl Obs {
         if !hold.is_null() {
             m.insert("startHold".into(), hold.clone());
         }
+        if let Some(r) = &self.replica {
+            m.insert("auth".into(), json!({"mode": r.auth_mode.get()}));
+        }
         m
+    }
+
+    /// Sets the command API's sign-in mode, `none` when it is unset.
+    pub fn set_auth_mode(&self, mode: &str) {
+        if let Some(r) = &self.replica {
+            r.auth_mode.set(mode);
+        }
     }
 
     pub fn set_lifecycle(&self, state: &str) {
@@ -1022,7 +1042,12 @@ mod tests {
         o.reversals(2);
         o.unattributed();
         o.gate_timed_out();
+        let mode = |text: &str, m: &str| value(text, &format!("mfdk_auth_mode{{mode=\"{m}\"}}"));
+        assert_eq!(mode(&o.registry.render(), "none"), 1.0);
+        o.set_auth_mode("off");
         let text = o.registry.render();
+        assert_eq!((mode(&text, "off"), mode(&text, "none")), (1.0, 0.0));
+        assert_eq!(o.status()["auth"], json!({"mode": "off"}));
         let v = |s: &str| value(&text, s);
         assert_eq!(v("mfdk_replica_role{role=\"leader\"}"), 1.0);
         assert_eq!(v("mfdk_replica_role{role=\"follower\"}"), 0.0);
@@ -1120,11 +1145,18 @@ mod tests {
             };
             let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
             o.hold_start(Some(vec![refused]));
+            o.set_auth_mode("oidc");
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();
             let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
             assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
+            // A replica names its sign-in mode, one the schema lists.
+            let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
+            assert_eq!(status.get("auth").cloned(), auth, "{status:#}");
+            let mut mode = status.clone();
+            mode["auth"] = json!({"mode": "basic"});
+            assert!(!schema.is_valid(&mode));
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
             assert_eq!(status["startHold"]["inputs"][0]["cause"], "refused");

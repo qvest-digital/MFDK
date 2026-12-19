@@ -14,9 +14,9 @@ a command reads 404 on a replica that has not applied that entry yet,
 and a keyless one admitted before a replica started from a snapshot
 reads 404 there. A client that reads 404 from another replica right
 after a 202 retries the read, or reads from the replica that answered
-the 202. The
-runtime builds no
-authenticator yet, so a replica refuses every request 401.
+the 202. `MFDK_AUTH_MODE` says who may use it ([Identity and
+roles](#identity-and-roles)); without it a replica refuses every
+request 401.
 
 ## Routes
 
@@ -98,9 +98,9 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it |
 
 `late` is `earliest` or `reject`, by default what the command declares,
-and only `reject` for a command declared `late: reject`; [Commands in the
-log](../concepts/commands.md) says what each does, and what `expires`
-and `preempt` do.
+and only `reject` for a command declared `late: reject`; [Commands in
+the log](../concepts/commands.md) says what each does, and what
+`expires` and `preempt` do.
 
 The headers a command request reads:
 
@@ -173,6 +173,7 @@ for the others.
 | `not_applied` | 503 | yes | |
 | `not_serving` | 503 | yes | |
 | `not_commitable` | 503 | yes | |
+| `issuer_unreachable` | 503 | yes | sign-in only |
 
 ## OpenAPI
 
@@ -194,14 +195,105 @@ extensions carry the declaration from the descriptor:
 
 ## Identity and roles
 
-The API takes requests only from an identity that the function given
-to `Api::new` establishes from the request's headers; without one,
-every request is refused 401. A read needs `viewer`. A command needs
-the role it declares, or a role above it, in the order `viewer`,
-`operator`, `admin`; a cancel needs `operator`, and a request with
-`preempt: true` needs the role `preempt` as well.
+The API takes requests only from an identity that the `Authenticator`
+given to `Api::new` establishes; without one, every request is refused
+401. A read needs `viewer`. A command needs the role it declares, or a
+role above it, in the order `viewer`, `operator`, `admin`; a cancel
+needs `operator`, and a request with `preempt: true` needs the role
+`preempt` as well.
 
 A cancel takes an `Idempotency-Key` as a command does.
+
+The runtime builds the authenticator from the environment:
+
+| variable | |
+|---|---|
+| `MFDK_AUTH_MODE` | `oidc`, `token` or `off`; unset, every request is refused |
+| `MFDK_API_TOKEN`, `MFDK_API_TOKEN_PREVIOUS` | `token`, and `oidc` when set: a bearer equal to either is `operator`; the chart sets them in `oidc` only with `auth.token` |
+| `MFDK_OIDC_ISSUER`, `MFDK_OIDC_CLIENT_ID` | `oidc`: the issuer and this function's client |
+| `MFDK_OIDC_ALLOWED_CLIENTS` | further clients whose tokens are taken, comma separated |
+| `MFDK_OIDC_AGGREGATOR_AUDIENCE` | an audience that admits a token from any client |
+| `MFDK_OIDC_AUDIENCE` | an audience every other token holds; unset, not checked |
+| `MFDK_OIDC_ROLE_CLAIM` | the dotted path of the roles claim, `roles` by default |
+| `MFDK_OIDC_ROLE_MAP` | a JSON object from claim value to role |
+| `MFDK_OIDC_DEFAULT_ROLE` | the role of a token none of whose values maps; `none` or unset, no role |
+| `MFDK_OIDC_TRUST` | a PEM file of CA certificates trusted beside the public roots |
+| `MFDK_PUBLIC_ORIGIN` | `https://<host>`: serves browser sign-in |
+| `MFDK_OIDC_CLIENT_SECRET`, `MFDK_OIDC_SCOPES` | sign-in: the client secret, the scopes (`openid`) |
+| `MFDK_SESSION_KEYS` | sign-in: a directory of session keys, one file each, read every 10 s |
+
+`off` makes every request the admin's. It logs `auth.off` at start,
+sets `mfdk_auth_mode{mode="off"}`, which `MfdkAuthOff` alerts on, and
+every answer carries `MFDK-Auth: off`. A replica's `/status` names the
+mode under `auth.mode`, `none` when it is unset. A mode missing a variable it
+needs refuses the start. Sign-in needs `MFDK_OIDC_CLIENT_SECRET`: a
+public client, without a secret, is not supported.
+
+### Bearer tokens
+
+Only `Authorization: Bearer <token>` carries a token, and a request
+that carries one is judged by it alone.
+
+```text
+header   alg RS*, PS*, ES256, ES384 or EdDSA; no crit; typ JWT or at+jwt
+key      by kid from the issuer's JWKS; fetched on first use and for a
+         kid not held, at most once in 10 s, requests waiting for a
+         fetch under way; a failed fetch, or one without a usable key,
+         keeps the keys
+claims   no nonce, typ not ID; iss equal; exp and nbf within 60 s
+         azp the client or an allowed one, then aud checked if set,
+         else aud holding the aggregator audience
+role     the role claim's values through the role map: the most powerful
+         ranked role, else the default role; unranked roles such as
+         preempt are kept beside it
+```
+
+### Browser sign-in
+
+A replica with `MFDK_PUBLIC_ORIGIN` answers these routes; the browser
+holds no token, only cookies sealed with AES-256-GCM under the session
+keys, so every replica holding the keys serves every step.
+
+| Route | |
+| --- | --- |
+| `GET /auth/login?return=<path>` | `__Host-mfdk_login` (10 min) with state, nonce, PKCE verifier and the path, else `/`; 302 to the issuer |
+| `GET /auth/callback` | state checked, code exchanged, ID token checked for the nonce; `__Host-mfdk_session`; 302 to the path |
+| `GET /auth/session` | `{sub, name, role, ends, renewBy}`; 401 signed out |
+| `POST /auth/logout` | own origin only, else 403; the session revoked on this replica; 302 to the issuer's end of session |
+
+The return path is taken only when it starts with one `/` and holds
+nothing but letters, digits and `._~!$&'()*+,;=:@/%?#-`, decoded.
+
+The role comes from the access token. A session serves requests until
+its ID token expires. `renewBy` lies 60 s before that, when the session
+holds a refresh token; from then `GET /auth/session` renews it with the
+refresh token and the role the issuer holds now. While the issuer
+cannot be reached, it answers 200 and the session serves requests for
+15 minutes past the expiry. A session ends by the issuer's refresh
+lifetime, else 12 h, and at most 7 days after sign-in; a cookie above
+3800 bytes drops its refresh token and lasts 8 h. A replica remembers
+65536 sessions signed out on it; another replica stops a signed-out
+session at its next renewal.
+
+A request by cookie that changes state needs an `Origin` equal to the
+public origin, or `Sec-Fetch-Site: same-origin`.
+
+### Audit
+
+Every `POST` that passed its role and preempt checks leaves one
+`audit` log record on the replica that received it, past the log rate
+limit:
+`target`, `id`, the HTTP `status`, the `outcome`, and the principal's
+`issuer`, `subject`, `client` and `roles`. The outcome is what the
+client was answered: the record's status or the problem's code, or
+`abandoned` when the request ended before its answer, as when the
+client went away. A command answered `not_applied` can still commit.
+`mfdk_audit_records_dropped_total` counts records stdout refused. A
+request refused 401 or 403 is an `auth.refused` record instead, under
+the event rate limit: its `method`, `target` and `status`, and the
+principal's `issuer`, `subject` and `roles` when it has one. A `POST`
+refused for its body, its schema or the in-flight limit leaves
+neither.
 
 ## Records
 

@@ -217,6 +217,11 @@ and not written. A line stdout refuses is counted in
 | `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
 | `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
+| `audit` | info | a request to the command API, its principal and outcome; `kind` is `audit` and no rate limit applies |
+| `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
+| `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
+| `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
+| `auth.refused` | info | a command request without a valid identity; `method` and `target` |
 
 ### A function's log records
 
@@ -265,6 +270,7 @@ itself, so the scrape renames none.
 | `MfdkClockUnverified` | warning | a replica's clock is unverified for 1 min |
 | `MfdkCpuThrottled` | warning | the cgroup throttles a process for 5 min |
 | `MfdkRtDegraded` | warning | an RT set-up step degraded |
+| `MfdkAuthOff` | warning | the command API's sign-in is off, so every request that reaches it is the admin's |
 | `MfdkTelemetryDropped` | warning | log records or lane reports were dropped in each 5 min window for 5 min |
 | `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |

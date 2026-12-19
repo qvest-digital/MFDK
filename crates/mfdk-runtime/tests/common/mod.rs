@@ -199,12 +199,12 @@ impl Set {
                 outputs: vec!["out".into()],
             },
             // Every request to the command API is the operator's.
-            authenticate: |_| {
+            authenticate: std::sync::Arc::new(|_: &mfdk_api::HeaderMap| {
                 Some(mfdk_replica::entry::Principal {
                     roles: vec!["operator".into()],
                     ..Default::default()
                 })
-            },
+            }),
         };
         Replica::start_on(tai, setup, var, &self.marker)
     }

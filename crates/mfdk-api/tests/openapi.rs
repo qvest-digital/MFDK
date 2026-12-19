@@ -25,7 +25,13 @@ fn documents() -> Vec<(String, Value)> {
         let descriptor: Value = serde_json::from_str(&text).unwrap();
         for component in descriptor["components"].as_array().unwrap() {
             let name = component["name"].as_str().unwrap();
-            let api = Api::new(&descriptor, name, "sha256:00", |_| None).unwrap();
+            let api = Api::new(
+                &descriptor,
+                name,
+                "sha256:00",
+                std::sync::Arc::new(|_: &hyper::HeaderMap| None),
+            )
+            .unwrap();
             let example = dir.file_name().unwrap().to_string_lossy();
             out.push((format!("{example}-{name}"), api.openapi().clone()));
         }
@@ -41,7 +47,13 @@ fn checked() -> Vec<(String, Value)> {
     let mut descriptor: Value = serde_json::from_str(&text.unwrap()).unwrap();
     let jam = descriptor["components"][0]["commands"]["jam"].as_object_mut();
     jam.unwrap().remove("description");
-    let api = Api::new(&descriptor, "tcgen", "sha256:00", |_| None).unwrap();
+    let api = Api::new(
+        &descriptor,
+        "tcgen",
+        "sha256:00",
+        std::sync::Arc::new(|_: &hyper::HeaderMap| None),
+    )
+    .unwrap();
     let mut out = documents();
     out.push(("undocumented".into(), api.openapi().clone()));
     out

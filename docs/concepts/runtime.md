@@ -305,6 +305,7 @@ environment, keyed by node id:
 | `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | the log's and the contact listener's addresses |
 | `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, comma separated: an engine by its ordinal, the witness as `w`; the engine skips its own slot |
 | `MFDK_API_LISTEN` | optional: the command API's address ([Command HTTP API](../reference/http-api.md)) |
+| `MFDK_AUTH_MODE` | optional: who may use the command API, with the variables [its mode](../reference/http-api.md#identity-and-roles) needs |
 | `MFDK_TLS_CERT`, `MFDK_TLS_KEY`, `MFDK_TLS_CA` | PEM files of its certificate, key and the instance CA |
 
 A peer is named by its slot, not its node id: the node id of the
@@ -313,8 +314,9 @@ restarts on an empty store and draws a new incarnation keeps its entry.
 
 A variable unset or a value it cannot read refuses the start, exit 78.
 The chart renders none of them but `MFDK_PEERS`, which it sets to the
-peer Service, and `MFDK_API_LISTEN`, which it sets to the `api` port,
-so an engine it deploys refuses the start.
+peer Service, `MFDK_API_LISTEN`, which it sets to the `api` port, and
+those of `auth.mode` ([Chart](../reference/chart.md)), so an engine it
+deploys refuses the start.
 
 ## Threads
 

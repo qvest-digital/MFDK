@@ -227,6 +227,7 @@ data:
   {{ $key }}: {{ $leaf.Key | b64enc }}
   {{- end }}
   {{- end }}
+{{- include "mfdk.authObjects" . }}
 {{- range .Values.mfdk.io }}
 {{- if and (eq .direction "Output") (eq .type "MxlFlow") }}
 {{- $out := include "mfdk.outputOf" (dict "port" (.port | default "") "outputs" $.Values.mfdk.outputs) }}

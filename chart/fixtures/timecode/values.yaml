@@ -1,5 +1,8 @@
 # Generated from mfdk.descriptor.json; do not edit.
 affinity: {}
+auth:
+  mode: ""
+  token: false
 config:
   drop_frame: false
   grain_rate:
@@ -64,6 +67,18 @@ nmos:
   clusterSeed: ""
   registry: ""
 nodeSelector: {}
+oidc:
+  aggregatorAudience: ""
+  allowedClients: []
+  audience: ""
+  clientId: ""
+  clientSecret: ""
+  defaultRole: "none"
+  issuer: ""
+  roleClaim: "roles"
+  roleMap: {}
+  scopes: "openid"
+  trustBundle: ""
 redundancy:
   enabled: false
   witness: false

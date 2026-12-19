@@ -4,7 +4,13 @@ const DESCRIPTOR: &str = include_str!("../../../examples/timecode/mfdk.descripto
 
 fn api() -> Api {
     let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
-    Api::new(&descriptor, "tcgen", "sha256:00", |_| None).unwrap()
+    Api::new(
+        &descriptor,
+        "tcgen",
+        "sha256:00",
+        std::sync::Arc::new(|_: &hyper::HeaderMap| None),
+    )
+    .unwrap()
 }
 
 /// A principal holding `roles`.
@@ -249,7 +255,13 @@ fn a_request_is_held_to_the_declared_timing() {
     let timing = &mut descriptor["components"][0]["commands"]["jam"]["timing"];
     timing["modes"] = json!(["absolute"]);
     timing["late"] = json!("reject");
-    let api = Api::new(&descriptor, "tcgen", "sha256:00", |_| None).unwrap();
+    let api = Api::new(
+        &descriptor,
+        "tcgen",
+        "sha256:00",
+        std::sync::Arc::new(|_: &hyper::HeaderMap| None),
+    )
+    .unwrap();
     let request = |body: &str| api.request("jam", body.as_bytes(), None, operator());
     let code = |body: &str| request(body).unwrap_err().code;
     assert_eq!(code(r#"{"args": {"tc_frames": 1}}"#), "schema");
@@ -294,4 +306,95 @@ fn a_cursor_reads_back_as_written_and_only_so() {
     ] {
         assert_eq!(Cursor::parse(bad), None, "{bad}");
     }
+}
+
+static AUDITED: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+
+/// The audit of a submission to `target`, written to [`AUDITED`].
+fn audit(target: &str) -> Audit {
+    let p = Principal {
+        iss: "https://issuer.test".into(),
+        sub: "u1".into(),
+        client_id: "mfdk".into(),
+        roles: vec!["operator".into()],
+        ..Principal::default()
+    };
+    let mut audit = Audit::begin(target, &p);
+    audit.write = |r| AUDITED.lock().unwrap().push(r);
+    audit
+}
+
+// An audit record names who sent a write and what it was answered; a
+// request that ends before its answer, as when its client goes away, is
+// recorded abandoned, once.
+#[test]
+fn an_audit_record_is_written_once_answered_or_abandoned() {
+    let scheduled = json!({"id": "ab", "status": "scheduled"});
+    audit("set").answered(202, &scheduled);
+    let locked = json!({"code": "locked", "status": 423});
+    audit("ab:cancel").answered(423, &locked);
+    drop(audit("gone"));
+    let written = std::mem::take(&mut *AUDITED.lock().unwrap());
+    assert_eq!(
+        written[0],
+        json!({"target": "set", "id": "ab", "status": 202, "outcome": "scheduled",
+               "issuer": "https://issuer.test", "subject": "u1", "client": "mfdk",
+               "roles": ["operator"]})
+    );
+    assert_eq!(written[1]["outcome"], "locked");
+    assert_eq!(
+        (&written[2]["target"], &written[2]["outcome"]),
+        (&json!("gone"), &json!("abandoned"))
+    );
+    assert_eq!(written.len(), 3);
+}
+
+// A submission or a cancel is audited only once its role and preempt
+// checks passed. One refused 401 or 403 leaves an `auth.refused` line
+// instead, under the event rate limit, so a client cannot flood the
+// audit log.
+#[test]
+fn only_a_request_past_its_role_checks_is_audited() {
+    static BEGUN: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+    let mut api = api();
+    api.audit = |r| BEGUN.lock().unwrap().push(r);
+    let body = br#"{"args": {"tc_frames": 1}}"#;
+    let preempt = br#"{"args": {"tc_frames": 1}, "preempt": true}"#;
+    assert!(api.submission("jam", body, None, None).is_err());
+    assert!(
+        api.submission("jam", body, None, with(&["viewer"]))
+            .is_err()
+    );
+    assert!(api.submission("jam", preempt, None, operator()).is_err());
+    assert!(api.cancelling("ab:cancel", with(&["viewer"])).is_err());
+    assert!(BEGUN.lock().unwrap().is_empty());
+    let (_, audit) = api.submission("jam", body, None, operator()).unwrap();
+    audit.answered(202, &json!({"status": "scheduled"}));
+    drop(api.cancelling("ab:cancel", operator()).unwrap());
+    let begun: Vec<_> = BEGUN
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r["target"].clone(), r["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        begun,
+        [
+            (json!("jam"), json!("scheduled")),
+            (json!("ab:cancel"), json!("abandoned"))
+        ]
+    );
+    let viewer = Principal {
+        sub: "u2".into(),
+        roles: vec!["viewer".into()],
+        ..Principal::default()
+    };
+    let unknown = json!({"method": "POST", "target": "jam", "status": 401});
+    assert_eq!(refusal(&Method::POST, "jam", None, 401), Some(unknown));
+    let line = refusal(&Method::POST, "jam", Some(&viewer), 403).unwrap();
+    assert_eq!(
+        (&line["subject"], &line["roles"]),
+        (&json!("u2"), &json!(["viewer"]))
+    );
+    assert_eq!(refusal(&Method::POST, "jam", Some(&viewer), 422), None);
 }

@@ -50,6 +50,12 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
+| `auth.mode` | `""` | who may use the command API at n and 2w: `oidc`, `token`, `off`; empty, nobody |
+| `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
+| `oidc.issuer`, `clientId`, `clientSecret` | `""` | the issuer and this function's client; the secret for browser sign-in |
+| `oidc.roleClaim`, `roleMap`, `defaultRole` | `roles`, `{}`, `none` | the claim the roles come from, each value's role, the role without one |
+| `oidc.allowedClients`, `aggregatorAudience`, `audience` | `[]`, `""`, `""` | further clients, the aggregators' audience, an audience every other token holds |
+| `oidc.scopes`, `trustBundle` | `openid`, `""` | the scopes asked for at sign-in; PEM CA certificates trusted beside the public roots |
 
 `redundancy`, `witness` and `nmos` are refused where the profile does not
 offer them, and `timing` where the component takes no timing key. Any
@@ -220,6 +226,8 @@ The engine's environment:
 | `MFDK_MARKER` | the bootstrap marker ConfigMap |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
 | `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port, at n and 2w |
+| `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN` | from `auth` and `oidc` at n and 2w, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
+| `MFDK_PUBLIC_ORIGIN`, `MFDK_SESSION_KEYS` | with `oidc` and the route: `https://` and the route host, and the mounted session keys |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
@@ -328,7 +336,19 @@ A render fails, naming the cause, when
 - an output port matches no output, or names another MXL domain;
 - the route host label is longer than 63 characters, or the route has
   neither `ingress.hostname` nor `ingress.clusterDomain`;
-- `networkPolicy.nmosFrom` is empty while NMOS is on.
+- `networkPolicy.nmosFrom` is empty while NMOS is on;
+- `auth.mode` is `oidc` without `oidc.issuer` or `oidc.clientId`, or
+  with the route and without `oidc.clientSecret`;
+- `auth.mode` is `off` with the route.
+
+With `auth.mode` `oidc` and the route, the chart keeps a Secret
+`<set>-session-key` whose key `k1` it generates once; a key added
+beside it is read by every engine within 10 s, and the greatest name
+seals, its digit runs compared as numbers so `k10` follows `k9`. With
+`token`, or `oidc` and `auth.token`, it keeps `<set>-api`,
+whose `token` it generates once and whose optional `previous` is taken
+beside it. Neither is removed
+on uninstall.
 
 ## Versions and tests
 
