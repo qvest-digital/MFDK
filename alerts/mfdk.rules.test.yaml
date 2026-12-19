@@ -373,3 +373,43 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r, input: in}
       - {eval_time: 4m, alertname: MfdkInputRefused, exp_alerts: []}
+  # The peer CA of release r expires in 100 days until a new install's,
+  # valid for five years, replaces it at 3h; q's has four years left.
+  # Release l's leaf, issued at 0 for 24 h, is never reissued; m's is
+  # reissued at 8 h.
+  - interval: 1m
+    input_series:
+      - series: 'mfdk_tls_cert_expiry_timestamp_seconds{namespace="a", release="r", pod="r-0", cert="peer_ca"}'
+        values: '8640000x180 157680000x60'
+      - series: 'mfdk_tls_cert_expiry_timestamp_seconds{namespace="a", release="q", pod="q-0", cert="peer_ca"}'
+        values: '126144000x240'
+      - series: 'mfdk_tls_cert_expiry_timestamp_seconds{namespace="a", release="l", pod="l-0", cert="peer_leaf"}'
+        values: '86400x900'
+      - series: 'mfdk_tls_cert_expiry_timestamp_seconds{namespace="a", release="m", pod="m-0", cert="peer_leaf"}'
+        values: '86400x480 115200x420'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: MfdkCertExpiring, exp_alerts: []}
+      - eval_time: 2h
+        alertname: MfdkCertExpiring
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, cert: peer_ca}
+      - {eval_time: 3h30m, alertname: MfdkCertExpiring, exp_alerts: []}
+      - {eval_time: 12h30m, alertname: MfdkCertExpiring, exp_alerts: []}
+      - eval_time: 13h30m
+        alertname: MfdkCertExpiring
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: l, cert: peer_leaf}
+  # Pod p fails to reissue its leaf each minute for 40 min; o never does.
+  - interval: 1m
+    input_series:
+      - series: 'mfdk_peer_leaf_reissue_failures_total{namespace="a", release="r", pod="p"}'
+        values: '0+1x40 40x20'
+      - series: 'mfdk_peer_leaf_reissue_failures_total{namespace="a", release="r", pod="o"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: MfdkPeerLeafReissueFailing, exp_alerts: []}
+      - eval_time: 35m
+        alertname: MfdkPeerLeafReissueFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, pod: p}
+      - {eval_time: 50m, alertname: MfdkPeerLeafReissueFailing, exp_alerts: []}
