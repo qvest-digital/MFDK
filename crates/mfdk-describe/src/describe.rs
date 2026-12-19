@@ -1931,8 +1931,10 @@ pub const HISTOGRAM_SERIES: u32 = 19;
 /// Function names the runtime's own series and log events take: a
 /// function's series are `<function>_<name>` and its events
 /// `<function>.<name>`. The metric namespaces, also with a hyphen after
-/// them, and every subsystem of the runtime's event catalogue.
-pub const RESERVED_FUNCTION_NAMES: [&str; 21] = [
+/// them, and every subsystem of the runtime's event catalogue a function
+/// name can spell. `schemas/mfdk-descriptor-v1.schema.json` refuses the
+/// same names.
+pub const RESERVED_FUNCTION_NAMES: [&str; 20] = [
     "mfdk",
     "mxl",
     "otlp",
@@ -1953,7 +1955,6 @@ pub const RESERVED_FUNCTION_NAMES: [&str; 21] = [
     "remedy",
     "contact",
     "function",
-    "build_info",
 ];
 
 /// Refuses a function name that [`RESERVED_FUNCTION_NAMES`] holds, or

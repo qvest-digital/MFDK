@@ -60,11 +60,15 @@ fn the_runtime_writes_no_line_of_its_own() {
 
 // describe refuses a function named after a subsystem of the catalogue,
 // whose events `<function>.<name>` would share an id with the runtime's.
+// A function name is a DNS label, so a subsystem with `_` cannot be one.
 #[test]
 fn describe_reserves_every_subsystem_of_the_catalogue() {
     use mfdk_describe::describe::RESERVED_FUNCTION_NAMES;
     for event in events::ALL {
         let subsystem = event.id.split('.').next().unwrap();
+        if subsystem.contains('_') {
+            continue;
+        }
         assert!(RESERVED_FUNCTION_NAMES.contains(&subsystem), "{}", event.id);
     }
 }
