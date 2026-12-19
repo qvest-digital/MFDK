@@ -350,7 +350,7 @@ where
             signal: Signal::default(),
             state_hash,
         };
-        let mut outs = Slots::new(&setup.outputs, 0);
+        let mut outs = Slots::new(&setup.outputs, 0, None);
         let mut run = Run {
             outcomes: BTreeMap::new(),
             grains: BTreeMap::new(),
@@ -377,7 +377,7 @@ where
                     digests
                 }
                 Mode::Keep | Mode::Hash => {
-                    let ins = Synthed::new(&setup.inputs, k, 0);
+                    let ins = Synthed::new(&setup.inputs, k, 0, None);
                     let outcome =
                         live.tick(self, setup, math, k..end, &due, false, &ins, &mut outs)?;
                     if mode == Mode::Keep {
@@ -456,8 +456,11 @@ where
                 };
                 // ALIGN to PAGE - ALIGN bytes, never a plain run's 0.
                 let off = ALIGN * (1 + (n % (PAGE / ALIGN - 1) as u64) as usize);
-                let ins = Synthed::new(&setup.inputs, range.start, off);
-                let mut outs = Slots::new(&setup.outputs, off);
+                // An input ring and an output ring wrap at points of their
+                // own: the cuts differ on every tick of three samples or
+                // more.
+                let ins = Synthed::new(&setup.inputs, range.start, off, Some(n));
+                let mut outs = Slots::new(&setup.outputs, off, Some(n + 1));
                 let k = range.start;
                 let outcome = live.tick(self, setup, math, range, due, true, &ins, &mut outs)?;
                 drop(shift);
@@ -808,15 +811,18 @@ struct Grain {
 }
 
 impl Grain {
-    /// `off` is below `PAGE`. An audio grain off a page boundary lends
-    /// each channel in two fragments, split at a sample that varies with
-    /// `off`; one on it lends each channel whole.
-    fn new(off: usize, layout: Layout) -> Grain {
+    /// `off` is below `PAGE`. With a `cut`, an audio grain of more than
+    /// one sample lends each channel in two fragments, the first of
+    /// `1 + cut % (samples - 1)` samples, so never empty, as a live read
+    /// never lends an empty first one; without, it lends each whole.
+    fn new(off: usize, layout: Layout, cut: Option<u64>) -> Grain {
         let block = vec![0; 2 * PAGE + layout.bytes()];
         let start = (PAGE - block.as_ptr() as usize % PAGE) % PAGE + off;
-        let split = match layout {
-            Layout::Audio { samples, .. } if off > 0 => 4 * (off / ALIGN % samples),
-            Layout::Audio { samples, .. } => 4 * samples,
+        let split = match (layout, cut) {
+            (Layout::Audio { samples, .. }, Some(cut)) if samples > 1 => {
+                4 * (1 + (cut % (samples as u64 - 1)) as usize)
+            }
+            (Layout::Audio { samples, .. }, _) => 4 * samples,
             _ => 0,
         };
         Grain {
@@ -878,13 +884,14 @@ struct Synthed {
 }
 
 impl Synthed {
-    /// Each grain `off` bytes past a page boundary.
-    fn new(inputs: &[InPort], index: u64, off: usize) -> Synthed {
+    /// Each grain `off` bytes past a page boundary, cut as
+    /// [`Grain::new`] cuts it.
+    fn new(inputs: &[InPort], index: u64, off: usize, cut: Option<u64>) -> Synthed {
         let grains = inputs
             .iter()
             .map(|port| {
                 let grain = port.synth.map(|synth| {
-                    let mut grain = Grain::new(off, port.layout);
+                    let mut grain = Grain::new(off, port.layout, cut);
                     synth.fill(index, port.layout, grain.bytes_mut());
                     grain
                 });
@@ -943,12 +950,16 @@ struct Slots {
 }
 
 impl Slots {
-    /// Each grain `off` bytes past a page boundary.
-    fn new(outputs: &[OutPort], off: usize) -> Slots {
+    /// Each grain `off` bytes past a page boundary, cut as
+    /// [`Grain::new`] cuts it.
+    fn new(outputs: &[OutPort], off: usize, cut: Option<u64>) -> Slots {
         Slots {
             names: outputs.iter().map(|o| o.name.clone()).collect(),
             events: outputs.iter().map(|o| o.events).collect(),
-            grains: outputs.iter().map(|o| Grain::new(off, o.layout)).collect(),
+            grains: outputs
+                .iter()
+                .map(|o| Grain::new(off, o.layout, cut))
+                .collect(),
             taken: vec![false; outputs.len()],
         }
     }
@@ -1031,6 +1042,29 @@ pub(crate) fn config_of<F: Component>(value: &Value) -> Result<F::Config, String
 mod tests {
     use super::*;
 
+    // A cut lends each channel in two fragments, neither empty, as a live
+    // read that wraps lends them; no cut, or one sample, lends it whole.
+    #[test]
+    fn a_cut_lends_two_fragments_neither_empty() {
+        let audio = Layout::Audio {
+            channels: 2,
+            samples: 48,
+        };
+        for cut in 0..100 {
+            let grain = Grain::new(0, audio, Some(cut));
+            let [a, b] = Samples::channel(&grain, 1);
+            assert!(!a.is_empty() && !b.is_empty(), "cut {cut}");
+            assert_eq!(a.len() + b.len(), 48 * 4);
+        }
+        let whole = Grain::new(0, audio, None);
+        assert!(Samples::channel(&whole, 0)[1].is_empty());
+        let one = Layout::Audio {
+            channels: 1,
+            samples: 1,
+        };
+        assert!(Samples::channel(&Grain::new(0, one, Some(5)), 0)[1].is_empty());
+    }
+
     // The golden harness lends several outputs at once: each is that
     // output's zeroed grain, counted as taken, an event output's with its
     // envelope started; an output not named stays untaken.
@@ -1047,7 +1081,7 @@ mod tests {
             port("b", Layout::Data, None),
             port("cues", Layout::Events, Some((2, 4))),
         ];
-        let mut slots = Slots::new(&outputs, 0);
+        let mut slots = Slots::new(&outputs, 0, None);
         slots.grains[1].bytes_mut().fill(9);
         let mut out: [&mut [u8]; 2] = Default::default();
         slots.grains(&["cues", "b"], &mut out);
@@ -1114,7 +1148,7 @@ mod tests {
             events: None,
             hashed: audio.bytes(),
         }];
-        let mut slots = Slots::new(&outputs, 0);
+        let mut slots = Slots::new(&outputs, 0, None);
         slots.grains[0].bytes_mut().fill(9);
         let samples = Outputs::samples(&mut slots, "out");
         assert_eq!(SamplesMut::channels(samples), 3);
@@ -1131,7 +1165,7 @@ mod tests {
             layout: audio,
             synth: Some(Synth::IndexStamp),
         }];
-        let synthed = Synthed::new(&inputs, 4, 0);
+        let synthed = Synthed::new(&inputs, 4, 0, None);
         let Read::Ready(read) = Inputs::samples(&synthed, "in") else {
             panic!("an audio input reads its synth");
         };

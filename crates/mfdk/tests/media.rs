@@ -163,6 +163,53 @@ impl Component for FirstOnly {
     }
 }
 
+/// Halves each channel fragment by fragment, the input's first into the
+/// output's first, as a function that takes both rings to wrap alike
+/// does.
+#[derive(Default)]
+pub struct Paired;
+entry_points!(Paired);
+
+impl Component for Paired {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    type Params = St;
+
+    fn describe(d: &mut Describe) {
+        Halver::describe(d);
+    }
+
+    fn reduce(s: &mut St, cmd: &Cmd, ctx: &ApplyCtx<'_, Config>) -> Result<(), Reject> {
+        Halver::reduce(s, cmd, ctx)
+    }
+
+    fn derive(s: &St, cfg: &Config) -> St {
+        Halver::derive(s, cfg)
+    }
+
+    fn process(&mut self, t: &mut Tick<'_>, _: &St) -> Outcome {
+        let (ins, mut outs) = t.split();
+        let Read::Ready(mic) = ins.samples(MIC) else {
+            return Outcome::Invalid;
+        };
+        let half = outs.samples(HALF);
+        for c in 0..half.channels() {
+            for (out, mic) in half.channel(c).into_iter().zip(mic.channel(c)) {
+                for (o, i) in out
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mic.as_chunks::<4>().0)
+                {
+                    *o = (f32::from_le_bytes(*i) / 2.0).to_le_bytes();
+                }
+            }
+        }
+        Outcome::Write
+    }
+}
+
 /// Copies its input to an output that follows the input's geometry.
 #[derive(Default)]
 pub struct Pass;
@@ -273,5 +320,15 @@ fn audio_and_video_rows_hash_alike_when_perturbed() {
 #[test]
 fn a_function_reading_only_the_first_fragment_is_refused() {
     let err = golden::row::<FirstOnly>("first", AUDIO, &mfdk_time::Harness).unwrap_err();
+    assert!(matches!(err, golden::Error::Determinism(_)), "{err}");
+}
+
+// The perturbed run cuts an input's channels and an output's at points
+// of their own, as two rings wrap: a function that pairs the input's
+// fragments with the output's by position hashes otherwise, so its row
+// is refused.
+#[test]
+fn a_function_pairing_input_and_output_fragments_is_refused() {
+    let err = golden::row::<Paired>("paired", AUDIO, &mfdk_time::Harness).unwrap_err();
     assert!(matches!(err, golden::Error::Determinism(_)), "{err}");
 }
