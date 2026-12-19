@@ -237,11 +237,12 @@ pub fn required_margin(arrival_p9999: u64) -> u64 {
 }
 
 /// The leader's liveness observer: an input changes state once the vote
-/// for the other state held for the hold time.
+/// for the other state than the committed one held for the hold time.
 #[derive(Clone, Debug)]
 pub struct Liveness {
     hold: u64,
-    inputs: BTreeMap<u16, (bool, Option<(bool, u64)>)>,
+    /// Per input, the vote against the committed state and since when.
+    pending: BTreeMap<u16, (bool, u64)>,
 }
 
 impl Liveness {
@@ -250,27 +251,32 @@ impl Liveness {
         let ticks = LIVENESS_HOLD_NS.div_ceil(tau.max(1)).max(2);
         Liveness {
             hold: ticks.saturating_mul(tau),
-            inputs: BTreeMap::new(),
+            pending: BTreeMap::new(),
         }
     }
 
     /// Takes the vote on `input` at `now` (from
-    /// [`crate::contact::Contact::readable_vote`]); returns the state to
-    /// enter as [`Body::InputLiveness`] once it held. Inputs start up.
-    pub fn observe(&mut self, input: u16, vote: Option<bool>, now: u64) -> Option<bool> {
-        let (live, pending) = self.inputs.entry(input).or_insert((true, None));
-        match vote {
-            Some(v) if v != *live => {
-                let (to, since) = *pending.get_or_insert((v, now));
-                if to != v {
-                    *pending = Some((v, now));
-                } else if now.saturating_sub(since) >= self.hold {
-                    *live = v;
-                    *pending = None;
-                    return Some(v);
-                }
-            }
-            _ => *pending = None,
+    /// [`crate::contact::Contact::readable_vote`]) against its committed
+    /// state `live`; returns the state to enter as [`Body::InputLiveness`]
+    /// once the vote for it held, and again each hold after while `live`
+    /// is still the other.
+    pub fn observe(
+        &mut self,
+        input: u16,
+        live: bool,
+        vote: Option<bool>,
+        now: u64,
+    ) -> Option<bool> {
+        let Some(v) = vote.filter(|&v| v != live) else {
+            self.pending.remove(&input);
+            return None;
+        };
+        let (to, since) = *self.pending.entry(input).or_insert((v, now));
+        if to != v {
+            self.pending.insert(input, (v, now));
+        } else if now.saturating_sub(since) >= self.hold {
+            self.pending.remove(&input);
+            return Some(v);
         }
         None
     }
@@ -710,13 +716,23 @@ mod tests {
     #[test]
     fn an_input_changes_state_once_the_vote_held() {
         let mut l = Liveness::new(TAU);
-        assert_eq!(l.observe(0, Some(false), 0), None);
-        assert_eq!(l.observe(0, Some(false), 59 * MS), None);
-        assert_eq!(l.observe(0, Some(false), 60 * MS), Some(false));
-        assert_eq!(l.observe(0, Some(true), 80 * MS), None);
-        assert_eq!(l.observe(0, None, 100 * MS), None, "no vote resets");
-        assert_eq!(l.observe(0, Some(true), 120 * MS), None);
-        assert_eq!(l.observe(0, Some(true), 180 * MS), Some(true));
+        assert_eq!(l.observe(0, true, Some(false), 0), None);
+        assert_eq!(l.observe(0, true, Some(false), 59 * MS), None);
+        assert_eq!(l.observe(0, true, Some(false), 60 * MS), Some(false));
+        // Not committed yet: entered again a hold later.
+        assert_eq!(l.observe(0, true, Some(false), 80 * MS), None);
+        assert_eq!(l.observe(0, true, Some(false), 140 * MS), Some(false));
+        assert_eq!(l.observe(0, false, Some(true), 150 * MS), None);
+        assert_eq!(l.observe(0, false, None, 170 * MS), None, "no vote resets");
+        assert_eq!(l.observe(0, false, Some(true), 190 * MS), None);
+        assert_eq!(l.observe(0, false, Some(true), 249 * MS), None);
+        assert_eq!(l.observe(0, false, Some(true), 250 * MS), Some(true));
+        // A vote for the committed state resets.
+        assert_eq!(l.observe(1, true, Some(false), 0), None);
+        assert_eq!(l.observe(1, true, Some(true), 30 * MS), None);
+        assert_eq!(l.observe(1, true, Some(false), 40 * MS), None);
+        assert_eq!(l.observe(1, true, Some(false), 99 * MS), None);
+        assert_eq!(l.observe(1, true, Some(false), 100 * MS), Some(false));
         assert_eq!(Liveness::new(100 * MS).hold, 200 * MS);
     }
 

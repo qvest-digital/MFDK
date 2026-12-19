@@ -3709,7 +3709,7 @@ mod tests {
         let mut down = None;
         for t in (2 * PERIOD..100 * MS).step_by(PERIOD as usize) {
             round(&mut cs, t, &[]);
-            if let Some(to) = live.observe(2, cs[0].readable_vote(2, t), t) {
+            if let Some(to) = live.observe(2, true, cs[0].readable_vote(2, t), t) {
                 down = Some((to, t));
                 break;
             }
@@ -3720,7 +3720,7 @@ mod tests {
         for t in (100 * MS..200 * MS).step_by(PERIOD as usize) {
             round(&mut cs, t, &[]);
             up = up.or(live
-                .observe(2, cs[0].readable_vote(2, t), t)
+                .observe(2, false, cs[0].readable_vote(2, t), t)
                 .map(|to| (to, t)));
         }
         assert_eq!(up, Some((true, 160 * MS)));

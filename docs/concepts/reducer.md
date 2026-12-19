@@ -126,7 +126,8 @@ past its `expires` leaves without applying, recorded `expired`.
 
 - The lane's schedule does not follow timing entries; the contact
   core's timing does, and so does each later apply deadline.
-- A singleton has no log yet: it runs every tick with the params of the
-  default state.
+- A singleton takes no commands yet: it runs every tick with the params
+  of the default state. Its log of one holds its input observations
+  only, in memory ([Verification](verification.md#inputs)).
 - The reset plan at restart empty, which swaps in a `Default` signal
   state.

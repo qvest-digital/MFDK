@@ -35,7 +35,10 @@ use std::thread;
 use std::time::Duration;
 
 use mfdk_mxl::domain::{Domain, Error};
+use mfdk_mxl::flow::digest;
 use mfdk_mxl::read::{Failure, Reader};
+use mfdk_replica::observe::LIVENESS_HOLD_NS;
+use mfdk_replica::report::InputRecord;
 use mfdk_rt::lane::{InputSpec, data_inode, reader};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::Libmxl;
@@ -50,7 +53,8 @@ const POLL: Duration = Duration::from_millis(1);
 /// Polls `inputs`, in the lane's order, of a domain at `rate` in ticks of
 /// `block`, on a libmxl instance of its own on the domain directory
 /// `path`, until `stop`, and hands `record` each arrival as
-/// [`Arrivals::poll`] does.
+/// [`Arrivals::poll`] does, and `seen` what it sees of the inputs
+/// ([`Seen`]) each time that changed.
 pub fn observe(
     libmxl: &Libmxl,
     path: &Path,
@@ -58,12 +62,19 @@ pub fn observe(
     (rate, block): (Rate, u64),
     stop: &AtomicBool,
     mut record: impl FnMut(u16, u64),
+    mut seen: impl FnMut(&[Seen]),
 ) -> Result<(), Error> {
     let domain = Domain::open(libmxl, path)?;
     let math = Mxl::new(libmxl);
     let mut arrivals = Arrivals::new(&domain, inputs, math, (rate, block));
+    let mut last = Vec::new();
     while !stop.load(Ordering::Acquire) {
         arrivals.poll(|| math.now(), &mut record);
+        let now = arrivals.seen(math.now());
+        if now != last {
+            seen(&now);
+            last = now;
+        }
         thread::sleep(POLL);
     }
     Ok(())
@@ -92,6 +103,21 @@ struct Open<'d, 'l> {
     written: u64,
     /// The grains the last poll found arrived, which this one times.
     arrived: Vec<u64>,
+    /// The flow's definition as the reader opened it.
+    def: String,
+    /// When the last poll that timed an index ran; `None` before one did.
+    last: Option<u64>,
+}
+
+/// What the observer sees of one input: the definition of the flow it
+/// reads and that flow's readable history, while it reads one, and
+/// whether an index of it arrived within the larger of the liveness hold
+/// and two arrival periods, a grain each index and audio each tick.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Seen {
+    pub def: Option<String>,
+    pub history_ns: u64,
+    pub readable: bool,
 }
 
 /// The heads of a replica's inputs, on one domain.
@@ -146,16 +172,78 @@ impl<'d, 'l> Arrivals<'d, 'l> {
             let Some(open) = &mut w.open else {
                 continue;
             };
-            let kept = if w.spec.format.discrete() {
-                open.grains(math, |late| record(i, late))
-            } else {
-                open.samples(math, (rate, block), &mut clock, |late| record(i, late))
+            let mut timed = false;
+            let mut timed_record = |late| {
+                timed = true;
+                record(i, late);
             };
+            let kept = if w.spec.format.discrete() {
+                open.grains(math, &mut timed_record)
+            } else {
+                open.samples(math, (rate, block), &mut clock, &mut timed_record)
+            };
+            if timed {
+                open.last = Some(clock());
+            }
             if !kept {
                 w.open = None;
             }
         }
     }
+}
+
+impl Arrivals<'_, '_> {
+    /// What the observer sees of each input at `now`, in the lane's order.
+    fn seen(&self, now: u64) -> Vec<Seen> {
+        self.inputs
+            .iter()
+            .map(|w| match &w.open {
+                Some(o) => {
+                    let every = if w.spec.format.discrete() {
+                        span_ns(1, o.rate)
+                    } else {
+                        span_ns(self.block, self.rate)
+                    };
+                    let window = LIVENESS_HOLD_NS.max(2 * every);
+                    Seen {
+                        def: Some(o.def.clone()),
+                        history_ns: o.reader.depth().map_or(0, |d| span_ns(d, o.rate)),
+                        readable: o.last.is_some_and(|t| now.saturating_sub(t) < window),
+                    }
+                }
+                None => Seen::default(),
+            })
+            .collect()
+    }
+}
+
+/// The input records an engine reports of what it sees of its inputs
+/// `seen`: each read flow's digest and history.
+pub fn records(seen: &[Seen]) -> Vec<InputRecord> {
+    (0..)
+        .zip(seen)
+        .filter_map(|(input, s)| {
+            Some(InputRecord {
+                input,
+                history_ns: s.history_ns,
+                flow: digest(s.def.as_ref()?),
+            })
+        })
+        .collect()
+}
+
+/// The definition of input `input`'s flow in `seen`, when its digest is
+/// `of`.
+pub fn own(seen: &[Seen], input: u16, of: u64) -> Option<String> {
+    let def = seen.get(usize::from(input))?.def.as_ref()?;
+    (digest(def) == of).then(|| def.clone())
+}
+
+/// The time `indices` take at `rate`, in ns.
+fn span_ns(indices: u64, rate: Rate) -> u64 {
+    let ns = u128::from(indices) * 1_000_000_000 * rate.denominator().unsigned_abs() as u128
+        / rate.numerator().unsigned_abs().max(1) as u128;
+    u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
 impl<'d, 'l> Watched<'d, 'l> {
@@ -174,7 +262,7 @@ impl<'d, 'l> Watched<'d, 'l> {
         }
         self.open = reader(domain, &self.spec, rate, block)
             .ok()
-            .map(|(reader, rate, _)| Open {
+            .map(|(reader, rate, def)| Open {
                 reader,
                 rate,
                 inode,
@@ -182,6 +270,8 @@ impl<'d, 'l> Watched<'d, 'l> {
                 next: 0,
                 written: 0,
                 arrived: Vec::new(),
+                def,
+                last: None,
             });
     }
 }
@@ -488,6 +578,56 @@ mod tests {
         assert_eq!(poll(&mut arrivals, math), []);
     }
 
+    // An input is seen with the definition and the readable history of
+    // the flow it reads, and as readable from a poll that timed an index
+    // of it for two grain periods, at 10p longer than the liveness hold,
+    // so it stays readable between grains; an input whose flow does not
+    // exist is seen with none of them. The deadline only ends a stuck
+    // test.
+    #[test]
+    #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+    fn an_input_is_seen_with_its_flow_and_readable_while_it_arrives() {
+        let libmxl = libmxl();
+        let dir = Dir::new("seen");
+        let rate = Rate::new(10, 1).unwrap();
+        let flow = def(0, rate, Essence::Data { max_bytes: 16 });
+        let absent = def(1, rate, Essence::Data { max_bytes: 16 });
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let math = Mxl::new(&libmxl);
+        let mut w = domain.grain_writer(&flow).unwrap();
+        let inputs = [spec(&flow, Format::Data), spec(&absent, Format::Data)];
+        let mut arrivals = Arrivals::new(&domain, &inputs, math, (rate, 1));
+        assert_eq!(
+            arrivals.seen(math.now()),
+            [Seen::default(), Seen::default()]
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut i = math.first_index_from(rate, math.now());
+        while poll(&mut arrivals, math).is_empty() {
+            assert!(Instant::now() < deadline, "no index was timed");
+            i += 1;
+            w.open(i).unwrap().commit().unwrap();
+        }
+        let open = arrivals.inputs[0].open.as_ref().unwrap();
+        let last = open.last.unwrap();
+        let depth = open.reader.depth().unwrap();
+        assert!(depth > 0);
+        let seen = Seen {
+            def: Some(domain.flow_def(&flow.id).unwrap()),
+            history_ns: depth * 100 * MS,
+            readable: true,
+        };
+        assert_eq!(arrivals.seen(last), [seen.clone(), Seen::default()]);
+        let held = last + 200 * MS - 1;
+        assert_eq!(arrivals.seen(held), [seen.clone(), Seen::default()]);
+        let lapsed = Seen {
+            readable: false,
+            ..seen
+        };
+        let after = last + 200 * MS;
+        assert_eq!(arrivals.seen(after), [lapsed, Seen::default()]);
+    }
+
     // A partial head grain is read again only after a write. libmxl sets
     // the access time of the flow's access file at each grain read it
     // answers, so a time set into the past stays through a poll with no
@@ -662,9 +802,10 @@ mod tests {
             let _stop = Stop(&stop);
             let inputs = std::slice::from_ref(&input);
             let observer = s.spawn(|| {
-                observe(&libmxl, &dir.0, inputs, (rate, 1), &stop, |_, late| {
+                let record = |_, late| {
                     let _ = tx.send(late);
-                })
+                };
+                observe(&libmxl, &dir.0, inputs, (rate, 1), &stop, record, |_| {})
             });
             // A grain is timed once the observer has the flow open.
             let mut i = now + 1000;
