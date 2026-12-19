@@ -22,6 +22,9 @@ and image registries, may be named. A finding from one deployment is
 written up as the general behaviour it shows and the conditions that
 produce it, not as the incident.
 
+The licence texts under `images/licenses/` are third-party notices, kept
+verbatim with their copyright lines.
+
 ## Worktrees
 
 Every change is made in a git worktree of its own under

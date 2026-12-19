@@ -23,13 +23,18 @@
 ARG FLAVOUR_BASE=scratch
 ARG SMOKE_BASE=runtime
 
-FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS build
+FROM rust:1.100.1-trixie@sha256:a3425cc9e3be1e8aca3742fa9d3e149779c8c53f444da067f6747d5d0d6af882 AS build
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake libcap2-bin musl-tools pkg-config \
+ && apt-get install -y --no-install-recommends cmake jq libcap2-bin musl-tools pkg-config \
  && rm -rf /var/lib/apt/lists/*
+
+# cargo-auditable puts each Rust artifact's crate list into a section of
+# the binary.
+RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
+    cargo +1.100.1 install --locked cargo-auditable@0.7.8
 
 # The image's toolchain is the one rust-toolchain.toml names; naming it
 # keeps rustup from fetching that file's further components.
@@ -48,10 +53,20 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
  && musl="$(uname -m)-unknown-linux-musl" \
  && major=$(sed -n 's/^#define MFDK_ABI_MAJOR //p' crates/mfdk-c/include/mfdk.h) \
  && rustup target add "$musl" \
- && cargo build --release --locked -p mfdk-c -p mfdk-libm -p mfdk-c-harness --lib \
- && cargo build --release --locked -p mfdk-rt --bin mfdk-preflight \
- && cargo build --release --locked -p mfdk-example-timecode -p mfdk-example-count --bins \
- && cargo build --release --locked -p mfdk-witness --target "$musl" \
+ && cargo auditable build --release --locked -p mfdk-c -p mfdk-libm -p mfdk-c-harness --lib \
+ && cargo auditable build --release --locked -p mfdk-rt --bin mfdk-preflight \
+ && cargo auditable build --release --locked -p mfdk-example-timecode -p mfdk-example-count --bins \
+ && cargo auditable build --release --locked -p mfdk-witness --target "$musl" \
+ && for f in /target/release/mfdk-example-timecode /target/release/mfdk-example-count; do \
+      readelf -S "$f" | grep -q '\.dep-v0' || { echo "$f carries no crate list" >&2; exit 1; }; \
+    done \
+ && images/crates_test.sh "$(uname -m)-unknown-linux-gnu" \
+ && mkdir -p /out/sbom /out/runtime/usr/share/doc/mfdk /out/witness/usr/share/doc/mfdk \
+ && images/crates.sh "$(uname -m)-unknown-linux-gnu" /out/runtime/usr/share/doc/mfdk/THIRD-PARTY-NOTICES \
+      /target/release/libmfdk_c.so:mfdk-c,mfdk-libm,mfdk-c-harness \
+      /target/release/mfdk-preflight:mfdk-rt > /out/sbom/runtime-crates.cdx.json \
+ && images/crates.sh "$musl" /out/witness/usr/share/doc/mfdk/THIRD-PARTY-NOTICES \
+      "/target/$musl/release/mfdk-witness:mfdk-witness" > /out/sbom/witness-crates.cdx.json \
  && crates/mfdk-c/install.sh /target/release /opt/mfdk-c \
  && cmake -S crates/mfdk-c/tests/c -B /tmp/c -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_PREFIX_PATH=/opt/mfdk-c -DCMAKE_SKIP_RPATH=ON \
@@ -71,7 +86,7 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
 
 # The base without the build stage's packages, so the libraries
 # closure.sh copies are those of the pinned digest.
-FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS assemble
+FROM rust:1.100.1-trixie@sha256:a3425cc9e3be1e8aca3742fa9d3e149779c8c53f444da067f6747d5d0d6af882 AS assemble
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 COPY images/closure.sh /usr/local/bin/closure
@@ -91,46 +106,84 @@ RUN root=/out/runtime \
  && printf '%s\n' 'passwd: files' 'group: files' 'hosts: files dns' > "$root/etc/nsswitch.conf" \
  && closure -x /opt/mxl "$root" "$root"/usr/lib/*/libmfdk.so.* \
       /opt/mxl/lib/libmxl.so.1 "$root/usr/bin/mfdk-preflight" \
-      > /tmp/closure.cdx.json \
- && mv /tmp/closure.cdx.json "$root/opt/mfdk/share/mfdk/closure.cdx.json"
+      > /out/closure.cdx.json
+
+
+# The images' SBOMs, each naming its image at the workspace's version:
+# the Debian libraries closure.sh copied (runtime), the domain runtime's
+# fragment (runtime and flavour), the crates the image's binaries list,
+# and the Rust standard library they link statically, at the toolchain's
+# version. The witness also links musl statically, at the version the
+# toolchain's musl targets are built from, which RUST_MUSL records with
+# that toolchain's version, so the build fails once the toolchain moves.
+FROM build AS sbom
+ARG RUST_MUSL="1.100.1 1.2.5"
+COPY --from=assemble /out/closure.cdx.json /sbom/closure.cdx.json
+COPY --from=domain-runtime share/mfdk/sbom.cdx.json /sbom/domain-runtime.cdx.json
+RUN set -- $RUST_MUSL \
+ && rust=$(rustc --version | cut -d ' ' -f 2) \
+ && if [ "$rust" != "$1" ]; then echo "RUST_MUSL records the musl of Rust $1, not $rust" >&2; exit 1; fi \
+ && version=$(cargo metadata --offline --no-deps --format-version 1 \
+      | jq -r '.packages[] | select(.name == "mfdk-c") | .version') \
+ && lib() { jq -n --arg n "$1" --arg v "$2" \
+      '{components: [{type: "library", name: $n, version: $v, purl: "pkg:generic/\($n)@\($v)"}]}'; } \
+ && lib rust-std "$rust" > /sbom/std.cdx.json \
+ && lib musl "$2" > /sbom/musl.cdx.json \
+ && merge() { name=$1; shift; jq -s --arg n "$name" --arg v "$version" '{bomFormat: "CycloneDX", \
+      specVersion: "1.6", metadata: {component: {type: "container", name: $n, version: $v}}, \
+      components: (map(.components) | add)}' "$@"; } \
+ && merge mfdk-runtime /sbom/closure.cdx.json /sbom/domain-runtime.cdx.json \
+      /out/sbom/runtime-crates.cdx.json /sbom/std.cdx.json > /sbom/runtime.cdx.json \
+ && merge mfdk-runtime /sbom/domain-runtime.cdx.json /out/sbom/runtime-crates.cdx.json \
+      /sbom/std.cdx.json > /sbom/flavour.cdx.json \
+ && merge mfdk-witness /out/sbom/witness-crates.cdx.json /sbom/std.cdx.json /sbom/musl.cdx.json \
+      > /sbom/witness.cdx.json
 
 
 FROM scratch AS runtime
 ARG DOMAIN_RUNTIME
 LABEL org.qvest-digital.mfdk.domain-runtime="${DOMAIN_RUNTIME}"
 COPY --from=assemble /out/runtime/ /
+COPY --from=sbom /sbom/runtime.cdx.json /opt/mfdk/share/mfdk/sbom.cdx.json
 
 
 FROM scratch AS witness
 COPY --from=build /out/witness/ /
+COPY --from=sbom /sbom/witness.cdx.json /opt/mfdk/share/mfdk/sbom.cdx.json
 ENTRYPOINT ["/mfdk-witness"]
 
 
-# A program that needs libmxl and libmfdk.so with every symbol bound at
-# start, which the flavour runs on its base. FLAVOUR_BASE must name a
-# digest.
+# A program that needs libmxl and libmfdk.so, which the flavour runs on
+# its base, and fails where LD_BIND_NOW is not set. FLAVOUR_BASE must
+# name a digest.
 FROM assemble AS flavour-check
 ARG FLAVOUR_BASE
 RUN case $FLAVOUR_BASE in \
       *@sha256:*) ;; \
       *) echo "FLAVOUR_BASE \"$FLAVOUR_BASE\" names no digest" >&2; exit 1 ;; \
     esac \
- && printf 'int main(void) { return 0; }\n' \
-    | cc -x c - -x none -o /flavour-check -Wl,-z,now -Wl,--no-as-needed -Wl,-rpath,/opt/mxl/lib \
+ && printf '#include <stdlib.h>\nint main(void) { return getenv("LD_BIND_NOW") == NULL; }\n' \
+    | cc -x c - -x none -o /flavour-check -Wl,--no-as-needed -Wl,-rpath,/opt/mxl/lib \
       /opt/mxl/lib/libmxl.so.1 /out/runtime/usr/lib/*/libmfdk.so.*
 
 
 # The accelerator flavour: libmxl, libmfdk.so, mfdk-preflight and the
 # in-image BOM on FLAVOUR_BASE, whose loader and libraries they load.
 # The closure fragment stays out, as the base's libraries are its own.
-# The build fails where the base's loader cannot start flavour-check.
+# The build fails where the base's loader cannot start flavour-check
+# with every symbol bound.
 FROM ${FLAVOUR_BASE} AS flavour
 ARG DOMAIN_RUNTIME
 LABEL org.qvest-digital.mfdk.domain-runtime="${DOMAIN_RUNTIME}"
 COPY --from=assemble /out/runtime/opt/mxl/ /opt/mxl/
 COPY --from=assemble /out/runtime/opt/mfdk/share/mfdk/bom.json /opt/mfdk/share/mfdk/bom.json
 COPY --from=build /out/runtime/usr/ /usr/
+COPY --from=sbom /sbom/flavour.cdx.json /opt/mfdk/share/mfdk/sbom.cdx.json
 RUN ["ldconfig"]
+# LD_BIND_NOW makes the loader bind every symbol of every library at
+# start, not only of the program. A build argument is in RUN's
+# environment and not in the image's.
+ARG LD_BIND_NOW=1
 RUN --mount=type=bind,from=flavour-check,source=/flavour-check,target=/flavour-check \
     ["/flavour-check"]
 
@@ -160,7 +213,7 @@ ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/tcgen"]
 # triples through a wrapper each, which cargo, the cc crate and the
 # CMake toolchain files use. kind, kubectl and Helm are release binaries
 # by version and checksum; Helm's are those the chart job pins.
-FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS builder-tools
+FROM rust:1.100.1-trixie@sha256:a3425cc9e3be1e8aca3742fa9d3e149779c8c53f444da067f6747d5d0d6af882 AS builder-tools
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
