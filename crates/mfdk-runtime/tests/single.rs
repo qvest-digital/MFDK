@@ -39,6 +39,8 @@ const CHILD: &str = "MFDK_SINGLE_CHILD";
 const PHASE: &str = "MFDK_SINGLE_PHASE";
 /// The params on which the lane's `process` aborts the process.
 const ABORT: u64 = 4242;
+/// The params on which the lane's `process` panics.
+const PANICS: u64 = 4343;
 
 fn rate() -> Rate {
     Rate::new(50, 1).unwrap()
@@ -162,9 +164,12 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
     })
 }
 
-/// The lane's part from tick `first` on: `process` runs under `catch` on
-/// the params of each tick and aborts the process on [`ABORT`]; each tick
-/// neither the reducer nor the catch halted goes to `committed`.
+/// The lane's part from tick `first` on: at each tick's start, `process`
+/// runs under `catch` on the tick's params, aborts the process on
+/// [`ABORT`] and panics on [`PANICS`]; each tick neither the reducer nor
+/// the catch halted goes to `committed`. The reducer runs a turn
+/// `mfdk_rt::params::W_ARM_NS` ahead of each tick, so the turns of later ticks have run
+/// by then.
 fn lane(
     mut taker: Taker<u64>,
     (mut catch, mut committed): (Catch, Producer<u64>),
@@ -186,11 +191,18 @@ fn lane(
             }
         };
         let start = times.times(k).unwrap().start;
+        while tai_now() < start {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let done = params.filter(|&p| {
             let outcome = catch.call(&mut armed, start, || {
                 if p == ABORT {
                     std::process::abort();
                 }
+                assert_ne!(p, PANICS, "process faults on its params");
                 Outcome::Write
             });
             !matches!(outcome, Outcome::Suspect(_))
@@ -478,5 +490,22 @@ fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
     s.params(s.first + 210);
     let unprocessed = s.live.timeline().lock().unwrap().unprocessed();
     assert_eq!(unprocessed, None, "a committed tick's state is still kept");
+    s.end();
+}
+
+// A tick whose `process` panics runs after the reducer's turns for the
+// ticks after it, which run W_ARM_NS ahead. The state kept from before
+// the tick goes only once the lane committed the tick, so it is still
+// there when the fault arrives: the singleton voids the command as its
+// own leader, and the ticks run on with the state from before it.
+#[test]
+fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = run(dir.path());
+    assert_eq!(post(s.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+    assert_eq!(s.params(s.first + 60), 4);
+    let panics = format!(r#"{{"args": {{"to": {PANICS}}}}}"#);
+    assert_eq!(post(s.api, "set", &panics).0, 200);
+    assert_eq!(s.params(s.first + 250), 4, "the Void restored the state");
     s.end();
 }
