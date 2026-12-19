@@ -9,7 +9,8 @@ mod process;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::net::{self, Endpoint, Network};
@@ -51,6 +52,54 @@ fn engines_that_join_by_replay_commit_the_same_count() {
     let set = Set::new("join", 3, false);
     let mut run = Restarting::new(&set);
     run.join_and_commit_alike(&[1, 2]);
+    run.end();
+}
+
+// An engine killed with SIGKILL is started again with its store, as a pod
+// restarted in place is, or with its store emptied, as a pod without a
+// volume is. It joins again by replay, turns ready and commits alike with
+// the set, whichever slot it holds. The API holds the bootstrap marker, so
+// slot 0 on its emptied store starts no set alone.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_killed_engine_joins_again_in_any_slot() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for empty in [false, true] {
+        let mut set = Set::new(if empty { "empty" } else { "kill" }, 3, false);
+        set.api(&runtime, &format!("{NAME}-1"));
+        kill_each(&set, empty);
+    }
+}
+
+/// Kills each engine of `set` in turn with SIGKILL and starts it again,
+/// its store removed if `empty`, and waits for it to join, commit alike
+/// with the set and turn ready.
+fn kill_each(set: &Set, empty: bool) {
+    let mut run = Restarting::new(set);
+    run.join_and_commit_alike(&[1, 2]);
+    for k in 0..3 {
+        let (child, out) = &mut run.engines.0[k];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if empty {
+            std::fs::remove_dir_all(set.dir.join(k.to_string())).unwrap();
+        }
+        let mut again = set.engines[k]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        *out = lines(&mut again);
+        *child = again;
+        run.said[k].clear();
+        run.join_and_commit_alike(&[k]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !run.said[k].lines().any(|l| l == "mfdk: ready") {
+            assert!(Instant::now() < deadline, "engine {k}:\n{}", run.said[k]);
+            run.tend();
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     run.end();
 }
 
