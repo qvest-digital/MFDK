@@ -19,10 +19,13 @@
 //!                            the top candidate
 //!            same key:       the baseline, unless it left, diverged, is
 //!                            silent or stalled: then the top committing
-//!                            replica, else the top candidate
+//!                            replica, else the top candidate, else, with
+//!                            none heard committing, the baseline named
+//!                            again; never one diverged or gone
 //!            other key:      the top ready replica of that key
 //! naming:    stamped at its floor, one in flight until it is in force,
-//!            or INFLIGHT past its apply point, when it is known lost
+//!            or INFLIGHT past its apply point, when it is known lost;
+//!            one naming the baseline again until then
 //! P:         per output, the first switch point at or after the
 //!            naming's apply point ([`Splice`])
 //! stalled:   its start bound, the end of the first unit from P plus
@@ -195,6 +198,9 @@ pub struct Naming {
     lost_at: Option<u64>,
     /// When a live voter last carried the baseline's key and versions.
     carried: Option<u64>,
+    /// The naming in flight names the baseline in force again, which it
+    /// equals before it is in force: it is in flight until known lost.
+    again: bool,
 }
 
 impl Naming {
@@ -211,7 +217,7 @@ impl Naming {
         apply: u64,
         now: u64,
     ) -> Option<Named> {
-        if current.is_some_and(|c| Some(c.named) == self.named.as_ref()) {
+        if !self.again && current.is_some_and(|c| Some(c.named) == self.named.as_ref()) {
             self.lost_at = None;
         }
         if current.is_none() && candidates.len() <= 1 {
@@ -232,6 +238,7 @@ impl Naming {
             pool
         };
         let committing = |c: &&&Candidate| c.committing && !c.diverged;
+        let mut again = false;
         let first = match current {
             None => pool
                 .iter()
@@ -245,11 +252,20 @@ impl Naming {
                     .iter()
                     .find(|c| Some(&c.id) == base)
                     .filter(|c| !c.diverged && !cur.silent && !cur.stalled);
+                // Nobody commits and the baseline will not: with no other
+                // candidate it is named again, since only a naming newer
+                // than a voter's withdrawal resumes it.
+                again = kept.is_none() && !candidates.iter().any(|c| c.heard && c.committing);
                 kept.or_else(|| {
                     let others = pool.iter().filter(|c| Some(&c.id) != base);
                     let mut others = others.peekable();
                     let top = others.peek().copied();
                     others.find(committing).or(top)
+                })
+                .or_else(|| {
+                    pool.iter()
+                        .find(|c| Some(&c.id) == base && !c.diverged)
+                        .filter(|_| again)
                 })
             }
             Some(_) => pool.iter().find(|c| c.ready && !c.diverged),
@@ -262,9 +278,11 @@ impl Naming {
             versions: first.versions.unwrap_or_default(),
         };
         let in_flight = self.lost_at.is_some_and(|at| now < at);
-        if Some(&named) == current.map(|c| c.named) || in_flight {
+        let unchanged = Some(&named) == current.map(|c| c.named);
+        if (unchanged && !again) || in_flight {
             return None;
         }
+        self.again = unchanged;
         self.named = Some(named.clone());
         self.lost_at = Some(apply.saturating_add(INFLIGHT));
         Some(named)
@@ -652,6 +670,84 @@ mod tests {
             None,
             "nobody to name"
         );
+    }
+
+    // With nobody committing, a stalled baseline that is the only
+    // candidate is named again, unchanged, since only a naming newer than
+    // its withdrawal resumes it. Not while one commits, nor while the
+    // baseline is about to.
+    #[test]
+    fn with_nobody_committing_a_stalled_sole_baseline_is_named_again() {
+        let base = named(&[1], K1, V1);
+        let stalled = Current {
+            stalled: true,
+            ..current(&base)
+        };
+        let again = Naming::default().name(&[ready(1)], Some(stalled), None, 0, 0);
+        assert_eq!(again, Some(base.clone()));
+        let elsewhere = Candidate {
+            clock_verified: false,
+            ..committing(2)
+        };
+        let committed = Naming::default().name(&[ready(1), elsewhere], Some(stalled), None, 0, 0);
+        assert_eq!(committed, None, "one commits");
+        let silent = Candidate {
+            heard: false,
+            ..committing(2)
+        };
+        let again = Naming::default().name(&[ready(1), silent], Some(stalled), None, 0, 0);
+        assert_eq!(again, Some(base.clone()), "its last report says committing");
+        let kept = Naming::default().name(&[ready(1)], Some(current(&base)), None, 0, 0);
+        assert_eq!(kept, None, "about to commit");
+        let other = Naming::default().name(&[ready(1), ready(2)], Some(stalled), None, 0, 0);
+        assert_eq!(other.map(|n| n.order), Some(vec![2, 1]), "another first");
+    }
+
+    // A wedged baseline that ranks top, heard but processing nothing, does
+    // not starve a working candidate: with nobody committing the other
+    // is named first, kept once it commits, and named first again each
+    // time it is lost; the wedged one is never named first while another
+    // is eligible.
+    #[test]
+    fn a_wedged_top_baseline_does_not_starve_a_working_one() {
+        let base = named(&[1, 2], K1, V1);
+        let stalled = |named| Current {
+            stalled: true,
+            ..current(named)
+        };
+        let mut n = Naming::default();
+        let to = n.name(&[ready(1), ready(2)], Some(stalled(&base)), None, 0, 0);
+        let to = to.expect("named");
+        assert_eq!(to.order, [2, 1]);
+        let kept = n.name(&[ready(1), committing(2)], Some(current(&to)), None, 1, 1);
+        assert_eq!(kept, None, "kept");
+        for k in 1..6 {
+            let now = 2 * k * INFLIGHT;
+            let again = n.name(&[ready(1), ready(2)], Some(stalled(&base)), None, now, now);
+            assert_eq!(again.map(|n| n.order), Some(vec![2, 1]), "at {now}");
+        }
+    }
+
+    // A naming of the baseline again equals the one in force from the
+    // start, so it is in flight until INFLIGHT past its apply point and
+    // only then named once more.
+    #[test]
+    fn a_naming_of_the_baseline_again_is_in_flight_until_known_lost() {
+        let base = named(&[1], K1, V1);
+        let stalled = Current {
+            stalled: true,
+            ..current(&base)
+        };
+        let mut n = Naming::default();
+        let apply = 4 * INFLIGHT;
+        assert!(n.name(&[ready(1)], Some(stalled), None, apply, 0).is_some());
+        for now in [1, apply, apply + INFLIGHT - 1] {
+            let again = n.name(&[ready(1)], Some(stalled), None, now + apply, now);
+            assert_eq!(again, None, "in flight at {now}");
+        }
+        let lost = apply + INFLIGHT;
+        let again = n.name(&[ready(1)], Some(stalled), None, lost + apply, lost);
+        assert_eq!(again, Some(base));
     }
 
     #[test]
