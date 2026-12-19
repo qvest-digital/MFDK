@@ -82,7 +82,7 @@ defaults are where the chart and the image put them:
 
 The domain's rate and block come from the descriptor, a parameter taken
 at the booking's value. A singleton's schedule has the margin below,
-and its hold D, contact window w and J are 0. C is the declared
+and a tick's hold D, its contact window w and J are 0. C is the declared
 `computeUs`, which holds at the largest block, scaled to the booked
 block B and rounded up: `C(B) = computeUs x B / B_max`, with `B_max`
 the top of the block parameter's range, or the literal block. The
