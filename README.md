@@ -54,8 +54,9 @@ output.
   [Replication](docs/concepts/replication.md),
   [Commit and withhold](docs/concepts/commit-and-withhold.md).
 - **Commands over HTTP**, with an OpenAPI document built from the
-  descriptor: [Command HTTP API](docs/reference/http-api.md). This
-  version builds no authenticator, so the API refuses every request 401.
+  descriptor: [Command HTTP API](docs/reference/http-api.md). It takes
+  the identities `MFDK_AUTH_MODE` sets up, `oidc`, `token` or `off`;
+  unset, it refuses every request 401.
 - **Tests of what it computes.** A harness runs the function offline.
   Golden rows pin its output per CPU architecture, and `mfdk bless` writes
   and checks them: [Golden rows](docs/concepts/goldens.md).
