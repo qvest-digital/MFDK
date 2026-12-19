@@ -807,6 +807,7 @@ where
                 timing,
                 followed: followed.clone(),
                 authenticate: |_| None,
+                fixed: fixed(&booking),
             };
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
             r.remedy(|n| env::var(n).ok(), replica::REMEDY);
@@ -1833,6 +1834,34 @@ fn departure(step: &Step, timed_out: bool) -> String {
         Step::Write { until } => format!("its Departure committed, writing until {until}"),
         Step::Leave(None) => "leaving".into(),
         Step::Leave(Some(left)) => format!("leaving, {left} unfinished"),
+    }
+}
+
+/// What the API's view of `booking` holds beside the state: the values
+/// of its key- and breaking-class parameters, and its ports, each input
+/// with the fill it declares or null.
+fn fixed<F: mfdk_describe::describe::Component>(
+    booking: &start::Booking<F>,
+) -> replica::api::Fixed {
+    let d = &booking.descriptor;
+    let class = |name: &str| d["parameters"][name]["change"].as_str();
+    let config = booking.values.as_object().map(|values| {
+        values
+            .iter()
+            .filter(|(name, _)| matches!(class(name), Some("key" | "breaking")))
+            .map(|(name, v)| (name.clone(), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+    });
+    let component = &d["components"][0];
+    let fill = |b: &Booked| component["inputs"][b.entry]["fill"]["default"].clone();
+    replica::api::Fixed {
+        config: config.map_or(Value::Null, Value::Object),
+        inputs: booking
+            .inputs
+            .iter()
+            .map(|b| (b.name.clone(), fill(b)))
+            .collect(),
+        outputs: booking.outputs.iter().map(|b| b.name.clone()).collect(),
     }
 }
 

@@ -273,3 +273,25 @@ fn a_retryable_problem_says_when_to_retry() {
     assert_eq!(after("schedule_full").unwrap(), "1");
     assert_eq!(after("schema"), None);
 }
+
+// A cursor reads back as written, and nothing else reads as one: its
+// string is 48 lowercase hex digits.
+#[test]
+fn a_cursor_reads_back_as_written_and_only_so() {
+    let c = Cursor {
+        epoch: u64::MAX,
+        at: 1_798_761_600_000_000_000,
+        hash: 0,
+    };
+    assert_eq!(Cursor::parse(&c.to_string()), Some(c));
+    let text = c.to_string();
+    for bad in [
+        &text[1..],
+        &format!("{text}0"),
+        &text.to_uppercase(),
+        &format!("+{}", &text[1..]),
+        "",
+    ] {
+        assert_eq!(Cursor::parse(bad), None, "{bad}");
+    }
+}

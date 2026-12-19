@@ -10,7 +10,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use mfdk_api::{Api, Backend, IN_FLIGHT, Problem, Record, Status, serve};
+use mfdk_api::{Api, Backend, Cursor, IN_FLIGHT, Problem, Record, Status, serve};
 use mfdk_replica::entry::{CommandId, Principal, Request, Requested};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 
 const DESCRIPTOR: &str = include_str!("../../../examples/timecode/mfdk.descriptor.json");
 const DEADLINE: Duration = Duration::from_secs(20);
+const CURSOR: &str = "00000000000000070000000000000064000000000000abcd";
 
 /// Schedules absolute requests, applies immediate ones, refuses `locked`
 /// for `set_user_bits`, and holds a submit until `gate` gives a permit.
@@ -26,7 +27,7 @@ struct Fake {
     gate: Option<Arc<Semaphore>>,
     arrived: AtomicUsize,
     seen: Mutex<Vec<(Request, bool)>>,
-    cursor: Mutex<Option<Option<u64>>>,
+    cursor: Mutex<Option<Option<Cursor>>>,
     cancel_keys: Mutex<Vec<Option<String>>>,
 }
 
@@ -94,9 +95,9 @@ impl Backend for Fake {
         }
     }
 
-    async fn state(&self, min_cursor: Option<u64>) -> Result<Value, Problem> {
+    async fn state(&self, min_cursor: Option<Cursor>) -> Result<Value, Problem> {
         *self.cursor.lock().unwrap() = Some(min_cursor);
-        Ok(json!({"cursor": 3, "state": {}}))
+        Ok(json!({"cursor": CURSOR, "view": {}}))
     }
 
     fn time(&self) -> Value {
@@ -316,11 +317,23 @@ async fn records_cancels_and_reads_have_their_routes() {
     )
     .await;
     assert_eq!(r.body.as_array().map(Vec::len), Some(1));
-    let r = call(&addr, "GET", "/api/v1/state?min_cursor=3", &[], "").await;
+    // The cursor a view answers with is the one a later read waits for.
+    let r = call(&addr, "GET", "/api/v1/state", &[], "").await;
+    let cursor = r.body["cursor"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/state?min_cursor={cursor}");
+    let r = call(&addr, "GET", &path, &[], "").await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(*fake.cursor.lock().unwrap(), Some(Some(3)));
-    let r = call(&addr, "GET", "/api/v1/state?min_cursor=x", &[], "").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let taken = Cursor {
+        epoch: 7,
+        at: 100,
+        hash: 0xabcd,
+    };
+    assert_eq!(*fake.cursor.lock().unwrap(), Some(Some(taken)));
+    for bad in ["3", "x", &CURSOR.to_uppercase(), &format!("{CURSOR}0")] {
+        let path = format!("/api/v1/state?min_cursor={bad}");
+        let r = call(&addr, "GET", &path, &[], "").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
     for (path, field) in [
         ("/api/v1/time", "tai"),
         ("/api/v1/replicas", "leader"),

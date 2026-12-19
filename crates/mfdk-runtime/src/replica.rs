@@ -222,6 +222,8 @@ pub struct Setup<'a> {
     /// Who sends a request to the command API; with `MFDK_API_LISTEN`
     /// set, the API takes requests only from whom it establishes.
     pub authenticate: mfdk_api::Authenticate,
+    /// What the API's view holds beside the state.
+    pub fixed: api::Fixed,
 }
 
 /// The exit of a replica error: its own code and message.
@@ -490,6 +492,7 @@ impl Replica {
                 (&component["state"]["type"], &types),
                 intake.decls.clone(),
                 tai,
+                (s.fixed.clone(), store.clone()),
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;

@@ -75,7 +75,7 @@ pub fn descriptor(class: &str) -> Value {
         "function": {"name": "test"},
         "components": [{
             "name": "test",
-            "state": {"class": class, "maxBytes": MAX_STATE, "type": {"struct": {}}},
+            "state": {"class": class, "maxBytes": MAX_STATE, "type": {"struct": {"value": {"u32": {}, "default": 0}}}},
             "commands": commands,
         }],
     })
@@ -193,6 +193,11 @@ impl Set {
             descriptor: &descriptor,
             timing: TIMING,
             followed: Vec::new(),
+            fixed: mfdk_runtime::replica::api::Fixed {
+                config: serde_json::json!({"level": 3}),
+                inputs: vec![("in".into(), serde_json::json!("silence"))],
+                outputs: vec!["out".into()],
+            },
             // Every request to the command API is the operator's.
             authenticate: |_| {
                 Some(mfdk_replica::entry::Principal {
