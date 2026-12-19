@@ -32,6 +32,10 @@ with its own table and a type name.
 | `MFDK_T_RATIONAL` | `rational` | `mfdk_rational` |
 | `MFDK_T_STRUCT` | a named struct | a nested struct |
 
+`mfdk_d_domain_ahead_ms` declares, from minor 5, how far ahead of the
+clock a domain declared before may write at most
+([timing keys](descriptor.md#timing-keys)).
+
 `mfdk_d_signal_state` gives `process` a block of bytes, zero at start,
 that it keeps across ticks. With `mfdk_d_state_class(d,
 MFDK_STATE_UNBOUNDED)` a joining replica is handed those bytes from one

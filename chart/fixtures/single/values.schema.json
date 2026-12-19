@@ -384,6 +384,19 @@
       ],
       "type": "object"
     },
+    "timing": {
+      "additionalProperties": false,
+      "properties": {
+        "raiseMs": {
+          "default": 1,
+          "description": "The raise allowance Y in ms: how far a raise of the margin or the contact window may take an output's write lateness past its starting value, which its member flows publish as W_0 + Y. 0 allows no raise.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "tolerations": {
       "type": "array"
     },
@@ -406,6 +419,7 @@
     "rt",
     "runtimeClassName",
     "startup",
+    "timing",
     "tolerations"
   ],
   "type": "object"

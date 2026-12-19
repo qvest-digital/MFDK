@@ -768,6 +768,7 @@ pub struct DomainDecl {
     pub(crate) depth: u8,
     pub(crate) compute_us: Option<u32>,
     params_pool_bytes: u64,
+    ahead_ms: Option<u32>,
 }
 
 impl DomainDecl {
@@ -809,6 +810,14 @@ impl DomainDecl {
         self
     }
 
+    /// The domain may write ahead of the clock by up to `max_ms`; a booking
+    /// sets how far with `timing.aheadMs` ([`crate::timing`]). None of its
+    /// inputs may read in Follow mode, which this version has none of.
+    pub fn ahead_ms(&mut self, max_ms: u32) -> &mut Self {
+        self.ahead_ms = Some(max_ms);
+        self
+    }
+
     /// The domain's entry; `rate` and `block` are what the default
     /// execution class is taken at.
     pub(crate) fn render(&self, rate: Rational, block: u64) -> Result<Value, DescribeError> {
@@ -842,14 +851,25 @@ impl DomainDecl {
             Rate::Lit(r) => json!({"lit": [r.numerator, r.denominator]}),
             Rate::Param(p) => json!({"param": p}),
         };
-        Ok(json!({
+        let mut domain = json!({
             "rate": rate,
             "block": self.block.render(),
             "execution": exec.name(),
             "depth": self.depth,
             "computeUs": compute,
             "paramsPool": {"maxBytes": self.params_pool_bytes},
-        }))
+        });
+        match self.ahead_ms {
+            Some(0) => {
+                return Err(DescribeError::new(
+                    format!("{at}/ahead/maxMs"),
+                    "a domain written ahead by at most 0 ms declares no ahead",
+                ));
+            }
+            Some(ms) => domain["ahead"] = json!({"maxMs": ms}),
+            None => {}
+        }
+        Ok(domain)
     }
 
     pub(crate) fn name(&self) -> &'static str {
@@ -2272,6 +2292,7 @@ impl Describe {
                     depth: 1,
                     compute_us: None,
                     params_pool_bytes: DEFAULT_PARAMS_POOL_BYTES,
+                    ahead_ms: None,
                 });
                 self.domains.len() - 1
             }

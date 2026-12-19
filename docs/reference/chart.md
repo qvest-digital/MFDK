@@ -28,6 +28,7 @@ descriptor's parameters.
 | `mfdk.component.replicas` | the class's replica count | N of lockstep, one of the odd counts in the declared range; only where lockstep is offered |
 | `mfdk.io` | `[]` | the booking's ports and flows |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
+| `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
 | `config` | the parameters' defaults | the function's parameters |
 | `replicaCount` | `1` | 0 parks the booking, 1 runs it; a lockstep-only profile also takes N |
 | `image` | `options.image` | the engine image |
@@ -51,7 +52,8 @@ descriptor's parameters.
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
 
 `redundancy`, `witness` and `nmos` are refused where the profile does not
-offer them. Any other top-level key is admitted and ignored.
+offer them, and `timing` where the component takes no timing key. Any
+other top-level key is admitted and ignored.
 
 ## Modes
 

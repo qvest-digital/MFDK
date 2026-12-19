@@ -1,0 +1,5 @@
+error: the parameter `timing` is the MFDK's: it holds the booking's timing keys
+ --> tests/ui/parameter_named_timing.rs:4:9
+  |
+4 |     pub timing: bool,
+  |         ^^^^^^

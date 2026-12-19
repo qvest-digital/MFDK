@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 4
+#define MFDK_ABI_MINOR 5
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -301,6 +301,10 @@ mfdk_status mfdk_d_function(mfdk_describer* d, const char* name, uint32_t comput
 mfdk_status mfdk_d_nmos(mfdk_describer* d, uint32_t interfaces);
 mfdk_status mfdk_d_profile(mfdk_describer* d, const mfdk_profile_desc* profile);
 mfdk_status mfdk_d_domain(mfdk_describer* d, const mfdk_domain_desc* domain);
+/* The domain named, declared by mfdk_d_domain first, may write ahead of
+ * the clock by up to max_ms, at least 1; a booking sets how far with its
+ * timing key aheadMs. From minor 5. */
+mfdk_status mfdk_d_domain_ahead_ms(mfdk_describer* d, const char* domain, uint32_t max_ms);
 mfdk_status mfdk_d_input(mfdk_describer* d, const mfdk_input_desc* input, mfdk_port* out);
 mfdk_status mfdk_d_output(mfdk_describer* d, const mfdk_output_desc* output, mfdk_port* out);
 mfdk_status mfdk_d_parameters(mfdk_describer* d, const mfdk_field* fields, uint32_t n, size_t size);

@@ -749,6 +749,27 @@ pub unsafe extern "C" fn mfdk_d_domain(
     })
 }
 
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_d_domain_ahead_ms(
+    d: *mut mfdk_describer,
+    domain: *const c_char,
+    max_ms: u32,
+) -> mfdk_status {
+    describe_call!(d, |b| {
+        // SAFETY: NULL or the caller's string.
+        let name = unsafe { text(domain, "the domain name")? };
+        if !b.domains.contains(&name) {
+            return Err(format!(
+                "no domain {name}: declare it with mfdk_d_domain first"
+            ));
+        }
+        b.describe.domain(Domain::new(name)).ahead_ms(max_ms);
+        Ok(())
+    })
+}
+
 fn fill(f: mfdk_fill) -> Result<Option<Fill>, String> {
     Ok(match f {
         MFDK_FILL_DEFAULT => None,
