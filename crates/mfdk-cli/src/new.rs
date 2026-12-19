@@ -47,11 +47,17 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/rust/.dockerignore"),
     ),
     (".gitignore", include_str!("../templates/rust/.gitignore")),
-    ("Cargo.toml", include_str!("../templates/rust/Cargo.toml")),
+    // The manifests are .tmpl in the checkout: cargo, fetching the MFDK as
+    // a git dependency, reads every Cargo.toml in it and prints an error
+    // for each template.
+    (
+        "Cargo.toml",
+        include_str!("../templates/rust/Cargo.toml.tmpl"),
+    ),
     ("Dockerfile", include_str!("../templates/rust/Dockerfile")),
     (
         "compute/Cargo.toml",
-        include_str!("../templates/rust/compute/Cargo.toml"),
+        include_str!("../templates/rust/compute/Cargo.toml.tmpl"),
     ),
     // The compute crate's deny list is the MFDK's own.
     (
@@ -325,6 +331,47 @@ mod tests {
     use super::*;
 
     const PLACEHOLDERS: [&str; 4] = ["{{name}}", "{{crate}}", "{{mfdk}}", "{{rev}}"];
+
+    // Cargo, resolving the MFDK as a git dependency, parses every
+    // Cargo.toml in the checkout outside dot directories and target, and
+    // prints an error for each template, in every function's build.
+    #[test]
+    fn no_manifest_in_the_checkout_is_a_template() {
+        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let (name, path) = (entry.file_name(), entry.path());
+                if entry.file_type().unwrap().is_dir() {
+                    if !name.to_string_lossy().starts_with('.') && name != "target" {
+                        walk(&path, found);
+                    }
+                } else if name == "Cargo.toml" && fs::read_to_string(&path).unwrap().contains("{{")
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            &mut found,
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    // The compute template pins the software libm mfdk-libm pins, so a
+    // function's arithmetic is the MFDK's.
+    #[test]
+    fn the_compute_template_pins_the_mfdks_libm() {
+        let libm = |text: &str| {
+            text.lines()
+                .find(|line| line.starts_with("libm = "))
+                .map(str::to_owned)
+        };
+        let template = libm(include_str!("../templates/rust/compute/Cargo.toml.tmpl"));
+        assert!(template.is_some());
+        assert_eq!(template, libm(include_str!("../../mfdk-libm/Cargo.toml")));
+    }
 
     fn pin() -> Pin {
         Pin {
