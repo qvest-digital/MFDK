@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mfdk_describe::tick::Outcome;
-use mfdk_rt::fault::{APPLIED, Armed, Id, Record, Stage};
+use mfdk_rt::fault::{APPLIED, Armed, Id, InCall, Record, Stage};
 use mfdk_rt::halt::{HaltView, Halts};
 use mfdk_rt::ring::{Consumer, Producer};
 
@@ -142,16 +142,9 @@ impl Catch {
         start: u64,
         process: impl FnOnce() -> Outcome,
     ) -> Outcome {
-        while let Some(applied) = self.next.take().or_else(|| self.applied.pop()) {
-            if applied.start > start {
-                self.next = Some(applied);
-                break;
-            }
-            self.told = applied;
-        }
+        self.take_applied(start);
         if !self.halts(start) {
-            let (last, ids) = self.told.at(start);
-            let in_call = armed.enter(Stage::Process, start, last, ids);
+            let in_call = self.enter(armed, start);
             let caught = catch_unwind(AssertUnwindSafe(process));
             drop(in_call);
             match caught {
@@ -181,6 +174,27 @@ impl Catch {
         let _ = self.skips.push(start);
         self.halted.store(true, Ordering::Release);
         HALTED
+    }
+
+    /// Enters the `process` call of the tick at boundary `start` on
+    /// `armed`, with the commands the reducer told the thread of for it,
+    /// until the returned call drops. Allocates nothing.
+    pub fn enter<'a>(&mut self, armed: &'a mut Armed<'_>, start: u64) -> InCall<'a> {
+        self.take_applied(start);
+        let (last, ids) = self.told.at(start);
+        armed.enter(Stage::Process, start, last, ids)
+    }
+
+    /// Takes what the reducer told of the ticks up to `start` off the
+    /// ring, so it never fills while ticks halt.
+    fn take_applied(&mut self, start: u64) {
+        while let Some(applied) = self.next.take().or_else(|| self.applied.pop()) {
+            if applied.start > start {
+                self.next = Some(applied);
+                break;
+            }
+            self.told = applied;
+        }
     }
 
     /// Whether the last [`Catch::call`] halted its tick: a panic, or the

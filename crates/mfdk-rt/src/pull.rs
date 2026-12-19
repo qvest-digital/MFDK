@@ -53,6 +53,7 @@ use mfdk_describe::tick::{Outcome, Tick};
 use mfdk_time::IndexMath;
 
 use crate::clock::{self, Clock, Watch};
+use crate::fault::InCall;
 use crate::fpenv;
 use crate::lane::{
     self, Commits, Fate, Fence, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop,
@@ -62,18 +63,43 @@ use crate::params::{Margins, Take};
 use crate::schedule::{Next, Profile, Schedule};
 use crate::token::Holder;
 
-/// Runs `body` on this thread with a [`Puller`] over `lane`, and a clock
-/// thread beside it until `body` returns or unwinds. The clock thread runs
-/// `class` first, to take its scheduling class: SCHED_FIFO at
-/// [`crate::host::BAND_LOW`] where granted. In a lane whose outputs are
-/// all audio the clock thread commits the ticks, and takes the lane's fence
-/// while it runs. A replica's clock thread watches the clock for steps at
-/// each wake ([`Watch`]).
+/// Enters each `process` call of the function thread in the fault record,
+/// so a fatal signal in it is recorded with the call.
+pub trait Enter {
+    /// Enters the `process` call of the tick at boundary `start`, until
+    /// the returned call drops.
+    fn enter(&mut self, start: u64) -> InCall<'_>;
+}
+
+/// [`run_entered`] with no call entered in the fault record.
 pub fn run<'d, 'l, P, M, C, R>(
     lane: &mut Lane<'d, 'l, P, M>,
     clock: &C,
     stop: &AtomicBool,
     class: impl FnOnce() + Send,
+    body: impl FnOnce(&mut Puller<'_, 'd, 'l, P, M, C>) -> R,
+) -> R
+where
+    M: IndexMath + Copy + Send + Sync,
+    C: Clock,
+{
+    run_entered(lane, clock, stop, class, None, body)
+}
+
+/// Runs `body` on this thread with a [`Puller`] over `lane`, and a clock
+/// thread beside it until `body` returns or unwinds. Each `process` call
+/// is entered on `enter`, if given. The clock thread runs
+/// `class` first, to take its scheduling class: SCHED_FIFO at
+/// [`crate::host::BAND_LOW`] where granted. In a lane whose outputs are
+/// all audio the clock thread commits the ticks, and takes the lane's fence
+/// while it runs. A replica's clock thread watches the clock for steps at
+/// each wake ([`Watch`]).
+pub fn run_entered<'d, 'l, P, M, C, R>(
+    lane: &mut Lane<'d, 'l, P, M>,
+    clock: &C,
+    stop: &AtomicBool,
+    class: impl FnOnce() + Send,
+    enter: Option<&mut dyn Enter>,
     body: impl FnOnce(&mut Puller<'_, 'd, 'l, P, M, C>) -> R,
 ) -> R
 where
@@ -123,6 +149,7 @@ where
             clock,
             stop,
             fault: None,
+            enter: enter.map(|e| e as &mut dyn Enter),
         })
     });
     lane.commits = lane.commits.take().or(commits);
@@ -309,6 +336,7 @@ pub struct Puller<'a, 'd, 'l, P, M, C> {
     stop: &'a AtomicBool,
     /// The tick whose `process` panicked; no tick is handed out after it.
     fault: Option<u64>,
+    enter: Option<&'a mut dyn Enter>,
 }
 
 impl<'d, 'l, P, M: IndexMath, C: Clock> Puller<'_, 'd, 'l, P, M, C> {
@@ -362,6 +390,7 @@ impl<'d, 'l, P, M: IndexMath, C: Clock> Puller<'_, 'd, 'l, P, M, C> {
             clock: self.clock,
             stop: self.stop,
             fault: &mut self.fault,
+            enter: self.enter.as_mut().map(|e| &mut **e as &mut dyn Enter),
             tick,
             late,
             held: false,
@@ -377,6 +406,7 @@ pub struct PullTick<'p, 'd, 'l, P, M: IndexMath, C: Clock> {
     clock: &'p C,
     stop: &'p AtomicBool,
     fault: &'p mut Option<u64>,
+    enter: Option<&'p mut dyn Enter>,
     tick: u64,
     late: bool,
     /// The step holds every output's token for the tick.
@@ -480,7 +510,9 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             t = t.with_records(records);
         }
         let mode = fpenv::is_set();
+        let call = self.enter.as_mut().map(|e| e.enter(times.start));
         let result = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)));
+        drop(call);
         if !(mode && fpenv::is_set()) && lane.schedule.profile() == Profile::Replicated {
             withheld = withheld.or(Some(Reason::Fpenv));
         }
