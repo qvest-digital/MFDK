@@ -2,7 +2,7 @@
 //! on unanswered commands per HTTP/2 connection. A deadline only ends a
 //! stuck test.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +35,7 @@ struct Fake {
     deltas: Mutex<Vec<Delta>>,
     steps: tokio::sync::watch::Sender<u64>,
     cancel_keys: Mutex<Vec<Option<String>>>,
+    leaving: AtomicBool,
 }
 
 fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
@@ -127,7 +128,8 @@ impl Backend for Fake {
     }
 
     fn status(&self) -> Value {
-        json!({"replica": 1, "leader": true, "halted": false})
+        let leaving = self.leaving.load(Ordering::Relaxed);
+        json!({"replica": 1, "leader": true, "halted": false, "leaving": leaving})
     }
 
     fn time(&self) -> Value {
@@ -648,6 +650,30 @@ async fn a_stream_refused_closes_with_its_code() {
     let (addr, _) = start_as(Fake::default(), Arc::new(nobody)).await;
     let mut ws = upgraded(&addr).await;
     assert_eq!(received(&mut ws).await, json!({"close": 4003}));
+}
+
+// A replica that leaves says so on the status topic and closes every
+// stream 1001, so a client moves to another replica at once; an upgrade
+// it reads from then on completes and closes 4005, not serving.
+#[tokio::test]
+async fn a_leaving_replica_closes_its_streams() {
+    let (addr, fake) = start(Fake::default()).await;
+    let hello = json!({"type": "hello", "v": 1, "topics": ["status"]});
+    let mut status = stream(&addr, hello.clone()).await;
+    let mut quiet = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+    assert_eq!(next(&mut status).await["type"], "welcome");
+    assert_eq!(next(&mut status).await["leaving"], false);
+    assert_eq!(next(&mut quiet).await["type"], "welcome");
+    fake.leaving.store(true, Ordering::Relaxed);
+    let left = next(&mut status).await;
+    assert_eq!(
+        (&left["type"], &left["leaving"]),
+        (&json!("status"), &json!(true))
+    );
+    assert_eq!(next(&mut status).await, json!({"close": 1001}));
+    assert_eq!(next(&mut quiet).await, json!({"close": 1001}));
+    let mut late = stream(&addr, hello).await;
+    assert_eq!(received(&mut late).await, json!({"close": 4005}));
 }
 
 // A stream holds nothing for a client that does not take part: one that

@@ -501,7 +501,7 @@ impl Replica {
                 (&component["state"]["type"], &types),
                 intake.decls.clone(),
                 tai,
-                (s.fixed.clone(), store.clone()),
+                (s.fixed.clone(), store.clone(), exchange.clone()),
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;

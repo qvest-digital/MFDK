@@ -97,7 +97,8 @@ object whose `type` names it:
 client                               replica
   hello {v: 1, resume?, topics?}  ->
                                   <-  welcome {v, replica, tai}
-                                  <-  status {replica, leader, halted}       topic status
+                                  <-  status {replica, contact, leader,      topic status
+                                              halted, commands, leaving}
                                   <-  snapshot {cursor, view}                no cursor held
                                       | resume {from}, delta ...             a cursor held
                                       | behind {}, close 4002                one not reached
@@ -110,6 +111,12 @@ client                               replica
 
 - `topics` is a list of `view` and `status`, both when absent.
   `status` comes after `welcome` and again whenever it changes.
+- `status` names the `replica`. `contact` is `ok` while the replica
+  hears a majority of the set and `lost` otherwise; `leader` says
+  whether it leads and `halted` whether it is halted. `commands` is
+  `available` while a leader is known, and `unavailable` with `reason`
+  `no_leader` otherwise. `leaving` turns `true` once the replica
+  departs; within 1 s it closes every stream 1001.
 - A `snapshot` is the answer of `GET /api/v1/state`. A `delta` carries
   the cursor of the view it makes, its boundary as `applyAt`, the RFC
   6902 `add`, `remove` and `replace` operations that turn the view
@@ -134,12 +141,12 @@ client                               replica
 
 | Close code | Why |
 | --- | --- |
-| 1001 | the replica stopped |
+| 1001 | the replica stopped or departs |
 | 1009 | a client message longer than 64 KiB |
-| 4003 | the request lacks the `viewer` role |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
+| 4003 | the request lacks the `viewer` role |
 | 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping` or `pong` |
-| 4005 | the replica could not read its view |
+| 4005 | the replica could not read its view, or departs |
 
 A request to `/api/v1/ws` that is no WebSocket upgrade is `malformed`.
 An upgrade without the `viewer` role completes and closes 4003 at once,

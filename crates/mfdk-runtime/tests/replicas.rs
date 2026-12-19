@@ -1879,6 +1879,84 @@ fn every_replica_answers_one_view_under_one_cursor() {
     }
 }
 
+// A stream's status says whether its replica hears a majority, whether
+// it takes commands and whether it leaves: a departing replica says so and
+// closes its streams 1001, and one left alone reports its contact lost.
+#[test]
+fn a_stream_status_names_contact_commands_and_leaving() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let set = Set::new(3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    let open = |r: &Replica| -> Ws {
+        let addr = r.api.unwrap();
+        runtime.block_on(async {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let url = format!("ws://{addr}/api/v1/ws");
+            let mut ws = tokio_tungstenite::client_async(url, tcp).await.unwrap().0;
+            let hello = json!({"type": "hello", "v": 1, "topics": ["status"]});
+            ws.send(Message::text(hello.to_string())).await.unwrap();
+            ws
+        })
+    };
+    // The next status, answering pings, or the close code as `{"close": code}`.
+    let status = |ws: &mut Ws| -> Value {
+        runtime.block_on(async {
+            loop {
+                let m = tokio::time::timeout(STUCK, ws.next()).await.unwrap();
+                match m.expect("the stream ended").unwrap() {
+                    Message::Close(f) => return json!({"close": f.map(|f| u16::from(f.code))}),
+                    Message::Text(t) => {
+                        let m: Value = serde_json::from_str(&t).unwrap();
+                        if m["type"] == "ping" {
+                            let pong = json!({"type": "pong", "t": m["t"]});
+                            ws.send(Message::text(pong.to_string())).await.unwrap();
+                        } else if m["type"] == "status" {
+                            return m;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
+    let until = |ws: &mut Ws, what: &str, done: &dyn Fn(&Value) -> bool| -> Value {
+        loop {
+            let m = status(ws);
+            assert!(m["type"] == "status", "{what}: {m}");
+            if done(&m) {
+                return m;
+            }
+        }
+    };
+    let mut streams: Vec<Ws> = replicas.iter().map(open).collect();
+    for ws in &mut streams {
+        let m = until(ws, "contact and commands", &|m| {
+            m["contact"] == "ok" && m["commands"] == "available"
+        });
+        assert_eq!(
+            (&m["leaving"], m.get("reason")),
+            (&json!(false), None),
+            "{m}"
+        );
+    }
+    replicas[2].exchange.with(|c, _| c.depart(None, false));
+    until(&mut streams[2], "leaving", &|m| m["leaving"] == true);
+    assert_eq!(status(&mut streams[2]), json!({"close": 1001}));
+    for r in replicas.drain(1..).rev() {
+        r.stop();
+    }
+    let m = until(&mut streams[0], "contact lost", &|m| m["contact"] == "lost");
+    assert_eq!(m["replica"], replicas[0].id);
+}
+
 // Every replica streams one view under one cursor, and the change a
 // command makes as one delta: a stream that names the cursor before it on
 // another replica resumes there with that delta. A command that changes

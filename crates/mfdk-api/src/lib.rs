@@ -258,7 +258,8 @@ pub trait Backend: Send + Sync + 'static {
     /// The fields of a stream's `welcome`: the replica and its clock.
     fn welcome(&self) -> Value;
 
-    /// The fields of a stream's `status`.
+    /// The fields of a stream's `status`. While `leaving` is `true` a
+    /// stream closes 1001 and a new one 4005.
     fn status(&self) -> Value;
 
     /// The clock, the fence point, the stamping floor and the lead.

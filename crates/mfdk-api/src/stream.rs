@@ -55,7 +55,9 @@ pub const SEND: Duration = Duration::from_secs(5);
 /// How often a stream pings its client.
 pub const PING: Duration = SEND;
 
-/// How often a stream of the `status` topic reads the status.
+/// How often a stream reads the status: a stream of the `status` topic
+/// sends it on a change, and every stream closes 1001 within this once
+/// the replica leaves.
 const STATUS: Duration = Duration::from_secs(1);
 
 /// The stream ended: closed with a code, or gone without one.
@@ -164,6 +166,9 @@ async fn run<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     backend: &B,
 ) -> End {
+    if leaving(&backend.status()) {
+        return End::Close(4005);
+    }
     match serve(ws, backend).await {
         Ok(never) => match never {},
         Err(end) => end,
@@ -233,11 +238,14 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
                     None => snapshot(ws, backend).await?,
                 });
             }
-            _ = poll.tick(), if status.is_some() => {
+            _ = poll.tick() => {
                 let now = backend.status();
-                if status.as_ref() != Some(&now) {
+                if status.is_some() && status.as_ref() != Some(&now) {
                     send(ws, typed("status", now.clone())).await?;
-                    status = Some(now);
+                    status = Some(now.clone());
+                }
+                if leaving(&now) {
+                    return Err(End::Close(1001));
                 }
             }
             _ = ping.tick() => {
@@ -250,6 +258,11 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+}
+
+/// Whether a replica's `status` says it leaves.
+fn leaving(status: &Value) -> bool {
+    status["leaving"] == true
 }
 
 /// `value`, an object, as the message `kind`.

@@ -16,8 +16,8 @@
 //! last [`RECORDS`] commands it received.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mfdk_api::activation::format_time;
@@ -31,6 +31,7 @@ use mfdk_replica::entry::{
     Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, Late, Principal, Receipt,
     Request, Requested, Stamp, When,
 };
+use mfdk_replica::exchange::Exchange;
 use mfdk_replica::leader::{Forward, Leader, Refused};
 use mfdk_replica::net::{CommandCall, Endpoint, Network};
 use mfdk_replica::store::Store;
@@ -263,6 +264,9 @@ pub struct Served {
     pub fixed: Fixed,
     /// The store, whose group epoch names the view's history.
     pub store: Store,
+    /// The contact core, which says whether this replica hears a
+    /// majority and whether it departs.
+    exchange: Arc<Exchange>,
     /// The view's changes since the last reset in this history, and the
     /// state at the last of them.
     ring: Mutex<Option<Held>>,
@@ -363,7 +367,7 @@ impl Served {
         (state, types): (&Value, &serde_json::Map<String, Value>),
         decls: Decls,
         tai: fn() -> u64,
-        (fixed, store): (Fixed, Store),
+        (fixed, store, exchange): (Fixed, Store, Arc<Exchange>),
     ) -> Result<Served, String> {
         Ok(Served {
             me,
@@ -376,6 +380,7 @@ impl Served {
             tai,
             fixed,
             store,
+            exchange,
             ring: Mutex::default(),
             steps: watch::channel(0).0,
             tracked: Mutex::default(),
@@ -818,12 +823,27 @@ impl Backend for Served {
     }
 
     fn status(&self) -> Value {
-        let leader = self.raft.metrics().borrow().current_leader == Some(self.me);
+        let known = self.raft.metrics().borrow().current_leader;
         let halted = {
             let c = self.commands.get();
             c.halts(c.product().0)
         };
-        json!({"replica": self.me, "leader": leader, "halted": halted})
+        let (heard, leaving) = self
+            .exchange
+            .with(|c, now| (c.majority_contact(now), c.departs()));
+        let mut status = json!({
+            "replica": self.me,
+            "contact": if heard { "ok" } else { "lost" },
+            "leader": known == Some(self.me),
+            "halted": halted,
+            "commands": "available",
+            "leaving": leaving,
+        });
+        if known.is_none() {
+            status["commands"] = json!("unavailable");
+            status["reason"] = json!("no_leader");
+        }
+        status
     }
 
     fn time(&self) -> Value {
