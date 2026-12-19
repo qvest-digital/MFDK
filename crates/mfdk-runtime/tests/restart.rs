@@ -1,12 +1,15 @@
 //! A replica that a fatal signal in `process` killed restarts halted at
 //! the faulted tick while its state is the one the fault was raised on,
 //! so it does not fault again; restored from a snapshot past that tick,
-//! it restarts unhalted, faults once more and halts on that fault.
+//! it restarts unhalted, faults once more and halts on that fault. One
+//! that a fatal signal in `reduce` or `derive` killed restarts halted on
+//! that call's command and tick, and does not fault again either.
 //!
 //! Each run is a child process: it restores the snapshot in its
 //! directory, halts on the fault record there if it holds one, and runs
 //! the reducer and the tick thread's catch from the tick after the
-//! snapshot, until its `process` dies of SIGSEGV or tick 12.
+//! snapshot, all entered on one slot of the record, until a call dies of
+//! a signal or tick 12.
 
 mod common;
 
@@ -19,6 +22,7 @@ use common::function::{Cmd, Config, Counter, commands, commit, enable, timeline}
 use mfdk_describe::describe::Domain;
 use mfdk_describe::tick::Outcome;
 use mfdk_replica::state::State;
+use mfdk_rt::fault::Cause;
 use mfdk_rt::fault::{Call, Record, Recorded, Stage, install};
 use mfdk_rt::halt::HaltView;
 use mfdk_rt::params::{PENDING, Take, feed};
@@ -45,12 +49,17 @@ fn t(k: u64) -> u64 {
 /// [`FAULTS_ON`] at tick 5 and adds 1 at tick 9, reduced through tick
 /// `through`, as a snapshot. The commands are ids 1 to 4.
 fn snapshot(through: u64) -> Vec<u8> {
+    snapshot_with(through, Cmd::Set { to: 6 })
+}
+
+/// As [`snapshot`], with `at5` the command at tick 5.
+fn snapshot_with(through: u64, at5: Cmd) -> Vec<u8> {
     let mut c = timeline();
     commit(&mut c, 1, &enable());
     let cmds = [
         (Cmd::Set { to: 1 }, t(2)),
         (Cmd::Add { by: 1 }, t(4)),
-        (Cmd::Set { to: 6 }, t(5)),
+        (at5, t(5)),
         (Cmd::Add { by: 1 }, t(9)),
     ];
     commit(&mut c, 2, &commands(0, 1, &cmds));
@@ -96,16 +105,16 @@ fn child() -> bool {
     let at = (1 << 20, Domain::new("tick"), rate(), 1);
     let mut r =
         Reducer::<Counter>::new(&c.lock().unwrap(), &CONFIG, at, &Harness, (feeder, told)).unwrap();
-    if let Some(fault) = &recorded {
-        r.restart(&c, fault, |_| false, None).unwrap();
-    }
     let (faults, _) = ring(4);
     let (skips, _) = ring(64);
     let view = Arc::new(HaltView::default());
     let mut catch = Catch::new(record, view, (faults, skips), applied);
     let mut armed = catch.arm().unwrap();
+    if let Some(fault) = &recorded {
+        r.restart(&c, fault, |_| false, Some(&mut armed)).unwrap();
+    }
     for k in first..12 {
-        r.step(&c, k, t(k), |_| false, None).unwrap();
+        r.step(&c, k, t(k), |_| false, Some(&mut armed)).unwrap();
         assert!(r.push(k, t(k), t(k)));
         if let Take::Params(&p) = taker.take(k) {
             catch.call(&mut armed, t(k), || {
@@ -146,10 +155,20 @@ fn restart(name: &str, dir: &Path, snapshot: &[u8]) -> (Option<i32>, Option<Reco
 /// A fault in `process` at tick `tick`, after command `last`, in a tick
 /// that applied `applied`.
 fn fault(tick: u64, last: u8, applied: &[u8]) -> Option<Recorded> {
+    fault_in(Stage::Process, libc::SIGSEGV, (tick, last, applied))
+}
+
+/// A fault in `stage` of the signal `signal`, at tick `tick`, after
+/// command `last`, in a call that applied `applied`.
+fn fault_in(
+    stage: Stage,
+    signal: i32,
+    (tick, last, applied): (u64, u8, &[u8]),
+) -> Option<Recorded> {
     Some(Recorded {
-        cause: mfdk_rt::fault::Cause::Signal(libc::SIGSEGV),
+        cause: Cause::Signal(signal),
         call: Some(Call {
-            stage: Stage::Process,
+            stage,
             tick: t(tick),
             last: Some([last; 16]),
             applied: applied.iter().map(|id| [*id; 16]).collect(),
@@ -195,4 +214,41 @@ fn a_restart_from_a_snapshot_past_the_fault_faults_once_more_then_halts() {
     assert_eq!(again, (Some(libc::SIGSEGV), fault(8, 3, &[])));
     let restarted = restart(name, dir.path(), &past);
     assert_eq!(restarted, (None, fault(8, 3, &[])));
+}
+
+// `reduce` aborts the process on the command at tick 5, which the record
+// names: the restart reduces up to the boundary before it, holds the
+// command back and halts there, so it runs on to tick 12, where the
+// command at tick 9 has applied.
+#[test]
+fn a_restart_holds_back_the_command_reduce_died_on() {
+    if child() {
+        return;
+    }
+    let name = "a_restart_holds_back_the_command_reduce_died_on";
+    let dir = tempfile::tempdir().unwrap();
+    let before = snapshot_with(3, Cmd::Park { at: 5 });
+    let reduce = fault_in(Stage::Reduce, libc::SIGABRT, (5, 2, &[3]));
+    let died = restart(name, dir.path(), &before);
+    assert_eq!(died, (Some(libc::SIGABRT), reduce.clone()));
+    let restarted = restart(name, dir.path(), &before);
+    assert_eq!(restarted, (None, reduce));
+}
+
+// `derive` aborts the process on the state the command at tick 5 left:
+// the record names the tick and its command, and the restart halts at
+// that tick without deriving there, so it runs on to tick 12.
+#[test]
+fn a_restart_halts_at_the_tick_derive_died_at() {
+    if child() {
+        return;
+    }
+    let name = "a_restart_halts_at_the_tick_derive_died_at";
+    let dir = tempfile::tempdir().unwrap();
+    let before = snapshot_with(3, Cmd::Park { at: 6 });
+    let derive = fault_in(Stage::Derive, libc::SIGABRT, (5, 2, &[3]));
+    let died = restart(name, dir.path(), &before);
+    assert_eq!(died, (Some(libc::SIGABRT), derive.clone()));
+    let restarted = restart(name, dir.path(), &before);
+    assert_eq!(restarted, (None, derive));
 }

@@ -354,8 +354,9 @@ where
     /// state the timeline
     /// replaced is loaded and reduced again one tick boundary at a time
     /// before the tick is taken; one that does not decode stops the
-    /// reducer, exit 78. Each `reduce` call is entered on `armed`, if
-    /// given ([`Reduction::reduce`]).
+    /// reducer, exit 78. Each `reduce` and `derive` call is entered on
+    /// `armed`, if given, so a fatal signal in it is recorded with the
+    /// tick, the command applied last before it and those it applied.
     pub fn step(
         &mut self,
         commands: &Mutex<Commands>,
@@ -406,7 +407,16 @@ where
         } else if self.derived && !self.halted && !reset {
             return Ok(());
         } else {
-            match prepared.map_or_else(|| self.reduction.derive(), Ok) {
+            let derived = prepared.map_or_else(
+                || {
+                    let ids: Vec<Id> = applied.iter().map(|(_, e)| e.id.0).collect();
+                    let _call = armed
+                        .map(|a| a.enter(fault::Stage::Derive, start, last.map(|id| id.0), &ids));
+                    self.reduction.derive()
+                },
+                Ok,
+            );
+            match derived {
                 Ok(params) => Some(Box::new(params)),
                 Err(_) => {
                     let mut c = lock(commands);
@@ -596,7 +606,9 @@ where
 /// A replica that started with a fault record first waits until its log
 /// follows a leader and applied the newest commit a voter it heard
 /// reported, so the commands the faulted tick applied are in its timeline,
-/// and then halts on the record ([`Reducer::restart`]).
+/// and then halts on the record ([`Reducer::restart`]). The thread arms
+/// a slot of the replica's fault record and enters each `reduce` and
+/// `derive` call on it.
 ///
 /// Timing entries change the contact core's timing, and so each later
 /// deadline. The margin M in force at each tick's start goes to the
@@ -614,6 +626,8 @@ where
     F::State: Clone + PartialEq,
     M: IndexMath,
 {
+    let record = replica.record.arm();
+    let mut armed = record.map_err(|e| Exit::error(format!("fault record: {e}")))?;
     if let Some(fault) = &replica.recorded {
         let (committed, unresolved) = loop {
             if stop.load(Ordering::Acquire) {
@@ -639,7 +653,7 @@ where
             }
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
-        reducer.restart(replica.commands.timeline(), fault, held, None)?;
+        reducer.restart(replica.commands.timeline(), fault, held, Some(&mut armed))?;
     }
     for k in first.. {
         let Some(start) = schedule.times(k).map(|t| t.start) else {
@@ -667,7 +681,8 @@ where
             }
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
-        reducer.step(replica.commands.timeline(), k, start, held, None)?;
+        let timeline = replica.commands.timeline();
+        reducer.step(timeline, k, start, held, Some(&mut armed))?;
         let own: Vec<Option<String>> = (replica.seen.lock())
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -705,7 +720,7 @@ where
 /// The lane's margin in force is `margin`.
 ///
 /// The thread arms a slot of the log's fault record and enters each
-/// `reduce` call on it. A singleton that started with a fault record halts
+/// `reduce` and `derive` call on it. A singleton that started with a fault record halts
 /// on it before the first tick ([`Reducer::restart`]); its own leader then
 /// journals the fault Void.
 pub fn run_single<F, M>(
