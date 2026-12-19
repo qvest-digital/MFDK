@@ -43,7 +43,8 @@ returns four files:
 
 The schema refuses a key the chart does not read. The values under `mfdk`
 come from the descriptor and the schema pins each to its generated value,
-but for `mfdk.component.replicas`, `mfdk.io` and `mfdk.rollGate`. `config` takes the schema of the
+but for `mfdk.component.replicas`, `mfdk.io`, `mfdk.rollGate` and
+`mfdk.secrets`. `config` takes the schema of the
 descriptor's parameters.
 
 | key | default | meaning |
@@ -82,6 +83,7 @@ descriptor's parameters.
 | `oidc.roleClaim`, `roleMap`, `defaultRole` | `roles`, `{}`, `none` | the claim the roles come from, each value's role, the role without one |
 | `oidc.allowedClients`, `aggregatorAudience`, `audience` | `[]`, `""`, `""` | further clients, the aggregators' audience, an audience every other token holds |
 | `oidc.scopes`, `trustBundle` | `openid`, `""` | the scopes asked for at sign-in; PEM CA certificates trusted beside the public roots |
+| `mfdk.secrets.<secret>` | `""` | per declared secret, the Secret it is read from; an empty one refuses the render |
 
 `redundancy`, `witness` and `nmos` are refused where the profile does not
 offer them, `timing` where the component takes no timing key, and
@@ -269,6 +271,7 @@ The engine's environment:
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
 | `MFDK_STORE` | `/var/lib/mfdk/store` at 1, the singleton's journal directory |
+| `MFDK_SECRETS` | `/etc/mfdk/secrets`, with a declared secret; each secret's Secret is mounted at `/etc/mfdk/secrets/<secret>` |
 
 At n and 2w the engines and the witness also get:
 
