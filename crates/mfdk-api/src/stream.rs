@@ -21,7 +21,7 @@
 //! that takes longer than [`SEND`] to take a message is dropped. A client
 //! that sends no `hello` within [`SEND`] is closed 4004, one whose ping
 //! is still unanswered when the next is due 4002, and a message longer
-//! than [`MAX_ENVELOPE`], the most a command request's body holds, 1009.
+//! than [`MAX_MESSAGE`] 1009.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -52,6 +52,10 @@ use std::future::Future;
 use std::pin::Pin;
 
 /// The stream protocol's version.
+/// The longest client message: a command request's largest body,
+/// [`MAX_ENVELOPE`], with room for the members a stream `command` adds.
+pub const MAX_MESSAGE: usize = MAX_ENVELOPE + 1024;
+
 pub const VERSION: u64 = 1;
 
 /// The topics a stream offers; it takes the first two when a `hello`
@@ -108,8 +112,8 @@ pub(crate) fn upgrade<B: Backend>(
             return;
         };
         let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_ENVELOPE))
-            .max_frame_size(Some(MAX_ENVELOPE));
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
         let io = TokioIo::new(upgraded);
         let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         let who = (method, headers);

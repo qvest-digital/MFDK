@@ -189,7 +189,7 @@ client                               replica
 | Close code | Why |
 | --- | --- |
 | 1001 | the replica stopped or departs |
-| 1009 | a client message longer than 64 KiB |
+| 1009 | a client message longer than 65 KiB: a command body's 64 KiB and 1 KiB for the stream's members |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
 | 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked |
 | 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command` or `cancel` |

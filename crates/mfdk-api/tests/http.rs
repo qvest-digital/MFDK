@@ -11,6 +11,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use mfdk_api::stream::MAX_MESSAGE;
 use mfdk_api::{
     Admission, Api, Backend, Cursor, Delta, IN_FLIGHT, Pending, Problem, Record, Status, serve,
 };
@@ -993,12 +994,12 @@ async fn a_stream_closes_on_a_client_that_does_not_take_part() {
             ws.send(Message::text(pong)).await.unwrap();
         }
     };
-    // A hello padded to the envelope's size, and to one byte more.
+    // A hello padded to the cap, and to one byte more.
     let padded = |extra| {
         let mut hello = json!({"type": "hello", "v": 1, "topics": [], "pad": ""});
-        let pad = MAX_ENVELOPE - hello.to_string().len() + extra;
+        let pad = MAX_MESSAGE - hello.to_string().len() + extra;
         hello["pad"] = json!("x".repeat(pad));
-        assert_eq!(hello.to_string().len(), MAX_ENVELOPE + extra);
+        assert_eq!(hello.to_string().len(), MAX_MESSAGE + extra);
         hello
     };
     let largest = async {
@@ -1009,5 +1010,20 @@ async fn a_stream_closes_on_a_client_that_does_not_take_part() {
         let mut ws = stream(&addr, padded(1)).await;
         assert_eq!(received(&mut ws).await, json!({"close": 1009}));
     };
-    tokio::join!(idle, deaf, answering, largest, oversize);
+    // A command whose body is the largest REST takes is answered, not
+    // closed: the stream's members fit beside it.
+    let command = async {
+        let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+        assert_eq!(received(&mut ws).await["type"], "welcome");
+        let head = r#"{"args":{"tc_frames":1}"#;
+        let body = format!("{head}{}}}", " ".repeat(MAX_ENVELOPE - head.len() - 1));
+        assert_eq!(body.len(), MAX_ENVELOPE);
+        let m = format!(
+            r#"{{"type":"command","id":"k1","name":"jam",{}"#,
+            &body[1..]
+        );
+        ws.send(Message::text(m)).await.unwrap();
+        assert_eq!(received(&mut ws).await["type"], "ack");
+    };
+    tokio::join!(idle, deaf, answering, largest, oversize, command);
 }
