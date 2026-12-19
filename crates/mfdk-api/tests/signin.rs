@@ -12,6 +12,7 @@ use hyper::{HeaderMap, Method, Response, Uri, header};
 use mfdk_api::Authenticator;
 use mfdk_api::issuer::Issuer;
 use mfdk_api::signin::{Keyring, LOGIN_COOKIE, RENEW_LEEWAY, SESSION_COOKIE, Session, SignIn};
+use mfdk_api::token::{Beside, StaticToken};
 use mfdk_replica::entry::Principal;
 use serde_json::Value;
 
@@ -44,14 +45,14 @@ fn headers(cookies: &[&str], extra: &[(&'static str, &str)]) -> HeaderMap {
     h
 }
 
-async fn get(a: &SignIn, path: &str, cookies: &[&str]) -> Response<Full<Bytes>> {
+async fn get(a: &impl Authenticator, path: &str, cookies: &[&str]) -> Response<Full<Bytes>> {
     let uri: Uri = path.parse().unwrap();
     let h = headers(cookies, &[]);
     a.sign_in(&Method::GET, &uri, &h).unwrap().await
 }
 
 async fn post(
-    a: &SignIn,
+    a: &impl Authenticator,
     path: &str,
     cookies: &[&str],
     extra: &[(&'static str, &str)],
@@ -85,7 +86,7 @@ async fn body(r: Response<Full<Bytes>>) -> Value {
 
 /// The login cookie and where the issuer sends the browser back to, as a
 /// path of this origin.
-async fn start(ti: &TestIssuer, a: &SignIn, back: &str) -> (String, String) {
+async fn start(ti: &TestIssuer, a: &impl Authenticator, back: &str) -> (String, String) {
     let login = get(a, &format!("/auth/login?return={back}"), &[]).await;
     assert_eq!(login.status(), 302);
     let cookie = set(&login)[LOGIN_COOKIE].0.clone();
@@ -95,7 +96,7 @@ async fn start(ti: &TestIssuer, a: &SignIn, back: &str) -> (String, String) {
 }
 
 /// Signs in at `a`: the session cookie, `name=value`.
-async fn sign_in(ti: &TestIssuer, a: &SignIn) -> String {
+async fn sign_in(ti: &TestIssuer, a: &impl Authenticator) -> String {
     let (login, callback) = start(ti, a, "/ui").await;
     let done = get(a, &callback, &[&login]).await;
     assert_eq!(
@@ -107,7 +108,7 @@ async fn sign_in(ti: &TestIssuer, a: &SignIn) -> String {
     cookies[SESSION_COOKIE].0.clone()
 }
 
-async fn who(a: &SignIn, method: Method, h: HeaderMap) -> Option<Principal> {
+async fn who(a: &impl Authenticator, method: Method, h: HeaderMap) -> Option<Principal> {
     a.principal(&method, &h).await
 }
 
@@ -342,4 +343,34 @@ async fn an_issuer_outage_keeps_a_session_serving_for_the_grace() {
     );
     let p = who(&a, Method::GET, headers(&[&held], &[])).await;
     assert_eq!(p.unwrap().sub, "u1");
+}
+
+// The instance token serves beside sign-in on one instance: its bearer,
+// current or previous, is the operator, while a session or an issuer's
+// token is its user's.
+#[tokio::test]
+async fn the_instance_token_serves_beside_sign_in() {
+    let ti = TestIssuer::start().await;
+    let token = StaticToken::new(["machine", "rotated"]);
+    let a = Beside(token, std::sync::Arc::new(replica(&ti)));
+    let bearer = |t: String| headers(&[], &[("authorization", &format!("Bearer {t}"))]);
+    for t in ["machine", "rotated"] {
+        let p = who(&a, Method::POST, bearer(t.into())).await.unwrap();
+        assert_eq!(
+            (p.sub.as_str(), p.roles),
+            ("static-token", vec!["operator".to_owned()])
+        );
+    }
+    let p = who(&a, Method::POST, bearer(ti.token("k1"))).await.unwrap();
+    assert_eq!(p.sub, "u1");
+    let session = sign_in(&ti, &a).await;
+    let p = who(&a, Method::GET, headers(&[&session], &[]))
+        .await
+        .unwrap();
+    assert_eq!(p.sub, "u1");
+    assert!(
+        who(&a, Method::POST, bearer("other".into()))
+            .await
+            .is_none()
+    );
 }

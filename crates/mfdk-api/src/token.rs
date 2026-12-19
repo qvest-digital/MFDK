@@ -2,12 +2,14 @@
 //! current token or to the previous one, during a rotation, is the
 //! operator's.
 
-use hyper::Method;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::{Method, Response, Uri};
 use mfdk_replica::entry::Principal;
 use ring::digest::{SHA256, digest};
 
 use crate::issuer::bearer;
-use crate::{Answer, Authenticator, HeaderMap};
+use crate::{Answer, Authenticate, Authenticator, HeaderMap};
 
 /// The subject of a request the static token authenticated.
 pub const SUBJECT: &str = "static-token";
@@ -59,6 +61,33 @@ impl Authenticator for StaticToken {
                 ..Principal::default()
             });
         Box::pin(std::future::ready(p))
+    }
+}
+
+/// The static token beside another authenticator: a bearer the token
+/// holds is the operator's; every other request, and sign-in, is the
+/// other's.
+pub struct Beside(pub StaticToken, pub Authenticate);
+
+impl Authenticator for Beside {
+    fn principal<'a>(
+        &'a self,
+        method: &'a Method,
+        headers: &'a HeaderMap,
+    ) -> Answer<'a, Option<Principal>> {
+        match bearer(headers).is_some_and(|t| self.0.holds(t)) {
+            true => self.0.principal(method, headers),
+            false => self.1.principal(method, headers),
+        }
+    }
+
+    fn sign_in<'a>(
+        &'a self,
+        method: &'a Method,
+        uri: &'a Uri,
+        headers: &'a HeaderMap,
+    ) -> Option<Answer<'a, Response<Full<Bytes>>>> {
+        self.1.sign_in(method, uri, headers)
     }
 }
 

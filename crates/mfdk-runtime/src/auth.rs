@@ -6,7 +6,8 @@
 //!                 token  a bearer equal to MFDK_API_TOKEN or
 //!                        MFDK_API_TOKEN_PREVIOUS: the operator
 //!                 oidc   bearer tokens of MFDK_OIDC_ISSUER; with
-//!                        MFDK_PUBLIC_ORIGIN, browser sign-in as well
+//!                        MFDK_PUBLIC_ORIGIN, browser sign-in as well;
+//!                        with MFDK_API_TOKEN, that token as in token
 //! ```
 
 use std::collections::BTreeMap;
@@ -16,10 +17,9 @@ use std::time::Duration;
 use mfdk_api::issuer::Issuer;
 use mfdk_api::oidc::Settings;
 use mfdk_api::signin::{Keyring, Session, SignIn};
-use mfdk_api::token::StaticToken;
-use mfdk_api::{Authenticate, HeaderMap};
+use mfdk_api::token::{Beside, StaticToken};
+use mfdk_api::{Authenticate, HeaderMap, Off};
 use mfdk_obs::log::{self, events};
-use mfdk_replica::entry::Principal;
 use serde_json::{Value, json};
 
 /// How often the session keys are read again.
@@ -37,20 +37,22 @@ pub fn authenticator(var: impl Fn(&str) -> Option<String>) -> Result<Authenticat
                 "sign-in is off: every request is the admin's",
                 Value::Null,
             );
-            Ok(Arc::new(|_: &HeaderMap| {
-                Some(Principal {
-                    sub: "anonymous".into(),
-                    roles: vec!["admin".into()],
-                    ..Principal::default()
-                })
-            }))
+            Ok(Arc::new(Off))
         }
         Some("token") => {
             let current = need("MFDK_API_TOKEN")?;
             let previous = var("MFDK_API_TOKEN_PREVIOUS").unwrap_or_default();
             Ok(Arc::new(StaticToken::new([&*current, &*previous])))
         }
-        Some("oidc") => oidc(&var),
+        Some("oidc") => {
+            let oidc = oidc(&var)?;
+            let Some(current) = var("MFDK_API_TOKEN") else {
+                return Ok(oidc);
+            };
+            let previous = var("MFDK_API_TOKEN_PREVIOUS").unwrap_or_default();
+            let token = StaticToken::new([&*current, &*previous]);
+            Ok(Arc::new(Beside(token, oidc)))
+        }
         Some(m) => Err(format!("MFDK_AUTH_MODE {m}: not oidc, token or off")),
     }
 }
@@ -164,7 +166,8 @@ mod tests {
     }
 
     // Without a mode every request is refused; sign-in off makes every
-    // request the admin's; a static token makes its bearer the operator.
+    // request the admin's and says so; a static token makes its bearer
+    // the operator, in oidc mode too.
     #[test]
     fn each_mode_admits_its_requests() {
         let none = authenticator(env(&[])).unwrap();
@@ -178,6 +181,18 @@ mod tests {
             Some(vec!["operator".to_owned()])
         );
         assert_eq!(roles(&token, Some("Bearer t2")), None);
+        assert!(off.off() && !token.off() && !none.off());
+        let oidc = [
+            ("MFDK_AUTH_MODE", "oidc"),
+            ("MFDK_OIDC_ISSUER", "https://issuer.test"),
+            ("MFDK_OIDC_CLIENT_ID", "fn"),
+            ("MFDK_API_TOKEN", "t1"),
+            ("MFDK_API_TOKEN_PREVIOUS", "t0"),
+        ];
+        let oidc = authenticator(env(&oidc)).unwrap();
+        for t in ["Bearer t1", "Bearer t0"] {
+            assert_eq!(roles(&oidc, Some(t)), Some(vec!["operator".to_owned()]));
+        }
     }
 
     // A mode missing what it needs refuses to start rather than admit

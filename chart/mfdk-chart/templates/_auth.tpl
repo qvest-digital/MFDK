@@ -15,7 +15,7 @@
 - name: MFDK_AUTH_MODE
   value: {{ $mode | quote }}
 {{- end }}
-{{- if eq $mode "token" }}
+{{- if has $mode (list "token" "oidc") }}
 - name: MFDK_API_TOKEN
   valueFrom: {secretKeyRef: {name: {{ include "mfdk.apiTokenName" . }}, key: token}}
 - name: MFDK_API_TOKEN_PREVIOUS
@@ -117,7 +117,7 @@ data:
 {{ include "mfdk.keptSecret" (dict "root" . "name" (include "mfdk.sessionKeyName" .) "key" "k1") }}
 {{- end }}
 {{- end }}
-{{- if eq $mode "token" }}
+{{- if has $mode (list "token" "oidc") }}
 {{ include "mfdk.keptSecret" (dict "root" . "name" (include "mfdk.apiTokenName" .) "key" "token") }}
 {{- end }}
 {{- end -}}
