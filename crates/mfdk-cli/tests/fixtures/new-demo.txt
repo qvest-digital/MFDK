@@ -40,9 +40,9 @@ permissions:
 
 jobs:
   # One native cell per declared platform, in the builder image of the
-  # MFDK this function pins. The MFDK publishes no builder image at that
-  # commit yet: until it does, the repository variable MFDK_BUILDER names
-  # the builder image to run in.
+  # MFDK version this function pins. The MFDK publishes its images at its
+  # release tags only: for a version not released, the repository
+  # variable MFDK_BUILDER names the builder image to run in.
   check:
     strategy:
       fail-fast: false
@@ -53,7 +53,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             triple: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
-    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:0123456789abcdef0123456789abcdef01234567' }}
+    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:0.0.0' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -129,11 +129,11 @@ mfdk = { git = "https://github.com/qvest-digital/MFDK", rev = "0123456789abcdef0
 [profile.release]
 strip = "symbols"
 ==> Dockerfile <==
-# The function's image: built in the MFDK builder at the pinned commit
-# for the target platform, on the MFDK runtime image of that commit.
-# BUILDER and RUNTIME name other images of the same commit.
-ARG BUILDER=ghcr.io/qvest-digital/mfdk-builder:0123456789abcdef0123456789abcdef01234567
-ARG RUNTIME=ghcr.io/qvest-digital/mfdk-runtime:0123456789abcdef0123456789abcdef01234567
+# The function's image: built in the MFDK builder of the pinned MFDK
+# version for the target platform, on the MFDK runtime image of that
+# version. BUILDER and RUNTIME name other images.
+ARG BUILDER=ghcr.io/qvest-digital/mfdk-builder:0.0.0
+ARG RUNTIME=ghcr.io/qvest-digital/mfdk-runtime:0.0.0
 
 FROM --platform=$BUILDPLATFORM ${BUILDER} AS build
 ARG TARGETARCH

@@ -10,9 +10,9 @@ permissions:
 
 jobs:
   # One native cell per declared platform, in the builder image of the
-  # MFDK this function pins. The MFDK publishes no builder image at that
-  # commit yet: until it does, the repository variable MFDK_BUILDER names
-  # the builder image to run in.
+  # MFDK version this function pins. The MFDK publishes its images at its
+  # release tags only: for a version not released, the repository
+  # variable MFDK_BUILDER names the builder image to run in.
   check:
     strategy:
       fail-fast: false
@@ -23,7 +23,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             triple: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
-    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:{{rev}}' }}
+    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:{{version}}' }}
     steps:
       - uses: actions/checkout@v7
         with:
