@@ -100,3 +100,14 @@ tests:
       - exists: {path: 'data["ca.key"]'}
       # The key is a PEM "EC PRIVATE KEY"; an RSA key reads "RSA PRIVATE KEY".
       - matchRegex: {path: 'data["ca.key"]', pattern: '^LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t'}
+  # Slot 0 reads the bootstrap marker on an empty store and creates it once
+  # at the first bootstrap; nothing updates or deletes it.
+  - it: lets the engines read the marker and create ConfigMaps, nothing more
+    documentSelector: {path: kind, value: Role}
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [create]}

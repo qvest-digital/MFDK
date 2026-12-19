@@ -54,7 +54,7 @@ tests:
     asserts:
       - equal: &witnessTemplate
           path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
-          value: 023389cfec16946f79b123c6c2ba237b225ed0b5b7725bece9f2aa296492a13d
+          value: 0f16d68604822c516e1509615345a3b7ebdcbb2a6c972546456e4c27545685e2
   - it: keeps the witness pod template across an image and a config change
     set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
     documentSelector: *witness
@@ -146,23 +146,13 @@ tests:
   - it: lets an engine replace a stuck peer and read the marker
     documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
-      - contains:
-          path: rules
-          content: {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen, r-tcgen-w]}
-      - contains:
-          path: rules
-          content: {apiGroups: [""], resources: [pods], verbs: [get, delete], resourceNames: [r-tcgen-0, r-tcgen-1, r-tcgen-w-0]}
-      - contains:
-          path: rules
-          content: {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
-  - it: lets the witness read its own set and the marker only
-    documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen-w')].kind"}
-    asserts:
       - equal:
           path: rules
           value:
-            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen-w]}
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen, r-tcgen-w]}
             - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [create]}
+            - {apiGroups: [""], resources: [pods], verbs: [get, delete], resourceNames: [r-tcgen-0, r-tcgen-1, r-tcgen-w-0]}
   - it: monitors the witness beside the engines
     documentSelector: {path: "$[?(@.kind == 'ServiceMonitor' && @.metadata.name == 'r-tcgen-w')].kind"}
     asserts:
@@ -174,3 +164,16 @@ tests:
       - equal: {path: spec.clusterIP, value: None}
       - equal: {path: spec.publishNotReadyAddresses, value: true}
       - equal: {path: spec.ports, value: [{name: ops, port: 9090, targetPort: ops}]}
+  - it: lets the witness read its own StatefulSet and nothing else
+    documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen-w')].kind"}
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen-w]}
+  - it: gives the witness no marker, which it never reads
+    documentSelector: *witness
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_MARKER, value: r-tcgen-bootstrap}

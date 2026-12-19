@@ -274,6 +274,11 @@ At n and 2w the engines and the witness also get:
 Each render signs a P-256 leaf per voter with the kept CA, for the pod's
 name under the peer Service, valid for server and client authentication.
 
+The engines' Role grants `get` on their StatefulSet, and the witness's
+at 2w; at n and 2w `get` on the bootstrap marker and `create` on
+ConfigMaps; at 2w `get` and `delete` on the three voters' pods. The
+witness's Role grants `get` on its own StatefulSet only.
+
 At n and 2w the engines require one node each by hostname anti-affinity
 and one architecture by `kubernetes.io/arch` affinity, and spread over
 zones where they can. The witness avoids every engine's node. A function

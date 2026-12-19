@@ -135,7 +135,7 @@ tests:
           metadata:
             name: r-tcgen-w
             namespace: ns1
-            annotations: {mfdk.qvest-digital.com/template: 023389cfec16946f79b123c6c2ba237b225ed0b5b7725bece9f2aa296492a13d}
+            annotations: {mfdk.qvest-digital.com/template: 0f16d68604822c516e1509615345a3b7ebdcbb2a6c972546456e4c27545685e2}
           spec: {replicas: "1"}
           status: {currentRevision: r-tcgen-w-5c8b}
         - apiVersion: apps/v1

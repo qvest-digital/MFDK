@@ -52,8 +52,6 @@ livenessProbe:
   valueFrom: {fieldRef: {fieldPath: "metadata.labels['controller-revision-hash']"}}
 - name: MFDK_CHART_CONTRACT
   value: {{ .Values.mfdk.chartContract | quote }}
-- name: MFDK_MARKER
-  value: {{ include "mfdk.markerName" . }}
 {{- end -}}
 
 {{/* .term appended to .affinity's required pod (anti-)affinity under .key. */}}
@@ -138,6 +136,8 @@ spec:
         {{- end }}
       env:
         {{- include "mfdk.identityEnv" . | nindent 8 }}
+        - name: MFDK_MARKER
+          value: {{ include "mfdk.markerName" . }}
         {{- if $replicated }}
         {{- include "mfdk.replicaEnv" . | nindent 8 }}
         {{- end }}

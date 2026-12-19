@@ -279,10 +279,6 @@ rules:
     resources: [statefulsets]
     verbs: [get]
     resourceNames: [{{ include "mfdk.witnessName" . }}]
-  - apiGroups: [""]
-    resources: [configmaps]
-    verbs: [get]
-    resourceNames: [{{ include "mfdk.markerName" . }}]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
