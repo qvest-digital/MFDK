@@ -205,6 +205,7 @@ and not written. A line stdout refuses is counted in
 | `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule |
 | `replica.restamped` | warn | a leader stamps a `Restart` no voter held by its start tick again; `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.restart_turn` | debug | a turn of the restart rules whose reading or decision differs from the last one logged: the replica's group, leading, emptiness, vote and act, and each slot's report as read, each ballot with its proposer's slot |
+| `replica.build_restamped` | warn | the leader restamped the building flow, learned late by every engine; `input`, `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.restarted_empty` | error | this replica formed a group in place by restart empty; `epoch` and `cause` |
 | `replica.no_majority_hash` | error | a unit without a strict majority hash |
 | `replica.shadow_unrecorded` | warn | units withheld in shadow not recorded, the ring to the decider full; `units` |
