@@ -449,8 +449,16 @@ fn child() -> bool {
         assert_eq!(single.params(single.first + 100), 4);
         let at = std::env::var(ABORT).unwrap();
         match phase.as_str() {
-            "crash" => post(single.api, "park", &format!(r#"{{"args": {{"at": {at}}}}}"#)),
-            _ => post(single.api, "set", &format!(r#"{{"args": {{"to": {FATAL}}}}}"#)),
+            "crash" => post(
+                single.api,
+                "park",
+                &format!(r#"{{"args": {{"at": {at}}}}}"#),
+            ),
+            _ => post(
+                single.api,
+                "set",
+                &format!(r#"{{"args": {{"to": {FATAL}}}}}"#),
+            ),
         };
         std::thread::sleep(STUCK);
     } else {
@@ -547,7 +555,11 @@ fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
     assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
     let call = recorded.call.expect("in a call");
     assert_eq!((call.stage, call.count), (Stage::Process, 1));
-    assert_eq!(spawn(name, dir.path(), "restart", 0), None, "no crash again");
+    assert_eq!(
+        spawn(name, dir.path(), "restart", 0),
+        None,
+        "no crash again"
+    );
 }
 
 // The state kept from before each tick that applied commands goes once
