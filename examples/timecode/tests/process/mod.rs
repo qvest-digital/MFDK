@@ -32,7 +32,7 @@ use rcgen::{
 };
 use tokio_rustls::rustls::crypto::ring;
 
-use super::{BIN, DIR, FLOW, NAME, PORT};
+use super::{DIR, FLOW, NAME, PORT, bin};
 
 /// A booking as the chart hands it over, in a directory of its own.
 pub struct Booking {
@@ -83,7 +83,7 @@ impl Booking {
     }
 
     pub fn command(&self) -> Command {
-        let mut c = Command::new(BIN);
+        let mut c = Command::new(bin());
         c.env_clear().envs(self.env.iter().map(|(n, v)| (n, v)));
         c
     }

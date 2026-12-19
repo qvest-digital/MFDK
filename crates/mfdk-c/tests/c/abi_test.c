@@ -59,6 +59,21 @@ static const mfdk_field bad_type[] = {
 };
 
 static int variant;
+static mfdk_port OUT;
+
+/* A video output as a caller built against minor 1 declares it: its
+ * struct ends at 104 bytes, and the bytes from 100 on are not its own. */
+static mfdk_status minor1_video(mfdk_describer* d) {
+    union {
+        mfdk_output_desc o;
+        unsigned char b[sizeof(mfdk_output_desc)];
+    } u;
+    memset(u.b, 0xff, sizeof u.b);
+    mfdk_output_desc o = {.struct_size = 104, .kind = MFDK_KIND_VIDEO, .name = "out",
+                          .domain = "d", .format = "video/v210", .width = 1920, .height = 1080};
+    memcpy(u.b, &o, 100);
+    return mfdk_d_output(d, &u.o, &OUT);
+}
 
 static mfdk_status describe(void* user, mfdk_describer* d) {
     (void)user;
@@ -76,6 +91,12 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
         return mfdk_d_state(d, 1, NULL, 0, 0);
     case 6: /* a name the runtime's own series and events take */
         mfdk_d_function(d, "replica", 1);
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 4: /* an output struct of minor 1 */
+        minor1_video(d);
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 5: /* a signal state past the state's bound */
+        mfdk_d_signal_state(d, (1u << 20) + 1);
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
     case 3: /* a control domain */
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
@@ -142,6 +163,16 @@ int main(void) {
     variant = 6;
     CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
     CHECK(strstr(text(buf), "replica: the runtime's own series") != NULL);
+
+    /* A struct is read as far as its struct_size: bytes past it are not
+     * members added later. */
+    variant = 4;
+    CHECK(describe_json(&fn, buf) == MFDK_OK);
+    CHECK(strstr(text(buf), "1920") != NULL);
+
+    variant = 5;
+    CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
+    CHECK(strstr(text(buf), "larger than the state's bound of 1048576") != NULL);
 
     /* Another ABI is refused. */
     mfdk_runtime_config config = {

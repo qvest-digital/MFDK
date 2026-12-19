@@ -1015,8 +1015,11 @@ dependencies = [
  "mfdk",
  "mfdk-describe",
  "mfdk-example-timecode",
+ "mfdk-mxl",
  "mfdk-obs",
+ "mfdk-rt",
  "mfdk-time",
+ "mxl-sys",
  "serde_json",
 ]
 
