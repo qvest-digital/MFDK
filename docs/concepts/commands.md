@@ -145,10 +145,11 @@ target's time is admitted at once. A late cancel is decided only after
 E passed it, so admission keeps the target it released, with its bytes,
 until E passes the target too. A decision that restamps the cancel
 before the target claims it again; one that restamps it to or past the
-target, or voids it, would leave the target to apply without the lock a
-command admitted since may rely on, so the target is voided
-`activation_late` instead: it does not apply, under that outcome rather
-than `cancelled`.
+target, or voids it, voids the target `activation_late`, whether or not
+a command was admitted on its keys since: it does not apply, under that
+outcome rather than `cancelled`. No replica applies a target while its
+cancel is held unresolved, so every replica agrees that it never
+applied.
 
 The cancel then waits in the timeline at its own apply point, like any
 command. When the timeline reaches it, it removes its target if the

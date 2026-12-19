@@ -503,10 +503,18 @@ impl Commands {
             Some(f) if f.stage != Stage::Reduce && self.through < f.at => through.min(f.at),
             _ => through,
         };
+        // A target its unresolved cancel claims applies nowhere before the
+        // cancel's decision, so every replica agrees whether it applied.
+        let claimed: BTreeSet<CommandId> = self
+            .pending
+            .iter()
+            .filter(|(s, e)| e.name == CANCEL && unresolved(s.1))
+            .filter_map(|(_, e)| e.cancels())
+            .collect();
         let later = self.pending.split_off(&(through.saturating_add(1), 0, 0));
         let (mut due, mut expired) = (Vec::new(), Vec::new());
         for (slot, envelope) in std::mem::replace(&mut self.pending, later) {
-            if unresolved(slot.1) || self.held.contains(&slot) {
+            if unresolved(slot.1) || self.held.contains(&slot) || claimed.contains(&envelope.id) {
                 self.pending.insert(slot, envelope);
             } else if envelope.expires.is_some_and(|x| slot.0 > x) {
                 expired.push((slot, envelope));
@@ -940,10 +948,12 @@ impl Commands {
     }
 
     /// Voids `activation_late` a target its cancel's decision put back
-    /// without its lock ([`Admission::decided`]).
+    /// without its lock ([`Admission::decided`]). The take held it while
+    /// the cancel was unresolved, so a target no longer pending here was
+    /// applied here, and the replica diverged.
     fn void_released(&mut self, voided: Option<(Slot, CommandId)>) {
         if let Some((slot, id)) = voided {
-            self.pending.remove(&slot);
+            self.diverged |= self.pending.remove(&slot).is_none();
             self.restamps.remove(&(slot.1, slot.2));
             let late = crate::entry::Void::ActivationLate.reason();
             self.outcomes.push((slot.1, id, Admitted::Refused(late)));
@@ -1587,6 +1597,34 @@ pub(crate) mod tests {
         };
         let target = (5 * S, 2, 0);
         let by = CommandId([1; 16]);
+
+        // A target its unresolved cancel claims is held past its apply
+        // point, also once E passed the cancel and not the target, so no
+        // replica applies it before the decision voids it.
+        let mut c = start();
+        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
+            .unwrap();
+        let due = c.advance(6 * S, |index| index == 3, |_| vec![]);
+        assert!(due.iter().all(|(s, _)| *s != target), "{due:?}");
+        let restamp = Verdict::Restamp {
+            apply_ns: 7 * S,
+            count: 1,
+        };
+        c.apply(at(5), Some(&decide(restamp))).unwrap();
+        let late = Admitted::Refused("activation_late");
+        assert!(c.take_outcomes().contains(&(2, by, late)));
+        assert!(!c.diverged());
+        let due = c.advance(8 * S, |_| false, |_| vec![]);
+        assert!(due.iter().all(|(s, _)| *s != target), "{due:?}");
+        // A target applied here before the decision voids it diverges
+        // this replica.
+        let mut c = start();
+        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
+            .unwrap();
+        c.pending.remove(&target);
+        c.apply(at(5), Some(&decide(Verdict::Void(Void::Late))))
+            .unwrap();
+        assert!(c.diverged());
 
         let mut c = start();
         assert!(c.admission().holds_lock(&target), "claimed, not taken");
