@@ -34,7 +34,10 @@ flowchart LR
 | kind | not run: `skip` with reason `not_built`. No kind suite | |
 
 `--base` is the ref whose merge base with HEAD holds the merged rows,
-`origin/HEAD` by default, as for `mfdk bless`. The descriptor, the lock
+as for `mfdk bless`: by default `origin/HEAD`, else, in a repository
+with no remote default branch, such as a fresh scaffold, the local
+`main`, which a `review` finding says. With neither, the golden step is
+an error, `no_baseline`, naming `--base HEAD`. The descriptor, the lock
 and the golden rows are read from the checkout; `mfdk bless` writes them.
 
 The other declared triple's `unit` and `golden` results are `skip` with
