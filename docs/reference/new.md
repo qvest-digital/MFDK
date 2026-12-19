@@ -40,7 +40,8 @@ commit yet, so until it does the repository variable `MFDK_BUILDER`
 names the one to run in. The same holds for the runtime image the
 `Dockerfile` builds on: until the MFDK publishes images, `BUILDER` and
 `RUNTIME` name ones built from its `images/Dockerfile`, which
-[Builder](images.md#builder) shows for a host of either arch.
+[Start a function](../guides/install.md#5-start-a-function) builds for
+the machine's arch.
 
 The builder image carries `mfdk`, built from the commit the image is
 built from, so `mfdk new` run there pins that commit.
