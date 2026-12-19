@@ -61,7 +61,7 @@ use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
-use mfdk_replica::leader::Passes;
+use mfdk_replica::leader::{Passes, building_lead};
 use mfdk_replica::observe::Observed;
 use mfdk_replica::report::UNITS;
 use mfdk_replica::stamp::start_tick;
@@ -462,6 +462,19 @@ fn memory_fs(listed: Option<&str>) -> Result<Vec<u64>, Exit> {
         })
 }
 
+/// A build: where it applies and the followed definitions it is on.
+type Record = (u64, Vec<String>);
+
+/// The build a replica's log recorded, which a snapshot carries.
+fn recorded(observed: &Observed) -> Option<Record> {
+    let built = observed.built.as_ref()?;
+    let defs = built
+        .flows
+        .iter()
+        .map(|f| f.definition.clone().unwrap_or_default());
+    Some((built.at, defs.collect()))
+}
+
 /// Whether a process is ready at `now` while a followed input holds its
 /// lane unbuilt: past the first start's wait from `waits`, at once on a
 /// later start, and a replica only while in majority `contact`, so that
@@ -469,6 +482,41 @@ fn memory_fs(listed: Option<&str>) -> Result<Vec<u64>, Exit> {
 fn held_ready(waits: Option<Instant>, now: Instant, contact: bool) -> bool {
     const START_WAIT: Duration = Duration::from_secs(120);
     waits.is_none_or(|started| now.duration_since(started) >= START_WAIT) && contact
+}
+
+/// Whether a replica keeps the lane it built `on`, waiting for the record
+/// to settle: the record moved meanwhile, or the replica holds the entry
+/// that builds it `unresolved`, built past its deadline.
+fn unsettled(on: &Record, record: Option<&Record>, unresolved: bool) -> bool {
+    record != Some(on) || unresolved
+}
+
+/// The start tick of a kept lane built for `defs` on the settled `record`,
+/// by `start`, the start tick of an apply point; none where the record's
+/// definitions build another lane, which releases the kept one.
+fn kept_start(defs: &[String], (at, record): &Record, start: impl Fn(u64) -> u64) -> Option<u64> {
+    (defs == record.as_slice()).then(|| start(*at))
+}
+
+/// Whether a replica whose build failed `on` the record is a joiner held
+/// `opening`: the record's apply point passed `now` and it holds no
+/// building entry `unresolved`, so the entry stood and the lane started on
+/// the others.
+fn opening(record: &Record, failed_on: Option<&Record>, unresolved: bool, now: u64) -> bool {
+    !unresolved && now >= record.0 && failed_on == Some(record)
+}
+
+/// How long a build that failed `n` times on one record waits before it
+/// runs again on it: a singleton's own restamp lead, an `opening`
+/// joiner's backoff from 1 s doubling to 30 s, and none for a replica,
+/// which builds again once the record moves.
+fn retry_wait(singleton: bool, opening: bool, n: u8) -> Option<Duration> {
+    const S: u64 = 1_000_000_000;
+    match (singleton, opening) {
+        (true, _) => Some(Duration::from_nanos(building_lead(n))),
+        (false, true) => Some(Duration::from_nanos((S << (n - 1).min(5)).min(30 * S))),
+        (false, false) => None,
+    }
 }
 
 /// The exit of a lane whose host returned `ended` and whose output
@@ -507,10 +555,14 @@ fn overlong(outputs: &[Booked], block: u64, found: Option<(usize, u64)>) -> Resu
     }
 }
 
+/// A lane built, with its reports and the end its opener takes.
+type Built<'d, 'l, P, M> = (Lane<'d, 'l, P, M>, Reports, OpenerEnd<'d, 'l>);
+
 /// The lane of a booking from tick `first`, at `depth`, of `block`
 /// indices a tick, or the refusal of the booking where it cannot run:
 /// one [`lane_refused`] maps, or an audio output whose block is longer
-/// than libmxl writes at once.
+/// than libmxl writes at once. The refusal comes with whether it
+/// [`rebuilds`].
 fn lane<'d, 'l, P, M: IndexMath>(
     domain: &'d Domain<'l>,
     schedule: Schedule<M>,
@@ -519,13 +571,27 @@ fn lane<'d, 'l, P, M: IndexMath>(
     inputs: Vec<InputSpec>,
     (outputs, booked): (Vec<OutputSpec>, &[Booked]),
     fence: Option<Box<dyn Fence + Send>>,
-) -> Result<(Lane<'d, 'l, P, M>, Reports, OpenerEnd<'d, 'l>), Exit> {
+) -> Result<Built<'d, 'l, P, M>, (bool, Exit)> {
     let built = Lane::build(
         domain, schedule, depth, first, params, inputs, outputs, fence,
     );
-    let built = built.map_err(lane_refused)?;
-    overlong(booked, block, built.0.overlong())?;
+    let built = built.map_err(|e| (rebuilds(&e), lane_refused(e)))?;
+    overlong(booked, block, built.0.overlong()).map_err(|e| (false, e))?;
     Ok(built)
+}
+
+/// Whether a lane that builds on its followed inputs builds again after
+/// refusal `e` rather than exit: a refusal of the definitions the inputs
+/// give, which a later definition can clear. A static fault exits.
+fn rebuilds(e: &LaneError) -> bool {
+    match e {
+        LaneError::Output(e) => matches!(
+            e,
+            DomainError::Definition { .. } | DomainError::Layout { .. }
+        ),
+        LaneError::Fill { .. } | LaneError::Frame { .. } => true,
+        LaneError::NoFence => false,
+    }
 }
 
 /// The exit of a lane that cannot be built or run.
@@ -937,291 +1003,444 @@ where
         })
     };
     let passes = |input: u16, digest: u64, def: &str| refusal(input, digest, def).is_none();
-    // An established replica's probe stays ready through T_unready
-    // unhealthy, from the hold on.
-    let mut probe = Readiness::default();
-    let built = if followed.is_empty() {
-        None
-    } else {
-        // A process holding its start has started: its liveness counts
-        // the supervisor's heartbeat from now, and no tick's yet.
-        obs.health.start(0);
-        let waits = replica.as_ref().is_none_or(|(r, _)| r.first_start);
-        let waits = waits.then_some(started);
-        let wait = AtomicBool::new(false);
-        let built = thread::scope(|s| {
-            let (path, watched, libmxl, wait) =
-                (booking.domain.as_path(), &watched, &libmxl, &wait);
-            let r = replica.as_ref();
-            s.spawn(move || {
-                let r = r.map(|(r, _)| r);
-                observe(
-                    libmxl,
-                    path,
-                    watched,
-                    (rate, block, tau),
-                    r,
-                    obs,
-                    seen_store,
-                    wait,
-                )
-            });
-            if let Some((r, t)) = r {
-                let (held, splices, followed) = (&held, &splices, &followed);
-                let leading: (_, _, &[u16], Passes<'_>) =
-                    (tick_rate, t.lead_min(), followed, &passes);
-                s.spawn(move || r.lead(held, splices, leading, wait));
-            }
-            let owned = |(at, defs): (u64, Vec<&str>)| {
-                (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
-            };
-            let (mut told, mut published) = (Vec::new(), None::<Instant>);
-            let built = loop {
-                if let Some(signal) = wait_signal(signals, POLL) {
-                    break Err(signal);
-                }
-                obs.health.beat(Beat::Supervisor);
-                let built = match r {
-                    // The build the log recorded, which a snapshot carries.
-                    Some((r, _)) => r.commands.get().observed().built.as_ref().map(|b| {
-                        let defs = b
-                            .flows
-                            .iter()
-                            .map(|f| f.definition.clone().unwrap_or_default());
-                        (b.at, defs.collect())
-                    }),
-                    None => {
-                        let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let now = math.now();
-                        log_of_one.observe(&seen, now, now);
-                        inputs::build_at(log_of_one.observed(), &followed, passes).map(owned)
-                    }
-                };
-                if let Some(built) = built {
-                    break Ok(built);
-                }
-                if published.is_some_and(|at| at.elapsed() < PUBLISH) {
-                    continue;
-                }
-                published = Some(Instant::now());
-                let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let input_specs = (watched.as_slice(), followed.as_slice());
-                let mut pending =
-                    |o: &Observed| inputs::pending(o, input_specs, &seen, refusal, &mut told);
-                let pending = match r {
-                    Some((r, _)) => pending(r.commands.get().observed()),
-                    None => pending(log_of_one.observed()),
-                };
-                obs.hold_start(Some(pending));
-                let outputs: Vec<Value> = booking
-                    .outputs
-                    .iter()
-                    .map(|o| json!({"name": o.name, "pending": true}))
-                    .collect();
-                obs.health
-                    .publish("/delivering", json!({ "outputs": outputs }));
-                let contact = |(r, _): &(replica::Replica, _)| {
-                    r.exchange.with(|c, at| c.majority_contact(at))
-                };
-                let majority = r.is_none_or(contact);
-                let held = held_ready(waits, Instant::now(), majority);
-                let ready = probe.observe(held, held, math.now());
-                obs.set_lifecycle("held");
-                if ready != obs.health.ready() {
-                    obs.health.set_ready(ready);
-                    let msg = if ready { "ready" } else { "not ready" };
-                    log(events::READINESS, msg, json!({"ready": ready}));
-                    if let Some((r, _)) = r {
-                        r.exchange.with(|c, _| c.set_ready(ready));
-                    }
-                }
-                let clock = ClockStatus::read(&math).ok();
-                let rt = (threads.strict, threads.require_fifo);
-                obs.publish_status(obs.health.ready(), clock, 0, rt);
-            };
-            wait.store(true, Ordering::Release);
-            obs.hold_start(None);
-            built
-        });
-        match built {
-            Ok(built) => Some(built),
-            Err(signal) => {
-                log(
-                    events::SIGNAL,
-                    &format!("signal {signal} before the lane was built"),
-                    json!({"signal": signal}),
-                );
-                if let Some((r, _)) = replica {
-                    r.stop();
-                }
-                extensions.stop()?;
-                return Ok(Exit::clean());
-            }
-        }
-    };
-    // A followed output's geometry is that of its input's flow where the
-    // lane builds, from the definition's media alone, as every replica
-    // judges a flow ([`judge`]).
-    let defs: Option<Vec<String>> = built
-        .as_ref()
-        .map(|(_, defs)| defs.iter().map(|d| media(d)).collect());
-    let committed = |input: &str| {
-        let k = followed
-            .iter()
-            .position(|&i| watched[usize::from(i)].name == input)?;
-        let cap = watched[usize::from(followed[k])].frame;
-        Some((
-            defs.as_ref()?[k].as_str(),
-            cap.unwrap_or((u32::MAX, u32::MAX)),
-        ))
-    };
-    let mut outputs = outputs(
-        &booking.descriptor,
-        &booking.values,
-        &booking.outputs,
-        rate,
-        constant,
-        committed,
-    )?;
-    if let Some(r) = &booking.replica {
-        for o in &mut outputs {
-            o.def.id = member_flow_id(&o.def.id, r.slot);
-        }
-    }
-    // The essences of the outputs that follow each input, which its later
-    // flows keep.
-    let essences: Vec<Vec<Essence>> = watched
-        .iter()
-        .map(|spec| {
-            let following = outputs.iter().zip(&declared);
-            let following = following.filter(|(_, out)| follows(out, spec));
-            following.map(|(o, _)| o.def.essence.clone()).collect()
-        })
-        .collect();
-    let lateness = schedule.lateness();
-    let outputs: Vec<OutputSpec> = outputs
-        .into_iter()
-        .map(|mut o| {
-            o.def.lateness = Some((lateness.write, lateness.earliest));
-            o
-        })
-        .collect();
-    let now = math.now();
-    let fresh = schedule
-        .first_tick(now, LEAD_NS)
-        .ok_or_else(|| Exit::error("no tick on the timeline"))?;
-    // A built lane starts at the tick its build point starts; one that
-    // learns of it too late, at its next tick.
-    let first = match &built {
-        Some((at, _)) => {
-            let i = start_tick(&math, rate, block, *at);
-            let first = i.max(fresh);
-            log(
-                events::OUTPUT_BUILT,
-                &format!("the lane builds on its followed inputs at tick {i}, from tick {first}"),
-                json!({"tick": i, "first": first}),
-            );
-            first
-        }
-        None => fresh,
-    };
-    let (feeder, taker) = feed();
-    // The commands each tick applies, from a replica's reducer to the
-    // fault record its tick thread enters each call in.
-    let (told, applied) = ring(PENDING);
-    // A replica's reducer pushes the params of each tick from the live
-    // state; a singleton, which keeps no commands in this version, runs
-    // every tick with the params of the default state, and its log of one
-    // ([`inputs::LogOfOne`]) pushes its input changes.
-    let at = match &replica {
-        Some(_) => {
-            let max_bytes = component["state"]["maxBytes"]
-                .as_u64()
-                .and_then(|b| usize::try_from(b).ok())
-                .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
-            let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
-            Some((max_bytes, domain, rate, block))
-        }
-        None => None,
-    };
-    let mut single = None;
-    let reducer = match (&replica, at) {
-        (Some((r, _)), Some(at)) => {
-            let commands = r.commands.get();
-            let mut reducer =
-                Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
-            reducer.inputs = inputs::InputChanges::new(watched.clone());
-            reducer.inputs.follow(essences);
-            reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
-            Some(reducer)
-        }
-        _ => {
-            let mut feeder = feeder;
-            let params = derived_default::<F>(&booking.config)?;
-            let start = schedule.times(first).map_or(now, |t| t.start);
-            let slot = Slot {
-                from: first,
-                params: Some(Box::new(params)),
-            };
-            if feeder.push(slot, start, now).is_err() {
-                return Err(Exit::error("the first params were not armed"));
-            }
-            // The ticks within the arming window now are covered at once:
-            // nothing is observed of the inputs yet. The input loop covers
-            // each later one.
-            let armed = (first..)
-                .find(|&k| schedule.times(k).is_none_or(|t| t.start > now + W_ARM_NS))
-                .unwrap_or(first);
-            feeder.cover(armed);
-            log_of_one.follow(essences);
-            single = Some((log_of_one, feeder, armed));
-            None
-        }
-    };
-    // What the verifier reads back of each member flow, the lane's order.
-    let verified: Vec<verifier::Output> = outputs
-        .iter()
-        .zip(&booking.outputs)
-        .map(|(o, b)| verifier::Output {
-            flow: o.def.id.clone(),
-            hashed: Hashed::of(&o.def.essence, &component["outputs"][b.entry]),
-            foreign: AtomicBool::new(false),
-        })
-        .collect();
     let seed = booking.replica.as_ref().map_or(0, |r| {
         u64::from_le_bytes(r.config_hash[..8].try_into().expect("eight bytes"))
     });
-    let (fence, mut decider, catch) = match &replica {
-        Some((r, _)) => {
-            let hashed = verified.iter().map(|o| o.hashed).collect();
-            let shadow = verifier::Shadow::new(hashed, seed, rate);
-            let (fence, decider, catch) =
-                replica::fence(r, splices.clone(), discrete, block, applied, shadow);
-            (
-                Some(Box::new(fence) as Box<dyn Fence + Send>),
-                Some(decider),
-                Some(catch),
-            )
+    // A build the MXL domain failed, on its record, when, why, and how
+    // often on that record: the start stays held.
+    let mut failed: Option<(Record, Instant, String, u8)> = None;
+    // The replica's build failed after the lane started elsewhere: it is
+    // a joiner, held `opening` and unready.
+    let mut opening = false;
+    // A lane built past its building entry's deadline, or for a record
+    // that moved while it built, and the definitions it is built for: kept
+    // until the record settles, then started from the record's start tick
+    // where the record's definitions build it, else released.
+    let mut kept: Option<(Vec<String>, _)> = None;
+    // An established replica's probe stays ready through T_unready
+    // unhealthy, from the hold on.
+    let mut probe = Readiness::default();
+    let (
+        mut built_lane,
+        built,
+        first,
+        single,
+        mut reducer,
+        verified,
+        mut decider,
+        catch,
+        halted,
+        steps,
+        at,
+    ) = loop {
+        let built = if followed.is_empty() {
+            None
+        } else {
+            // A process holding its start has started: its liveness counts
+            // the supervisor's heartbeat from now, and no tick's yet.
+            obs.health.start(0);
+            let waits = replica.as_ref().is_none_or(|(r, _)| r.first_start);
+            let waits = waits.then_some(started);
+            let wait = AtomicBool::new(false);
+            let built = thread::scope(|s| {
+                let (path, watched, libmxl, wait) =
+                    (booking.domain.as_path(), &watched, &libmxl, &wait);
+                let r = replica.as_ref();
+                s.spawn(move || {
+                    let r = r.map(|(r, _)| r);
+                    observe(
+                        libmxl,
+                        path,
+                        watched,
+                        (rate, block, tau),
+                        r,
+                        obs,
+                        seen_store,
+                        wait,
+                    )
+                });
+                if let Some((r, t)) = r {
+                    let (held, splices, followed) = (&held, &splices, &followed);
+                    let leading: (_, _, &[u16], Passes<'_>) =
+                        (tick_rate, t.lead_min(), followed, &passes);
+                    s.spawn(move || r.lead(held, splices, leading, wait));
+                }
+                let owned = |(at, defs): (u64, Vec<&str>)| {
+                    (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                };
+                let (mut told, mut published) = (Vec::new(), None::<Instant>);
+                let built = loop {
+                    if let Some(signal) = wait_signal(signals, POLL) {
+                        break Err(signal);
+                    }
+                    obs.health.beat(Beat::Supervisor);
+                    let built = match r {
+                        Some((r, _)) => recorded(r.commands.get().observed()),
+                        None => {
+                            let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let now = math.now();
+                            log_of_one.observe(&seen, now, now);
+                            inputs::build_at(log_of_one.observed(), &followed, passes).map(owned)
+                        }
+                    };
+                    let recorded = built.is_some();
+                    if let Some(built) = built {
+                        // A replica builds only where it holds no entry that
+                        // builds the lane unresolved: the leader decides one
+                        // no engine built on in time, and the lane builds on
+                        // the record that decision leaves.
+                        let unresolved = r.is_some_and(|(r, _)| {
+                            let building = r.commands.get().observed().building(&followed);
+                            // The kept lane is built for the record.
+                            let kept = kept.as_ref().is_some_and(|(defs, _)| *defs == built.1);
+                            let waits = if kept { Vec::new() } else { building.clone() };
+                            r.exchange.with(|c, now| {
+                                c.set_building(waits, now);
+                                c.unresolved_here().any(|i| building.contains(&i))
+                            })
+                        });
+                        // A failed build runs again where the record moved,
+                        // a decision's restamp the retry. A singleton, its
+                        // own leader, restamps it as a leader does; a joiner
+                        // whose entry stood, the lane started elsewhere,
+                        // creates the refused flow again with backoff.
+                        let failed_on = failed.as_ref().map(|f| &f.0);
+                        opening =
+                            r.is_some() && self::opening(&built, failed_on, unresolved, math.now());
+                        let again = failed.as_ref().is_none_or(|(on, when, _, n)| {
+                            let wait = retry_wait(r.is_none(), opening, *n);
+                            *on != built || wait.is_some_and(|wait| when.elapsed() >= wait)
+                        });
+                        if !unresolved && again {
+                            break Ok(built);
+                        }
+                    }
+                    if published.is_some_and(|at| at.elapsed() < PUBLISH) {
+                        continue;
+                    }
+                    published = Some(Instant::now());
+                    let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let input_specs = (watched.as_slice(), followed.as_slice());
+                    let mut pending =
+                        |o: &Observed| inputs::pending(o, input_specs, &seen, refusal, &mut told);
+                    let pending = match r {
+                        Some((r, _)) => pending(r.commands.get().observed()),
+                        None => pending(log_of_one.observed()),
+                    };
+                    obs.hold_start(Some(match &failed {
+                        _ if !recorded => obs::Hold::InputsPending(pending),
+                        Some((_, _, why, _)) if opening => obs::Hold::Opening(why.clone()),
+                        failed => obs::Hold::LaneBuilding(failed.as_ref().map(|f| f.2.clone())),
+                    }));
+                    let outputs: Vec<Value> = booking
+                        .outputs
+                        .iter()
+                        .map(|o| json!({"name": o.name, "pending": true}))
+                        .collect();
+                    obs.health
+                        .publish("/delivering", json!({ "outputs": outputs }));
+                    let contact = |(r, _): &(replica::Replica, _)| {
+                        r.exchange.with(|c, at| c.majority_contact(at))
+                    };
+                    let majority = r.is_none_or(contact);
+                    let held = !opening && held_ready(waits, Instant::now(), majority);
+                    let ready = probe.observe(held, held, math.now());
+                    obs.set_lifecycle("held");
+                    if ready != obs.health.ready() {
+                        obs.health.set_ready(ready);
+                        let msg = if ready { "ready" } else { "not ready" };
+                        log(events::READINESS, msg, json!({"ready": ready}));
+                        if let Some((r, _)) = r {
+                            r.exchange.with(|c, _| c.set_ready(ready));
+                        }
+                    }
+                    let clock = ClockStatus::read(&math).ok();
+                    let rt = (threads.strict, threads.require_fifo);
+                    obs.publish_status(obs.health.ready(), clock, 0, rt);
+                };
+                wait.store(true, Ordering::Release);
+                if !opening {
+                    let why = failed.as_ref().map(|f| f.2.clone());
+                    obs.hold_start(Some(obs::Hold::LaneBuilding(why)));
+                }
+                built
+            });
+            match built {
+                Ok(built) => Some(built),
+                Err(signal) => {
+                    log(
+                        events::SIGNAL,
+                        &format!("signal {signal} before the lane was built"),
+                        json!({"signal": signal}),
+                    );
+                    if let Some((r, _)) = replica {
+                        r.stop();
+                    }
+                    extensions.stop()?;
+                    return Ok(Exit::clean());
+                }
+            }
+        };
+        let start = |at| start_tick(&math, rate, block, at);
+        if let Some((defs, bundle)) = kept.take()
+            && let Some(i) = built
+                .as_ref()
+                .and_then(|record| kept_start(&defs, record, start))
+        {
+            let (lane, built, _, single, reducer, verified, decider, catch, halted, steps, rt) =
+                bundle;
+            let fresh = schedule
+                .first_tick(math.now(), LEAD_NS)
+                .ok_or_else(|| Exit::error("no tick on the timeline"))?;
+            let first = i.max(fresh);
+            log(
+                events::OUTPUT_BUILT,
+                &format!("the lane built is kept for tick {i}, from tick {first}"),
+                json!({"tick": i, "first": first}),
+            );
+            break (
+                lane, built, first, single, reducer, verified, decider, catch, halted, steps, rt,
+            );
         }
-        None => (None, None, None),
+        // A followed output's geometry is that of its input's flow where the
+        // lane builds, from the definition's media alone, as every replica
+        // judges a flow ([`judge`]).
+        let defs: Option<Vec<String>> = built
+            .as_ref()
+            .map(|(_, defs)| defs.iter().map(|d| media(d)).collect());
+        let committed = |input: &str| {
+            let k = followed
+                .iter()
+                .position(|&i| watched[usize::from(i)].name == input)?;
+            let cap = watched[usize::from(followed[k])].frame;
+            Some((
+                defs.as_ref()?[k].as_str(),
+                cap.unwrap_or((u32::MAX, u32::MAX)),
+            ))
+        };
+        let mut outputs = outputs(
+            &booking.descriptor,
+            &booking.values,
+            &booking.outputs,
+            rate,
+            constant,
+            committed,
+        )?;
+        if let Some(r) = &booking.replica {
+            for o in &mut outputs {
+                o.def.id = member_flow_id(&o.def.id, r.slot);
+            }
+        }
+        // The essences of the outputs that follow each input, which its later
+        // flows keep.
+        let essences: Vec<Vec<Essence>> = watched
+            .iter()
+            .map(|spec| {
+                let following = outputs.iter().zip(&declared);
+                let following = following.filter(|(_, out)| follows(out, spec));
+                following.map(|(o, _)| o.def.essence.clone()).collect()
+            })
+            .collect();
+        let lateness = schedule.lateness();
+        let outputs: Vec<OutputSpec> = outputs
+            .into_iter()
+            .map(|mut o| {
+                o.def.lateness = Some((lateness.write, lateness.earliest));
+                o
+            })
+            .collect();
+        let now = math.now();
+        let fresh = schedule
+            .first_tick(now, LEAD_NS)
+            .ok_or_else(|| Exit::error("no tick on the timeline"))?;
+        // A built lane starts at the tick its build point starts; one that
+        // learns of it too late, at its next tick.
+        let first = match &built {
+            Some((at, _)) => {
+                let i = start_tick(&math, rate, block, *at);
+                let first = i.max(fresh);
+                log(
+                    events::OUTPUT_BUILT,
+                    &format!(
+                        "the lane builds on its followed inputs at tick {i}, from tick {first}"
+                    ),
+                    json!({"tick": i, "first": first}),
+                );
+                first
+            }
+            None => fresh,
+        };
+        let (feeder, taker) = feed();
+        // The commands each tick applies, from a replica's reducer to the
+        // fault record its tick thread enters each call in.
+        let (told, applied) = ring(PENDING);
+        // A replica's reducer pushes the params of each tick from the live
+        // state; a singleton, which keeps no commands in this version, runs
+        // every tick with the params of the default state, and its log of one
+        // ([`inputs::LogOfOne`]) pushes its input changes.
+        let at = match &replica {
+            Some(_) => {
+                let max_bytes = component["state"]["maxBytes"]
+                    .as_u64()
+                    .and_then(|b| usize::try_from(b).ok())
+                    .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
+                let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
+                Some((max_bytes, domain, rate, block))
+            }
+            None => None,
+        };
+        let mut single = None;
+        let reducer = match (&replica, at) {
+            (Some((r, _)), Some(at)) => {
+                let commands = r.commands.get();
+                let mut reducer =
+                    Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
+                reducer.inputs = inputs::InputChanges::new(watched.clone());
+                reducer.inputs.follow(essences);
+                Some(reducer)
+            }
+            _ => {
+                let mut feeder = feeder;
+                let params = derived_default::<F>(&booking.config)?;
+                let start = schedule.times(first).map_or(now, |t| t.start);
+                let slot = Slot {
+                    from: first,
+                    params: Some(Box::new(params)),
+                };
+                if feeder.push(slot, start, now).is_err() {
+                    return Err(Exit::error("the first params were not armed"));
+                }
+                // The ticks within the arming window now are covered at once:
+                // nothing is observed of the inputs yet. The input loop covers
+                // each later one.
+                let armed = (first..)
+                    .find(|&k| schedule.times(k).is_none_or(|t| t.start > now + W_ARM_NS))
+                    .unwrap_or(first);
+                feeder.cover(armed);
+                log_of_one.follow(essences);
+                single = Some((feeder, armed));
+                None
+            }
+        };
+        // What the verifier reads back of each member flow, the lane's order.
+        let verified: Vec<verifier::Output> = outputs
+            .iter()
+            .zip(&booking.outputs)
+            .map(|(o, b)| verifier::Output {
+                flow: o.def.id.clone(),
+                hashed: Hashed::of(&o.def.essence, &component["outputs"][b.entry]),
+                foreign: AtomicBool::new(false),
+            })
+            .collect();
+        let (fence, decider, catch) = match &replica {
+            Some((r, _)) => {
+                let hashed = verified.iter().map(|o| o.hashed).collect();
+                let shadow = verifier::Shadow::new(hashed, seed, rate);
+                let (fence, decider, catch) =
+                    replica::fence(r, splices.clone(), discrete.clone(), block, applied, shadow);
+                (
+                    Some(Box::new(fence) as Box<dyn Fence + Send>),
+                    Some(decider),
+                    Some(catch),
+                )
+            }
+            None => (None, None, None),
+        };
+        let halted = catch.as_ref().map(Catch::halted_flag);
+        // A replica's fence counts the steps its scheduler detects; a
+        // singleton's lane counts them here.
+        let steps = fence
+            .as_ref()
+            .and_then(|f| f.clock())
+            .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
+        let lane = lane(
+            &domain,
+            schedule,
+            (depth, first, block),
+            taker,
+            inputs.clone(),
+            (outputs, &booking.outputs),
+            fence,
+        );
+        match (lane, built) {
+            (Ok(lane), built) => {
+                let bundle = (
+                    lane,
+                    built.is_some(),
+                    first,
+                    single,
+                    reducer,
+                    verified,
+                    decider,
+                    catch,
+                    halted,
+                    steps,
+                    at,
+                );
+                // Built past the building entry's deadline, the replica
+                // holds the entry unresolved for the leader's decision.
+                let unsettled = replica
+                    .as_ref()
+                    .zip(built.as_ref())
+                    .is_some_and(|((r, _), on)| {
+                        let (record, building) = {
+                            let commands = r.commands.get();
+                            let observed = commands.observed();
+                            (recorded(observed), observed.building(&followed))
+                        };
+                        let unresolved = r
+                            .exchange
+                            .with(|c, _| c.unresolved_here().any(|i| building.contains(&i)));
+                        unsettled(on, record.as_ref(), unresolved)
+                    });
+                match built {
+                    Some((_, defs)) if unsettled => {
+                        (failed, kept) = (None, Some((defs, bundle)));
+                    }
+                    _ => break bundle,
+                }
+            }
+            // A lane that builds on its followed inputs refused for their
+            // definitions, a member flow held with another definition
+            // included: the process does not exit, so a later definition
+            // clears it.
+            (Err((true, e)), Some(on)) => {
+                log(
+                    events::OUTPUT_BUILD_FAILED,
+                    &format!("the lane did not build: {}", e.message),
+                    json!({"tick": on.0, "error": e.message}),
+                );
+                let why = e.message.clone();
+                obs.hold_start(Some(if opening {
+                    obs::Hold::Opening(why)
+                } else {
+                    obs::Hold::LaneBuilding(Some(why))
+                }));
+                let n = failed
+                    .filter(|f| f.0 == on)
+                    .map_or(1, |f| f.3.saturating_add(1));
+                failed = Some((on, Instant::now(), e.message, n));
+            }
+            (Err((_, e)), _) => return Err(e),
+        }
     };
-    let halted = catch.as_ref().map(Catch::halted_flag);
-    // A replica's fence counts the steps its scheduler detects; a
-    // singleton's lane counts them here.
-    let steps = fence
+    if let Some((r, _)) = &replica {
+        r.exchange.with(|c, now| c.set_building(Vec::new(), now));
+    }
+    // The record the lane is handed over on: one that moves after names a
+    // start tick the lane does not start at.
+    let mut handed = replica
         .as_ref()
-        .and_then(|f| f.clock())
-        .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
+        .map(|(r, _)| recorded(r.commands.get().observed()));
+    // A kept lane starts at the record's start tick.
+    built_lane.0.start_at(first);
+    let start = built_lane.0.start();
+    let single = single.map(|(feeder, armed)| (log_of_one, feeder, armed));
+    if let Some(reducer) = &mut reducer {
+        reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
+    }
     let replay_schedule = schedule;
-    let (lane, mut reports, opener_end) = lane(
-        &domain,
-        schedule,
-        (depth, first, block),
-        taker,
-        inputs,
-        (outputs, &booking.outputs),
-        fence,
-    )?;
+    let (lane, mut reports, opener_end) = built_lane;
     let mut lane = lane.with_members(booking.members.clone());
     // The lane's own buffers are written, then locked. The inputs open
     // after the lock, so it holds none of their flows' mappings, and each
@@ -1462,6 +1681,7 @@ where
             ended
         });
         let mut settled = Settled::default();
+        let mut building = built;
         // Ready past the first start's wait while the lane waited.
         let (mut was_ready, mut lane_ready) = (obs.health.ready(), obs.health.ready());
         // What /readyz answers is logged on a change; the lane's own
@@ -1495,6 +1715,39 @@ where
         // Once the lane was asked to stop, the arrival observer ends within
         // the same bound.
         while !lane_end.is_finished() || term.is_some() && control.runs(ARRIVALS) {
+            // A decision moved the record on the lane's definitions: the
+            // lane starts at its start tick unless it already started, the
+            // ticks it ran then not the set's, or the tick is less than the
+            // build lead ahead, too soon to start at; either way it
+            // diverged. On other definitions the lane built is not the
+            // record's either.
+            if let (Some((r, _)), Some(on)) = (&replica, &handed)
+                && let now = recorded(r.commands.get().observed())
+                && now != *on
+            {
+                let same = |(_, defs): &Record| on.as_ref().is_some_and(|on| on.1 == *defs);
+                let fresh = replay_schedule.first_tick(math.now(), LEAD_NS);
+                let to = (now.as_ref().filter(|r| same(r)))
+                    .map(|(at, _)| start_tick(&math, rate, block, *at))
+                    .filter(|&i| fresh.is_some_and(|fresh| i >= fresh) && start.moved(i));
+                if let Some(i) = to {
+                    log(
+                        events::OUTPUT_BUILT,
+                        &format!("the lane handed over starts at tick {i}"),
+                        json!({"tick": i, "first": i}),
+                    );
+                    handed = Some(now);
+                } else {
+                    log(
+                        events::REPLICA_START_MOVED,
+                        "the record moved after the lane started, to a start tick too soon \
+                         to start at, or onto other definitions: diverged",
+                        json!({"at": on.as_ref().map(|r| r.0), "moved_to": now.map(|r| r.0)}),
+                    );
+                    r.exchange.with(|c, _| c.diverge());
+                    handed = None;
+                }
+            }
             if let Some((at, bound)) = term {
                 if Instant::now().duration_since(at) > bound {
                     let joined = joined.load(Ordering::Acquire);
@@ -1690,6 +1943,11 @@ where
                 leaked: reports.leaked(),
                 kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
             });
+            // A built lane starts once every output wrote its first tick.
+            if building && settled.newest.is_some() {
+                building = false;
+                obs.hold_start(None);
+            }
             let is_ready = !unready && threads.fifo() && ready(&schedule, settled.newest, now);
             let majority = (replica.as_ref())
                 .is_none_or(|(r, _)| r.exchange.with(|c, at| c.majority_contact(at)));
@@ -2506,7 +2764,10 @@ mod tests {
             );
             let refused = lane.err();
             let _ = fs::remove_dir_all(&dir);
-            refused
+            refused.map(|(rebuilds, e)| {
+                assert!(!rebuilds, "a block longer than libmxl writes is static");
+                e
+            })
         };
         assert!(built(480).is_none());
         let e = built(48000).expect("refused");
@@ -2723,6 +2984,137 @@ mod tests {
             t.fifo_lost.store(true, Ordering::Release);
             assert_eq!(t.fifo(), ready);
         }
+    }
+
+    // A lane built on the record as it stands, its entry in time here,
+    // runs; one built past the entry's deadline, or for a record that
+    // moved, is kept. The settled record keeps it on the same
+    // definitions, from that record's start tick, and releases it on
+    // other ones.
+    #[test]
+    fn a_built_lane_is_kept_until_the_record_settles_then_reused_or_rebuilt() {
+        let record = |at: u64, defs: &[&str]| (at, defs.iter().map(|d| d.to_string()).collect());
+        let on: super::Record = record(10, &["1080p"]);
+        assert!(!unsettled(&on, Some(&on), false));
+        assert!(unsettled(&on, Some(&on), true), "built late");
+        assert!(
+            unsettled(&on, Some(&record(20, &["1080p"])), false),
+            "restamped"
+        );
+        assert!(
+            unsettled(&on, Some(&record(10, &["720p"])), false),
+            "re-pointed"
+        );
+        assert!(unsettled(&on, None, false), "voided");
+        let start = |at| at / 10;
+        assert_eq!(kept_start(&on.1, &record(30, &["1080p"]), start), Some(3));
+        assert_eq!(kept_start(&on.1, &record(30, &["720p"]), start), None);
+        assert_eq!(
+            kept_start(&on.1, &record(30, &["1080p", "720p"]), start),
+            None
+        );
+    }
+
+    // A followed build refused for the definitions its inputs give builds
+    // again, since a later definition can clear it; a static fault exits
+    // with its code, so it fails loudly rather than holding the start.
+    #[test]
+    fn a_static_fault_on_a_followed_build_exits_with_its_code() {
+        let flow = || "f".to_string();
+        let mismatch = Mismatch {
+            field: "grain_count",
+            expected: "4".into(),
+            found: "8".into(),
+        };
+        let port = || "in".to_string();
+        let cases = [
+            (
+                LaneError::Output(DomainError::Definition {
+                    flow: flow(),
+                    fields: vec![],
+                }),
+                true,
+                78,
+            ),
+            (
+                LaneError::Output(DomainError::Layout {
+                    flow: flow(),
+                    mismatch,
+                }),
+                true,
+                78,
+            ),
+            (
+                LaneError::Fill {
+                    port: port(),
+                    fill: Fill::Black,
+                },
+                true,
+                78,
+            ),
+            (LaneError::Frame { port: port() }, true, 78),
+            (LaneError::NoFence, false, 78),
+            (
+                LaneError::Output(DomainError::SecondWriter { flow: flow() }),
+                false,
+                70,
+            ),
+            (
+                LaneError::Output(DomainError::ForeignWriter { flow: flow() }),
+                false,
+                73,
+            ),
+            (
+                LaneError::Output(DomainError::Instance { domain: "d".into() }),
+                false,
+                1,
+            ),
+            (
+                LaneError::Output(DomainError::Staging { flow: flow() }),
+                false,
+                1,
+            ),
+            (
+                LaneError::Output(DomainError::Mxl {
+                    call: "mxlCreateFlowWriter",
+                    status: 3,
+                }),
+                false,
+                1,
+            ),
+        ];
+        for (e, again, code) in cases {
+            assert_eq!(super::rebuilds(&e), again, "{e:?}");
+            assert_eq!(super::lane_refused(e).code, code);
+        }
+    }
+
+    // A replica whose build failed is held opening once the record's apply
+    // point passed and it holds no building entry unresolved, and builds
+    // again with backoff from 1 s doubling to 30 s. A singleton waits its
+    // own restamp lead, 2, 4, then 8 W_arm; any other replica waits for
+    // the record to move.
+    #[test]
+    fn a_failed_build_runs_again_after_its_wait() {
+        let record: super::Record = (10, vec!["1080p".to_string()]);
+        let other: super::Record = (20, record.1.clone());
+        assert!(opening(&record, Some(&record), false, 10));
+        assert!(
+            !opening(&record, Some(&record), false, 9),
+            "before the apply point"
+        );
+        assert!(!opening(&record, Some(&record), true, 10), "unresolved");
+        assert!(
+            !opening(&record, Some(&other), false, 30),
+            "failed on another record"
+        );
+        assert!(!opening(&record, None, false, 10), "not failed");
+        let waits = |singleton, opening| (1..=7).map(move |n| retry_wait(singleton, opening, n));
+        let secs = |s: [u64; 7]| s.map(|s| Some(Duration::from_secs(s)));
+        assert!(waits(false, true).eq(secs([1, 2, 4, 8, 16, 30, 30])));
+        assert!(waits(true, false).eq(secs([2, 4, 8, 8, 8, 8, 8])));
+        assert!(waits(true, true).eq(secs([2, 4, 8, 8, 8, 8, 8])));
+        assert!(waits(false, false).eq([None; 7]));
     }
 
     // A process whose lane waits for a followed input turns ready once

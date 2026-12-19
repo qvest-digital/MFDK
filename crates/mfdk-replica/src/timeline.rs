@@ -2144,6 +2144,52 @@ pub(crate) mod tests {
         assert!(!c.diverged());
     }
 
+    // With two followed inputs the build is on the definitions in force
+    // at its apply point. A flow of the other input entered after the
+    // building flow and applying with it takes its input's place in the
+    // build, one applying later does not, and a restamp of the building
+    // flow records the build at the restamp's apply point, on the flows in
+    // force there.
+    #[test]
+    fn the_build_is_on_the_flows_in_force_at_its_apply_point() {
+        let flow = |input, digest, apply_ns| {
+            body(Body::InputFlow {
+                input,
+                digest,
+                definition: Some(format!("{digest}")),
+                apply_ns,
+            })
+        };
+        let built = |c: &Commands| {
+            let b = c.observed().built.clone().unwrap();
+            (b.at, b.flows.iter().map(|f| f.digest).collect::<Vec<_>>())
+        };
+        let mut c = enabled();
+        c.follow(vec![0, 1]);
+        c.apply(at(2), Some(&flow(1, 1, 5 * S))).unwrap();
+        c.apply(at(3), Some(&flow(0, 2, 9 * S))).unwrap();
+        assert_eq!(built(&c), (9 * S, vec![2, 1]));
+        c.apply(at(4), Some(&flow(1, 3, 9 * S))).unwrap();
+        assert_eq!(built(&c), (9 * S, vec![2, 3]));
+        c.apply(at(5), Some(&flow(1, 4, 13 * S))).unwrap();
+        assert_eq!(
+            built(&c),
+            (9 * S, vec![2, 3]),
+            "a later flow does not move it"
+        );
+        let restamp = Verdict::Restamp {
+            apply_ns: 12 * S,
+            count: 1,
+        };
+        let decide = body(Body::Decide {
+            index: 3,
+            verdicts: vec![restamp],
+        });
+        c.apply(at(6), Some(&decide)).unwrap();
+        assert_eq!(built(&c), (12 * S, vec![2, 3]));
+        assert!(!c.diverged());
+    }
+
     // A replica restored from a snapshot reads the inputs down that the
     // log took down before it.
     #[test]

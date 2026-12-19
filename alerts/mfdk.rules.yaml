@@ -122,6 +122,10 @@ groups:
       - alert: MfdkStartHeld
         expr: max by (namespace, release, reason) (mfdk_replica_start_held{reason="inputs_pending"}) == 1
         for: 3m
+        labels: {severity: warning, reason: inputs_pending}
+      - alert: MfdkStartHeld
+        expr: max by (namespace, release, reason) (mfdk_replica_start_held{reason!="inputs_pending"}) == 1
+        for: 1m
         labels: {severity: warning}
       - alert: MfdkWitnessLate
         expr: max by (namespace, release) (mfdk_witness_late) == 1

@@ -387,12 +387,14 @@ jobs:
         with:
           key: golden
 
-      # The examples' binaries run as a pod runs them, on this libmxl.
+      # The examples' binaries run as a pod runs them, on this libmxl. One
+      # test at a time: each runs a set of engines with real-time threads,
+      # and sets side by side load a runner until engines withdraw or end.
       - name: Process tests
         run: >-
           cargo test --locked -p mfdk-example-timecode -p mfdk-example-count
           -p mfdk-example-stubdev -p mfdk-example-gain -p mfdk-example-v210 --test run
-          -- --include-ignored
+          -- --include-ignored --test-threads=1
 
       - name: Dry run
         run: |

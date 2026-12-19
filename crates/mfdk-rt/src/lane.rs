@@ -59,6 +59,7 @@ use crate::clock::{ClockSteps, Watch};
 use crate::params::{Change, Flow, Taker};
 use crate::ring::{Consumer, Producer, ring};
 use crate::schedule::{Profile, Schedule, Times};
+use crate::start::Start;
 use crate::token::Token;
 
 /// How often a tick waiting for its fence or its params polls them.
@@ -1586,6 +1587,11 @@ pub struct Lane<'d, 'l, P, M> {
     pub(crate) scratch: Vec<Scratch>,
     /// The next tick to compute.
     pub(crate) next: u64,
+    /// The first tick, which the process moves until the step starts the
+    /// lane.
+    pub(crate) start: Arc<Start>,
+    /// The first tick as the step last read it, which its tokens name.
+    anchor: u64,
     pub(crate) pending: VecDeque<Pending>,
     /// The last pending tick [`ask`] passed.
     asked: Option<u64>,
@@ -1843,6 +1849,8 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             members: Arc::default(),
             scratch,
             next: first,
+            start: Arc::new(Start::new(first)),
+            anchor: first,
             pending: VecDeque::with_capacity(capacity),
             asked: None,
             gate: if audio { capacity } else { usize::from(depth) },
@@ -1885,6 +1893,40 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             },
             opener,
         ))
+    }
+
+    /// Moves the first tick of a lane that has not run to `first`, so a
+    /// lane built for one start tick starts at another.
+    pub fn start_at(&mut self, first: u64) {
+        let outputs = Arc::get_mut(&mut self.outputs).expect("a lane that has not run");
+        for output in outputs {
+            output.token = Token::new(first);
+        }
+        self.next = first;
+        self.start = Arc::new(Start::new(first));
+        self.anchor = first;
+    }
+
+    /// The lane's first tick, which the process moves while the lane runs
+    /// on its threads, until the step starts it ([`Start`]).
+    pub fn start(&self) -> Arc<Start> {
+        Arc::clone(&self.start)
+    }
+
+    /// Whether the step runs `tick`, due: any tick once the lane started,
+    /// and its first tick unless the process moved it since. A moved lane
+    /// starts over at the tick it was moved to.
+    #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
+    pub(crate) fn begins(&mut self, tick: u64) -> bool {
+        if self.start.started() || self.start.begin(self.anchor, tick) {
+            return true;
+        }
+        let first = self.start.first();
+        for output in self.outputs.iter() {
+            output.token.reset(first);
+        }
+        (self.next, self.anchor) = (first, first);
+        false
     }
 
     /// Opens the reader of each input whose flow exists, off RT, with its

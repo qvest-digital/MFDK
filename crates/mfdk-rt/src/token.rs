@@ -44,6 +44,13 @@ impl Token {
             .is_ok()
     }
 
+    /// Frees the token for tick `tick`, on a lane whose first tick moved
+    /// before any thread claimed one.
+    pub fn reset(&self, tick: u64) {
+        self.0
+            .store(word(tick, 0).expect("a tick below 2^62"), Ordering::Release);
+    }
+
     /// The tick whose turn it is, held or free.
     pub fn turn(&self) -> u64 {
         self.0.load(Ordering::Acquire) / 4

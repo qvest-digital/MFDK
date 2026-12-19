@@ -261,6 +261,21 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: h, reason: inputs_pending}
       - {eval_time: 6m, alertname: MfdkStartHeld, exp_alerts: []}
+  # A lane that stays building past a minute alerts; one that starts
+  # within it does not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_start_held{namespace="a", release="b", pod="b-0", reason="lane_building"}'
+        values: '1x8 0x10'
+      - series: 'mfdk_replica_start_held{namespace="a", release="q", pod="q-0", reason="lane_building"}'
+        values: '1x2 0x16'
+    alert_rule_test:
+      - {eval_time: 45s, alertname: MfdkStartHeld, exp_alerts: []}
+      - eval_time: 1m15s
+        alertname: MfdkStartHeld
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: b, reason: lane_building}
+      - {eval_time: 4m, alertname: MfdkStartHeld, exp_alerts: []}
   # A designed rejoin: the pod exits 75, its container restarts within
   # seconds, and the fresh incarnation passes through restart_wait until
   # it is added. None of it alerts.

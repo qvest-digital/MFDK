@@ -113,6 +113,31 @@ struct Replica {
 
 const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
 
+/// Why a process holds its start.
+#[derive(Debug)]
+pub enum Hold {
+    /// Followed inputs hold the lane unbuilt: each one's name and why it
+    /// is pending.
+    InputsPending(Vec<Value>),
+    /// The building entry committed and the lane has not started, with
+    /// the error of a build the MXL domain refused, if one was.
+    LaneBuilding(Option<String>),
+    /// The lane started on the other engines while the MXL domain refused
+    /// this replica's build, with the error: it is a joiner, unready, that
+    /// creates the refused flow again.
+    Opening(String),
+}
+
+impl Hold {
+    fn reason(&self) -> &'static str {
+        match self {
+            Hold::InputsPending(_) => "inputs_pending",
+            Hold::LaneBuilding(_) => "lane_building",
+            Hold::Opening(_) => "opening",
+        }
+    }
+}
+
 /// The runtime's series and the function's.
 pub struct Obs {
     pub registry: Arc<Registry>,
@@ -129,6 +154,7 @@ pub struct Obs {
     leaked: Counter,
     kernel_tai: Gauge,
     inputs_pending: Gauge,
+    lane_building: Gauge,
     /// Each set-up step's worst outcome and its detail then.
     setup: Mutex<BTreeMap<String, (&'static str, String)>>,
     /// The build and the booking, as `/status` names them.
@@ -315,6 +341,7 @@ impl Obs {
             leaked: r.counter("mfdk_rt_leaked_buffers_total", &[]),
             kernel_tai: r.gauge("mfdk_clock_kernel_tai_offset_seconds", &[]),
             inputs_pending: r.gauge("mfdk_replica_start_held", &[("reason", "inputs_pending")]),
+            lane_building: r.gauge("mfdk_replica_start_held", &[("reason", "lane_building")]),
             setup: Mutex::default(),
             setup_series,
             throttled,
@@ -448,15 +475,26 @@ impl Obs {
         self.lifecycle.get()
     }
 
-    /// Holds the start for the `inputs` a followed output reads, each
-    /// one's name and why it is pending, or releases it with `None`.
-    pub fn hold_start(&self, inputs: Option<Vec<Value>>) {
-        self.inputs_pending
-            .set(f64::from(u8::from(inputs.is_some())));
-        let hold = inputs.map_or(
-            Value::Null,
-            |inputs| json!({"reason": "inputs_pending", "inputs": inputs}),
-        );
+    /// Holds the start for `hold`, or releases it with `None`.
+    pub fn hold_start(&self, hold: Option<Hold>) {
+        let is = |reason| {
+            f64::from(u8::from(
+                hold.as_ref().is_some_and(|h| h.reason() == reason),
+            ))
+        };
+        self.inputs_pending.set(is("inputs_pending"));
+        self.lane_building.set(is("lane_building"));
+        let hold = match hold {
+            None => Value::Null,
+            Some(Hold::InputsPending(inputs)) => {
+                json!({"reason": "inputs_pending", "inputs": inputs})
+            }
+            Some(Hold::LaneBuilding(None)) => json!({"reason": "lane_building"}),
+            Some(Hold::LaneBuilding(Some(error))) => {
+                json!({"reason": "lane_building", "error": error})
+            }
+            Some(Hold::Opening(error)) => json!({"reason": "opening", "error": error}),
+        };
         *self.start_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
     }
 
@@ -1144,7 +1182,7 @@ mod tests {
                 clock_offset_s: 37,
             };
             let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
-            o.hold_start(Some(vec![refused]));
+            o.hold_start(Some(Hold::InputsPending(vec![refused])));
             o.set_auth_mode("oidc");
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
@@ -1170,7 +1208,41 @@ mod tests {
             let mut unnamed = status.clone();
             unnamed["startHold"]["inputs"][0] = json!({"name": "in", "cause": "refused"});
             assert!(!schema.is_valid(&unnamed));
-            // Released once the lane builds.
+            // Held while the lane builds, naming a build the domain
+            // refused, and released once it starts.
+            o.hold_start(Some(Hold::LaneBuilding(Some("no space".into()))));
+            o.publish_status(true, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
+            assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
+            assert_eq!(status["startHold"]["reason"], "lane_building");
+            assert_eq!(status["startHold"]["error"], "no space");
+            let page = (o.health.clone().routes(o.registry.clone()))("/metrics").unwrap();
+            let metrics = String::from_utf8(page.body).unwrap();
+            assert!(
+                metrics.contains("mfdk_replica_start_held{reason=\"lane_building\"} 1"),
+                "{metrics}"
+            );
+            assert!(
+                metrics.contains("mfdk_replica_start_held{reason=\"inputs_pending\"} 0"),
+                "{metrics}"
+            );
+            // A joiner held opening names the refused flow and counts in
+            // no start hold series: it is unready instead.
+            o.hold_start(Some(Hold::Opening("no space".into())));
+            o.publish_status(false, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            assert!(schema.is_valid(&status), "{profile}: {status:#}");
+            assert_eq!(status["startHold"]["reason"], "opening");
+            assert_eq!(status["startHold"]["error"], "no space");
+            let page = (o.health.clone().routes(o.registry.clone()))("/metrics").unwrap();
+            let metrics = String::from_utf8(page.body).unwrap();
+            assert!(
+                metrics.contains("mfdk_replica_start_held{reason=\"lane_building\"} 0"),
+                "{metrics}"
+            );
             o.hold_start(None);
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();

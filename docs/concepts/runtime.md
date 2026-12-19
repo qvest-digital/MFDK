@@ -184,7 +184,7 @@ building entry late on every engine
 A late flow the build is not on stands. Each decision moves the build
 record, so a replica that applies it records the build where every
 other one does; an engine that already built its lane on the earlier
-entry keeps that lane. The leader logs each restamp,
+entry keeps or builds it again as below. The leader logs each restamp,
 `replica.build_restamped`, with its count.
 
 While the lane waits the start is held: `/status` carries `startHold`,
@@ -205,6 +205,64 @@ singleton has no store, so it waits on every start. A replica is ready
 only in majority contact. From its first ready on, a
 process keeps `/readyz` through T_unready unhealthy, so it stays ready
 while the lane builds and starts.
+
+Once the build is recorded the start stays held, for `lane_building`,
+until every output has written its first tick: `startHold` names the
+reason and, after the MXL domain failed the build, its error, and
+`mfdk_replica_start_held{reason="lane_building"}` is 1.
+
+The build is on each followed input's definition in force at the
+record's apply point, which are those of the log up to the entry that
+sets the start tick. While the lane builds, the leader stamps a followed
+flow on a tick after the build's apply point and after every followed
+flow before it, so a flow entered later meets the running lane, which
+refuses one that changes an output's geometry as
+`shape_change_breaking` ([MXL I/O](mxl-io.md)). A restamp moves the
+record to its own apply point, on the definitions in force there.
+
+An engine holds the entry that builds the lane in time only if its lane
+is built by the entry's apply deadline, and builds only on a record
+whose entry it does not hold unresolved:
+
+```text
+building entry recorded
+  -> held unresolved here, learned after its deadline?
+     yes: wait for the leader's decision
+  -> build on the record
+  -> the build refused for the followed definitions?
+     yes: `output.build_failed`, no exit; build again
+          a replica:   once the record moves, as at a restamp, or, the
+                       entry standing and the lane started on the
+                       others, held `opening` with backoff from 1 s
+                       doubling to 30 s
+          a singleton: its own restamp, 2 W_arm after the first
+                       failure, 4 after the second, then every 8
+  -> built past the entry's deadline, or the record moved meanwhile?
+     yes: keep the lane and wait for the leader's decision; the record
+          it leaves on the same definitions starts the kept lane at
+          that record's start tick, one on other definitions releases
+          the lane's writers and member flows and builds again
+     no:  the lane runs; a restamp before its first tick moves that
+          tick
+```
+
+Every error in building a lane that follows its inputs is a failed
+build, a member flow that exists with another definition included,
+held by a live writer or not. An engine whose
+build failed after the lane started on the others is a joiner held
+`opening`: `startHold` names `opening` and the error, the engine stays
+unready, no `mfdk_replica_start_held` series counts it, and once its
+build succeeds it joins as any joiner does. A lane that follows no
+input ends the process with the error's own code.
+
+A decision that moves the record after a replica handed its lane over
+moves the lane's first tick with it while the lane has not started, the
+new tick is at least the build lead ahead, and the definitions are the
+lane's: the lane's threads start it by compare-and-swap on one word
+holding the first tick and a started bit, and the move swaps the same
+word. A lane that started first, a new tick too soon to start at, or a
+record on other definitions would run on a start tick the record no
+longer names: the replica logs `replica.start_moved` and diverges.
 
 ## Replicas
 
@@ -437,6 +495,14 @@ message naming the step.
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules emptied a replica's store to join fresh, the termination message `rejoin: <cause>` naming the rule ([replication](replication.md#restart-empty)) |
 | 78 | a start check refused the booking, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+
+A lane that builds on its followed inputs does not exit 78 when its
+build is refused for the definitions those inputs give: a flow held with
+another definition, a member flow included, a flow whose files do not
+hold what a write reaches, a fill it cannot render, or a frame cap on an
+input that is not video. It logs `output.build_failed` and builds again,
+as [the lane](#the-lane) shows. Any other build failure exits with its
+code.
 
 The message of every exit but a clean one is logged as `exit.failed`
 and written to `/dev/termination-log`, which Kubernetes shows as the

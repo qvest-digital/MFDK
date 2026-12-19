@@ -56,5 +56,6 @@ pub mod replay;
 pub mod ring;
 pub mod schedule;
 pub mod setup;
+pub mod start;
 mod sync;
 pub mod token;
