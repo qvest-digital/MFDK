@@ -171,6 +171,9 @@ arch's binary loads that arch's libmxl and the multiarch glibc.
 `mfdk bless --arch all` runs it through binfmt_misc, which a container
 registers only with the privilege to.
 
+The builder's build fails when the domain runtime of either arch holds
+no `lib/libmxl.so.1`.
+
 `images/build.sh builder-host DOMAIN_RUNTIME` builds the builder for the
 host's arch alone, over the domain runtime `domain-runtime/build.sh
 runtime` exports for that arch. It holds that arch's sysroot only, so
@@ -186,10 +189,13 @@ domain-runtime/build.sh runtime target/dr
 images/build.sh builder-host target/dr/opt/mxl --load -t mfdk-builder:host
 images/build.sh runtime target/dr/opt/mxl --load -t mfdk-runtime:host
 mkdir -p ../functions
-docker run --rm -v "$PWD/../functions:/w" -w /w mfdk-builder:host sh -euc '
-  git config --global user.name "$0"
-  git config --global user.email "$1"
-  mfdk new demo --arch host' "$(git config user.name)" "$(git config user.email)"
+docker run --rm -v "$(cd ../functions && pwd):/work" -w /work \
+  -e NAME="$(git config user.name)" -e EMAIL="$(git config user.email)" -e OWNER="$(id -u):$(id -g)" \
+  mfdk-builder:host sh -euc '
+    git config --global user.name "$NAME"
+    git config --global user.email "$EMAIL"
+    mfdk new demo --arch host
+    chown -R "$OWNER" demo'
 cd ../functions/demo
 docker build --build-arg BUILDER=mfdk-builder:host \
   --build-arg RUNTIME=mfdk-runtime:host .
