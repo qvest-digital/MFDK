@@ -15,7 +15,7 @@
 //! ```text
 //! snapshot: SNAPSHOT_FORMAT | config hash | admission | pending |
 //!           boundary | function state | last applied | restamps |
-//!           fault Voids | diverged | observed
+//!           fault Voids | diverged | observed | changed
 //! ```
 //!
 //! A replica refuses a snapshot of another format or another config hash
@@ -66,7 +66,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 5;
+pub const SNAPSHOT_FORMAT: u16 = 6;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -87,6 +87,11 @@ pub struct Commands {
     /// function's state there, as the function encodes it.
     through: u64,
     product: Vec<u8>,
+    /// The apply point of the last command that changed that state, 0
+    /// before any.
+    changed: u64,
+    /// Each record since [`Commands::take_changes`] that moved it.
+    changes: Vec<Change>,
     /// The id of the last command applied to that state.
     last: Option<CommandId>,
     /// Restamp counts of the commands restamped, by (log index, position)
@@ -175,7 +180,7 @@ struct Kept {
     /// The boundary, state and last command before them; `None` for a
     /// tick after one a fault awaiting its verdict falls on, whose Void
     /// restores the earlier state.
-    before: Option<(u64, Vec<u8>, Option<CommandId>)>,
+    before: Option<(u64, Vec<u8>, Option<CommandId>, u64)>,
     taken: Vec<(Slot, Envelope)>,
 }
 
@@ -214,6 +219,17 @@ impl Halt {
         all().min().is_some_and(|first| first <= slot)
             && all().max().is_some_and(|last| slot <= last)
     }
+}
+
+/// A record that moved [`Commands::changed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// The apply point it moved it to.
+    pub at: u64,
+    /// The state the record left.
+    pub state: Vec<u8>,
+    /// The commands the record applied, in order.
+    pub applied: Vec<CommandId>,
 }
 
 /// What `reduce` made of the commands [`Commands::take`] handed out: the
@@ -328,6 +344,7 @@ type After = (
     BTreeMap<u64, (u64, u8)>,
     bool,
     Observed,
+    u64,
 );
 
 fn undecodable(e: postcard::Error) -> Error {
@@ -378,7 +395,7 @@ fn whole(bytes: &[u8]) -> Result<Head<'_>, Error> {
 pub fn observed(bytes: &[u8]) -> Result<Observed, Error> {
     let (_, rest): (&[u8], _) =
         postcard::take_from_bytes(whole(bytes)?.rest).map_err(undecodable)?;
-    let (_, _, _, _, observed): After = postcard::from_bytes(rest).map_err(undecodable)?;
+    let (_, _, _, _, observed, _): After = postcard::from_bytes(rest).map_err(undecodable)?;
     Ok(observed)
 }
 
@@ -532,6 +549,8 @@ impl Commands {
             pending: BTreeMap::new(),
             through: 0,
             product: Vec::new(),
+            changed: 0,
+            changes: Vec::new(),
             last: None,
             restamps: BTreeMap::new(),
             voids: BTreeMap::new(),
@@ -694,6 +713,16 @@ impl Commands {
             unchanged,
         } = reduced;
         let end = fault.unwrap_or(due.len());
+        // The apply point of the last command that changed the state, which
+        // a replica that took it in a later step than another names alike.
+        let ok = |i: &usize| !failed.iter().any(|(f, _)| f == i);
+        let moved = state.as_ref().and_then(|_| {
+            let last = (0..end).rfind(|i| ok(i) && !unchanged.contains(i))?;
+            Some((
+                due[last].0.0,
+                (0..end).filter(ok).map(|i| due[i].1.id).collect(),
+            ))
+        });
         for (i, (_, envelope)) in due[..end].iter().enumerate() {
             if failed.iter().any(|(f, _)| *f == i) {
                 continue;
@@ -742,11 +771,20 @@ impl Commands {
                 self.outcome((slot.1, cancel.id, Admitted::Refused("too_late")));
             }
         }
+        let changed = self.changed;
         let before = match state {
             Some(state) => std::mem::replace(&mut self.product, state),
             None if due.is_empty() => Vec::new(),
             None => self.product.clone(),
         };
+        if let Some((at, applied)) = moved {
+            self.changed = at;
+            self.changes.push(Change {
+                at,
+                state: self.product.clone(),
+                applied,
+            });
+        }
         if let Some((_, envelope)) = due.last() {
             let last = self.last.replace(envelope.id);
             // A Void of the fault awaiting its verdict restores the state
@@ -757,7 +795,7 @@ impl Commands {
                 .is_some_and(|f| f.stage != Stage::Reduce && !f.awaited.is_empty());
             self.kept.push(Kept {
                 through,
-                before: (!restores).then_some((self.through, before, last)),
+                before: (!restores).then_some((self.through, before, last, changed)),
                 taken: due.clone(),
             });
             if let Some((from, retry)) = &mut self.halt
@@ -1191,13 +1229,15 @@ impl Commands {
         // its commands are pending again too.
         if stage != Stage::Reduce
             && let Some(i) = self.kept.iter().position(|k| k.through >= f.at)
-            && let Some((through, product, last)) = self.kept[i].before.take()
+            && let Some((through, product, last, changed)) = self.kept[i].before.take()
         {
             for k in self.kept.drain(i..) {
                 self.pending.extend(k.taken);
             }
             self.cancel();
             (self.through, self.product, self.last) = (through, product, last);
+            self.changed = changed;
+            self.changes.clear();
             self.resets += 1;
         }
         let reversed = stage != Stage::Reduce && self.processed >= f.at;
@@ -1265,6 +1305,21 @@ impl Commands {
     /// that state as the function encoded it; empty before the first.
     pub fn product(&self) -> (u64, &[u8]) {
         (self.through, &self.product)
+    }
+
+    /// The apply point of the last command that changed the state, which
+    /// `reduce` did not count unchanged; 0 before any. A snapshot carries
+    /// it, and a replica that took that command in a later step than
+    /// another, as after a hold, names the same.
+    pub fn changed(&self) -> u64 {
+        self.changed
+    }
+
+    /// The [`Commands::changed`] and state of each record since the last
+    /// call that moved it, in order. A reset clears them: the state is
+    /// then [`Commands::product`], changed at [`Commands::changed`].
+    pub fn take_changes(&mut self) -> Vec<Change> {
+        std::mem::take(&mut self.changes)
     }
 
     /// What became of each command since the last call, in the order it
@@ -1441,6 +1496,7 @@ impl State for Commands {
             &self.voids,
             self.diverged,
             &self.observed,
+            self.changed,
         );
         postcard::to_stdvec(&state).expect("the state encodes")
     }
@@ -1455,7 +1511,7 @@ impl State for Commands {
             return Err(Error::ConfigHash { of: "snapshot" });
         }
         let (product, rest): (Vec<u8>, _) = postcard::take_from_bytes(rest).map_err(undecodable)?;
-        let (last, restamps, voids, diverged, observed): After =
+        let (last, restamps, voids, diverged, observed, changed): After =
             postcard::from_bytes(rest).map_err(undecodable)?;
         if let Some((command, _)) = admission.lacking(&self.known) {
             return Err(Error::UnknownDigest { command });
@@ -1469,6 +1525,8 @@ impl State for Commands {
         self.voids = voids;
         self.diverged = diverged;
         self.observed = observed;
+        self.changed = changed;
+        self.changes.clear();
         self.outcomes.clear();
         self.kept.clear();
         self.fault = None;
@@ -1951,6 +2009,52 @@ pub(crate) mod tests {
         );
     }
 
+    // The state changes at the apply point of the last command that
+    // changed it: a command `reduce` counts unchanged keeps the boundary,
+    // and a snapshot carries it.
+    #[test]
+    fn the_state_changes_at_the_apply_point_of_its_last_changing_command() {
+        let mut c = enabled();
+        let cs = vec![
+            command(1, None, S),
+            command(2, None, 2 * S),
+            command(3, None, 3 * S),
+        ];
+        c.apply(at(2), Some(&body(Body::Commands(cs)))).unwrap();
+        let step = |c: &mut Commands, t: u64, state: &[u8], unchanged: Vec<usize>| {
+            let state = Some(state.to_vec());
+            c.advance(
+                t,
+                |_| false,
+                |_| Reduced {
+                    state,
+                    fault: None,
+                    failed: Vec::new(),
+                    unchanged,
+                },
+            );
+        };
+        step(&mut c, S, &[1], Vec::new());
+        step(&mut c, 2 * S, &[1], vec![0]);
+        assert_eq!(c.changed(), S);
+        step(&mut c, 3 * S, &[1, 3], Vec::new());
+        let change = |at, state: &[u8], n| Change {
+            at,
+            state: state.to_vec(),
+            applied: vec![CommandId([n; 16])],
+        };
+        assert_eq!(
+            c.take_changes(),
+            [change(S, &[1], 1), change(3 * S, &[1, 3], 3)]
+        );
+        let mut restored = known();
+        restored.decode(&c.encode()).unwrap();
+        assert_eq!(
+            (restored.changed(), restored.take_changes()),
+            (3 * S, Vec::new())
+        );
+    }
+
     // A restamp held back here moves the command and settles it at its
     // new apply point.
     #[test]
@@ -2279,10 +2383,12 @@ pub(crate) mod tests {
         c.processed(3 * S);
         fault_verdict(&mut c, 3, (2 * S, 2, 0), Some((Stage::Process, 4 * S)));
         assert_eq!(c.product(), (3 * S, &b"three"[..]), "one of two voided");
+        assert_eq!(c.changed(), 3 * S);
         // The reducer reloads its live state once the restore replaced it.
         let resets = c.resets();
         fault_verdict(&mut c, 4, (2 * S, 2, 1), Some((Stage::Process, 4 * S)));
         assert_eq!(c.product(), (S, &b"before"[..]));
+        assert_eq!((c.changed(), c.take_changes()), (0, Vec::new()));
         assert_eq!(c.resets(), resets + 1);
         assert_eq!(c.last(), None);
         assert_eq!(c.reversals(), 2);
@@ -2666,6 +2772,7 @@ pub(crate) mod tests {
             c.processed(6 * S);
         }
         assert_eq!(faulted.product(), (6 * S, &[1, 3][..]));
+        assert_eq!((faulted.changed(), behind.changed()), (3 * S, 3 * S));
         assert_eq!(faulted.encode(), behind.encode(), "past the hold");
     }
 

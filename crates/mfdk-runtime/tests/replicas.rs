@@ -1735,31 +1735,33 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
 }
 
 // Every replica of a set at one tick boundary answers one view under one
-// cursor, with the state a command changed. That cursor, or one of
-// another history, is reached at once on any replica. On one replica the
-// cursor never goes back, and the same history and view give the same
-// hash; one ahead of every replica answers not applied once the wait
-// runs out.
+// cursor, with the state a command changed: the cursor names that
+// command's apply point and hashes the view's canonical encoding. That
+// cursor, or one of another history, is reached at once on any replica.
+// A later boundary that changes nothing keeps the cursor; one ahead of
+// every replica answers not applied once the wait runs out.
 #[test]
 fn every_replica_answers_one_view_under_one_cursor() {
     use mfdk_api::Cursor;
+    use mfdk_api::activation::parse_time;
     use mfdk_describe::codec;
-    use mfdk_describe::vocab::{Field, IntKind, Type};
+    use mfdk_describe::vocab::from_vocabulary;
 
     let set = Set::new(3, false);
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
-    let ty = Type::Struct {
-        fields: vec![Field::new("value", Type::int(IntKind::U32)).with_default(json!(0))],
-    };
-    let changed = codec::encode(&ty, &json!({"value": 5})).unwrap();
+    let ty = from_vocabulary(&common::state_type(), &serde_json::Map::new()).unwrap();
+    // UTF-16 orders the second key first, and UTF-8 the first, so the
+    // canonical encoding orders them unlike serde_json's.
+    let state = json!({"value": 5, "names": {"\u{ff61}": 1, "\u{1f600}": 2}});
+    let changed = codec::encode(&ty, &state).unwrap();
     let read = |r: &Replica, cursor: Option<String>| {
         let query = cursor.map_or(String::new(), |c| format!("?min_cursor={c}"));
         http(r.api.unwrap(), "GET", &format!("/api/v1/state{query}"), "")
     };
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    let at = leading(&replicas, || {
+    let (at, record) = leading(&replicas, || {
         committing(&mut fences, &mut tick);
         let api = replicas[0].api.unwrap();
         let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "1:0"}}"#;
@@ -1798,21 +1800,28 @@ fn every_replica_answers_one_view_under_one_cursor() {
             let mut c = r.commands.timeline().lock().unwrap();
             c.advance(at, |_| false, |_| changed.clone());
         }
-        at
+        (at, record)
     });
     let (status, view) = read(&replicas[0], None);
     assert_eq!(status, 200, "{view}");
     let cursor = view["cursor"].as_str().unwrap().to_owned();
     let c = Cursor::parse(&cursor).expect("a cursor");
-    assert_eq!(c.at, at);
+    let applied = record["activation"]["activation_time"].as_str().unwrap();
+    assert_eq!(
+        c.at,
+        parse_time(applied).unwrap(),
+        "the command's apply point"
+    );
     assert_ne!(c.epoch, 0);
     let canonical = mfdk_describe::jcs::to_vec(&view["view"]).unwrap();
     assert_eq!(c.hash, xxhash_rust::xxh3::xxh3_64(&canonical));
+    let plain = serde_json::to_vec(&view["view"]).unwrap();
+    assert_ne!(c.hash, xxhash_rust::xxh3::xxh3_64(&plain));
     let io = json!({
         "inputs": {"in": {"liveness": "live", "fill": "silence"}},
         "outputs": {"out": {"enabled": true}},
     });
-    assert_eq!(view["view"]["state"], json!({"value": 5}));
+    assert_eq!(view["view"]["state"], state);
     assert_eq!(view["view"]["config"], json!({"level": 3}));
     assert_eq!(view["view"]["io"], io);
     for r in &replicas {
@@ -1829,8 +1838,7 @@ fn every_replica_answers_one_view_under_one_cursor() {
     assert_eq!(status, 200, "{moved}");
     let m = Cursor::parse(moved["cursor"].as_str().unwrap()).expect("a cursor");
     assert_eq!(moved["view"], view["view"]);
-    assert_eq!((m.epoch, m.hash), (c.epoch, c.hash));
-    assert!(m.at >= c.at, "{m} went back from {c}");
+    assert_eq!(m, c, "a boundary that changes nothing keeps the cursor");
     let other = Cursor {
         epoch: c.epoch ^ 1,
         at: u64::MAX,
@@ -1840,6 +1848,207 @@ fn every_replica_answers_one_view_under_one_cursor() {
     let ahead = Cursor { at: u64::MAX, ..c };
     let (status, problem) = read(&replicas[2], Some(ahead.to_string()));
     assert_eq!((status, &problem["code"]), (503, &json!("not_applied")));
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Every replica streams one view under one cursor, and the change a
+// command makes as one delta: a stream that names the cursor before it on
+// another replica resumes there with that delta. A command that changes
+// only a field left out of the view moves the cursor to its apply point
+// with the hash as it was and sends no delta; a stream resumes from the
+// cursor before it and from the one after. A command that changes
+// only a field left out of the view moves the cursor to its apply point
+// with the hash as it was and sends no delta; a stream resumes from the
+// cursor before it and from the one after.
+#[test]
+fn a_stream_resumes_on_another_replica_with_the_same_change() {
+    use futures_util::{SinkExt, StreamExt};
+    use mfdk_api::Cursor;
+    use mfdk_describe::codec;
+    use mfdk_describe::vocab::from_vocabulary;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let ty = from_vocabulary(&common::state_type(), &serde_json::Map::new()).unwrap();
+    let states = [json!({"value": 5}), json!({"value": 5, "hidden": 1})];
+    let states = states.map(|s| codec::encode(&ty, &s).unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let open = |r: &Replica, resume: Option<&str>| {
+        runtime.block_on(async {
+            let addr = r.api.unwrap();
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let url = format!("ws://{addr}/api/v1/ws");
+            let (mut ws, _) = tokio_tungstenite::client_async(url, tcp).await.unwrap();
+            let mut hello = json!({"type": "hello", "v": 1, "topics": ["view"]});
+            if let Some(c) = resume {
+                hello["resume"] = json!(c);
+            }
+            ws.send(Message::text(hello.to_string())).await.unwrap();
+            ws
+        })
+    };
+    let next = |ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>| {
+        runtime.block_on(async {
+            loop {
+                match tokio::time::timeout(STUCK, ws.next()).await.unwrap() {
+                    Some(Ok(Message::Text(t))) => {
+                        return serde_json::from_str::<Value>(&t).unwrap();
+                    }
+                    Some(Ok(_)) => {}
+                    other => panic!("the stream ended: {other:?}"),
+                }
+            }
+        })
+    };
+    let mut streams: Vec<_> = replicas.iter().map(|r| open(r, None)).collect();
+    let mut first = Vec::new();
+    for ws in &mut streams {
+        assert_eq!(next(ws)["type"], "welcome");
+        let snapshot = next(ws);
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+        first.push(snapshot["cursor"].clone());
+    }
+    assert!(first.iter().all(|c| *c == first[0]), "{first:?}");
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    // Sends a command that `reduce` turns `before` into `after` with, and
+    // takes every timeline past it; answers its apply point.
+    let mut command = |key: &str, before: &[u8], after: &[u8]| {
+        leading(&replicas, || {
+            committing(&mut fences, &mut tick);
+            let api = replicas[0].api.unwrap();
+            let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "1:0"}}"#;
+            let deadline = Instant::now() + STUCK;
+            let record = loop {
+                let (status, body) = keyed(api, "POST", "/api/v1/commands/set", soon, Some(key));
+                if status == 202 {
+                    break body;
+                }
+                assert!(status == 409 || status == 503, "{status} {body}");
+                assert!(Instant::now() < deadline, "{status} {body}");
+                committing(&mut fences, &mut tick);
+            };
+            let mut due = vec![false; replicas.len()];
+            while due.contains(&false) {
+                assert!(Instant::now() < deadline, "the command never came due");
+                committing(&mut fences, &mut tick);
+                for (r, d) in replicas.iter().zip(&mut due) {
+                    let mut c = r.commands.timeline().lock().unwrap();
+                    c.advance(
+                        tai_now(),
+                        |_| false,
+                        |taken| {
+                            *d |= !taken.is_empty();
+                            if *d { after.to_vec() } else { before.to_vec() }
+                        },
+                    );
+                }
+            }
+            let at = record["activation"]["activation_time"].as_str().unwrap();
+            mfdk_api::activation::parse_time(at).unwrap()
+        })
+    };
+    command("v1", &[], &states[0]);
+    let deltas: Vec<Value> = streams.iter_mut().map(&next).collect();
+    assert_eq!(deltas[0]["type"], "delta", "{}", deltas[0]);
+    assert_eq!(
+        deltas[0]["ops"],
+        json!([{"op": "replace", "path": "/state", "value": {"value": 5, "names": {}}}])
+    );
+    assert!(deltas.iter().all(|d| *d == deltas[0]), "{deltas:?}");
+    let mut late = open(&replicas[2], first[0].as_str());
+    assert_eq!(next(&mut late)["type"], "welcome");
+    assert_eq!(next(&mut late), json!({"type": "resume", "from": first[0]}));
+    assert_eq!(next(&mut late), deltas[0]);
+    let unseen = command("v2", &states[0], &states[1]);
+    let c1 = Cursor::parse(deltas[0]["cursor"].as_str().unwrap()).unwrap();
+    let (status, body) = http(replicas[0].api.unwrap(), "GET", "/api/v1/state", "");
+    assert_eq!(status, 200, "{body}");
+    let c2 = Cursor::parse(body["cursor"].as_str().unwrap()).unwrap();
+    assert_eq!((c2.at, c2.epoch, c2.hash), (unseen, c1.epoch, c1.hash));
+    for (r, from) in [(&replicas[1], c1), (&replicas[2], c2)] {
+        let mut ws = open(r, Some(&from.to_string()));
+        assert_eq!(next(&mut ws)["type"], "welcome");
+        let resume = json!({"type": "resume", "from": from.to_string()});
+        assert_eq!(next(&mut ws), resume);
+        let ping = json!({"type": "ping", "t": 1}).to_string();
+        runtime.block_on(ws.send(Message::text(ping))).unwrap();
+        assert_eq!(next(&mut ws), json!({"type": "pong", "t": 1}), "no delta");
+    }
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// An input the set observes unreadable from a boundary on is lost in
+// every replica's view from that boundary, and the cursor names it; once
+// observed readable again the input is live, under a later cursor.
+#[test]
+fn an_input_observed_down_is_lost_in_every_view_from_its_apply_point() {
+    use mfdk_api::Cursor;
+    use mfdk_replica::timeline::Reduced;
+
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let liveness = |r: &Replica| {
+        let (status, body) = http(r.api.unwrap(), "GET", "/api/v1/state", "");
+        assert_eq!(status, 200, "{body}");
+        let cursor = Cursor::parse(body["cursor"].as_str().unwrap()).expect("a cursor");
+        (
+            body["view"]["io"]["inputs"]["in"]["liveness"].clone(),
+            cursor.at,
+        )
+    };
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    leading(&replicas, || {
+        for live in [false, true] {
+            let apply_ns = tai_now() + 1_000_000_000;
+            let entry = Entry {
+                e_ns: 0,
+                floor_ns: 0,
+                body: Body::InputLiveness {
+                    input: 0,
+                    live,
+                    apply_ns,
+                },
+            }
+            .encode()
+            .unwrap();
+            let deadline = Instant::now() + STUCK;
+            while !replicas
+                .iter()
+                .any(|r| runtime.block_on(r.raft.client_write(entry.clone())).is_ok())
+            {
+                assert!(Instant::now() < deadline, "the observation never committed");
+                committing(&mut fences, &mut tick);
+            }
+            let expected = (json!(if live { "live" } else { "lost" }), apply_ns);
+            for r in &replicas {
+                while liveness(r) != expected {
+                    assert!(Instant::now() < deadline, "{:?}", liveness(r));
+                    committing(&mut fences, &mut tick);
+                    let mut c = r.commands.timeline().lock().unwrap();
+                    let now = tai_now();
+                    c.advance(now, |_| false, |_| Reduced::default());
+                }
+            }
+        }
+    });
     drop(fences);
     for r in replicas {
         r.stop();

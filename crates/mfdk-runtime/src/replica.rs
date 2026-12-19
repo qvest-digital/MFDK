@@ -87,6 +87,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_rustls::rustls::crypto::ring;
 
 pub mod api;
+mod view;
 
 use crate::catch::{Applied, Catch, Payload};
 use crate::exit::Exit;

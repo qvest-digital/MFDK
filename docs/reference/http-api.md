@@ -27,6 +27,7 @@ authenticator yet, so a replica refuses every request 401.
 | `POST /api/v1/commands/{id}:cancel` | the cancelled command's record |
 | `GET /api/v1/commands?status=&key=` | the records with that status, of commands setting that key |
 | `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
+| `GET /api/v1/ws` | the view stream, a WebSocket ([The view stream](#the-view-stream)) |
 | `GET /api/v1/time` | the clock, the fence point, the stamping floor and the lead |
 | `GET /api/v1/replicas` | the set, its leader and each replica's slack |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema |
@@ -60,7 +61,15 @@ recorded and the cursor that names it:
 | `io.inputs` | per input port, `live` or `lost` by the set's liveness observations, and the fill it declares or null |
 | `io.outputs` | per output port, `enabled`; no control disables an output |
 
-Every replica that reduced the same ticks holds the same view.
+Every replica that reduced the same ticks holds the same view. The view
+at a tick boundary holds what applies from the tick that starts there:
+each command whose apply point is that boundary or earlier, and each
+input's liveness from its change at or before it.
+
+The cursor moves when a command changes the state or an input's
+liveness changes, to that command's apply point or that change; a later
+boundary that changes neither keeps it, and a snapshot of the log
+carries it, so a replica that joins names the view as the others do.
 
 A cursor is an opaque string with three properties:
 
@@ -73,6 +82,52 @@ A cursor is an opaque string with three properties:
 
 A replica whose view has not reached `min_cursor` within 2 s answers
 `not_applied`. A `min_cursor` that is no cursor is `malformed`.
+
+## The view stream
+
+`GET /api/v1/ws` upgrades to a WebSocket of JSON text messages, each an
+object whose `type` names it:
+
+```text
+client                               replica
+  hello {v: 1, resume?, topics?}  ->
+                                  <-  welcome {v, replica, tai}
+                                  <-  status {replica, leader, halted}       topic status
+                                  <-  snapshot {cursor, view}                no cursor held
+                                      | resume {from}, delta ...             a cursor held
+                                      | behind {}, close 4002                one not reached
+                                  <-  delta {cursor, applyAt, ops, entries}  each change
+  ping {t}                        ->
+                                  <-  pong {t}
+```
+
+- `topics` is a list of `view` and `status`, both when absent.
+  `status` comes after `welcome` and again whenever it changes.
+- A `snapshot` is the answer of `GET /api/v1/state`. A `delta` carries
+  the cursor of the view it makes, its boundary as `applyAt`, the RFC
+  6902 `add`, `remove` and `replace` operations that turn the view
+  before it into that view, and the ids of the commands that apply
+  there.
+- `resume` names a cursor of an earlier stream, on this replica or
+  another. The replica answers `resume` and the deltas after it when it
+  holds that cursor, and a snapshot otherwise: a cursor of another
+  history, one older than the last 4096 changes or 8 MiB of operations
+  the replica keeps, or one whose view it never held. A cursor of this
+  history its view does not reach within 2 s is answered `behind` and
+  closed 4002.
+- A stream that falls behind the changes the replica keeps takes a
+  snapshot; one whose client takes longer than 5 s to take a message is
+  dropped.
+
+| Close code | Why |
+| --- | --- |
+| 1001 | the replica stopped |
+| 4002 | the resume cursor was not reached |
+| 4004 | a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping` |
+| 4005 | the replica could not read its view |
+
+A request to `/api/v1/ws` that is no WebSocket upgrade is `malformed`,
+and one without the `viewer` role is refused as every read is.
 
 ## A command request
 

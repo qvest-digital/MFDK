@@ -17,11 +17,13 @@
 //! ```
 //!
 //! [`Backend`] takes a checked request to the log and answers with its
-//! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener.
+//! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener, and the
+//! view [`stream`] on a WebSocket.
 
 pub mod activation;
 pub mod openapi;
 pub mod problem;
+pub mod stream;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -41,6 +43,7 @@ use mfdk_replica::entry::{
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 pub use problem::Problem;
 
@@ -157,7 +160,8 @@ pub struct Cursor {
     /// The history: the log's group epoch, new whenever a log starts
     /// fresh.
     pub epoch: u64,
-    /// Where in it: the tick boundary the view was recorded at.
+    /// Where in it: the boundary the view last changed at, the apply
+    /// point of a command or of an input's liveness change.
     pub at: u64,
     /// The view's hash.
     pub hash: u64,
@@ -186,6 +190,17 @@ impl std::fmt::Display for Cursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:016x}{:016x}{:016x}", self.epoch, self.at, self.hash)
     }
+}
+
+/// One change of the view, as the stream sends it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delta {
+    /// The cursor of the view it made.
+    pub cursor: Cursor,
+    /// The RFC 6902 operations that turn the view before it into that view.
+    pub ops: Vec<Value>,
+    /// The commands whose apply point it is at.
+    pub entries: Vec<CommandId>,
 }
 
 /// What the API serves from: the replica that received a request, which
@@ -222,6 +237,20 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         min_cursor: Option<Cursor>,
     ) -> impl Future<Output = Result<Value, Problem>> + Send;
+
+    /// The view's changes after `cursor`, oldest first, if the replica
+    /// holds it: the view it names is where the replica's changes start
+    /// or one of them; `None` asks for a snapshot.
+    fn since(&self, cursor: &Cursor) -> Option<Vec<Delta>>;
+
+    /// Changes whenever the view changes or starts afresh.
+    fn steps(&self) -> watch::Receiver<u64>;
+
+    /// The fields of a stream's `welcome`: the replica and its clock.
+    fn welcome(&self) -> Value;
+
+    /// The fields of a stream's `status`.
+    fn status(&self) -> Value;
 
     /// The clock, the fence point, the stamping floor and the lead.
     fn time(&self) -> Value;
@@ -644,13 +673,18 @@ pub async fn serve<B: Backend>(
         let (api, backend) = (api.clone(), backend.clone());
         let in_flight = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req| {
+            let service = hyper::service::service_fn(move |req: HttpRequest<Incoming>| {
                 let (api, backend, in_flight) = (api.clone(), backend.clone(), in_flight.clone());
-                async move { Ok::<_, Infallible>(api.handle(&*backend, &in_flight, req).await) }
+                async move {
+                    if req.uri().path() == "/api/v1/ws" {
+                        return Ok::<_, Infallible>(stream::upgrade(&api, backend, req));
+                    }
+                    Ok(api.handle(&*backend, &in_flight, req).await)
+                }
             });
             let builder = auto::Builder::new(TokioExecutor::new());
             let _ = builder
-                .serve_connection(TokioIo::new(stream), service)
+                .serve_connection_with_upgrades(TokioIo::new(stream), service)
                 .await;
         });
     }

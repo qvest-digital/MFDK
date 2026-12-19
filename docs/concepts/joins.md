@@ -347,7 +347,7 @@ snapshot:
 ```text
 SNAPSHOT_FORMAT | config hash | admission | pending commands |
 boundary | function state | last applied | restamps | fault Voids |
-diverged | observations
+diverged | observations | changed
 ```
 
 - **Format.** A build reads and writes one snapshot format. A snapshot
@@ -357,6 +357,9 @@ diverged | observations
   the snapshot before it writes anything, exit 78. `Store::bind_config`
   binds a store to the config hash on its first call, and refuses
   another hash with exit 78, leaving the store as it is.
+- **Changed.** The apply point of the last command that changed the
+  function state, which the view's cursor names
+  ([Command HTTP API](../reference/http-api.md#the-view)).
 - **Last applied.** The id of the last command applied to the function
   state. A replica restarting with a fault record compares it with the
   record's ([Common-mode faults](faults.md)).

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mfdk_api::activation::format_time;
-use mfdk_api::{Backend, Cursor, Problem, Record, Status};
+use mfdk_api::{Backend, Cursor, Delta, Problem, Record, Status};
 use mfdk_describe::codec;
 use mfdk_describe::vocab::{Type, from_vocabulary};
 use mfdk_replica::admission::Admitted;
@@ -41,6 +41,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::rustls::crypto::ring;
 
 use super::Live;
+use super::view::{Ring, Step};
 
 /// How long a request waits for the leader to stamp it, and then for its
 /// commit, before it is answered `not_applied`.
@@ -262,11 +263,33 @@ pub struct Served {
     pub fixed: Fixed,
     /// The store, whose group epoch names the view's history.
     pub store: Store,
+    /// The view's changes since the last reset in this history, and the
+    /// state at the last of them.
+    ring: Mutex<Option<Held>>,
+    /// Counts the ring's steps and resets.
+    steps: watch::Sender<u64>,
     tracked: Mutex<(BTreeMap<CommandId, Tracked>, VecDeque<CommandId>)>,
     /// The tick boundary the reducer last recorded the state at, as the
     /// last drain saw it.
     through: AtomicU64,
     version: watch::Sender<u64>,
+}
+
+/// The ring of one history since a reset of the state.
+struct Held {
+    epoch: u64,
+    resets: u64,
+    state: Vec<u8>,
+    ring: Ring,
+}
+
+/// Each input's liveness changes, by input.
+type Liveness = BTreeMap<u16, Vec<(u64, bool)>>;
+
+/// The latest liveness change at or before `at`, 0 for none.
+fn last_live(live: &Liveness, at: u64) -> u64 {
+    let changes = live.values().flatten().map(|(t, _)| *t);
+    changes.filter(|t| *t <= at).max().unwrap_or(0)
 }
 
 /// The problem a refusal at the leader's stamp answers with.
@@ -345,25 +368,22 @@ impl Served {
             tai,
             fixed,
             store,
+            ring: Mutex::default(),
+            steps: watch::channel(0).0,
             tracked: Mutex::default(),
             through: AtomicU64::new(0),
             version: watch::channel(0).0,
         })
     }
 
-    /// The view at the tick boundary the reducer last recorded, and its
-    /// cursor. The state is every field but those skipped from the view;
-    /// an input is lost from its `InputLiveness` going down to its going
-    /// up, at that boundary. Nothing disables an output.
-    fn view(&self) -> Result<(Cursor, Value), Problem> {
-        let (at, bytes, live) = {
-            let c = self.commands.get();
-            let (at, bytes) = c.product();
-            (at, bytes.to_vec(), c.observed().live.clone())
-        };
+    /// The view of the state `bytes` with each input's liveness at the
+    /// tick boundary `at`: every state field but those skipped from the
+    /// view; an input is lost from its `InputLiveness` going down to its
+    /// going up. Nothing disables an output.
+    fn view_of(&self, bytes: &[u8], live: &Liveness, at: u64) -> Result<Value, Problem> {
         let mut state = Value::Null;
         if !bytes.is_empty() {
-            state = codec::decode(&self.state, &bytes).map_err(|e| not_applied(&e.to_string()))?;
+            state = codec::decode(&self.state, bytes).map_err(|e| not_applied(&e.to_string()))?;
             codec::view(&self.state, &mut state);
         }
         let inputs = self
@@ -385,22 +405,88 @@ impl Served {
             .outputs
             .iter()
             .map(|port| (port.clone(), json!({"enabled": true})));
-        let view = json!({
+        Ok(json!({
             "state": state,
             "config": self.fixed.config,
             "io": {
                 "inputs": inputs.collect::<serde_json::Map<_, _>>(),
                 "outputs": outputs.collect::<serde_json::Map<_, _>>(),
             },
-        });
-        let canonical =
-            mfdk_describe::jcs::to_vec(&view).map_err(|e| not_applied(&e.to_string()))?;
-        let cursor = Cursor {
-            epoch: self.store.group_epoch().unwrap_or(0),
-            at,
-            hash: xxhash_rust::xxh3::xxh3_64(&canonical),
+        }))
+    }
+
+    /// Takes the view's changes the reducer recorded since the last call
+    /// into the ring, at the apply point of each state change and at each
+    /// liveness change; a reset or a new history starts the ring afresh
+    /// from the view now.
+    fn catch_up(&self) -> Result<(), Problem> {
+        let mut held = lock(&self.ring);
+        let epoch = self.store.group_epoch().unwrap_or(0);
+        let (changes, through, changed, live, resets, fresh) = {
+            let mut c = self.commands.get();
+            let resets = c.resets();
+            let (through, product) = c.product();
+            let fresh = (!held
+                .as_ref()
+                .is_some_and(|h| h.epoch == epoch && h.resets == resets))
+            .then(|| product.to_vec());
+            let live = c.observed().live.clone();
+            (c.take_changes(), through, c.changed(), live, resets, fresh)
         };
-        Ok((cursor, view))
+        let cursor = |at, view: &Value| {
+            let canonical =
+                mfdk_describe::jcs::to_vec(view).map_err(|e| not_applied(&e.to_string()))?;
+            let hash = xxhash_rust::xxh3::xxh3_64(&canonical);
+            Ok::<_, Problem>(Cursor { epoch, at, hash })
+        };
+        if let Some(state) = fresh {
+            let view = self.view_of(&state, &live, through)?;
+            let at = changed.max(last_live(&live, through));
+            let ring = Ring::new(cursor(at, &view)?, view);
+            *held = Some(Held {
+                epoch,
+                resets,
+                state,
+                ring,
+            });
+            self.steps.send_modify(|s| *s += 1);
+            return Ok(());
+        }
+        let h = held.as_mut().expect("a ring unless fresh");
+        let head = h.ring.head().0;
+        let mut bounds: Vec<u64> = live.values().flatten().map(|(t, _)| *t).collect();
+        bounds.retain(|t| head.at < *t && *t <= through);
+        bounds.extend(changes.iter().map(|c| c.at.max(head.at)));
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut changes = changes.into_iter().peekable();
+        let mut stepped = false;
+        for at in bounds {
+            let mut entries = Vec::new();
+            while let Some(c) = changes.next_if(|c| c.at.max(head.at) <= at) {
+                h.state = c.state;
+                entries.extend(c.applied);
+            }
+            let view = self.view_of(&h.state, &live, at)?;
+            let cursor = cursor(at, &view)?;
+            if cursor != h.ring.head().0 {
+                h.ring.push(cursor, view, entries);
+                stepped = true;
+            }
+        }
+        if stepped {
+            self.steps.send_modify(|s| *s += 1);
+        }
+        Ok(())
+    }
+
+    /// The view at the tick boundary the reducer last recorded, and its
+    /// cursor, which names the boundary the view last changed at.
+    fn view(&self) -> Result<(Cursor, Value), Problem> {
+        self.catch_up()?;
+        let held = lock(&self.ring);
+        let (cursor, view) = held.as_ref().expect("caught up").ring.head();
+        Ok((cursor, view.clone()))
     }
 
     /// Takes what admission and the reducer made of the commands since
@@ -413,6 +499,9 @@ impl Served {
     }
 
     fn take(&self) {
+        // A state that does not decode answers each read of the view with
+        // the problem.
+        let _ = self.catch_up();
         let (outcomes, settled, through) = {
             let mut c = self.commands.get();
             (c.take_outcomes(), c.take_settled(), c.product().0)
@@ -695,6 +784,35 @@ impl Backend for Served {
         }
         let (cursor, view) = self.view()?;
         Ok(json!({"cursor": cursor.to_string(), "view": view}))
+    }
+
+    fn since(&self, cursor: &Cursor) -> Option<Vec<Delta>> {
+        self.catch_up().ok()?;
+        let held = lock(&self.ring);
+        let steps = held.as_ref()?.ring.since(cursor)?;
+        let delta = |s: Step| Delta {
+            cursor: s.cursor,
+            ops: s.ops,
+            entries: s.entries,
+        };
+        Some(steps.into_iter().map(delta).collect())
+    }
+
+    fn steps(&self) -> watch::Receiver<u64> {
+        self.steps.subscribe()
+    }
+
+    fn welcome(&self) -> Value {
+        json!({"replica": self.me, "tai": format_time((self.tai)())})
+    }
+
+    fn status(&self) -> Value {
+        let leader = self.raft.metrics().borrow().current_leader == Some(self.me);
+        let halted = {
+            let c = self.commands.get();
+            c.halts(c.product().0)
+        };
+        json!({"replica": self.me, "leader": leader, "halted": halted})
     }
 
     fn time(&self) -> Value {
