@@ -1,0 +1,77 @@
+# Build an image
+
+This guide packs the timecode example into a container image, the form a
+function runs in on a cluster. It needs a machine set up by the
+[install guide](install.md), with the domain runtime in
+`target/domain-runtime`.
+
+## What a function image is
+
+A function image is the runtime image with one function binary added. The
+runtime image is built `FROM scratch`: no shell and no package manager,
+only the loader, the shared libraries the binary needs and libmxl under
+`/opt/mxl`. Its entrypoint runs the binary through `mfdk-preflight`, which
+checks the CPU first. [Images](../reference/images.md) lists the content.
+
+```mermaid
+flowchart LR
+  dr["target/domain-runtime/opt/mxl"] --> build["images/build.sh"]
+  src["the function's crate"] --> build
+  build --> image["function image: runtime + binary"]
+```
+
+## 1. Build it
+
+```sh
+images/build.sh smoke-timecode target/domain-runtime/opt/mxl --load -t mfdk-example-timecode:local
+```
+
+`images/build.sh` builds a target of `images/Dockerfile` for this
+machine's arch, compiling the function in a Rust container.
+`smoke-timecode` is the target holding the timecode example; `--load` and
+`-t` go to `docker buildx build` and put the image into Docker under that
+name. Its output includes the line
+`naming to docker.io/library/mfdk-example-timecode:local`.
+
+## 2. Check it
+
+The binary answers two arguments without a cluster:
+
+```sh
+docker run --rm mfdk-example-timecode:local --mfdk-selfcheck
+```
+
+`--mfdk-selfcheck` checks the CPU, libmxl against the image's BOM, the
+MFDK version, the lock, the binary's capabilities, name resolution and the
+ops listener, prints nothing and exits 0. A failed step exits 78 and
+prints `<step>: <why>`; [Self-check](../reference/images.md#self-check)
+lists the steps.
+
+```sh
+docker run --rm mfdk-example-timecode:local --mfdk-describe
+```
+
+`--mfdk-describe` prints the function's descriptor, the JSON of what it
+declares.
+
+## Other functions
+
+`images/Dockerfile` has targets for the examples only:
+`smoke-timecode`, `smoke-count` and `smoke-c`. A function that
+[`mfdk new`](../reference/new.md) scaffolds carries a
+[`Dockerfile`](../../crates/mfdk-cli/templates/rust/Dockerfile) of its
+own. It builds the function in the MFDK builder image of the pinned
+commit, for the platform the image is built for, and adds it to the
+runtime image of that commit; the build arguments `BUILDER` and
+`RUNTIME` name the two images.
+
+The MFDK publishes neither image yet.
+[Builder](../reference/images.md#builder) builds both from a clone on a
+machine of either arch, the builder for that arch alone with
+`images/build.sh builder-host`, and then a scaffold's image on them. The
+`builder` job of [CI](../../.github/workflows/ci.yml) builds the builder
+of both arches and starts a scaffold's image with `images/smoke.sh`.
+
+## Next
+
+[Deploy](deploy.md) runs this image on a local Kubernetes cluster.

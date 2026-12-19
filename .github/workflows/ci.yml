@@ -50,6 +50,23 @@ jobs:
           sudo prlimit --pid $$ --rtprio=49 --nice=40 --memlock=unlimited
           cargo test --workspace --locked
 
+      # The install guide's step 2 as the page writes it, so the page fails
+      # CI when it drifts: the command installs mfdk, which prints its
+      # usage and exits 2.
+      - name: Install guide
+        env:
+          CARGO_TARGET_DIR: target
+        run: |
+          install=$(awk '/^## /{s=0} /^## 2\. /{s=1} s && /^```sh$/{f=1; next} f && /^```$/{exit} f' docs/guides/install.md)
+          test -n "$install"
+          sh -eux -c "$install"
+          status=0
+          mfdk 2> usage.txt || status=$?
+          cat usage.txt
+          test "$status" = 2
+          grep -q '^usage: mfdk bless ' usage.txt
+          grep -q '^       mfdk new <name> ' usage.txt
+
       # A build that aborts on a panic cannot catch one in reduce or
       # derive as a fault, so mfdk-describe refuses it.
       - name: Refuses panic = "abort"

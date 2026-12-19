@@ -1,0 +1,126 @@
+# Deploy
+
+This guide runs the timecode example on a local Kubernetes cluster made
+with [kind](https://kind.sigs.k8s.io), installed with Helm. It needs the
+image from the [build guide](build.md), and kind, kubectl and Helm. It was
+run with kind 0.32 and its default node image, Kubernetes 1.36.1, and with
+Helm 4.2.
+
+```mermaid
+flowchart LR
+  image["image mfdk-example-timecode:local"] -- "kind load" --> node["kind node"]
+  chart["chart/fixtures/timecode + mfdk-chart"] -- "helm install" --> sts["StatefulSet timecode-tcgen"]
+  values["values: image, MXL domain, booked flow"] --> sts
+  sts --> pod["pod timecode-tcgen-0"]
+  node --> pod
+```
+
+A function's Helm chart is generated from its descriptor and holds no
+templates of its own: it includes the library chart `mfdk-chart`, which
+renders every object. `chart/fixtures/timecode` is the timecode example's
+generated chart. [Chart](../reference/chart.md) lists its values and
+objects.
+
+## 1. Create a cluster
+
+```sh
+kind create cluster --name mfdk --wait 120s
+```
+
+It prints `Set kubectl context to "kind-mfdk"`: kubectl now talks to
+this cluster.
+
+## 2. Load the image
+
+The cluster cannot pull an image that exists only in the local Docker, so
+copy it onto the node:
+
+```sh
+kind load docker-image mfdk-example-timecode:local --name mfdk
+```
+
+## 3. Add the library chart
+
+```sh
+helm package chart/mfdk-chart -d chart/fixtures/timecode/charts
+```
+
+It prints `Successfully packaged chart and saved it to:
+chart/fixtures/timecode/charts/mfdk-chart-0.0.0.tgz`. No MFDK chart is
+published yet, so the dependency is packaged from the source.
+
+## 4. Book it
+
+A booking's values say which image runs, where the MXL domain is, and
+which flow each port writes. The MXL domain is shared memory between the
+processes on one node; here it is an `emptyDir` in memory. The flow id is
+any UUID:
+
+```sh
+mkdir -p target
+cat > target/timecode-values.yaml <<'EOF'
+image: mfdk-example-timecode:local
+mxl:
+  volume:
+    emptyDir:
+      medium: Memory
+mfdk:
+  io:
+    - {direction: Output, port: timecode, type: MxlFlow, id: 3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b}
+EOF
+```
+
+Without the `mfdk.io` entry the process refuses to start: it exits 78
+with `io.json books output timecode 0 times, not once`.
+
+## 5. Install it
+
+```sh
+helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml
+kubectl wait --for=condition=Ready pod/timecode-tcgen-0 --timeout=180s
+```
+
+Helm prints `STATUS: deployed`, and kubectl `pod/timecode-tcgen-0
+condition met` once the pod is ready. Its log is JSON lines;
+the line with `"event":"readiness"` says `"ready":true`:
+
+```sh
+kubectl logs timecode-tcgen-0 | grep '"event":"readiness"'
+```
+
+## 6. Look at it
+
+The pod serves its probes and metrics on the `ops` port, 9090;
+[Observability](../reference/observability.md) lists every endpoint,
+metric and log event. Forward the port to this machine and read two of
+them:
+
+```sh
+kubectl port-forward service/timecode 9090 > target/port-forward.log 2>&1 &
+sleep 3
+curl -s -w '%{http_code}\n' localhost:9090/readyz
+curl -s localhost:9090/metrics | grep '^mfdk_tick_total'
+kill $!
+```
+
+`/readyz` prints `ok` and `200` while the function is ready.
+`mfdk_tick_total{output="timecode"}` counts the ticks it ran, and grows
+at 50 a second, the domain's rate.
+
+A singleton serves no command API. At lockstep N and 2 + W a replica
+serves it on the `api` port, 8080, but this version builds no
+authenticator, so it answers every request 401:
+[Command HTTP API](../reference/http-api.md).
+
+## 7. Remove it
+
+```sh
+kind delete cluster --name mfdk
+```
+
+## Limits
+
+- A chart for a function outside this repository has no command to
+  generate it yet; `chart/fixtures` holds the examples' charts.
+- [Customize](customize.md) changes the booking: parameters, mode and
+  replicas, and the image base.

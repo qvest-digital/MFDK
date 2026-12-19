@@ -7,6 +7,8 @@ holds.
 ## Start here
 
 - [Overview](../README.md): what MFDK is and what works today.
+- [Install](guides/install.md): the source, the `mfdk` command line and
+  the domain runtime, and running what needs libmxl.
 - [Examples](../examples/README.md): five functions and the commands that
   build and test them.
 - [`mfdk new`](reference/new.md): the scaffold of a function, its
@@ -79,6 +81,12 @@ holds.
 
 ## Deploy and operate it
 
+- [Build an image](guides/build.md): a function's container image, and
+  its self-check.
+- [Deploy](guides/deploy.md): a function on a local kind cluster with
+  Helm.
+- [Customize](guides/customize.md): parameters, mode and replicas, and
+  the image base.
 - [Chart](reference/chart.md): the Helm chart generated from a
   descriptor, the `mfdk-chart` library and the objects of each mode.
 - [Images](reference/images.md): the runtime, witness and builder images,

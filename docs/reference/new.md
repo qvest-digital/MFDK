@@ -2,6 +2,8 @@
 
 `mfdk new <name>` writes a function's repository from templates built
 into the `mfdk` binary, blesses it and commits it once as the caller.
+Blessing loads libmxl, so it runs where the domain runtime is at
+`/opt/mxl`: [Start a function](../guides/install.md#5-start-a-function).
 
 ```
 mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]

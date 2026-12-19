@@ -53,38 +53,15 @@ all of them.
 ## With libmxl
 
 The process tests and the golden rows load libmxl from
-`/opt/mxl/lib/libmxl.so.1`. Build the domain runtime, libmxl for this
-machine's arch, with Docker, buildx and [yq](https://github.com/mikefarah/yq) 4:
-
-```sh
-domain-runtime/build.sh runtime target/domain-runtime
-```
-
-It writes `target/domain-runtime/opt/mxl`, under 1 MB. The first build
-fetches libmxl's source and its vcpkg ports and compiles them, which
-takes minutes; later ones come from Docker's cache in seconds.
-Only the commands of this section need libmxl. Run them in the image of
-CI's `golden` job, read from `.github/workflows/ci.yml`, with the tree
-mounted at `/opt/mxl`. rustup in it downloads the toolchain
-`rust-toolchain.toml` pins on every run, so it needs the network, and
-nothing is written to the checkout:
-
-```sh
-image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
-docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mxl:ro" \
-  -e CARGO_TARGET_DIR=/tmp/target -w /src "$image" \
-  cargo test --locked -p mfdk-example-gain --test run -- --include-ignored
-```
-
-It prints `test result: ok. 4 passed; 0 failed; 0 ignored`. Without
-libmxl at that path the tests panic with `DlOpen { desc:
-"/opt/mxl/lib/libmxl.so.1: cannot open ..." }`. A machine with the tree
-copied to `/opt/mxl`, which needs root, runs the same `cargo` commands
-without the container.
+`/opt/mxl/lib/libmxl.so.1`. [Install](../docs/guides/install.md) builds
+the domain runtime, libmxl for this machine's arch, into
+`target/domain-runtime/opt/mxl`, under 1 MB, and runs the gain
+example's process tests in the image of CI's `golden` job: [Run what
+needs libmxl](../docs/guides/install.md#4-run-what-needs-libmxl).
 
 `mfdk bless --dry-run` computes an example's golden rows on this
-machine's arch and compares them with the committed ones. timecode, gain
-and v210 have golden rows:
+machine's arch and compares them with the committed ones, in the same
+image. timecode, gain and v210 have golden rows:
 
 ```sh
 image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
