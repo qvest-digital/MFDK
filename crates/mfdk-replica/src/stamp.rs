@@ -82,6 +82,11 @@ pub struct Lead {
 }
 
 impl Lead {
+    /// The first instant of the reference grid after `t`.
+    pub fn after(&self, math: &impl IndexMath, t: u64) -> u64 {
+        ns(math, self.rate, ticks(math, self.rate, t + 1))
+    }
+
     /// The lead of a set whose `lead_min`, `c + w + 2g + M`, is given in
     /// ns: at least that, capped at `max(50 ms, lead_min + tau)` and at
     /// least two ticks.

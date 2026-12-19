@@ -310,7 +310,7 @@
       "type": "gauge",
       "unit": "",
       "help": "1 while the start is held for the reason, 0 otherwise",
-      "labels": {"reason": ["inputs_pending"]},
+      "labels": {"reason": ["inputs_pending", "lane_building"]},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"

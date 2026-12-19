@@ -7,6 +7,7 @@
 #[path = "../../timecode/tests/process/mod.rs"]
 mod process;
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -352,8 +353,12 @@ fn a_pending_followed_input_holds_the_lane() {
 /// An engine of `b`, its records read on a thread of their own.
 fn spawn(b: &process::Booking) -> (std::process::Child, mpsc::Receiver<String>) {
     // Not `Set::spawn`, which waits for the member flows a held lane does
-    // not write.
-    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    // not write. libmxl logs a failed writer as text on stdout, which
+    // carries the runtime's records only; the runtime's own record names
+    // the failure.
+    let mut command = b.command();
+    command.env("MXL_LOG_LEVEL", "off");
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);
     (child, lines)
 }
@@ -364,7 +369,180 @@ fn listening(lines: &mpsc::Receiver<String>) -> String {
     said_line(lines, listener)[listener.len()..].to_owned()
 }
 
+// A build the MXL domain refuses for its definitions, here each engine's
+// member flow held with another definition by a live writer, holds the
+// start for the building lane with the error named, and no engine exits:
+// no engine built on the building entry in time, so it is restamped, and
+// the lane builds again for each restamp. Once the writers go it builds.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_failed_build_holds_the_lane_and_builds_again() {
+    let set = set("failed", [SOURCE; 3]);
+    let mxl = set.dir.join("mxl");
+    let taken: Vec<_> = (0..3)
+        .map(|k| mxl.join(format!("{}.mxl-flow", member_flow_id(FLOW, k))))
+        .collect();
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &mxl).unwrap();
+    let writers: Vec<_> = (0..3)
+        .map(|k| {
+            domain
+                .grain_writer(&source(&member_flow_id(FLOW, k)))
+                .unwrap()
+        })
+        .collect();
+    let mut engines = Engines(set.engines.iter().map(spawn).collect());
+    let ops: Vec<String> = engines
+        .0
+        .iter()
+        .map(|(_, lines)| listening(lines))
+        .collect();
+    let _sources = Sources::start(&mxl);
+    let failed = "mfdk: the lane did not build: ";
+    for ((_, lines), addr) in engines.0.iter().zip(&ops) {
+        said_line(lines, failed);
+        let status = page(addr, "/status", |s| s["startHold"]["error"].is_string());
+        assert_eq!(status["startHold"]["reason"], "lane_building", "{status:#}");
+        let metrics = ops_get(addr, "/metrics");
+        assert!(
+            metrics.contains(&format!("{LANE_BUILDING} 1\n")),
+            "{metrics}"
+        );
+    }
+    for (child, lines) in &mut engines.0 {
+        said_line(lines, failed);
+        assert!(child.try_wait().unwrap().is_none());
+    }
+    // The flows go with their writers.
+    drop(writers);
+    for addr in &ops {
+        let status = page(addr, "/status", |s| s.get("startHold").is_none());
+        assert!(status["outputs"].is_array(), "{status:#}");
+        let metrics = ops_get(addr, "/metrics");
+        assert!(
+            metrics.contains(&format!("{LANE_BUILDING} 0\n")),
+            "{metrics}"
+        );
+    }
+    assert!(taken.iter().all(|path| path.is_dir()));
+    engines.end();
+}
+
+// The MXL domain refuses one engine's member flow, held with another
+// definition by a live writer: that engine's build fails and it does not
+// exit. The other two build and start the lane, so the building entry
+// stands and the engine is a joiner held opening, unready, its status
+// naming the refusal and no start hold series counting it. Once the
+// flow is released it builds again and joins.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_whose_build_fails_holds_opening_until_it_builds() {
+    let set = set("opening", [SOURCE; 3]);
+    let mxl = set.dir.join("mxl");
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &mxl).unwrap();
+    let member = member_flow_id(FLOW, 2);
+    let writer = domain.grain_writer(&source(&member)).unwrap();
+    let mut engines = Engines(set.engines.iter().map(spawn).collect());
+    let ops: Vec<String> = engines
+        .0
+        .iter()
+        .map(|(_, lines)| listening(lines))
+        .collect();
+    let _sources = Sources::start(&mxl);
+    for addr in &ops[..2] {
+        page(addr, "/status", |s| s.get("startHold").is_none());
+    }
+    let status = page(&ops[2], "/status", |s| {
+        s["startHold"]["reason"] == "opening"
+    });
+    assert!(status["startHold"]["error"].is_string(), "{status:#}");
+    assert_eq!(ops_code(&ops[2], "/readyz"), Some(503));
+    let metrics = ops_get(&ops[2], "/metrics");
+    assert!(
+        metrics.contains(&format!("{LANE_BUILDING} 0\n")),
+        "{metrics}"
+    );
+    assert!(engines.0[2].0.try_wait().unwrap().is_none());
+    // The flow goes with its writer.
+    drop(writer);
+    page(&ops[2], "/status", |s| s.get("startHold").is_none());
+    said_line(&engines.0[2].1, "mfdk: ready");
+    engines.end();
+}
+
+// A singleton, its own leader, restamps a build the MXL domain refused
+// for its definitions as a leader does: it builds again 2 W_arm after the
+// first failure and 4 W_arm after the second, by the records' own times,
+// and builds once the writer holding its flow with another definition
+// goes.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_builds_a_failed_lane_again_on_doubling_leads() {
+    let mut b = process::Booking::new("single-failed");
+    let src = format!(r#"{{"direction":"Input","port":"src","type":"MxlFlow","id":"{SOURCE}"}}"#);
+    let clean =
+        format!(r#"{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{FLOW}"}}"#);
+    b.write("io.json", &format!("[{src},{clean}]"));
+    b.write(
+        "parameters.json",
+        r#"{"rate":{"numerator":25,"denominator":1},"redundancy":{"enabled":false,"witness":false}}"#,
+    );
+    let mxl = b.dir.join("mxl");
+    let taken = mxl.join(format!("{FLOW}.mxl-flow"));
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &mxl).unwrap();
+    let writer = domain.grain_writer(&source(FLOW)).unwrap();
+    let mut command = b.command();
+    command.env("MXL_LOG_LEVEL", "off");
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    // Killed if the test ends first; its records are read raw below.
+    let mut engines = Engines(vec![(child, mpsc::channel().1)]);
+    let (tx, records) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // The second of the day of the next record of `event`.
+    let next = |event: &str| loop {
+        let line = records
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a record");
+        let record: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+        if record["event"] == event {
+            let ts = record["ts"].as_str().unwrap();
+            let time = &ts[ts.find('T').unwrap() + 1..ts.len() - 1];
+            let [h, m, s] = [0, 1, 2].map(|i| time.split(':').nth(i).unwrap());
+            let h: f64 = h.parse().unwrap();
+            let m: f64 = m.parse().unwrap();
+            break h * 3600.0 + m * 60.0 + s.parse::<f64>().unwrap();
+        }
+    };
+    let _sources = Sources::start(&mxl);
+    let failed = [0; 3].map(|_| next("output.build_failed"));
+    let gap = |a: f64, b: f64| (b - a).rem_euclid(86_400.0);
+    assert!(gap(failed[0], failed[1]) >= 2.0, "{failed:?}");
+    assert!(gap(failed[1], failed[2]) >= 4.0, "{failed:?}");
+    // The flow goes with its writer.
+    drop(writer);
+    let stuck = Instant::now() + Duration::from_secs(60);
+    while !taken.is_dir() {
+        assert!(Instant::now() < stuck, "the lane never built");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(engines.0[0].0.try_wait().unwrap().is_none());
+    engines.end();
+}
+
 const START_HELD: &str = r#"mfdk_replica_start_held{reason="inputs_pending"}"#;
+const LANE_BUILDING: &str = r#"mfdk_replica_start_held{reason="lane_building"}"#;
 
 /// The page at `path` once `ok` holds of it, read every 50 ms; panics
 /// after [`STUCK`].
@@ -486,6 +664,6 @@ const STATES: [&str; 4] = [
 /// readiness is ready and it is not withdrawn.
 fn settled(said: &str) -> bool {
     let last = |of: [&str; 2]| said.lines().rev().find(|l| of.contains(l));
-    last(["mfdk: ready", "mfdk: not ready"]) != Some("mfdk: not ready")
+    last(["mfdk: ready", "mfdk: not ready"]) == Some("mfdk: ready")
         && last(["mfdk: withdrawn", "mfdk: resumed"]) != Some("mfdk: withdrawn")
 }

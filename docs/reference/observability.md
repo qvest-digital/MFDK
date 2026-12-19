@@ -45,10 +45,13 @@ The chart's startup, readiness and liveness probes read `/startupz`,
 100 ms, the witness after each turn. A reader of `/status` ignores a
 field it does not know. An engine's page carries its build, RT set-up,
 clock, outputs and, in a set, its replica state, and while a followed
-input holds its lane unbuilt the start hold, `startHold`; the witness's
-its role, indices, timing in force, log bytes against the cap, whether
-it is late or still measuring w, and per engine its snapshot index and
-whether it is in contact. `/delivering` and `/replicas` have no schema yet, and
+input holds its lane unbuilt or the lane builds the start hold,
+`startHold`, its reason `inputs_pending`, `lane_building` or, for an
+engine whose build failed after the lane started on the others,
+`opening`; the witness's its role, indices, timing in force, log bytes
+against the cap, whether it is late or still measuring w, and per engine
+its snapshot index and whether it is in contact. `/delivering` and
+`/replicas` have no schema yet, and
 their fields may change.
 
 ## Health
@@ -91,7 +94,7 @@ such as `output`, takes the booking's port names.
 
 | group | series |
 |---|---|
-| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while a followed input holds the lane unbuilt (`inputs_pending`) |
+| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while a followed input holds the lane unbuilt (`inputs_pending`) or from the recorded build until every output wrote its first tick (`lane_building`) |
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total` |
@@ -175,6 +178,12 @@ a record over the limit is counted in `mfdk_log_records_suppressed_total`
 and not written. A line stdout refuses is counted in
 `mfdk_log_records_dropped_total{thread_class="control"}`.
 
+The MXL library writes its own log to the same stdout as plain text,
+not JSON: an MXL call that fails, such as creating a flow writer on a
+path a file takes, logs a line there besides the event MFDK logs for
+it. `MXL_LOG_LEVEL` sets which of its lines the library writes; the
+runtime leaves it as the environment gives it.
+
 | event | level | when |
 |---|---|---|
 | `ops.listening` | info | the ops listener is bound |
@@ -192,6 +201,7 @@ and not written. A line stdout refuses is counted in
 | `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back |
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
 | `output.built` | info | a lane whose outputs follow inputs builds: `tick`, its start tick from the committed flows, and `first`, the tick it starts at |
+| `output.build_failed` | warn | such a lane's build was refused for the definitions its followed inputs give, and runs again: `tick`, the start tick it was built for, and `error` |
 | `rt.records_dropped` | warn | the tick thread's ring was full |
 | `function.records_dropped` | warn | once, the first metric write or log record of the function that names nothing it declared |
 | `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |
@@ -206,6 +216,7 @@ and not written. A line stdout refuses is counted in
 | `replica.restamped` | warn | a leader stamps a `Restart` no voter held by its start tick again; `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.restart_turn` | debug | a turn of the restart rules whose reading or decision differs from the last one logged: the replica's group, leading, emptiness, vote and act, and each slot's report as read, each ballot with its proposer's slot |
 | `replica.build_restamped` | warn | the leader restamped the building flow, learned late by every engine; `input`, `restamps` counts them, `lead_ns` is the lead it stamps with |
+| `replica.start_moved` | warn | a decision moved the record a replica's lane was handed over on after the lane started, to a start tick less than the build lead ahead, or onto other definitions, so the lane runs on a start tick the record no longer names: the replica diverges; `at`, the apply point it was built for, and `moved_to`, the one the record names, none once voided |
 | `replica.restarted_empty` | error | this replica formed a group in place by restart empty; `epoch` and `cause` |
 | `replica.no_majority_hash` | error | a unit without a strict majority hash |
 | `replica.shadow_unrecorded` | warn | units withheld in shadow not recorded, the ring to the decider full; `units` |
@@ -276,7 +287,7 @@ itself, so the scrape renames none.
 | `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
-| `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait |
+| `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
 

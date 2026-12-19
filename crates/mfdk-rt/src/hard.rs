@@ -115,7 +115,8 @@ pub fn run_step<P, M: IndexMath>(
                 clock.sleep_until(wake, period);
                 continue;
             }
-            Next::Run { tick, .. } => tick,
+            Next::Run { tick, .. } if lane.begins(tick) => tick,
+            Next::Run { .. } => continue,
         };
         // A grain in place stays open until its commit, and an audio block
         // waits in the hold ring, so no more ticks run ahead of their

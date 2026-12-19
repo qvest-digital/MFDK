@@ -908,6 +908,37 @@ fn a_prefaulted_lane_has_its_slots_mapped() {
     );
 }
 
+// A lane built for one first tick and moved to a later one before it
+// runs computes and writes its ticks from the later one: none before it
+// has a fate.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_lane_moved_before_it_runs_starts_at_its_new_first_tick() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "start-at");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let schedule = schedule(math);
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, first + 10, start);
+    let out = output(Fill::None);
+    let (mut lane, mut reports, _opener) =
+        Lane::new(&domain, schedule, 1, first, taker, vec![], vec![out], None).unwrap();
+    lane.start_at(first + 3);
+    let end = schedule.times(first + 6).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let stopped = hard::run(&mut lane, |_, t, p| copy(t, p), &clock, &stop);
+    assert_eq!(stopped, Stop::Stopped);
+    let fates = fates(&mut reports);
+    assert_eq!(fates.first().map(|f| f.0), Some(first + 3), "{fates:?}");
+    let r = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
+        .unwrap();
+    assert!(r.grain(first + 3).is_ok());
+}
+
 /// Set in the child process a test runs itself in: the domain directory
 /// its parent writes the input flow in.
 const CHILD: &str = "MFDK_RT_TEST_DOMAIN";

@@ -280,6 +280,10 @@ pub struct Contact {
     /// When this voter's join was seen done: its log applied through the
     /// newest commit it knew.
     joined: Option<u64>,
+    /// The log indices of the entries that build the lane while it is
+    /// not built: each is held in time only once the lane is built by its
+    /// apply deadline.
+    building: Vec<u64>,
     /// Per output, the end of the latest tick this voter withheld outside
     /// shadow, or else the start of the first tick of that output it
     /// reported in shadow: a unit of the output that started before it is
@@ -371,6 +375,7 @@ impl Contact {
             units: Fixed::new(),
             shadow_units: Fixed::new(),
             joined: None,
+            building: Vec::new(),
             withheld_end: Vec::with_capacity(UNITS),
             awaited: Fixed::new(),
             shadow: false,
@@ -1334,16 +1339,27 @@ impl Contact {
     }
 
     /// Every awaited entry whose apply deadline is not after `now` becomes
-    /// unresolved, but for a restored one. Each note below calls it first,
+    /// unresolved, but for a restored one, and so does one that builds the
+    /// lane while the lane is not built. Each note below calls it first,
     /// so knowledge taken at `now` never counts as taken before a deadline
     /// at or before `now`.
     fn expire(&mut self, now: u64) {
         for i in 0..self.known.len() {
             let k = self.known[i];
-            if k.held == Held::Awaited && !k.restored && now >= self.deadline(&k) {
+            let awaited = k.held == Held::Awaited && !k.restored;
+            let unbuilt = k.held == Held::InTime && self.building.contains(&k.log_id.index);
+            if (awaited || unbuilt) && now >= self.deadline(&k) {
                 self.known[i].held = Held::Unresolved;
             }
         }
+    }
+
+    /// The log indices of the entries that build the lane, while this
+    /// engine has not built it at `now`, or none once it has: an entry of
+    /// them whose deadline passes first is held unresolved.
+    pub fn set_building(&mut self, building: Vec<u64>, now: u64) {
+        self.building = building;
+        self.expire(now);
     }
 
     fn learn(&mut self, log_id: LogId<NodeId>, apply_ns: u64, now: u64) -> usize {
@@ -3127,6 +3143,40 @@ mod tests {
         c.committed(id(1, 5), A, None, DEADLINE - 1);
         assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
         assert!(!c.unresolved_through(A, DEADLINE));
+    }
+
+    // An entry that builds the lane is held in time only where the lane
+    // is built by its deadline, so that the leader decides one no engine
+    // built on in time.
+    #[test]
+    fn a_building_entry_is_in_time_only_with_the_lane_built_by_its_deadline() {
+        for built in [false, true] {
+            let mut c = Contact::new(1, Role::Engine, T);
+            c.stored(id(1, 5), A, None, 10 * MS);
+            c.committed(id(1, 5), A, None, 20 * MS);
+            c.set_building(vec![5], 20 * MS);
+            assert_eq!(held(&c, id(1, 5)), Some(Held::InTime));
+            if built {
+                c.set_building(Vec::new(), DEADLINE - 1);
+            }
+            c.period(DEADLINE, |_, _| {});
+            let held = held(&c, id(1, 5));
+            assert_eq!(
+                held,
+                Some(if built {
+                    Held::InTime
+                } else {
+                    Held::Unresolved
+                })
+            );
+            assert_eq!(c.unresolved_here().count(), usize::from(!built));
+        }
+        // Told after its deadline passed, the entry is held unresolved at
+        // once.
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.committed(id(1, 5), A, None, 20 * MS);
+        c.set_building(vec![5], DEADLINE);
+        assert_eq!(held(&c, id(1, 5)), Some(Held::Unresolved));
     }
 
     #[test]

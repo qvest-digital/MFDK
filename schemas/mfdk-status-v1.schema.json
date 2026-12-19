@@ -80,9 +80,10 @@
     },
     "startHold": {
       "type": "object",
-      "required": ["reason", "inputs"],
+      "required": ["reason"],
       "properties": {
-        "reason": {"enum": ["inputs_pending"]},
+        "reason": {"enum": ["inputs_pending", "lane_building", "opening"]},
+        "error": {"type": "string"},
         "inputs": {
           "type": "array",
           "items": {

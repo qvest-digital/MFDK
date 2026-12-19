@@ -618,11 +618,23 @@ impl Observed {
             .unwrap_or(0)
     }
 
+    /// The log indices of the `InputFlow` entries the build is on, of the
+    /// inputs `followed` take: those that build the lane.
+    pub fn building(&self, followed: &[u16]) -> Vec<u64> {
+        let on = |(_, &(input, at, digest, _))| self.built_on(followed, input, at, digest);
+        self.entered
+            .iter()
+            .filter(|e| on(*e))
+            .map(|(&i, _)| i)
+            .collect()
+    }
+
     /// The leader's decision, entered at log `index`, on the `InputFlow`
     /// entry at log index `of`, false if `of` entered no flow kept here.
     /// A restamp moves the flow to its new apply point, the decision
-    /// entry's from then on, and a void drops it; where the build was on
-    /// that flow, it is recorded anew on `followed`.
+    /// entry's from then on, and a void drops it. Where the build was on
+    /// that flow, a restamp moves the build to its apply point, and a void
+    /// records it anew on `followed`.
     pub fn decide_flow(
         &mut self,
         of: u64,
@@ -652,9 +664,13 @@ impl Observed {
             self.entered.insert(index, (input, to, digest, count));
         }
         if self.built_on(followed, input, at, digest) {
-            self.built = None;
-            self.record_build(followed);
+            let flows = |to| {
+                (followed.iter().map(|&i| self.flow_at(i, to).cloned())).collect::<Option<Vec<_>>>()
+            };
+            let built = to.and_then(|(to, _)| Some((to, flows(to)?)));
+            self.built = built.map(|(at, flows)| Built { at, flows });
         }
+        self.record_build(followed);
         true
     }
 
@@ -662,10 +678,20 @@ impl Observed {
     /// definition: at the latest of their apply points, as the entries
     /// that gave them apply in log order. The leader enters a followed
     /// flow that does not pass without its definition, so the first
-    /// record is the build; later flows, or a later entry stamped before
-    /// it, do not move it.
+    /// record is the build. A later flow does not move it. The build is
+    /// on each input's flow in force at its apply point, so a flow entered
+    /// later that applies there or before it, after the flow the build
+    /// is on, takes that input's place.
     pub fn record_build(&mut self, followed: &[u16]) {
-        if self.built.is_some() || followed.is_empty() {
+        if followed.is_empty() {
+            return;
+        }
+        if let Some(b) = &self.built {
+            // A flow pruned past keeps its place: none applied since.
+            let flows = (followed.iter().zip(&b.flows))
+                .map(|(&input, kept)| self.flow_at(input, b.at).unwrap_or(kept).clone())
+                .collect();
+            self.built = Some(Built { at: b.at, flows });
             return;
         }
         let last = |input| {

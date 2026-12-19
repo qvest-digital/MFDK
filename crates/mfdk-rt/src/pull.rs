@@ -84,6 +84,7 @@ where
     let schedule = lane.schedule;
     let margin = Arc::clone(&lane.margin);
     let outputs = Arc::clone(&lane.outputs);
+    let start = Arc::clone(&lane.start);
     let mut commits = if lane.audio {
         lane.commits.take()
     } else {
@@ -97,6 +98,11 @@ where
     let ended = thread::scope(|s| {
         s.spawn(|| {
             class();
+            // The lane's ticks run from its first, which the process moves
+            // until the step starts the lane and which the tokens name.
+            while !start.started() && !done.load(Ordering::Acquire) {
+                clock.sleep(schedule.tick_ns() / 8);
+            }
             let watch = watch.as_mut();
             match commits.as_mut() {
                 Some(commits) => commit(
@@ -315,7 +321,8 @@ impl<'d, 'l, P, M: IndexMath, C: Clock> Puller<'_, 'd, 'l, P, M, C> {
                     });
                     lane.next = newest;
                 }
-                Some(Next::Run { tick, .. }) => break tick,
+                Some(Next::Run { tick, .. }) if lane.begins(tick) => break tick,
+                Some(Next::Run { .. }) => {}
             }
         };
         self.lane.next = tick + 1;
