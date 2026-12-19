@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
+use mfdk_describe::family::Families;
 use mfdk_describe::tick::{
     InputState, Inputs, Outcome, Outputs, Read, Records, Samples, SamplesMut, Source,
 };
@@ -1418,6 +1419,7 @@ pub struct ReplayLane<'d, 'l> {
     block: u64,
     inputs: Vec<InputSpec>,
     outputs: Arc<[Output<'d, 'l>]>,
+    members: Arc<Families>,
     scratch: Vec<Scratch>,
 }
 
@@ -1440,6 +1442,7 @@ impl<'d, 'l> ReplayLane<'d, 'l> {
             .map(|spec| Input::new(spec.clone(), Vec::new()));
         Replayed {
             domain,
+            members: self.members.clone(),
             rate: self.rate,
             block: self.block,
             unlocked: AtomicU64::new(0),
@@ -1492,6 +1495,7 @@ impl Inputs for ReplayInputs<'_, '_> {
 /// One replay attempt's history: see [`ReplayLane::history`].
 pub struct Replayed<'a, 'r, 'd, 'l> {
     domain: &'r Domain<'l>,
+    members: Arc<Families>,
     rate: Rate,
     block: u64,
     unlocked: AtomicU64,
@@ -1557,6 +1561,10 @@ impl crate::replay::History for Replayed<'_, '_, '_, '_> {
         (&self.inputs, &mut self.outputs)
     }
 
+    fn members(&self) -> Arc<Families> {
+        self.members.clone()
+    }
+
     fn change(&mut self, change: Change) {
         if let Some(input) = self.inputs.0.get_mut(change.input) {
             input.take_change(change);
@@ -1572,6 +1580,8 @@ pub struct Lane<'d, 'l, P, M> {
     pub(crate) params: Taker<P>,
     pub(crate) inputs: Vec<Input<'d, 'l>>,
     pub(crate) outputs: Arc<[Output<'d, 'l>]>,
+    /// The booking's family members, which a tick's member handles name.
+    pub(crate) members: Arc<Families>,
     /// Per output, the slots of the ticks the runtime already withholds.
     pub(crate) scratch: Vec<Scratch>,
     /// The next tick to compute.
@@ -1830,6 +1840,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             params,
             inputs: lanes_inputs,
             outputs: lane_outputs.into(),
+            members: Arc::default(),
             scratch,
             next: first,
             pending: VecDeque::with_capacity(capacity),
@@ -1893,6 +1904,13 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
+    /// The lane with the booking's family members, each family's in the
+    /// byte-wise order of their names; a lane built without has none.
+    pub fn with_members(mut self, members: Families) -> Self {
+        self.members = Arc::new(members);
+        self
+    }
+
     /// What a class-3 replay of the lane's ticks needs of the lane. Made
     /// off RT, before the tick thread takes the lane.
     pub fn replay(&self) -> ReplayLane<'d, 'l> {
@@ -1909,6 +1927,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             block: self.block(),
             inputs: self.inputs.iter().map(|i| i.spec.clone()).collect(),
             outputs: self.outputs.clone(),
+            members: self.members.clone(),
             scratch: scratch.collect(),
         }
     }

@@ -101,6 +101,15 @@ constant is not empty; it does not check it against the input's flow.
 Each member of an output family writes its own flow, labelled by its
 member name.
 
+`process` reaches member `n` of a family through `FAMILY.at(n)`, for `n`
+below `ins.len(FAMILY)` or `outs.len(FAMILY)`: the `n`-th of the
+family's booked names in byte-wise order, the order the start resolved,
+on the tick thread and in a replay alike. A member past the last is
+never asked of the host and never panics: as an input it reads
+`Missing`, its state is `Unbooked` and it has no source; as an output
+its grain is empty, its audio block has no channels, and its event
+writer refuses every event as full.
+
 A singleton's margin M is the largest of its inputs' floors, each less
 the input's content offset in input periods, a period being one index
 at the input's rate: `floorMs` where declared, else under `auto` two

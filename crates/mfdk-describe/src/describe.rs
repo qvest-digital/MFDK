@@ -983,6 +983,36 @@ impl<K> Out<K> {
     }
 }
 
+/// Member `n` of a family, `n` counted in the byte-wise order of its
+/// members' names: [`InFamily::at`] and [`OutFamily::at`].
+///
+/// A member at or past the family's length is one the booking does not
+/// have. A tick never asks the host for it and never panics on it:
+///
+/// | accessor | what the member gives |
+/// |---|---|
+/// | an input's `get`, `samples` and `events` | `Read::Missing` |
+/// | an input's `input_state` | `InputState::Unbooked` |
+/// | an input's `source` | `None` |
+/// | an output's `get_mut` | an empty grain |
+/// | an output's `samples` | a block without channels |
+/// | an output's `events` | a writer that refuses every event as full |
+pub struct Member<F> {
+    family: F,
+    n: usize,
+}
+
+impl<F: FamilyRef> Member<F> {
+    /// The member's port name among `families`; `None` past the family's
+    /// last member.
+    pub fn name<'a>(&self, families: &'a Families) -> Option<&'a str> {
+        self.family
+            .members(families)?
+            .get(self.n)
+            .map(String::as_str)
+    }
+}
+
 impl<K> InFamily<K> {
     /// A family named `name` whose members are the claim's input ports
     /// matching the anchored RE2 `pattern`.
@@ -992,6 +1022,11 @@ impl<K> InFamily<K> {
             pattern: Some(pattern),
             kind: PhantomData,
         }
+    }
+
+    /// Member `n`, for `n` below [`Ins::len`](crate::tick::Ins::len).
+    pub const fn at(self, n: usize) -> Member<Self> {
+        Member { family: self, n }
     }
 }
 
@@ -1004,6 +1039,11 @@ impl<K> OutFamily<K> {
             pattern: Some(pattern),
             kind: PhantomData,
         }
+    }
+
+    /// Member `n`, for `n` below [`Outs::len`](crate::tick::Outs::len).
+    pub const fn at(self, n: usize) -> Member<Self> {
+        Member { family: self, n }
     }
 }
 

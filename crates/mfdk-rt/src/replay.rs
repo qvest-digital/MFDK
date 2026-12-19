@@ -38,8 +38,10 @@
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use mfdk_describe::family::Families;
 use mfdk_describe::tick::{InputState, Inputs, Outcome, Outputs, Tick};
 use mfdk_mxl::read::{Failure, input_range, settle};
 use mfdk_time::IndexMath;
@@ -103,6 +105,9 @@ pub trait History {
     /// The tick's inputs as `process` reads them, a failed read with the
     /// input's fill as on the tick thread, and outputs written nowhere.
     fn views(&mut self) -> (&dyn Inputs, &mut dyn Outputs);
+    /// The booking's family members, which the replayed ticks' member
+    /// handles name as the tick thread's do.
+    fn members(&self) -> Arc<Families>;
     /// Takes an input's committed state and flow from the next tick on, as
     /// the tick thread takes them: `views` hands `process` the state, and
     /// the input's fill or failed read as the lane does.
@@ -227,10 +232,11 @@ where
         }
         if !a.log.halts() {
             let mode = fpenv::is_set();
+            let members = a.history.members();
             let (ins, outs) = a.history.views();
             // A replayed tick has no records: its metric writes and log
             // records are dropped, and not counted.
-            let mut tick = Tick::new(range, times.start, ins, outs);
+            let mut tick = Tick::new(range, times.start, ins, outs).with_members(&members);
             let params = a.log.params();
             // A panic leaves the state as it leaves the tick thread's, which
             // goes on with it once its commands no longer halt.
@@ -367,7 +373,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use mfdk_describe::describe::{Fill, In, Video};
+    use mfdk_describe::describe::{Fill, In, InFamily, Video};
     use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
     use mfdk_describe::tick::{InputState, Read, Samples, SamplesMut, Source};
     use mfdk_mxl::flow::Format;
@@ -380,6 +386,8 @@ mod tests {
     const MS: u64 = 1_000_000;
     const TICK: u64 = 20 * MS;
     const IN: In<Video> = In::new("in");
+    /// A family whose one member is input 0.
+    const INS: InFamily<Video> = InFamily::new("ins", "in*");
 
     fn schedule() -> Schedule<Harness> {
         let timing = Timing {
@@ -516,6 +524,7 @@ mod tests {
         scratch: Scratch,
         /// The changes taken, each with the reads made before it.
         changes: Vec<(usize, Change)>,
+        members: Arc<Families>,
     }
 
     fn ring(oldest: u64, head: u64) -> Ring {
@@ -528,6 +537,10 @@ mod tests {
             got: Got(None, InputState::Live),
             scratch: Scratch,
             changes: Vec::new(),
+            members: Arc::new(Families {
+                inputs: [("ins".into(), vec!["in".into()])].into(),
+                outputs: Default::default(),
+            }),
         }
     }
 
@@ -601,6 +614,10 @@ mod tests {
             (&self.got, &mut self.scratch)
         }
 
+        fn members(&self) -> Arc<Families> {
+            self.members.clone()
+        }
+
         fn change(&mut self, change: Change) {
             if change.input == 0 {
                 self.got.1 = change.state;
@@ -612,12 +629,13 @@ mod tests {
         }
     }
 
-    /// A tick and the grain of input 0 it read.
+    /// A tick and the grain of input 0 it read, through the member that
+    /// names it.
     type Seen = (u64, Option<u64>);
 
     fn seen(t: &mut Tick<'_>) -> Seen {
         let k = t.index();
-        let got = match t.split().0.get(IN) {
+        let got = match t.split().0.get(INS.at(0)) {
             Read::Ready(bytes) => Some(u64::from_le_bytes(bytes.try_into().unwrap())),
             _ => None,
         };
@@ -690,6 +708,20 @@ mod tests {
         assert_eq!(history.reads[..2], [(0, 8..9), (1, 11..12)]);
         assert_eq!(log.advanced, [11, 12, 13]);
         assert_eq!(ran, [(11, Some(8)), (12, Some(9))]);
+    }
+
+    // A replayed tick names the booking's members as the tick thread's
+    // does: without them, the member that names input 0 reads nothing.
+    #[test]
+    fn a_replayed_tick_reaches_the_bookings_members() {
+        let inputs = [input(0)];
+        let clock = clocked(due(100), true);
+        let (_, ran, ..) = replay(&inputs, fails(13), ring(0, 100), 11, &clock);
+        assert_eq!(ran, [(11, Some(11)), (12, Some(12))]);
+        let mut history = ring(0, 100);
+        history.members = Arc::default();
+        let (_, ran, ..) = replay(&inputs, fails(13), history, 11, &clock);
+        assert_eq!(ran, [(11, None), (12, None)]);
     }
 
     // A read whose index aged out of the ring, or whose slot holds a later
