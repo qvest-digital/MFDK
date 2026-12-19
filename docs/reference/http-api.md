@@ -98,9 +98,9 @@ declares in `timing.modes`. An instant is written as IS-05 writes one,
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it |
 
 `late` is `earliest` or `reject`, by default what the command declares,
-and only `reject` for a command declared `late: reject`; [Commands in the
-log](../concepts/commands.md) says what each does, and what `expires`
-and `preempt` do.
+and only `reject` for a command declared `late: reject`; [Commands in
+the log](../concepts/commands.md) says what each does, and what
+`expires` and `preempt` do.
 
 The headers a command request reads:
 
@@ -209,7 +209,7 @@ The runtime builds the authenticator from the environment:
 | variable | |
 |---|---|
 | `MFDK_AUTH_MODE` | `oidc`, `token` or `off`; unset, every request is refused |
-| `MFDK_API_TOKEN`, `MFDK_API_TOKEN_PREVIOUS` | `token`, and `oidc` when set: a bearer equal to either is `operator` |
+| `MFDK_API_TOKEN`, `MFDK_API_TOKEN_PREVIOUS` | `token`, and `oidc` when set: a bearer equal to either is `operator`; the chart sets them in `oidc` only with `auth.token` |
 | `MFDK_OIDC_ISSUER`, `MFDK_OIDC_CLIENT_ID` | `oidc`: the issuer and this function's client |
 | `MFDK_OIDC_ALLOWED_CLIENTS` | further clients whose tokens are taken, comma separated |
 | `MFDK_OIDC_AGGREGATOR_AUDIENCE` | an audience that admits a token from any client |
@@ -224,7 +224,8 @@ The runtime builds the authenticator from the environment:
 
 `off` makes every request the admin's. It logs `auth.off` at start,
 sets `mfdk_auth_mode{mode="off"}`, which `MfdkAuthOff` alerts on, and
-every answer carries `MFDK-Auth: off`. A mode missing a variable it
+every answer carries `MFDK-Auth: off`. A replica's `/status` names the
+mode under `auth.mode`, `none` when it is unset. A mode missing a variable it
 needs refuses the start. Sign-in needs `MFDK_OIDC_CLIENT_SECRET`: a
 public client, without a secret, is not supported.
 
@@ -236,9 +237,9 @@ that carries one is judged by it alone.
 ```text
 header   alg RS*, PS*, ES256, ES384 or EdDSA; no crit; typ JWT or at+jwt
 key      by kid from the issuer's JWKS; fetched on first use and for a
-         kid not held, at most once in 10 s, requests waiting for a fetch
-         under way; a failed fetch, or one without a usable key, keeps
-         the keys
+         kid not held, at most once in 10 s, requests waiting for a
+         fetch under way; a failed fetch, or one without a usable key,
+         keeps the keys
 claims   no nonce, typ not ID; iss equal; exp and nbf within 60 s
          azp the client or an allowed one, then aud checked if set,
          else aud holding the aggregator audience
@@ -268,27 +269,31 @@ its ID token expires. `renewBy` lies 60 s before that, when the session
 holds a refresh token; from then `GET /auth/session` renews it with the
 refresh token and the role the issuer holds now. While the issuer
 cannot be reached, it answers 200 and the session serves requests for
-15 minutes past the expiry. A session ends by the issuer's refresh lifetime, else
-12 h, and at most 7 days after sign-in; a cookie above 3800 bytes
-drops its refresh token and lasts 8 h. A replica remembers 65536
-sessions signed out on it; another replica stops a signed-out session
-at its next renewal.
+15 minutes past the expiry. A session ends by the issuer's refresh
+lifetime, else 12 h, and at most 7 days after sign-in; a cookie above
+3800 bytes drops its refresh token and lasts 8 h. A replica remembers
+65536 sessions signed out on it; another replica stops a signed-out
+session at its next renewal.
 
 A request by cookie that changes state needs an `Origin` equal to the
 public origin, or `Sec-Fetch-Site: same-origin`.
 
 ### Audit
 
-Every `POST` with an established identity leaves one `audit` log
-record on the replica that received it, past the log rate limit:
+Every `POST` that passed its role and preempt checks leaves one
+`audit` log record on the replica that received it, past the log rate
+limit:
 `target`, `id`, the HTTP `status`, the `outcome`, and the principal's
 `issuer`, `subject`, `client` and `roles`. The outcome is what the
 client was answered: the record's status or the problem's code, or
 `abandoned` when the request ended before its answer, as when the
 client went away. A command answered `not_applied` can still commit.
 `mfdk_audit_records_dropped_total` counts records stdout refused. A
-request without an identity is an `auth.refused` record instead, under
-the event rate limit.
+request refused 401 or 403 is an `auth.refused` record instead, under
+the event rate limit: its `method`, `target` and `status`, and the
+principal's `issuer`, `subject` and `roles` when it has one. A `POST`
+refused for its body, its schema or the in-flight limit leaves
+neither.
 
 ## Records
 
