@@ -70,7 +70,7 @@ fn run(
 ) -> Vec<Option<u64>> {
     ticks
         .map(|k| {
-            r.step(c, k, t(k), &held).unwrap();
+            r.step(c, k, t(k), &held, None).unwrap();
             assert!(r.push(k, t(k), t(k)));
             match rx.take(k) {
                 Take::Params(p) => Some(*p),
@@ -450,7 +450,7 @@ impl Engine {
     /// Runs tick `k`: the params it took, `None` for a tick withheld, and
     /// the state after it, `None` for one not processed.
     fn tick(&mut self, k: u64) -> (Option<u64>, Option<u64>) {
-        self.r.step(&self.c, k, t(k), |_| false).unwrap();
+        self.r.step(&self.c, k, t(k), |_| false, None).unwrap();
         assert!(self.r.push(k, t(k), t(k)));
         let p = match self.rx.take(k) {
             Take::Params(p) => *p,

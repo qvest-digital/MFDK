@@ -501,22 +501,7 @@ impl Replica {
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
-        let (record, recorded) = Record::open(&PathBuf::from(need("MFDK_STORE")?).join("fault"))
-            .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        // A fault an earlier run recorded, which the reducer halts the
-        // restarted state on.
-        if let Some(r) = &recorded {
-            let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
-                format!("in {:?} at tick {}", c.stage, c.tick)
-            });
-            log::log(
-                events::FAULT_RECORD,
-                &format!("fault record: {:?} {call}", r.cause),
-                Value::Null,
-            );
-        }
-        let record: &'static Record = Box::leak(Box::new(record));
-        fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
+        let (record, recorded) = fault_record(&PathBuf::from(need("MFDK_STORE")?))?;
         timeline::guard(&store, known.clone()).map_err(exit)?;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
@@ -1353,6 +1338,29 @@ fn command_keys(component: &Value) -> BTreeMap<String, Vec<String>> {
 }
 
 /// The 32 bytes of a `sha256:<hex>` digest.
+/// Opens the fault record at `fault` in the store directory `dir`, logs a
+/// fault an earlier run recorded there, which the reducer halts the
+/// restarted state on, and installs the handler.
+pub(crate) fn fault_record(
+    dir: &std::path::Path,
+) -> Result<(&'static Record, Option<Recorded>), Exit> {
+    let (record, recorded) =
+        Record::open(&dir.join("fault")).map_err(|e| Exit::error(format!("fault record: {e}")))?;
+    if let Some(r) = &recorded {
+        let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
+            format!("in {:?} at tick {}", c.stage, c.tick)
+        });
+        log::log(
+            events::FAULT_RECORD,
+            &format!("fault record: {:?} {call}", r.cause),
+            Value::Null,
+        );
+    }
+    let record: &'static Record = Box::leak(Box::new(record));
+    fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
+    Ok((record, recorded))
+}
+
 pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
     let hex = s.strip_prefix("sha256:")?;
     let mut out = [0u8; 32];

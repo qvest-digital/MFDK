@@ -32,8 +32,9 @@ pub enum Cmd {
     #[mfdk(name = "add", keys = ["/value"], affects = [OUT])]
     Add { by: u32 },
     /// Waits in `reduce` at [`REDUCE`] for `at` 0 and at [`RETAKE`] for
-    /// 2, panics in `reduce` for 3, and for any other leaves a state whose
-    /// `derive` waits at [`DERIVE`].
+    /// 2, panics in `reduce` for 3, aborts the process in `reduce` for 5,
+    /// and for any other leaves a state whose `derive` waits at
+    /// [`DERIVE`].
     #[mfdk(name = "park", keys = ["/value"], affects = [OUT])]
     Park { at: u32 },
 }
@@ -136,6 +137,7 @@ impl Component for Counter {
             Cmd::Park { at: 0 } => REDUCE.wait(),
             Cmd::Park { at: 2 } => RETAKE.wait(),
             Cmd::Park { at: 3 } => panic!("reduce faults on park 3"),
+            Cmd::Park { at: 5 } => std::process::abort(),
             Cmd::Park { .. } => s.value = PARKED,
         }
         Ok(())

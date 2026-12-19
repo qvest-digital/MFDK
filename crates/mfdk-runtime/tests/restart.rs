@@ -61,7 +61,7 @@ fn snapshot(through: u64) -> Vec<u8> {
     let mut r =
         Reducer::<Counter>::new(&c.lock().unwrap(), &CONFIG, at, &Harness, (feeder, told)).unwrap();
     for k in 0..=through {
-        r.step(&c, k, t(k), |_| false).unwrap();
+        r.step(&c, k, t(k), |_| false, None).unwrap();
     }
     c.into_inner().unwrap().encode()
 }
@@ -97,7 +97,7 @@ fn child() -> bool {
     let mut r =
         Reducer::<Counter>::new(&c.lock().unwrap(), &CONFIG, at, &Harness, (feeder, told)).unwrap();
     if let Some(fault) = &recorded {
-        r.restart(&c, fault, |_| false).unwrap();
+        r.restart(&c, fault, |_| false, None).unwrap();
     }
     let (faults, _) = ring(4);
     let (skips, _) = ring(64);
@@ -105,7 +105,7 @@ fn child() -> bool {
     let mut catch = Catch::new(record, view, (faults, skips), applied);
     let mut armed = catch.arm().unwrap();
     for k in first..12 {
-        r.step(&c, k, t(k), |_| false).unwrap();
+        r.step(&c, k, t(k), |_| false, None).unwrap();
         assert!(r.push(k, t(k), t(k)));
         if let Take::Params(&p) = taker.take(k) {
             catch.call(&mut armed, t(k), || {

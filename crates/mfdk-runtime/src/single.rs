@@ -6,7 +6,9 @@
 //! command's or an observation of an input, is appended to the
 //! [`Journal`] and `fdatasync`ed before it is applied to the timeline
 //! and before its command is answered. A restart replays the journal into
-//! the timeline, from its snapshot when it has one.
+//! the timeline, from its snapshot when it has one. A fatal signal in
+//! `reduce` is written to a fault record beside the journal, which the
+//! restart halts on.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,6 +27,7 @@ use mfdk_replica::observe::{Liveness, Observed};
 use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
+use mfdk_rt::fault::{Record, Recorded};
 use mfdk_time::{IndexMath, Rate};
 use openraft::{CommittedLeaderId, LogId};
 use serde_json::Value;
@@ -34,7 +37,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::arrivals::{Seen, own, records};
 use crate::exit::Exit;
 use crate::replica::api::{self, Alone, Fixed};
-use crate::replica::{Live, digest, exit};
+use crate::replica::{Live, digest, exit, fault_record};
 
 /// What a singleton's log starts from.
 pub struct Start<'a> {
@@ -55,6 +58,13 @@ pub struct Start<'a> {
 
 pub struct Single {
     pub commands: Live,
+    /// The fault record beside the journal, which a fatal signal in a
+    /// `reduce` call the reducer thread entered writes before the process
+    /// exits.
+    pub record: &'static Record,
+    /// The fault the record held at start, which the reducer halts the
+    /// replayed state on.
+    pub recorded: Option<Recorded>,
     journal: Journal,
     liveness: Liveness,
     leader: Option<Leader>,
@@ -100,8 +110,8 @@ fn at(index: u64) -> LogId<u64> {
 
 impl Single {
     /// Opens the journal in `MFDK_STORE` and replays it into the
-    /// timeline, then serves the command API when `MFDK_API_LISTEN` is
-    /// set.
+    /// timeline, opens the fault record there and installs its handler,
+    /// then serves the command API when `MFDK_API_LISTEN` is set.
     pub fn start(start: Start<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Single, Exit> {
         let dir =
             PathBuf::from(var("MFDK_STORE").ok_or_else(|| Exit::refused("MFDK_STORE is not set"))?);
@@ -116,6 +126,7 @@ impl Single {
         let mut commands = Commands::new(known.clone(), start.config_hash, decls.clone());
         commands.follow(start.followed.clone());
         bind(&dir, &start.config_hash)?;
+        let (record, recorded) = fault_record(&dir)?;
         let (journal, found) = Journal::open(&dir)
             .map_err(|e| Exit::error(format!("journal {}: {e}", dir.display())))?;
         if let Some((index, state)) = &found.snapshot {
@@ -138,6 +149,8 @@ impl Single {
         let (own, calls) = mpsc::channel(1024);
         let mut single = Single {
             commands: Live::new(commands),
+            record,
+            recorded,
             applied: Arc::new(AtomicU64::new(journal.last())),
             journal,
             liveness: Liveness::new(start.tau),

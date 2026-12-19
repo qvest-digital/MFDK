@@ -191,7 +191,7 @@ where
         let taken = self
             .replay
             .advance(start, live, unresolved, committed, |due| {
-                let reduced = reduction.reduce(due);
+                let reduced = reduction.reduce(due, None);
                 changed = reduced.state.is_some();
                 reduced
             });

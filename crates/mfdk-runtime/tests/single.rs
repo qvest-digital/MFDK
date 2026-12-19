@@ -1,10 +1,14 @@
 //! A singleton takes commands through its journal: it stamps and applies
 //! a REST command at its tick, and a restart on the same directory
-//! replays the command.
+//! replays the command. A fatal signal in `reduce` is a child process
+//! that dies of it, restarted on the same directory.
 
 mod common;
 
 use std::io::{Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +17,7 @@ use common::function::{Config, Counter};
 use common::{STUCK, TIMING, descriptor};
 use mfdk_describe::describe::Domain;
 use mfdk_replica::exchange::tai_now;
+use mfdk_rt::fault::{Cause, Record, Stage};
 use mfdk_rt::params::{Take, Taker, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_runtime::arrivals::Seen;
@@ -23,6 +28,10 @@ use mfdk_time::{Harness, IndexMath, Rate};
 use serde_json::{Value, json};
 
 const CONFIG: Config = Config { level: 0 };
+/// Set in a child process to the directory it runs on.
+const CHILD: &str = "MFDK_SINGLE_CHILD";
+/// Set in a child process to `crash` or `restart`.
+const PHASE: &str = "MFDK_SINGLE_PHASE";
 
 fn rate() -> Rate {
     Rate::new(50, 1).unwrap()
@@ -232,4 +241,81 @@ fn a_journal_of_another_config_hash_is_refused() {
     run(dir.path()).end();
     let refused = start(dir.path(), [2; 32]).err().expect("refused");
     assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
+}
+
+/// In a child process: a singleton on the directory [`CHILD`] names. In
+/// the `crash` phase it sets the value to 4, then posts the command whose
+/// `reduce` aborts the process. In the `restart` phase it runs on until
+/// the Void let the ticks run on, then starts again without the fault
+/// record, from the journal alone. Returns false in the parent.
+fn child() -> bool {
+    let Some(dir) = std::env::var_os(CHILD) else {
+        return false;
+    };
+    let dir = Path::new(&dir);
+    // No core file: the child dies on purpose.
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `none` is a valid rlimit.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) }, 0);
+    // A stuck child dies of SIGALRM instead of hanging the case.
+    // SAFETY: alarm only schedules the signal.
+    unsafe { libc::alarm(180) };
+    let mut single = run(dir);
+    if std::env::var(PHASE).unwrap() == "crash" {
+        assert_eq!(post(single.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+        assert_eq!(single.params(single.first + 100), 4);
+        post(single.api, "park", r#"{"args": {"at": 5}}"#);
+        std::thread::sleep(STUCK);
+    } else {
+        let ran = single.params(single.first + 150);
+        assert_eq!(ran, 4, "the Void let ticks run on");
+        single.end();
+        std::fs::remove_file(dir.join("fault")).unwrap();
+        let mut replayed = run(dir);
+        let first = replayed.first;
+        assert_eq!(replayed.params(first), 4, "the journal holds the Void");
+        replayed.end();
+    }
+    std::process::exit(0);
+}
+
+/// Runs case `name` as a child in phase `phase` on `dir`: the signal it
+/// died of, if one killed it.
+fn spawn(name: &str, dir: &Path, phase: &str) -> Option<i32> {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, dir)
+        .env(PHASE, phase)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.signal().is_none() {
+        assert_eq!(out.status.code(), Some(0), "{phase}: {stderr}");
+    }
+    out.status.signal()
+}
+
+// A command whose `reduce` aborts the process is recorded in the fault
+// record beside the journal before the process dies. The restart replays
+// the journal, halts on the record before the command applies again, and
+// journals the fault Void the singleton decides as its own leader: the
+// value stays 4, the ticks run on, and a start from the journal alone
+// does not apply the command either.
+#[test]
+fn a_crash_in_reduce_is_recorded_and_the_restart_voids_the_command() {
+    if child() {
+        return;
+    }
+    let name = "a_crash_in_reduce_is_recorded_and_the_restart_voids_the_command";
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(spawn(name, dir.path(), "crash"), Some(libc::SIGABRT));
+    let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
+    let recorded = recorded.expect("the crash is recorded");
+    assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
+    let call = recorded.call.expect("in a call");
+    assert_eq!((call.stage, call.count), (Stage::Reduce, 1));
+    assert_eq!(spawn(name, dir.path(), "restart"), None, "no crash again");
 }
