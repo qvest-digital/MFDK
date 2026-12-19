@@ -1,0 +1,7 @@
+{
+  "range": [0, 9600],
+  "config": {"channels": 2},
+  "members": {"audio-in": ["audio-in-00", "audio-in-01"]},
+  "inputs": {"audio-in-00": "index-stamp@1", "audio-in-01": "index-stamp@1"},
+  "commands": [{"at": 4800, "set_gain": {"ch": 1, "db_q8": -1536, "ramp_ms": 50}}]
+}
