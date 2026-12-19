@@ -1,5 +1,7 @@
 # Generated from mfdk.descriptor.json; do not edit.
 affinity: {}
+auth:
+  mode: ""
 config:
   channels: 2
   gain: 0
@@ -62,6 +64,18 @@ nmos:
   clusterSeed: ""
   registry: ""
 nodeSelector: {}
+oidc:
+  aggregatorAudience: ""
+  allowedClients: []
+  audience: ""
+  clientId: ""
+  clientSecret: ""
+  defaultRole: "none"
+  issuer: ""
+  roleClaim: "roles"
+  roleMap: {}
+  scopes: "openid"
+  trustBundle: ""
 redundancy:
   enabled: false
 replicaCount: 1

@@ -314,8 +314,9 @@ restarts on an empty store and draws a new incarnation keeps its entry.
 
 A variable unset or a value it cannot read refuses the start, exit 78.
 The chart renders none of them but `MFDK_PEERS`, which it sets to the
-peer Service, and `MFDK_API_LISTEN`, which it sets to the `api` port,
-so an engine it deploys refuses the start.
+peer Service, `MFDK_API_LISTEN`, which it sets to the `api` port, and
+those of `auth.mode` ([Chart](../reference/chart.md)), so an engine it
+deploys refuses the start.
 
 ## Threads
 

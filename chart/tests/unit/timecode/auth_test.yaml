@@ -1,0 +1,94 @@
+suite: timecode command API sign-in
+templates: [templates/function.yaml]
+release: {name: r, namespace: ns1}
+values: [modes/cluster.yaml, modes/timecode/n.yaml]
+tests:
+  - it: sets no mode by default, so the API refuses every request
+    documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_AUTH_MODE, value: oidc}
+      - notExists: {path: 'spec.template.spec.containers[0].env[?(@.name == "MFDK_AUTH_MODE")]'}
+  - it: hands the issuer and the role mapping to the engines
+    set: &oidc
+      auth: {mode: oidc}
+      oidc:
+        issuer: https://issuer.test
+        clientId: fn
+        roleMap: {fn-operator: operator}
+        allowedClients: [bridge, automation]
+      ingress: {httproute: {enabled: false}}
+    documentSelector: *engine
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: MFDK_AUTH_MODE, value: oidc}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: MFDK_OIDC_ISSUER, value: "https://issuer.test"}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: MFDK_OIDC_ROLE_MAP, value: '{"fn-operator":"operator"}'}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: MFDK_OIDC_ALLOWED_CLIENTS, value: "bridge,automation"}}
+      - notExists: {path: 'spec.template.spec.containers[0].env[?(@.name == "MFDK_PUBLIC_ORIGIN")]'}
+      - notExists: {path: 'spec.template.spec.volumes[?(@.name == "session-keys")]'}
+  - it: signs browsers in at the route's host with kept session keys
+    set:
+      <<: *oidc
+      oidc: {issuer: "https://issuer.test", clientId: fn, clientSecret: s3}
+      ingress: {httproute: {enabled: true}, clusterDomain: example.test}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_PUBLIC_ORIGIN, value: "https://r-ns1-fn.example.test"}
+        documentSelector: *engine
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_OIDC_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: r-tcgen-auth, key: client-secret}}}
+        documentSelector: *engine
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: session-keys, secret: {secretName: r-tcgen-session-key}}
+        documentSelector: *engine
+      - equal: {path: data.client-secret, value: czM=}
+        documentSelector: {path: metadata.name, value: r-tcgen-auth}
+      - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
+        documentSelector: {path: metadata.name, value: r-tcgen-session-key}
+      - exists: {path: data.k1}
+        documentSelector: {path: metadata.name, value: r-tcgen-session-key}
+  - it: mounts a trust bundle for an issuer under a private CA
+    set:
+      <<: *oidc
+      oidc: {issuer: "https://issuer.test", clientId: fn, trustBundle: PEM}
+      ingress: {httproute: {enabled: false}}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_OIDC_TRUST, value: /etc/mfdk/oidc/trust.pem}
+        documentSelector: *engine
+      - equal: {path: 'data["trust.pem"]', value: UEVN}
+        documentSelector: {path: metadata.name, value: r-tcgen-auth}
+  - it: keeps a generated instance token for the token mode
+    set: {auth: {mode: token}}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_API_TOKEN, valueFrom: {secretKeyRef: {name: r-tcgen-api, key: token}}}
+        documentSelector: *engine
+      - exists: {path: data.token}
+        documentSelector: {path: metadata.name, value: r-tcgen-api}
+  - it: refuses an oidc mode without its issuer
+    set: {auth: {mode: oidc}}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: auth.mode oidc needs oidc.issuer and oidc.clientId"}
+  - it: refuses browser sign-in without a client secret
+    set:
+      <<: *oidc
+      ingress: {httproute: {enabled: true}, clusterDomain: example.test}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: browser sign-in needs oidc.clientSecret"}
+  - it: refuses sign-in off behind a route
+    set:
+      auth: {mode: "off"}
+      ingress: {httproute: {enabled: true}, clusterDomain: example.test}
+    asserts:
+      - failedTemplate: {errorMessage: "mfdk: auth.mode off with an HTTPRoute admits everybody as the admin"}
+  - it: refuses an unknown mode
+    set: {auth: {mode: "on"}}
+    asserts:
+      - failedTemplate: {errorPattern: "auth"}

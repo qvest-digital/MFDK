@@ -150,6 +150,7 @@ spec:
         {{- if $replicated }}
         - name: MFDK_API_LISTEN
           value: "0.0.0.0:8080"
+        {{- with include "mfdk.authEnv" . | trim }}{{ . | nindent 8 }}{{- end }}
         {{- end }}
         - name: MFDK_MODE
           value: {{ $mode | quote }}
@@ -199,6 +200,7 @@ spec:
         {{- if $replicated }}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
         - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
+        {{- with include "mfdk.authMounts" . | trim }}{{ . | nindent 8 }}{{- end }}
         {{- end }}
         - {name: mxl, mountPath: /run/mxl}
   volumes:
@@ -222,6 +224,7 @@ spec:
       secret: {secretName: {{ include "mfdk.caName" . }}}
     - name: peer-tls
       secret: {secretName: {{ include "mfdk.tlsName" . }}}
+    {{- with include "mfdk.authVolumes" . | trim }}{{ . | nindent 4 }}{{- end }}
     {{- end }}
     - name: mxl
       {{- if .Values.mxl.csi.enabled }}
