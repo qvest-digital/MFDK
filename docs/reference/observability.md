@@ -240,6 +240,8 @@ itself, so the scrape renames none.
 | alert | severity | fires when |
 |---|---|---|
 | `MfdkDown` | critical | a scrape target of the release is down for 2 min |
+| `MfdkNotReady` | warning | a pod of the release is not Ready for 5 min; reads kube-state-metrics |
+| `MfdkForeignWriter` | critical | a container of the release last exited 73, a second writer of its member flow, kept for 15 min; reads kube-state-metrics |
 | `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
 | `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
 | `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |

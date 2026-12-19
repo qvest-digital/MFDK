@@ -43,6 +43,16 @@ tests:
         values: '1x12 _x107'
       - series: 'kube_statefulset_status_current_revision{namespace="a", statefulset="q", revision="q-2"}'
         values: '_x12 1x107'
+      # r-0 is not Ready until 6m45s, and its container's last exit
+      # reads 73 from 1m to 2m45s; q-0 stays Ready and last exited 0.
+      - series: 'kube_pod_status_ready{namespace="a", pod="r-0", condition="true"}'
+        values: '0x28 1x40'
+      - series: 'kube_pod_status_ready{namespace="a", pod="q-0", condition="true"}'
+        values: '1x68'
+      - series: 'kube_pod_container_status_last_terminated_exitcode{namespace="a", pod="r-0", container="c"}'
+        values: '_x4 73x8 0x40'
+      - series: 'kube_pod_container_status_last_terminated_exitcode{namespace="a", pod="q-0", container="c"}'
+        values: '0x52'
       - series: 'mfdk_replica_process_fault_unattributed{namespace="a", release="r", pod="r-0"}'
         values: '0 1x4 0x20'
       - series: 'mfdk_replica_process_fault_unattributed{namespace="a", release="q", pod="q-0"}'
@@ -89,6 +99,23 @@ tests:
         alertname: MfdkDown
         exp_alerts:
           - exp_labels: {severity: critical, namespace: a, release: r}
+      - {eval_time: 3m, alertname: MfdkNotReady, exp_alerts: []}
+      - eval_time: 6m
+        alertname: MfdkNotReady
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 9m, alertname: MfdkNotReady, exp_alerts: []}
+      - {eval_time: 30s, alertname: MfdkForeignWriter, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MfdkForeignWriter
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: r}
+      # Exit 73 last read at 2m45s, and kept firing for 15 min after.
+      - eval_time: 15m
+        alertname: MfdkForeignWriter
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: a, release: r}
+      - {eval_time: 20m, alertname: MfdkForeignWriter, exp_alerts: []}
       - {eval_time: 4m, alertname: MfdkDeadlineMisses, exp_alerts: []}
       - eval_time: 10m
         alertname: MfdkDeadlineMisses

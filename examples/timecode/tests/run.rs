@@ -109,20 +109,40 @@ fn flow_dir(b: &Booking, id: &str) -> PathBuf {
 }
 
 // The process writes its flow and turns ready; a SIGTERM turns it unready,
-// removes the flow and ends it with exit 0, well within T_drain.
+// /readyz while it still answers, removes the flow and ends it with exit
+// 0, well within T_drain.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_sigterm_removes_the_flow_and_exits_clean() {
     let b = Booking::new("term");
     let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);
-    wait_for(&lines, "mfdk: ready");
+    let said = wait_for(&lines, "mfdk: ready");
     assert!(flow_dir(&b, FLOW).is_dir());
+    let ops = said
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap()
+        .to_owned();
+    assert_eq!(ops_code(&ops, "/readyz"), Some(200));
+    // /readyz, read without pause until nothing answers there.
+    let probe = thread::spawn(move || {
+        let mut codes = Vec::new();
+        while let Some(code) = ops_code(&ops, "/readyz") {
+            if codes.last() != Some(&code) {
+                codes.push(code);
+            }
+        }
+        codes
+    });
     // SAFETY: kill reads its two integer arguments.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     wait_for(&lines, "mfdk: not ready");
     assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
     assert!(!flow_dir(&b, FLOW).exists());
+    // Unready from the signal on, while it still answers.
+    let codes = probe.join().unwrap();
+    assert_eq!(codes.last(), Some(&503), "{codes:?}");
 }
 
 // An MXL domain the process cannot open at start is a dependency it cannot
@@ -221,7 +241,8 @@ fn a_producing_singleton_serves_its_metrics() {
         .lines()
         .find(|l| l.starts_with("mfdk_build_info{"))
         .unwrap();
-    assert!(info.contains("function=\"tcgen\""), "{info}");
+    // The scrape target's label carries the function.
+    assert!(!info.contains("function="), "{info}");
     let sha = info
         .split("libmxl_sha256=\"")
         .nth(1)

@@ -9,6 +9,28 @@ groups:
         expr: min by (namespace, release) (up{function!=""}) == 0
         for: 2m
         labels: {severity: critical}
+      # kube-state-metrics: a pod of the release that is not Ready. The
+      # scrape reaches a pod that is not ready too.
+      - alert: MfdkNotReady
+        expr: |
+          max by (namespace, release) (
+            mfdk_build_info
+            and on (namespace, pod)
+            (kube_pod_status_ready{condition="true"} == 0)
+          )
+        for: 5m
+        labels: {severity: warning}
+      # kube-state-metrics: a container of the release last exited 73, a
+      # second writer of its member flow.
+      - alert: MfdkForeignWriter
+        expr: |
+          max by (namespace, release) (
+            mfdk_build_info
+            and on (namespace, pod)
+            (kube_pod_container_status_last_terminated_exitcode == 73)
+          )
+        keep_firing_for: 15m
+        labels: {severity: critical}
       - alert: MfdkDeadlineMisses
         expr: |
           sum by (namespace, release) (rate(mfdk_tick_deadline_misses_total[5m]))
