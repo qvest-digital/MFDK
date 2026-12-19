@@ -47,7 +47,8 @@ holds.
 - [Commands in the log](concepts/commands.md): a command from receipt to
   its apply point, admission, dedup and timing.
 - [Command HTTP API](reference/http-api.md): the routes, the checks
-  before the log, the problem registry and the OpenAPI document.
+  before the log, the problem registry, the OpenAPI document and the
+  view stream.
 - [The live reducer](concepts/reducer.md): applying committed commands to
   the live state and feeding the params each tick reads.
 

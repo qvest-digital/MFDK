@@ -75,10 +75,21 @@ pub fn descriptor(class: &str) -> Value {
         "function": {"name": "test"},
         "components": [{
             "name": "test",
-            "state": {"class": class, "maxBytes": MAX_STATE, "type": {"struct": {"value": {"u32": {}, "default": 0}}}},
+            "state": {"class": class, "maxBytes": MAX_STATE, "type": state_type()},
             "commands": commands,
         }],
     })
+}
+
+/// The test component's state type: a value, counts by name, and a
+/// count left out of the view.
+#[allow(dead_code)]
+pub fn state_type() -> Value {
+    json!({"struct": {
+        "value": {"u32": {}, "default": 0},
+        "names": {"map": {"key": {"string": {"maxLen": 4}}, "value": {"u32": {}}}, "default": {}},
+        "hidden": {"u32": {}, "default": 0, "view": "skip"},
+    }})
 }
 
 /// The voters of a set and what each needs to start.
