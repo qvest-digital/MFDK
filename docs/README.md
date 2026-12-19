@@ -29,6 +29,9 @@ holds.
 
 - [Golden rows and `mfdk bless`](concepts/goldens.md): the offline
   harness, scenarios, golden rows per target triple, and the bless flow.
+- [Kind runner](reference/kind.md): the scratch kind cluster of a
+  checkout, the function releases and their handle, the kind cases and
+  their report.
 
 ## Run it
 
