@@ -256,13 +256,15 @@ rule 4, forming, fresh       -> take the epoch, initialise every slot
 
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.
-Its apply point is `2g + w` past that instant, and no earlier than one
-lead cap after the leader writes the entry, so the entry commits before
-any reducer steps the tick it names. Its start tick is the first tick
-that starts at or after that apply point. An engine whose reducer knows
-the entry by its step for the start tick withholds every tick before it
-and resets its lane there to the function's default state, since no
-member holds another to hand over
+Its apply point is `2g + w` past that instant, and no earlier than the
+booking's write-ahead (`timing.aheadMs`) plus the larger of one lead cap
+and `2g + w` after the leader writes the entry: the lead cap so the
+entry commits before any reducer steps the tick it names, ahead of the
+clock by the write-ahead, and `2g + w` so no index the old group wrote
+ahead lies at or past the start tick. Its start tick is the first tick that starts at or after that apply point.
+An engine whose reducer knows the entry by its step for the start tick
+withholds every tick before it and resets its lane there to the
+function's default state, since no member holds another to hand over
 ([reducer](reducer.md#restart-empty)). One whose reducer knows it later
 resets nothing and joins like any joiner. A leader that finds the start
 tick `2g + w` past, itself unbuilt and no built peer to join from,
