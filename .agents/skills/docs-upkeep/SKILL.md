@@ -96,17 +96,3 @@ From the repository's root:
 python3 .agents/skills/docs-upkeep/scripts/docs_check.py
 python3 -m unittest discover -s .agents/skills/docs-upkeep/scripts
 ```
-
-## Code health
-
-desloppify scans code for health issues. Its language plugins, which
-`desloppify langs` lists, include none for Markdown, so it does not read
-the docs. Run release 1.0 on the code from the checkout's root:
-
-```sh
-uvx desloppify@1.0 exclude .claude/worktrees/
-uvx desloppify@1.0 scan --path . --no-badge
-```
-
-It keeps its state in `.desloppify/`, which git ignores. The docs are held
-by the review, the cold read and the lint.

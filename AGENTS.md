@@ -54,6 +54,10 @@ The main checkout is for reading only.
   cargo clippy --workspace --all-targets --locked -- -D warnings
   cargo test --workspace --locked
   ```
+- A code-health scan runs desloppify 1.0 from the checkout's root,
+  `uvx desloppify@1.0 scan --path . --no-badge` after
+  `uvx desloppify@1.0 exclude .claude/worktrees/`; `.desloppify/` holds
+  its state and stays untracked.
 
 ## Tests
 
