@@ -225,7 +225,8 @@ or CI changed, builds
 the builder on each arch and runs
 `images/builder_test.sh` in it: a check that its `mfdk` names the
 commit, `mfdk new --arch all` on the checkout, which blesses the
-scaffold's rows for both triples, `mfdk bless --dry-run --arch all` on
+scaffold's rows for both triples, `mfdk check` on that scaffold, which
+builds both triples, `mfdk bless --dry-run --arch all` on
 the timecode example, whose other-arch rows run under qemu-user, and
 the C timecode generator built for both triples, whose descriptors
 must be the same bytes. It then scaffolds a function with the builder's

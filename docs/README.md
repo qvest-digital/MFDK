@@ -29,6 +29,9 @@ holds.
 
 - [Golden rows and `mfdk bless`](concepts/goldens.md): the offline
   harness, scenarios, golden rows per target triple, and the bless flow.
+- [`mfdk check`](reference/check.md): a function's checks in one run,
+  the steps and their ids, the results and the report, the exit codes,
+  and the merge of the CI cells' reports.
 
 ## Run it
 

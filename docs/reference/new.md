@@ -60,7 +60,7 @@ same. A step that fails after the first file is written removes what
 | `mfdk.descriptor.json`, `mfdk.lock.json` | blessed |
 | `tests/golden/count.json` and its rows | one scenario with a command |
 | `Dockerfile`, `.dockerignore` | the function's image: built in the builder image at the pin for the target platform, its binary given `cap_ipc_lock` and `cap_sys_nice`, on the runtime image at the pin; the build arguments `BUILDER` and `RUNTIME` name other images |
-| `.github/workflows/ci.yml` | a native cell per arch in the builder image: fmt, clippy, tests and the golden dry run |
+| `.github/workflows/ci.yml` | a native cell per arch in the builder image running fmt and [`mfdk check`](check.md), uploading its report and native golden rows, and a job merging the cells' reports |
 | `.github/release-please-*.json`, `renovate.json` | release-please, tags `v<version>`, and Renovate |
 | `rust-toolchain.toml` | the MFDK's toolchain |
 
