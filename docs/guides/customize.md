@@ -35,8 +35,9 @@ running replica set depends on its class:
 The mode is chosen per booking where the function's profile offers more
 than one. `redundancy.enabled: true` runs lockstep N; adding
 `redundancy.witness: true` runs 2 + W;
-[Chart](../reference/chart.md#modes) has the keys. The mode of a running
-booking does not change:
+[Chart](../reference/chart.md#modes) has the keys. The witness pod of a
+2 + W booking runs `ghcr.io/qvest-digital/mfdk-witness`, which is not
+published yet. The mode of a running booking does not change:
 
 ```sh
 helm upgrade timecode chart/fixtures/timecode -f target/timecode-values.yaml --set redundancy.enabled=true
