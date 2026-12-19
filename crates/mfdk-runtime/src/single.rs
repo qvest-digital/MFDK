@@ -22,7 +22,6 @@ use mfdk_replica::journal::Journal;
 use mfdk_replica::leader::{Forward, Leader};
 use mfdk_replica::net::CommandCall;
 use mfdk_replica::observe::{Liveness, Observed};
-use mfdk_replica::report::Role;
 use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
@@ -143,7 +142,7 @@ impl Single {
             journal,
             liveness: Liveness::new(start.tau),
             leader: None,
-            contact: Contact::new(me, Role::Engine, start.timing),
+            contact: Contact::alone(me, start.timing),
             calls,
             own,
             parked: BTreeMap::new(),

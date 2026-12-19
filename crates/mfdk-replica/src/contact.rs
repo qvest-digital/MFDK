@@ -360,6 +360,18 @@ impl Contact {
     /// // With no configuration, no tick passes the fence.
     /// assert!(!contact.passed(0, 20_000_000, 30_000_000, 40_000_000));
     /// ```
+    /// The contact core of a singleton: a configuration of one engine,
+    /// itself, with no peer.
+    pub fn alone(me: NodeId, timing: Timing) -> Contact {
+        let mut contact = Contact::new(me, Role::Engine, timing);
+        let mut voters = Fixed::new();
+        let _ = voters.push(me);
+        let mut config = Config::default();
+        let _ = config.sets.push(voters);
+        contact.set_config(config, &[]);
+        contact
+    }
+
     pub fn new(me: NodeId, role: Role, timing: Timing) -> Contact {
         let mut timings = Vec::with_capacity(16);
         timings.push(((0, 0), timing));
@@ -3249,6 +3261,13 @@ mod tests {
             c.sets.push(Fixed::from_slice(set).unwrap()).unwrap();
         }
         c
+    }
+
+    // A singleton's contact core counts one engine, itself, so a fault on
+    // a command is a majority of the engines.
+    #[test]
+    fn a_contact_of_one_counts_one_engine() {
+        assert_eq!(Contact::alone(1, T).engines(), 1);
     }
 
     /// Voters 1..=n in one configuration.
