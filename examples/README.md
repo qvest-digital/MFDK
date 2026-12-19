@@ -19,17 +19,22 @@ Rust one. [C ABI](../docs/reference/c-abi.md) explains it.
 
 ## Build and test
 
-These run on a Linux host with the Rust toolchain that
-`rust-toolchain.toml` pins, from the repository's root. Replace `gain`
-with any example.
+These run on Linux, amd64 or arm64, from the repository's root. Rust
+comes from [rustup](https://rustup.rs), which installs the toolchain
+`rust-toolchain.toml` pins on the first `cargo` command; the first build
+compiles the whole workspace. Each example's crate is
+`mfdk-example-<name>`: replace `gain` with any name from the table.
 
 ```sh
 cargo test --locked -p mfdk-example-gain
 ```
 
-Each test binary ends in a line starting `test result: ok.` The tests
-that run the function's binary as a process need libmxl, so they count as
-ignored: for gain, `tests/run.rs` ends in `1 passed; 0 failed; 3 ignored`.
+Each test binary prints a line starting `test result: ok.` The tests that
+run the function's binary as a process need libmxl, so they count as
+ignored: for gain, `tests/run.rs` prints `1 passed; 0 failed; 3 ignored`.
+Everything in this section runs on the host without libmxl, as CI's
+`rust` job runs `cargo test --workspace --locked` on a runner that has
+none.
 
 A binary prints its descriptor, the declaration as canonical JSON:
 
@@ -39,24 +44,46 @@ cargo run -q --locked -p mfdk-example-count -- --mfdk-describe
 
 ## With libmxl
 
-The process tests and the golden rows load libmxl from `/opt/mxl`, the
-domain runtime that [Domain runtime and
-BOM](../docs/reference/domain-runtime.md#building) builds. With it there,
-the process tests run with `--include-ignored`:
+The process tests and the golden rows load libmxl from
+`/opt/mxl/lib/libmxl.so.1`. Build the domain runtime, libmxl for this
+machine's arch, with Docker, buildx and [yq](https://github.com/mikefarah/yq) 4:
 
 ```sh
-cargo test --locked -p mfdk-example-gain --test run -- --include-ignored
+domain-runtime/build.sh runtime target/domain-runtime
 ```
 
-`mfdk bless --dry-run` computes an example's golden rows on this host's
-arch and compares them with the committed ones. timecode, gain and v210
-have golden rows:
+It writes `target/domain-runtime/opt/mxl`. The first build fetches and
+compiles libmxl and its dependencies; later ones come from Docker's cache.
+Only the commands of this section need libmxl. Run them in the image of
+CI's `golden` job, read from `.github/workflows/ci.yml`, with the tree
+mounted at `/opt/mxl`; rustup in it installs the toolchain
+`rust-toolchain.toml` pins, and nothing is written to the checkout:
 
 ```sh
-cargo run -q --locked -p mfdk-cli -- bless --dry-run --arch host \
-  --base origin/main --manifest-path examples/gain/Cargo.toml
+image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
+docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mxl:ro" \
+  -e CARGO_TARGET_DIR=/tmp/target -w /src "$image" \
+  cargo test --locked -p mfdk-example-gain --test run -- --include-ignored
+```
+
+It prints `test result: ok. 4 passed; 0 failed; 0 ignored`. Without
+libmxl at that path the tests panic with `DlOpen { desc:
+"/opt/mxl/lib/libmxl.so.1: cannot open ..." }`. A machine with the tree
+copied to `/opt/mxl`, which needs root, runs the same `cargo` commands
+without the container.
+
+`mfdk bless --dry-run` computes an example's golden rows on this
+machine's arch and compares them with the committed ones. timecode, gain
+and v210 have golden rows:
+
+```sh
+image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
+docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mxl:ro" \
+  -e CARGO_TARGET_DIR=/tmp/target -w /src "$image" sh -c \
+  'git config --global --add safe.directory /src && cargo run -q --locked -p mfdk-cli -- \
+    bless --dry-run --arch host --base origin/main --manifest-path examples/gain/Cargo.toml'
 ```
 
 It prints `1 rows computed, 0 differences` for gain.
 [Golden rows](../docs/concepts/goldens.md) explains rows and blessing.
-CI runs both commands in its `golden` job.
+CI runs both in its `golden` job.

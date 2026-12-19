@@ -36,8 +36,12 @@ flowchart LR
 
 `domain-runtime/build.sh TARGET DEST` builds a target of
 `domain-runtime/Dockerfile` with the BOM's pins for the arch of the Docker
-daemon, natively, and exports it to `DEST`. It needs Docker with buildx and
-yq 4; further arguments go to `docker buildx build`.
+daemon, natively, and exports it to `DEST`. It needs Docker with buildx,
+yq 4 and the network, which the first build uses to fetch libmxl's source
+and its vcpkg ports; further arguments go to `docker buildx build`. A
+process loads libmxl from `/opt/mxl`: [With
+libmxl](../../examples/README.md#with-libmxl) runs the tests against
+`DEST/opt/mxl` in a container.
 
 - `runtime` exports the domain runtime under `DEST/opt/mxl`: `lib/` with
   `libmxl.so*`, stripped of its symbol table, `include/mxl/`, pkg-config and CMake files, the licences of

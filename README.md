@@ -46,6 +46,23 @@ output.
   the runtime, witness and builder images:
   [Chart](docs/reference/chart.md), [Images](docs/reference/images.md).
 
+## Terms
+
+- **Flow, grain, sample:** an MXL flow is one stream; a video or data flow
+  is a series of grains, one per index, an audio flow a series of samples.
+- **Clock domain, tick:** the clock a function's ports run on, with a
+  rate, and one step of it; a 48 kHz audio input on a 50/1 domain reads
+  960 samples a tick.
+- **hard-rt, pull:** on a hard-rt domain the runtime owns the tick thread;
+  on a soft-rt pull domain the function's own loop asks for each tick.
+- **Booking:** one deployment of a function, with its values: parameters,
+  mode, and the flows its ports read and write.
+- **Engine, replica:** one process of a booking that computes the ticks;
+  the replicas of a set are its engines and, at 2 + W, the witness.
+- **Golden rows:** what a function computes for one scenario, as a hash
+  per output and of the state after each command, recorded per target
+  triple: [Golden rows](docs/concepts/goldens.md).
+
 ## How it fits together
 
 A function is four calls. `describe` declares it. `reduce` applies a
@@ -86,7 +103,9 @@ amd64 and arm64. The `mfdk` command line has one verb, `bless`.
 1. [Examples](examples/README.md): five small functions, from a tick
    counter to a function on a device, with the commands that test them.
 2. [Documentation](docs/README.md): every page, in learning order.
-3. [AGENTS.md](AGENTS.md): the rules for changing this repository.
+3. [`mfdk new`](docs/reference/new.md): the scaffold of a new function.
+4. For contributors only: [AGENTS.md](AGENTS.md), the rules for changing
+   this repository.
 
 ## Licence
 
