@@ -4,7 +4,8 @@ release: {name: r, namespace: ns1, upgrade: true}
 values: [modes/cluster.yaml, modes/timecode/n.yaml]
 # The mocked objects carry their numbers as strings, which the template
 # reads with int, since the mock client cannot copy an int. A lockstep
-# render is 14 documents without the gate Job, a singleton's 9.
+# render is 12 documents without the gate Job, as an upgrade renders no
+# CA Secret, a singleton's 9.
 tests:
   # A live set whose pod template is another than the render's, and the
   # ControllerRevision its current revision names, which holds the live
@@ -101,29 +102,29 @@ tests:
             name: r-tcgen
             namespace: ns1
             labels: {mfdk.qvest-digital.com/mode: n}
-            annotations: {mfdk.qvest-digital.com/template: 9059d3920c9fb2bfea169446e1618172ccd7598a643cd174ff2b6a665eb5ad18}
+            annotations: {mfdk.qvest-digital.com/template: 924d5e06a0761cc0931b547b9a1439120ad83839fedc88c84b4d69446a24bf3c}
           spec: {replicas: "3"}
     asserts:
-      - hasDocuments: {count: 14}
+      - hasDocuments: {count: 12}
   - it: renders no gate without a live set
     asserts:
-      - hasDocuments: {count: 14}
+      - hasDocuments: {count: 12}
   - it: renders no gate for values that park the booking
     kubernetesProvider: *live
     set: {replicaCount: 0}
     asserts:
-      - hasDocuments: {count: 14}
+      - hasDocuments: {count: 12}
   - it: renders no gate under skipOnce at the chart version rendered
     kubernetesProvider: *live
     set: {mfdk: {rollGate: {skipOnce: "1.0.0"}}}
     asserts:
-      - hasDocuments: {count: 14}
+      - hasDocuments: {count: 12}
   - it: gates an upgrade to a chart version skipOnce does not name
     kubernetesProvider: *live
     set: {mfdk: {rollGate: {skipOnce: "0.9.0"}}}
     asserts:
       - containsDocument: {kind: Job, apiVersion: batch/v1, any: true}
-      - hasDocuments: {count: 15}
+      - hasDocuments: {count: 13}
   - it: renders no gate for a singleton
     kubernetesProvider:
       scheme:
@@ -160,7 +161,7 @@ tests:
           metadata:
             name: r-tcgen-w
             namespace: ns1
-            annotations: {mfdk.qvest-digital.com/template: 0f16d68604822c516e1509615345a3b7ebdcbb2a6c972546456e4c27545685e2}
+            annotations: {mfdk.qvest-digital.com/template: 95c8d5a867bb8bce47d7c1220da283cda7a4ce3a141838d01d9a1b7311edd60d}
           spec: {replicas: "1"}
           status: {currentRevision: r-tcgen-w-5c8b}
         - apiVersion: apps/v1
@@ -192,7 +193,7 @@ tests:
             name: r-tcgen
             namespace: ns1
             labels: {mfdk.qvest-digital.com/mode: 2w}
-            annotations: {mfdk.qvest-digital.com/template: 1c9fe1f95b07ec678c6c24c7e164429d084db7c80f789ba8da478bb6fad76324}
+            annotations: {mfdk.qvest-digital.com/template: 7a6a75aee05a381da06cc13d06c144b80919a0bc58e370819cb0b1db8af64371}
           spec: {replicas: "2"}
         - apiVersion: apps/v1
           kind: StatefulSet

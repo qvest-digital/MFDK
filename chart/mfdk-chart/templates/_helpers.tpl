@@ -8,7 +8,6 @@
 {{- define "mfdk.markerName" -}}{{ include "mfdk.name" . }}-bootstrap{{- end -}}
 {{- define "mfdk.configName" -}}{{ .Release.Name }}-config{{- end -}}
 {{- define "mfdk.caName" -}}{{ include "mfdk.name" . }}-peer-ca{{- end -}}
-{{- define "mfdk.tlsName" -}}{{ include "mfdk.name" . }}-peer-tls{{- end -}}
 {{- define "mfdk.gateName" -}}{{ include "mfdk.name" . }}-mfdk-gate{{- end -}}
 
 {{/*
@@ -180,8 +179,8 @@ per booked port of an output family.
 
 {{/*
 A voter's replica environment: its listeners, store, instance id, every
-voter, itself included, as <slot>=<log address>/<contact address>, and
-its TLS files. Engines and the witness read the same list.
+voter, itself included, as <slot>=<log address>/<contact address>, its
+peer CA and its host. Engines and the witness read the same list.
 */}}
 {{- define "mfdk.replicaEnv" -}}
 {{- $root := . -}}
@@ -200,10 +199,8 @@ its TLS files. Engines and the witness read the same list.
   value: {{ printf "%s/%s" $root.Release.Namespace (include "mfdk.name" $root) }}
 - name: MFDK_PEERS
   value: {{ join "," $peers | quote }}
-- name: MFDK_TLS_CERT
-  value: /etc/mfdk/peer-tls/$(MFDK_POD_NAME).crt
-- name: MFDK_TLS_KEY
-  value: /etc/mfdk/peer-tls/$(MFDK_POD_NAME).key
-- name: MFDK_TLS_CA
-  value: /etc/mfdk/peer-ca/ca.crt
+- name: MFDK_PEER_CA
+  value: /etc/mfdk/peer-ca
+- name: MFDK_PEER_HOST
+  value: {{ include "mfdk.peerHost" (dict "root" $root "pod" "$(MFDK_POD_NAME)") }}
 {{- end -}}

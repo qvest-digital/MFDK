@@ -60,7 +60,7 @@ tests:
           value: {httpGet: {path: /startupz, port: ops}, periodSeconds: 2, timeoutSeconds: 1, failureThreshold: 30}
       - equal: {path: 'spec.template.spec.containers[0].readinessProbe.failureThreshold', value: 2}
       - equal:
-          path: spec.template.spec.volumes[5]
+          path: spec.template.spec.volumes[4]
           value: {name: mxl, csi: {driver: mxl.qvest-digital.com, volumeAttributes: {domain: d1, access: write}}}
   - it: gives a soft-rt engine Burstable resources with memory request equal to limit
     documentSelector: *engine
@@ -105,7 +105,7 @@ tests:
       networkPolicy: {enabled: false}
       monitoring: {serviceMonitor: {enabled: false}}
     asserts:
-      - hasDocuments: {count: 11}
+      - hasDocuments: {count: 10}
   - it: scrapes the client Service's ops port
     documentSelector: {path: kind, value: ServiceMonitor}
     asserts:
