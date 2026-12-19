@@ -563,13 +563,13 @@ fn the_outcome_is_hashed_without_a_grain() {
     assert_ne!(invalid.outputs, row!(Valid, SCENARIO).unwrap().outputs);
 }
 
+// The harness synthesises an audio input on the channels its caps hold,
+// so an input whose caps hold none cannot run.
 #[test]
-fn an_audio_port_is_refused() {
+fn an_audio_input_without_a_channel_count_is_refused() {
     let err = row!(Audible, SCENARIO).unwrap_err();
-    assert!(
-        matches!(&err, Error::Scenario(m) if m.starts_with("port mics: the harness does not run audio ports")),
-        "{err}"
-    );
+    let refused = "the declaration is refused: input mics: its caps hold no channel count";
+    assert!(matches!(&err, Error::Scenario(m) if m == refused), "{err}");
 }
 
 #[cfg(debug_assertions)]

@@ -998,6 +998,7 @@ dependencies = [
  "mfdk-example-timecode",
  "mfdk-golden",
  "mfdk-macros",
+ "mfdk-mxl",
  "mfdk-rt",
  "mfdk-runtime",
  "mfdk-time",
