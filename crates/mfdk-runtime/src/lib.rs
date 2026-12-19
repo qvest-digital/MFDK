@@ -1449,8 +1449,8 @@ where
                         if d.timed_out() {
                             obs.gate_timed_out();
                         }
-                        report_ready(false);
                         obs.health.drain();
+                        report_ready(false);
                         unfinished = left;
                         stop.store(true, Ordering::Release);
                         let now = Instant::now();
@@ -1481,8 +1481,8 @@ where
                         draining = Some((d, signalled));
                     }
                     None => {
-                        report_ready(false);
                         obs.health.drain();
+                        report_ready(false);
                         // The last page, as the loop publishes no more.
                         let clock = ClockStatus::read(&math).ok();
                         let rt = (threads.strict, threads.require_fifo);
@@ -1610,7 +1610,6 @@ where
                 kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
             });
             let is_ready = !unready && threads.fifo() && ready(&schedule, settled.newest, now);
-            report_ready(is_ready);
             let probed = match &replica {
                 None => is_ready,
                 Some((r, _)) => {
@@ -1618,7 +1617,10 @@ where
                     probed(&mut probe, is_ready, majority, now)
                 }
             };
+            // Published before a change is logged: a singleton's /readyz
+            // answers as its last readiness line says.
             obs.health.set_ready(probed);
+            report_ready(is_ready);
             if !matches!(obs.lifecycle(), Some("draining" | "restart_wait")) {
                 obs.set_lifecycle(match () {
                     _ if is_ready => "producing",

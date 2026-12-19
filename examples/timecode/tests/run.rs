@@ -143,7 +143,13 @@ fn a_sigterm_removes_the_flow_and_exits_clean() {
         .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
         .unwrap()
         .to_owned();
-    assert_eq!(ops_code(&ops, "/readyz"), Some(200));
+    // /readyz answers as the last readiness line says. A host that holds
+    // the tick thread past a tick's last instant turns it not ready, which
+    // the process says next.
+    while ops_code(&ops, "/readyz") != Some(200) {
+        wait_for(&lines, "mfdk: not ready");
+        wait_for(&lines, "mfdk: ready");
+    }
     // /readyz, read without pause until nothing answers there.
     let probe = thread::spawn(move || {
         let mut codes = Vec::new();
