@@ -31,7 +31,7 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Set, lines, ops_code, refused, wait, wait_for};
+use process::{Booking, Restarting, Set, lines, ops_code, refused, wait, wait_for};
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
 // one, with no environment at all.
@@ -377,6 +377,146 @@ fn a_two_plus_witness_set_runs() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _witness = set.witness(&runtime);
     set.run();
+}
+
+// An engine killed with SIGKILL is started again with its store, as a pod
+// restarted in place is, or with its store emptied, as a pod without a
+// volume is. It takes the set's state, resumes and turns ready whichever
+// slot it holds, and the set commits alike after it. The API holds the
+// bootstrap marker, so slot 0 on its emptied store starts no set alone.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_killed_lockstep_engine_rejoins_in_any_slot() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for empty in [false, true] {
+        let mut set = Set::new(if empty { "empty" } else { "kill" }, 3, false);
+        set.api(&runtime, &format!("{NAME}-1"));
+        kill_each(&set, empty);
+    }
+}
+
+// An engine of two and a witness rejoins the same way.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_killed_engine_of_two_plus_witness_rejoins() {
+    for empty in [false, true] {
+        let mut set = Set::new(if empty { "empty2w" } else { "kill2w" }, 2, true);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        set.api(&runtime, &format!("{NAME}-1"));
+        let _witness = set.witness(&runtime);
+        kill_each(&set, empty);
+    }
+}
+
+/// Kills engine `k` with SIGKILL and starts it again with its store, or
+/// with its store removed if `empty`; waits up to 60 s for it to turn
+/// ready, then for it to resume if it withdrew, and for the set to commit
+/// alike.
+/// Kills each engine of `set` in turn with SIGKILL and starts it again,
+/// its store emptied if `empty`, while the set's engines run as a
+/// StatefulSet runs its pods. A store emptied is a fresh incarnation
+/// the set adds anew. Each engine answers /readyz 200, which a rolling
+/// update rolls the next pod on, only once it is a voter again, then
+/// resumes if it withdrew and leaves restart_wait.
+fn kill_each(set: &Set, empty: bool) {
+    let mut run = Restarting::new(set);
+    run.join_and_commit_alike(&[]);
+    for k in 0..set.engines.len() {
+        let (child, out) = &mut run.engines.0[k];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if empty {
+            fs::remove_dir_all(set.dir.join(k.to_string())).unwrap();
+        }
+        let mut again = set.engines[k]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        *out = lines(&mut again);
+        *child = again;
+        run.said[k].clear();
+        let store = if empty { "emptied" } else { "kept" };
+        // Ready on /readyz, as Kubernetes reads it, only as a voter.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            run.tend();
+            let addr = run.said[k]
+                .lines()
+                .rev()
+                .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+                .map(str::to_owned);
+            if addr.and_then(|a| ops_code(&a, "/readyz")) == Some(200) {
+                // /replicas is published every 100 ms, so it may lag.
+                let at = Instant::now();
+                let voter = || {
+                    let v = page(&run.said[k], "/replicas").unwrap_or_default()["voters"].clone();
+                    v.as_array()
+                        .is_some_and(|v| v.iter().any(|v| v["self"] == true))
+                };
+                while !voter() {
+                    assert!(
+                        at.elapsed() < Duration::from_secs(1),
+                        "engine {k} restarted, its store {store}: ready as no voter"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "engine {k} restarted, its store {store}, exits {:?}: never ready\n{}{}",
+                run.exits,
+                run.said.join("\n"),
+                statuses(&run.said)
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Then resumed if it withdrew, out of restart_wait, and alike.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            run.tend();
+            let said = &run.said[k];
+            let withdrawn = said
+                .lines()
+                .rev()
+                .find(|l| *l == "mfdk: withdrawn" || *l == "mfdk: resumed")
+                == Some("mfdk: withdrawn");
+            let status = page(said, "/status").unwrap_or_default();
+            if !withdrawn && status["lifecycle"] != "restart_wait" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "engine {k} restarted, its store {store}: {status}\n{said}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        run.join_and_commit_alike(&[]);
+    }
+    run.end();
+}
+
+/// The body of a GET of `path` on the ops listener an engine logged last
+/// in `said`, as JSON, or `None` while nothing answers there.
+fn page(said: &str, path: &str) -> Option<serde_json::Value> {
+    let addr = said
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))?;
+    let mut stream = std::net::TcpStream::connect(addr).ok()?;
+    let get = format!("GET {path} HTTP/1.1\r\n\r\n");
+    std::io::Write::write_all(&mut stream, get.as_bytes()).ok()?;
+    let mut out = String::new();
+    stream.read_to_string(&mut out).ok()?;
+    serde_json::from_str(out.split_once("\r\n\r\n")?.1).ok()
+}
+
+/// Each engine's /status.
+fn statuses(said: &[String]) -> String {
+    let each = said.iter().enumerate();
+    each.map(|(k, s)| format!("engine {k} /status: {:?}\n", page(s, "/status")))
+        .collect()
 }
 
 // An engine whose store belongs to a booking of another config hash, the

@@ -120,6 +120,7 @@ stateDiagram-v2
     producing --> clock_unverified
     producing --> fence_held
     starting --> restart_wait: slot 0 on an empty store, marker present or a ballot held
+    restart_wait --> starting: the set adds it
     producing --> draining: signal
     starting --> draining: signal
 ```
@@ -195,6 +196,7 @@ and not written. A line stdout refuses is counted in
 | `build_info.incomplete` | warn | the libmxl hash or the domain runtime key could not be read |
 | `replica.withdrawal` | info | the replica withdrew or resumed |
 | `replica.joined` | info | a class-3 replica joined from a replayed state |
+| `replica.join_wait` | warn | what a class-3 join waits on before it tries again changed: no seed, or the kind of the attempt's failure; `cause` |
 | `replica.replay_too_slow` | warn | a class-3 join's `replay_too_slow` flag changed; `too_slow` |
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |

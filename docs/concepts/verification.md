@@ -202,13 +202,15 @@ decider has no room for is not recorded, and is logged as
 `replica.shadow_unrecorded`:
 `<n> units withheld in shadow not recorded: ring full`.
 
-A replica whose outputs are all L2 has no hash to resume on. It leaves
-shadow unverified, as a naming that puts it first does, once a tick it
-withheld there completes, on every output, a unit computed whole in
-shadow after its state was established: its join done, its log applied
-through the known commit with its state built, and the naming in force
-naming its key. A class-3 hand-off of the set's state starts the join
-again. It commits from the next tick.
+A replica whose outputs are all L2 has no hash to resume on. Withdrawn,
+not diverged and of the key in force, it goes into shadow, since a
+naming may never put it first. It leaves shadow unverified, as a naming
+that puts it first does, once a tick it withheld there completes, on
+every output, a unit computed whole in shadow after its state was
+established: its join done, its log applied through the known commit
+with its state built, and the naming in force naming its key. A class-3
+hand-off of the set's state starts the join again. It commits from the
+next tick.
 
 Each time the supervisor looks at the lane, every 10 ms, it logs
 `replica.withdrawal`, `withdrawn` or `resumed`, when the replica withdrew or

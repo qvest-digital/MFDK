@@ -1514,6 +1514,46 @@ fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
     );
 }
 
+// A voter whose outputs are all L2 that withdrew outside shadow, as a
+// restarted engine does, has no hash to resume on either, and a naming
+// puts a ready peer first. It resumes once a tick it withheld completes a
+// whole unit computed after its state was established.
+#[test]
+fn a_withdrawn_voter_with_no_output_hashed_resumes() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let tick = all_commit(&mut fences(&replicas), 0);
+    let mut lanes = fences_hashing(&replicas, || Shadow::new(vec![None], 0, common::rate()));
+    let s = 1;
+    lanes[s].2.with(|c, _| c.withdraw(0));
+    let grain = [0; DATA_BYTES];
+    let resumed = (tick..tick + 50).find(|&t| {
+        decide_computed(&mut lanes, t, &grain, [0; 3]);
+        lanes[s].2.with(|c, _| c.withdrawn().is_none())
+    });
+    assert!(!named_first(&lanes[s], replicas[s].id));
+    assert!(resumed.is_some(), "still withdrawn after 50 ticks");
+}
+
+// A withdrawn voter with an output hashed resumes on its hash: it does not
+// go into shadow, as one with no output hashed does.
+#[test]
+fn a_withdrawn_voter_with_an_output_hashed_stays_out_of_shadow() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let tick = all_commit(&mut fences(&replicas), 0);
+    let mut lanes = fences(&replicas);
+    let s = 1;
+    lanes[s].2.with(|c, _| c.withdraw(0));
+    let grain = [0; DATA_BYTES];
+    for t in tick..tick + 10 {
+        decide_computed(&mut lanes, t, &grain, [0; 3]);
+        assert!(!lanes[s].2.with(|c, _| c.shadow()), "in shadow at tick {t}");
+    }
+}
+
 // A class-3 voter whose outputs are all L2 audio takes the set's state by
 // hand-off while in shadow, each page of its output two ticks long. The
 // page begun before the hand-off holds samples computed without that
