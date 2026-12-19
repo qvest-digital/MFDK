@@ -11,9 +11,10 @@
 use std::ops::Range;
 
 use mfdk_describe::declare::Vocabulary;
-use mfdk_describe::describe::{Audio, Component, Data, Out, PortRef, Video};
+use mfdk_describe::describe::{Audio, Component, Data, FamilyRef, Out, PortRef, Video};
+use mfdk_describe::family::{Families, Members};
 use mfdk_describe::reduce::EntryPoints;
-use mfdk_describe::tick::{Entry, Outcome};
+use mfdk_describe::tick::{Entry, InputRef, Outcome};
 
 pub use crate::offline::{Error, Hashes, Run, Synth};
 use crate::offline::{Mode, Scenario};
@@ -49,10 +50,31 @@ impl<F: Component> Harness<F> {
         Harness(Scenario::new(config))
     }
 
-    /// Feeds the input `port` from `synth`. An input with no synth reads
-    /// `Missing` on every tick.
-    pub fn input(mut self, port: impl PortRef, synth: Synth) -> Self {
-        self.0.inputs.insert(port.port().0.to_owned(), synth);
+    /// Books `names` as the members of `family`. Member `n` is the `n`-th
+    /// of them in byte-wise order, as the runtime orders a booking's.
+    pub fn members<'a>(
+        mut self,
+        family: impl FamilyRef,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut names: Vec<String> = names.into_iter().map(str::to_owned).collect();
+        names.sort();
+        self.0.members.insert(family.port().0.to_owned(), names);
+        self
+    }
+
+    /// Feeds the input `port`, a literal input or a member booked by
+    /// [`Harness::members`], from `synth`. An input with no synth reads
+    /// `Missing` on every tick. Panics for a member not booked.
+    pub fn input<K>(mut self, port: impl InputRef<K>, synth: Synth) -> Self {
+        let booked = Families {
+            inputs: self.0.members.clone(),
+            outputs: Members::new(),
+        };
+        let name = port
+            .name(&booked)
+            .expect("a member booked by Harness::members");
+        self.0.inputs.insert(name.to_owned(), synth);
         self
     }
 

@@ -966,7 +966,7 @@ where
         .and_then(|f| f.clock())
         .unwrap_or_else(|| Arc::new(ClockSteps::new(replica::guard(&booking.descriptor))));
     let replay_schedule = schedule;
-    let (mut lane, mut reports, opener_end) = lane(
+    let (lane, mut reports, opener_end) = lane(
         &domain,
         schedule,
         (depth, first, block),
@@ -975,6 +975,7 @@ where
         (outputs, &booking.outputs),
         fence,
     )?;
+    let mut lane = lane.with_members(booking.members.clone());
     // The lane's own buffers are written, then locked. The inputs open
     // after the lock, so it holds none of their flows' mappings, and each
     // input's readable history is mapped as it opens.

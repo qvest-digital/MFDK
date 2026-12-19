@@ -154,6 +154,17 @@ impl<'a> EnvelopeWriter<'a> {
         }
     }
 
+    /// A writer of no grain, which refuses every event as full.
+    pub(crate) fn none() -> EnvelopeWriter<'static> {
+        EnvelopeWriter {
+            grain: &mut [],
+            at: HEADER,
+            count: 0,
+            capacity: 0,
+            max_event_bytes: 0,
+        }
+    }
+
     /// Appends one event.
     pub fn push(&mut self, event: &[u8]) -> Result<(), EnvelopeError> {
         if self.count == self.capacity {

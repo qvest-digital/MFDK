@@ -33,6 +33,7 @@ use mfdk_describe::declare::{AsValue, Commands, Vocabulary};
 use mfdk_describe::describe::{Component, DATA_GRAIN_BYTES, Domain, InputFlows, Plan};
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
+use mfdk_describe::family::{Families, Members, resolve};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
 use mfdk_describe::tick::{
     Entry, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
@@ -265,6 +266,8 @@ pub(crate) struct Scenario<F: Component> {
     pub(crate) config: F::Config,
     pub(crate) commands: Vec<(u64, F::Command)>,
     pub(crate) inputs: BTreeMap<String, Synth>,
+    /// The member names booked for each family, by family name.
+    pub(crate) members: BTreeMap<String, Vec<String>>,
 }
 
 impl<F: Component> Scenario<F> {
@@ -273,12 +276,13 @@ impl<F: Component> Scenario<F> {
             config,
             commands: Vec::new(),
             inputs: BTreeMap::new(),
+            members: BTreeMap::new(),
         }
     }
 
     /// What a run reads from the declaration.
     pub(crate) fn setup(&self) -> Result<Setup, Error> {
-        Setup::of::<F>(&self.config, &self.inputs)
+        Setup::of::<F>(&self.config, &self.inputs, &self.members)
     }
 }
 
@@ -519,7 +523,7 @@ where
             held("after derive")?;
         }
         let time = math.time_of(setup.rate, range.start);
-        let mut t = Tick::new(range, time, ins, outs);
+        let mut t = Tick::new(range, time, ins, outs).with_members(&setup.members);
         let outcome = self.signal.process(&mut t, &self.params);
         held("after process")?;
         Ok(outcome)
@@ -603,6 +607,8 @@ pub(crate) struct Setup {
     pub(crate) stateless: bool,
     outputs: Vec<OutPort>,
     inputs: Vec<InPort>,
+    /// The booked family members, which a tick's member handles name.
+    members: Families,
 }
 
 struct OutPort {
@@ -625,6 +631,7 @@ impl Setup {
     fn of<F: Component>(
         config: &F::Config,
         synths: &BTreeMap<String, Synth>,
+        given: &BTreeMap<String, Vec<String>>,
     ) -> Result<Setup, Error> {
         let descriptor = descriptor::<F>().map_err(|e| Error::Describe(e.to_string()))?;
         let component = &descriptor["components"][0];
@@ -662,6 +669,37 @@ impl Setup {
             .ok_or_else(|| Error::Describe("the state has no maxBytes".into()))?;
         let stateless = component["state"]["class"] == "stateless";
 
+        // The booked ports: each literal port, and the members given for
+        // each family, resolved as the runtime resolves a booking's.
+        let mut booked: [Vec<&str>; 2] = Default::default();
+        for (side, ports) in booked.iter_mut().zip(["inputs", "outputs"]) {
+            for port in component[ports].as_array().into_iter().flatten() {
+                let name = port["name"].as_str().unwrap_or_default();
+                match port.get("namePattern") {
+                    None => side.push(name),
+                    Some(_) => {
+                        side.extend(given.get(name).into_iter().flatten().map(String::as_str))
+                    }
+                }
+            }
+        }
+        let members = resolve(&descriptor, &values, &booked[0], &booked[1])
+            .map_err(|e| Error::Describe(format!("members: {e}")))?;
+        for (family, names) in given {
+            let got = members.inputs.get(family).or(members.outputs.get(family));
+            if !got.is_some_and(|got| names.iter().all(|n| got.contains(n))) {
+                return Err(Error::Describe(format!(
+                    "members of {family}: not a family, or a name it does not take"
+                )));
+            }
+        }
+        let expand = |port: &Value, members: &Members| match port.get("namePattern") {
+            None => vec![port["name"].as_str().unwrap_or_default().to_owned()],
+            Some(_) => members
+                .get(port["name"].as_str().unwrap_or_default())
+                .cloned()
+                .unwrap_or_default(),
+        };
         // Only an audio or video input's layout reads planned caps.
         let media = component["inputs"]
             .as_array()
@@ -669,9 +707,9 @@ impl Setup {
             .flatten()
             .any(|port| matches!(port["kind"].as_str(), Some("audio" | "video")));
         let planned = match media {
-            true => F::plan(config, &InputFlows::default()).map_err(|e| {
+            true => F::plan(config, &InputFlows::new(members.clone())).map_err(|e| {
                 Error::Describe(format!(
-                    "plan refuses the scenario's parameters: {}",
+                    "plan refuses the scenario's parameters and members: {}",
                     e.reason
                 ))
             })?,
@@ -685,8 +723,16 @@ impl Setup {
         // which an output that follows it takes its geometry from.
         let mut inputs = Vec::new();
         let mut followed = BTreeMap::new();
-        for port in component["inputs"].as_array().into_iter().flatten() {
-            let name = port["name"].as_str().unwrap_or_default().to_owned();
+        for (port, name) in component["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|port| {
+                expand(port, &members.inputs)
+                    .into_iter()
+                    .map(move |n| (port, n))
+            })
+        {
             let caps = planned.entry(&name).unwrap_or_else(|| port["caps"].clone());
             let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
             let layout = match port["kind"].as_str() {
@@ -734,8 +780,16 @@ impl Setup {
             });
         }
         let mut outputs = Vec::new();
-        for port in component["outputs"].as_array().into_iter().flatten() {
-            let name = port["name"].as_str().unwrap_or_default().to_owned();
+        for (port, name) in component["outputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|port| {
+                expand(port, &members.outputs)
+                    .into_iter()
+                    .map(move |n| (port, n))
+            })
+        {
             let n = |k: &str| port[k].as_u64().and_then(|v| u16::try_from(v).ok());
             let (layout, events) = match port["kind"].as_str() {
                 Some("data") => (Layout::Data, None),
@@ -794,6 +848,7 @@ impl Setup {
             stateless,
             outputs,
             inputs,
+            members,
         })
     }
 }

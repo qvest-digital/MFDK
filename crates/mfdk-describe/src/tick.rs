@@ -66,8 +66,12 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 
-use crate::describe::{Audio, Data, Event, Fill, In, MetricKind, Out, PortRef, Video};
+use crate::describe::{
+    Audio, Data, Event, FamilyRef, Fill, In, InFamily, Kind as PortKind, Member, MetricKind, Out,
+    OutFamily, PortRef, Video,
+};
 use crate::envelope::{Envelope, EnvelopeWriter};
+use crate::family::Families;
 
 /// How the read of one input settled for the tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +102,9 @@ pub enum InputState {
     /// The set refused the input's flow: the input reads as under
     /// [`InputState::Filled`].
     Absent,
+    /// The booking has no such member: every read is [`Read::Missing`]
+    /// and the tick is not degraded.
+    Unbooked,
 }
 
 /// Where an input's content comes from: its flow id and content offset,
@@ -305,6 +312,50 @@ impl Write<'_, Histogram> {
     }
 }
 
+/// An input a tick reads: a literal port, or a family member.
+pub trait InputRef<K> {
+    /// The port's name in the booking whose families are `members`;
+    /// `None` for a member the booking does not have.
+    fn name<'t>(&self, members: &'t Families) -> Option<&'t str>;
+}
+
+impl<K: PortKind> InputRef<K> for In<K> {
+    fn name<'t>(&self, _: &'t Families) -> Option<&'t str> {
+        Some(self.port().0)
+    }
+}
+
+impl<K: PortKind> InputRef<K> for Member<InFamily<K>> {
+    fn name<'t>(&self, members: &'t Families) -> Option<&'t str> {
+        Member::name(self, members)
+    }
+}
+
+/// An output a tick writes: a literal port, or a family member.
+pub trait OutputRef<K> {
+    /// The port's name in the booking whose families are `members`;
+    /// `None` for a member the booking does not have.
+    fn name<'t>(&self, members: &'t Families) -> Option<&'t str>;
+}
+
+impl<K: PortKind> OutputRef<K> for Out<K> {
+    fn name<'t>(&self, _: &'t Families) -> Option<&'t str> {
+        Some(self.port().0)
+    }
+}
+
+impl<K: PortKind> OutputRef<K> for Member<OutFamily<K>> {
+    fn name<'t>(&self, members: &'t Families) -> Option<&'t str> {
+        Member::name(self, members)
+    }
+}
+
+/// A booking without families.
+static NO_MEMBERS: Families = Families {
+    inputs: std::collections::BTreeMap::new(),
+    outputs: std::collections::BTreeMap::new(),
+};
+
 /// One tick of a clock domain.
 pub struct Tick<'a> {
     range: Range<u64>,
@@ -312,6 +363,7 @@ pub struct Tick<'a> {
     inputs: &'a dyn Inputs,
     outputs: &'a mut dyn Outputs,
     records: &'a dyn Records,
+    members: &'a Families,
 }
 
 impl<'a> Tick<'a> {
@@ -329,7 +381,15 @@ impl<'a> Tick<'a> {
             inputs,
             outputs,
             records: &NoRecords,
+            members: &NO_MEMBERS,
         }
+    }
+
+    /// The tick with the booking's family members, each family's in the
+    /// byte-wise order of their names, which [`Member`] handles count.
+    pub fn with_members(mut self, members: &'a Families) -> Self {
+        self.members = members;
+        self
     }
 
     /// The tick with its metric writes and log records going to
@@ -386,55 +446,60 @@ impl<'a> Tick<'a> {
 
     /// The inputs, shared, and the outputs, to write.
     pub fn split(&mut self) -> (Ins<'_>, Outs<'_>) {
-        (Ins(self.inputs), Outs(&mut *self.outputs))
+        (
+            Ins(self.inputs, self.members),
+            Outs(&mut *self.outputs, self.members),
+        )
     }
 }
 
 /// A tick's inputs.
-pub struct Ins<'t>(&'t dyn Inputs);
+pub struct Ins<'t>(&'t dyn Inputs, &'t Families);
 
 impl<'t> Ins<'t> {
-    pub fn get<K: Grains>(&self, port: In<K>) -> Read<&'t [u8]>
-    where
-        In<K>: PortRef,
-    {
-        self.0.grain(port.port().0)
+    pub fn get<K: Grains>(&self, port: impl InputRef<K>) -> Read<&'t [u8]> {
+        port.name(self.1)
+            .map_or(Read::Missing, |name| self.0.grain(name))
     }
 
-    pub fn samples(&self, port: In<Audio>) -> Read<&'t dyn Samples> {
-        self.0.samples(port.port().0)
+    pub fn samples(&self, port: impl InputRef<Audio>) -> Read<&'t dyn Samples> {
+        port.name(self.1)
+            .map_or(Read::Missing, |name| self.0.samples(name))
     }
 
-    pub fn events(&self, port: In<Event>) -> Read<Envelope<'t>> {
-        self.0.events(port.port().0)
+    pub fn events(&self, port: impl InputRef<Event>) -> Read<Envelope<'t>> {
+        port.name(self.1)
+            .map_or(Read::Missing, |name| self.0.events(name))
     }
 
     /// The input's state for the tick.
-    pub fn input_state<K>(&self, port: In<K>) -> InputState
-    where
-        In<K>: PortRef,
-    {
-        self.0.state(port.port().0)
+    pub fn input_state<K>(&self, port: impl InputRef<K>) -> InputState {
+        port.name(self.1)
+            .map_or(InputState::Unbooked, |name| self.0.state(name))
     }
 
     /// The flow and content offset the input reads.
-    pub fn source<K>(&self, port: In<K>) -> Option<Source<'t>>
-    where
-        In<K>: PortRef,
-    {
-        self.0.source(port.port().0)
+    pub fn source<K>(&self, port: impl InputRef<K>) -> Option<Source<'t>> {
+        self.0.source(port.name(self.1)?)
+    }
+
+    /// The members the booking gives `family`.
+    pub fn len<K: PortKind>(&self, family: InFamily<K>) -> usize {
+        family.members(self.1).map_or(0, Vec::len)
     }
 }
 
 /// A tick's outputs.
-pub struct Outs<'t>(&'t mut dyn Outputs);
+pub struct Outs<'t>(&'t mut dyn Outputs, &'t Families);
 
 impl Outs<'_> {
-    pub fn get_mut<K: Grains>(&mut self, port: Out<K>) -> &mut [u8]
-    where
-        Out<K>: PortRef,
-    {
-        self.0.grain(port.port().0)
+    /// The grain of a video or data output; empty for a member the
+    /// booking does not have, as [`Member`] lists.
+    pub fn get_mut<K: Grains>(&mut self, port: impl OutputRef<K>) -> &mut [u8] {
+        match port.name(self.1) {
+            Some(name) => self.0.grain(name),
+            None => &mut [],
+        }
     }
 
     /// The grains of several video or data outputs at once, in the order
@@ -465,12 +530,41 @@ impl Outs<'_> {
         out
     }
 
-    pub fn samples(&mut self, port: Out<Audio>) -> &mut dyn SamplesMut {
-        self.0.samples(port.port().0)
+    /// The block of an audio output; one without channels for a member
+    /// the booking does not have, as [`Member`] lists.
+    pub fn samples(&mut self, port: impl OutputRef<Audio>) -> &mut dyn SamplesMut {
+        match port.name(self.1) {
+            Some(name) => self.0.samples(name),
+            // Zero-sized, so the box allocates nothing.
+            None => Box::leak(Box::new(NoSamples)),
+        }
     }
 
-    pub fn events(&mut self, port: Out<Event>) -> EnvelopeWriter<'_> {
-        self.0.events(port.port().0)
+    /// The envelope of an event output; one that refuses every event as
+    /// full for a member the booking does not have, as [`Member`] lists.
+    pub fn events(&mut self, port: impl OutputRef<Event>) -> EnvelopeWriter<'_> {
+        match port.name(self.1) {
+            Some(name) => self.0.events(name),
+            None => EnvelopeWriter::none(),
+        }
+    }
+
+    /// The members the booking gives `family`.
+    pub fn len<K: PortKind>(&self, family: OutFamily<K>) -> usize {
+        family.members(self.1).map_or(0, Vec::len)
+    }
+}
+
+/// The block of an audio output the booking does not have.
+struct NoSamples;
+
+impl SamplesMut for NoSamples {
+    fn channels(&self) -> usize {
+        0
+    }
+
+    fn channel(&mut self, channel: usize) -> [&mut [u8]; 2] {
+        panic!("channel {channel} of none")
     }
 }
 
@@ -491,6 +585,7 @@ pub trait Entry: crate::describe::Component {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::EnvelopeError;
 
     const A: In<Video> = In::new("a");
     const B: In<Video> = In::new("b");
@@ -611,6 +706,64 @@ mod tests {
         assert_eq!((ins.source(A), ins.source(B)), (Some(source), None));
         o.get_mut(X)[0] = 1;
         assert_eq!((outs.0, outs.1), (vec!["x".to_string()], [1, 0, 0, 0]));
+    }
+
+    // Member n of a family is the port of the n-th name the booking gives
+    // it; a member past the last reads `Missing` in state `Unbooked` and
+    // writes nowhere, and the host is never asked for it.
+    #[test]
+    fn a_family_member_routes_to_the_host_by_its_booked_name() {
+        const INS: InFamily<Video> = InFamily::new("ins", "^[a-z]$");
+        const OUTS: OutFamily<Data> = OutFamily::new("outs", "^[a-z]$");
+        const NONE: InFamily<Video> = InFamily::new("none", "^n$");
+        let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect();
+        let members = Families {
+            inputs: [("ins".to_string(), names(&["a", "b"]))].into(),
+            outputs: [("outs".to_string(), names(&["x", "y"]))].into(),
+        };
+        let mut outs = One::default();
+        let two = two();
+        let mut t = Tick::new(0..1, 0, &two, &mut outs).with_members(&members);
+        let (ins, mut o) = t.split();
+        assert_eq!((ins.len(INS), ins.len(NONE), o.len(OUTS)), (2, 0, 2));
+        assert_eq!(ins.get(INS.at(0)), Read::Ready(&b"a"[..]));
+        assert_eq!(ins.get(INS.at(1)), Read::Filled(&b"fill"[..]));
+        assert_eq!(ins.get(INS.at(2)), Read::Missing);
+        assert_eq!(ins.input_state(INS.at(1)), InputState::Filled(Fill::Black));
+        assert_eq!(ins.input_state(INS.at(2)), InputState::Unbooked);
+        assert_eq!(ins.source(INS.at(0)).map(|s| s.flow), Some("flow-a"));
+        assert_eq!(ins.source(INS.at(2)), None);
+        o.get_mut(OUTS.at(1))[0] = 1;
+        assert!(o.get_mut(OUTS.at(2)).is_empty());
+        assert_eq!((outs.0, outs.1), (vec!["y".to_string()], [1, 0, 0, 0]));
+    }
+
+    // Audio and event outputs past a family's length give a block without
+    // channels and a writer that takes no event, so a function that writes
+    // past them goes on without panicking, and the host is never asked.
+    #[test]
+    fn audio_and_event_members_past_the_last_write_nowhere() {
+        const SPEAKERS: OutFamily<Audio> = OutFamily::new("speakers", "^s$");
+        const TALLIES: OutFamily<Event> = OutFamily::new("tallies", "^t$");
+        let mut outs = One::default();
+        let two = two();
+        let mut t = Tick::new(0..2, 0, &two, &mut outs);
+        let (_, mut o) = t.split();
+        assert_eq!(o.samples(SPEAKERS.at(0)).channels(), 0);
+        let full = o.events(TALLIES.at(0)).push(b"cam 1");
+        assert!(matches!(full, Err(EnvelopeError::Full)), "{full:?}");
+        assert!(outs.0.is_empty(), "{:?}", outs.0);
+    }
+
+    // A tick built without members has none: every member reads Missing.
+    #[test]
+    fn a_tick_without_members_has_none() {
+        const INS: InFamily<Video> = InFamily::new("ins", "^[a-z]$");
+        let mut outs = One::default();
+        let two = two();
+        let mut t = Tick::new(0..1, 0, &two, &mut outs);
+        let (ins, _) = t.split();
+        assert_eq!((ins.len(INS), ins.get(INS.at(0))), (0, Read::Missing));
     }
 
     // Several outputs are held at once, each the host's slot of its port,

@@ -29,7 +29,7 @@ It writes no row.
   call to `reduce`, `derive` and `process`.
 - Data, event, audio and `video/v210` ports run. An audio input gets
   the channel count of its caps, planned at the scenario's parameters
-  with no family members, else declared; a video input gets a
+  and members, else declared; a video input gets a
   progressive frame at its caps' frame size. An output takes the
   geometry its declaration gives at the parameters, or the frame of the
   input it follows. A tick of audio is the domain's block of samples on
@@ -60,10 +60,13 @@ A scenario is `tests/golden/<name>.json` in the function's crate:
 }
 ```
 
-`config` holds parameters that differ from their defaults, `inputs` a
-synth per input and `commands` each command at an index within the
-range, with its arguments in the codec's encoding. Only `range` is
-required.
+`config` holds parameters that differ from their defaults, `members`
+the port names booked for each family by family name, `inputs` a synth
+per input, a family member by its port name, and `commands` each
+command at an index within the range, with its arguments in the codec's
+encoding. Only `range` is required. Members resolve as a booking's do,
+so a family outside its cardinality or a name no family of its
+direction takes is refused.
 
 Its rows are `tests/golden/<name>.rows.json`, written only by
 `mfdk bless`: one canonical JSON row per line, in key order. A row's key
