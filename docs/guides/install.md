@@ -69,13 +69,15 @@ mfdk
 ```
 
 It prints its usage, `usage: mfdk bless [--arch host|all] ...`,
-`mfdk check [--require <step>]... ...` and `mfdk new <name> ...`, and
-exits with status 2. `bless` records golden rows, [Golden
-rows](../concepts/goldens.md), `check` runs a function's checks in one
-run, [`mfdk check`](../reference/check.md), and `new` writes a new
-function's repository, [`mfdk new`](../reference/new.md). `bless` and
-`new` load libmxl, as does the golden step of `check`, so the later
-steps run both in a container without installing libmxl on the host.
+`mfdk check [--require <step>]... ...`, `mfdk new <name> ...` and
+`mfdk skills sync [--user]`, and exits with status 2. `bless` records
+golden rows, [Golden rows](../concepts/goldens.md), `check` runs a
+function's checks in one run, [`mfdk check`](../reference/check.md),
+`new` writes a new function's repository, [`mfdk
+new`](../reference/new.md), and `skills sync` writes the MFDK's agent
+skills, [Skills](../reference/skills.md). `bless` and `new` load libmxl,
+as does the golden step of `check`, so the later steps run both in a
+container without installing libmxl on the host.
 
 ## 3. Build the domain runtime
 
