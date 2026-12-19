@@ -3505,7 +3505,10 @@ fn a_foreign_commit_stops_a_hard_rt_lane_for_exit_73() {
 }
 
 // The same on the pull host: the step's commit finds the other writer, and
-// the next tick is refused.
+// the next tick is refused. On a clock that stands still while a thread
+// runs, the step writes the tick however long the other writer takes to
+// open; past the tick's last instant the clock thread would write it, and
+// its find can come a commit later.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_foreign_commit_stops_a_pull_lane_for_exit_73() {
@@ -3514,19 +3517,22 @@ fn a_foreign_commit_stops_a_pull_lane_for_exit_73() {
     let domain = Domain::open(&libmxl, &dir.0).unwrap();
     let math = Mxl::new(&libmxl);
     let schedule = schedule(math);
-    let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
-    let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
     let spec = output(Fill::None);
     let def = spec.def.clone();
     let (mut lane, mut reports, _opener) =
         Lane::new(&domain, schedule, 1, first, taker, vec![], vec![spec], None).unwrap();
     let stop = AtomicBool::new(false);
+    let clock = Lockstep::new(start, 2);
     let stopped = pull::run(
         &mut lane,
-        &math,
+        &clock,
         &stop,
-        || {},
+        || clock.thread(),
         |puller| {
+            let _leave = Leave(&clock);
             for n in 0..6 {
                 let mut tick = puller.next_tick().unwrap();
                 if n == 5 {
