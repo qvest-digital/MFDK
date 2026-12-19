@@ -23,6 +23,7 @@
 //! is still unanswered when the next is due 4002, and a message longer
 //! than [`MAX_ENVELOPE`], the most a command request's body holds, 1009.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -209,9 +210,12 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     let mut steps = backend.steps();
     steps.borrow_and_update();
     let mut at = None;
+    // The enabled commands as this stream last sent them.
+    let mut enabled = BTreeMap::new();
     if view {
         let resume = hello.get("resume").and_then(Value::as_str);
-        at = Some(start(ws, backend, resume.and_then(Cursor::parse)).await?);
+        let from = resume.and_then(Cursor::parse);
+        at = Some(start(ws, backend, from, &mut enabled).await?);
     }
     let mut poll = tokio::time::interval(STATUS);
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING, PING);
@@ -235,10 +239,21 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
                 let from = at.expect("a cursor once the view started");
                 at = Some(match backend.since(&from) {
                     Some(deltas) => deltas_after(ws, from, deltas).await?,
-                    None => snapshot(ws, backend).await?,
+                    None => snapshot(ws, backend, &mut enabled).await?,
                 });
             }
             _ = poll.tick() => {
+                if view {
+                    let admission = backend.admission();
+                    for (name, &on) in &admission.enabled {
+                        if enabled.get(name) != Some(&on) {
+                            let log = admission.log;
+                            let event = json!({"type": "commands", "log": log, "name": name, "enabled": on});
+                            send(ws, event).await?;
+                        }
+                    }
+                    enabled = admission.enabled;
+                }
                 let now = backend.status();
                 if status.is_some() && status.as_ref() != Some(&now) {
                     send(ws, typed("status", now.clone())).await?;
@@ -278,6 +293,7 @@ async fn start<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     backend: &B,
     resume: Option<Cursor>,
+    enabled: &mut BTreeMap<String, bool>,
 ) -> Result<Cursor, End> {
     if let Some(from) = resume {
         match backend.state(Some(from)).await {
@@ -289,21 +305,37 @@ async fn start<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             Ok(_) => {}
         }
         if let Some(deltas) = backend.since(&from) {
-            send(ws, json!({"type": "resume", "from": from.to_string()})).await?;
+            let admission = backend.admission();
+            let commands = commands(&admission.enabled);
+            let resume = json!({"type": "resume", "from": from.to_string(), "commands": commands});
+            send(ws, resume).await?;
+            *enabled = admission.enabled;
             return deltas_after(ws, from, deltas).await;
         }
     }
-    snapshot(ws, backend).await
+    snapshot(ws, backend, enabled).await
+}
+
+/// The enabled commands as a `snapshot` or `resume` carries them.
+fn commands(enabled: &BTreeMap<String, bool>) -> Value {
+    let each = enabled
+        .iter()
+        .map(|(name, &on)| (name.clone(), json!({"enabled": on})));
+    Value::Object(each.collect())
 }
 
 async fn snapshot<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     backend: &B,
+    enabled: &mut BTreeMap<String, bool>,
 ) -> Result<Cursor, End> {
-    let state = backend.state(None).await.map_err(|_| End::Close(4005))?;
+    let mut state = backend.state(None).await.map_err(|_| End::Close(4005))?;
     let cursor = state["cursor"].as_str().and_then(Cursor::parse);
     let cursor = cursor.ok_or(End::Close(4005))?;
+    let admission = backend.admission();
+    state["commands"] = commands(&admission.enabled);
     send(ws, typed("snapshot", state)).await?;
+    *enabled = admission.enabled;
     Ok(cursor)
 }
 

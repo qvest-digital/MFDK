@@ -11,7 +11,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use mfdk_api::{Api, Backend, Cursor, Delta, IN_FLIGHT, Problem, Record, Status, serve};
+use mfdk_api::{Admission, Api, Backend, Cursor, Delta, IN_FLIGHT, Problem, Record, Status, serve};
 use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Request, Requested};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -36,6 +36,7 @@ struct Fake {
     steps: tokio::sync::watch::Sender<u64>,
     cancel_keys: Mutex<Vec<Option<String>>>,
     leaving: AtomicBool,
+    admission: Mutex<Admission>,
 }
 
 fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
@@ -125,6 +126,10 @@ impl Backend for Fake {
 
     fn welcome(&self) -> Value {
         json!({"replica": 1, "tai": "1:0"})
+    }
+
+    fn admission(&self) -> Admission {
+        self.admission.lock().unwrap().clone()
     }
 
     fn status(&self) -> Value {
@@ -573,7 +578,7 @@ async fn a_stream_sends_a_snapshot_then_each_change() {
     assert_eq!(next(&mut ws).await["type"], "status");
     assert_eq!(
         next(&mut ws).await,
-        json!({"type": "snapshot", "cursor": CURSOR, "view": {}})
+        json!({"type": "snapshot", "cursor": CURSOR, "view": {}, "commands": {}})
     );
     let op = json!([{"op": "replace", "path": "/state/v", "value": 2}]);
     *fake.deltas.lock().unwrap() = vec![delta(101, json!([])), delta(102, op.clone())];
@@ -607,7 +612,7 @@ async fn a_stream_resumes_from_a_cursor_the_replica_holds() {
     assert_eq!(next(&mut ws).await["type"], "welcome");
     assert_eq!(
         next(&mut ws).await,
-        json!({"type": "resume", "from": CURSOR})
+        json!({"type": "resume", "from": CURSOR, "commands": {}})
     );
     assert_eq!(next(&mut ws).await["ops"], op);
     let other = Cursor {
@@ -625,6 +630,36 @@ async fn a_stream_resumes_from_a_cursor_the_replica_holds() {
     assert_eq!(next(&mut ws).await["type"], "welcome");
     assert_eq!(next(&mut ws).await, json!({"type": "behind"}));
     assert_eq!(next(&mut ws).await, json!({"close": 4002}));
+}
+
+// The commands this build declares come with the view, each saying
+// whether it is enabled, so a UI disables a control the set does not
+// admit yet; an enable that commits later is a `commands` event naming
+// the log index admission took it at.
+#[tokio::test]
+async fn a_stream_says_which_commands_are_enabled() {
+    let (addr, fake) = start(Fake::default()).await;
+    let held = |log, on| Admission {
+        log,
+        enabled: [("jam".to_string(), true), ("set_user_bits".to_string(), on)].into(),
+    };
+    *fake.admission.lock().unwrap() = held(3, false);
+    *fake.deltas.lock().unwrap() = vec![delta(101, json!([]))];
+    let hello = json!({"type": "hello", "v": 1, "topics": ["view"]});
+    let mut ws = stream(&addr, hello.clone()).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    let snapshot = next(&mut ws).await;
+    let commands = json!({"jam": {"enabled": true}, "set_user_bits": {"enabled": false}});
+    assert_eq!(snapshot["commands"], commands, "{snapshot}");
+    let mut resumed = hello.clone();
+    resumed["resume"] = json!(CURSOR);
+    let mut again = stream(&addr, resumed).await;
+    assert_eq!(next(&mut again).await["type"], "welcome");
+    assert_eq!(next(&mut again).await["commands"], commands);
+    *fake.admission.lock().unwrap() = held(4, true);
+    let enabled = json!({"type": "commands", "log": 4, "name": "set_user_bits", "enabled": true});
+    assert_eq!(next(&mut ws).await, enabled);
+    assert_eq!(next(&mut again).await, enabled);
 }
 
 // A hello of another version, or naming a topic not offered, closes

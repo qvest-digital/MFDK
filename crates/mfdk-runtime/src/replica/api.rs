@@ -89,7 +89,7 @@ pub struct Intake {
     arrived: Mutex<Vec<CommandCall>>,
     own: mpsc::Sender<CommandCall>,
     parked: Mutex<BTreeMap<CommandId, oneshot::Sender<Result<Stamp, Forward>>>>,
-    known: Vec<(String, CommandDigest)>,
+    pub known: Vec<(String, CommandDigest)>,
     endpoint: Endpoint,
     pub decls: Decls,
 }
@@ -260,6 +260,8 @@ pub struct Served {
     pub forward: Network,
     pub state: Type,
     pub decls: Decls,
+    /// This build's command digests.
+    known: Vec<(String, CommandDigest)>,
     pub tai: fn() -> u64,
     pub fixed: Fixed,
     /// The store, whose group epoch names the view's history.
@@ -285,6 +287,9 @@ struct Held {
     resets: u64,
     state: Vec<u8>,
     ring: Ring,
+    /// The tick boundary the reducer recorded the state at, as the last
+    /// catch-up took it: what the head view holds through.
+    as_of: u64,
 }
 
 /// Each input's liveness changes, by input.
@@ -365,7 +370,7 @@ impl Served {
         own: mpsc::Sender<CommandCall>,
         forward: Network,
         (state, types): (&Value, &serde_json::Map<String, Value>),
-        decls: Decls,
+        (decls, known): (Decls, Vec<(String, CommandDigest)>),
         tai: fn() -> u64,
         (fixed, store, exchange): (Fixed, Store, Arc<Exchange>),
     ) -> Result<Served, String> {
@@ -377,6 +382,7 @@ impl Served {
             forward,
             state: from_vocabulary(state, types)?,
             decls,
+            known,
             tai,
             fixed,
             store,
@@ -436,9 +442,10 @@ impl Served {
         let epoch = self.store.group_epoch().unwrap_or(0);
         let named = held.as_ref().filter(|h| h.epoch == epoch);
         let named = named.map_or(0, |h| h.ring.head().0.at);
-        let (changes, resets, fresh) = {
+        let (changes, resets, fresh, as_of) = {
             let mut c = self.commands.get();
             c.keep_changes();
+            let as_of = c.product().0;
             let resets = c.resets();
             let fresh = !held
                 .as_ref()
@@ -448,7 +455,7 @@ impl Served {
                 let (live, now) = live_at(&c.observed().live, through);
                 (product.to_vec(), now, c.changed().max(live).max(named))
             });
-            (c.take_changes(), resets, fresh)
+            (c.take_changes(), resets, fresh, as_of)
         };
         let cursor = |at, view: &Value| {
             let canonical =
@@ -464,11 +471,13 @@ impl Served {
                 resets,
                 state,
                 ring,
+                as_of,
             });
             self.steps.send_modify(|s| *s += 1);
             return Ok(());
         }
         let h = held.as_mut().expect("a ring unless fresh");
+        h.as_of = as_of;
         let head = h.ring.head().0.at;
         let mut changes = changes.into_iter().peekable();
         let mut stepped = false;
@@ -493,13 +502,15 @@ impl Served {
         Ok(())
     }
 
-    /// The view at the tick boundary the reducer last recorded, and its
-    /// cursor, which names the boundary the view last changed at.
-    fn view(&self) -> Result<(Cursor, Value), Problem> {
+    /// The view at the tick boundary the reducer last recorded, its
+    /// cursor, which names the boundary the view last changed at, and the
+    /// boundary recorded.
+    fn view(&self) -> Result<(Cursor, Value, u64), Problem> {
         self.catch_up()?;
         let held = lock(&self.ring);
-        let (cursor, view) = held.as_ref().expect("caught up").ring.head();
-        Ok((cursor, view.clone()))
+        let held = held.as_ref().expect("caught up");
+        let (cursor, view) = held.ring.head();
+        Ok((cursor, view.clone(), held.as_of))
     }
 
     /// Takes what admission and the reducer made of the commands since
@@ -798,8 +809,8 @@ impl Backend for Served {
         if tokio::time::timeout(WAIT, reached).await.is_err() {
             return Err(not_applied("the view has not reached min_cursor"));
         }
-        let (cursor, view) = self.view()?;
-        Ok(json!({"cursor": cursor.to_string(), "view": view}))
+        let (cursor, view, as_of) = self.view()?;
+        Ok(json!({"cursor": cursor.to_string(), "asOf": format_time(as_of), "view": view}))
     }
 
     fn since(&self, cursor: &Cursor) -> Option<Vec<Delta>> {
@@ -844,6 +855,18 @@ impl Backend for Served {
             status["reason"] = json!("no_leader");
         }
         status
+    }
+
+    fn admission(&self) -> mfdk_api::Admission {
+        let c = self.commands.get();
+        let enabled = self.known.iter().map(|(name, digest)| {
+            let on = c.admission().is_enabled(name, digest);
+            (name.clone(), on)
+        });
+        mfdk_api::Admission {
+            log: c.applied(),
+            enabled: enabled.collect(),
+        }
     }
 
     fn time(&self) -> Value {

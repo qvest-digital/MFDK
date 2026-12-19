@@ -258,6 +258,9 @@ pub trait Backend: Send + Sync + 'static {
     /// The fields of a stream's `welcome`: the replica and its clock.
     fn welcome(&self) -> Value;
 
+    /// What admission holds once it took the log through its index.
+    fn admission(&self) -> Admission;
+
     /// The fields of a stream's `status`. While `leaving` is `true` a
     /// stream closes 1001 and a new one 4005.
     fn status(&self) -> Value;
@@ -267,6 +270,16 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The set, its leader and each replica's slack.
     fn replicas(&self) -> Value;
+}
+
+/// What a replica's admission holds once it took the log through `log`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Admission {
+    /// The log index of the last entry taken.
+    pub log: u64,
+    /// Each command this build declares, and whether requests for it are
+    /// admitted: an `EnableCommands` entry for its digest committed.
+    pub enabled: BTreeMap<String, bool>,
 }
 
 /// A command as the API checks a request for it.

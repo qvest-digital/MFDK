@@ -38,11 +38,13 @@ A command id is 32 lowercase hex digits.
 ## The view
 
 `GET /api/v1/state` answers with the view the replica's reducer last
-recorded and the cursor that names it:
+recorded, the cursor that names it, and as `asOf` the tick boundary it
+was recorded at, an instant as a command's activation time is written:
 
 ```json
 {
   "cursor": "...",
+  "asOf": "1734567890:500000000",
   "view": {
     "state": {"gain": []},
     "config": {"block": 48, "channels": 16, "max_ramp_ms": 5000},
@@ -99,10 +101,12 @@ client                               replica
                                   <-  welcome {v, replica, tai}
                                   <-  status {replica, contact, leader,      topic status
                                               halted, commands, leaving}
-                                  <-  snapshot {cursor, view}                no cursor held
-                                      | resume {from}, delta ...             a cursor held
+                                  <-  snapshot {cursor, asOf, view,          no cursor held
+                                                commands}
+                                      | resume {from, commands}, delta ...   a cursor held
                                       | behind {}, close 4002                one not reached
                                   <-  delta {cursor, applyAt, ops, entries}  each change
+                                  <-  commands {log, name, enabled}          an enable
   ping {t}                        ->
                                   <-  pong {t}
                                   <-  ping {t}                           every 5 s
@@ -134,6 +138,12 @@ client                               replica
   dropped.
 - A change that leaves the view as it was sends no `delta`; the next
   one carries the cursor past it.
+- `commands` in a `snapshot` or `resume` maps each command the
+  replica's build declares to `{"enabled": bool}`: a command is enabled
+  once an entry enabling its digest committed, and requests for it are
+  refused `command_unavailable` before. An enable taken later is a
+  `commands` event with the index of the log entry admission last
+  took, within 1 s.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
   pings more often sees a lost link in its own time. A client message

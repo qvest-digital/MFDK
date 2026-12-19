@@ -2012,9 +2012,11 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
             while let Some(Ok(m)) = source.next().await {
                 let Message::Text(t) = m else { continue };
                 let m: Value = serde_json::from_str(&t).unwrap();
+                // An enable committing after the snapshot is a `commands`
+                // event at no set point; the resume below reads the set.
                 if m["type"] == "ping" {
                     let _ = answer.send(json!({"type": "pong", "t": m["t"]}));
-                } else if incoming.send(m).is_err() {
+                } else if m["type"] != "commands" && incoming.send(m).is_err() {
                     break;
                 }
             }
@@ -2030,12 +2032,32 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         let message = runtime.block_on(async { tokio::time::timeout(STUCK, ws.1.recv()).await });
         message.unwrap().expect("the stream ended")
     };
+    // A resume from `from`: every command is enabled by then.
+    let resumed = |ws: &mut Stream, from: &str| {
+        let resume = next(ws);
+        assert_eq!(
+            (&resume["type"], &resume["from"]),
+            (&json!("resume"), &json!(from))
+        );
+        let on = json!({"enabled": true});
+        let commands = resume["commands"].as_object().unwrap();
+        assert!(commands.contains_key("add"), "{resume}");
+        assert!(commands.values().all(|c| *c == on), "{resume}");
+    };
     let mut streams: Vec<_> = replicas.iter().map(|r| open(r, None)).collect();
     let mut first = Vec::new();
     for ws in &mut streams {
         assert_eq!(next(ws)["type"], "welcome");
         let snapshot = next(ws);
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+        let at = Cursor::parse(snapshot["cursor"].as_str().unwrap())
+            .unwrap()
+            .at;
+        let as_of = snapshot["asOf"].as_str().unwrap();
+        assert!(
+            mfdk_api::activation::parse_time(as_of).unwrap() >= at,
+            "{snapshot}"
+        );
         first.push(snapshot["cursor"].clone());
     }
     assert!(first.iter().all(|c| *c == first[0]), "{first:?}");
@@ -2088,7 +2110,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     assert!(deltas.iter().all(|d| *d == deltas[0]), "{deltas:?}");
     let mut late = open(&replicas[2], first[0].as_str());
     assert_eq!(next(&mut late)["type"], "welcome");
-    assert_eq!(next(&mut late), json!({"type": "resume", "from": first[0]}));
+    resumed(&mut late, first[0].as_str().unwrap());
     assert_eq!(next(&mut late), deltas[0]);
     let unseen = command("v2", &states[0], &states[1]);
     let c1 = Cursor::parse(deltas[0]["cursor"].as_str().unwrap()).unwrap();
@@ -2099,8 +2121,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     for (r, from) in [(&replicas[1], c1), (&replicas[2], c2)] {
         let mut ws = open(r, Some(&from.to_string()));
         assert_eq!(next(&mut ws)["type"], "welcome");
-        let resume = json!({"type": "resume", "from": from.to_string()});
-        assert_eq!(next(&mut ws), resume);
+        resumed(&mut ws, &from.to_string());
         ws.0.send(json!({"type": "ping", "t": 1})).unwrap();
         assert_eq!(next(&mut ws), json!({"type": "pong", "t": 1}), "no delta");
     }
@@ -2154,7 +2175,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     let between = lost[0][0]["cursor"].as_str().unwrap();
     let mut late = open(&replicas[1], Some(between));
     assert_eq!(next(&mut late)["type"], "welcome");
-    assert_eq!(next(&mut late), json!({"type": "resume", "from": between}));
+    resumed(&mut late, between);
     assert_eq!(next(&mut late), lost[0][1]);
     drop(fences);
     for r in replicas {
