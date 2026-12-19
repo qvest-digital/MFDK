@@ -382,6 +382,11 @@ pub struct Observed {
     /// pruned: a replica that starts later builds on it, whatever flows
     /// were entered since.
     pub built: Option<Built>,
+    /// The NMOS registrar's ordinal and pod address, and the TAI stamp
+    /// of the entry that named it, later than every earlier one's.
+    pub registrar: Option<(u32, String, u64)>,
+    /// What the registrar last recorded as registered.
+    pub registered: Vec<(String, String, String)>,
 }
 
 /// A lane's build on its followed inputs: the apply point of the entry
@@ -411,6 +416,14 @@ fn at<T>(schedule: &[(u64, T)], t: u64) -> Option<&T> {
 }
 
 impl Observed {
+    /// Records the registrar a `Registrar` entry stamped `e_ns` names.
+    /// Its stamp is raised past the previous registrar's, so the
+    /// documents' versions never go back across a takeover.
+    pub fn registrar(&mut self, ordinal: u32, pod_ip: String, e_ns: u64) {
+        let after = self.registrar.as_ref().map_or(0, |(_, _, at)| at + 1);
+        self.registrar = Some((ordinal, pod_ip, e_ns.max(after)));
+    }
+
     /// Records `body` if it is an observation, a clock verdict or a rank
     /// order.
     pub fn apply(&mut self, body: &Body) {
