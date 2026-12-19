@@ -2429,7 +2429,9 @@ impl Contact {
         let silent = (base != self.me && self.silent(base, now)) || named_silent;
         let timing = self.timing(o.at);
         let unit_end = units.iter().map(|(_, (_, end))| *end).max();
-        // A bound past the end of time never lapses.
+        // A bound past the end of time never lapses. Unlike E, it counts
+        // replicas whose clock is unverified: with no clock verified it
+        // must still lapse, or nothing renames and the set stays wedged.
         let lapsed = unit_end
             .and_then(|end| crate::baseline::start_bound(end, timing.d, timing.w, lead))
             .is_some_and(|s| {
@@ -5018,6 +5020,37 @@ mod tests {
             [1, 2, 3]
         );
         assert!(candidates[1].committing && !candidates[2].committing);
+    }
+
+    // The start bound lapses on any counted replica's processed end,
+    // whatever its clock: with every clock unverified, so that nobody
+    // commits, the baseline still stalls.
+    #[test]
+    fn a_start_bound_lapses_with_every_clock_unverified() {
+        const AT: u64 = 10 * MS;
+        let math = mfdk_time::Harness;
+        let lead = 40 * MS;
+        let bound = 40 * MS + T.d + T.w + lead;
+        let mut cs = mesh(3);
+        for c in &mut cs {
+            c.set_built(true, false);
+            c.follow(Change::Committed(&keyed(&[2, 1, 3], 1, AT)), 0);
+        }
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        let unverified = |cs: &mut [Contact], now| {
+            for c in cs.iter_mut() {
+                c.clock_step(now);
+            }
+            round(cs, now + PERIOD, &[]);
+            assert!(cs.iter().all(|c| !c.clock_verified(now + PERIOD)));
+        };
+        let stalled = |c: &Contact, now| c.current(&math, &[VIDEO], lead, now).unwrap().2;
+        cs[2].set_processed(Some(bound - 1), None);
+        unverified(&mut cs, 20 * MS);
+        assert!(!stalled(&cs[0], 20 * MS + PERIOD), "not past the bound");
+        cs[2].set_processed(Some(bound), None);
+        unverified(&mut cs, 30 * MS);
+        assert!(stalled(&cs[0], 30 * MS + PERIOD));
     }
 
     // A committed run naming the baseline's silence counts while its
