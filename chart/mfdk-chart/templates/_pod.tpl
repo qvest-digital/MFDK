@@ -147,6 +147,10 @@ spec:
         - name: MFDK_WITNESS_STATEFULSET
           value: {{ include "mfdk.witnessName" . }}
         {{- end }}
+        {{- if $replicated }}
+        - name: MFDK_API_LISTEN
+          value: "0.0.0.0:8080"
+        {{- end }}
         - name: MFDK_MODE
           value: {{ $mode | quote }}
         - name: MFDK_ENGINES

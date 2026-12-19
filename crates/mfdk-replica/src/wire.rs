@@ -24,7 +24,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::entry::{Envelope, Stamp};
 use crate::join::{CoreHead, CoreRefused, CoreRequest};
+use crate::leader::Forward;
 use crate::{Error, NodeId, TypeConfig};
 
 /// The largest frame either side writes or reads. A snapshot or a core
@@ -36,7 +38,11 @@ pub const SNAPSHOT_CHUNK: usize = 1 << 20;
 
 /// The wire versions this build speaks. A build speaks its own version and
 /// the one before it, so a roll may cross one version and no more.
-pub const WIRE: Wire = Wire { min: 1, max: 1 };
+pub const WIRE: Wire = Wire { min: 1, max: 2 };
+
+/// The first wire version with [`Call::Command`]: a build before it drops
+/// the connection at the call.
+pub const COMMAND_WIRE: u16 = 2;
 
 /// An inclusive range of wire versions.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +95,8 @@ pub enum Call {
     Append(AppendEntriesRequest<TypeConfig>),
     Snapshot(InstallSnapshotRequest<TypeConfig>),
     Core(CoreRequest),
+    /// A command the receiving replica forwards to the leader.
+    Command(Envelope),
 }
 
 /// The answer to a [`Call`] of the same kind. A `Core` call takes several:
@@ -101,6 +109,8 @@ pub enum Answer {
     Snapshot(Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>),
     Core(Result<CoreHead, CoreRefused>),
     CoreChunk(Vec<u8>),
+    /// The command's stamp, or why it got none.
+    Command(Result<Stamp, Forward>),
 }
 
 /// A [`Call`] with the id its [`Response`] carries back.

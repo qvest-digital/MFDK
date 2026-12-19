@@ -28,6 +28,7 @@ use mfdk_runtime::exit::{INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
 use mfdk_runtime::verifier::{Hashed, Shadow};
 use openraft::{EntryPayload, RaftLogReader};
+use serde_json::{Value, json};
 
 type LogEntry = openraft::Entry<mfdk_replica::TypeConfig>;
 
@@ -1588,4 +1589,138 @@ fn an_unverified_shadow_voter_leaves_on_no_page_begun_before_its_hand_off() {
         decide_at(&mut lanes, tick, times(tick), [0; 3]).0,
         [true; 3]
     );
+}
+
+/// One HTTP/1.1 request to `addr`: the status and the JSON body.
+fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
+    keyed(addr, method, path, body, None)
+}
+
+/// [`http`] under the idempotency key `key`.
+fn keyed(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    key: Option<&str>,
+) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(STUCK)).unwrap();
+    let key = key.map_or(String::new(), |k| format!("idempotency-key: {k}\r\n"));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\n{key}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+// A command sent to a follower's API reaches the leader over the wire,
+// which stamps it once every engine announced its digest; the follower
+// answers with the record once the entry is committed and admitted. The
+// leader's refusal comes back as a problem, and a cancel before the
+// apply point removes the command once the timeline reaches the cancel.
+// Every replica keeps the record: another one answers a read, a resend
+// under the same key and a resent cancel from it.
+#[test]
+fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    leading(&replicas, || {
+        // Committed ticks give the leader its estimate E to stamp from.
+        committing(&mut fences, &mut tick);
+        let follower = &replicas[(leader(&replicas) + 1) % 3];
+        let api = follower.api.unwrap();
+        let other = replicas[(leader(&replicas) + 2) % 3].api.unwrap();
+        let in_a_minute = r#"{"args": {"to": 3}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "60:0"}}"#;
+        // Until every engine's digests are enabled, the command is
+        // unavailable; a deadline only ends a stuck test.
+        let deadline = Instant::now() + STUCK;
+        let (status, record) = loop {
+            let (status, body) =
+                keyed(api, "POST", "/api/v1/commands/set", in_a_minute, Some("k1"));
+            if status != 409 && status != 503 {
+                break (status, body);
+            }
+            assert!(Instant::now() < deadline, "{status} {body}");
+            committing(&mut fences, &mut tick);
+        };
+        assert_eq!(status, 202, "{record}");
+        assert_eq!(record["status"], "scheduled");
+        assert!(record["activation"]["activation_time"].is_string());
+        let id = record["id"].as_str().unwrap().to_owned();
+        assert!(record["cancellable_until"].is_string(), "{record}");
+        let (status, got) = http(api, "GET", &format!("/api/v1/commands/{id}"), "");
+        assert_eq!((status, &got["id"]), (200, &record["id"]));
+        assert!(got["revision"].is_u64(), "{got}");
+        let (status, there) = http(other, "GET", &format!("/api/v1/commands/{id}"), "");
+        assert_eq!(
+            (status, &there["status"]),
+            (200, &json!("scheduled")),
+            "{there}"
+        );
+        assert_eq!(there["revision"], got["revision"]);
+        let (status, resent) = loop {
+            let r = keyed(
+                other,
+                "POST",
+                "/api/v1/commands/set",
+                in_a_minute,
+                Some("k1"),
+            );
+            if r.0 != 503 {
+                break r;
+            }
+            assert!(Instant::now() < deadline, "{r:?}");
+            committing(&mut fences, &mut tick);
+        };
+        assert_eq!((status, &resent["id"]), (202, &record["id"]), "{resent}");
+        assert_eq!(resent["activation"], record["activation"]);
+
+        let far = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "400:0"}}"#;
+        let (status, problem) = http(api, "POST", "/api/v1/commands/set", far);
+        assert_eq!((status, &problem["code"]), (422, &json!("too_far_ahead")));
+        let past = r#"{"args": {"to": 1}, "activation": {"mode": "activate_scheduled_absolute", "requested_time": "1:0"}, "late": "reject"}"#;
+        let (status, problem) = http(api, "POST", "/api/v1/commands/set", past);
+        assert_eq!((status, &problem["code"]), (422, &json!("too_soon")));
+        assert!(problem["earliest"].is_string());
+
+        // The cancel is answered once it takes effect at its apply point,
+        // so ticks commit meanwhile, and each timeline is taken up to now
+        // as a reducer would: this set runs none.
+        let path = format!("/api/v1/commands/{id}:cancel");
+        let mut cancel = |at| {
+            let path = path.clone();
+            let sent = std::thread::spawn(move || keyed(at, "POST", &path, "", Some("c1")));
+            while !sent.is_finished() {
+                committing(&mut fences, &mut tick);
+                for r in &replicas {
+                    let mut c = r.commands.timeline().lock().unwrap();
+                    c.advance(tai_now(), |_| false, |_| Vec::<u8>::new());
+                }
+            }
+            sent.join().unwrap()
+        };
+        for at in [api, other] {
+            let (status, cancelled) = cancel(at);
+            let answer = (status, &cancelled["status"]);
+            assert_eq!(answer, (200, &json!("cancelled")), "{cancelled}");
+        }
+        for r in &replicas {
+            let path = format!("/api/v1/commands/{id}");
+            let (status, record) = http(r.api.unwrap(), "GET", &path, "");
+            assert_eq!((status, &record["status"]), (200, &json!("cancelled")));
+        }
+    });
+    for r in replicas {
+        r.stop();
+    }
 }

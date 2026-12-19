@@ -37,10 +37,12 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 
+use crate::entry::{Envelope, Stamp};
 use crate::join::{CORE_MAX, Core, CoreRefused, CoreRequest};
+use crate::leader::Forward;
 use crate::wire::{
-    Answer, Call, Hello, NO_EPOCH, Request, Response, SNAPSHOT_CHUNK, Wire, decode, negotiate,
-    read_epoch_frame, read_frame, write_epoch_frame, write_frame,
+    Answer, COMMAND_WIRE, Call, Hello, NO_EPOCH, Request, Response, SNAPSHOT_CHUNK, Wire, decode,
+    negotiate, read_epoch_frame, read_frame, write_epoch_frame, write_frame,
 };
 
 use crate::{Error, Member, NodeId, Raft, TypeConfig};
@@ -268,6 +270,13 @@ pub struct CoreCall {
     pub answer: oneshot::Sender<Result<Core, CoreRefused>>,
 }
 
+/// A command a replica forwarded to this one, and where the stamp the
+/// leader gave it, or why it gave none, goes.
+pub struct CommandCall {
+    pub envelope: Envelope,
+    pub answer: oneshot::Sender<Result<Stamp, Forward>>,
+}
+
 /// Where a donor's core requests go, and the largest core it sends.
 type Donation = (mpsc::Sender<CoreCall>, usize);
 
@@ -277,6 +286,7 @@ type Donation = (mpsc::Sender<CoreCall>, usize);
 pub struct Endpoint {
     hello: Arc<Hello>,
     cores: Arc<Mutex<Option<Donation>>>,
+    commands: Arc<Mutex<Option<mpsc::Sender<CommandCall>>>>,
     joining: Arc<AtomicBool>,
     peers: Arc<Mutex<BTreeMap<NodeId, Hello>>>,
     refused: Arc<Mutex<BTreeSet<NodeId>>>,
@@ -308,6 +318,7 @@ impl Endpoint {
         let endpoint = Endpoint {
             hello: Arc::new(hello),
             cores: Default::default(),
+            commands: Default::default(),
             joining: Arc::new(AtomicBool::new(joining)),
             peers: Default::default(),
             refused: Default::default(),
@@ -354,6 +365,23 @@ impl Endpoint {
             return Err(CoreRefused::TooLarge { bytes });
         }
         Ok(core)
+    }
+
+    /// Hands the commands other replicas forward to `commands`, whose
+    /// owner queues each at the leader and answers once a turn stamped or
+    /// refused it. Until then, or once `commands` closed or its owner
+    /// dropped the answer, a command is answered [`Forward::NotLeading`].
+    pub fn take_commands(&self, commands: mpsc::Sender<CommandCall>) {
+        *lock(&self.commands) = Some(commands);
+    }
+
+    /// Answers one forwarded command, as [`Endpoint::take_commands`] says.
+    pub async fn command(&self, envelope: Envelope) -> Result<Stamp, Forward> {
+        let commands = lock(&self.commands).clone().ok_or(Forward::NotLeading)?;
+        let (answer, rx) = oneshot::channel();
+        let call = CommandCall { envelope, answer };
+        commands.send(call).await.map_err(|_| Forward::NotLeading)?;
+        rx.await.unwrap_or(Err(Forward::NotLeading))
     }
 
     /// Marks this replica as joined: refusals from now on leave it running.
@@ -435,13 +463,27 @@ async fn answer(
     let mut calls = JoinSet::new();
     loop {
         let (epoch, body) = read_epoch_frame(&mut reader).await?;
-        if !endpoint.epochs.admit(Kind::Call, peer, epoch)? {
+        // A command is no evidence of membership: a fresh voter, which
+        // leads nothing, answers it before admitting it, so it takes no
+        // group epoch from one.
+        let fresh = endpoint.epochs.group().is_none();
+        let decoded = match fresh {
+            true => Some(decode::<Request>(&body)?),
+            false => None,
+        };
+        let answered = decoded
+            .as_ref()
+            .is_some_and(|r| matches!(r.call, Call::Command(_)));
+        if !answered && !endpoint.epochs.admit(Kind::Call, peer, epoch)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("a call of epoch {epoch} refused"),
             ));
         }
-        let Request { id, call } = decode(&body)?;
+        let Request { id, call } = match decoded {
+            Some(request) => request,
+            None => decode(&body)?,
+        };
         while calls.try_join_next().is_some() {}
         let (raft, writer, endpoint) = (raft.clone(), writer.clone(), endpoint.clone());
         calls.spawn(async move {
@@ -453,8 +495,15 @@ async fn answer(
                     let core = endpoint.core(req).await;
                     return send_core(&writer, endpoint.epochs.header(), id, core).await;
                 }
+                Call::Command(_) if answered => Answer::Command(Err(Forward::NotLeading)),
+                Call::Command(envelope) => Answer::Command(endpoint.command(envelope).await),
             };
-            let epoch = endpoint.epochs.header();
+            // A command answered unadmitted echoes its epoch, which its
+            // caller admits, and the voter takes none.
+            let epoch = match answered {
+                true => epoch,
+                false => endpoint.epochs.header(),
+            };
             let _ =
                 write_epoch_frame(&mut *writer.lock().await, epoch, &Response { id, answer }).await;
         });
@@ -579,6 +628,39 @@ impl Network {
             Ok(Ok((_, hello))) => Ok(hello),
             Ok(Err(Fail::Unreachable(e) | Fail::Network(e))) => Err(e),
             Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        }
+    }
+
+    /// Forwards `envelope` to the voter `target` at `addr`, the leader
+    /// as this replica knows it, on the control connection, and returns
+    /// the stamp the leader gave it or why it gave none.
+    pub async fn command(
+        &self,
+        target: NodeId,
+        addr: &str,
+        envelope: Envelope,
+    ) -> io::Result<Result<Stamp, Forward>> {
+        let wire = |h: Hello| negotiate(self.endpoint.hello.wire, h.wire).ok();
+        if self
+            .endpoint
+            .peer(target)
+            .and_then(wire)
+            .is_none_or(|v| v < COMMAND_WIRE)
+        {
+            return Ok(Err(Forward::NotLeading));
+        }
+        let link = lock(&self.links).entry(target).or_default().clone();
+        let (tls, endpoint, addr) = (self.tls.clone(), self.endpoint.clone(), addr.to_string());
+        let dial = || async move { dial(&tls, &endpoint, target, &addr).await };
+        let conn = link.control.connection(dial).await.map_err(|f| match f {
+            Fail::Unreachable(e) | Fail::Network(e) => e,
+        })?;
+        match conn.call(Call::Command(envelope)).await? {
+            Answer::Command(answer) => Ok(answer),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "an answer to another call",
+            )),
         }
     }
 
@@ -755,7 +837,7 @@ impl Peer {
     async fn call(&self, call: Call) -> Result<Answer, Fail> {
         let channel = match call {
             Call::Snapshot(_) | Call::Core(_) => &self.link.transfer,
-            Call::Vote(_) | Call::Append(_) => &self.link.control,
+            Call::Vote(_) | Call::Append(_) | Call::Command(_) => &self.link.control,
         };
         let (tls, endpoint) = (self.tls.clone(), self.endpoint.clone());
         let (target, addr) = (self.target, self.addr.clone());
@@ -1123,6 +1205,7 @@ mod tests {
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
     use super::*;
+    use crate::entry::CommandId;
     use crate::join::{CoreHead, Failed};
     use crate::wire::{HEADER, WIRE, epoch_frame};
     use serde::Serialize;
@@ -1494,6 +1577,72 @@ mod tests {
     // most its declared largest signal state and of a tick starting at or
     // after the request's horizon; else, and while it donates nothing, it
     // refuses.
+    fn forwarded(id: u8) -> Envelope {
+        crate::timeline::tests::command(id, None, 0).0
+    }
+
+    // A forwarded command goes to the owner of the channel the endpoint
+    // was given, which answers with the leader's stamp or refusal; with no
+    // owner, or one that dropped the answer, it was taken by no leader.
+    #[tokio::test]
+    async fn a_forwarded_command_is_answered_by_the_owner_of_the_commands() {
+        use crate::leader::Refused;
+        let endpoint = Endpoint::new(hello(1, WIRE), false).0;
+        let not_leading = Err(Forward::NotLeading);
+        assert_eq!(endpoint.command(forwarded(1)).await, not_leading);
+        let (commands, mut calls) = mpsc::channel(1);
+        endpoint.take_commands(commands);
+        let stamp = crate::timeline::tests::command(1, None, 7).1;
+        let owner = tokio::spawn(async move {
+            let call: CommandCall = calls.recv().await.unwrap();
+            assert_eq!(call.envelope.id, CommandId([1; 16]));
+            call.answer.send(Ok(stamp)).unwrap();
+            let call: CommandCall = calls.recv().await.unwrap();
+            let refused = Forward::Refused(Refused::TooFarAhead);
+            call.answer.send(Err(refused)).unwrap();
+            drop(calls.recv().await.unwrap());
+        });
+        assert_eq!(endpoint.command(forwarded(1)).await, Ok(stamp));
+        assert_eq!(
+            endpoint.command(forwarded(2)).await,
+            Err(Forward::Refused(Refused::TooFarAhead))
+        );
+        assert_eq!(endpoint.command(forwarded(3)).await, not_leading, "dropped");
+        owner.await.unwrap();
+        assert_eq!(endpoint.command(forwarded(4)).await, not_leading, "closed");
+    }
+
+    // The receiving replica sends the command on the control connection
+    // and takes the answer to it. A leader whose build predates the call
+    // gets none: it would drop the connection at it.
+    #[tokio::test]
+    async fn a_command_is_forwarded_on_the_control_connection() {
+        let (link, mut far, _) = open_link();
+        let network = Network::new(tls(), Endpoint::new(hello(1, WIRE), false).0);
+        let old = Wire { min: 1, max: 1 };
+        network.endpoint.meet(hello(3, old)).unwrap();
+        let answer = network.command(3, "127.0.0.1:1", forwarded(5)).await;
+        assert_eq!(answer.unwrap(), Err(Forward::NotLeading));
+        assert!(lock(&network.links).is_empty(), "nothing dialled");
+        network.endpoint.meet(hello(2, WIRE)).unwrap();
+        lock(&network.links).insert(2, link);
+        let stamp = crate::timeline::tests::command(5, None, 9).1;
+        let leader = tokio::spawn(async move {
+            let Request { id, call } = read_frame(&mut far).await.unwrap();
+            let Call::Command(envelope) = call else {
+                panic!("{call:?}")
+            };
+            assert_eq!(envelope.id, CommandId([5; 16]));
+            let answer = Answer::Command(Ok(stamp));
+            write_frame(&mut far, &Response { id, answer })
+                .await
+                .unwrap();
+        });
+        let answer = network.command(2, "127.0.0.1:1", forwarded(5)).await;
+        assert_eq!(answer.unwrap(), Ok(stamp));
+        leader.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_donor_answers_with_a_core_the_request_admits() {
         let endpoint = Endpoint::new(hello(1, WIRE), false).0;

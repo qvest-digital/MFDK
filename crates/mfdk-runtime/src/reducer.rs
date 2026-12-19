@@ -182,7 +182,7 @@ where
             let ctx = ApplyCtx::new(self.config, *apply_at, requested_at, &self.rates, self.math);
             match apply::<F>(&mut self.state, &cmd, &ctx, self.max_bytes) {
                 Ok(Effect::Applied) => changed = true,
-                Ok(Effect::Unchanged) => {}
+                Ok(Effect::Unchanged) => reduced.unchanged.push(i),
                 Ok(Effect::Failed(code)) => reduced.failed.push((i, code)),
                 Err(_) => {
                     reduced.fault = Some(i);

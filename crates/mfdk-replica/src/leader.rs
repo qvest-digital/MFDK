@@ -43,7 +43,7 @@ pub type Passes<'a> = &'a (dyn Fn(u16, u64, &str) -> bool + Sync);
 pub const BUILD_NS: u64 = 50_000_000;
 
 /// Why the leader refused a command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// Keyed, and received so long ago that its idempotency record could
     /// be retired before it commits.
@@ -64,6 +64,16 @@ pub enum Refused {
     TooFarAhead,
     /// Its apply point lies past the instant it expires at.
     Expired,
+}
+
+/// Why a command handed to the leader got no stamp.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forward {
+    /// The leader refused it.
+    Refused(Refused),
+    /// The replica it reached does not lead, or stopped leading before
+    /// its turn stamped it.
+    NotLeading,
 }
 
 impl Refused {
@@ -151,6 +161,21 @@ impl Leader {
             granted: Vec::new(),
             liveness: None,
         }
+    }
+
+    /// Whether commands wait in the queue for a turn to stamp them.
+    pub fn queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// Drops the queued commands received before `before`, TAI ns, whose
+    /// receiving replicas answered them already, and returns their ids.
+    pub fn unqueue(&mut self, before: u64) -> Vec<CommandId> {
+        let (stale, kept) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|e| e.received.tai < before);
+        self.queue = kept;
+        stale.into_iter().map(|e: Envelope| e.id).collect()
     }
 
     fn decl(&self, name: &str) -> Decl {
@@ -1192,6 +1217,19 @@ mod tests {
         let refused = [(CommandId([1; 16]), Refused::IdempotencyExpired)];
         assert_eq!(turn.refused, refused);
         assert_eq!(turn.entries.len(), 2);
+    }
+
+    // A command its receiving replica gave up on leaves the queue before a
+    // turn could stamp it.
+    #[test]
+    fn a_command_received_too_long_ago_is_unqueued() {
+        let mut leader = leader();
+        leader.receive(envelope(1, None, 5, 0)).unwrap();
+        leader.receive(envelope(2, None, 10, 0)).unwrap();
+        assert_eq!(leader.unqueue(10), [CommandId([1; 16])]);
+        assert!(leader.queued());
+        assert_eq!(leader.unqueue(u64::MAX), [CommandId([2; 16])]);
+        assert!(!leader.queued());
     }
 
     // A cancel whose arguments are not a command id never reaches the log.

@@ -42,8 +42,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::Error;
 use crate::decide::covers;
-use crate::entry::{Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, When, size};
-use crate::timeline::Slot;
+use crate::entry::{
+    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, Stamp, When, size,
+};
+use crate::timeline::{CommandRecord, Fate, Slot};
 
 /// How long, in stamping-floor time, a dedup record is kept.
 pub const RETENTION: u64 = 15 * 60 * 1_000_000_000;
@@ -51,6 +53,10 @@ pub const RETENTION: u64 = 15 * 60 * 1_000_000_000;
 /// The most bytes the dedup records encode to, keys included; past it
 /// the oldest go first.
 pub const KEY_BYTES: u64 = 384 << 10;
+
+/// The most bytes of a refusal code a dedup record keeps; one longer is
+/// kept as `failed`.
+pub const CODE_BYTES: usize = 24;
 
 /// The most bytes the pending commands, admitted and not yet passed by
 /// E, add to the state: each envelope with its slot in the timeline, its
@@ -67,6 +73,7 @@ pub const AGE_GUARD: u64 = 60 * 1_000_000_000;
 pub fn bounds() -> std::collections::BTreeMap<String, u64> {
     [
         ("ageGuardNs", AGE_GUARD),
+        ("codeBytes", CODE_BYTES as u64),
         ("keyBytes", KEY_BYTES),
         ("pendingBytes", PENDING_BYTES),
         ("retentionNs", RETENTION),
@@ -100,30 +107,41 @@ struct Record {
     id: CommandId,
     payload: [u8; 32],
     floor: u64,
+    /// What became of the command, so every replica, one started from a
+    /// snapshot too, answers for it alike. Its key is the record's.
+    command: CommandRecord,
 }
 
 /// The dedup records by sequence number, oldest first, and each one's
-/// sequence number by its key. Only the records are encoded, so a
-/// snapshot holds each key once; decoding rebuilds the index.
+/// sequence number by its key and by its command's id. Only the records
+/// are encoded, so a snapshot holds each key once; decoding rebuilds the
+/// indices.
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(transparent)]
 struct Dedup {
     records: BTreeMap<u64, (Key, Record)>,
     #[serde(skip)]
     keys: BTreeMap<Key, u64>,
+    #[serde(skip)]
+    ids: BTreeMap<CommandId, u64>,
 }
 
 impl<'de> Deserialize<'de> for Dedup {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let records = BTreeMap::<u64, (Key, Record)>::deserialize(d)?;
         let keys = records.iter().map(|(s, (k, _))| (k.clone(), *s)).collect();
-        Ok(Dedup { records, keys })
+        let ids = records.iter().map(|(s, (_, r))| (r.id, *s)).collect();
+        Ok(Dedup { records, keys, ids })
     }
 }
 
-/// The bytes a record adds to the state.
+/// The bytes a record counts: as it encodes, with its fate counted as the
+/// largest one. A fate comes from each engine's processing at its own
+/// pace, so counting it as it is would retire keys at different entries
+/// on different engines.
 fn record_size(seq: u64, key: &Key, record: &Record) -> u64 {
-    size(&(seq, (key, record))) as u64
+    let largest = Some(Fate::Refused("_".repeat(CODE_BYTES)));
+    (size(&(seq, (key, record))) - size(&record.command.fate) + size(&largest)) as u64
 }
 
 /// The bytes a pending command at `slot` adds to the state, with
@@ -194,6 +212,42 @@ impl Admission {
     /// receiving replica answers 409 `command_unavailable` otherwise.
     pub fn is_enabled(&self, name: &str, digest: &CommandDigest) -> bool {
         self.enabled.get(name) == Some(digest)
+    }
+
+    /// The record of the keyed command `id`, while its key is kept.
+    pub fn record_of(&self, id: CommandId) -> Option<CommandRecord> {
+        let (key, r) = &self.dedup.records[self.dedup.ids.get(&id)?];
+        Some(keyed(key, &r.command))
+    }
+
+    /// The record of every keyed command whose key is kept, oldest first.
+    pub fn records(&self) -> impl Iterator<Item = (CommandId, CommandRecord)> + '_ {
+        let records = self.dedup.records.values();
+        records.map(|(key, r)| (r.id, keyed(key, &r.command)))
+    }
+
+    /// Records what became of the keyed command `id`.
+    pub(crate) fn settle(&mut self, id: CommandId, fate: Fate) {
+        let fate = match fate {
+            Fate::Refused(code) if code.len() > CODE_BYTES => Fate::Refused("failed".into()),
+            fate => fate,
+        };
+        if let Some(seq) = self.dedup.ids.get(&id)
+            && let Some((_, r)) = self.dedup.records.get_mut(seq)
+        {
+            r.command.fate = Some(fate);
+        }
+    }
+
+    /// A decision moved the keyed command `id` to `at`.
+    pub(crate) fn restamped(&mut self, id: CommandId, at: u64) {
+        let Some(&seq) = self.dedup.ids.get(&id) else {
+            return;
+        };
+        let (key, r) = self.dedup.records.get_mut(&seq).expect("indexed");
+        let before = record_size(seq, key, r);
+        r.command.restamp(at);
+        self.record_bytes = self.record_bytes - before + record_size(seq, key, r);
     }
 
     /// The pending commands in apply order. A command is pending from its
@@ -394,7 +448,7 @@ impl Admission {
                     },
                 };
                 if matches!(outcome, Admitted::Cancels(_)) {
-                    self.record_key(envelope);
+                    self.record_key(index, envelope, stamp);
                 }
                 out.push((envelope.id, outcome));
                 continue;
@@ -436,7 +490,7 @@ impl Admission {
                     self.locks.insert(slot, lock);
                 }
             }
-            self.record_key(envelope);
+            self.record_key(index, envelope, stamp);
             out.push((envelope.id, Admitted::Yes));
         }
         Ok(out)
@@ -455,22 +509,28 @@ impl Admission {
         })
     }
 
-    fn record_key(&mut self, envelope: &Envelope) {
+    fn record_key(&mut self, index: u64, envelope: &Envelope, stamp: &Stamp) {
         if let Some(i) = &envelope.idem {
             let key = (i.iss.clone(), i.sub.clone(), i.key.clone());
-            self.record(key, envelope.id, i.payload);
+            let command = CommandRecord {
+                key: None,
+                ..CommandRecord::new(index, envelope, stamp)
+            };
+            self.record(key, envelope.id, i.payload, command);
         }
     }
 
-    fn record(&mut self, key: Key, id: CommandId, payload: [u8; 32]) {
+    fn record(&mut self, key: Key, id: CommandId, payload: [u8; 32], command: CommandRecord) {
         self.seq += 1;
         let record = Record {
             id,
             payload,
             floor: self.floor,
+            command,
         };
         self.record_bytes += record_size(self.seq, &key, &record);
         self.dedup.keys.insert(key.clone(), self.seq);
+        self.dedup.ids.insert(id, self.seq);
         self.dedup.records.insert(self.seq, (key, record));
         self.retire();
     }
@@ -487,8 +547,17 @@ impl Admission {
             }
             let (seq, (key, r)) = self.dedup.records.pop_first().expect("a first record");
             self.dedup.keys.remove(&key);
+            self.dedup.ids.remove(&r.id);
             self.record_bytes -= record_size(seq, &key, &r);
         }
+    }
+}
+
+/// `command` with the key it is kept under.
+fn keyed(key: &Key, command: &CommandRecord) -> CommandRecord {
+    CommandRecord {
+        key: Some(key.2.clone()),
+        ..command.clone()
     }
 }
 
@@ -776,9 +845,28 @@ mod tests {
             encoded(postcard::to_stdvec(&timeline).unwrap())
                 + encoded(postcard::to_stdvec(&a.pending).unwrap())
         );
+        // Each record counts its fate as the largest one, whatever it
+        // holds, so a fate set leaves the count as it is.
+        let largest = Some(Fate::Refused("_".repeat(CODE_BYTES)));
+        let reserve = (size(&largest) - size(&None::<Fate>)) as u64;
+        let counted = a.record_bytes;
+        let unfated = encoded(postcard::to_stdvec(&a.dedup).unwrap());
         assert_eq!(
-            a.record_bytes + size(&a.dedup.records.len()) as u64,
-            encoded(postcard::to_stdvec(&a.dedup).unwrap())
+            counted + size(&a.dedup.records.len()) as u64,
+            unfated + 200 * reserve
+        );
+        let id = |i: u64| CommandId([i as u8; 16]);
+        a.settle(id(1), Fate::Refused("a".repeat(CODE_BYTES)));
+        a.settle(id(2), Fate::Refused("a".repeat(CODE_BYTES + 1)));
+        assert_eq!(a.record_bytes, counted);
+        let fated = encoded(postcard::to_stdvec(&a.dedup).unwrap());
+        assert_eq!(
+            fated,
+            unfated + reserve + size(&Some(Fate::Refused("failed".into()))) as u64 - 1
+        );
+        assert_eq!(
+            a.record_of(id(2)).unwrap().fate,
+            Some(Fate::Refused("failed".into()))
         );
     }
 

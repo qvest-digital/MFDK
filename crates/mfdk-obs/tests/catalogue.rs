@@ -34,15 +34,21 @@ fn the_reference_documents_each_event() {
 // rate limited.
 #[test]
 fn the_runtime_writes_no_line_of_its_own() {
-    let dirs = [
+    let mut dirs: Vec<_> = [
         "crates/mfdk-runtime/src",
         "crates/mfdk-replica/src",
         "crates/mfdk-witness/src",
         "crates/mfdk-c/src",
-    ];
-    for dir in dirs {
-        for entry in std::fs::read_dir(Path::new(ROOT).join(dir)).unwrap() {
+    ]
+    .map(|dir| Path::new(ROOT).join(dir))
+    .into();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             for (n, line) in text.lines().enumerate() {
                 let code = line.split("//").next().unwrap();

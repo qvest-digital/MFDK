@@ -800,11 +800,14 @@ where
         Some(r) => {
             let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
                 .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
+            // No authenticator is built yet, so the command API refuses
+            // every request.
             let setup = replica::Setup {
                 replica: r,
                 descriptor: &booking.descriptor,
                 timing,
                 followed: followed.clone(),
+                authenticate: |_| None,
             };
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
             r.remedy(|n| env::var(n).ok(), replica::REMEDY);

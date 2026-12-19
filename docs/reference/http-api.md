@@ -5,6 +5,15 @@ HTTP/2. It checks each request before it reaches the log and hands it
 to a backend, the replica that received it, which takes it to the log
 and answers with the command's record.
 
+A replica serves it at `MFDK_API_LISTEN` when that is set. Its backend
+takes a command to the leader and follows it to its answer, as
+[Commands in the log](../concepts/commands.md) describes. Every
+replica keeps the records, so any one answers for any command; a
+keyless one admitted before a replica started from a snapshot reads 404
+there. The
+runtime builds no
+authenticator yet, so a replica refuses every request 401.
+
 ## Routes
 
 | Method and path | Answer |
@@ -55,6 +64,10 @@ The headers a command request reads:
 | --- | --- |
 | `Idempotency-Key` | a resend under the same key, with the same payload, answers with the first command's record; at most 256 bytes |
 | `Prefer: respond-async` | answer once the command is admitted, without waiting for the reducer |
+
+Without `Prefer: respond-async`, an immediate command is answered once
+it is final. One still not final 2 s after its apply point, moved by
+each restamp, is answered 202 with its record as it stands, `scheduled`.
 
 ```text
 request -> Idempotency-Key                400 malformed

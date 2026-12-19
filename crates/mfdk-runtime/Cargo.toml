@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 # sigtimedwait for SIGTERM, SIGINT and SIGHUP.
 libc = "0.2.191"
+mfdk-api = { path = "../mfdk-api" }
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-mxl = { path = "../mfdk-mxl" }
 mfdk-obs = { path = "../mfdk-obs" }
@@ -34,5 +35,5 @@ mfdk-time = { path = "../mfdk-time", features = ["harness"] }
 # A set's instance CA and voter certificates, and its stores.
 rcgen = "0.14"
 tempfile = "3"
-# The API server a remedy test reads.
-tokio = { version = "1", features = ["io-util"] }
+# The API server a remedy test reads, and a paused clock.
+tokio = { version = "1", features = ["io-util", "macros", "test-util"] }

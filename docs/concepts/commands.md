@@ -39,6 +39,40 @@ The receiving replica turns the request into an envelope
   relative time unconverted. A resend through another replica, later,
   has the same key.
 - An envelope larger than 64 KiB is refused.
+- A command whose digest is not enabled in the replica's log is refused
+  `command_unavailable` before it goes on.
+
+The replica hands the envelope to the leader: to its own leader's
+queue, or over the wire to the leader it knows, on the control
+connection, when that leader speaks wire version 2 or later. The
+leader's next turn, started by the command's arrival and at most 100 ms
+away, stamps or refuses it, and the answer goes back to the receiving
+replica before the entry is written. A replica that does not lead
+answers that it took nothing. A leader that stops leading drops what
+it queued, and so does one whose turn comes 2 s after a command's
+receipt. The receiving replica answers `not_applied` once 2 s from
+receipt passed without a stamp and its own admission of the entry.
+
+```text
+receiving replica                leader
+  envelope, digest enabled?  -->   queue -> turn: stamp or refuse
+  stamp or refusal           <--   answered, then the entry is written
+  the entry commits; this replica's admission answers it
+```
+
+Every replica records each command admission took from its own log and
+timeline: its stamp, restamps and what became of it. A keyed command's
+record is part of its dedup record, kept with its key and in every
+snapshot, so a replica that starts from one answers for it too. Its
+fate counts as the largest one, a refusal code of 24 bytes, so every
+engine retires keys at the same entry; a longer code is kept as
+`failed`. A keyless command's record is the replica's own, kept as
+long, 15 minutes behind the floor and within 384 KiB, and a replica
+that starts from a snapshot holds none from before it until a cancel
+takes the command out. The [command
+HTTP API](../reference/http-api.md) of any replica serves it, answers a
+resend under the same key with it, and follows a command to its fate
+until its apply point, moved by each restamp, lies 2 s behind.
 
 ## Stamping
 

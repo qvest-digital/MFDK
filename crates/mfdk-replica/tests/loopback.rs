@@ -297,6 +297,44 @@ async fn a_fresh_voter_takes_the_leaders_epoch_and_another_epoch_is_refused() {
     }
 }
 
+// A command is no evidence of membership: a fresh voter answers one
+// `not leading` and takes no group epoch from it, though the epoch it
+// carries is at the voter's bar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_voter_takes_no_epoch_from_a_command() {
+    use mfdk_replica::entry::*;
+    use mfdk_replica::leader::Forward;
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = started(&ca, &dirs, Log::default).await;
+    v[0].store.take_epoch(5).unwrap();
+    v[0].endpoint.epochs().set(Some(5), 0, 0);
+    let network = Network::new(ca.tls().1, v[0].endpoint.clone());
+    within("2 says hello", network.hello("2", &v[1].addr))
+        .await
+        .unwrap();
+    let request = Request {
+        key: None,
+        principal: Principal::default(),
+        name: "cut".into(),
+        digest: [1; 32],
+        args: vec![0],
+        requested: Requested::Relative(0),
+        late: Late::Earliest,
+        expires: None,
+        preempt: false,
+    };
+    let receipt = Receipt { replica: 1, tai: 0 };
+    let envelope = Envelope::receive(request, CommandId([7; 16]), receipt).unwrap();
+    let answer = within("2 answers", network.command(2, &v[1].addr, envelope)).await;
+    assert_eq!(answer.unwrap(), Err(Forward::NotLeading));
+    assert_eq!(v[1].endpoint.epochs().group(), None);
+    assert_eq!(v[1].store.group_epoch(), None);
+    for voter in v {
+        voter.stop().await;
+    }
+}
+
 // A fresh voter that heard group epoch 9 refuses a late leader of group
 // 5, before decoding its calls, and stays fresh and empty; a leader of
 // group 9 adds it.
@@ -2005,6 +2043,147 @@ async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
         assert_eq!(contact.rank(0), 3, "not named: after the three named");
     }
     for voter in v.into_iter().chain([other, joiner]) {
+        voter.stop().await;
+    }
+}
+
+// A voter started from a snapshot answers for the commands admitted
+// before it. A keyed command's record rides the snapshot with its key and
+// what became of it, so the voter reads it and takes a resend under the
+// key as its duplicate. A keyless one has no record there until a cancel
+// takes it out, and the cancel that does is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voter_started_from_a_snapshot_answers_for_earlier_commands() {
+    use mfdk_replica::admission::Admitted;
+    use mfdk_replica::entry::*;
+    use mfdk_replica::timeline::{Commands, Fate};
+
+    const S: u64 = 1_000_000_000;
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| TempDir::new().unwrap());
+    let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
+    let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
+    let v = voters_with(&ca, &dirs, commands).await;
+    let all: Vec<_> = v.iter().collect();
+    let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
+    let enable = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: enable,
+    };
+    write(&v[0].raft, &all, &enable.encode().unwrap()).await;
+    let hour = 3600 * S;
+    write(&v[0].raft, &all, &command(1, Some("k1"), 7, 1, 5, S)).await;
+    write(&v[0].raft, &all, &command(2, Some("k2"), 7, 1, 6, hour)).await;
+    write(&v[0].raft, &all, &command(3, None, 7, 1, 7, hour)).await;
+    for voter in &v {
+        let applied = voter.log.get().advance(2 * S, |_| false, |_| vec![]);
+        assert_eq!(applied.len(), 1, "voter {}", voter.id);
+    }
+    let leader = &v[0].raft;
+    leader.trigger().snapshot().await.unwrap();
+    let applied = leader.metrics().borrow().last_applied;
+    leader
+        .wait(WAIT)
+        .metrics(|m| m.snapshot == applied, "snapshot")
+        .await
+        .unwrap();
+    leader
+        .trigger()
+        .purge_log(applied.unwrap().index)
+        .await
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let state = Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
+    let joiner = Voter::start_with(
+        &ca,
+        5,
+        dir.path(),
+        WIRE,
+        Start::Joining,
+        listener().await,
+        state,
+    )
+    .await;
+    leader.add_learner(5, joiner.node(), true).await.unwrap();
+    joiner
+        .raft
+        .wait(WAIT)
+        .metrics(|m| m.snapshot == applied, "installed")
+        .await
+        .unwrap();
+    let id = |i: u8| CommandId([i; 16]);
+    {
+        let state = joiner.log.get();
+        let first = state.record_of(id(1)).expect("the applied keyed command");
+        assert_eq!(
+            (first.fate, first.key),
+            (Some(Fate::Applied), Some("k1".into()))
+        );
+        let second = state.record_of(id(2)).expect("the scheduled keyed command");
+        assert_eq!((second.fate, second.apply_at), (None, 6 + hour));
+        assert_eq!(
+            state.record_of(id(3)),
+            None,
+            "a keyless record is a voter's own"
+        );
+    }
+
+    let cancel = Request {
+        key: None,
+        principal: Principal::default(),
+        name: CANCEL.into(),
+        digest: [0; 32],
+        args: id(3).0.to_vec(),
+        requested: Requested::Relative(S),
+        late: Late::Earliest,
+        expires: None,
+        preempt: false,
+    };
+    let receipt = Receipt {
+        replica: 1,
+        tai: 3 * S,
+    };
+    let cancel = Envelope::receive(cancel, id(5), receipt).unwrap();
+    let stamp = Stamp {
+        apply_at: 4 * S,
+        floor: 3 * S,
+        lead: 0,
+        late_by: 0,
+        term: 1,
+    };
+    let cancel = Entry {
+        e_ns: 3 * S,
+        floor_ns: 3 * S,
+        body: Body::Commands(vec![(cancel, stamp)]),
+    };
+    let both = [&v[0], &joiner];
+    write(leader, &both, &command(4, Some("k2"), 7, 2, 3 * S, hour)).await;
+    write(leader, &both, &cancel.encode().unwrap()).await;
+    {
+        let mut state = joiner.log.get();
+        let outcomes: Vec<_> = state
+            .take_outcomes()
+            .into_iter()
+            .map(|o| (o.1, o.2))
+            .collect();
+        assert!(
+            outcomes.contains(&(id(4), Admitted::Duplicate(id(2)))),
+            "{outcomes:?}"
+        );
+        let took =
+            |(i, a): &(CommandId, Admitted)| *i == id(5) && matches!(a, Admitted::Cancels(_));
+        assert!(outcomes.iter().any(took), "{outcomes:?}");
+        state.advance(5 * S, |_| false, |_| vec![]);
+        assert_eq!(state.record_of(id(5)).unwrap().fate, Some(Fate::Applied));
+        let target = state
+            .record_of(id(3))
+            .expect("kept once the cancel took it");
+        assert_eq!(target.fate, Some(Fate::Refused("cancelled".into())));
+        assert_eq!((target.name.as_str(), target.apply_at), ("cut", 7 + hour));
+    }
+    for voter in v.into_iter().chain([joiner]) {
         voter.stop().await;
     }
 }

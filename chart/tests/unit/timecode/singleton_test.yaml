@@ -24,6 +24,10 @@ tests:
           path: spec.template.spec.containers[0].ports
           content: {name: peer, containerPort: 9443}
         documentSelector: *engine
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_API_LISTEN, value: "0.0.0.0:8080"}
+        documentSelector: *engine
   - it: parks at replicaCount 0 and keeps its minimum
     set: {replicaCount: 0}
     documentSelector: *engine

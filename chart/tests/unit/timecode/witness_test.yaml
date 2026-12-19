@@ -14,6 +14,9 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: MFDK_WITNESS_STATEFULSET, value: r-tcgen-w}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_API_LISTEN, value: "0.0.0.0:8080"}
   - it: renders a witness that never counts towards readiness
     documentSelector: &witness {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen-w')].kind"}
     asserts:

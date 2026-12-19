@@ -50,13 +50,16 @@
 //! ```
 
 use crate::observe::Observed;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use openraft::LogId;
+use serde::{Deserialize, Serialize};
 
-use crate::admission::{Admission, Admitted, entry_lacking};
+use crate::admission::{Admission, Admitted, KEY_BYTES, RETENTION, entry_lacking};
 use crate::decide::Stage;
-use crate::entry::{Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, Verdict};
+use crate::entry::{
+    Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, Stamp, Verdict, When,
+};
 use crate::report::Fault;
 use crate::state::State;
 use crate::store::Store;
@@ -106,6 +109,17 @@ pub struct Commands {
     /// a refusal by a decision or at the apply point. Not part of a
     /// snapshot, nor is anything below.
     outcomes: Vec<(u64, CommandId, Admitted)>,
+    /// What became of admitted commands since, not yet taken.
+    settled: Vec<(CommandId, Settled)>,
+    /// Whether outcomes and settled commands are kept for a taker; without
+    /// one, they are dropped as they come.
+    keep: bool,
+    /// What this replica's log and timeline say of each keyless command
+    /// admission took, oldest first by the floor it was admitted at, kept
+    /// as long as admission keeps idempotency keys.
+    records: BTreeMap<CommandId, CommandRecord>,
+    record_order: VecDeque<(u64, CommandId)>,
+    record_bytes: u64,
     /// What [`Commands::take`] handed out and [`Commands::record`] has not
     /// recorded yet.
     flight: Option<Flight>,
@@ -215,6 +229,84 @@ pub struct Reduced {
     pub state: Option<Vec<u8>>,
     pub fault: Option<usize>,
     pub failed: Vec<(usize, &'static str)>,
+    /// The commands that left the state as it was, by position.
+    pub unchanged: Vec<usize>,
+}
+
+/// What the log and timeline say of a command admission took. A keyed
+/// command's record is part of admission's state and of every snapshot;
+/// a keyless one's is this replica's own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CommandRecord {
+    /// The log index of the entry that carried it.
+    pub index: u64,
+    pub name: String,
+    pub requested: When,
+    /// The idempotency key it was sent under; admission keeps it once,
+    /// with the key's record.
+    #[serde(skip)]
+    pub key: Option<String>,
+    /// Its apply point, moved by each restamp.
+    pub apply_at: u64,
+    /// How late it was stamped, grown by each restamp.
+    pub late_by: u64,
+    /// The lead it was stamped with.
+    pub lead: u64,
+    pub restamps: u32,
+    /// What became of it; `None` while it waits.
+    pub fate: Option<Fate>,
+}
+
+impl CommandRecord {
+    /// The record of `envelope`, admitted at log index `index` with
+    /// `stamp`.
+    pub(crate) fn new(index: u64, envelope: &Envelope, stamp: &Stamp) -> CommandRecord {
+        CommandRecord {
+            index,
+            name: envelope.name.clone(),
+            requested: envelope.requested,
+            key: envelope.idem.as_ref().map(|i| i.key.clone()),
+            apply_at: stamp.apply_at,
+            late_by: stamp.late_by,
+            lead: stamp.lead,
+            restamps: 0,
+            fate: None,
+        }
+    }
+
+    /// A decision moved it to `at`.
+    pub(crate) fn restamp(&mut self, at: u64) {
+        self.late_by += at.saturating_sub(self.apply_at);
+        self.apply_at = at;
+        self.restamps += 1;
+    }
+
+    /// The bytes it holds, for the bound on all of them.
+    fn bytes(&self) -> u64 {
+        64 + self.name.len() as u64 + self.key.as_ref().map_or(0, |k| k.len() as u64)
+    }
+}
+
+/// What became of an admitted command. A cancel that took its target
+/// out is `Applied`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Applied,
+    Unchanged,
+    /// Refused by a decision or at its apply point, with the code.
+    Refused(String),
+}
+
+/// What became of an admitted command after admission, short of a
+/// refusal, which is an outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The reducer applied it and the state changed.
+    Applied,
+    /// The reducer applied it and the state stayed as it was.
+    Unchanged,
+    /// A decision moved its apply point to this TAI instant.
+    Restamped(u64),
 }
 
 impl From<Vec<u8>> for Reduced {
@@ -447,6 +539,11 @@ impl Commands {
             observed: Observed::default(),
             followed: Vec::new(),
             outcomes: Vec::new(),
+            settled: Vec::new(),
+            keep: true,
+            records: BTreeMap::new(),
+            record_order: VecDeque::new(),
+            record_bytes: 0,
             kept: Vec::new(),
             fault: None,
             held: BTreeSet::new(),
@@ -588,17 +685,28 @@ impl Commands {
         }
         for (slot, envelope) in expired {
             let outcome = (slot.1, envelope.id, Admitted::Refused("expired"));
-            self.outcomes.push(outcome);
+            self.outcome(outcome);
         }
         let Reduced {
             state,
             fault,
             failed,
+            unchanged,
         } = reduced;
+        let end = fault.unwrap_or(due.len());
+        for (i, (_, envelope)) in due[..end].iter().enumerate() {
+            if failed.iter().any(|(f, _)| *f == i) {
+                continue;
+            }
+            let settled = match unchanged.contains(&i) {
+                true => Settled::Unchanged,
+                false => Settled::Applied,
+            };
+            self.settle((envelope.id, settled));
+        }
         for (i, code) in failed {
             let (slot, envelope) = &due[i];
-            self.outcomes
-                .push((slot.1, envelope.id, Admitted::Refused(code)));
+            self.outcome((slot.1, envelope.id, Admitted::Refused(code)));
         }
         let faulted = fault.map(|k| {
             let slot = due[k].0;
@@ -611,12 +719,27 @@ impl Commands {
                 self.pending.insert(slot, cancel);
                 self.pending.extend(target);
             } else if let Some((at, t)) = target {
-                self.restamps.remove(&(at.1, at.2));
-                self.outcomes
-                    .push((at.1, t.id, Admitted::Refused("cancelled")));
+                let restamps = self.restamps.remove(&(at.1, at.2));
+                // A target admitted before this replica's state was
+                // installed has no record here: it is kept from its
+                // envelope, its lead and lateness unknown.
+                if self.record_of(t.id).is_none() {
+                    let stamp = Stamp {
+                        apply_at: at.0,
+                        floor: 0,
+                        lead: 0,
+                        late_by: 0,
+                        term: 0,
+                    };
+                    self.remember(at.1, &t, &stamp);
+                    if let Some(r) = self.records.get_mut(&t.id) {
+                        r.restamps = restamps.unwrap_or(0).into();
+                    }
+                }
+                self.settle((cancel.id, Settled::Applied));
+                self.outcome((at.1, t.id, Admitted::Refused("cancelled")));
             } else {
-                self.outcomes
-                    .push((slot.1, cancel.id, Admitted::Refused("too_late")));
+                self.outcome((slot.1, cancel.id, Admitted::Refused("too_late")));
             }
         }
         let before = match state {
@@ -945,12 +1068,13 @@ impl Commands {
                 }
                 Verdict::Restamp { apply_ns, count } => {
                     self.restamps.insert((index, slot.2), count);
+                    let id = self.pending[&slot].id;
+                    self.settle((id, Settled::Restamped(apply_ns)));
                     Some((apply_ns, index, slot.2))
                 }
                 Verdict::Void(why) => {
                     let id = self.pending[&slot].id;
-                    self.outcomes
-                        .push((of, id, Admitted::Refused(why.reason())));
+                    self.outcome((of, id, Admitted::Refused(why.reason())));
                     None
                 }
             };
@@ -973,7 +1097,7 @@ impl Commands {
             self.diverged |= self.pending.remove(&slot).is_none();
             self.restamps.remove(&(slot.1, slot.2));
             let late = crate::entry::Void::ActivationLate.reason();
-            self.outcomes.push((slot.1, id, Admitted::Refused(late)));
+            self.outcome((slot.1, id, Admitted::Refused(late)));
         }
     }
 
@@ -1120,8 +1244,7 @@ impl Commands {
     /// Records the Void of the command `id` at `slot` for a fault in
     /// `stage`.
     fn void(&mut self, slot: Slot, id: CommandId, stage: Stage) {
-        self.outcomes
-            .push((slot.1, id, Admitted::Refused(stage.reason())));
+        self.outcome((slot.1, id, Admitted::Refused(stage.reason())));
         self.held.remove(&slot);
     }
 
@@ -1149,8 +1272,96 @@ impl Commands {
     /// applies; an expiry or a refusal by `reduce` when its tick is
     /// recorded; a fault Void when the verdicts that void it apply. Each
     /// names the command's log index.
+    /// Keeps outcomes and settled commands for [`Commands::take_outcomes`]
+    /// and [`Commands::take_settled`], or drops them as they come.
+    pub fn keep_outcomes(&mut self, keep: bool) {
+        self.keep = keep;
+        if !keep {
+            self.outcomes.clear();
+            self.settled.clear();
+        }
+    }
+
+    /// The record of the command `id`, if admission took it and it is
+    /// still kept.
+    pub fn record_of(&self, id: CommandId) -> Option<CommandRecord> {
+        let keyless = self.records.get(&id).cloned();
+        keyless.or_else(|| self.admission.record_of(id))
+    }
+
+    /// Every record kept, in log order.
+    pub fn records(&self) -> Vec<(CommandId, CommandRecord)> {
+        let mut all: Vec<_> = self.admission.records().collect();
+        all.extend(self.records.iter().map(|(id, r)| (*id, r.clone())));
+        all.sort_by_key(|(_, r)| r.index);
+        all
+    }
+
+    fn outcome(&mut self, (index, id, admitted): (u64, CommandId, Admitted)) {
+        if let Admitted::Refused(code) = admitted {
+            self.fate(id, Fate::Refused(code.into()));
+        }
+        if self.keep {
+            self.outcomes.push((index, id, admitted));
+        }
+    }
+
+    fn fate(&mut self, id: CommandId, fate: Fate) {
+        match self.records.get_mut(&id) {
+            Some(r) => r.fate = Some(fate),
+            None => self.admission.settle(id, fate),
+        }
+    }
+
+    fn settle(&mut self, (id, settled): (CommandId, Settled)) {
+        match settled {
+            Settled::Applied => self.fate(id, Fate::Applied),
+            Settled::Unchanged => self.fate(id, Fate::Unchanged),
+            Settled::Restamped(at) => match self.records.get_mut(&id) {
+                Some(r) => r.restamp(at),
+                None => self.admission.restamped(id, at),
+            },
+        }
+        if self.keep {
+            self.settled.push((id, settled));
+        }
+    }
+
+    /// Records the keyless command `envelope` admission took at log index
+    /// `index`, and lets go of those older than [`RETENTION`] behind the
+    /// floor or past [`KEY_BYTES`], as admission does with idempotency
+    /// keys. Admission keeps a keyed command's record.
+    fn remember(&mut self, index: u64, envelope: &Envelope, stamp: &Stamp) {
+        if envelope.idem.is_some() {
+            return;
+        }
+        let record = CommandRecord::new(index, envelope, stamp);
+        self.record_bytes += record.bytes();
+        let floor = self.admission.floor();
+        self.record_order.push_back((floor, envelope.id));
+        if let Some(old) = self.records.insert(envelope.id, record) {
+            self.record_bytes -= old.bytes();
+        }
+        let limit = floor.saturating_sub(RETENTION);
+        while let Some(&(at, id)) = self.record_order.front() {
+            if at >= limit && self.record_bytes <= KEY_BYTES {
+                break;
+            }
+            self.record_order.pop_front();
+            if let Some(old) = self.records.remove(&id) {
+                self.record_bytes -= old.bytes();
+            }
+        }
+    }
+
     pub fn take_outcomes(&mut self) -> Vec<(u64, CommandId, Admitted)> {
         std::mem::take(&mut self.outcomes)
+    }
+
+    /// What became of the admitted commands since the last call: applied,
+    /// unchanged or restamped, in the order it happened.
+    pub fn take_settled(&mut self) -> Vec<(CommandId, Settled)> {
+        std::mem::take(&mut self.settled)
     }
 }
 
@@ -1184,9 +1395,10 @@ impl State for Commands {
                     // order, and is decided like any command when late.
                     if let Admitted::Yes | Admitted::Cancels(_) = admitted {
                         let slot = (stamp.apply_at, index, position as u32);
+                        self.remember(index, &envelope, &stamp);
                         self.pending.insert(slot, envelope);
                     }
-                    self.outcomes.push((index, id, admitted));
+                    self.outcome((index, id, admitted));
                 }
             }
             Body::Decide { .. } => {}
@@ -1703,8 +1915,112 @@ pub(crate) mod tests {
             .unwrap();
         let late = Admitted::Refused("activation_late");
         assert!(c.take_outcomes().contains(&(2, by, late)));
+        let fate = Some(Fate::Refused("activation_late".into()));
+        assert_eq!(c.record_of(by).unwrap().fate, fate);
         assert_eq!(c.admission().pending_slot(by), None);
         assert!(c.pending.keys().all(|s| *s != target));
+    }
+
+    // What the reducer made of each command is settled in order; a
+    // failure is an outcome, and a fault leaves the commands from it on
+    // unsettled.
+    #[test]
+    fn each_reduced_command_is_settled_applied_or_unchanged() {
+        let mut c = enabled();
+        let cs = (1..=4).map(|i| command(i, None, 2 * S)).collect();
+        c.apply(at(2), Some(&body(Body::Commands(cs)))).unwrap();
+        c.take_outcomes();
+        c.advance(
+            u64::MAX,
+            |_| false,
+            |_| Reduced {
+                state: Some(vec![1]),
+                fault: Some(3),
+                failed: vec![(2, "refused")],
+                unchanged: vec![1],
+            },
+        );
+        let id = |n| CommandId([n; 16]);
+        assert_eq!(
+            c.take_settled(),
+            [(id(1), Settled::Applied), (id(2), Settled::Unchanged)]
+        );
+        assert_eq!(
+            c.take_outcomes(),
+            [(2, id(3), Admitted::Refused("refused"))]
+        );
+    }
+
+    // A restamp held back here moves the command and settles it at its
+    // new apply point.
+    #[test]
+    fn a_restamped_command_is_settled_at_its_new_apply_point() {
+        let mut c = enabled();
+        let one = body(Body::Commands(vec![command(1, None, S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        c.advance(2 * S, |index| index == 2, |_| vec![]);
+        let decide = body(Body::Decide {
+            index: 2,
+            verdicts: vec![Verdict::Restamp {
+                apply_ns: 3 * S,
+                count: 1,
+            }],
+        });
+        c.apply(at(3), Some(&decide)).unwrap();
+        assert_eq!(
+            c.take_settled(),
+            [(CommandId([1; 16]), Settled::Restamped(3 * S))]
+        );
+    }
+
+    // Every replica records what became of each command admission took,
+    // from its own log and timeline, whether or not anything takes the
+    // outcomes: a restamp moves the record and grows its lateness, and
+    // the reducer settles it.
+    #[test]
+    fn a_command_is_recorded_without_a_taker_of_outcomes() {
+        let mut c = enabled();
+        c.keep_outcomes(false);
+        let one = body(Body::Commands(vec![command(1, Some("k"), S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        let id = CommandId([1; 16]);
+        let r = c.record_of(id).unwrap().clone();
+        assert_eq!((r.index, r.apply_at, r.fate), (2, S, None));
+        assert_eq!(r.key.as_deref(), Some("k"));
+        c.advance(2 * S, |index| index == 2, |_| vec![]);
+        let decide = body(Body::Decide {
+            index: 2,
+            verdicts: vec![Verdict::Restamp {
+                apply_ns: 3 * S,
+                count: 1,
+            }],
+        });
+        c.apply(at(3), Some(&decide)).unwrap();
+        let moved = c.record_of(id).unwrap();
+        assert_eq!((moved.apply_at, moved.restamps), (3 * S, 1));
+        assert_eq!(moved.late_by, r.late_by + 2 * S);
+        c.advance(u64::MAX, |_| false, |_| vec![]);
+        assert_eq!(c.record_of(id).unwrap().fate, Some(Fate::Applied));
+        assert!(c.take_outcomes().is_empty());
+        assert!(c.take_settled().is_empty());
+    }
+
+    // Records go as idempotency keys do, once the floor is a retention
+    // past the one they were admitted at.
+    #[test]
+    fn a_record_is_kept_for_the_retention() {
+        let mut c = enabled();
+        let one = body(Body::Commands(vec![command(1, None, 2 * S)]));
+        c.apply(at(2), Some(&one)).unwrap();
+        let floor_ns = S + crate::admission::RETENTION + 1;
+        let later = Entry {
+            e_ns: S,
+            floor_ns,
+            body: Body::Commands(vec![command(2, None, floor_ns + S)]),
+        };
+        c.apply(at(3), Some(&later.encode().unwrap())).unwrap();
+        assert!(c.record_of(CommandId([1; 16])).is_none());
+        assert!(c.record_of(CommandId([2; 16])).is_some());
     }
 
     #[test]
@@ -1908,6 +2224,7 @@ pub(crate) mod tests {
             state: Some(ids(&due[..1])),
             fault: Some(1),
             failed: Vec::new(),
+            unchanged: Vec::new(),
         };
         assert_eq!(ids(&c.advance(S, |_| false, reduced)), [1]);
         assert_eq!(c.last(), Some(CommandId([1; 16])));
@@ -2162,6 +2479,7 @@ pub(crate) mod tests {
             state: Some(vec![1]),
             fault: Some(0),
             failed: Vec::new(),
+            unchanged: Vec::new(),
         }
     }
 
