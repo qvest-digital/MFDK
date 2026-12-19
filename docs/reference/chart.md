@@ -50,6 +50,7 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
+| `mfdk.secrets.<secret>` | `""` | per declared secret, the Secret it is read from; an empty one refuses the render |
 
 `redundancy`, `witness` and `nmos` are refused where the profile does not
 offer them, and `timing` where the component takes no timing key. Any
@@ -222,6 +223,7 @@ The engine's environment:
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
+| `MFDK_SECRETS` | `/etc/mfdk/secrets`, with a declared secret; each secret's Secret is mounted at `/etc/mfdk/secrets/<secret>` |
 
 At n and 2w the engines and the witness also get:
 
