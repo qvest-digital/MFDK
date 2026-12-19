@@ -383,3 +383,20 @@ impl RaftNetwork<TypeConfig> for Alone {
         unreachable!("a set of one voter sends no snapshot")
     }
 }
+
+// An engine killed with SIGKILL is started again with its store, as a pod
+// restarted in place is, or with its store emptied, as a pod without a
+// volume is. It joins again by replay, turns ready and commits alike with
+// the set, whichever slot it holds. The API holds the bootstrap marker, so
+// slot 0 on its emptied store starts no set alone.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_killed_engine_joins_again_in_any_slot() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for empty in [false, true] {
+        let mut set = Set::new(if empty { "kill-empty" } else { "kill" }, 3, false);
+        set.api(&runtime, &format!("{NAME}-1"));
+        process::kill_each(&set, empty, true);
+    }
+}
+

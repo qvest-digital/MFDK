@@ -26,7 +26,7 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::wire::Seat;
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{node_id, pki};
-use mfdk_time::Rate;
+use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use openraft::{EntryPayload, RaftLogReader};
 use port::free;
@@ -893,6 +893,46 @@ impl<'s> Restarting<'s> {
     }
 }
 
+/// Restart each slot in turn. Only commits made after recovery count.
+pub fn kill_each(set: &Set, empty: bool, replay: bool) {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let mxl = Mxl::new(&lib);
+    let mut run = Restarting::new(set);
+    run.join_and_commit_alike(if replay { &[1,2] } else { &[] }, 0);
+    for k in 0..set.engines.len() {
+        let (child, out) = &mut run.engines.0[k];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if empty {
+            fs::remove_dir_all(set.dir.join(k.to_string())).unwrap();
+        }
+        *child = set.engines[k].command().stdout(Stdio::piped()).spawn().unwrap();
+        *out = lines(child);
+        run.said[k].clear();
+        let deadline = Instant::now()+Duration::from_secs(90);
+        loop {
+            run.tend();
+            let said = &run.said[k];
+            let addr = said.lines().rev().find_map(|l| l.strip_prefix("mfdk: ops listener on "));
+            if let Some(addr) = addr && ops_code(addr,"/readyz")==Some(200) {
+                let page = |path| ops_read(addr,path).ok().and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()).unwrap_or_default();
+                let voters = page("/replicas");
+                let withdrawn = said.lines().rev().find(|l| matches!(*l,"mfdk: withdrawn"|"mfdk: resumed")) == Some("mfdk: withdrawn");
+                if voters["voters"].as_array().is_some_and(|v| v.iter().any(|r| r["self"]==true))
+                    && !withdrawn && page("/status")["lifecycle"]=="producing" {
+                    break;
+                }
+            }
+            assert!(Instant::now()<deadline,"slot {k}, empty {empty}, exits {:?}: {said}",run.exits);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let from = mxl.first_index_from(Rate::new(50,1).unwrap(), mxl.now());
+        run.join_and_commit_alike(if replay { std::slice::from_ref(&k) } else { &[] }, from);
+    }
+    run.end();
+}
+
 impl Drop for Engines {
     fn drop(&mut self) {
         for (child, _) in &mut self.0 {
@@ -921,7 +961,7 @@ const WITNESS_START: Timing = Timing {
 /// `runtime`: it answers a GET of the set's StatefulSet in namespace `ns`
 /// with `answer`, a GET of the release's config ConfigMap `config` with
 /// the UID [`INSTANCE`], a GET of the bootstrap marker ConfigMap `marker`
-/// with `bootstrap` where given, the first POST of a ConfigMap there, the
+/// with `bootstrap` or the posted marker, the first POST of a ConfigMap there, the
 /// bootstrap marker, with 201 and every later one with 409, and every
 /// other request with 404. Returns its port.
 pub fn api(
@@ -956,7 +996,7 @@ pub fn api(
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let claimed = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     runtime.spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (acceptor, answer) = (acceptor.clone(), answer.clone());
@@ -988,11 +1028,19 @@ pub fn api(
                     ok(&answer)
                 } else if request.starts_with(config) {
                     ok(&format!(r#"{{"metadata":{{"uid":"{INSTANCE}"}}}}"#))
-                } else if let Some(b) = bootstrap.filter(|_| request.starts_with(read)) {
+                } else if let Some(b) = bootstrap.or_else(|| claimed.get().cloned()).filter(|_| request.starts_with(read)) {
                     ok(&b)
                 } else if !request.starts_with(marker) {
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
-                } else if claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                } else if {
+                    let start = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap()+4;
+                    let len: usize = std::str::from_utf8(&request[..start]).unwrap().lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok()).unwrap();
+                    let have = request.len();
+                    request.resize(start+len, 0);
+                    tls.read_exact(&mut request[have..]).await.unwrap();
+                    claimed.set(String::from_utf8(request[start..].to_vec()).unwrap()).is_err()
+                } {
                     "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}".into()
                 } else {
                     "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".into()
