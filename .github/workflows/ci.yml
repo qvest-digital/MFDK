@@ -204,6 +204,15 @@ jobs:
           name: domain-runtime-${{ runner.arch }}
           path: target/domain-runtime/opt/mxl/
           if-no-files-found: error
+      # The images and builder jobs take the tree with libmxl's symbolic
+      # links, which the artifact above drops.
+      - name: Runtime tarball
+        run: tar -C target/domain-runtime/opt -cf "$RUNNER_TEMP/domain-runtime.tar" mxl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: domain-runtime-tar-${{ runner.arch }}
+          path: ${{ runner.temp }}/domain-runtime.tar
+          if-no-files-found: error
 
       - name: Key
         run: |
@@ -460,25 +469,134 @@ jobs:
       # Gives buildx in the build scripts the cache service.
       - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
 
-      # The domain-runtime job's build, from its cache; a local export keeps
-      # libmxl's symbolic links, which the artifact does not.
-      - name: Domain runtime
-        run: >-
-          domain-runtime/build.sh runtime target/domain-runtime
-          --cache-from type=gha,scope=domain-runtime-${{ runner.arch }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: domain-runtime-tar-${{ runner.arch }}
+          path: target/dr
 
+      # The accelerator flavour is built on a plain OS image here, as a
+      # stand-in for the base a caller supplies, and the smoke targets
+      # again on it.
       - name: Build
+        env:
+          FLAVOUR_BASE: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
         run: |
-          for target in runtime witness smoke-timecode smoke-count smoke-c; do
-            images/build.sh "$target" target/domain-runtime/opt/mxl --load -t "mfdk-$target:ci" \
+          tar -C target/dr -xf target/dr/domain-runtime.tar
+          build() {
+            images/build.sh "$1" target/dr/mxl --load \
+              --build-arg FLAVOUR_BASE="$FLAVOUR_BASE" \
               --cache-from type=gha,scope=images-${{ runner.arch }} \
-              --cache-to type=gha,mode=max,ignore-error=true,scope=images-${{ runner.arch }}
+              --cache-to type=gha,mode=max,ignore-error=true,scope=images-${{ runner.arch }} \
+              "${@:2}"
+          }
+          for target in runtime witness flavour smoke-timecode smoke-count smoke-c; do
+            build "$target" -t "mfdk-$target:ci"
+          done
+          for target in smoke-timecode smoke-c; do
+            build "$target" --build-arg SMOKE_BASE=flavour -t "mfdk-$target-flavour:ci"
           done
 
       - name: Smoke
         run: >-
           images/smoke.sh mfdk-runtime:ci mfdk-witness:ci
           mfdk-smoke-timecode:ci mfdk-smoke-count:ci mfdk-smoke-c:ci
+          mfdk-smoke-timecode-flavour:ci mfdk-smoke-c-flavour:ci
+
+      # The flavour's build fails on a base named by tag and on one whose
+      # libstdc++ lacks what libmxl needs.
+      - name: Flavour refusals
+        env:
+          OLD_BASE: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+        run: |
+          refused() {
+            if images/build.sh flavour target/dr/mxl --build-arg FLAVOUR_BASE="$1" \
+                 --cache-from type=gha,scope=images-${{ runner.arch }} --progress plain \
+                 > "$RUNNER_TEMP/flavour.log" 2>&1; then
+              echo "::error::the flavour built on $1"
+              exit 1
+            fi
+            grep -F "$2" "$RUNNER_TEMP/flavour.log"
+          }
+          refused ubuntu:24.04 'FLAVOUR_BASE "ubuntu:24.04" names no digest'
+          refused "$OLD_BASE" "version \`GLIBCXX_"
+
+  # Whether the builder's image or what its test builds changed: the
+  # builder job runs only then.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      builder: ${{ steps.diff.outputs.builder }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -eu
+          paths='^(images/|domain-runtime/|crates/|examples/timecode/|schemas/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          builder=true
+          if git cat-file -e "$BASE^{commit}" 2> /dev/null; then
+            if ! git diff --name-only "$BASE...HEAD" | grep -qE "$paths"; then
+              builder=false
+            fi
+          fi
+          echo "builder=$builder" | tee -a "$GITHUB_OUTPUT"
+
+  # The builder on each arch: it checks the timecode example's golden rows
+  # for both triples, the other arch's under qemu-user, and cross-builds
+  # the C timecode generator.
+  builder:
+    needs: [domain-runtime, changes]
+    if: needs.changes.outputs.builder == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      # bless compares with origin/main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: domain-runtime-tar-*
+          path: target/dr
+
+      # Gives buildx in build.sh the cache service.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+
+      - name: Build
+        run: |
+          for arch in X64 ARM64; do
+            mkdir -p "target/dr/$arch"
+            tar -C "target/dr/$arch" -xf "target/dr/domain-runtime-tar-$arch/domain-runtime.tar"
+          done
+          images/build.sh builder target/dr/${{ runner.arch }}/mxl --load -t mfdk-builder:ci \
+            --build-context domain-runtime-x86_64=target/dr/X64/mxl \
+            --build-context domain-runtime-aarch64=target/dr/ARM64/mxl \
+            --cache-from type=gha,scope=builder-${{ runner.arch }} \
+            --cache-to type=gha,mode=max,ignore-error=true,scope=builder-${{ runner.arch }}
+
+      # A result under emulation that differs from the native row is a
+      # note, not a failure; the notes go to the job summary.
+      - name: Test
+        run: |
+          set -o pipefail
+          docker run --rm --privileged -v "$PWD:/src" -w /src mfdk-builder:ci \
+            images/builder_test.sh 2>&1 | tee "$RUNNER_TEMP/builder.log"
+          grep '^note: ' "$RUNNER_TEMP/builder.log" >> "$GITHUB_STEP_SUMMARY" || true
 
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
@@ -581,7 +699,7 @@ jobs:
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, changes, builder]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -592,7 +710,10 @@ jobs:
         run: |
           set -eu
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          bad=$(echo "$NEEDS" | jq '[.[] | select(.result != "success")] | length')
+          # The builder job is skipped where nothing it covers changed.
+          bad=$(echo "$NEEDS" | jq '[to_entries[]
+            | select(.value.result != "success")
+            | select(.key != "builder" or .value.result != "skipped")] | length')
           if [ "$bad" -ne 0 ]; then
             echo "::error::$bad required job(s) did not succeed"
             exit 1

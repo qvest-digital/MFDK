@@ -12,6 +12,16 @@
 #   smoke-count     the hard-rt count example on runtime, its binary
 #                   permitting CAP_SYS_NICE and CAP_IPC_LOCK
 #   smoke-c         the C timecode generator on runtime's libmfdk.so
+#   flavour         the accelerator flavour: runtime's own files on the
+#                   base FLAVOUR_BASE names; SMOKE_BASE=flavour puts the
+#                   smoke targets on it
+#   builder         Rust and clang for both linux-gnu triples, a sysroot
+#                   per triple and qemu-user for the other arch
+
+# The base of the accelerator flavour, which the caller supplies by
+# digest, and the base of the smoke targets: runtime or flavour.
+ARG FLAVOUR_BASE=scratch
+ARG SMOKE_BASE=runtime
 
 FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS build
 
@@ -96,19 +106,157 @@ COPY --from=build /out/witness/ /
 ENTRYPOINT ["/mfdk-witness"]
 
 
-FROM runtime AS smoke-timecode
+# A program that needs libmxl and libmfdk.so with every symbol bound at
+# start, which the flavour runs on its base. FLAVOUR_BASE must name a
+# digest.
+FROM assemble AS flavour-check
+ARG FLAVOUR_BASE
+RUN case $FLAVOUR_BASE in \
+      *@sha256:*) ;; \
+      *) echo "FLAVOUR_BASE \"$FLAVOUR_BASE\" names no digest" >&2; exit 1 ;; \
+    esac \
+ && printf 'int main(void) { return 0; }\n' \
+    | cc -x c - -x none -o /flavour-check -Wl,-z,now -Wl,--no-as-needed -Wl,-rpath,/opt/mxl/lib \
+      /opt/mxl/lib/libmxl.so.1 /out/runtime/usr/lib/*/libmfdk.so.*
+
+
+# The accelerator flavour: libmxl, libmfdk.so, mfdk-preflight and the
+# in-image BOM on FLAVOUR_BASE, whose loader and libraries they load.
+# The closure fragment stays out, as the base's libraries are its own.
+# The build fails where the base's loader cannot start flavour-check.
+FROM ${FLAVOUR_BASE} AS flavour
+ARG DOMAIN_RUNTIME
+LABEL org.qvest-digital.mfdk.domain-runtime="${DOMAIN_RUNTIME}"
+COPY --from=assemble /out/runtime/opt/mxl/ /opt/mxl/
+COPY --from=assemble /out/runtime/opt/mfdk/share/mfdk/bom.json /opt/mfdk/share/mfdk/bom.json
+COPY --from=build /out/runtime/usr/ /usr/
+RUN ["ldconfig"]
+RUN --mount=type=bind,from=flavour-check,source=/flavour-check,target=/flavour-check \
+    ["/flavour-check"]
+
+
+FROM ${SMOKE_BASE} AS smoke-timecode
 COPY --from=build /out/timecode/ /
 COPY examples/timecode/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/timecode"]
 
 
-FROM runtime AS smoke-count
+FROM ${SMOKE_BASE} AS smoke-count
 COPY --from=build /out/count/ /
 COPY examples/count/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/count"]
 
 
-FROM runtime AS smoke-c
+FROM ${SMOKE_BASE} AS smoke-c
 COPY --from=build /out/c/ /
 COPY examples/timecode/mfdk.lock.json /opt/mfdk/share/mfdk/lock.json
 ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/tcgen"]
+
+
+# The builder's tools. Debian's packages come from the snapshot archive
+# at one date, so a rebuild installs the same ones. trixie's own clang
+# is 19, trixie-backports carries 21. The other arch's glibc and
+# libstdc++ come from Debian's multiarch packages, and clang reaches both
+# triples through a wrapper each, which cargo, the cc crate and the
+# CMake toolchain files use. kind, kubectl and Helm are release binaries
+# by version and checksum; Helm's are those the chart job pins.
+FROM rust:1.100.1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS builder-tools
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+ARG DEBIAN_SNAPSHOT=20261219T000000Z
+RUN case $(uname -m) in x86_64) other=arm64 ;; aarch64) other=amd64 ;; esac \
+ && dpkg --add-architecture "$other" \
+ && rm -f /etc/apt/sources.list.d/* \
+ && for archive in debian debian-security; do \
+      case $archive in \
+        debian) suites='trixie trixie-updates trixie-backports' ;; \
+        debian-security) suites=trixie-security ;; \
+      esac; \
+      printf '%s\n' 'Types: deb' \
+        "URIs: http://snapshot.debian.org/archive/$archive/$DEBIAN_SNAPSHOT" \
+        "Suites: $suites" 'Components: main' \
+        'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' ''; \
+    done > /etc/apt/sources.list.d/snapshot.sources \
+ && apt-get -o Acquire::Check-Valid-Until=false update \
+ && apt-get install -y --no-install-recommends -t trixie-backports clang-21 lld-21 llvm-21 \
+ && apt-get install -y --no-install-recommends cmake git pkg-config qemu-user-static \
+      valgrind "libc6-dev:$other" "libstdc++-14-dev:$other" \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN case $(uname -m) in \
+      x86_64) arch=amd64 \
+        helm=9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6 \
+        kind=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d \
+        kubectl=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd ;; \
+      aarch64) arch=arm64 \
+        helm=78803142087a0069fa4b50d3f32a84d3ef25c14d1ee8a40fbccf86a6216d2f36 \
+        kind=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2 \
+        kubectl=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0 ;; \
+    esac \
+ && fetch() { curl -fsSL -o "$2" "$1" && echo "$3  $2" | sha256sum -c -; } \
+ && fetch "https://get.helm.sh/helm-v4.2.2-linux-$arch.tar.gz" /tmp/helm.tgz "$helm" \
+ && tar -xzf /tmp/helm.tgz -C /usr/local/bin --strip-components 1 "linux-$arch/helm" \
+ && rm /tmp/helm.tgz \
+ && fetch "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-$arch" \
+      /usr/local/bin/kind "$kind" \
+ && fetch "https://dl.k8s.io/release/v1.38.0/bin/linux/$arch/kubectl" /usr/local/bin/kubectl "$kubectl" \
+ && chmod 0755 /usr/local/bin/kind /usr/local/bin/kubectl
+
+# The toolchain rust-toolchain.toml names, both linux-gnu targets,
+# cargo-auditable, and the nightly the RealtimeSanitizer job pins.
+RUN rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy \
+      --target x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu \
+ && rustup toolchain install nightly-2026-12-16 --profile minimal --component rust-src \
+ && cargo +1.100.1 install --locked cargo-auditable@0.7.8 \
+ && rm -rf /usr/local/cargo/registry \
+ && for arch in x86_64 aarch64; do \
+      printf '#!/bin/sh\nexec clang-21 --target=%s-linux-gnu -fuse-ld=lld "$@"\n' "$arch" \
+        > "/usr/local/bin/$arch-unknown-linux-gnu-clang"; \
+      chmod 0755 "/usr/local/bin/$arch-unknown-linux-gnu-clang"; \
+    done
+
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-unknown-linux-gnu-clang \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-clang \
+    CC_x86_64_unknown_linux_gnu=x86_64-unknown-linux-gnu-clang \
+    CC_aarch64_unknown_linux_gnu=aarch64-unknown-linux-gnu-clang \
+    AR_x86_64_unknown_linux_gnu=llvm-ar-21 \
+    AR_aarch64_unknown_linux_gnu=llvm-ar-21
+
+
+# The C libraries per triple, under the prefix opt/mfdk of its sysroot,
+# and a CMake toolchain file per triple.
+FROM builder-tools AS builder-c
+
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mfdk-builder-target,target=/target \
+    for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do \
+      CARGO_TARGET_DIR=/target cargo +1.100.1 build --release --locked --target "$t" \
+        -p mfdk-c -p mfdk-libm -p mfdk-c-harness --lib; \
+      crates/mfdk-c/install.sh "/target/$t/release" "/out/sysroot/$t/opt/mfdk"; \
+      arch=${t%%-*}; \
+      mkdir -p /out/cmake; \
+      printf '%s\n' 'set(CMAKE_SYSTEM_NAME Linux)' "set(CMAKE_SYSTEM_PROCESSOR $arch)" \
+        'set(CMAKE_C_COMPILER clang-21)' "set(CMAKE_C_COMPILER_TARGET $arch-linux-gnu)" \
+        'set(CMAKE_CXX_COMPILER clang++-21)' "set(CMAKE_CXX_COMPILER_TARGET $arch-linux-gnu)" \
+        'set(CMAKE_LINKER_TYPE LLD)' \
+        "list(APPEND CMAKE_PREFIX_PATH /opt/mfdk/sysroot/$t/opt/mfdk)" \
+        > "/out/cmake/$t.cmake"; \
+    done
+
+
+# The builder. Each triple's sysroot holds that arch's domain runtime
+# under opt/mxl and the C libraries under opt/mfdk; /opt/mxl is the
+# native one, and QEMU_LD_PREFIX names the other arch's sysroot, which
+# qemu-user looks in before the root.
+FROM builder-tools AS builder
+
+COPY --from=domain-runtime-x86_64 / /opt/mfdk/sysroot/x86_64-unknown-linux-gnu/opt/mxl/
+COPY --from=domain-runtime-aarch64 / /opt/mfdk/sysroot/aarch64-unknown-linux-gnu/opt/mxl/
+COPY --from=builder-c /out/ /opt/mfdk/
+RUN case $(uname -m) in x86_64) other=aarch64 ;; aarch64) other=x86_64 ;; esac \
+ && ln -s "/opt/mfdk/sysroot/$(uname -m)-unknown-linux-gnu/opt/mxl" /opt/mxl \
+ && ln -s "$other-unknown-linux-gnu" /opt/mfdk/sysroot/emulated
+ENV QEMU_LD_PREFIX=/opt/mfdk/sysroot/emulated
