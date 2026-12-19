@@ -281,11 +281,12 @@ through the peer Service and refuses while
 - two answering voters other than a rolling one do not hear each other
   directly;
 - a voter's configuration names fewer voters than the live count;
-- at 2w, the engines roll while the witness is absent, unready or still
-  measuring, or the witness rolls while an engine gives no answer.
+- taking a rolling voter that is up leaves no majority of the voters up.
 
-A voter that gives no answer is left out, so a Job that reaches none
-passes. Its arguments are `--name=value` tokens only, and a binary skips
+An engine is up when it answers as a voter of its own configuration, the
+witness when it also is ready and not measuring. A voter that is not up,
+such as one that gives no answer or a learner still joining, counts as
+down, and taking it costs nothing, so a Job that reaches none passes. Its arguments are `--name=value` tokens only, and a binary skips
 a name it does not know.
 
 ## Merged outputs

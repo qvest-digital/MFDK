@@ -126,17 +126,20 @@ impl Page {
 /// Whether the upgrade may roll, given each engine's page and the
 /// witness's, `None` where a voter gave no answer.
 pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Result<(), String> {
-    let mut voters: Vec<(&str, bool, Option<&Page>)> = a
+    // Each voter's address, whether its set rolls, its page, and whether
+    // it is up: an engine that answers, a witness ready and not measuring.
+    let mut voters: Vec<(&str, bool, Option<&Page>, bool)> = a
         .engines
         .iter()
         .zip(engines)
-        .map(|(addr, p)| (addr.as_str(), a.engines_roll, p.as_ref()))
+        .map(|(addr, p)| (addr.as_str(), a.engines_roll, p.as_ref(), p.is_some()))
         .collect();
     if let Some(addr) = &a.witness {
-        voters.push((addr, a.witness_roll, witness));
+        let up = witness.is_some_and(|w| w.ready && !w.measuring);
+        voters.push((addr, a.witness_roll, witness, up));
     }
     if let Some(n) = a.voters {
-        for (addr, _, page) in &voters {
+        for (addr, _, page, _) in &voters {
             if let Some(p) = page.filter(|p| p.voters.len() < n) {
                 let has = p.voters.len();
                 return Err(format!(
@@ -145,7 +148,7 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
             }
         }
     }
-    for (k, (_, rolls, _)) in voters.iter().enumerate() {
+    for (k, (_, rolls, _, _)) in voters.iter().enumerate() {
         if !rolls {
             continue;
         }
@@ -153,7 +156,7 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
             .iter()
             .enumerate()
             .filter(|(j, _)| *j != k)
-            .filter_map(|(_, (addr, _, p))| Some((*addr, (*p)?)))
+            .filter_map(|(_, (addr, _, p, _))| Some((*addr, (*p)?)))
             .collect();
         for (i, (x, px)) in others.iter().enumerate() {
             for (y, py) in &others[i + 1..] {
@@ -163,15 +166,20 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
             }
         }
     }
-    if let Some(addr) = &a.witness {
-        let witness_present = witness.is_some_and(|w| w.ready && !w.measuring);
-        let engine_present = engines.iter().any(Option::is_some);
-        if a.engines_roll && engine_present && !witness_present {
-            return Err(format!("the witness at {addr} is absent"));
-        }
-        let absent = a.engines.iter().zip(engines).find(|(_, p)| p.is_none());
-        if let Some((addr, _)) = absent.filter(|_| a.witness_roll && witness_present) {
-            return Err(format!("the engine at {addr} is absent"));
+    // Taking a rolling voter that is up must leave a majority of the
+    // voters up. A voter that is not up counts as down, and taking it
+    // costs nothing.
+    let n = voters.len();
+    for (k, (addr, rolls, _, up)) in voters.iter().enumerate() {
+        let left = voters
+            .iter()
+            .enumerate()
+            .filter(|(j, v)| *j != k && v.3)
+            .count();
+        if *rolls && *up && left <= n / 2 {
+            return Err(format!(
+                "taking {addr} leaves {left} of {n} voters up, no majority"
+            ));
         }
     }
     Ok(())
@@ -295,9 +303,10 @@ mod tests {
         // with no link.
         let cut = [abc('A', "C"), abc('B', "C"), abc('C', "AB")];
         assert!(decide(&n3("engines"), &cut, None).is_err(), "A-B cut");
-        // At N an absent voter alone does not refuse.
+        // An absent voter counts as down: rolling A would leave B alone.
         let down = [abc('A', "B"), abc('B', "A"), None];
-        assert_eq!(decide(&n3("engines"), &down, None), Ok(()), "C absent");
+        assert!(decide(&n3("engines"), &down, None).is_err(), "C absent");
+        // Nothing is up, so taking any of them costs nothing.
         assert_eq!(
             decide(&n3("engines"), &[None, None, None], None),
             Ok(()),
@@ -379,7 +388,8 @@ mod tests {
     }
 
     // A replica that answers but is no voter of its own configuration
-    // costs the voters nothing when it goes, so it counts as absent.
+    // counts as down: taking it costs nothing, and it does not count
+    // towards the majority another voter's going must leave.
     #[test]
     fn a_replica_that_is_no_voter_counts_as_absent() {
         let page = |id: &str, config: &[&str], witness: bool| {
@@ -390,25 +400,30 @@ mod tests {
             let page = json!({"ready": true, "measuring": false, "voters": voters});
             Page::read(&page, witness).unwrap()
         };
-        // A learner joining at N = 3 in place of C's old incarnation.
+        // A learner joining at N = 3 in place of C's old incarnation is
+        // down: rolling A or B would leave one voter of three.
         let joining = [
             page("A", &["A", "B", "C0"], false),
             page("B", &["A", "B", "C0"], false),
             page("C1", &["A", "B", "C0"], false),
         ];
         assert!(joining[2].is_none());
-        assert_eq!(decide(&n3("engines"), &joining, None), Ok(()), "learner");
+        let err = decide(&n3("engines"), &joining, None).unwrap_err();
+        assert!(err.contains("1 of 3"), "learner: {err}");
         // An engine not yet added at 2 + W, while the engines roll.
         let fresh = [
             page("A", &["A", "B0", "W"], false),
             page("B1", &["A", "B0", "W"], false),
         ];
         let w = page("W", &["A", "B0", "W"], true);
-        assert_eq!(
-            decide(&w2("engines"), &fresh, w.as_ref()),
-            Ok(()),
+        assert!(
+            decide(&w2("engines"), &fresh, w.as_ref()).is_err(),
             "fresh engine"
         );
+        // Only the witness rolls, and taking it leaves A and the learner.
+        let w3 = page("W", &["A", "B", "W"], true);
+        let one = [page("A", &["A", "B", "W"], false), fresh[1].clone()];
+        assert!(decide(&w2("witness"), &one, w3.as_ref()).is_err());
         // Every replica waiting for a restart empty: the roll is the remedy.
         let none = |id| page(id, &["A0", "B0", "W0"], false);
         let waiting = [none("A"), none("B")];
@@ -469,43 +484,43 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let healed = Arc::new(AtomicBool::new(false));
-        let serve_page = |id: &'static str, other: &'static str, healed: Arc<AtomicBool>| {
+        // Voter `id` of A, B and C, or a learner of them with `id` "L".
+        let serve_page = |id: &'static str, healed: Arc<AtomicBool>| {
             let routes: Arc<Routes> = Arc::new(move |path| {
                 let direct = healed.load(Ordering::Relaxed);
-                let page = json!({"ready": true, "voters": [
-                    {"id": id, "self": true, "direct": true},
-                    {"id": other, "self": false, "direct": direct},
-                ]});
+                let voters: Vec<Value> = ["A", "B", "C"]
+                    .iter()
+                    .map(|v| json!({"id": v, "self": *v == id, "direct": *v == id || direct}))
+                    .collect();
+                let page = json!({"ready": true, "voters": voters});
                 (path == "/replicas").then(|| Response::json(200, &page))
             });
             serve(bind(Some("127.0.0.1:0")).unwrap(), routes)
                 .unwrap()
                 .to_string()
         };
-        let a = serve_page("A", "B", healed.clone());
-        let b = serve_page("B", "A", healed.clone());
-        // C answers, but as a learner of A and B's configuration.
-        let routes: Arc<Routes> = Arc::new(|_| {
-            let page = json!({"ready": false, "voters": [
-                {"id": "A", "self": false, "direct": true},
-                {"id": "B", "self": false, "direct": true},
-            ]});
-            Some(Response::json(200, &page))
-        });
-        let c = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
-        let args = Args::parse(&[
-            "--rolling=engines".to_string(),
-            format!("--engines={a},{b},{c},127.0.0.1:1"),
-            "--voters=2".to_string(),
-        ])
-        .unwrap();
+        let [a, b, c, l] = ["A", "B", "C", "L"].map(|id| serve_page(id, healed.clone()));
+        let args = |engines: [&str; 3]| {
+            Args::parse(&[
+                "--rolling=engines".to_string(),
+                format!("--engines={}", engines.join(",")),
+                "--voters=3".to_string(),
+            ])
+            .unwrap()
+        };
         let ms = Duration::from_millis;
+        let all = args([&a, &b, &c]);
         assert!(
-            wait(&args, ms(20), ms(100))
+            wait(&all, ms(20), ms(100))
                 .unwrap_err()
                 .contains("do not hear")
         );
         healed.store(true, Ordering::Relaxed);
-        assert_eq!(wait(&args, ms(20), ms(100)), Ok(()));
+        assert_eq!(wait(&all, ms(20), ms(100)), Ok(()));
+        // C's slot answers as a learner, or not at all.
+        for third in [l.as_str(), "127.0.0.1:1"] {
+            let err = wait(&args([&a, &b, third]), ms(20), ms(100)).unwrap_err();
+            assert!(err.contains("no majority"), "{third}: {err}");
+        }
     }
 }
