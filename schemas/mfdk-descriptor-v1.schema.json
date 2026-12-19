@@ -25,7 +25,7 @@
     },
     "parameters": {
       "type": "object",
-      "propertyNames": {"not": {"const": "redundancy"}},
+      "propertyNames": {"not": {"enum": ["redundancy", "timing"]}},
       "additionalProperties": {"$ref": "#/$defs/field"}
     },
     "types": {"type": "object", "additionalProperties": {"$ref": "#/$defs/type"}},
@@ -417,6 +417,12 @@
           "required": ["maxBytes"],
           "additionalProperties": false,
           "properties": {"maxBytes": {"type": "integer", "minimum": 1}}
+        },
+        "ahead": {
+          "type": "object",
+          "required": ["maxMs"],
+          "additionalProperties": false,
+          "properties": {"maxMs": {"type": "integer", "minimum": 1, "maximum": 4294967295}}
         }
       }
     },

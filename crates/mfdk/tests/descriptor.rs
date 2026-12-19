@@ -1179,7 +1179,8 @@ component!(
         d.domain(TICK)
             .rate(Rate::lit(50, 1))
             .execution(Exec::HardRt)
-            .params_pool_max_bytes(1 << 20);
+            .params_pool_max_bytes(1 << 20)
+            .ahead_ms(40);
         d.profile(
             Profile::per_booking(Mode::Lockstep)
                 .witness()
@@ -1395,6 +1396,7 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
     }
     let full = descriptor::descriptor::<Full>().unwrap();
     let component = &full["components"][0];
+    assert_eq!(component["domains"]["tick"]["ahead"], json!({"maxMs": 40}));
     assert_eq!(
         component["inputs"][1]["cardinality"],
         json!({"min": 1, "max": {"param": "channels"}})
@@ -1436,6 +1438,18 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
     }
 }
 
+component!(AheadOfNothing, St, |d: &mut Describe| {
+    base(d);
+    d.domain(TICK).rate(Rate::lit(50, 1)).ahead_ms(0);
+});
+
+// A maximum of 0 would offer a key that can set nothing.
+#[test]
+fn a_domain_ahead_by_at_most_nothing_is_refused() {
+    let e = descriptor::descriptor::<AheadOfNothing>().unwrap_err();
+    assert_eq!(e.at, "/components/0/domains/tick/ahead/maxMs", "{e}");
+}
+
 #[test]
 fn the_descriptor_schema_refuses_what_the_builder_refuses() {
     let descriptors = schema("mfdk-descriptor-v1.schema.json");
@@ -1446,6 +1460,12 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
             "/parameters/redundancy",
             json!({"bool": {}, "default": true, "change": "breaking"}),
         ),
+        (
+            "/parameters/timing",
+            json!({"bool": {}, "default": true, "change": "breaking"}),
+        ),
+        ("/components/0/domains/tick/ahead", json!({"maxMs": 0})),
+        ("/components/0/domains/tick/ahead", json!({})),
         ("/components/0/replicas/default", json!(4)),
         ("/components/0/profile/default", json!("witness")),
         ("/components/0/domains/other", json!({})),
@@ -1486,6 +1506,14 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
         }
         assert!(!descriptors.is_valid(&d), "{pointer}");
     }
+    // A component has one clock domain, so at most one declares ahead and
+    // the timing key aheadMs has one maximum: a second domain declaring
+    // ahead is refused as any second domain is.
+    let mut two = full.clone();
+    let tick = two["components"][0]["domains"]["tick"].clone();
+    assert_eq!(tick["ahead"], json!({"maxMs": 40}));
+    two["components"][0]["domains"]["other"] = tick;
+    assert!(!descriptors.is_valid(&two));
     // A descriptor written by hand meets the function names describe
     // reserves, and only those.
     use mfdk::__private::mfdk_describe::describe::RESERVED_FUNCTION_NAMES;

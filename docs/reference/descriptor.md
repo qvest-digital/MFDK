@@ -79,8 +79,9 @@ compared.
 ```
 
 Every field of a state type, at any depth, carries a default. Every
-parameter carries a default and a change class. The parameter name
-`redundancy` is the MFDK's, for the [mode keys](#profile-and-mode-keys).
+parameter carries a default and a change class. The parameter names
+`redundancy` and `timing` are the MFDK's, for the
+[mode keys](#profile-and-mode-keys) and the [timing keys](#timing-keys).
 
 ## Canonical encoding
 
@@ -184,6 +185,7 @@ two files.
 | domain block, depth | 1, 1 |
 | domain execution | `soft-rt-pull` for a tick of 10 ms or more, else `hard-rt` |
 | domain paramsPool maxBytes | 16777216 |
+| domain ahead | none: the domain writes no earlier than the clock |
 | rt | `capabilities` with a `hard-rt` domain, else `none`; `require: none`, `strict: false` |
 | input caps, offset, margin | the input's formats, 0, `auto` |
 | family cardinality | 1 to 1 |
@@ -217,7 +219,8 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   something other than its `Default`;
 - no clock domain or more than one, a domain without rate or
   `computeUs`, a depth outside 1 to 3, a rate parameter that is not a
-  `Rational`, or a params pool or state bound of zero bytes;
+  `Rational`, a params pool or state bound of zero bytes, or an
+  `ahead.maxMs` of 0;
 - a block, a geometry dimension, a channel count or a cardinality
   maximum of zero, or one naming no integer parameter with a declared
   range whose values are all at least 1, since the admission checks and
@@ -389,6 +392,34 @@ from the default mode.
 for `Mode::Lockstep`, two engines and a witness for
 `Mode::TwoPlusWitness`. `enabled: false` runs a singleton, and `witness`
 is then ignored.
+
+### Timing keys
+
+The group `timing` holds the MFDK's timing keys of a booking, derived
+from the component as the mode keys are from the profile. A domain
+declares `ahead: {maxMs}` with `.ahead_ms(ms)`, in C
+`mfdk_d_domain_ahead_ms`; at least 1.
+
+| Key | Offered | Change | Default |
+|---|---|---|---|
+| `raiseMs` | a component with an output | `breaking` | 1: the raise allowance in ms an output's member flows publish beside its starting write lateness; 0 allows no raise |
+| `aheadMs` | a domain declaring `ahead` | `breaking` | 0: how far ahead of the clock the domain writes, at most `ahead.maxMs` |
+| `inputs.<entry>.offset` | every input | `breaking` | the declared `offset.initial`, in input grains, at least 0 |
+| `inputs.<entry>.floorMs` | every input | `roll` | the declared `margin.floorMs`, else none |
+
+`<entry>` is an input's name, or a family's name for every member of the
+family; no key names one member. `aheadMs` above the declared
+`ahead.maxMs` is refused. A component has one clock domain, so it has
+at most one `ahead.maxMs`. The config hash takes the `breaking` keys and
+the declared `ahead.maxMs`, each only where it differs from its
+baseline: `raiseMs` 1, `aheadMs` 0, no `ahead.maxMs`, each offset 0. A
+change of any of them, or of a declared offset, books the function
+again rather than rolling it, and a booking at the baseline hashes as
+one made before the timing keys existed. A set booked before them whose
+component declares a non-zero initial offset hashes anew once: its
+upgrade halts at exit 78 on the first restarted pod, and the operator
+books it anew. The runtime reads each
+input's offset and floor from these keys.
 
 ### Digests and keys
 

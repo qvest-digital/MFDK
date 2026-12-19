@@ -183,6 +183,12 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
                 "the parameter `redundancy` is the MFDK's: it selects the redundancy mode the profile offers",
             ));
         }
+        if wire == "timing" {
+            return Err(Error::new(
+                f.ident.span(),
+                "the parameter `timing` is the MFDK's: it holds the booking's timing keys",
+            ));
+        }
         let Some(default) = declared_default(f) else {
             return Err(Error::new(
                 f.ident.span(),

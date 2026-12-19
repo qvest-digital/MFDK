@@ -10,7 +10,8 @@
 //!                         replicas; 2w: 2
 //! MFDK_POD_NAME           n and 2w: <MFDK_STATEFULSET>-<slot>, the slot
 //!                         below MFDK_ENGINES, whose member flows it writes
-//! parameters.json         the booking's config, decoded to Config
+//! parameters.json         the booking's config, decoded to Config, and
+//!                         the MFDK's groups redundancy and timing
 //! io.json                 every literal port booked once, every member of
 //!                         a family once, every port declared
 //! plan                    the function takes the booking and its members,
@@ -30,6 +31,8 @@ use mfdk_describe::key::{
     CONTENT_VERSION, Core, ExtensionPin, NMOS_PROJECTION_VERSION, compatibility_key, config_hash,
     mode,
 };
+use mfdk_describe::timing;
+use mfdk_describe::vocab::RESERVED_PARAMETER;
 use mfdk_replica::report::Versions;
 use serde_json::Value;
 
@@ -45,8 +48,6 @@ pub const MXL_DOMAIN: &str = "/run/mxl";
 /// Where the image holds the function's lock; `MFDK_LOCK` names another
 /// file.
 pub const LOCK: &str = "/opt/mfdk/share/mfdk/lock.json";
-/// The mode keys the chart adds to the booking's config.
-const MODE_KEYS: [&str; 1] = ["redundancy"];
 
 /// What a process runs, once its start checks passed.
 #[derive(Debug)]
@@ -55,6 +56,9 @@ pub struct Booking<F: Component> {
     pub config: F::Config,
     /// The booking's config as JSON, every parameter at its value.
     pub values: Value,
+    /// The booking's timing keys, every key at its value, `null` for a
+    /// component that takes none ([`mfdk_describe::timing`]).
+    pub timing: Value,
     /// The booked inputs, in the descriptor's order, a family's members
     /// ordered byte-wise.
     pub inputs: Vec<Booked>,
@@ -151,10 +155,13 @@ pub fn check<F: Component>(
             .map_err(|e| Exit::refused(format!("{}: {e}", p.display())))
     };
     let mut values = json("parameters.json")?;
-    let redundancy = values["redundancy"].clone();
-    if let Value::Object(map) = &mut values {
-        MODE_KEYS.iter().for_each(|k| drop(map.remove(*k)));
-    }
+    let mut group = |name: &str| match &mut values {
+        Value::Object(map) => map.remove(name).unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let redundancy = group(RESERVED_PARAMETER);
+    let timing = timing::resolve(&descriptor, &group(timing::GROUP))
+        .map_err(|e| Exit::refused(format!("parameters.json: {}: {e}", timing::GROUP)))?;
     let selected = mode(&descriptor, &redundancy);
     let named = match selected {
         "singleton" => "1",
@@ -185,7 +192,7 @@ pub fn check<F: Component>(
             &var,
             &descriptor,
             selected == "2w",
-            &config_hash(&descriptor, &values, &redundancy, &families),
+            &config_hash(&descriptor, &values, &redundancy, &timing, &families),
             identity(&descriptor, &values, &pins)?,
         )?),
     };
@@ -196,6 +203,7 @@ pub fn check<F: Component>(
         descriptor,
         config,
         values,
+        timing,
         inputs,
         outputs,
         members: families,

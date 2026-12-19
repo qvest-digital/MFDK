@@ -100,6 +100,12 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
     case 3: /* a control domain */
         return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 7: /* a domain written ahead */
+        mfdk_d_domain_ahead_ms(d, "d", 40);
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
+    case 8: /* ahead of a domain never declared */
+        mfdk_d_domain_ahead_ms(d, "other", 40);
+        return mfdk_d_state(d, 1, (const mfdk_field*)short_fields, 2, sizeof(two));
     }
     return MFDK_ERR_ARG;
 }
@@ -169,6 +175,13 @@ int main(void) {
     variant = 4;
     CHECK(describe_json(&fn, buf) == MFDK_OK);
     CHECK(strstr(text(buf), "1920") != NULL);
+
+    variant = 7;
+    CHECK(describe_json(&fn, buf) == MFDK_OK);
+    CHECK(strstr(text(buf), "\"ahead\":{\"maxMs\":40}") != NULL);
+    variant = 8;
+    CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);
+    CHECK(strstr(text(buf), "no domain other") != NULL);
 
     variant = 5;
     CHECK(describe_json(&fn, buf) == MFDK_ERR_DESCRIBE);

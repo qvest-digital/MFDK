@@ -14,7 +14,9 @@
 //!                    and digest of each content-affecting  |
 //!                    extension ----------------------------+
 //!   booking -------- `breaking` values, mode resolved from the
-//!                    mode keys, family member names -----------> config hash
+//!                    mode keys, family member names, the
+//!                    `breaking` timing keys and the declared
+//!                    `ahead.maxMs` --------------------------> config hash
 //! ```
 
 use crate::declare::Command;
@@ -306,14 +308,15 @@ pub fn mode(descriptor: &Value, redundancy: &Value) -> &'static str {
 }
 
 /// The config hash of a booking: its `breaking` values from `config`, the
-/// mode its mode keys `redundancy` select, and the member names of each
-/// family of either direction, in member order. A replica of another
-/// config hash takes no snapshot of the set.
+/// mode its mode keys `redundancy` select, the member names of each
+/// family of either direction, in member order, and what of its resolved
+/// timing keys `timing` the hash takes ([`crate::timing::hashed`]). A
+/// replica of another config hash takes no snapshot of the set.
 ///
 /// ```
 /// use mfdk_describe::family::Families;
 /// use mfdk_describe::key::config_hash;
-/// use serde_json::json;
+/// use serde_json::{Value, json};
 ///
 /// let descriptor = json!({
 ///     "parameters": {"channels": {"change": "breaking", "default": 2}},
@@ -322,25 +325,32 @@ pub fn mode(descriptor: &Value, redundancy: &Value) -> &'static str {
 ///     }}],
 /// });
 /// let none = Families::default();
-/// let singleton = config_hash(&descriptor, &json!({}), &json!({}), &none);
+/// let hash = |config: &Value, redundancy: &Value| {
+///     config_hash(&descriptor, config, redundancy, &Value::Null, &none)
+/// };
+/// let singleton = hash(&json!({}), &json!({}));
 /// // `witness` is ignored when `enabled` is false.
 /// let ignored = json!({"enabled": false, "witness": true});
-/// assert_eq!(config_hash(&descriptor, &json!({"channels": 2}), &ignored, &none), singleton);
-/// let lockstep = json!({"enabled": true});
-/// assert_ne!(config_hash(&descriptor, &json!({}), &lockstep, &none), singleton);
+/// assert_eq!(hash(&json!({"channels": 2}), &ignored), singleton);
+/// assert_ne!(hash(&json!({}), &json!({"enabled": true})), singleton);
 /// ```
 pub fn config_hash(
     descriptor: &Value,
     config: &Value,
     redundancy: &Value,
+    timing: &Value,
     families: &Families,
 ) -> String {
-    digest(&json!({
+    let mut hashed = json!({
         "breaking": of_class(descriptor, config, "breaking"),
         "mode": mode(descriptor, redundancy),
         "inputs": families.inputs,
         "outputs": families.outputs,
-    }))
+    });
+    if let Some(timing) = crate::timing::hashed(descriptor, timing) {
+        hashed["timing"] = timing;
+    }
+    digest(&hashed)
 }
 
 #[cfg(test)]
@@ -563,8 +573,35 @@ mod tests {
         assert!(e.to_string().contains("ext"), "{e}");
     }
 
+    // A booking whose timing keys are all at their baseline digests the
+    // object a booking made before the timing keys did, so an upgrade
+    // with no timing key set leaves a set's store bound to its hash.
     #[test]
-    fn the_config_hash_covers_breaking_values_modes_and_members() {
+    fn a_booking_at_the_timing_baseline_hashes_as_before_the_timing_keys() {
+        let families = Families {
+            inputs: BTreeMap::from([("mics".to_owned(), vec!["mic-1".to_owned()])]),
+            outputs: BTreeMap::from([("aux".to_owned(), vec!["aux-1".to_owned()])]),
+        };
+        let enabled = json!({"enabled": true});
+        let config = json!({"gain": 0, "channels": 2, "label": "a"});
+        let before = digest(&json!({
+            "breaking": of_class(&descriptor(), &config, "breaking"),
+            "mode": mode(&descriptor(), &enabled),
+            "inputs": families.inputs,
+            "outputs": families.outputs,
+        }));
+        for timing in [
+            Value::Null,
+            json!({"raiseMs": 1}),
+            json!({"raiseMs": 1, "aheadMs": 0, "inputs": {"a": {"offset": 0, "floorMs": 9}}}),
+        ] {
+            let hash = config_hash(&descriptor(), &config, &enabled, &timing, &families);
+            assert_eq!(hash, before, "{timing}");
+        }
+    }
+
+    #[test]
+    fn the_config_hash_covers_breaking_values_modes_members_and_timing() {
         let families = |input: &str, output: &str| Families {
             inputs: BTreeMap::from([("mics".to_owned(), vec![input.to_owned()])]),
             outputs: BTreeMap::from([("aux".to_owned(), vec![output.to_owned()])]),
@@ -572,37 +609,58 @@ mod tests {
         let mics = families("mic-1", "aux-1");
         let mode = json!({"enabled": true});
         let config = json!({"gain": 0, "channels": 2, "label": "a"});
-        let hash = config_hash(&descriptor(), &config, &mode, &mics);
+        let timing = json!({"raiseMs": 1});
+        let hash = config_hash(&descriptor(), &config, &mode, &timing, &mics);
         for other in [
             json!({"gain": 1, "channels": 2, "label": "a"}),
             json!({"gain": 0, "channels": 2, "label": "b"}),
         ] {
-            assert_eq!(config_hash(&descriptor(), &other, &mode, &mics), hash);
+            assert_eq!(
+                config_hash(&descriptor(), &other, &mode, &timing, &mics),
+                hash
+            );
         }
         let omitted = json!({"label": "b"});
-        assert_eq!(config_hash(&descriptor(), &omitted, &mode, &mics), hash);
+        assert_eq!(
+            config_hash(&descriptor(), &omitted, &mode, &timing, &mics),
+            hash
+        );
         let lockstep = json!({"enabled": true, "witness": false});
         assert_eq!(
-            config_hash(&descriptor(), &config, &lockstep, &mics),
+            config_hash(&descriptor(), &config, &lockstep, &timing, &mics),
             hash,
             "an explicit default mode key"
         );
         let breaking = json!({"gain": 0, "channels": 4, "label": "a"});
-        assert_ne!(config_hash(&descriptor(), &breaking, &mode, &mics), hash);
+        assert_ne!(
+            config_hash(&descriptor(), &breaking, &mode, &timing, &mics),
+            hash
+        );
         let witnessed = json!({"enabled": true, "witness": true});
-        assert_ne!(config_hash(&descriptor(), &config, &witnessed, &mics), hash);
+        assert_ne!(
+            config_hash(&descriptor(), &config, &witnessed, &timing, &mics),
+            hash
+        );
+        let raised = json!({"raiseMs": 2});
+        assert_ne!(
+            config_hash(&descriptor(), &config, &mode, &raised, &mics),
+            hash
+        );
         for members in [families("mic-2", "aux-1"), families("mic-1", "aux-2")] {
-            assert_ne!(config_hash(&descriptor(), &config, &mode, &members), hash);
+            assert_ne!(
+                config_hash(&descriptor(), &config, &mode, &timing, &members),
+                hash
+            );
         }
 
-        let singleton = config_hash(&descriptor(), &config, &json!({}), &mics);
+        let singleton = config_hash(&descriptor(), &config, &json!({}), &timing, &mics);
         assert_ne!(singleton, hash);
         for alike in [
             json!({"enabled": false}),
             json!({"enabled": false, "witness": true}),
         ] {
             assert_eq!(
-                config_hash(&descriptor(), &config, &alike, &mics),
+                config_hash(&descriptor(), &config, &alike, &timing, &mics),
                 singleton,
                 "{alike}"
             );

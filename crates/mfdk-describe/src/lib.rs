@@ -35,4 +35,5 @@ pub mod key;
 pub mod reduce;
 pub mod signal;
 pub mod tick;
+pub mod timing;
 pub mod vocab;

@@ -766,6 +766,7 @@ where
     let constant = |port: Port<'_>| F::constant(port, &booking.config);
     let inputs = inputs(
         &booking.descriptor,
+        &booking.timing,
         &booking.inputs,
         rate,
         |input| booking.plan.entry(input),
@@ -1969,11 +1970,13 @@ fn not_opened(absent: &Absent) -> String {
 /// member's from its family's entry, read at the domain's `rate`; the lane
 /// reads a continuous input at its flow's sample rate, taken each time it
 /// opens the flow. Its caps are the entry's, or `planned` for one declared
-/// `caps_from_plan`, and its margin floor the entry's `floorMs`;
+/// `caps_from_plan`, and its content offset and margin floor the booked
+/// `timing.inputs.<entry>` keys, defaulting to the declared ones;
 /// `constant` gives a constant fill's content. A silence fill needs the
 /// caps' channel count, the channels it hands `process`.
 fn inputs(
     descriptor: &Value,
+    timing: &Value,
     booked: &[Booked],
     rate: Rate,
     planned: impl Fn(&str) -> Option<Value>,
@@ -1984,6 +1987,7 @@ fn inputs(
         .iter()
         .map(|Booked { name, id, entry }| {
             let input = &declared[entry];
+            let keys = &timing["inputs"][input["name"].as_str().unwrap_or_default()];
             let caps = match &input["caps"] {
                 Value::String(_) => planned(input["name"].as_str().unwrap_or_default()),
                 caps => Some(caps.clone()),
@@ -2009,8 +2013,8 @@ fn inputs(
                 format,
                 events: kind == "event",
                 rate,
-                offset: input["offset"]["initial"].as_u64().unwrap_or(0),
-                floor: input["margin"]["floorMs"]
+                offset: keys["offset"].as_u64().unwrap_or(0),
+                floor: keys["floorMs"]
                     .as_u64()
                     .map(|ms| ms.saturating_mul(1_000_000)),
                 fill,
@@ -2693,6 +2697,11 @@ mod tests {
         }
     }
 
+    /// The timing keys of a booking of `d` that sets none.
+    fn resolved(d: &Value) -> Value {
+        mfdk_describe::timing::resolve(d, &Value::Null).unwrap()
+    }
+
     fn planned(name: &str) -> Option<Value> {
         assert_eq!(name, "mics");
         Some(json!({"formats": ["audio/float32"], "channels": 2}))
@@ -2711,7 +2720,15 @@ mod tests {
     fn inputs_take_their_entry_and_their_plan() {
         let rate = Rate::new(50, 1).unwrap();
         let booked = [booked("src", 0), booked("cues", 1), booked("mic-1", 2)];
-        let specs = inputs(&ported(), &booked, rate, planned, content).unwrap();
+        let specs = inputs(
+            &ported(),
+            &resolved(&ported()),
+            &booked,
+            rate,
+            planned,
+            content,
+        )
+        .unwrap();
         let src = &specs[0];
         assert_eq!((src.name.as_str(), src.flow.as_str()), ("src", "src-flow"));
         assert_eq!(
@@ -2721,6 +2738,13 @@ mod tests {
         assert_eq!((src.fill, &src.constant[..]), (Fill::Constant, &b"src"[..]));
         assert_eq!((src.frame, src.rate), (Some((1920, 1080)), rate));
         assert_eq!(src.floor, Some(50_000_000));
+        // The booked keys replace the declared offset and floor.
+        let mut keys = resolved(&ported());
+        keys["inputs"]["src"] = json!({"offset": 1, "floorMs": 30});
+        keys["inputs"]["mics"]["floorMs"] = json!(9);
+        let booked = inputs(&ported(), &keys, &booked, rate, planned, content).unwrap();
+        assert_eq!((booked[0].offset, booked[0].floor), (1, Some(30_000_000)));
+        assert_eq!(booked[2].floor, Some(9_000_000));
         let cues = &specs[1];
         assert_eq!(
             (cues.format, cues.events, cues.fill),
@@ -2743,8 +2767,15 @@ mod tests {
     fn a_silence_fill_without_channels_is_refused() {
         let rate = Rate::new(50, 1).unwrap();
         let no_channels = |_: &str| Some(json!({"formats": ["audio/float32"]}));
-        let refused =
-            inputs(&ported(), &[booked("mic-0", 2)], rate, no_channels, content).unwrap_err();
+        let refused = inputs(
+            &ported(),
+            &resolved(&ported()),
+            &[booked("mic-0", 2)],
+            rate,
+            no_channels,
+            content,
+        )
+        .unwrap_err();
         assert_eq!(refused.code, exit::REFUSED);
         assert_eq!(
             refused.message,
@@ -2796,7 +2827,7 @@ mod tests {
     fn the_margin_is_the_largest_input_floor_past_its_offset() {
         let mut d = ported();
         let at = |d: &Value, rate: Rate, booked: &[Booked]| {
-            let specs = inputs(d, booked, rate, planned, content).unwrap();
+            let specs = inputs(d, &resolved(d), booked, rate, planned, content).unwrap();
             margin(&specs, khz48)
         };
         let fifty = Rate::new(50, 1).unwrap();
@@ -2812,7 +2843,15 @@ mod tests {
         d["components"][0]["inputs"][2]["offset"]["initial"] = json!(480);
         assert_eq!(at(&d, fifty, &[booked("mic-0", 2)]), 2_000_000);
         assert_eq!(at(&d, fifty, &[]), 0);
-        let mic = inputs(&ported(), &[booked("mic-0", 2)], fifty, planned, content).unwrap();
+        let mic = inputs(
+            &ported(),
+            &resolved(&ported()),
+            &[booked("mic-0", 2)],
+            fifty,
+            planned,
+            content,
+        )
+        .unwrap();
         assert_eq!(margin(&mic, |_| None), 0);
     }
 
@@ -2823,7 +2862,15 @@ mod tests {
     #[test]
     fn the_hold_cap_does_not_move_when_a_flow_is_absent_at_start() {
         let fifty = Rate::new(50, 1).unwrap();
-        let mic = inputs(&ported(), &[booked("mic-0", 2)], fifty, planned, content).unwrap();
+        let mic = inputs(
+            &ported(),
+            &resolved(&ported()),
+            &[booked("mic-0", 2)],
+            fifty,
+            planned,
+            content,
+        )
+        .unwrap();
         let dues = |m: u64| {
             let timing = Timing {
                 margin: m,
@@ -2852,7 +2899,15 @@ mod tests {
     #[test]
     fn the_hold_cap_counts_two_ticks_as_the_lane_does() {
         let rate = Rate::new(30000, 1001).unwrap();
-        let mic = inputs(&ported(), &[booked("mic-0", 2)], rate, planned, content).unwrap();
+        let mic = inputs(
+            &ported(),
+            &resolved(&ported()),
+            &[booked("mic-0", 2)],
+            rate,
+            planned,
+            content,
+        )
+        .unwrap();
         let schedules = |m: u64| {
             let timing = Timing {
                 margin: m,

@@ -408,6 +408,63 @@
       ],
       "type": "object"
     },
+    "timing": {
+      "additionalProperties": false,
+      "properties": {
+        "inputs": {
+          "additionalProperties": false,
+          "default": {
+            "source": {
+              "floorMs": null,
+              "offset": 0
+            }
+          },
+          "description": "Per declared input, by its name, or per family, by the family's name, applying to every member of it.",
+          "properties": {
+            "source": {
+              "additionalProperties": false,
+              "default": {
+                "floorMs": null,
+                "offset": 0
+              },
+              "properties": {
+                "floorMs": {
+                  "anyOf": [
+                    {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "The margin floor in ms; none takes it from the input's flow."
+                },
+                "offset": {
+                  "default": 0,
+                  "description": "The content offset in input grains, at least 0.",
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "raiseMs": {
+          "default": 1,
+          "description": "The raise allowance Y in ms: how far a raise of the margin or the contact window may take an output's write lateness past its starting value, which its member flows publish as W_0 + Y. 0 allows no raise.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "tolerations": {
       "type": "array"
     },
@@ -496,6 +553,7 @@
     "rt",
     "runtimeClassName",
     "startup",
+    "timing",
     "tolerations",
     "witness"
   ],

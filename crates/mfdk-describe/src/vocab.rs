@@ -42,6 +42,10 @@ pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 /// redundancy mode of a booking.
 pub const RESERVED_PARAMETER: &str = "redundancy";
 
+/// The top-level parameter names the MFDK keeps for its own groups: the
+/// mode keys and the timing keys ([`crate::timing`]).
+pub const RESERVED_PARAMETERS: [&str; 2] = [RESERVED_PARAMETER, crate::timing::GROUP];
+
 /// The form flow and source ids take: IS-04's resource id pattern, a
 /// lowercase hyphenated UUID of version 1 to 5 and the RFC 4122 variant.
 pub const UUID_PATTERN: &str =
@@ -238,7 +242,7 @@ pub enum VocabErrorKind {
     MissingChange,
     /// A parameter set that is not a struct.
     NotAStruct,
-    /// A parameter named [`RESERVED_PARAMETER`].
+    /// A parameter named one of [`RESERVED_PARAMETERS`].
     Reserved,
     /// An allowed-rate set on a type other than `Rational`, empty, with a
     /// repeated value or one outside the type, or without the default.
@@ -270,9 +274,10 @@ impl fmt::Display for VocabError {
                 "rates on a type other than Rational, empty, repeated or without the default"
                     .to_owned()
             }
-            VocabErrorKind::Reserved => {
-                format!("parameter name `{RESERVED_PARAMETER}` is the MFDK's")
-            }
+            VocabErrorKind::Reserved => format!(
+                "parameter names `{}` are the MFDK's",
+                RESERVED_PARAMETERS.join("`, `")
+            ),
             VocabErrorKind::RefConflict(name) => {
                 format!("type name `{name}` names two different types")
             }
@@ -504,14 +509,14 @@ impl Type {
 
     /// Checks the rules of a function's parameter set: the vocabulary's, a
     /// struct whose fields each carry a default and a change class, and no
-    /// field named [`RESERVED_PARAMETER`].
+    /// field named one of [`RESERVED_PARAMETERS`].
     pub fn validate_parameters(&self) -> Result<(), VocabError> {
         self.validate()?;
         let Type::Struct { fields } = self else {
             return Err(VocabError::here(VocabErrorKind::NotAStruct));
         };
         for f in fields {
-            let kind = if f.name == RESERVED_PARAMETER {
+            let kind = if RESERVED_PARAMETERS.contains(&f.name.as_str()) {
                 VocabErrorKind::Reserved
             } else if f.default.is_none() {
                 VocabErrorKind::MissingDefault
@@ -1016,15 +1021,18 @@ mod tests {
         set(field().with_default(json!(0)).with_change(Change::Key))
             .validate_parameters()
             .unwrap();
-        assert_eq!(
-            set(Field::new(RESERVED_PARAMETER, Type::Bool)
-                .with_default(json!(false))
-                .with_change(Change::Breaking))
-            .validate_parameters()
-            .unwrap_err()
-            .kind,
-            VocabErrorKind::Reserved
-        );
+        for name in RESERVED_PARAMETERS {
+            assert_eq!(
+                set(Field::new(name, Type::Bool)
+                    .with_default(json!(false))
+                    .with_change(Change::Breaking))
+                .validate_parameters()
+                .unwrap_err()
+                .kind,
+                VocabErrorKind::Reserved,
+                "{name}"
+            );
+        }
         assert_eq!(
             Type::Bool.validate_parameters().unwrap_err().kind,
             VocabErrorKind::NotAStruct

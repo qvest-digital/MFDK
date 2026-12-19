@@ -65,4 +65,6 @@ rt:
 runtimeClassName: ""
 startup:
   maxSeconds: 60
+timing:
+  raiseMs: 1
 tolerations: []

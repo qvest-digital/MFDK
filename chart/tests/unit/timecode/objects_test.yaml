@@ -3,14 +3,18 @@ templates: [templates/function.yaml]
 release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml, modes/timecode/n.yaml]
 tests:
-  - it: hands the parameters, the mode key and the io to the runtime
+  - it: hands the parameters, the mode and timing keys and the io to the runtime
     documentSelector: {path: kind, value: ConfigMap}
     asserts:
       - equal: {path: metadata.name, value: r-config}
       - equal:
           path: 'data["parameters.json"]'
-          value: '{"drop_frame":false,"grain_rate":{"denominator":1,"numerator":50},"redundancy":{"enabled":true,"witness":false},"tai_utc_s":37,"utc_offset_s":0}'
+          value: '{"drop_frame":false,"grain_rate":{"denominator":1,"numerator":50},"redundancy":{"enabled":true,"witness":false},"tai_utc_s":37,"timing":{"raiseMs":1},"utc_offset_s":0}'
       - matchRegex: {path: 'data["io.json"]', pattern: '"port":"timecode"'}
+  - it: refuses a timing key the function does not offer
+    set: {timing: {aheadMs: 5}}
+    asserts:
+      - failedTemplate: {errorPattern: "aheadMs"}
   # The two tests below share one checksum: the configuration is part of
   # the engine pod template, so a change to it rolls the engines.
   - it: stamps the engine pod template with the configuration's checksum
@@ -18,7 +22,7 @@ tests:
     asserts:
       - equal: &staticConfig
           path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/static-config"]'
-          value: 86318233b8b8dfb3a2baf95de50c3ea7bc264b53ccbf5baa98b99a7ceb1dc15c
+          value: 2eb33049970433c31f2562d93389252e2e83d5d72fc705246e2cae10e63176e1
   - it: restarts the engines when the configuration changes
     set: {config: {utc_offset_s: 3600}}
     documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}

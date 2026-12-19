@@ -340,6 +340,35 @@ fn a_lockstep_engine_starts_as_its_slot() {
     assert_eq!((r.witness, r.engines, r.slot), (true, 2, 1));
 }
 
+// The timing keys are the MFDK's: a breaking one binds the store as a
+// breaking parameter does, and one the function does not offer refuses
+// the start.
+#[test]
+fn the_timing_keys_enter_the_config_hash_and_only_offered_ones_start() {
+    let base = Pod::of::<Lockstep>().engine("n", 3, "0");
+    let hash = base
+        .check::<Lockstep>()
+        .unwrap()
+        .replica
+        .unwrap()
+        .config_hash;
+    let booked = |timing: serde_json::Value| {
+        let mut pod = Pod::of::<Lockstep>().engine("n", 3, "0");
+        let redundancy = json!({"enabled": true, "witness": false});
+        pod.write(
+            "parameters.json",
+            json!({"redundancy": redundancy, "timing": timing}),
+        );
+        pod.check::<Lockstep>()
+    };
+    let raised = booked(json!({"raiseMs": 2})).unwrap();
+    assert_eq!(raised.timing["raiseMs"], 2);
+    assert_ne!(raised.replica.unwrap().config_hash, hash);
+    let default = booked(json!({"raiseMs": 1})).unwrap();
+    assert_eq!(default.replica.unwrap().config_hash, hash);
+    refused(booked(json!({"aheadMs": 5})), "parameters.json: timing");
+}
+
 // The mode is the one the booking's parameters select: a chart that
 // passes another never starts.
 #[test]
