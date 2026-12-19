@@ -19,14 +19,16 @@ repo=$(dirname "$here")
 # The builder's mfdk names the commit it is built from, so it is built
 # from that commit's tree alone.
 rev=$(git -C "$repo" rev-parse HEAD)
-if [ "$target" = builder ] && [ -n "$(git -C "$repo" status --porcelain)" ]; then
+if { [ "$target" = builder ] || [ "$target" = builder-host ]; } \
+    && [ -n "$(git -C "$repo" status --porcelain)" ]; then
     echo "$0: the builder names commit $rev; build it from a clean tree" >&2
     exit 1
 fi
 
-case $(docker info --format '{{.Architecture}}') in
-    x86_64) arch=amd64 ;;
-    aarch64) arch=arm64 ;;
+host=$(docker info --format '{{.Architecture}}')
+case $host in
+    x86_64) arch=amd64 other=aarch64 ;;
+    aarch64) arch=arm64 other=x86_64 ;;
     *) echo "MFDK builds no image for this Docker daemon's arch" >&2; exit 1 ;;
 esac
 
@@ -36,6 +38,15 @@ sha=${sha%% *}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
 meta=$(mktemp -d)
 trap 'rm -rf "$meta"' EXIT
+# builder-host is the builder over DOMAIN_RUNTIME for the host's arch
+# alone, with no domain runtime for the other.
+if [ "$target" = builder-host ]; then
+    mkdir "$meta/none"
+    set -- --build-context "domain-runtime-$host=$runtime" \
+        --build-context "domain-runtime-$other=$meta/none" \
+        --build-arg TRIPLES="$host-unknown-linux-gnu" "$@"
+    target=builder
+fi
 ARCH=$arch VERSION=$version KEY=$key SHA=$sha yq -e -o=json -I=0 \
     '. + {"arch": strenv(ARCH), "mfdkVersion": strenv(VERSION), "domainRuntime": strenv(KEY), "libmxlSha256": strenv(SHA)}' \
     "$repo/bom/bom.yaml" > "$meta/bom.json"

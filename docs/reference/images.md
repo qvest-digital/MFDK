@@ -171,6 +171,30 @@ arch's binary loads that arch's libmxl and the multiarch glibc.
 `mfdk bless --arch all` runs it through binfmt_misc, which a container
 registers only with the privilege to.
 
+`images/build.sh builder-host DOMAIN_RUNTIME` builds the builder for the
+host's arch alone, over the domain runtime `domain-runtime/build.sh
+runtime` exports for that arch. It holds that arch's sysroot only, so
+it builds and blesses for that arch, and a build for the other arch
+fails at its linker, `<triple>-clang`, which says why; `mfdk bless
+--arch all` there refuses before it compiles. From a clone, a function
+scaffolded in it and its image, which `docker build` builds on it for
+the host's arch with Docker's own builder, the `docker` driver that the
+`builder` CI job names as `docker buildx build --builder default`:
+
+```sh
+domain-runtime/build.sh runtime target/dr
+images/build.sh builder-host target/dr/opt/mxl --load -t mfdk-builder:host
+images/build.sh runtime target/dr/opt/mxl --load -t mfdk-runtime:host
+mkdir -p ../functions
+docker run --rm -v "$PWD/../functions:/w" -w /w mfdk-builder:host sh -euc '
+  git config --global user.name "$0"
+  git config --global user.email "$1"
+  mfdk new demo --arch host' "$(git config user.name)" "$(git config user.email)"
+cd ../functions/demo
+docker build --build-arg BUILDER=mfdk-builder:host \
+  --build-arg RUNTIME=mfdk-runtime:host .
+```
+
 ## Image smoke
 
 The `images` CI job runs on each arch. It tests `images/closure.sh`,

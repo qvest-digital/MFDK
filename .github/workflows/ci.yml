@@ -677,22 +677,31 @@ jobs:
             images/builder_test.sh 2>&1 | tee "$RUNNER_TEMP/builder.log"
           grep '^note: ' "$RUNNER_TEMP/builder.log" >> "$GITHUB_STEP_SUMMARY" || true
 
-      # A function the builder's mfdk scaffolds at this commit, built by
-      # its own Dockerfile in this builder on this commit's runtime image,
-      # and started as the image smoke starts one.
+      # A function the mfdk of the builder for this host's arch alone
+      # scaffolds at this commit, built by its own Dockerfile in that
+      # builder on this commit's runtime image, and started as the image
+      # smoke starts one. That builder refuses the other arch.
       - name: Scaffold image
         run: |
           set -eu
+          images/build.sh builder-host target/dr/${{ runner.arch }}/mxl --load -t mfdk-builder:host \
+            --cache-from type=gha,scope=builder-${{ runner.arch }}
+          case $(uname -m) in x86_64) other=aarch64 ;; aarch64) other=x86_64 ;; esac
+          if docker run --rm mfdk-builder:host "$other-unknown-linux-gnu-clang" 2> "$RUNNER_TEMP/other.err"; then
+            echo "the host builder links for $other" >&2
+            exit 1
+          fi
+          grep -q "holds the $(uname -m) domain runtime only" "$RUNNER_TEMP/other.err"
           images/build.sh runtime target/dr/${{ runner.arch }}/mxl --load -t mfdk-runtime:ci \
             --cache-from type=gha,scope=images-${{ runner.arch }}
           w=$RUNNER_TEMP/scaffold
           mkdir -p "$w"
-          docker run --rm -v "$w:/w" -w /w mfdk-builder:ci sh -euc '
+          docker run --rm -v "$w:/w" -w /w mfdk-builder:host sh -euc '
             git config --global user.name ci
             git config --global user.email ci@example.com
-            mfdk new demo'
+            mfdk new demo --arch host'
           docker buildx build --builder default --load -t mfdk-demo:ci \
-            --build-arg BUILDER=mfdk-builder:ci --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
+            --build-arg BUILDER=mfdk-builder:host --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
           images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
 
   # The main ruleset requires this check rather than the jobs it needs, so
