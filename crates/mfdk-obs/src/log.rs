@@ -85,6 +85,7 @@ pub mod events {
     pub const BUILD_INFO_INCOMPLETE: Event = event("build_info.incomplete", Warn);
     pub const REPLICA_WITHDRAWAL: Event = event("replica.withdrawal", Info);
     pub const REPLICA_JOINED: Event = event("replica.joined", Info);
+    pub const REPLICA_JOIN_WAIT: Event = event("replica.join_wait", Warn);
     pub const REPLICA_REPLAY_TOO_SLOW: Event = event("replica.replay_too_slow", Warn);
     pub const REPLICA_CORE_REFUSED: Event = event("replica.core_refused", Error);
     pub const REPLICA_COMMITTED_LATE: Event = event("replica.committed_late", Warn);
@@ -134,6 +135,7 @@ pub mod events {
         BUILD_INFO_INCOMPLETE,
         REPLICA_WITHDRAWAL,
         REPLICA_JOINED,
+        REPLICA_JOIN_WAIT,
         REPLICA_REPLAY_TOO_SLOW,
         REPLICA_CORE_REFUSED,
         REPLICA_COMMITTED_LATE,
