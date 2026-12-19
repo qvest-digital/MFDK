@@ -2190,7 +2190,7 @@ async fn a_voter_started_from_a_snapshot_answers_for_earlier_commands() {
 
 // The leader departs. It hands leadership over by silence: with its
 // election off and nothing appended, its heartbeats stop once a follower
-// matches its log, and one election makes another voter the leader. That
+// matches its log, and an election makes another voter the leader. That
 // leader stamps the departure, and the departed voter learns its apply
 // point committed. Without the silence nobody campaigns while the leader's
 // heartbeats arrive. The voter that leads once the set is in contact
@@ -2228,23 +2228,27 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
         .of(old)
         .with(|c, _| c.depart(Some(Class::Roll), true));
     contacts.of(old).hand_over();
-    let other = v.iter().find(|x| x.id != old).unwrap();
-    let m = other
-        .raft
-        .wait(WAIT)
-        .metrics(
-            |m| m.current_leader.is_some_and(|l| l != old),
-            "another leads",
-        )
-        .await
-        .unwrap();
-    assert_eq!(m.current_term, term + 1, "one election");
-    let new = m.current_leader.unwrap();
-    let raft = &v[new as usize - 1].raft;
-    raft.wait(WAIT)
-        .state(ServerState::Leader, "it leads")
-        .await
-        .unwrap();
+    // The leader of the newest term once every voter names it. A voter
+    // that granted a leader its vote holds that vote uncommitted, and
+    // campaigns again after one election timeout, without the lease, when
+    // that leader's first append has not reached it by then: on a loaded
+    // runner that takes a second election, before or after another voter
+    // names the first leader.
+    let (mut new, mut new_term) = (0, 0);
+    until("every voter names another leader", || {
+        let ms: Vec<_> = v
+            .iter()
+            .map(|x| x.raft.metrics().borrow().clone())
+            .collect();
+        let leads = ms.iter().filter(|m| m.state == ServerState::Leader);
+        (new, new_term) = leads
+            .map(|m| (m.id, m.current_term))
+            .max_by_key(|l| l.1)
+            .unwrap_or((0, 0));
+        new != old && ms.iter().all(|m| m.current_leader == Some(new))
+    })
+    .await;
+    assert!(new_term > term, "{new_term} after {term}");
 
     let mut leader = Leader::new(
         Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD),
@@ -2254,7 +2258,7 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     until("the departure is granted", || {
         contacts.of(new).with(|c, now| {
             c.set_processed(Some(now), None);
-            entries = leader.depart(&Harness, c, m.current_term, now);
+            entries = leader.depart(&Harness, c, new_term, now);
         });
         !entries.is_empty()
     })

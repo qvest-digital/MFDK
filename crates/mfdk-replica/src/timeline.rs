@@ -2945,16 +2945,23 @@ pub(crate) mod tests {
         assert!(known().decode(&snapshot).is_ok());
     }
 
-    // Format 3's observations end before the restart empty that formed
-    // the group: a build that reads 4 refuses such a snapshot, exit 78,
-    // rather than read its observations short.
+    // A snapshot of an earlier format lacks state this build reads, as
+    // format 3's observations end before the restart empty that formed
+    // the group, so this build refuses it, exit 78, rather than read it
+    // short. The format before this build's is among them, so a new
+    // format that reads an earlier one fails here.
     #[test]
-    fn a_snapshot_of_format_3_is_refused() {
-        let mut earlier = enabled().encode();
-        earlier[0] = 3;
-        let err = known().decode(&earlier).unwrap_err();
-        assert!(matches!(err, Error::StateUndecodable(_)), "{err:?}");
-        assert_eq!(err.exit_code(), 78);
+    fn a_snapshot_of_an_earlier_format_is_refused() {
+        for format in 1..SNAPSHOT_FORMAT {
+            let mut earlier = enabled().encode();
+            earlier[0] = u8::try_from(format).unwrap();
+            let err = known().decode(&earlier).unwrap_err();
+            assert!(
+                matches!(err, Error::StateUndecodable(_)),
+                "{format}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), 78);
+        }
     }
 
     // The rank orders travel in the snapshot, the one in force at the
