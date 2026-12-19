@@ -1,0 +1,191 @@
+//! `mfdk-kind`: brings up the checkout's scratch kind cluster, runs the
+//! kind cases, writes `report.json` and evidence under `--out`, and takes
+//! the cluster down. Exits 0 when every case passes, 1 on a failure, 2 on
+//! an infrastructure error.
+//!
+//! ```text
+//! mfdk-kind --descriptor FILE --library DIR --node-image REF
+//!     [--image REF] [--load REF]... [--crd FILE]... [--case ID]...
+//!     [--checkout DIR] [--out DIR]
+//! ```
+//!
+//! `--image` is the function's image, `--load` each image copied onto
+//! the nodes, `--crd` each CustomResourceDefinition the chart's objects
+//! need. Without `--case`, every case runs.
+
+use std::path::PathBuf;
+
+use mfdk_kind::cases::{self, Run};
+use mfdk_kind::cluster::{self, Cluster, Infra};
+use mfdk_kind::release;
+use mfdk_kind::report::{self, Outcome, Status};
+use serde_json::Value;
+
+const CASES: [&str; 2] = ["MFDK-KND-001", "MFDK-RED-009"];
+
+#[derive(Default)]
+struct Args {
+    descriptor: Option<PathBuf>,
+    library: Option<PathBuf>,
+    node_image: Option<String>,
+    image: Option<String>,
+    load: Vec<String>,
+    crd: Vec<String>,
+    cases: Vec<String>,
+    checkout: Option<PathBuf>,
+    out: Option<PathBuf>,
+}
+
+fn args() -> Result<Args, String> {
+    let mut a = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--descriptor" => a.descriptor = Some(value.into()),
+            "--library" => a.library = Some(value.into()),
+            "--node-image" => a.node_image = Some(value),
+            "--image" => a.image = Some(value),
+            "--load" => a.load.push(value),
+            "--crd" => a.crd.push(value),
+            "--case" if CASES.contains(&value.as_str()) => a.cases.push(value),
+            "--case" => return Err(format!("no case {value}; the cases are {CASES:?}")),
+            "--checkout" => a.checkout = Some(value.into()),
+            "--out" => a.out = Some(value.into()),
+            _ => return Err(format!("unknown flag {flag}")),
+        }
+    }
+    if a.cases.is_empty() {
+        a.cases = CASES.map(String::from).to_vec();
+    }
+    Ok(a)
+}
+
+fn main() {
+    let a = match args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("mfdk-kind: {e}");
+            std::process::exit(2);
+        }
+    };
+    let checkout = a.checkout.clone().unwrap_or_else(|| ".".into());
+    let out = a
+        .out
+        .clone()
+        .unwrap_or_else(|| checkout.join("target/mfdk/kind"));
+    let outcomes = match prepare(&a, &checkout) {
+        Ok((name, descriptor, bytes)) => run(&a, &name, &descriptor, &bytes, &out),
+        Err(e) => a.cases.iter().map(|c| Outcome::error(id(c), &e)).collect(),
+    };
+    for o in &outcomes {
+        println!("{} {:?} {}", o.id, o.status, o.reason);
+    }
+    match report::write(&outcomes, &out) {
+        Ok(file) => println!("report: {}", file.display()),
+        Err(e) => {
+            eprintln!("mfdk-kind: {}: {e}", out.display());
+            std::process::exit(2);
+        }
+    }
+    std::process::exit(report::exit_code(&outcomes));
+}
+
+fn id(case: &str) -> &'static str {
+    CASES
+        .into_iter()
+        .find(|c| *c == case)
+        .expect("a known case")
+}
+
+/// The cluster name and the descriptor, parsed and as bytes.
+fn prepare(a: &Args, checkout: &std::path::Path) -> Result<(String, Value, Vec<u8>), Infra> {
+    let file = a
+        .descriptor
+        .as_ref()
+        .ok_or_else(|| Infra("--descriptor is required".into()))?;
+    let bytes = std::fs::read(file).map_err(|e| Infra(format!("{}: {e}", file.display())))?;
+    let descriptor =
+        serde_json::from_slice(&bytes).map_err(|e| Infra(format!("{}: {e}", file.display())))?;
+    Ok((cluster::name(checkout)?, descriptor, bytes))
+}
+
+fn run(
+    a: &Args,
+    name: &str,
+    descriptor: &Value,
+    bytes: &[u8],
+    out: &std::path::Path,
+) -> Vec<Outcome> {
+    let wanted = |c: &str| a.cases.iter().any(|w| w == c);
+    let all_error = |e: &Infra| {
+        a.cases
+            .iter()
+            .map(|c| Outcome::error(id(c), e))
+            .collect::<Vec<_>>()
+    };
+    let Some(node_image) = &a.node_image else {
+        return all_error(&Infra("--node-image is required".into()));
+    };
+    let workers = cluster::voters(descriptor);
+    let config = cluster::config(name, workers);
+    let cluster = match Cluster::up(name, &config, node_image, &out.join("cluster")) {
+        Ok(c) => c,
+        Err(e) => return all_error(&e),
+    };
+    let chart = wanted("MFDK-RED-009").then(|| setup(a, &cluster, bytes, out));
+    let mut outcomes = Vec::new();
+    let ctx = |chart| Run {
+        cluster: &cluster,
+        descriptor,
+        chart,
+        out,
+        workers,
+    };
+    if wanted("MFDK-KND-001") {
+        outcomes.push(cases::knd_001(&ctx(std::path::Path::new(""))));
+    }
+    match &chart {
+        Some(Ok(chart)) => outcomes.push(cases::red_009(&ctx(chart))),
+        Some(Err(e)) => outcomes.push(Outcome::error("MFDK-RED-009", e)),
+        None => {}
+    }
+    // Teardown is MFDK-KND-001's to check; it fails no other case.
+    match cluster.down() {
+        Ok(()) => outcomes.iter_mut().for_each(|o| cases::torn_down(o, name)),
+        Err(e) => {
+            eprintln!("mfdk-kind: {e}");
+            let passed = |o: &&mut Outcome| o.id == "MFDK-KND-001" && o.status == Status::Pass;
+            for o in outcomes.iter_mut().filter(passed) {
+                let evidence = std::mem::take(&mut o.evidence);
+                *o = Outcome::error(o.id, &e);
+                o.evidence = evidence;
+            }
+        }
+    }
+    outcomes
+}
+
+/// Loads the images, applies the CRDs and writes the function's chart.
+fn setup(
+    a: &Args,
+    cluster: &Cluster,
+    bytes: &[u8],
+    out: &std::path::Path,
+) -> Result<PathBuf, Infra> {
+    let image = a
+        .image
+        .as_ref()
+        .ok_or_else(|| Infra("--image is required".into()))?;
+    let library = a
+        .library
+        .as_ref()
+        .ok_or_else(|| Infra("--library is required".into()))?;
+    for image in &a.load {
+        cluster.load(image)?;
+    }
+    for crd in &a.crd {
+        cluster.kubectl(&["apply", "--server-side", "-f", crd])?;
+    }
+    release::chart(bytes, image, library, &out.join("work"))
+}
