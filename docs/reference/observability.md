@@ -217,6 +217,7 @@ and not written. A line stdout refuses is counted in
 | `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
 | `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
+| `audit` | info | a request to the command API, its principal and outcome; `kind` is `audit` and no rate limit applies |
 
 ### A function's log records
 
