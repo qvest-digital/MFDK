@@ -28,6 +28,9 @@ The documentation of the MFDK is indexed here, one entry per document.
 - [Commands in the log](concepts/commands.md): the envelope, stamping
   and the apply lead, admission and dedup, enabling commands, and the
   timeline.
+- [Command HTTP API](reference/http-api.md): the routes, a command
+  request and its activation, the checks before the log, the problem
+  registry and the OpenAPI document built from the descriptor.
 - [The live reducer](concepts/reducer.md): the thread that applies
   committed commands to an engine's live state at their apply deadline,
   in apply order, and pushes the params each tick reads; restore from a

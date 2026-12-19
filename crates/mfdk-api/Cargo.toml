@@ -1,0 +1,22 @@
+[package]
+name = "mfdk-api"
+description = "The command HTTP API of a replica, its problem details and its OpenAPI document"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.22", features = ["http1", "http2", "server-auto", "tokio"] }
+jsonschema = { version = "0.66", default-features = false }
+mfdk-describe = { path = "../mfdk-describe" }
+mfdk-replica = { path = "../mfdk-replica" }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "rt"] }
+
+[dev-dependencies]
+hyper = { version = "1.13", features = ["client", "http1", "http2"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

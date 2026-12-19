@@ -1,0 +1,289 @@
+//! The OpenAPI 3.1 document of the API, built from the descriptor.
+//!
+//! Each command of the component is one operation, `POST
+//! /api/v1/commands/<name>` with `operationId` the name, whose request
+//! body schema carries the command's closed argument schema and whose
+//! `x-mfdk-*` extensions carry its declaration. The server checks every
+//! request body against the schema of its operation in this document.
+
+use mfdk_describe::vocab::from_vocabulary;
+use serde_json::{Map, Value, json};
+
+use crate::activation::{self, TIME_PATTERN};
+use crate::problem::REGISTRY;
+
+/// The record statuses.
+pub const STATUSES: &[&str] = &[
+    "scheduled",
+    "applied",
+    "unchanged",
+    "failed",
+    "cancelled",
+    "expired",
+    "voided",
+];
+
+/// The request body schema of a command whose descriptor entry is
+/// `entry`, with the descriptor's named `types`.
+pub fn request_schema(entry: &Value, types: &Map<String, Value>) -> Result<Value, String> {
+    let args = from_vocabulary(&json!({"struct": entry["args"]}), types)?;
+    let args = args.json_schema().map_err(|e| e.to_string())?;
+    let declared = entry["timing"]["modes"].as_array().into_iter().flatten();
+    let modes: Vec<&str> = declared
+        .filter_map(|m| match m.as_str()? {
+            "immediate" => Some("activate_immediate"),
+            "absolute" => Some("activate_scheduled_absolute"),
+            "relative" => Some("activate_scheduled_relative"),
+            _ => None,
+        })
+        .collect();
+    // A request without an activation is immediate.
+    let mut required = vec!["args"];
+    if !modes.contains(&"activate_immediate") {
+        required.push("activation");
+    }
+    // A command declared `late: reject` is never stamped late.
+    let late = match entry["timing"]["late"].as_str() {
+        Some("reject") => json!(["reject"]),
+        _ => json!(["earliest", "reject"]),
+    };
+    Ok(json!({
+        "type": "object",
+        "properties": {
+            "args": args,
+            "activation": activation::schema(&modes),
+            "late": {"enum": late},
+            "expires": {"type": "string", "pattern": TIME_PATTERN},
+            "preempt": {"type": "boolean"},
+        },
+        "required": required,
+        "additionalProperties": false,
+    }))
+}
+
+/// The problem responses an operation answers with `codes`, by status.
+fn problems(codes: &[&str]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (code, status, _, _) in REGISTRY.iter().filter(|e| codes.contains(&e.0)) {
+        let response = out.entry(status.to_string()).or_insert_with(|| {
+            json!({
+                "description": "",
+                "content": {"application/problem+json": {"schema": {
+                    "allOf": [{"$ref": "#/components/schemas/Problem"}],
+                    "properties": {"code": {"enum": []}},
+                }}},
+            })
+        });
+        let schema = &mut response["content"]["application/problem+json"]["schema"];
+        schema["properties"]["code"]["enum"]
+            .as_array_mut()
+            .expect("an enum")
+            .push(json!(code));
+        let description = response["description"].as_str().unwrap_or_default();
+        let joined = if description.is_empty() {
+            format!("`{code}`")
+        } else {
+            format!("{description}, `{code}`")
+        };
+        response["description"] = json!(joined);
+    }
+    out
+}
+
+fn record_response(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Record"}}},
+    })
+}
+
+fn json_response(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": {"application/json": {"schema": {"type": "object"}}},
+    })
+}
+
+/// The operation of the command `name` with descriptor entry `entry`.
+fn command(name: &str, entry: &Value, schema: Value) -> Value {
+    let mut responses = Map::new();
+    responses.insert("200".into(), record_response("Applied or unchanged"));
+    responses.insert("202".into(), record_response("Scheduled"));
+    responses.extend(problems(&[
+        "malformed",
+        "not_found",
+        "command_unavailable",
+        "too_large",
+        "schema",
+        "too_soon",
+        "too_far_ahead",
+        "expired",
+        "idempotency_mismatch",
+        "idempotency_expired",
+        "refused_at_apply",
+        "locked",
+        "schedule_full",
+        "too_many_in_flight",
+        "not_applied",
+    ]));
+    let mut operation = json!({
+        "operationId": name,
+        "parameters": [
+            {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 256}},
+            {"name": "Prefer", "in": "header", "schema": {"const": "respond-async"}},
+        ],
+        "requestBody": {
+            "required": true,
+            "content": {"application/json": {"schema": schema}},
+        },
+        "responses": responses,
+        "x-mfdk-digest": entry["digest"],
+        "x-mfdk-keys": entry["keys"],
+        "x-mfdk-effect": entry["effect"],
+        "x-mfdk-timing": entry["timing"],
+        "x-mfdk-lock": entry["lock"],
+        "x-mfdk-quantise": entry["quantise"],
+        "x-mfdk-role": entry["role"],
+    });
+    if let Some(description) = entry["description"].as_str() {
+        operation["description"] = json!(description);
+    }
+    json!({"post": operation})
+}
+
+/// The document for the component `component` of `descriptor`, and the
+/// request body schema of each command, by name, as the document holds
+/// it.
+pub fn document(
+    descriptor: &Value,
+    component: &Value,
+) -> Result<(Value, Map<String, Value>), String> {
+    let types = descriptor["types"].as_object().cloned().unwrap_or_default();
+    let id = || json!({"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{32}$"}});
+    let mut paths = Map::new();
+    let mut schemas = Map::new();
+    for (name, entry) in component["commands"].as_object().into_iter().flatten() {
+        let schema = request_schema(entry, &types).map_err(|e| format!("command {name}: {e}"))?;
+        schemas.insert(name.clone(), schema.clone());
+        paths.insert(
+            format!("/api/v1/commands/{name}"),
+            command(name, entry, schema),
+        );
+    }
+    let read = |description: &str, codes: &[&str]| {
+        let mut responses = Map::new();
+        responses.insert("200".into(), json_response(description));
+        responses.extend(problems(codes));
+        json!({"get": {"responses": responses}})
+    };
+    let mut record = Map::new();
+    record.insert("200".into(), record_response("The record"));
+    record.extend(problems(&["malformed", "not_found"]));
+    paths.insert(
+        "/api/v1/commands/{id}".into(),
+        json!({"get": {"parameters": [id()], "responses": record}}),
+    );
+    let mut cancel = Map::new();
+    cancel.insert("200".into(), record_response("The record of the cancel"));
+    cancel.extend(problems(&[
+        "malformed",
+        "not_found",
+        "too_late",
+        "too_many_in_flight",
+        "not_applied",
+    ]));
+    paths.insert(
+        "/api/v1/commands/{id}:cancel".into(),
+        json!({"post": {"parameters": [id()], "responses": cancel}}),
+    );
+    paths.insert(
+        "/api/v1/commands".into(),
+        json!({"get": {
+            "parameters": [
+                {"name": "status", "in": "query", "schema": {"enum": STATUSES}},
+                {"name": "key", "in": "query", "schema": {"type": "string"}},
+            ],
+            "responses": {"200": {
+                "description": "The records",
+                "content": {"application/json": {"schema": {
+                    "type": "array",
+                    "items": {"$ref": "#/components/schemas/Record"},
+                }}},
+            }},
+        }}),
+    );
+    let mut state = read("The state, and the cursor it reflects", &["malformed"]);
+    state["get"]["parameters"] = json!([
+        {"name": "min_cursor", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+    ]);
+    paths.insert("/api/v1/state".into(), state);
+    paths.insert("/api/v1/time".into(), read("The clock and the floor", &[]));
+    paths.insert(
+        "/api/v1/replicas".into(),
+        read("The set and its leader", &[]),
+    );
+    paths.insert("/api/v1/describe".into(), read("The commands", &[]));
+    paths.insert("/api/v1/openapi.json".into(), read("This document", &[]));
+    let document = json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": descriptor["function"]["name"],
+            "version": "1",
+        },
+        "paths": paths,
+        "components": {"schemas": {
+            "Problem": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string"},
+                    "title": {"type": "string"},
+                    "status": {"type": "integer"},
+                    "code": {"type": "string"},
+                    "retryable": {"type": "boolean"},
+                    "detail": {"type": "string"},
+                },
+                "required": ["type", "title", "status", "code", "retryable"],
+            },
+            "Record": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "status": {"enum": STATUSES},
+                    "activation": {
+                        "type": "object",
+                        "properties": {
+                            "mode": {"type": "string"},
+                            "requested_time": {"type": ["string", "null"]},
+                            "activation_time": {"type": ["string", "null"]},
+                        },
+                    },
+                    "late_by": {"type": "integer"},
+                    "restamps": {"type": "integer"},
+                    "reason": {"type": "string"},
+                    "idem": {"type": "string"},
+                    "revision": {"type": "integer"},
+                    "cancellable_until": {"type": "string", "pattern": TIME_PATTERN},
+                },
+                "required": ["id", "name", "status", "activation"],
+            },
+        }},
+    });
+    Ok((document, schemas))
+}
+
+/// The `describe` document: the API version, the descriptor digest
+/// `digest`, and each command's entry with its argument schema.
+pub fn describe(component: &Value, digest: &str, schemas: &Map<String, Value>) -> Value {
+    let commands: Map<String, Value> = component["commands"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, entry)| {
+            let mut entry = entry.clone();
+            entry["schema"] = schemas[name]["properties"]["args"].clone();
+            (name.clone(), entry)
+        })
+        .collect();
+    json!({"api": "mfdk-control/1", "descriptor": digest, "commands": commands})
+}
