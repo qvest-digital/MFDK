@@ -1170,8 +1170,12 @@ dependencies = [
 name = "mfdk-cli"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
+ "libc",
  "mfdk-describe",
  "mfdk-golden",
+ "mfdk-lint",
+ "mxl-sys",
  "serde_json",
  "tempfile",
 ]

@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/qvest-digital/MFDK/schemas/mfdk-check-report-v1.schema.json",
+  "title": "mfdk-check-report/v1",
+  "type": "object",
+  "required": ["format", "function", "host", "required", "exit", "results", "findings"],
+  "additionalProperties": false,
+  "$defs": {
+    "step": {"enum": ["environment", "build", "unit", "golden", "keys", "rt", "budget", "decisions", "kind"]},
+    "result": {
+      "type": "object",
+      "required": ["step", "id", "triple", "status", "reason", "expected", "observed", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "step": {"$ref": "#/$defs/step"},
+        "id": {"type": ["string", "null"], "pattern": "^MFDK-[A-Z]{2,4}-[0-9]{3}$"},
+        "triple": {"type": ["string", "null"]},
+        "status": {"enum": ["pass", "fail", "skip", "error"]},
+        "reason": {"type": "string", "pattern": "^[^\\n]*$"},
+        "expected": {"type": "string"},
+        "observed": {"type": "string"},
+        "evidence": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  },
+  "properties": {
+    "format": {"const": "mfdk-check-report/v1"},
+    "function": {"type": "string"},
+    "host": {"type": "string"},
+    "required": {"type": "array", "items": {"$ref": "#/$defs/step"}},
+    "exit": {"enum": [0, 1, 2, 3]},
+    "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["step", "fix", "message"],
+        "additionalProperties": false,
+        "properties": {
+          "step": {"$ref": "#/$defs/step"},
+          "fix": {"enum": ["host", "review"]},
+          "message": {"type": "string"}
+        }
+      }
+    }
+  }
+}

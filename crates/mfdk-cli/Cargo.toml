@@ -12,10 +12,15 @@ name = "mfdk"
 path = "src/main.rs"
 
 [dependencies]
+# The kernel's TAI offset, which the environment step reports.
+libc = "0.2.191"
+mfdk-describe = { path = "../mfdk-describe" }
 mfdk-golden = { path = "../mfdk-golden" }
+mfdk-lint = { path = "../mfdk-lint" }
+# Where golden mode loads libmxl from.
+mxl-sys = { path = "../mxl-sys" }
 serde_json = "1"
 
 [dev-dependencies]
-# The descriptor digest a booking hands the scaffold's binary.
-mfdk-describe = { path = "../mfdk-describe" }
+jsonschema = { version = "0.66", default-features = false }
 tempfile = "3"
