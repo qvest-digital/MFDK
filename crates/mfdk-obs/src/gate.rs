@@ -168,8 +168,11 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
     }
     // Taking a rolling voter that is up must leave a majority of the
     // voters up. A voter that is not up counts as down, and taking it
-    // costs nothing.
-    let n = voters.len();
+    // costs nothing. The voters are the larger of the address count and
+    // the most an answering page names, which covers a page naming more
+    // voters than there are addresses, such as across a change of N.
+    let named = voters.iter().filter_map(|v| v.2).map(|p| p.voters.len());
+    let n = named.max().unwrap_or(0).max(voters.len());
     for (k, (addr, rolls, _, up)) in voters.iter().enumerate() {
         let left = voters
             .iter()
@@ -324,6 +327,23 @@ mod tests {
             ..n3("engines")
         };
         assert_eq!(decide(&two, &all, None), Ok(()), "a smaller live count");
+        // A page that names five voters sets the majority: of the three
+        // addressed, taking one leaves two of five.
+        let wide = |id| page(id, "ABCDE", "ABCDE");
+        let err = decide(&n3("engines"), &[wide('A'), wide('B'), wide('C')], None).unwrap_err();
+        assert!(err.contains("2 of 5"), "five named: {err}");
+        // N = 5: with one down, taking another leaves three; with two
+        // down, it leaves two.
+        let n5 = Args::parse(&[
+            "--rolling=engines",
+            "--engines=a:1,b:1,c:1,d:1,e:1",
+            "--voters=5",
+        ])
+        .unwrap();
+        let one_down = [wide('A'), wide('B'), wide('C'), wide('D'), None];
+        assert_eq!(decide(&n5, &one_down, None), Ok(()), "N = 5, one down");
+        let two_down = [wide('A'), wide('B'), wide('C'), None, None];
+        assert!(decide(&n5, &two_down, None).is_err(), "N = 5, two down");
         // 2 + W.
         let abw = |id, hears| page(id, "ABW", hears);
         let engines = [abw('A', "BW"), abw('B', "AW")];
@@ -366,6 +386,15 @@ mod tests {
             decide(&w2("witness"), &one, Some(&w)).is_err(),
             "engine absent"
         );
+        // A witness that is down costs nothing to roll, though an engine
+        // is absent as well.
+        for down in [None, Some(&unready)] {
+            assert_eq!(
+                decide(&w2("witness"), &one, down),
+                Ok(()),
+                "engine absent, witness down"
+            );
+        }
         // An unready engine that answers is present.
         let slow = [
             Some(Page {

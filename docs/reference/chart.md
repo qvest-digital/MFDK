@@ -283,11 +283,13 @@ through the peer Service and refuses while
 - a voter's configuration names fewer voters than the live count;
 - taking a rolling voter that is up leaves no majority of the voters up.
 
-An engine is up when it answers as a voter of its own configuration, the
-witness when it also is ready and not measuring. A voter that is not up,
-such as one that gives no answer or a learner still joining, counts as
-down, and taking it costs nothing, so a Job that reaches none passes. Its arguments are `--name=value` tokens only, and a binary skips
-a name it does not know.
+The voters are as many as their addresses, or as an answering voter's
+configuration names where that is more. An engine is up when it answers
+as a voter of its own configuration, the witness when it also is ready
+and not measuring. A voter that is not up, such as one that gives no
+answer or a learner still joining, counts as down, and taking it costs
+nothing, so a Job that reaches none passes. Its arguments are
+`--name=value` tokens only, and a binary skips a name it does not know.
 
 ## Merged outputs
 
