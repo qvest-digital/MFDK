@@ -121,6 +121,53 @@ pub enum Decision {
     Withheld,
 }
 
+/// Which branch of [`step`] decided a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Branch {
+    /// Withheld: the voter departed by the tick's start.
+    Departed,
+    /// Withheld: another voter committed the tick through on this one's
+    /// silence.
+    Named,
+    /// Withheld: the voter's state diverged.
+    Diverged,
+    /// Withheld in shadow.
+    Shadow,
+    /// Withheld: the voter's clock is unverified, or the tick halted.
+    Unproven,
+    /// Withheld: first looked at past its commit bound.
+    Late,
+    /// Committed: in time, with nothing unresolved, by a voter not
+    /// withdrawn before it.
+    Committed,
+    /// Committed through on evidence.
+    Through,
+    /// Withheld on evidence.
+    Evidence,
+    /// Withheld: no evidence by the hold end.
+    Expired,
+    /// Withheld: committed but for its key or version.
+    Mismatch,
+}
+
+impl Branch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Branch::Departed => "departed",
+            Branch::Named => "named",
+            Branch::Diverged => "diverged",
+            Branch::Shadow => "shadow",
+            Branch::Unproven => "unproven",
+            Branch::Late => "late",
+            Branch::Committed => "committed",
+            Branch::Through => "through",
+            Branch::Evidence => "evidence",
+            Branch::Expired => "expired",
+            Branch::Mismatch => "mismatch",
+        }
+    }
+}
+
 /// The hold cap of a tick due at `due` with compute allowance `k`, under
 /// the `timing` in force at its start: its hold end `due + K + D + w`,
 /// kept by the clock offset `2g`. [`step`] keeps the tick's status in the
@@ -187,12 +234,19 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     let held = held.is_some();
     let departed = matches!(contact.departure(), Some((a, true)) if a <= t.start);
     let unproven = !c.clock_verified || c.halted;
-    let decision = if departed || contact.named_at(t) || contact.diverged() || shadow || unproven {
-        Decision::Withheld
+    let cause = [
+        (departed, Branch::Departed),
+        (contact.named_at(t), Branch::Named),
+        (contact.diverged(), Branch::Diverged),
+        (shadow, Branch::Shadow),
+        (unproven, Branch::Unproven),
+    ];
+    let (decision, branch) = if let Some((_, b)) = cause.into_iter().find(|(w, _)| *w) {
+        (Decision::Withheld, b)
     } else if !held && now >= bound {
         // First looked at past its commit bound: too late to commit,
         // whether or not it passed the fence.
-        Decision::Withheld
+        (Decision::Withheld, Branch::Late)
     } else if !held && !contact.passed(t.start, t.end, t.due, now) {
         return None;
     } else if !held
@@ -200,7 +254,7 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
         && c.may_commit_through
         && contact.withdrawn().is_none_or(|w| w > t.start)
     {
-        Decision::Committed
+        (Decision::Committed, Branch::Committed)
     } else {
         let evidence = if c.may_commit_through {
             contact.evidence(t, digest, c.rank, now)
@@ -208,9 +262,9 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
             Evidence::Wait
         };
         match evidence {
-            Evidence::Through(silence) => Decision::Through(silence),
-            Evidence::Withhold => Decision::Withheld,
-            Evidence::Wait if now >= hold_end => Decision::Withheld,
+            Evidence::Through(silence) => (Decision::Through(silence), Branch::Through),
+            Evidence::Withhold => (Decision::Withheld, Branch::Evidence),
+            Evidence::Wait if now >= hold_end => (Decision::Withheld, Branch::Expired),
             Evidence::Wait => {
                 contact.set_status(t, Kind::Held, digest, c.rank, Ids::new(), until);
                 return None;
@@ -219,14 +273,15 @@ pub fn step(contact: &mut Contact, c: &Computed, now: u64) -> Option<Decision> {
     };
     // Withheld for a cause, the voter withdraws; a tick it would commit
     // but for its key it withholds and stays.
-    let decision = match decision {
+    let (decision, branch) = match decision {
         Decision::Withheld => {
             contact.withdraw(t.start);
-            Decision::Withheld
+            (Decision::Withheld, branch)
         }
-        _ if mismatch => Decision::Withheld,
-        d => d,
+        _ if mismatch => (Decision::Withheld, Branch::Mismatch),
+        d => (d, branch),
     };
+    contact.set_branch(branch);
     let (kind, silence) = match &decision {
         Decision::Committed => (Kind::Committed, Ids::new()),
         Decision::Through(s) => (Kind::Committed, s.clone()),
@@ -341,6 +396,73 @@ mod tests {
         }
         assert_eq!(step(&mut cs[0], &c, at - 1), None);
         assert_eq!(step(&mut cs[0], &c, at), Some(Decision::Committed));
+    }
+
+    // The branch that decided a tick is kept for the runtime's log, so a
+    // voter that stops committing shows why; a tick still waiting records
+    // none.
+    #[test]
+    fn the_branch_that_decided_a_tick_is_recorded() {
+        let mut cs = in_contact();
+        let c = Computed {
+            k: 20 * MS,
+            ..computed(0)
+        };
+        let at = TICK.due + 20 * MS;
+        for now in (TICK.due..=at).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        assert_eq!(step(&mut cs[0], &c, at), Some(Decision::Committed));
+        assert_eq!(cs[0].take_branch(), Some(Branch::Committed));
+        assert_eq!(cs[0].take_branch(), None, "taken");
+        let mut cs = in_contact();
+        for c in cs.iter_mut() {
+            assert_eq!(step(c, &computed(7), TICK.due), None);
+            assert_eq!(c.take_branch(), None, "held");
+        }
+        round(&mut cs, TICK.due, &[]);
+        for c in cs.iter_mut() {
+            assert!(step(c, &computed(7), TICK.due + PERIOD).is_some());
+            assert_eq!(c.take_branch(), Some(Branch::Through));
+        }
+        let mut cs = in_contact();
+        let unverified = Computed {
+            clock_verified: false,
+            ..computed(0)
+        };
+        assert_eq!(
+            step(&mut cs[0], &unverified, TICK.due),
+            Some(Decision::Withheld)
+        );
+        assert_eq!(cs[0].take_branch(), Some(Branch::Unproven));
+        let mut cs = in_contact();
+        let late = TICK.due + T.d;
+        assert_eq!(
+            step(&mut cs[1], &computed(0), late),
+            Some(Decision::Withheld)
+        );
+        assert_eq!(cs[1].take_branch(), Some(Branch::Late));
+    }
+
+    // Each branch logs by the label the reference lists it under.
+    #[test]
+    fn each_branch_has_its_label() {
+        let labels = [
+            (Branch::Departed, "departed"),
+            (Branch::Named, "named"),
+            (Branch::Diverged, "diverged"),
+            (Branch::Shadow, "shadow"),
+            (Branch::Unproven, "unproven"),
+            (Branch::Late, "late"),
+            (Branch::Committed, "committed"),
+            (Branch::Through, "through"),
+            (Branch::Evidence, "evidence"),
+            (Branch::Expired, "expired"),
+            (Branch::Mismatch, "mismatch"),
+        ];
+        for (branch, label) in labels {
+            assert_eq!(branch.as_str(), label);
+        }
     }
 
     // Every replica missed the same input: equal digests commit through,
