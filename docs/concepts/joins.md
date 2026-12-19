@@ -275,7 +275,9 @@ asked for a later tick, it hands the offer back, and the replay goes on
 from it. The tick thread neither allocates, frees nor blocks in the
 slot. The replay offers only while the tick thread last asked below the
 tick, so it offers once it caught up, and the hand-off is at the first
-tick boundary the tick thread had not reached.
+tick boundary the tick thread had not reached. A reset plan closes the
+slot (`Taker::close`): the offer held goes back, none is taken after,
+and the replay ends as at a stop.
 
 ### In the runtime
 
@@ -291,7 +293,9 @@ flowchart LR
     P -. core .-> R
 ```
 
-- **Built.** A replica that starts the set is built from its start: its
+- **Built.** A replica that starts the set is built from its start,
+  and one that reset at a restart empty's start tick from that tick
+  ([reducer](reducer.md#restart-empty)): its
   tick thread copies the signal state into the donor buffer once a
   tick settled that no fault or command halted, while a core request
   waits whose horizon the tick's boundary reaches, and the donor thread
@@ -320,7 +324,8 @@ flowchart LR
   until a unit it committed matches the set's. The decider reads the
   missing state under the lock the hand-off takes, so a tick decided
   across the hand-off does not diverge the joiner again. A stop ends the
-  join. Every other end fails the attempt into `Attempts`. A seed or a
+  join, and so does a reset plan, which closes the hand-off slot. Every
+  other end fails the attempt into `Attempts`. A seed or a
   replayed entry this binary cannot read, a snapshot of another config
   hash, an entry or a stored state that does not decode, or a command
   digest it does not carry, exits the process with that error's code,

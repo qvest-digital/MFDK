@@ -92,6 +92,8 @@ impl<F: Entry> Step<F::Params> for Signal<F> {
 /// joiner takes the replayed state over (`docs/concepts/joins.md`).
 ///
 /// ```text
+/// tick k, a reset plan's state for k: take it, close the hand-off
+///                     slot -> built, then process
 /// tick k, built:      process
 /// tick k, not built:  ask the hand-off slot for k: taken -> built, then
 ///                     process; else Suspect, process not run
@@ -104,10 +106,14 @@ impl<F: Entry> Step<F::Params> for Signal<F> {
 pub struct Class3<S> {
     pub copier: Copier,
     pub taker: Taker<S>,
+    /// The `Default` signal state a reset plan swaps in at its tick, from
+    /// the reducer, which drops the state it replaces.
+    pub reset: Taker<S>,
     /// The state as a [`Snapshot`]; `None` copies nothing.
     pub snapshot: fn(&mut S) -> Option<&mut dyn Snapshot>,
     /// Whether the state is the set's: from the start on the replica that
-    /// started the set, from the hand-off on a joiner. Read on the tick
+    /// started the set, from a reset plan's tick on a replica that held
+    /// the plan in time, from the hand-off on a joiner. Read on the tick
     /// thread, and off RT by the contact and the decider.
     pub built: Arc<AtomicBool>,
 }
@@ -118,14 +124,19 @@ pub const JOINING: &str = "no state before the hand-off";
 
 impl<S> Class3<S> {
     /// Tick `tick` on `state`: `process` runs it once the state is the
-    /// set's. Never waits, and allocates and frees nothing.
+    /// set's. A reset plan's state for `tick` replaces `state`, built or
+    /// not, and closes the hand-off, so no replay begun before the plan
+    /// hands one over. Never waits, and allocates and frees nothing.
     pub fn step(
         &mut self,
         state: &mut Box<S>,
         tick: u64,
         process: impl FnOnce(&mut S) -> Outcome,
     ) -> Outcome {
-        if !self.built.load(Ordering::Relaxed) {
+        if self.reset.take(tick, state) {
+            self.taker.close();
+            self.built.store(true, Ordering::Release);
+        } else if !self.built.load(Ordering::Relaxed) {
             if !self.taker.take(tick, state) {
                 return Outcome::Suspect(JOINING);
             }
@@ -243,16 +254,22 @@ mod tests {
         let _ = signal.moved();
     }
 
-    fn class3(built: bool) -> (Class3<Vec<u8>>, donor::Donor, handoff::Giver<Vec<u8>>) {
+    type Givers = (handoff::Giver<Vec<u8>>, handoff::Giver<Vec<u8>>);
+
+    /// A class-3 step, its donor, and the givers of its hand-off and of
+    /// its reset plans.
+    fn class3(built: bool) -> (Class3<Vec<u8>>, donor::Donor, Givers) {
         let (donor, copier) = donor::donor(64);
         let (giver, taker) = handoff::slot();
+        let (plans, reset) = handoff::slot();
         let class3 = Class3 {
             copier,
             taker,
+            reset,
             snapshot: |s| Some(s),
             built: Arc::new(AtomicBool::new(built)),
         };
-        (class3, donor, giver)
+        (class3, donor, (giver, plans))
     }
 
     // A replica whose state is the set's copies it after a tick for a
@@ -285,7 +302,7 @@ mod tests {
     // its state for, which runs on that state.
     #[test]
     fn a_joiner_runs_ticks_only_from_the_hand_off() {
-        let (mut c, mut donor, mut giver) = class3(false);
+        let (mut c, mut donor, (mut giver, _)) = class3(false);
         assert!(donor.request(0));
         let mut state = Box::new(vec![]);
         let ran = |s: &mut Vec<u8>| {
@@ -308,6 +325,30 @@ mod tests {
         assert!(matches!(giver.answer(), Some(handoff::Answer::Taken(old)) if old.is_empty()));
         c.copy(&mut state, 8, 90);
         assert_eq!(donor.copied().unwrap().unwrap().k0, 8);
+    }
+
+    // A reset plan's state replaces the one a replica runs on at the
+    // plan's tick, built or not: a replica built from its start and a
+    // joiner both run that tick on the plan's state alone, and a replay
+    // begun before it hands nothing over.
+    #[test]
+    fn a_reset_plan_swaps_in_its_state_at_its_tick_built_or_not() {
+        let ran = |s: &mut Vec<u8>| {
+            s.push(9);
+            Outcome::Write
+        };
+        for built in [true, false] {
+            let (mut c, _donor, (giver, mut plans)) = class3(built);
+            let mut state = Box::new(vec![1]);
+            plans.offer(8, Box::new(vec![]));
+            let before = c.step(&mut state, 7, ran);
+            assert_eq!(before == Outcome::Write, built, "{built}");
+            assert_eq!(c.step(&mut state, 8, ran), Outcome::Write, "{built}");
+            assert_eq!(*state, [9], "{built}");
+            assert!(c.built.load(Ordering::Acquire), "{built}");
+            assert!(matches!(plans.answer(), Some(handoff::Answer::Taken(_))));
+            assert!(giver.closed(), "{built}");
+        }
     }
 
     #[test]

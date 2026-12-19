@@ -423,10 +423,13 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     lane.prefault();
     let stop = AtomicBool::new(false);
     let clock = Lockstep::new(now, 1);
-    // A class-3 joiner: its state is handed over for the second tick, and
-    // a donor's request takes a copy of the state after the fourth.
+    // A class-3 joiner: its state is handed over for the second tick, a
+    // donor's request takes a copy of the state after the fourth, and a
+    // reset plan swaps in its state at the seventh.
     let (mut giver, handoff) = mfdk_rt::handoff::slot();
     giver.offer(first + 1, Box::new([7u8; 8]));
+    let (mut plans, reset) = mfdk_rt::handoff::slot();
+    plans.offer(first + 6, Box::new([0u8; 8]));
     let (mut donor, copier) = donor(64);
     assert!(donor.request(schedule.times(first + 4).unwrap().start));
     let (mut ticks, mut live) = (0u64, 0);
@@ -434,6 +437,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
         class3: Class3 {
             copier,
             taker: handoff,
+            reset,
             snapshot: |s| Some(s),
             built: Arc::new(AtomicBool::new(false)),
         },
@@ -464,6 +468,7 @@ fn the_hard_rt_loop_on_libmxl_neither_allocates_nor_blocks() {
     assert_eq!(counted.1.load(Ordering::Relaxed), 2 * ticks);
     assert!(committed(&mut reports) >= 8);
     assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if *old == [0; 8]));
+    assert!(matches!(plans.answer(), Some(Answer::Taken(old)) if old[0] == 12));
     let copied = donor.copied().unwrap().unwrap();
     let mut held = [0u8; 8];
     restore(&mut held, copied.bytes).unwrap();

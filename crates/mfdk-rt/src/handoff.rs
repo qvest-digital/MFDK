@@ -21,12 +21,19 @@
 //!
 //! One offer is out at a time and takes one answer, so neither ring of
 //! one value ever fills.
+//!
+//! A reset plan closes the slot ([`Taker::close`]): the state the tick
+//! thread runs on is then the plan's, and no replay begun before it hands
+//! one over.
 
 use std::mem;
 use std::sync::Arc;
 
 use crate::ring::{Consumer, Producer, ring};
 use crate::sync::{AtomicU64, Ordering, Padded};
+
+/// `asked` of a closed slot.
+const CLOSED: u64 = u64::MAX;
 
 /// The signal state after tick `at - 1`, for tick `at` to run on.
 pub struct Offer<S> {
@@ -47,7 +54,7 @@ pub struct Giver<S> {
     offers: Producer<Offer<S>>,
     answers: Consumer<Answer<S>>,
     /// The last tick the tick thread asked for, plus one; 0 before it
-    /// first asked.
+    /// first asked, [`CLOSED`] once closed.
     asked: Arc<Padded>,
     out: bool,
 }
@@ -86,6 +93,17 @@ impl<S> Giver<S> {
     /// asked. An offer for a later tick can still be taken.
     pub fn asked(&self) -> Option<u64> {
         self.asked.0.load(Ordering::Relaxed).checked_sub(1)
+    }
+
+    /// Whether an offer is out without an answer yet.
+    pub fn out(&self) -> bool {
+        self.out
+    }
+
+    /// Whether the tick thread closed the slot: no offer is taken any
+    /// more, so the replay ends.
+    pub fn closed(&self) -> bool {
+        self.asked.0.load(Ordering::Acquire) == CLOSED
     }
 
     /// Offers `state` for tick `at`. Panics while an earlier offer has no
@@ -132,6 +150,21 @@ impl<S> Taker<S> {
         }
         taken
     }
+
+    /// Closes the slot for good, at a reset plan: the offer held goes
+    /// back as missed, and no later one is taken. Not asked again after.
+    pub fn close(&mut self) {
+        self.asked.0.store(CLOSED, Ordering::Release);
+        if self.held.is_none() {
+            self.held = self.offers.pop();
+        }
+        if let Some(offer) = self.held.take()
+            && let Err(answer) = self.answers.push(Answer::Missed(offer))
+        {
+            // Never, as in `take`.
+            mem::forget(answer);
+        }
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -153,6 +186,22 @@ mod tests {
         assert!(matches!(giver.answer(), Some(Answer::Taken(old)) if *old == 0));
         assert!(!taker.take(6, &mut live));
         assert_eq!(*live, 5);
+    }
+
+    // A reset plan closes the slot: the offer held goes back, so the
+    // replay thread drops it off the tick thread, and the replay ends.
+    #[test]
+    fn a_closed_slot_hands_the_offer_back_and_ends_the_replay() {
+        let (mut giver, mut taker) = slot();
+        let mut live = Box::new(0);
+        assert!(!taker.take(3, &mut live));
+        giver.offer(5, Box::new(5));
+        assert!(!taker.take(4, &mut live));
+        assert!(!giver.closed());
+        taker.close();
+        assert!(giver.closed());
+        assert!(matches!(giver.answer(), Some(Answer::Missed(o)) if o.at == 5 && *o.state == 5));
+        assert_eq!(*live, 0);
     }
 
     // An offer that reaches the tick thread after its tick goes back with

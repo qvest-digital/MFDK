@@ -1527,7 +1527,9 @@ impl Contact {
         }
     }
 
-    /// Decodes a command entry and raises the stamping floor to its own.
+    /// Decodes a command entry and raises the stamping floor to its own,
+    /// and to a `Restart`'s start: a command stamped while one is pending
+    /// applies at its start tick or later, after the reset there.
     fn decode(
         &mut self,
         entry: &openraft::Entry<crate::TypeConfig>,
@@ -1537,6 +1539,9 @@ impl Contact {
         };
         let e = crate::entry::Entry::decode(body).ok()?;
         self.raise_floor(e.floor_ns);
+        if let crate::entry::Body::Restart { start_ns, .. } = e.body {
+            self.raise_floor(start_ns);
+        }
         Some(e)
     }
 
@@ -1554,7 +1559,9 @@ impl Contact {
     /// snapshot this voter installed at a join or loaded at a restart.
     /// The entries that committed them lie below the snapshot, so its log
     /// never shows them again. A rank order taken so counts as learned in
-    /// time: the voter computed nothing under it before.
+    /// time: the voter computed nothing under it before. A `Restart` in it
+    /// raises the stamping floor to its start, as decoding the entry does,
+    /// so a voter that joined after the entry stamps no command before it.
     ///
     /// It merges, so it may run at any point after the install or the
     /// load: an order this voter already holds, the same order at the same
@@ -1562,6 +1569,9 @@ impl Contact {
     /// gave it. Like the commit path, it keeps the newest four orders,
     /// which can drop the one in force at the snapshot's boundary.
     pub fn restore(&mut self, observed: &crate::observe::Observed) {
+        if let Some((_, _, start)) = observed.restarted {
+            self.raise_floor(start);
+        }
         for &(at, timing) in &observed.timing {
             let key = (at, 0);
             match self.timings.binary_search_by_key(&key, |(k, _)| *k) {
@@ -4607,6 +4617,20 @@ mod tests {
             [0, 1, 2]
         );
         assert_eq!([c.timing(40 * MS), c.timing(50 * MS)], [T, raised]);
+    }
+
+    // A voter that joined by a snapshot cut after a `Restart` never
+    // decodes the entry: the restored state raises its stamping floor to
+    // the start, so as leader it stamps no command before the start tick.
+    #[test]
+    fn a_restored_restart_raises_the_stamping_floor_to_its_start() {
+        let observed = crate::observe::Observed {
+            restarted: Some((crate::restart::Cause::MajorityLost, 0, 500 * MS)),
+            ..Default::default()
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.restore(&observed);
+        assert_eq!(c.floor(), Some(500 * MS));
     }
 
     // An order committed above the snapshot reaches the core before the

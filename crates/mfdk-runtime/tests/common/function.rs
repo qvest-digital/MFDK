@@ -92,7 +92,11 @@ pub struct St {
 
 /// Its params are its state's value; `derive` faults on `u32::MAX`.
 /// `park` waits at a [`Gate`].
-pub struct Counter;
+#[derive(Default)]
+pub struct Counter {
+    /// Its signal state, where a test's `process` keeps one.
+    pub sum: u64,
+}
 
 impl Function for Counter {
     const NAME: &'static str = "counter";

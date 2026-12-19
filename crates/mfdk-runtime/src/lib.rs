@@ -825,10 +825,11 @@ where
         }
         None => None,
     };
-    // A class-3 replica copies its state for a peer's core request, and a
-    // joiner takes the set's state over, both on the tick thread. The
-    // donor's buffer is made before the memory lock.
-    let (mut donation, mut joining) = (None, None);
+    // A class-3 replica copies its state for a peer's core request, a
+    // joiner takes the set's state over, and a reset plan swaps the
+    // reducer's `Default` state in, all on the tick thread. The donor's
+    // buffer is made before the memory lock.
+    let (mut donation, mut joining, mut plans) = (None, None, None);
     if let Some((r, _)) = &replica
         && component["state"]["class"] == "unbounded"
     {
@@ -838,9 +839,12 @@ where
         if !r.built.load(Ordering::Acquire) {
             joining = Some((giver, max));
         }
+        let (giver, reset) = handoff::slot();
+        plans = Some(giver);
         signal = Signal::class3(Class3 {
             copier,
             taker,
+            reset,
             snapshot: F::mfdk_signal,
             built: r.built.clone(),
         });
@@ -1074,6 +1078,7 @@ where
                 Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
             reducer.inputs = inputs::InputChanges::new(watched.clone());
             reducer.inputs.follow(essences);
+            reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
             Some(reducer)
         }
         _ => {
