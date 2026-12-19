@@ -54,6 +54,10 @@ The main checkout is for reading only.
   cargo clippy --workspace --all-targets --locked -- -D warnings
   cargo test --workspace --locked
   ```
+- A code-health scan runs desloppify 1.0 from the checkout's root,
+  `uvx desloppify@1.0 scan --path . --no-badge` after
+  `uvx desloppify@1.0 exclude .claude/worktrees/`; `.desloppify/` holds
+  its state and stays untracked.
 
 ## Tests
 
@@ -74,7 +78,21 @@ the same change, and tests of removed behaviour are deleted.
   authoritative specification.
 - A diagram instead of prose wherever structure, data flow, state or
   ordering is described: Mermaid, or an ASCII drawing in a code block.
-- Documentation lives under `docs/` and is listed in `docs/README.md`.
+
+## Documentation
+
+- An implementer follows the skill
+  [docs-upkeep](.agents/skills/docs-upkeep/SKILL.md): a change updates, in
+  the same pull request, every README, guide, concept or reference page,
+  example and skill it affects, removes what it made wrong, and keeps
+  `docs/README.md` and `examples/README.md` complete.
+- A reviewer follows its
+  [review procedure](.agents/skills/docs-upkeep/references/review.md) on
+  every pull request. CI's docs lint checks indexes, links, ASCII and
+  skill frontmatter; it is not the review.
+- A change that adds or reshapes a guide goes through
+  [docs-cold-read](.agents/skills/docs-cold-read/SKILL.md) before it
+  merges.
 
 ## Commits and pull requests
 

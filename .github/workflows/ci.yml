@@ -122,6 +122,13 @@ jobs:
           python3 -m unittest discover -s .github/scripts
           python3 .github/scripts/crate_versions.py
 
+      # The mechanical part of the docs review: indexes, links, ASCII and
+      # skill frontmatter. The review itself is the docs-upkeep skill's.
+      - name: Docs lint
+        run: |
+          python3 -m unittest discover -s .agents/skills/docs-upkeep/scripts
+          python3 .agents/skills/docs-upkeep/scripts/docs_check.py
+
       # Until a release exists, main's layout is the one to keep.
       - name: The C ABI layout only grows
         run: |

@@ -207,8 +207,11 @@ it. `mfdk_harness_new` takes the ABI major and minor and refuses them as
 
 ```sh
 cargo build --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
-crates/mfdk-c/install.sh target/release <prefix>
+crates/mfdk-c/install.sh target/release target/mfdk-prefix
 ```
+
+`install.sh` installs into the directory its second argument names,
+here `target/mfdk-prefix`, which git ignores.
 
 | Installed | pkg-config | CMake target |
 |---|---|---|
@@ -225,8 +228,8 @@ does not compile if a function it exports differs from the header's.
 `tests/c` is a CMake project of C tests over an installed prefix:
 
 ```sh
-cmake -S crates/mfdk-c/tests/c -B build -DCMAKE_PREFIX_PATH=<prefix>
-cmake --build build && ctest --test-dir build
+cmake -S crates/mfdk-c/tests/c -B target/c-build -DCMAKE_PREFIX_PATH="$PWD/target/mfdk-prefix"
+cmake --build target/c-build && ctest --test-dir target/c-build
 ```
 
 With `-DMFDK_C_GOLDEN=ON` they also run the timecode generator built for

@@ -2,20 +2,21 @@
 /target/
 
 # Agent harness state stays per checkout, worktrees included; skills are
-# shared.
+# shared. .claude/skills is a symbolic link, which a pattern ending in /
+# does not match.
 .claude/*
-!.claude/skills/
+!.claude/skills
 .omc/*
 !.omc/skills/
 
 # Locally built knowledge graph
 graphify-out/
 
-# Python bytecode of the CI scripts
-__pycache__/
-
 # The library chart packaged beside a fixture chart for helm template.
 /chart/fixtures/*/charts/
 
-# Python bytecode of the CI scripts
+# Python bytecode of the CI and skill scripts
 __pycache__/
+
+# desloppify's scan state
+.desloppify/
