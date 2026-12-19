@@ -11,6 +11,8 @@ a part works; reference pages list what it holds.
   the domain runtime, and running what needs libmxl.
 - [Examples](../examples/README.md): five functions and the commands that
   build and test them.
+- [Your first function](guides/first-function.md): the function `mfdk
+  new` writes, through a change, its tests and its golden rows.
 - [`mfdk new`](reference/new.md): the scaffold of a function, its
   refusals, the MFDK it pins and the files it writes.
 

@@ -1,0 +1,178 @@
+# Your first function
+
+This guide takes the function `mfdk new` writes through one change: its
+tests on the host, its
+[golden rows](../concepts/goldens.md#scenarios-and-rows) in the builder
+image, the version raise a changed result needs, and its container
+image. It needs the scaffold `demo` that
+[Start a function](install.md#5-start-a-function) writes into
+`../functions`, beside the MFDK checkout.
+
+```mermaid
+flowchart LR
+  edit["change compute/"] --> test["cargo test on the host"]
+  test --> dry["mfdk bless --dry-run"]
+  dry -- "a merged row differs" --> raise["raise compute_version"]
+  raise --> desc["MFDK_BLESS=1 cargo test"]
+  desc --> bless["mfdk bless"]
+  bless --> commit["git commit"]
+  commit --> image["docker build"]
+```
+
+## What the scaffold holds
+
+`src/lib.rs` declares the function: one data output `count` on the
+[hard-rt](../../README.md#terms) domain `tick`, at 50 grains per second,
+and the command
+`set_offset`. `compute/src/lib.rs` holds what each tick computes: the
+ticks processed plus the offset. `mfdk.descriptor.json` and
+`mfdk.lock.json` are what the declarations produce, and
+`tests/golden/count.json` is a scenario whose result
+`tests/golden/count.rows.json` holds.
+[`mfdk new`](../reference/new.md#the-scaffold) lists every file.
+
+## 1. Test on the host
+
+In `../functions/demo`:
+
+```sh
+cargo test --locked --workspace
+```
+
+`--workspace` takes in the `compute` crate; without it only the
+function crate's tests run. The function crate's one test,
+`mfdk_descriptor_is_current`, compares the declarations with
+`mfdk.descriptor.json`; `compute` has two:
+
+```text
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+...
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+None of them needs libmxl.
+
+## 2. Change the computation
+
+In `compute/src/lib.rs`, count every tick twice, and change the test
+that pins the result:
+
+```rust
+pub fn count(ticks: u64, offset: u32) -> u64 {
+    2 * ticks + u64::from(offset)
+}
+```
+
+```rust
+    fn the_offset_adds_to_the_ticks() {
+        assert_eq!(count(5, 0), 10);
+        assert_eq!(count(5, 7), 17);
+    }
+```
+
+`cargo test --locked --workspace` passes again: the declarations did not
+change, so the descriptor holds.
+
+## 3. Check the golden rows
+
+`mfdk bless` runs the scenario and compares its result with the rows
+the commit holds. It loads libmxl, so it runs in the builder image of
+[Start a function](install.md#5-start-a-function). In
+`../functions/demo`, define:
+
+```sh
+mfdk_bless() {
+  docker run --rm -v "$PWD:/w" -w /w -e OWNER="$(id -u):$(id -g)" \
+    mfdk-builder:host sh -euc '
+    git config --global --add safe.directory /w
+    s=0 && mfdk bless --arch host "$@" || s=$?
+    chown -R "$OWNER" /w
+    exit $s' sh "$@"
+}
+```
+
+It runs the builder's `mfdk bless --arch host` with the arguments given
+and hands the files bless writes back to this machine's user.
+
+```sh
+mfdk_bless --base HEAD --dry-run
+```
+
+Rows at the merge base of `HEAD` and `--base` count as merged. `demo`
+has no remote, so `--base HEAD` names its one commit in place of the
+default `origin/HEAD`. The dry run writes nothing and exits 1:
+
+```text
+MFDK-GLD-001 unintended change: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1): a merged row differs from this build's result; fix the code or raise the compute or state version
+1 rows computed, 1 differences
+```
+
+On an arm64 machine the triple is `aarch64-unknown-linux-gnu`. Without
+`--dry-run`, bless refuses the same change with exit 3:
+
+```text
+refused: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1): a merged row holds other hashes; fix the code or raise the compute or state version
+```
+
+A row's key holds the compute version, so a result that changes on
+purpose takes a new one; [Scenarios and
+rows](../concepts/goldens.md#scenarios-and-rows) lists the key.
+
+## 4. Raise the compute version
+
+In `src/lib.rs`, raise `compute_version` from 1 to 2:
+
+```rust
+#[mfdk::function(name = "demo", compute_version = 2)]
+```
+
+The descriptor carries the version, so `cargo test --locked` now fails
+with `mfdk.descriptor.json is stale; MFDK_BLESS=1 cargo test rewrites
+the descriptor and the lock`. In `../functions/demo`:
+
+```sh
+MFDK_BLESS=1 cargo test --locked
+```
+
+Then:
+
+```sh
+mfdk_bless --base HEAD
+```
+
+```text
+wrote: count on x86_64-unknown-linux-gnu (content 1, compute 2, state 1)
+```
+
+`tests/golden/count.rows.json` keeps the merged row at compute 1 and
+gains one at compute 2. Commit the change in `../functions/demo`:
+
+```sh
+git add -A
+git commit -m "feat: count every tick twice"
+```
+
+`--arch host` wrote the row of this machine's triple only. `mfdk bless
+--arch all` also writes the other arch's, under qemu-user, with the
+needs [The bless flow](../concepts/goldens.md#the-bless-flow) lists;
+`mfdk bless --from-ci <dir>` takes them from a CI run's artifacts
+downloaded to `<dir>`.
+
+## 5. Build its image
+
+The scaffold's `Dockerfile` builds the function in the builder and adds
+it to the runtime image, both of step 5 of the install guide. In
+`../functions/demo`:
+
+```sh
+docker build -t demo:local --build-arg BUILDER=mfdk-builder:host \
+  --build-arg RUNTIME=mfdk-runtime:host .
+docker run --rm demo:local --mfdk-selfcheck
+```
+
+The self-check prints nothing and exits 0. The image is for this
+machine's arch; [Builder](../reference/images.md#builder) says what the
+other arch's needs.
+
+Deploying a function from outside this repository is not on main yet:
+no command renders its chart.
