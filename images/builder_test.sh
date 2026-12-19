@@ -2,7 +2,8 @@
 # The builder's test, run in the builder with the repository as the
 # working directory and the privilege to register binfmt_misc. It checks
 # that the builder's mfdk names this commit and scaffolds a function with
-# golden rows for both triples that passes mfdk check; the timecode
+# golden rows for both triples that passes mfdk check, and again once
+# moved to another directory with its target directory; the timecode
 # example's golden rows for both triples, the other arch's built for its
 # triple and run under qemu-user against its sysroot; and builds the C
 # timecode generator for both triples against each sysroot's
@@ -36,6 +37,10 @@ scaffold=$(mktemp -d)
     git config --global user.email builder@example.com
     mfdk new demo --arch all --mfdk-path "$OLDPWD"
     cd demo
+    mfdk check
+    cd ..
+    mv demo moved
+    cd moved
     mfdk check
 )
 rm -rf "$scaffold"

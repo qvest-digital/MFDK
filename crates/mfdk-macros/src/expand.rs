@@ -975,7 +975,12 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         #[cfg(test)]
         #[test]
         fn mfdk_descriptor_is_current() {
-            #k::descriptor::assert_current::<#ident>(::core::env!("CARGO_MANIFEST_DIR"));
+            // Read when the test runs, as cargo test sets it: a checkout
+            // moved with its target directory keeps the test binary, and
+            // with it the directory it was compiled in.
+            let dir = ::std::env::var("CARGO_MANIFEST_DIR")
+                .unwrap_or_else(|_| ::core::env!("CARGO_MANIFEST_DIR").to_owned());
+            #k::descriptor::assert_current::<#ident>(&dir);
         }
     })
 }
