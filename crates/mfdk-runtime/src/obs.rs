@@ -103,6 +103,7 @@ struct Replica {
     /// Per output.
     diverged: Vec<Gauge>,
     restarted: Vec<(&'static str, Gauge)>,
+    rejoins: Vec<(&'static str, Counter)>,
     unhashed: Counter,
     /// Per output.
     no_majority: Vec<Counter>,
@@ -112,6 +113,7 @@ struct Replica {
 }
 
 const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
+const REJOINS: &str = "mfdk_replica_rejoins_total";
 
 /// Why a process holds its start.
 #[derive(Debug)]
@@ -256,6 +258,9 @@ impl Obs {
                     (c.as_str(), gauge)
                 })
                 .into(),
+            rejoins: (mfdk_replica::rejoin::CAUSES.iter())
+                .map(|&c| (c, r.counter(REJOINS, &[("cause", c)])))
+                .collect(),
             unhashed: r.counter("mfdk_replica_unhashed_ticks_total", &[]),
             no_majority: (b.outputs.iter())
                 .map(|o| r.counter("mfdk_replica_no_majority_hash_total", &[("output", o)]))
@@ -717,6 +722,16 @@ impl Obs {
         }
     }
 
+    /// The rejoins by exit 75 the replica's restart record counts, by
+    /// cause, read at its start.
+    pub fn rejoins(&self, counts: &BTreeMap<String, u64>) {
+        if let Some(r) = &self.replica {
+            for (cause, c) in &r.rejoins {
+                c.raise(counts.get(*cause).copied().unwrap_or(0));
+            }
+        }
+    }
+
     /// The departure's wait at the gate ran out.
     pub fn gate_timed_out(&self) {
         if let Some(r) = &self.replica {
@@ -1080,6 +1095,7 @@ mod tests {
         o.reversals(2);
         o.unattributed();
         o.gate_timed_out();
+        o.rejoins(&BTreeMap::from([("leave".into(), 3), ("fresh".into(), 1)]));
         let mode = |text: &str, m: &str| value(text, &format!("mfdk_auth_mode{{mode=\"{m}\"}}"));
         assert_eq!(mode(&o.registry.render(), "none"), 1.0);
         o.set_auth_mode("off");
@@ -1100,6 +1116,11 @@ mod tests {
         assert_eq!(v("mfdk_replica_committed_late_total"), 6.0);
         assert_eq!(v("mfdk_replica_diverged{output=\"out\"}"), 1.0);
         assert_eq!(v(&cause), 1_700_000_000.5);
+        let rejoins = |c: &str| v(&format!("mfdk_replica_rejoins_total{{cause=\"{c}\"}}"));
+        assert_eq!(
+            (rejoins("leave"), rejoins("fresh"), rejoins("form")),
+            (3.0, 1.0, 0.0)
+        );
         o.unhashed();
         o.no_majority_hash(0);
         o.no_majority_hash(0);

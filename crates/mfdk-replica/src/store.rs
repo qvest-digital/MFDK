@@ -45,7 +45,7 @@ use crate::wire::{frame, unframe};
 use crate::{Error, Member, NodeId, TypeConfig};
 
 /// The one storage format of this build.
-const FORMAT: &str = "mfdk-replica-store 2\n";
+const FORMAT: &str = "mfdk-replica-store 3\n";
 
 const FORMAT_FILE: &str = "format";
 const CONFIG_FILE: &str = "config";
@@ -172,6 +172,8 @@ pub struct RestartRecord {
     pub floor: Option<Floor>,
     /// The pod has held a group epoch.
     pub held: bool,
+    /// The rejoins by exit 75 this store's voters made, by cause.
+    pub rejoins: BTreeMap<String, u64>,
 }
 
 /// A voter's store. Clones share it.
@@ -1676,6 +1678,7 @@ mod tests {
             vote: Some(ballot),
             floor: Some(floor),
             held: true,
+            rejoins: BTreeMap::new(),
         };
         assert_eq!(store.record(), Some(kept.clone()));
 

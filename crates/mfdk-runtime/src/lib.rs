@@ -872,6 +872,7 @@ where
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
             obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
+            obs.rejoins(&r.store.record().unwrap_or_default().rejoins);
             r.remedy(|n| env::var(n).ok(), replica::REMEDY);
             if r.emptied {
                 obs.set_lifecycle("restart_wait");

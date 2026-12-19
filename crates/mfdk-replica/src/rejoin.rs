@@ -230,6 +230,7 @@ impl Rejoin {
             }
             Some(Act::Fresh) => {
                 let _ = raft.shutdown().await;
+                self.count("fresh")?;
                 self.store.empty()?;
                 Err(rejoin(
                     "rule 5: its vote's floor lapsed, a fresh incarnation joins",
@@ -237,11 +238,13 @@ impl Rejoin {
             }
             Some(Act::Leave) => {
                 let _ = raft.shutdown().await;
+                self.count("leave")?;
                 self.store.leave()?;
                 Err(rejoin("rule 6: a newer group epoch, it leaves its group"))
             }
             Some(Act::Form(_)) => {
                 let _ = raft.shutdown().await;
+                self.count("form")?;
                 self.store.leave()?;
                 Err(rejoin(
                     "rule 4: its proposal formed, it leaves the group it held",
@@ -307,6 +310,13 @@ impl Rejoin {
         Some((new.node, member, others.chain([new.node]).collect()))
     }
 
+    /// Counts a rejoin by exit 75 of `cause` in the restart record, which
+    /// emptying the store keeps.
+    fn count(&self, cause: &str) -> Result<(), Error> {
+        self.store
+            .update(|r| *r.rejoins.entry(cause.into()).or_default() += 1)
+    }
+
     /// Writes the rules' record to the store, and the bar and floor the
     /// voter's channels admit by.
     fn keep(&self) -> Result<(), Error> {
@@ -341,6 +351,11 @@ fn leads(leader: bool, may_lead: bool, voters: usize, slots: usize) -> bool {
 fn read(group: Option<u64>, logged: bool) -> (Option<u64>, bool) {
     (group.filter(|_| logged), group.is_none() && !logged)
 }
+
+/// The causes the restart record counts a rejoin by exit 75 under: rule
+/// 5's fresh incarnation, rule 6's newer group epoch and rule 4's formed
+/// proposal.
+pub const CAUSES: [&str; 3] = ["fresh", "leave", "form"];
 
 /// A designed rejoin: logged with its rule before the voter exits 75 and
 /// starts again on its emptied store.

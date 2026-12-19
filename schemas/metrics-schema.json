@@ -296,6 +296,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_rejoins_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Rejoins by exit 75 this slot's store counted, by the rule's cause",
+      "labels": {"cause": ["fresh", "leave", "form"]},
+      "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_restarted_empty_timestamp_seconds",
       "type": "gauge",
       "unit": "seconds",

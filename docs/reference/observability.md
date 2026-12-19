@@ -212,7 +212,7 @@ runtime leaves it as the environment gives it.
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |
 | `replica.restart_wait` | warn | slot 0 waits for restart empty |
-| `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule |
+| `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule, and the restart record counts the rejoin under `fresh` (rule 5), `leave` (rule 6) or `form` (rule 4), which `mfdk_replica_rejoins_total{cause}` exports from the next start |
 | `replica.restamped` | warn | a leader stamps a `Restart` no voter held by its start tick again; `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.restart_turn` | debug | a turn of the restart rules whose reading or decision differs from the last one logged: the replica's group, leading, emptiness, vote and act, and each slot's report as read, each ballot with its proposer's slot |
 | `replica.build_restamped` | warn | the leader restamped the building flow, learned late by every engine; `input`, `restamps` counts them, `lead_ns` is the lead it stamps with |
@@ -276,6 +276,7 @@ itself, so the scrape renames none.
 | `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
 | `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
 | `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |
+| `MfdkReplicaRejoining` | warning | a pod rejoined by exit 75 more than twice in 30 min, every cause together |
 | `MfdkRollRefused` | warning | a roll gate Job of the release failed, kept for 15 min after it went; reads kube-state-metrics |
 | `MfdkRollStuck` | warning | a StatefulSet of the release has pods short of its update revision for 15 min; reads kube-state-metrics |
 | `MfdkProcessFaultUnattributed` | critical | the unattributed-fault alarm is raised |
