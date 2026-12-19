@@ -4,6 +4,7 @@
     "info": "any value; only in info series",
     "input": "an input port name of the descriptor",
     "output": "an output port name of the descriptor",
+    "secret": "a secret name of the descriptor",
     "slot": "a replica slot: its ordinal, or w for the witness"
   },
   "series": [
@@ -474,6 +475,26 @@
       "help": "Reissues of this voter's peer leaf that failed and kept the current one",
       "labels": {},
       "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_secret_reload_failures_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Reloads of the declared secret that failed and kept its last value",
+      "labels": {"secret": "secret"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_secret_loaded_timestamp_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "When the value of the declared secret in use was read, in seconds since the Unix epoch",
+      "labels": {"secret": "secret"},
+      "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
     }

@@ -1390,10 +1390,12 @@ dependencies = [
  "openraft",
  "rcgen",
  "serde_json",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "xxhash-rust",
+ "zeroize",
 ]
 
 [[package]]

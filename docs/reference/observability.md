@@ -98,7 +98,7 @@ such as `output`, takes the booking's port names.
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
 | telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped |
-| peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the instance CA expires; `mfdk_peer_leaf_reissue_failures_total` |
+| peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the CA certificate the voter issues from expires; `{cert="peer_leaf"}`, when its leaf expires; `mfdk_peer_leaf_reissue_failures_total` |
 | witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS |
 
 `mfdk_build_info` carries the MFDK version, the function's compute
@@ -217,6 +217,7 @@ and not written. A line stdout refuses is counted in
 | `contact.thread_ended` | error | a contact exchange thread ended; the process aborts |
 | `replica.peer_ca_unread` | warn | the peer CA directory failed to read, so the last CA read stays; once as it starts failing; `dir` and `error` |
 | `replica.peer_leaf_unissued` | warn | the peer leaf failed to issue, so the current leaf stays; once as it starts failing; `slot` and `error` |
+| `function.secret_unread` | warn | a key of a declared secret failed to read, so the last value read stays; once as it starts failing; `secret`, `key` and `error`, never a value |
 | `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
 | `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
