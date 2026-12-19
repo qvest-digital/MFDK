@@ -93,6 +93,15 @@ tests:
         values: '0 1000000x60'
       - series: 'mfdk_witness_log_cap_bytes{namespace="a", release="q", pod="q-w-0"}'
         values: '9437184x60'
+      # Release g's gate Job fails, is deleted before its next attempt 5
+      # min later, fails again and is deleted; only its witness reports.
+      # Release q's passes.
+      - series: 'mfdk_build_info{namespace="a", release="g", pod="g-gen-w-0"}'
+        values: '1x160'
+      - series: 'kube_job_status_failed{namespace="a", job_name="g-gen-mfdk-gate"}'
+        values: '_x3 1x15 _x20 1x11'
+      - series: 'kube_job_status_failed{namespace="a", job_name="q-mfdk-gate"}'
+        values: '0x60'
     alert_rule_test:
       - {eval_time: 1m, alertname: MfdkDown, exp_alerts: []}
       - eval_time: 3m
@@ -116,6 +125,21 @@ tests:
         exp_alerts:
           - exp_labels: {severity: critical, namespace: a, release: r}
       - {eval_time: 20m, alertname: MfdkForeignWriter, exp_alerts: []}
+      - {eval_time: 30s, alertname: MfdkRollRefused, exp_alerts: []}
+      - eval_time: 2m
+        alertname: MfdkRollRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: g}
+      # Between the attempts, and for 15 min after the last Job went.
+      - eval_time: 8m
+        alertname: MfdkRollRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: g}
+      - eval_time: 31m
+        alertname: MfdkRollRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: g}
+      - {eval_time: 35m, alertname: MfdkRollRefused, exp_alerts: []}
       - {eval_time: 4m, alertname: MfdkDeadlineMisses, exp_alerts: []}
       - eval_time: 10m
         alertname: MfdkDeadlineMisses

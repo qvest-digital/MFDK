@@ -247,6 +247,7 @@ itself, so the scrape renames none.
 | `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
 | `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
 | `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |
+| `MfdkRollRefused` | warning | a roll gate Job of the release failed, kept for 15 min after it went; reads kube-state-metrics |
 | `MfdkRollStuck` | warning | a StatefulSet of the release has pods short of its update revision for 15 min; reads kube-state-metrics |
 | `MfdkProcessFaultUnattributed` | critical | the unattributed-fault alarm is raised |
 | `MfdkClockUnverified` | warning | a replica's clock is unverified for 1 min |
