@@ -698,8 +698,54 @@ jobs:
           MFDK_DOMAIN_RUNTIME: /opt/mxl
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
+  # The timecode example registered in NMOS IS-04, against a registry in
+  # the test on both arches, and on amd64 also against an open-source NMOS
+  # registry image: the public registry image is published for amd64
+  # only.
+  nmos:
+    needs: domain-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            registry: rhastie/nmos-cpp@sha256:f27a26b0dd4c3888e8f957ed4d98fcd695c005ff6e32db80598cd03dae6277f7
+            cases: ""
+          - runner: ubuntu-24.04-arm
+            registry: ""
+            cases: fake_registry
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
+    timeout-minutes: 40
+    services:
+      registry:
+        image: ${{ matrix.registry }}
+    env:
+      CARGO_TERM_COLOR: always
+      MFDK_TEST_NMOS_REGISTRY: registry:8010
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: domain-runtime-${{ runner.arch }}
+          path: /opt/mxl
+
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nmos
+
+      # One case at a time: each runs a set of debug-built engines.
+      - name: Process tests
+        run: >-
+          cargo test --locked -p mfdk-example-timecode --test nmos --
+          --include-ignored --test-threads 1 ${{ matrix.cases }}
+
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, changes, builder]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, changes, builder, nmos]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2

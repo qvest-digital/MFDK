@@ -172,6 +172,8 @@ spec:
           value: {{ .Values.nmos.clusterSeed | quote }}
         - name: MFDK_NMOS_NODE_LABEL
           value: {{ printf "%s %s" .Release.Name .Release.Namespace | quote }}
+        - name: MFDK_NMOS_CLAIM
+          value: {{ .Release.Name | quote }}
         {{- end }}
       resources:
         {{- if $caps }}

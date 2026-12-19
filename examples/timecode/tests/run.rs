@@ -485,7 +485,7 @@ fn a_replica_without_its_majority_turns_unready_after_t_unready() {
 fn an_engine_rolled_departs_while_the_set_commits_on() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut set = Set::new("roll", 3, false);
-    set.api(&runtime, "tc-2");
+    set.api(&runtime, 3, "tc-2");
     let (mut children, said) = set.start();
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
