@@ -213,8 +213,10 @@ ENTRYPOINT ["/usr/bin/mfdk-preflight", "/usr/bin/tcgen"]
 # is 19, trixie-backports carries 21. The other arch's glibc and
 # libstdc++ come from Debian's multiarch packages, and clang reaches both
 # triples through a wrapper each, which cargo, the cc crate and the
-# CMake toolchain files use. kind, kubectl and Helm are release binaries
-# by version and checksum; Helm's are those the chart job pins.
+# CMake toolchain files use. The container CLI and its buildx plugin,
+# for `mfdk check --kind`, are Debian's; kind, kubectl and Helm are
+# release binaries by version and checksum; Helm's are those the chart
+# job pins.
 FROM rust:1.100.1-trixie@sha256:a3425cc9e3be1e8aca3742fa9d3e149779c8c53f444da067f6747d5d0d6af882 AS builder-tools
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -235,7 +237,8 @@ RUN case $(uname -m) in x86_64) other=arm64 ;; aarch64) other=amd64 ;; esac \
     done > /etc/apt/sources.list.d/snapshot.sources \
  && apt-get -o Acquire::Check-Valid-Until=false update \
  && apt-get install -y --no-install-recommends -t trixie-backports clang-21 lld-21 llvm-21 \
- && apt-get install -y --no-install-recommends cmake git libcap2-bin pkg-config qemu-user-static \
+ && apt-get install -y --no-install-recommends cmake docker-buildx docker-cli git libcap2-bin \
+      pkg-config qemu-user-static \
       valgrind "libc6-dev:$other" "libstdc++-14-dev:$other" \
  && rm -rf /var/lib/apt/lists/*
 

@@ -1172,8 +1172,10 @@ version = "0.0.0"
 dependencies = [
  "jsonschema",
  "libc",
+ "mfdk-chart",
  "mfdk-describe",
  "mfdk-golden",
+ "mfdk-kind",
  "mfdk-lint",
  "mxl-sys",
  "serde_json",

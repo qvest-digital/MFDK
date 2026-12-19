@@ -14,7 +14,8 @@
 //! keys         against the highest vX.Y.Z tag below HEAD                 MFDK-KEY-001..003
 //! rt, budget   not run: `skip` with reason `not_built`
 //! decisions    the descriptor's provisional marks                        MFDK-DEC-001
-//! kind         not run: `skip` with reason `not_built`
+//! kind         with --kind: a kind cluster with mxl-k8s and a cold      MFDK-KND-001
+//!              install of the function; else `skip` `opt_in`
 //! ```
 //!
 //! The other declared triple's unit and golden results are `skip` with
@@ -31,6 +32,8 @@ use mfdk_golden::{Platform, Row, Table, check as golden};
 use serde_json::{Value, json};
 
 use crate::bless::{self, Computed, Fail, Function, Golden};
+
+mod kind;
 
 /// The BOM this mfdk is built with: what a function's lock must hold.
 const BOM: &str = include_str!("../../../bom/bom.yaml");
@@ -94,6 +97,10 @@ pub struct Options {
     manifest: PathBuf,
     /// The reports of each CI cell, to check against each other.
     merge: Vec<PathBuf>,
+    /// `--kind`, and the images the kind step builds the function on.
+    kind: bool,
+    builder: Option<String>,
+    runtime: Option<String>,
 }
 
 impl Options {
@@ -104,6 +111,9 @@ impl Options {
             base: None,
             manifest: "Cargo.toml".into(),
             merge: Vec::new(),
+            kind: false,
+            builder: None,
+            runtime: None,
         };
         let mut merge = false;
         let mut args = args.iter();
@@ -129,6 +139,9 @@ impl Options {
                 "--base" => options.base = Some(value()?),
                 "--manifest-path" => options.manifest = value()?.into(),
                 "--merge" => merge = true,
+                "--kind" => options.kind = true,
+                "--builder" => options.builder = Some(value()?),
+                "--runtime" => options.runtime = Some(value()?),
                 flag if flag.starts_with('-') => return Err(format!("unknown argument {flag}")),
                 path if merge => options.merge.push(path.into()),
                 other => return Err(format!("unknown argument {other}")),
@@ -170,6 +183,8 @@ struct Outcome {
     reason: String,
     expected: String,
     observed: String,
+    /// Files under the report's directory that show why.
+    evidence: Vec<String>,
 }
 
 impl Outcome {
@@ -182,6 +197,7 @@ impl Outcome {
             reason: reason.lines().next().unwrap_or_default().to_owned(),
             expected: String::new(),
             observed: String::new(),
+            evidence: Vec::new(),
         }
     }
 
@@ -205,7 +221,7 @@ impl Outcome {
             "reason": self.reason,
             "expected": self.expected,
             "observed": self.observed,
-            "evidence": [],
+            "evidence": self.evidence,
         })
     }
 }
@@ -366,7 +382,7 @@ fn check(function: &Function, options: &Options) -> Report {
         &mut report,
     );
     decisions(function, &mut report);
-    not_built(Step::Kind, "the kind suite", &mut report);
+    kind::step(function, &triples, options, built, &mut report);
     report
 }
 
@@ -1143,6 +1159,12 @@ mod tests {
              decisions, kind, not lint"
         );
         assert_eq!(parse(&["--require", "kind"]).unwrap().require, [Step::Kind]);
+        let o = parse(&["--kind", "--builder", "b:1", "--runtime", "r:1"]).unwrap();
+        assert_eq!(
+            (o.kind, o.builder.as_deref(), o.runtime.as_deref()),
+            (true, Some("b:1"), Some("r:1"))
+        );
+        assert!(!parse(&[]).unwrap().kind);
         assert!(parse(&["--format", "yaml"]).is_err());
         assert!(parse(&["--merge", "a.json"]).is_err());
         assert!(parse(&["a.json"]).is_err());
@@ -1171,13 +1193,17 @@ mod tests {
         assert_eq!(report(&[Step::Decisions], &[provisional]).exit(), 1);
         assert_eq!(report(&[Step::Keys], &[pass]).exit(), 1);
         // A step with no code is never a pass: required, it exits 1.
-        let mut r = report(&[Step::Kind], &[]);
-        not_built(Step::Kind, "the kind suite", &mut r);
+        let mut r = report(&[Step::Rt], &[]);
+        not_built(Step::Rt, "the no-allocation test", &mut r);
         assert_eq!(
             (r.outcomes[0].status, r.outcomes[0].reason.as_str()),
             (Status::Skip, "not_built")
         );
         assert_eq!(r.exit(), 1);
+        // Nor is a kind step that could not run: required, it exits 1.
+        let no_tool = || outcome(Step::Kind, Status::Skip, "no_tool");
+        assert_eq!(report(&[Step::Kind], &[no_tool()]).exit(), 1);
+        assert_eq!(report(&[], &[no_tool()]).exit(), 0);
         for reason in EXEMPT {
             let skip = outcome(Step::Keys, Status::Skip, reason);
             assert_eq!(report(&[Step::Keys], &[skip]).exit(), 0, "{reason}");

@@ -177,15 +177,17 @@ fn a_function_that_meets_every_check_exits_0() {
         result(&report, "keys", Some("MFDK-KEY-003")),
         ("skip", "first_release")
     );
-    for step in ["rt", "budget", "kind"] {
+    for step in ["rt", "budget"] {
         assert_eq!(result(&report, step, None), ("skip", "not_built"), "{step}");
     }
+    // Without --kind the kind step does not run, and says how it does.
+    assert_eq!(result(&report, "kind", None), ("skip", "opt_in"));
     let written = fs::read(dir.join("target/mfdk/check/report.json")).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&written).unwrap(), report);
 
     // A required step that skips for any but an exempt reason exits 1,
     // and so does one this mfdk does not run.
-    for step in ["keys", "kind"] {
+    for step in ["keys", "rt"] {
         let (out, _) = check(dir, &["--require", step]);
         exit(&out, 1);
     }

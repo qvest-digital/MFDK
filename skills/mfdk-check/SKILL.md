@@ -35,7 +35,9 @@ Each result has a `step`, an `id`, a `triple`, a `status`, a one-line
   - `ci`: the other arch's tests and goldens, which its own CI cell runs.
   - `provisional`: decisions left to the user; list them, decide none.
   - `not_built`: a step this `mfdk` has no code for.
-  - `build`, `first_release`, `not_declared`: what the reason says.
+  - `opt_in`: the kind step, which runs only with `--kind`.
+  - `build`, `first_release`, `not_declared`, `no_tool`:
+    what the reason says.
 
 | id | fail | fix |
 |---|---|---|
@@ -46,6 +48,7 @@ Each result has a `step`, an `id`, a `triple`, a `status`, a one-line
 | MFDK-DET-002 | two golden runs of one scenario differ | the nondeterminism in the code |
 | MFDK-GLD-001 | a golden row missing, stale or changed | `mfdk-develop`'s golden rows |
 | MFDK-KEY-001, 002 | an output or the state changed against the last release at the same versions | `mfdk-develop`'s versions |
+| MFDK-KND-001 | the function's cold install did not turn ready | the code or the descriptor, from the evidence under `target/mfdk/check/kind/` |
 | MFDK-KEY-003 | a released command's digest in `mfdk.lock.json` changed or the command is gone | restore the command, or ask the user |
 
 `findings` fail nothing: `host` names a change to the machine, which
@@ -57,6 +60,18 @@ for `ci`:
 ```
 mfdk check --require decisions
 ```
+
+## Kind
+
+```
+mfdk check --kind
+```
+
+installs the function on a kind cluster of its own, in the first mode
+it offers, and removes the cluster after. It starts containers on this
+machine's Docker and pulls the builder and runtime images the
+function's `Dockerfile` names when they are absent, so it needs the
+user's OK.
 
 ## Rules
 

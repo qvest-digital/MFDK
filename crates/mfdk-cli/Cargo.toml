@@ -14,8 +14,12 @@ path = "src/main.rs"
 [dependencies]
 # The kernel's TAI offset, which the environment step reports.
 libc = "0.2.191"
+# The function chart the kind step installs, and its library's contract.
+mfdk-chart = { path = "../mfdk-chart" }
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-golden = { path = "../mfdk-golden" }
+# The kind cluster and cases of the kind step.
+mfdk-kind = { path = "../mfdk-kind" }
 mfdk-lint = { path = "../mfdk-lint" }
 # Where golden mode loads libmxl from.
 mxl-sys = { path = "../mxl-sys" }

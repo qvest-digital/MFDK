@@ -18,6 +18,9 @@ pub struct Run<'a> {
     pub chart: &'a Path,
     pub out: &'a Path,
     pub workers: usize,
+    /// Top-level values every booking sets over [`release::values`]'s,
+    /// such as the MXL domain of a cluster that runs one.
+    pub booking: &'a Value,
 }
 
 const KND_001: &str = "MFDK-KND-001";
@@ -128,8 +131,18 @@ pub fn red_009(run: &Run) -> Outcome {
     Outcome::pass(RED_009, expected)
 }
 
-fn install_cold(run: &Run, mode: Mode, namespace: &str) -> Result<Result<(), String>, Infra> {
-    let values = release::values(run.descriptor, mode, namespace);
+/// Installs the function cold in `mode` into `namespace` and waits up
+/// to 300 s for its handle. `Ok(Err)` is the function's or its chart's
+/// fault.
+pub fn install_ready(
+    run: &Run,
+    mode: Mode,
+    namespace: &str,
+) -> Result<Result<Release, String>, Infra> {
+    let mut values = release::values(run.descriptor, mode, namespace);
+    if let (Some(values), Some(booking)) = (values.as_object_mut(), run.booking.as_object()) {
+        values.extend(booking.clone());
+    }
     let work = run.out.join("work");
     let rel = match Release::install(run.cluster, run.chart, "fn", namespace, &values, &work)? {
         Ok(rel) => rel,
@@ -145,6 +158,14 @@ fn install_cold(run: &Run, mode: Mode, namespace: &str) -> Result<Result<(), Str
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
     }
+    Ok(Ok(rel))
+}
+
+fn install_cold(run: &Run, mode: Mode, namespace: &str) -> Result<Result<(), String>, Infra> {
+    let rel = match install_ready(run, mode, namespace)? {
+        Ok(rel) => rel,
+        Err(why) => return Ok(Err(why)),
+    };
     if mode == Mode::Singleton {
         return Ok(Ok(()));
     }

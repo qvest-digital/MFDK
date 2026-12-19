@@ -135,12 +135,14 @@ fn run(
     };
     let chart = wanted("MFDK-RED-009").then(|| setup(a, &cluster, bytes, out));
     let mut outcomes = Vec::new();
+    let booking = Value::Object(Default::default());
     let ctx = |chart| Run {
         cluster: &cluster,
         descriptor,
         chart,
         out,
         workers,
+        booking: &booking,
     };
     if wanted("MFDK-KND-001") {
         outcomes.push(cases::knd_001(&ctx(std::path::Path::new(""))));

@@ -16,5 +16,15 @@
       "matchManagers": ["github-actions"],
       "groupName": "GitHub Actions"
     }
+  ],
+  "customManagers": [
+    {
+      "description": "Pins under a `renovate:` comment: the kind step's images and chart in Rust consts, the kind job's node image",
+      "customType": "regex",
+      "managerFilePatterns": ["/\\.rs$/", "/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": [
+        "renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)(?: versioning=(?<versioning>\\S+))?\\s+(?:const \\w+: &str =|\\w+:)\\s+\"?(?:[^\"@\\s]*:)?(?<currentValue>[^\"@:\\s]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?"
+      ]
+    }
   ]
 }

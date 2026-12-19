@@ -150,8 +150,8 @@ either arch. It holds:
 - per triple a sysroot, `/opt/mfdk/sysroot/<triple>`, with that arch's
   domain runtime under `opt/mxl` and the C libraries, headers,
   pkg-config and CMake files under `opt/mfdk`;
-- qemu-user, CMake, pkg-config, git, setcap, valgrind, kind, kubectl and
-  Helm;
+- qemu-user, CMake, pkg-config, git, setcap, valgrind, the Docker CLI
+  with its buildx plugin, kind, kubectl and Helm;
 - `mfdk`, the CLI, built from the commit the image is built from, which
   pins the functions `mfdk new` scaffolds at that commit; `images/build.sh`
   builds the builder only from a clean tree.

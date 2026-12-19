@@ -609,6 +609,7 @@ jobs:
     env:
       HELM_VERSION: v4.2.2
       KIND_VERSION: v0.33.0
+      # renovate: datasource=docker depName=kindest/node
       NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
       # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
       MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
@@ -804,6 +805,16 @@ jobs:
           docker buildx build --builder default --load -t mfdk-demo:ci \
             --build-arg BUILDER=mfdk-builder:host --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
           images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
+
+      # mfdk check on the scaffold, its kind step required. It runs in the
+      # host builder on the runner's Docker, so the kind cluster and the
+      # registry it starts are reached on the host's loopback.
+      - name: Check
+        run: >-
+          docker run --rm --network host
+          -v /var/run/docker.sock:/var/run/docker.sock
+          -v "$RUNNER_TEMP/scaffold:/w" -w /w/demo mfdk-builder:host
+          mfdk check --require kind --builder mfdk-builder:host --runtime mfdk-runtime:ci
 
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
