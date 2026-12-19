@@ -108,9 +108,10 @@ kill $!
 at 50 a second, the domain's rate.
 
 A singleton serves no command API. At lockstep N and 2 + W a replica
-serves it on the `api` port, 8080, but this version builds no
-authenticator, so it answers every request 401:
-[Command HTTP API](../reference/http-api.md).
+serves it on the `api` port, 8080, to the identities the chart's `auth`
+keys set up. With `auth.mode` unset, the default and what this guide's
+values leave, it refuses every request 401: [Identity and
+roles](../reference/http-api.md#identity-and-roles).
 
 ## 7. Remove it
 
