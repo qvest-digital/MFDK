@@ -1,8 +1,9 @@
 //! The contact report each voter sends every other voter every period.
 //!
 //! Every field has a fixed capacity, so a report is built, encoded and
-//! decoded without allocating. A frame is a 4-byte little-endian length
-//! followed by the report in postcard, at most [`MAX_REPORT`] bytes in all.
+//! decoded without allocating. A frame is the epoch header of
+//! [`crate::wire`] followed by the report in postcard, at most
+//! [`MAX_REPORT`] bytes in all.
 
 use heapless::Vec;
 use openraft::LogId;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::NodeId;
 use crate::decide::Stage;
 use crate::timeline::Slot;
+use crate::wire::HEADER;
 
 /// The most voters in one configuration.
 pub const MEMBERS: usize = 7;
@@ -165,6 +167,15 @@ pub struct Run {
     pub silence: Ids,
 }
 
+/// A vote for a new group's epoch: the epoch, and the node id of the
+/// replica that proposed it, which names its incarnation. A proposer's
+/// vote is its own proposal.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ballot {
+    pub epoch: u64,
+    pub proposer: NodeId,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Echo {
     pub seq: u64,
@@ -272,20 +283,27 @@ pub struct Heard {
     pub own: Own,
 }
 
-/// Writes `report` as one frame at the start of `buf` and returns its
-/// length.
+/// Writes `report` as one frame of group epoch `epoch` at the start of
+/// `buf` and returns its length ([`crate::wire`] has the header).
 ///
 /// ```
-/// use mfdk_replica::report::{MAX_REPORT, Report, decode, encode};
+/// use mfdk_replica::report::{MAX_REPORT, Report, decode, encode, epoch};
 /// let report = Report { from: 2, seq: 9, ..Report::default() };
 /// let mut buf = [0; MAX_REPORT];
-/// let len = encode(&report, &mut buf).unwrap();
+/// let len = encode(&report, 5, &mut buf).unwrap();
+/// assert_eq!(epoch(&buf[..len]), Some(5));
 /// assert_eq!(decode(&buf[..len]).unwrap(), report);
 /// ```
-pub fn encode(report: &Report, buf: &mut [u8; MAX_REPORT]) -> postcard::Result<usize> {
-    let len = postcard::to_slice(report, &mut buf[4..])?.len();
+pub fn encode(report: &Report, epoch: u64, buf: &mut [u8; MAX_REPORT]) -> postcard::Result<usize> {
+    let len = postcard::to_slice(report, &mut buf[HEADER..])?.len();
     buf[..4].copy_from_slice(&(len as u32).to_le_bytes());
-    Ok(4 + len)
+    buf[4..HEADER].copy_from_slice(&epoch.to_le_bytes());
+    Ok(HEADER + len)
+}
+
+/// The group epoch in a frame's header, read without its body.
+pub fn epoch(frame: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(frame.get(4..HEADER)?.try_into().ok()?))
 }
 
 /// Reads the report of one whole frame.
@@ -294,7 +312,7 @@ pub fn decode(frame: &[u8]) -> postcard::Result<Report> {
         .get(..4)
         .map(|l| u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize);
     match len {
-        Some(len) if frame.len() == 4 + len => postcard::from_bytes(&frame[4..]),
+        Some(len) if frame.len() == HEADER + len => postcard::from_bytes(&frame[HEADER..]),
         _ => Err(postcard::Error::DeserializeUnexpectedEnd),
     }
 }
@@ -439,15 +457,15 @@ mod tests {
     fn a_full_report_fits_one_frame_and_round_trips() {
         let report = full();
         let mut buf = [0; MAX_REPORT];
-        let len = encode(&report, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_170, 118));
+        let len = encode(&report, u64::MAX, &mut buf).unwrap();
+        assert_eq!((len, MAX_REPORT - len), (12_178, 110));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 
     #[test]
     fn a_frame_cut_short_or_padded_does_not_decode() {
         let mut buf = [0; MAX_REPORT];
-        let len = encode(&full(), &mut buf).unwrap();
+        let len = encode(&full(), 1, &mut buf).unwrap();
         for cut in [0, 3, 4, len / 2, len - 1] {
             assert!(decode(&buf[..cut]).is_err(), "cut at {cut}");
         }
@@ -475,6 +493,7 @@ mod tests {
         assert_eq!(body[listed_at], 0, "an empty list's length");
         body[listed_at] = LISTED as u8 + 1;
         let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&0u64.to_le_bytes());
         frame.extend_from_slice(&body);
         assert!(decode(&frame).is_err());
     }

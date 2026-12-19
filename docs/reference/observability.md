@@ -119,7 +119,7 @@ stateDiagram-v2
     producing --> starting: not ready
     producing --> clock_unverified
     producing --> fence_held
-    starting --> restart_wait: slot 0 on an emptied store
+    starting --> restart_wait: slot 0 on an empty store, marker present
     producing --> draining: signal
     starting --> draining: signal
 ```

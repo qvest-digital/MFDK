@@ -16,17 +16,17 @@ use std::time::Duration;
 use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
 use mfdk_replica::exchange::Exchange;
 use mfdk_replica::join::{CORE_MAX, Core, CoreRefused, CoreRequest, Failed};
-use mfdk_replica::net::{CoreCall, Endpoint, Network, Refusal, serve};
+use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
 use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::state::{State, StateMachine};
-use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
+use mfdk_replica::store::{DEFAULT_MAX_STATE, Identity, Store, store_bound};
 use mfdk_replica::wire::{Hello, MAX_FRAME, WIRE, Wire};
 use mfdk_replica::withhold::{self, Computed, Decision};
-use mfdk_replica::{Error, NodeId, Raft};
+use mfdk_replica::{Error, Member, NodeId, Raft};
 use openraft::error::RPCError;
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::VoteRequest;
-use openraft::{BasicNode, CommittedLeaderId, LogId, ServerState, Vote};
+use openraft::{CommittedLeaderId, LogId, ServerState, Vote};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -92,8 +92,15 @@ impl<S: State + Clone> Voter<S> {
     ) -> Voter<S> {
         let addr = listener.local_addr().unwrap().to_string();
         let store = Store::open(dir, store_bound(DEFAULT_MAX_STATE)).unwrap();
+        let identity = || Identity {
+            incarnation: id,
+            seq: id,
+        };
+        store.identity(identity).unwrap();
         let state = StateMachine::new(store.clone(), log.clone()).unwrap();
         let hello = Hello {
+            slot: String::new(),
+            incarnation_seq: 0,
             node: id,
             wire,
             digests: vec![
@@ -102,6 +109,7 @@ impl<S: State + Clone> Voter<S> {
             ],
         };
         let (endpoint, refusals) = Endpoint::new(hello, start == Start::Joining);
+        let endpoint = endpoint.with_epochs(Epochs::of(&store));
         let (acceptor, connector) = ca.tls();
         let network = Network::new(connector, endpoint.clone());
         let raft = Raft::new(id, Arc::new(config()), network, store.clone(), state)
@@ -120,9 +128,10 @@ impl<S: State + Clone> Voter<S> {
         }
     }
 
-    fn node(&self) -> BasicNode {
-        BasicNode {
+    fn node(&self) -> Member {
+        Member {
             addr: self.addr.clone(),
+            ..Default::default()
         }
     }
 
@@ -240,6 +249,52 @@ async fn three_voters_replicate_over_mutual_tls() {
         v[0].endpoint.peer(2).unwrap().digests[1],
         ("command-2".to_string(), [2; 32])
     );
+}
+
+// Every call carries its sender's group epoch. A fresh voter takes the
+// epoch of the first call it admits, in its store before the call is
+// decoded, so the leader that adds it gives it its epoch; a voter of
+// another epoch refuses the leader's calls before decoding them, notes
+// the epoch, and takes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_voter_takes_the_leaders_epoch_and_another_epoch_is_refused() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = started(&ca, &dirs, Log::default).await;
+    for (voter, epoch) in [(&v[0], 5), (&v[2], 9)] {
+        voter.store.take_epoch(epoch).unwrap();
+        voter.endpoint.epochs().set(Some(epoch), 0, 0);
+    }
+    v[0].raft
+        .initialize(BTreeMap::from([(1, v[0].node())]))
+        .await
+        .unwrap();
+    within(
+        "1 leads",
+        v[0].raft.wait(None).state(ServerState::Leader, ""),
+    )
+    .await
+    .unwrap();
+    within("2 is added", v[0].raft.add_learner(2, v[1].node(), true))
+        .await
+        .unwrap();
+    within("2 has the log", v[1].raft.wait(None).log_index(Some(2), ""))
+        .await
+        .unwrap();
+    assert_eq!(v[1].store.group_epoch(), Some(5));
+    assert_eq!(v[1].endpoint.epochs().group(), Some(5));
+    v[0].raft.add_learner(3, v[2].node(), false).await.unwrap();
+    within("3 refuses 1", async {
+        while v[2].endpoint.epochs().take_refused().get(&1) != Some(&5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(v[2].store.is_empty());
+    assert_eq!(v[2].store.group_epoch(), Some(9));
+    for voter in v {
+        voter.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -374,6 +429,8 @@ async fn one(ca: &Ca, dir: &TempDir) -> Voter {
 
 fn stranger() -> Endpoint {
     let hello = Hello {
+        slot: String::new(),
+        incarnation_seq: 0,
         node: 9,
         wire: WIRE,
         digests: vec![],
@@ -391,6 +448,8 @@ async fn a_joiner_takes_a_donors_core_over_mutual_tls() {
     let dir = TempDir::new().unwrap();
     let donor = one(&ca, &dir).await;
     let hello = Hello {
+        slot: String::new(),
+        incarnation_seq: 0,
         node: 2,
         wire: WIRE,
         digests: vec![],
@@ -519,6 +578,8 @@ async fn a_signal_state_round_trips_from_the_donors_copy_to_the_joiners_install(
         }
     });
     let hello = Hello {
+        slot: String::new(),
+        incarnation_seq: 0,
         node: 2,
         wire: WIRE,
         digests: vec![],
@@ -573,8 +634,9 @@ async fn a_client_without_a_certificate_is_refused() {
     let one = one(&ca, &dir).await;
     let (lax, connector) = ca.tls_with(false);
     let listener = listener().await;
-    let node = BasicNode {
+    let node = Member {
         addr: listener.local_addr().unwrap().to_string(),
+        ..Default::default()
     };
     let lax = tokio::spawn(serve(listener, lax, one.raft.clone(), one.endpoint.clone()));
 
@@ -1007,6 +1069,37 @@ async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3], links: bool) -> (Vec<Vot
     let contacts = Contacts::start(ca, &v, links).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     (v, contacts)
+}
+
+// Every report carries its sender's group epoch. A voter refuses a report
+// of another group's epoch before decoding it and answers on its own
+// contact stream with a refusal carrying its epoch, so each side learns
+// the other's epoch while neither takes the other's reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_of_another_epoch_is_refused_and_answered_with_a_refusal() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (v, contacts) = three_in_contact(&ca, &dirs, false).await;
+    for (voter, epoch) in v.iter().zip([5, 5, 9]) {
+        voter.endpoint.epochs().set(Some(epoch), 0, 0);
+    }
+    let mut refused: [BTreeMap<NodeId, u64>; 3] = Default::default();
+    until("each side hears the other's epoch in a refusal", || {
+        for (i, r) in (1..).zip(&mut refused) {
+            r.extend(contacts.of(i).take_refused());
+        }
+        let heard = |i: usize, from, epoch| refused[i].get(&from) == Some(&epoch);
+        heard(0, 3, 9) && heard(1, 3, 9) && heard(2, 1, 5) && heard(2, 2, 5)
+    })
+    .await;
+    let since = mfdk_replica::exchange::tai_now();
+    let newer = |i: NodeId, from| {
+        contacts
+            .of(i)
+            .with(|c, _| c.heard(from).is_some_and(|h| h.0 > since))
+    };
+    until("1 hears 2 and 3 hears none", || newer(1, 2) && newer(2, 1)).await;
+    assert!(!newer(1, 3) && !newer(3, 1) && !newer(3, 2));
 }
 
 // Each peer has a sender of its own: while a dial of voter 1 to 2 hangs,
@@ -1947,7 +2040,7 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     let (body, mut to) = (entry.encode().unwrap(), new);
     let departure = async {
         while let Err(e) = v[to as usize - 1].raft.client_write(body.clone()).await {
-            let forward = e.forward_to_leader::<BasicNode>();
+            let forward = e.forward_to_leader::<Member>();
             to = forward
                 .unwrap_or_else(|| panic!("{e}"))
                 .leader_id
@@ -2106,8 +2199,11 @@ mod two_plus_w {
         }
     }
 
-    fn draw() -> u64 {
-        tai_now()
+    fn draw() -> mfdk_replica::store::Identity {
+        mfdk_replica::store::Identity {
+            incarnation: tai_now(),
+            seq: tai_now(),
+        }
     }
 
     fn bind() -> (std::net::TcpListener, String) {
@@ -2195,7 +2291,10 @@ mod two_plus_w {
             .await
             .unwrap();
         e1.raft.add_learner(2, e2.node(), true).await.unwrap();
-        let node = BasicNode { addr: waddr };
+        let node = Member {
+            addr: waddr,
+            ..Default::default()
+        };
         e1.raft.add_learner(w.id, node, true).await.unwrap();
         e1.raft
             .change_membership(BTreeSet::from([1, 2, w.id]), false)
@@ -2477,7 +2576,10 @@ mod two_plus_w {
             .state(ServerState::Leader, "7 leads")
             .await
             .unwrap();
-        let node = BasicNode { addr };
+        let node = Member {
+            addr,
+            ..Default::default()
+        };
         v.raft.add_learner(witness, node, false).await.unwrap();
         assert_eq!(refused(&mut v.refusals).await.peer, witness);
         v
@@ -2612,7 +2714,14 @@ mod two_plus_w {
         let contact = [bind().1, bind().1, bind().1];
         let (w, addr) = witness(&ca, &dir, &contact).await;
         leader
-            .add_learner(w.id, BasicNode { addr }, true)
+            .add_learner(
+                w.id,
+                Member {
+                    addr,
+                    ..Default::default()
+                },
+                true,
+            )
             .await
             .unwrap();
         // The contact core takes the timing after the store has saved the

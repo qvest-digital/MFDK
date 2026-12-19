@@ -7,14 +7,14 @@ use std::task::{Context, Poll};
 
 use openraft::storage::{RaftStateMachine, Snapshot};
 use openraft::{
-    AnyError, BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend,
+    AnyError, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend,
     RaftSnapshotBuilder, SnapshotMeta, StorageError, StorageIOError, StoredMembership,
 };
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
 use crate::store::Store;
 use crate::timeline::Skim;
-use crate::{Error, NodeId, TypeConfig};
+use crate::{Error, Member, NodeId, TypeConfig};
 
 /// The replicated state above the log.
 pub trait State: Send + Sync + 'static {
@@ -130,7 +130,7 @@ pub struct StateMachine<S> {
     store: Store,
     state: S,
     applied: Option<LogId<NodeId>>,
-    membership: StoredMembership<NodeId, BasicNode>,
+    membership: StoredMembership<NodeId, Member>,
     built: u64,
 }
 
@@ -163,7 +163,7 @@ fn snapshot_error(verb: ErrorVerb, e: Error) -> StorageError<NodeId> {
 /// store off the state machine's task.
 pub struct Builder {
     store: Store,
-    meta: SnapshotMeta<NodeId, BasicNode>,
+    meta: SnapshotMeta<NodeId, Member>,
     data: Vec<u8>,
 }
 
@@ -186,7 +186,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>>
+    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, Member>), StorageError<NodeId>>
     {
         Ok((self.applied, self.membership.clone()))
     }
@@ -253,7 +253,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
     /// build refuses leaves the store as it was, marked refused.
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
+        meta: &SnapshotMeta<NodeId, Member>,
         snapshot: Box<SnapshotBytes>,
     ) -> Result<(), StorageError<NodeId>> {
         let decoded = snapshot.into_bytes().and_then(|data| {
@@ -336,7 +336,7 @@ mod tests {
         LogId::new(CommittedLeaderId::new(1, 1), index)
     }
 
-    fn meta(index: u64) -> SnapshotMeta<NodeId, BasicNode> {
+    fn meta(index: u64) -> SnapshotMeta<NodeId, Member> {
         SnapshotMeta {
             last_log_id: Some(at(index)),
             last_membership: Default::default(),

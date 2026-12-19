@@ -114,7 +114,7 @@ fn params() -> Result<Params, String> {
         acceptor,
         connector,
         timing: START,
-        draw: mfdk_replica::draw,
+        draw: mfdk_replica::fresh,
     })
 }
 

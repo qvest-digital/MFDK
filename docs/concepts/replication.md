@@ -88,9 +88,23 @@ control channel. An accepted connection whose client presented no
 certificate is dropped, whatever the TLS acceptor allows, and so is one
 that has not finished its handshake and `Hello` within 5 s.
 
-Messages are postcard, each in a frame of a 4-byte little-endian length
-and at most 4 MiB. A call carries a request id, and answers come back in
-any order. A call that openraft gives up on while it is written closes
+Messages are postcard. The `Hello` is a frame of a 4-byte
+little-endian length; every later frame is at most 4 MiB, a 4-byte
+little-endian length, then the sender's group epoch as 8 bytes
+little-endian, 0 for a replica in no group, then the body:
+
+```text
+| len u32 LE | epoch u64 LE | postcard, len bytes |
+```
+
+A frame of another group's epoch is refused before its body is
+decoded: a call closes its connection, and the refuser sends the sender
+a refusal on its own contact stream, a frame of its epoch and no body.
+A replica in no group takes the epoch of the first call it admits,
+written to its store before the call is decoded, so the leader that
+adds it gives it the epoch. Slot 0 starting the set draws the first
+epoch, 1 to 2^32 above the highest epoch it heard. A call carries a
+request id, and answers come back in any order. A call that openraft gives up on while it is written closes
 its connection, and the next call dials anew. One it gives up on once
 written leaves the connection open, and the answer that comes later is
 dropped. Once nothing was read on the connection for 5 s since the

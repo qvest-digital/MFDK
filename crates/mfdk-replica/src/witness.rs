@@ -30,11 +30,11 @@ use crate::contact::{Contact, Timing};
 use crate::depart::{self, Api, Set, Step, Unfinished};
 use crate::entry::{Body, Entry};
 use crate::exchange::{Exchange, tai_now};
-use crate::net::{Endpoint, Network, serve};
+use crate::net::{Endpoint, Epochs, Network, serve};
 use crate::observe::Observed;
 use crate::report::Role;
 use crate::state::{State, StateMachine};
-use crate::store::Store;
+use crate::store::{Identity, Store};
 use crate::wire::{Hello, WIRE};
 use crate::{Error, NodeId, Raft, node_id};
 
@@ -266,7 +266,7 @@ pub struct Params {
     /// force.
     pub timing: Timing,
     /// Draws an incarnation when the store records none.
-    pub draw: fn() -> u64,
+    pub draw: fn() -> Identity,
 }
 
 /// A running witness: its log, peer channels, contact exchange and rules.
@@ -291,14 +291,18 @@ impl Witness {
     pub async fn start(p: Params) -> Result<Witness, Error> {
         let store = Store::open(&p.store, BOUND)?;
         store.snapshot_every(SNAPSHOT_BYTES);
-        let id = node_id(&p.cluster, SLOT, store.incarnation(p.draw)?);
+        let identity = store.identity(p.draw)?;
+        let id = node_id(&p.cluster, SLOT, identity.incarnation);
         let joining = store.is_empty();
         let hello = Hello {
+            slot: SLOT.into(),
+            incarnation_seq: identity.seq,
             node: id,
             wire: WIRE,
             digests: Vec::new(),
         };
         let (endpoint, refusals) = Endpoint::new(hello, joining);
+        let endpoint = endpoint.with_epochs(Epochs::of(&store));
         let network = Network::witness(p.connector.clone(), endpoint.clone());
         let timings = Timings::default();
         let state = StateMachine::new(store.clone(), timings.clone())?;
@@ -477,15 +481,21 @@ mod tests {
         LogId::new(CommittedLeaderId::new(1, 1), index)
     }
 
-    // A full store is emptied before the witness exits 70, incarnation
-    // record included, so it comes back as a fresh incarnation with room
-    // to append, and keeps that it held records; a store it refuses to
-    // read is kept for a look.
+    // A full store is emptied before the witness exits 70, its
+    // incarnation dropped from the restart record, so it comes back as a
+    // fresh incarnation with room to append, keeping the epochs it heard
+    // and that it held a group epoch; a store it refuses to read is kept
+    // for a look.
     #[test]
     fn a_full_store_is_emptied_before_the_exit_and_a_refused_one_kept() {
+        let id = |incarnation| Identity {
+            incarnation,
+            seq: 1,
+        };
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 64 << 10).unwrap();
-        store.incarnation(|| 7).unwrap();
+        store.identity(|| id(7)).unwrap();
+        store.take_epoch(3).unwrap();
         let entry = |i| openraft::Entry {
             log_id: at(i),
             payload: EntryPayload::Normal(vec![0; 4 << 10]),
@@ -497,17 +507,22 @@ mod tests {
         assert!(store.is_full());
         let err = store.stopped().unwrap_err();
         assert_eq!(err.exit_code(), 70);
-        assert!(store.is_empty() && store.held().unwrap());
-        assert!(!dir.path().join("incarnation").exists());
+        assert!(store.is_empty() && store.group_epoch().is_none());
+        let record = store.record().unwrap();
+        assert_eq!(
+            (record.identity, record.heard_group, record.held),
+            (None, 3, true)
+        );
+        assert_eq!(store.identity(|| id(8)).unwrap(), id(8));
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 64 << 10).unwrap();
-        store.incarnation(|| 7).unwrap();
+        store.identity(|| id(7)).unwrap();
         store.keep(vec![entry(1)]).unwrap();
         store.refuse();
         assert_eq!(store.stopped().unwrap_err().exit_code(), 78);
         assert!(!store.is_empty());
-        assert_eq!(store.incarnation(|| 8).unwrap(), 7);
+        assert_eq!(store.identity(|| id(8)).unwrap(), id(7));
     }
 
     // An engine snapshot the witness cannot read is refused before it

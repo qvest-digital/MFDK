@@ -143,8 +143,8 @@ own beside the lane ([Threads](#threads)):
 ```text
 store: MFDK_STORE, bound to the config hash     another: exit 78
 log, peer channels, contact exchange over TLS
-slot 0, empty store that never held the set: initialises the set alone
-slot 0, store emptied after it held the set: waits for restart empty
+slot 0, empty store, bootstrap marker created: initialises the set alone
+slot 0, empty store, bootstrap marker present: waits for restart empty
 every 100 ms, the leader within its quorum:
   the first timing entry, then every peer a learner,
   then the learners that report the set's config hash
@@ -205,17 +205,21 @@ write, and each write waits at most 100 ms, so it holds a SIGTERM up by
 one write at most. A draining engine reports itself not ready to its
 peers.
 
-Slot 0 starts the set only on an empty store that never held the set's
-records. A store emptied in place, as a full one is before the exit 70,
-keeps a record that it held them, so slot 0 restarted on it does not
-start a second set of its own. It waits, in no configuration, for
-restart empty, which this version does not run, logs
-`replica.restart_wait`, and
-withholds every tick. A slot 0 pod on a new volume has no such record
-and starts the set again. A record that cannot be read ends the start
-with exit 1. A store left with records but no incarnation, by an exit
-in the middle of an emptying, is emptied as the start draws its
-incarnation, and is then one emptied in place.
+Slot 0 on an empty store creates the bootstrap marker, the ConfigMap
+`MFDK_MARKER` names, and starts the set only if it created it. Finding
+it present, as on a store emptied in place when full before the exit
+70, or on a new volume, it does not start a second set of its own. It
+waits, in no configuration unless the set adds it, for restart empty,
+which this version does not run, logs `replica.restart_wait`, and
+withholds every tick. Outside a cluster no marker outlives the process,
+so slot 0 on an empty store always starts the set. A failed request for
+the marker ends the start with exit 1.
+
+The store keeps a restart record beside the Raft records: the
+incarnation, the highest epoch heard, and whether it held a group
+epoch. A restart record that cannot be read ends the start with exit
+78. A store left with records but no restart record, by an exit in the
+middle of an emptying, is emptied as the start draws its incarnation.
 
 In a set of an `unbounded` component only the engine that started the
 set computes from the set's state. Every other engine, one that joins

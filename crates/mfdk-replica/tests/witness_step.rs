@@ -44,6 +44,8 @@ async fn the_witness_contact_thread_detects_a_clock_step() {
     let store = Store::open(dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap();
     let state = StateMachine::new(store.clone(), Log::default()).unwrap();
     let hello = Hello {
+        slot: String::new(),
+        incarnation_seq: 0,
         node: 1,
         wire: WIRE,
         digests: vec![],

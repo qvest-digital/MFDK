@@ -21,7 +21,7 @@ use mfdk_replica::observe::COMMIT_NS;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
 use mfdk_runtime::catch::HALTED;
-use mfdk_runtime::exit::{ERROR, INVARIANT, REFUSED};
+use mfdk_runtime::exit::{INVARIANT, REFUSED};
 use mfdk_runtime::replica::Replica;
 use mfdk_runtime::verifier::{Hashed, Shadow};
 use openraft::{EntryPayload, RaftLogReader};
@@ -248,7 +248,7 @@ fn only_the_engine_that_started_an_unbounded_set_commits() {
 }
 
 // Slot 0 restarted on a store emptied when full, after it held the set,
-// does not start the set again. Started anew, it would be the one voter of
+// finds the set's bootstrap marker and does not start the set again. Started anew, it would be the one voter of
 // a set of its own and commit output computed from a Default state, while
 // the set's other engines withhold. It waits in no configuration and
 // withholds every tick, for ten times as long as slot 0 took to commit its
@@ -329,22 +329,20 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     again.stop();
 }
 
-// A record of having held the set's records that slot 0 cannot read
-// refuses its start with exit 1: taken for none, it would let slot 0
-// start a set alone on a store emptied in place.
+// A restart record that slot 0 cannot read refuses its start with exit
+// 78 and is kept: taken for none, it would forget the epochs heard.
 #[test]
-fn slot_0_with_an_unreadable_held_record_is_refused() {
+fn slot_0_with_an_unreadable_restart_record_is_refused() {
     let set = Set::new(3, false);
-    // A link to itself: reading it fails with ELOOP, not NotFound.
-    std::os::unix::fs::symlink("held", set.path("0").join("held")).unwrap();
+    std::fs::write(set.path("0").join("restart"), [0xff; 3]).unwrap();
     let e = set.engine(0, [7; 32]).err().expect("an unreadable record");
-    assert_eq!(e.code, ERROR, "{}", e.message);
+    assert_eq!(e.code, REFUSED, "{}", e.message);
 }
 
 // An exit in the middle of an emptying can leave the set's records
-// without the incarnation. Drawing a new one empties the store, so slot
-// 0 restarted on it takes it for a store emptied in place: it reports
-// that and is in no configuration.
+// without the restart record. Drawing a new incarnation empties the
+// store, so slot 0 restarted on it is fresh; it finds the bootstrap
+// marker, reports that and is in no configuration.
 #[test]
 fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
     let set = Set::new(3, false);
@@ -355,7 +353,7 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
         std::thread::sleep(Duration::from_millis(10));
     }
     first.stop();
-    std::fs::remove_file(set.path("0").join("incarnation")).unwrap();
+    std::fs::remove_file(set.path("0").join("restart")).unwrap();
     // The listeners close as the stopped runtime's tasks drop.
     let deadline = Instant::now() + STUCK;
     let again = loop {
@@ -492,7 +490,10 @@ impl Drop for Stop<'_> {
     }
 }
 
-// Two engines and the witness form a set of three voters.
+// Two engines and the witness form a set of three voters. Slot 0, which
+// created the bootstrap marker, started it under a group epoch of its own,
+// which the other engine took from the first call it admitted; each
+// member names its slot and incarnation as its Hello does.
 #[test]
 fn two_engines_and_a_witness_form_a_set() {
     let set = Set::new(2, true);
@@ -500,6 +501,18 @@ fn two_engines_and_a_witness_form_a_set() {
     let witness = set.witness(&runtime);
     let replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
+    let epoch = replicas[0].store.group_epoch();
+    assert!(epoch.is_some_and(|e| e > 0));
+    assert_eq!(replicas[1].store.group_epoch(), epoch);
+    let m = replicas[leader(&replicas)].raft.metrics().borrow().clone();
+    let members: BTreeSet<(String, u64)> = m
+        .membership_config
+        .membership()
+        .nodes()
+        .map(|(_, n)| (n.slot.clone(), n.incarnation_seq))
+        .collect();
+    let slots = [("0", 1), ("1", 2), (mfdk_replica::witness::SLOT, 3)];
+    assert_eq!(members, slots.map(|(s, n)| (s.to_owned(), n)).into());
     for r in replicas {
         r.stop();
     }

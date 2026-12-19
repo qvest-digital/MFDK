@@ -74,8 +74,11 @@ round trip and not of the period lateness.
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
 | `unresolved` | log indices of the entries sender holds unresolved: at most 64 |
 
-Every field has a fixed capacity. A report is at most 12 KiB: a 4-byte
-little-endian length, then postcard.
+Every field has a fixed capacity. A report is at most 12 KiB: the
+frame header of the log's channels, length and group epoch
+(`docs/concepts/replication.md`), then postcard. A voter in a group
+takes reports of its epoch and of replicas in no group; a replica in no
+group takes every report.
 
 ## The fence
 

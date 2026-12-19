@@ -6,8 +6,8 @@
 //! ```text
 //! store (bound to the config hash, exit 78 on another)
 //!   -> log, peer channels, contact exchange (Engine)
-//! slot 0, empty store that never held the set: initialises the set alone
-//! slot 0, store emptied after it held the set: waits for restart empty
+//! slot 0, empty store, bootstrap marker created: initialises the set alone
+//! every other voter, slot 0 finding the marker included: waits to be added
 //! leader, every 100 ms: the first timing entry, every peer a learner,
 //!                       promotions by membership::next of learners that
 //!                       report the set's config hash
@@ -55,10 +55,10 @@ use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
-use mfdk_replica::kube::{Kube, Remedy};
+use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
 use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
-use mfdk_replica::net::{CoreCall, Endpoint, Network, Refusal, serve};
+use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
 use mfdk_replica::observe::{Requirement, derive as timing_for};
 use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::stamp::Lead;
@@ -68,7 +68,7 @@ use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::verify;
 use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
-use mfdk_replica::{Error, NodeId, Raft, node_id};
+use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
@@ -76,7 +76,7 @@ use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
-use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
+use openraft::{EntryPayload, LogId, RaftLogReader, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -229,10 +229,10 @@ pub struct Replica {
     /// state of the set's, so it withholds every tick until a join hands
     /// it over on the tick thread, which sets it.
     pub built: Arc<AtomicBool>,
-    /// Slot 0 on a store emptied after it held the set's records: it does
-    /// not start the set again and waits, in no configuration and so
-    /// withholding every tick, for restart empty, which this version does
-    /// not run.
+    /// Slot 0 on an empty store that found the bootstrap marker: the set
+    /// started before, so it does not start it again and waits, in no
+    /// configuration and so withholding every tick unless it is added,
+    /// for restart empty, which this version does not run.
     pub emptied: bool,
     /// Its place in the set for a departure: an engine, at 2 + W or not,
     /// the grace of its pod and the set's skew budget.
@@ -271,19 +271,29 @@ impl Replica {
     /// hash and one holding a command digest this build lacks, exit 78,
     /// takes or draws its incarnation, and starts the log, the peer
     /// channels, the contact exchange and the leader's turn. Slot 0 on an
-    /// empty store that never held the set's records initialises the set;
-    /// every other voter waits to be added.
+    /// empty store claims the set's bootstrap marker through the API
+    /// ([`Kube`]); creating it, it initialises the set alone under a fresh
+    /// group epoch. Every other voter, slot 0 finding the marker present
+    /// included, waits to be added. Outside a cluster no marker survives
+    /// the process, so slot 0 on an empty store always initialises.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
-        Replica::start_on(tai_now, s, var)
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        match Kube::from_env(&var, provider).map_err(Exit::refused)? {
+            Some(kube) => Replica::start_on(tai_now, s, var, &kube),
+            None => Replica::start_on(tai_now, s, var, &Memory::default()),
+        }
     }
 
     /// As [`Replica::start`], its contact exchange on the TAI clock `tai`
-    /// ([`Exchange::start_on`]): a test offsets it.
+    /// ([`Exchange::start_on`]), a test offsetting it, and its bootstrap
+    /// marker `marker`.
     #[doc(hidden)]
     pub fn start_on(
         tai: fn() -> u64,
         s: Setup<'_>,
         var: impl Fn(&str) -> Option<String>,
+        marker: &impl Marker,
     ) -> Result<Replica, Exit> {
         let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
         let component = &s.descriptor["components"][0];
@@ -317,16 +327,11 @@ impl Replica {
         timeline::guard(&store, known.clone()).map_err(exit)?;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
-        let id = node_id(
-            &cluster,
-            &slot,
-            store.incarnation(mfdk_replica::draw).map_err(exit)?,
-        );
+        let identity = store.identity(mfdk_replica::fresh).map_err(exit)?;
+        let id = node_id(&cluster, &slot, identity.incarnation);
         // Read after the incarnation, which empties a store that holds
         // records but no incarnation.
         let fresh = store.is_empty();
-        let emptied = fresh && s.replica.slot == 0 && store.held().map_err(exit)?;
-        let starts = fresh && s.replica.slot == 0 && !emptied;
         let peers = peers(&need("MFDK_PEERS")?)?;
         // ring builds with a C compiler alone; its provider has no
         // post-quantum key exchange.
@@ -356,13 +361,27 @@ impl Replica {
             .enable_all()
             .build()
             .map_err(|e| Exit::error(format!("replica runtime: {e}")))?;
+        let starts = fresh
+            && s.replica.slot == 0
+            && runtime
+                .block_on(marker.claim())
+                .map_err(|e| Exit::error(format!("bootstrap marker: {e}")))?;
+        let emptied = fresh && s.replica.slot == 0 && !starts;
+        if starts {
+            let record = store.record().unwrap_or_default();
+            let epoch = mfdk_replica::epoch_above(record.heard, mfdk_replica::draw());
+            store.take_epoch(epoch).map_err(exit)?;
+        }
         let hello = Hello {
+            slot: slot.clone(),
+            incarnation_seq: identity.seq,
             node: id,
             wire: WIRE,
             digests: known.clone().into_iter().collect(),
         };
         let joining = fresh && !starts;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
+        let endpoint = endpoint.with_epochs(Epochs::of(&store));
         let commands = Live(Arc::new(Mutex::new(Commands::new(
             known.clone(),
             s.replica.config_hash,
@@ -371,6 +390,7 @@ impl Replica {
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
         let network = Network::new(connector.clone(), endpoint.clone());
         let core_network = network.clone();
+        let lead_network = network.clone();
         let raft = runtime
             .block_on(Raft::new(
                 id,
@@ -420,7 +440,12 @@ impl Replica {
         let (snapshots, due) = (store.clone(), raft.clone());
         runtime.spawn(async move { snapshots.snapshot_when_due(due).await });
         if starts {
-            let alone = BTreeMap::from([(id, BasicNode { addr: own_log })]);
+            let member = Member {
+                addr: own_log,
+                slot: slot.clone(),
+                incarnation_seq: identity.seq,
+            };
+            let alone = BTreeMap::from([(id, member)]);
             runtime
                 .block_on(raft.initialize(alone))
                 .map_err(|e| Exit::error(format!("initialise the set: {e}")))?;
@@ -429,6 +454,7 @@ impl Replica {
         let mut lead = Form {
             raft: raft.clone(),
             endpoint: joining.then(|| endpoint.clone()),
+            network: lead_network,
             exchange: exchange.clone(),
             commands: commands.clone(),
             peers: peers.clone(),
@@ -450,7 +476,6 @@ impl Replica {
             commands,
             seen: Mutex::default(),
             built: Arc::new(AtomicBool::new(built)),
-            emptied,
             departure: Set {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,
@@ -464,6 +489,7 @@ impl Replica {
             refusals: Mutex::new(refusals),
             endpoint,
             network: core_network,
+            emptied,
             peers,
             known,
             config_hash: s.replica.config_hash,
@@ -887,6 +913,8 @@ struct Form {
     raft: Raft,
     /// A joiner's endpoint, until it joined.
     endpoint: Option<Endpoint>,
+    /// The log's network, whose peers' `Hello`s name their slots.
+    network: Network,
     exchange: Arc<Exchange>,
     commands: Live,
     peers: Vec<Peer>,
@@ -952,8 +980,14 @@ impl Form {
         let scaled_in: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
         let added = |id: &NodeId| nodes.contains(id) || scaled_in.contains(id);
         for p in self.peers.iter().filter(|p| !added(&p.id)) {
-            let node = BasicNode {
+            // Its slot and incarnation are what its Hello says.
+            let Ok(hello) = self.network.hello(p.id, &p.log).await else {
+                continue;
+            };
+            let node = Member {
                 addr: p.log.clone(),
+                slot: hello.slot,
+                incarnation_seq: hello.incarnation_seq,
             };
             let _ = self.raft.add_learner(p.id, node, false).await;
         }

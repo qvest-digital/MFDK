@@ -2,7 +2,16 @@
 //! control and transfer channels.
 //!
 //! A frame is a 4-byte little-endian length followed by that many bytes of
-//! postcard. The store writes its records in the same frames.
+//! postcard. The store writes its records in the same frames, and so is
+//! `Hello` sent. Every frame after `Hello` carries the sender's group
+//! epoch in its header, between the length and the body, so a frame of
+//! another epoch is refused before its body is decoded:
+//!
+//! ```text
+//! Hello                 | len u32 LE | postcard                    |
+//! every later frame     | len u32 LE | epoch u64 LE | postcard     |
+//!                         len counts the postcard bytes; epoch 0 is none
+//! ```
 
 use std::io;
 
@@ -49,6 +58,10 @@ pub struct Hello {
     pub wire: Wire,
     /// Per command, the digest this build knows it under.
     pub digests: Vec<(String, [u8; 32])>,
+    /// The sender's slot: an engine's ordinal, or `w`.
+    pub slot: String,
+    /// When the sender's incarnation started, on its TAI clock in ns.
+    pub incarnation_seq: u64,
 }
 
 /// The highest wire version both ranges hold.
@@ -103,6 +116,64 @@ pub struct Request {
 pub struct Response {
     pub id: u64,
     pub answer: Answer,
+}
+
+/// The epoch a frame header names when its sender holds no group epoch:
+/// a fresh replica's. Every epoch a group is formed under is above it.
+pub const NO_EPOCH: u64 = 0;
+
+/// The bytes of an epoch frame's header.
+pub const HEADER: usize = 12;
+
+/// Encodes `value` as one frame of group epoch `epoch`.
+///
+/// ```
+/// use mfdk_replica::wire::{decode, epoch_frame};
+/// let buf = epoch_frame(9, &7u64).unwrap();
+/// assert_eq!(u64::from_le_bytes(buf[4..12].try_into().unwrap()), 9);
+/// assert_eq!(decode::<u64>(&buf[12..]).unwrap(), 7);
+/// ```
+pub fn epoch_frame<T: Serialize>(epoch: u64, value: &T) -> io::Result<Vec<u8>> {
+    let body = postcard::to_stdvec(value).map_err(invalid)?;
+    if body.len() > MAX_FRAME {
+        return Err(invalid(format!("frame of {} bytes", body.len())));
+    }
+    let mut buf = Vec::with_capacity(HEADER + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&epoch.to_le_bytes());
+    buf.extend_from_slice(&body);
+    Ok(buf)
+}
+
+/// Writes `value` as one frame of group epoch `epoch` and flushes it.
+pub async fn write_epoch_frame<W, T>(w: &mut W, epoch: u64, value: &T) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    w.write_all(&epoch_frame(epoch, value)?).await?;
+    w.flush().await
+}
+
+/// Reads one epoch frame and returns its epoch and its body, not decoded.
+/// A frame longer than [`MAX_FRAME`] is refused before its body is read.
+pub async fn read_epoch_frame<R>(r: &mut R) -> io::Result<(u64, Vec<u8>)>
+where
+    R: AsyncRead + Unpin,
+{
+    let len = r.read_u32_le().await? as usize;
+    if len > MAX_FRAME {
+        return Err(invalid(format!("frame of {len} bytes")));
+    }
+    let epoch = r.read_u64_le().await?;
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).await?;
+    Ok((epoch, body))
+}
+
+/// Decodes the body of a frame.
+pub fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
+    postcard::from_bytes(body).map_err(invalid)
 }
 
 /// Encodes `value` as one frame.
@@ -207,6 +278,8 @@ mod tests {
     #[test]
     fn every_message_survives_postcard() {
         let hello = Hello {
+            slot: String::new(),
+            incarnation_seq: 0,
             node: 7,
             wire: WIRE,
             digests: vec![("gain".into(), [9; 32])],
@@ -262,6 +335,8 @@ mod tests {
     #[test]
     fn a_hello_with_fields_appended_reads_as_this_build_s() {
         let hello = Hello {
+            slot: String::new(),
+            incarnation_seq: 0,
             node: 7,
             wire: WIRE,
             digests: vec![("gain".into(), [9; 32])],
@@ -279,6 +354,8 @@ mod tests {
     #[test]
     fn a_partial_frame_is_not_a_frame() {
         let buf = frame(&Hello {
+            slot: String::new(),
+            incarnation_seq: 0,
             node: 1,
             wire: WIRE,
             digests: vec![],

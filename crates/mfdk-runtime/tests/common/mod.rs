@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
+use mfdk_replica::kube::Memory;
 use mfdk_replica::report::UnitRecord;
-use mfdk_replica::store::{Store, store_bound};
+use mfdk_replica::store::{Identity, Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
@@ -75,6 +76,8 @@ pub struct Set {
     /// Each voter's node id, log address and contact address; the
     /// witness last.
     voters: Vec<(NodeId, String, String)>,
+    /// The set's bootstrap marker.
+    pub marker: Memory,
 }
 
 impl Set {
@@ -94,7 +97,12 @@ impl Set {
                     witness::SLOT.into()
                 };
                 let store = Store::open(&dir.path().join(&slot), store_bound(MAX_STATE)).unwrap();
-                let incarnation = store.incarnation(|| u64::from(k) + 1).unwrap();
+                let n = u64::from(k) + 1;
+                let identity = Identity {
+                    incarnation: n,
+                    seq: n,
+                };
+                let incarnation = store.identity(|| identity).unwrap().incarnation;
                 (node_id(CLUSTER, &slot, incarnation), free(), free())
             })
             .collect();
@@ -104,6 +112,7 @@ impl Set {
             witness,
             class,
             voters,
+            marker: Memory::default(),
         }
     }
 
@@ -164,7 +173,7 @@ impl Set {
             descriptor: &descriptor,
             timing: TIMING,
         };
-        Replica::start_on(tai, setup, var)
+        Replica::start_on(tai, setup, var, &self.marker)
     }
 
     /// Starts the witness on `runtime`.

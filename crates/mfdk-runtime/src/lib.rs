@@ -807,9 +807,9 @@ where
                 obs.set_lifecycle("restart_wait");
                 log(
                     events::REPLICA_RESTART_WAIT,
-                    "slot 0's store was emptied after it held the set: \
+                    "slot 0 started on an empty store after the set started: \
                      waiting for restart empty, which this version does not run, \
-                     every tick withheld",
+                     every tick withheld unless it is added",
                     Value::Null,
                 );
             }

@@ -18,7 +18,7 @@ use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::Commands;
 use mfdk_replica::wire::{Hello, WIRE};
-use mfdk_replica::{Error, NodeId, Raft, TypeConfig, config};
+use mfdk_replica::{Error, Member, NodeId, Raft, TypeConfig, config};
 use openraft::error::{InstallSnapshotError, RPCError, RaftError};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -26,7 +26,7 @@ use openraft::raft::{
     VoteRequest, VoteResponse,
 };
 use openraft::storage::RaftStateMachine;
-use openraft::{BasicNode, CommittedLeaderId, LogId, ServerState, SnapshotMeta};
+use openraft::{CommittedLeaderId, LogId, ServerState, SnapshotMeta};
 use process::{Restarting, Set, lines, refused, wait};
 use tokio::io::AsyncWriteExt;
 
@@ -171,6 +171,8 @@ async fn lead_in_slot_0<S: State + Send + Sync + 'static>(
     let (acceptor, connector) = tls.unwrap();
     let (id, log, _) = &set.voters[0];
     let hello = Hello {
+        slot: String::new(),
+        incarnation_seq: 0,
         node: *id,
         wire: WIRE,
         digests: vec![],
@@ -206,7 +208,10 @@ async fn lead_in_slot_0<S: State + Send + Sync + 'static>(
             .unwrap();
     }
     let (joiner, joiner_log, _) = &set.voters[1];
-    let node = BasicNode::new(joiner_log);
+    let node = Member {
+        addr: joiner_log.into(),
+        ..Default::default()
+    };
     raft.add_learner(*joiner, node, false).await.unwrap();
     raft
 }
@@ -282,12 +287,12 @@ fn entry(set: &Set, body: Vec<u8>) {
 struct Alone;
 
 type Rpc<T, E = openraft::error::Infallible> =
-    Result<T, RPCError<NodeId, BasicNode, RaftError<NodeId, E>>>;
+    Result<T, RPCError<NodeId, Member, RaftError<NodeId, E>>>;
 
 impl RaftNetworkFactory<TypeConfig> for Alone {
     type Network = Alone;
 
-    async fn new_client(&mut self, _: NodeId, _: &BasicNode) -> Alone {
+    async fn new_client(&mut self, _: NodeId, _: &Member) -> Alone {
         Alone
     }
 }

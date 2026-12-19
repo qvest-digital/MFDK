@@ -80,12 +80,45 @@ pub fn draw() -> u64 {
     }
 }
 
+/// A voter as the log's configuration names it: where its log listens,
+/// its slot, and when its incarnation started, on its own TAI clock in
+/// ns. Incarnations of one slot are ordered by `incarnation_seq`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Member {
+    pub addr: String,
+    pub slot: String,
+    pub incarnation_seq: u64,
+}
+
+/// A group epoch above `heard`, the highest epoch heard: `heard` plus an
+/// increment in [1, 2^32] taken from `random`, so an epoch is never
+/// reused.
+///
+/// ```
+/// use mfdk_replica::epoch_above;
+/// assert_eq!(epoch_above(10, 0), 11);
+/// assert_eq!(epoch_above(10, u64::MAX), 10 + (1 << 32));
+/// ```
+pub fn epoch_above(heard: u64, random: u64) -> u64 {
+    heard.saturating_add(1 + random % (1 << 32))
+}
+
+/// A fresh incarnation: a random value from the kernel, started now on
+/// the TAI clock.
+pub fn fresh() -> store::Identity {
+    store::Identity {
+        incarnation: draw(),
+        seq: exchange::tai_now(),
+    }
+}
+
 openraft::declare_raft_types!(
     /// openraft's types for the log. An entry's body is bytes the layer
     /// above encodes.
     pub TypeConfig:
         D = Vec<u8>,
         R = (),
+        Node = Member,
         SnapshotData = state::SnapshotBytes,
 );
 

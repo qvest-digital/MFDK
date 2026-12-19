@@ -19,9 +19,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::contact::{Contact, PERIOD, Stats};
 use crate::depart::Silence;
-use crate::net::{Endpoint, HELLO_WITHIN, accept, connect};
+use crate::net::{Endpoint, HELLO_WITHIN, Kind, accept, connect};
 use crate::quorum::{CheckQuorum, check};
 use crate::report::{Config, Ids, MAX_REPORT, Report, Role, decode, encode};
+use crate::wire::HEADER;
 use crate::{NodeId, Raft};
 
 /// How long a sender waits after a dial to a peer's contact listener before
@@ -104,13 +105,23 @@ impl Slot {
         self.ready.notify_one();
     }
 
-    fn encode(&self, report: &Report) {
+    fn encode(&self, report: &Report, epoch: u64) {
         let mut f = lock(&self.frame);
-        if let Ok(len) = encode(report, &mut f.buf) {
+        if let Ok(len) = encode(report, epoch, &mut f.buf) {
             (f.len, f.fresh) = (len, true);
             drop(f);
             self.ready.notify_one();
         }
+    }
+
+    /// Puts a refusal: a frame of group epoch `epoch` and no body.
+    fn refuse(&self, epoch: u64) {
+        let mut f = lock(&self.frame);
+        f.buf[..4].copy_from_slice(&0u32.to_le_bytes());
+        f.buf[4..HEADER].copy_from_slice(&epoch.to_le_bytes());
+        (f.len, f.fresh) = (HEADER, true);
+        drop(f);
+        self.ready.notify_one();
     }
 
     /// Copies a frame not taken before into `into`; returns its length and
@@ -146,6 +157,11 @@ struct Shared {
     stop: AtomicBool,
     /// The TAI clock the contact thread reads: [`tai_now`].
     tai: fn() -> u64,
+    /// The epochs of the endpoint the exchange runs on.
+    epochs: crate::net::Epochs,
+    /// The highest epoch heard from each node in a frame refused or a
+    /// refusal, until [`Exchange::take_refused`].
+    refused: Mutex<std::collections::BTreeMap<NodeId, u64>>,
 }
 
 /// Aborts the process when the thread holding it ends before the exchange
@@ -217,6 +233,8 @@ impl Exchange {
             w: AtomicU64::new(w),
             stop: AtomicBool::new(false),
             tai,
+            epochs: endpoint.epochs().clone(),
+            refused: Mutex::default(),
         });
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -292,6 +310,14 @@ impl Exchange {
                 contact.restore(&observed);
             }
         });
+    }
+
+    /// The highest epoch heard from each node, since the last call, in a
+    /// frame of another epoch this voter refused or in a refusal it was
+    /// sent. A refused frame's sender is sent a refusal on this voter's
+    /// contact stream to it, carrying this voter's epoch.
+    pub fn take_refused(&self) -> std::collections::BTreeMap<NodeId, u64> {
+        std::mem::take(&mut *lock(&self.shared.refused))
     }
 
     pub fn load(&self) -> Load {
@@ -414,11 +440,27 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
                 contact.fold(&report, at, now);
             }
         }
+        let epoch = shared.epochs.header();
         contact.period(now, |to, report| {
             if let Some(slot) = outboxes.iter().find(|s| s.peer == to) {
-                slot.encode(report);
+                slot.encode(report, epoch);
             }
         });
+        let refused = shared.epochs.take_refused();
+        for (&node, &e) in &refused {
+            if e != epoch
+                && let Some(slot) = outboxes.iter().find(|s| s.peer == node)
+            {
+                slot.refuse(epoch);
+            }
+        }
+        if !refused.is_empty() {
+            let mut all = lock(&shared.refused);
+            for (node, e) in refused {
+                let heard = all.entry(node).or_default();
+                *heard = (*heard).max(e);
+            }
+        }
         let majority_contact = contact.majority_contact(now);
         let (leads, successor, caught_up) = led(raft, &contact, now);
         periods += 1;
@@ -536,15 +578,20 @@ async fn read_reports(
     };
     let mut buf = vec![0; MAX_REPORT];
     loop {
-        stream.read_exact(&mut buf[..4]).await?;
-        let len = 4 + u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        stream.read_exact(&mut buf[..HEADER]).await?;
+        let len = HEADER + u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         if len > MAX_REPORT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "report too long",
             ));
         }
-        stream.read_exact(&mut buf[4..len]).await?;
-        slot.put(&buf[..len], tai_now());
+        stream.read_exact(&mut buf[HEADER..len]).await?;
+        let epoch = crate::report::epoch(&buf[..len]).unwrap_or_default();
+        if len == HEADER {
+            endpoint.epochs().note(from, epoch);
+        } else if endpoint.epochs().admit(Kind::Report, from, epoch)? {
+            slot.put(&buf[..len], tai_now());
+        }
     }
 }

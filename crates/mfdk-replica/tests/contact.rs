@@ -101,6 +101,8 @@ async fn three(ca: &Ca) -> Vec<Voter> {
         let store = Store::open(dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap();
         let state = StateMachine::new(store.clone(), Log::default()).unwrap();
         let hello = Hello {
+            slot: String::new(),
+            incarnation_seq: 0,
             node: id,
             wire: WIRE,
             digests: vec![],
