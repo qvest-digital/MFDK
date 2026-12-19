@@ -71,6 +71,7 @@ pub mod events {
     pub const GATE_REFUSED: Event = event("replica.roll_refused", Error);
     pub const INPUT_MARGIN: Event = event("input.margin", Info);
     pub const INPUT_REFUSED: Event = event("input.refused", Warn);
+    pub const OUTPUT_BUILT: Event = event("output.built", Info);
     pub const INPUT_UNOPENED: Event = event("input.unopened", Warn);
     pub const OUTPUT_WRITE_FAILED: Event = event("output.write_failed", Warn);
     pub const TICK_GAP: Event = event("tick.gap", Warn);
@@ -120,6 +121,7 @@ pub mod events {
         INPUT_MARGIN,
         INPUT_UNOPENED,
         INPUT_REFUSED,
+        OUTPUT_BUILT,
         OUTPUT_WRITE_FAILED,
         TICK_GAP,
         CLOCK_STEPPED,

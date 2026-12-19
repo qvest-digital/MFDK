@@ -176,6 +176,7 @@ impl Set {
             replica: &replica,
             descriptor: &descriptor,
             timing: TIMING,
+            followed: Vec::new(),
         };
         Replica::start_on(tai, setup, var, &self.marker)
     }

@@ -54,14 +54,17 @@ use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry, media};
 use mfdk_mxl::member_flow_id;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
+use mfdk_replica::leader::Passes;
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::UNITS;
+use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
+use mfdk_rt::accept::judge;
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::Armed;
 use mfdk_rt::host::{BAND_LOW, Class3, Signal, tick_priority};
@@ -92,7 +95,7 @@ pub const DESCRIBE: &str = "--mfdk-describe";
 pub const T_DRAIN: Duration = Duration::from_nanos(mfdk_replica::depart::T_DRAIN);
 /// How far ahead of now the first tick is due, so the lane is built
 /// before it.
-const LEAD_NS: u64 = 50_000_000;
+const LEAD_NS: u64 = mfdk_replica::leader::BUILD_NS;
 /// How often the main thread looks at the lane between signals.
 const POLL: Duration = Duration::from_millis(10);
 /// How often the supervisor publishes `/status`, `/delivering` and
@@ -761,18 +764,6 @@ where
         .map_err(|e| Exit::new(e.exit_code(), e.to_string()))?;
     let math = Mxl::new(&libmxl);
     let constant = |port: Port<'_>| F::constant(port, &booking.config);
-    let mut outputs = outputs(
-        &booking.descriptor,
-        &booking.values,
-        &booking.outputs,
-        rate,
-        constant,
-    )?;
-    if let Some(r) = &booking.replica {
-        for o in &mut outputs {
-            o.def.id = member_flow_id(&o.def.id, r.slot);
-        }
-    }
     let inputs = inputs(
         &booking.descriptor,
         &booking.inputs,
@@ -782,9 +773,21 @@ where
     )?;
     // What the arrival observer polls, the lane's order.
     let watched = inputs.clone();
-    let continuous = outputs
+    // The booked outputs as declared, and the inputs an output takes its
+    // geometry from, the lane's order.
+    let declared: Vec<&Value> = booking
+        .outputs
         .iter()
-        .any(|o| matches!(o.def.essence, Essence::Audio { .. }));
+        .map(|b| &component["outputs"][b.entry])
+        .collect();
+    let follows = |out: &Value, spec: &InputSpec| out["geometry"]["follow"] == spec.name.as_str();
+    let followed: Vec<u16> = (0..)
+        .zip(&inputs)
+        .filter(|(_, spec)| declared.iter().any(|out| follows(out, spec)))
+        .map(|(i, _)| i)
+        .collect();
+    let audio = |out: &&Value| out["geometry"].get("channels").is_some();
+    let continuous = declared.iter().any(audio);
     let m = margin(&inputs, |flow| {
         let def = domain.flow_def(flow).ok()?;
         continuous_rate(&def, rate, block).ok()
@@ -800,6 +803,7 @@ where
                 replica: r,
                 descriptor: &booking.descriptor,
                 timing,
+                followed: followed.clone(),
             };
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
             r.remedy(|n| env::var(n).ok(), replica::REMEDY);
@@ -867,6 +871,151 @@ where
             }
         })
     })?;
+    let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
+        .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
+    let discrete: Vec<bool> = declared.iter().map(|out| !audio(out)).collect();
+    // An audio output switches keys on a page boundary, a grain output at
+    // every tick: the fence decides each tick by them, and the leader
+    // names a baseline by them.
+    let splices: Vec<Splice> = (0..)
+        .zip(&discrete)
+        .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
+        .collect();
+    let single_seen = std::sync::Mutex::default();
+    let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
+    let mut log_of_one = inputs::LogOfOne::new(watched.clone(), tau);
+    // A lane whose outputs follow inputs builds where the entry applies
+    // that applies the last of their flows to pass, alike on every
+    // replica. Until then a replica runs its leader and the arrival
+    // observer, a singleton its log of one, and no output runs.
+    // Whether an input's flow of `digest` and definition `def` builds the
+    // lane: the frame cap, `accept` and each following output's geometry
+    // take it.
+    let passes = |input: u16, digest: u64, def: &str| {
+        let spec = &watched[usize::from(input)];
+        let accept = |d: &_| F::accept(&spec.name, d, &booking.config);
+        let cap = spec.frame.unwrap_or((u32::MAX, u32::MAX));
+        let media = media(def);
+        let fits = |out: &&Value| {
+            let format = out["format"].as_str().unwrap_or_default();
+            let def = Some((media.as_str(), cap));
+            !follows(out, spec) || geometry(&out["geometry"], format, &booking.values, def).is_ok()
+        };
+        let judged = judge(spec, digest, Some(def), None, &[], accept);
+        judged.refused.is_none() && declared.iter().all(fits)
+    };
+    let built = if followed.is_empty() {
+        None
+    } else {
+        let wait = AtomicBool::new(false);
+        let built = thread::scope(|s| {
+            let (path, watched, libmxl, wait) =
+                (booking.domain.as_path(), &watched, &libmxl, &wait);
+            let r = replica.as_ref();
+            s.spawn(move || {
+                let r = r.map(|(r, _)| r);
+                observe(
+                    libmxl,
+                    path,
+                    watched,
+                    (rate, block, tau),
+                    r,
+                    obs,
+                    seen_store,
+                    wait,
+                )
+            });
+            if let Some((r, t)) = r {
+                let (held, splices, followed) = (&held, &splices, &followed);
+                let leading: (_, _, &[u16], Passes<'_>) =
+                    (tick_rate, lead_min(t), followed, &passes);
+                s.spawn(move || r.lead(held, splices, leading, wait));
+            }
+            let owned = |(at, defs): (u64, Vec<&str>)| {
+                (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
+            };
+            let built = loop {
+                if let Some(signal) = wait_signal(signals, POLL) {
+                    break Err(signal);
+                }
+                let built = match r {
+                    // The build the log recorded, which a snapshot carries.
+                    Some((r, _)) => r.commands.get().observed().built.as_ref().map(|b| {
+                        let defs = b
+                            .flows
+                            .iter()
+                            .map(|f| f.definition.clone().unwrap_or_default());
+                        (b.at, defs.collect())
+                    }),
+                    None => {
+                        let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let now = math.now();
+                        log_of_one.observe(&seen, now, now);
+                        inputs::build_at(log_of_one.observed(), &followed, passes).map(owned)
+                    }
+                };
+                if let Some(built) = built {
+                    break Ok(built);
+                }
+            };
+            wait.store(true, Ordering::Release);
+            built
+        });
+        match built {
+            Ok(built) => Some(built),
+            Err(signal) => {
+                log(
+                    events::SIGNAL,
+                    &format!("signal {signal} before the lane was built"),
+                    json!({"signal": signal}),
+                );
+                if let Some((r, _)) = replica {
+                    r.stop();
+                }
+                extensions.stop()?;
+                return Ok(Exit::clean());
+            }
+        }
+    };
+    // A followed output's geometry is that of its input's flow where the
+    // lane builds, from the definition's media alone, as every replica
+    // judges a flow ([`judge`]).
+    let defs: Option<Vec<String>> = built
+        .as_ref()
+        .map(|(_, defs)| defs.iter().map(|d| media(d)).collect());
+    let committed = |input: &str| {
+        let k = followed
+            .iter()
+            .position(|&i| watched[usize::from(i)].name == input)?;
+        let cap = watched[usize::from(followed[k])].frame;
+        Some((
+            defs.as_ref()?[k].as_str(),
+            cap.unwrap_or((u32::MAX, u32::MAX)),
+        ))
+    };
+    let mut outputs = outputs(
+        &booking.descriptor,
+        &booking.values,
+        &booking.outputs,
+        rate,
+        constant,
+        committed,
+    )?;
+    if let Some(r) = &booking.replica {
+        for o in &mut outputs {
+            o.def.id = member_flow_id(&o.def.id, r.slot);
+        }
+    }
+    // The essences of the outputs that follow each input, which its later
+    // flows keep.
+    let essences: Vec<Vec<Essence>> = watched
+        .iter()
+        .map(|spec| {
+            let following = outputs.iter().zip(&declared);
+            let following = following.filter(|(_, out)| follows(out, spec));
+            following.map(|(o, _)| o.def.essence.clone()).collect()
+        })
+        .collect();
     let lateness = schedule.lateness();
     let outputs: Vec<OutputSpec> = outputs
         .into_iter()
@@ -876,9 +1025,24 @@ where
         })
         .collect();
     let now = math.now();
-    let first = schedule
+    let fresh = schedule
         .first_tick(now, LEAD_NS)
         .ok_or_else(|| Exit::error("no tick on the timeline"))?;
+    // A built lane starts at the tick its build point starts; one that
+    // learns of it too late, at its next tick.
+    let first = match &built {
+        Some((at, _)) => {
+            let i = start_tick(&math, rate, block, *at);
+            let first = i.max(fresh);
+            log(
+                events::OUTPUT_BUILT,
+                &format!("the lane builds on its followed inputs at tick {i}, from tick {first}"),
+                json!({"tick": i, "first": first}),
+            );
+            first
+        }
+        None => fresh,
+    };
     let (feeder, taker) = feed();
     // The commands each tick applies, from a replica's reducer to the
     // fault record its tick thread enters each call in.
@@ -905,6 +1069,7 @@ where
             let mut reducer =
                 Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
             reducer.inputs = inputs::InputChanges::new(watched.clone());
+            reducer.inputs.follow(essences);
             Some(reducer)
         }
         _ => {
@@ -925,12 +1090,11 @@ where
                 .find(|&k| schedule.times(k).is_none_or(|t| t.start > now + W_ARM_NS))
                 .unwrap_or(first);
             feeder.cover(armed);
-            single = Some((inputs::LogOfOne::new(watched.clone(), tau), feeder, armed));
+            log_of_one.follow(essences);
+            single = Some((log_of_one, feeder, armed));
             None
         }
     };
-    let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
-        .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
     // What the verifier reads back of each member flow, the lane's order.
     let verified: Vec<verifier::Output> = outputs
         .iter()
@@ -944,17 +1108,6 @@ where
     let seed = booking.replica.as_ref().map_or(0, |r| {
         u64::from_le_bytes(r.config_hash[..8].try_into().expect("eight bytes"))
     });
-    let discrete: Vec<bool> = outputs
-        .iter()
-        .map(|o| !matches!(o.def.essence, Essence::Audio { .. }))
-        .collect();
-    // An audio output switches keys on a page boundary, a grain output at
-    // every tick: the fence decides each tick by them, and the leader
-    // names a baseline by them.
-    let splices: Vec<Splice> = (0..)
-        .zip(&discrete)
-        .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
-        .collect();
     let (fence, mut decider, catch) = match &replica {
         Some((r, _)) => {
             let hashed = verified.iter().map(|o| o.hashed).collect();
@@ -1036,8 +1189,6 @@ where
     // What the arrival observer last saw of each input: a replica's, which
     // its leader and reducer read, or a singleton's, which its input loop
     // reads.
-    let single_seen = std::sync::Mutex::default();
-    let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
     let ended = thread::scope(|s| {
         // The control plane's threads, each until the stop.
         let mut control = Control(Vec::new());
@@ -1142,9 +1293,14 @@ where
         }
         if let Some((r, t)) = &replica {
             let lead_min = lead_min(t);
-            let (stop, splices) = (&stop, &splices);
+            let (stop, splices, followed, passes) = (&stop, &splices, &followed, &passes);
             let spawned = control.spawn(s, "leader", move || {
-                r.lead(&held, splices, (tick_rate, lead_min), stop)
+                r.lead(
+                    &held,
+                    splices,
+                    (tick_rate, lead_min, followed, passes),
+                    stop,
+                )
             });
             if let Err(e) = spawned {
                 return e;
@@ -1167,41 +1323,19 @@ where
             });
         }
         {
-            let (stop, libmxl, watched, replica, seen) =
-                (&stop, &libmxl, &watched, &replica, seen_store);
-            let path = booking.domain.as_path();
+            let (stop, libmxl, watched) = (&stop, &libmxl, &watched);
+            let (path, r) = (booking.domain.as_path(), replica.as_ref().map(|(r, _)| r));
             let spawned = control.spawn(s, ARRIVALS, move || {
-                let arrival = |input: u16, late| {
-                    if let Some((r, _)) = replica {
-                        obs.arrival(usize::from(input), late as f64 / tau as f64);
-                        r.exchange.with(|c, now| c.record_arrival(input, late, now));
-                    }
-                };
-                // What an engine reports of its inputs: each flow's digest
-                // and history, and which inputs it reads.
-                let seen = |now: &[arrivals::Seen]| {
-                    if let Some((r, _)) = replica {
-                        let records = arrivals::records(now);
-                        let readable = (0..64)
-                            .zip(now)
-                            .filter(|(_, s)| s.readable)
-                            .fold(0u64, |mask, (i, _)| mask | 1 << i);
-                        r.exchange.with(|c, _| {
-                            c.set_inputs(&records);
-                            c.set_readable(readable);
-                        });
-                    }
-                    *seen.lock().unwrap_or_else(|e| e.into_inner()) = now.to_vec();
-                };
-                let observed =
-                    arrivals::observe(libmxl, path, watched, (rate, block), stop, arrival, seen);
-                if let Err(e) = observed {
-                    log(
-                        events::ARRIVALS_FAILED,
-                        &format!("the arrival observer's MXL domain: {e}"),
-                        Value::Null,
-                    );
-                }
+                observe(
+                    libmxl,
+                    path,
+                    watched,
+                    (rate, block, tau),
+                    r,
+                    obs,
+                    seen_store,
+                    stop,
+                )
             });
             if let Err(e) = spawned {
                 return e;
@@ -1547,6 +1681,51 @@ where
     Ok(ended)
 }
 
+/// The arrival observer until `stop`. On a replica it measures how late
+/// each input becomes readable, for the margin the replica reports it
+/// needs, and reports each flow's digest and history and which inputs it
+/// reads; on any process it keeps what it sees of its inputs in `seen`.
+#[allow(clippy::too_many_arguments)]
+fn observe(
+    libmxl: &Libmxl,
+    path: &std::path::Path,
+    watched: &[InputSpec],
+    (rate, block, tau): (Rate, u64, u64),
+    replica: Option<&replica::Replica>,
+    obs: &obs::Obs,
+    seen: &std::sync::Mutex<Vec<arrivals::Seen>>,
+    stop: &AtomicBool,
+) {
+    let arrival = |input: u16, late| {
+        if let Some(r) = replica {
+            obs.arrival(usize::from(input), late as f64 / tau as f64);
+            r.exchange.with(|c, now| c.record_arrival(input, late, now));
+        }
+    };
+    let report = |now: &[arrivals::Seen]| {
+        if let Some(r) = replica {
+            let records = arrivals::records(now);
+            let readable = (0..64)
+                .zip(now)
+                .filter(|(_, s)| s.readable)
+                .fold(0u64, |mask, (i, _)| mask | 1 << i);
+            r.exchange.with(|c, _| {
+                c.set_inputs(&records);
+                c.set_readable(readable);
+            });
+        }
+        *seen.lock().unwrap_or_else(|e| e.into_inner()) = now.to_vec();
+    };
+    let observed = arrivals::observe(libmxl, path, watched, (rate, block), stop, arrival, report);
+    if let Err(e) = observed {
+        log(
+            events::ARRIVALS_FAILED,
+            &format!("the arrival observer's MXL domain: {e}"),
+            Value::Null,
+        );
+    }
+}
+
 /// A replica's control threads, each running until the stop: one that
 /// ends before it stops the replica, as `the <name> thread ended`.
 /// Dropped, it joins them, so the scope raises no panic of theirs again
@@ -1711,13 +1890,16 @@ fn fill(entry: &Value, constant: impl FnOnce() -> Vec<u8>) -> (Fill, Vec<u8>) {
 
 /// The output specs of a booking: each booked output's flow, a family
 /// member's from its family's entry, its geometry resolved from the
-/// booking's config; `constant` gives a constant fill's content.
-fn outputs(
+/// booking's config, or for a geometry that follows an input from the
+/// definition and frame cap `committed` gives for it; `constant` gives a
+/// constant fill's content.
+fn outputs<'c>(
     descriptor: &Value,
     values: &Value,
     booked: &[Booked],
     rate: Rate,
     constant: impl Fn(Port<'_>) -> Vec<u8>,
+    committed: impl Fn(&str) -> Option<(&'c str, (u32, u32))>,
 ) -> Result<Vec<OutputSpec>, Exit> {
     let function = descriptor["function"]["name"].as_str().unwrap_or_default();
     let declared = &descriptor["components"][0]["outputs"];
@@ -1728,6 +1910,7 @@ fn outputs(
         let bytes = |k: &str| out[k].as_u64().and_then(|n| u16::try_from(n).ok());
         let max_bytes = out["maxBytes"].as_u64().and_then(|n| u32::try_from(n).ok());
         let format = out["format"].as_str().unwrap_or_default();
+        let followed = |out: &Value| out["geometry"]["follow"].as_str().and_then(&committed);
         let (essence, events) = match out["kind"].as_str() {
             Some("data") => (
                 Essence::Data {
@@ -1745,7 +1928,7 @@ fn outputs(
                 )),
             ),
             _ => (
-                geometry(&out["geometry"], format, values, None).map_err(|e| {
+                geometry(&out["geometry"], format, values, followed(out)).map_err(|e| {
                     refused(match e {
                         Unresolved::Config { field } => format!("geometry: no valid {field}"),
                         Unresolved::Follow(m) => format!("geometry: {m}"),
@@ -2575,7 +2758,7 @@ mod tests {
     fn output_members_take_their_family_entry() {
         let rate = Rate::new(50, 1).unwrap();
         let booked = [booked("out", 0), booked("aux-0", 1), booked("aux-1", 1)];
-        let specs = outputs(&ported(), &json!({}), &booked, rate, content).unwrap();
+        let specs = outputs(&ported(), &json!({}), &booked, rate, content, |_| None).unwrap();
         let names: Vec<_> = specs
             .iter()
             .map(|o| (o.name.as_str(), o.def.id.as_str()))

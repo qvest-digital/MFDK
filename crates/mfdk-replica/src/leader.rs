@@ -34,6 +34,14 @@ use crate::observe::{Liveness, Observed};
 use crate::stamp::Lead;
 use crate::timeline::{Commands, Slot};
 
+/// Whether a followed input's flow of a digest and definition builds the
+/// lane.
+pub type Passes<'a> = &'a (dyn Fn(u16, u64, &str) -> bool + Sync);
+
+/// How long a lane takes to build at most where no engine reported its
+/// build time, before any lane ran: the build lead of a fresh start.
+pub const BUILD_NS: u64 = 50_000_000;
+
 /// Why the leader refused a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -603,20 +611,27 @@ impl Leader {
     /// the hold ([`Liveness`]), and
     /// `InputFlow` and `InputHistory` from the engines' input records
     /// ([`Observed::input_entries`]), `own` giving this replica's
-    /// definition of an input's flow of a digest.
+    /// definition of an input's flow of a digest. The flow of an input in
+    /// `followed`, which an output takes its geometry from, is entered
+    /// only with its definition and stamped warm, at least [`BUILD_NS`],
+    /// and not again while it waits to apply. Until the lane is built
+    /// ([`Observed::built`]) one `passes` refuses is entered without its
+    /// definition, and the estimate is the clock while no engine has
+    /// processed a tick.
     #[allow(clippy::too_many_arguments)]
     pub fn inputs(
         &mut self,
         math: &impl IndexMath,
         contact: &mut Contact,
         observed: &Observed,
-        (inputs, tau): (u16, u64),
+        (inputs, tau, followed, passes): (u16, u64, &[u16], Passes<'_>),
         own: impl Fn(u16, u64) -> Option<String>,
         term: u64,
         now: u64,
     ) -> Vec<Entry> {
         self.enter(term);
-        let Some(e) = contact.estimate(now) else {
+        let building = !followed.is_empty() && observed.built.is_none();
+        let Some(e) = contact.estimate(now).or(building.then_some(now)) else {
             return Vec::new();
         };
         let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
@@ -634,7 +649,34 @@ impl Leader {
             })
             .collect();
         let records = contact.input_records(now);
-        bodies.extend(observed.input_entries(&records, contact.engines(), own, floor));
+        let build = contact.build_lead(now).max(BUILD_NS);
+        let warm = self
+            .lead
+            .stamp(math, floor, build, When::Immediate, false, term);
+        let entries = observed.input_entries(&records, contact.engines(), own, floor);
+        bodies.extend(entries.into_iter().filter_map(|body| match body {
+            Body::InputFlow {
+                input,
+                digest,
+                definition,
+                ..
+            } if followed.contains(&input) => {
+                let schedule = observed.flow.get(&input);
+                let entered = schedule.and_then(|s| s.last()).map(|(_, f)| f.digest);
+                // Refused while the lane is unbuilt, the flow goes in without
+                // its definition: it is the input's flow, and the build waits
+                // for one that passes.
+                let def = definition?;
+                let definition = (!building || passes(input, digest, &def)).then_some(def);
+                (entered != Some(digest)).then_some(Body::InputFlow {
+                    input,
+                    digest,
+                    definition,
+                    apply_ns: warm.apply_at,
+                })
+            }
+            body => Some(body),
+        }));
         if !bodies.is_empty() {
             contact.raise_floor(floor);
         }
@@ -1409,6 +1451,136 @@ mod tests {
         assert!(c.unresolved_anywhere(NOW).is_empty());
     }
 
+    // A followed flow the lane cannot build on goes in without its
+    // definition while the lane is unbuilt, so the build waits instead of
+    // taking an earlier flow the source has left: input 0's flow A
+    // passes, B does not, input 1 arrives and nothing builds; A again,
+    // and it builds on A and input 1's flow.
+    #[test]
+    fn a_refused_followed_flow_holds_the_build_until_one_passes() {
+        use crate::observe::{Flow, Observed};
+        use crate::report::InputRecord;
+
+        let record = |input, flow| InputRecord {
+            input,
+            history_ns: 40 * MS,
+            flow,
+        };
+        let def = |flow| ["A", "B", "C"][flow as usize - 1].to_string();
+        let mut cs = three_hashes([7; 32]);
+        let mut l = leader();
+        let mut observed = Observed::default();
+        let period = crate::contact::PERIOD as usize;
+        let mut run = |cs: &mut [Contact], observed: &mut Observed, from, records: &[_]| {
+            for c in cs.iter_mut() {
+                c.set_processed(None, Some(30 * MS));
+                c.set_inputs(records);
+            }
+            for now in (from..from + 60 * MS).step_by(period) {
+                let mut sent = Vec::new();
+                for c in cs.iter_mut() {
+                    c.period(now, |to, r| sent.push((to, r.clone())));
+                }
+                for (to, r) in sent {
+                    cs[to as usize - 1].fold(&r, now, now);
+                }
+                let passes: Passes<'_> = &|_, _, d| d != "B";
+                let followed = (2, 20 * MS, &[0, 1][..], passes);
+                for e in l.inputs(
+                    &Harness,
+                    &mut cs[0],
+                    observed,
+                    followed,
+                    |_, f| Some(def(f)),
+                    1,
+                    now,
+                ) {
+                    observed.apply(&e.body);
+                    observed.record_build(&[0, 1]);
+                }
+            }
+        };
+        run(&mut cs, &mut observed, NOW + 12 * MS, &[record(0, 1)]);
+        run(&mut cs, &mut observed, NOW + 72 * MS, &[record(0, 2)]);
+        run(
+            &mut cs,
+            &mut observed,
+            NOW + 132 * MS,
+            &[record(0, 2), record(1, 3)],
+        );
+        let last = |o: &Observed, input| o.flow[&input].last().unwrap().1.clone();
+        let refused = Flow {
+            digest: 2,
+            definition: None,
+        };
+        assert_eq!(last(&observed, 0), refused);
+        assert_eq!(observed.built, None, "nothing builds on a refused flow");
+        run(
+            &mut cs,
+            &mut observed,
+            NOW + 192 * MS,
+            &[record(0, 1), record(1, 3)],
+        );
+        let built = observed.built.clone().expect("built once A passes again");
+        assert_eq!(built.at, observed.flow[&0].last().unwrap().0);
+        assert_eq!(built.flows, [last(&observed, 0), last(&observed, 1)]);
+        assert_eq!(built.flows[0].definition.as_deref(), Some("A"));
+    }
+
+    // An input observation has an apply point as a command has: committed
+    // past a replica's deadline, that replica holds it unresolved and its
+    // fence's digest for each tick from the apply point on differs from
+    // the peers', so it publishes none of them. The leader decides it with
+    // no verdict, as there is no command to restamp, and the decision's
+    // commit settles it.
+    #[test]
+    fn a_late_input_observation_is_withheld_until_an_empty_decision_settles_it() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let raft = |index, entry: &Entry| openraft::Entry::<crate::TypeConfig> {
+            log_id: id(index),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        };
+        let mut l = leader();
+        let mut c = contact();
+        let commands = Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
+        let apply = NOW + 20 * MS;
+        let flow = Entry {
+            e_ns: NOW,
+            floor_ns: NOW,
+            body: Body::InputFlow {
+                input: 0,
+                digest: 99,
+                definition: None,
+                apply_ns: apply,
+            },
+        };
+        // Its commit is known only past its deadline.
+        c.follow(Change::Committed(&raft(1, &flow)), apply);
+        assert!(c.unresolved_through(apply, apply));
+        assert_eq!(c.unresolved_digest(apply - 1, apply), 0);
+        assert_ne!(c.unresolved_digest(apply, apply), 0);
+        c.set_processed(Some(apply), None);
+        let log = [(1, flow.clone())];
+        let decided = l.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
+        let [decision] = &decided[..] else {
+            panic!("{decided:?}");
+        };
+        assert_eq!(
+            decision.body,
+            Body::Decide {
+                index: 1,
+                verdicts: vec![]
+            }
+        );
+        c.follow(Change::Committed(&raft(2, decision)), apply);
+        assert!(!c.unresolved_through(apply, apply));
+        assert_eq!(c.unresolved_digest(apply, apply), 0);
+    }
+
     // Every engine voter's fault on a tick the Void ends halts it short of
     // A_v, and each learned the Void past its deadline and holds it
     // unresolved: none can take it in time, so the leader restamps it,
@@ -1736,7 +1908,15 @@ mod tests {
             for (to, r) in sent {
                 cs[to as usize - 1].fold(&r, now, now);
             }
-            for e in l.inputs(&Harness, &mut cs[0], &observed, (1, 20 * MS), own, 1, now) {
+            for e in l.inputs(
+                &Harness,
+                &mut cs[0],
+                &observed,
+                (1, 20 * MS, &[], &|_, _, _| true),
+                own,
+                1,
+                now,
+            ) {
                 assert!(e.floor_ns > e.e_ns);
                 observed.apply(&e.body);
                 entered.push((now, e));
@@ -1772,6 +1952,70 @@ mod tests {
         );
         assert_eq!(t0, t1);
         assert!(t2 - t0 >= 60 * MS, "the hold at 50p is three ticks");
+    }
+
+    // A followed input's flow builds the lane where it applies: the leader
+    // enters it only with its definition, a build lead after its floor so
+    // that every replica builds by then, and once.
+    #[test]
+    fn a_followed_inputs_flow_is_entered_warm_and_only_with_its_definition() {
+        use crate::observe::Observed;
+        use crate::report::InputRecord;
+        let mut cs = three_hashes([7; 32]);
+        for c in cs.iter_mut() {
+            c.set_processed(None, Some(30 * MS));
+            c.set_inputs(&[InputRecord {
+                input: 0,
+                history_ns: 40 * MS,
+                flow: 99,
+            }]);
+        }
+        let mut l = leader();
+        let mut observed = Observed::default();
+        let mut entered = Vec::new();
+        let period = crate::contact::PERIOD as usize;
+        for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
+            let mut sent = Vec::new();
+            for c in cs.iter_mut() {
+                c.period(now, |to, r| sent.push((to, r.clone())));
+            }
+            for (to, r) in sent {
+                cs[to as usize - 1].fold(&r, now, now);
+            }
+            // Until 100 ms on, this replica reads another flow.
+            let own = |_, _| (now >= NOW + 100 * MS).then(|| "def".to_string());
+            for e in l.inputs(
+                &Harness,
+                &mut cs[0],
+                &observed,
+                (1, 20 * MS, &[0], &|_, _, _| true),
+                own,
+                1,
+                now,
+            ) {
+                observed.apply(&e.body);
+                if let Body::InputFlow { .. } = e.body {
+                    entered.push((now, e));
+                }
+            }
+        }
+        let [(at, flow)] = &entered[..] else {
+            panic!("{entered:?}");
+        };
+        assert!(*at >= NOW + 100 * MS);
+        let Body::InputFlow {
+            definition,
+            apply_ns,
+            ..
+        } = &flow.body
+        else {
+            unreachable!()
+        };
+        assert_eq!(definition.as_deref(), Some("def"));
+        assert!(
+            *apply_ns >= flow.floor_ns + 30 * MS,
+            "warm by the build lead"
+        );
     }
 
     #[test]

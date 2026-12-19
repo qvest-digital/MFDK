@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use mfdk_describe::describe::{FlowDef, Refuse};
 use mfdk_describe::tick::InputState;
+use mfdk_mxl::flow::Essence;
 use mfdk_obs::log::{self, events};
 use mfdk_replica::entry::Body;
 use mfdk_replica::observe::Liveness;
@@ -42,6 +43,8 @@ pub struct InputChanges {
     /// Per input, the committed digest and this replica's judgment of it,
     /// kept once judged: the definition of a digest does not change.
     judged: Vec<Option<(u64, Judged)>>,
+    /// Per input, the video essences of the outputs that follow it.
+    followed: Vec<Vec<Essence>>,
     pending: VecDeque<Change>,
 }
 
@@ -53,9 +56,16 @@ impl InputChanges {
         InputChanges {
             last,
             judged: vec![None; specs.len()],
+            followed: vec![Vec::new(); specs.len()],
             specs,
             pending: VecDeque::new(),
         }
+    }
+
+    /// Sets the video essences of the outputs that follow each input, in
+    /// the lane's order: a committed flow that changes one is refused.
+    pub fn follow(&mut self, followed: Vec<Vec<Essence>>) {
+        self.followed = followed;
     }
 
     /// Queues the change of each input whose state or judged flow at tick
@@ -81,7 +91,9 @@ impl InputChanges {
             if !self.judged[i].as_ref().is_some_and(kept) {
                 self.judged[i] = committed.map(|f| {
                     let own = own.get(i).and_then(Option::as_deref);
-                    let judged = judge(spec, f.digest, f.definition.as_deref(), own, &[], |def| {
+                    let followed = &self.followed[i];
+                    let carried = f.definition.as_deref();
+                    let judged = judge(spec, f.digest, carried, own, followed, |def| {
                         accept(spec, def)
                     });
                     if let Some(r) = &judged.refused {
@@ -140,6 +152,35 @@ pub fn log_refusals(refusals: Vec<(usize, Refusal)>) {
     }
 }
 
+/// Where a lane whose outputs follow the inputs `followed` builds, read
+/// from the committed observations `observed`: at the first apply point of
+/// a followed input's flow from which each followed input's flow in force
+/// carries a definition that `passes`, given the input and the flow's
+/// digest, with those definitions in the order
+/// of `followed`. `None` while a followed input has no such flow. Every
+/// replica reads the same point from the same committed entries.
+pub fn build_at<'o>(
+    observed: &'o Observed,
+    followed: &[u16],
+    passes: impl Fn(u16, u64, &str) -> bool,
+) -> Option<(u64, Vec<&'o str>)> {
+    let mut points: Vec<u64> = followed
+        .iter()
+        .filter_map(|input| observed.flow.get(input))
+        .flatten()
+        .map(|(at, _)| *at)
+        .collect();
+    points.sort_unstable();
+    points.into_iter().find_map(|at| {
+        let defs = followed.iter().map(|&input| {
+            let flow = observed.flow_at(input, at)?;
+            let def = flow.definition.as_deref()?;
+            passes(input, flow.digest, def).then_some(def)
+        });
+        Some((at, defs.collect::<Option<Vec<_>>>()?))
+    })
+}
+
 /// A singleton's log of one: it appends what it observes of its own
 /// inputs, applies it with [`Observed::apply`] as a replica applies what
 /// its set committed, and judges it as a replica does. An entry applies
@@ -160,19 +201,21 @@ impl LogOfOne {
         }
     }
 
-    /// Appends the observations of `seen`, taken at `now`, to apply at
-    /// tick `k`, which starts at `start`: `InputLiveness` once an input's
-    /// readability held against its state for the hold, `InputFlow` and
-    /// `InputHistory` as a set of one engine enters them. Queues the input
-    /// changes they make ([`InputChanges::at`]) and returns the new
-    /// refusals.
-    pub fn append(
-        &mut self,
-        seen: &[Seen],
-        now: u64,
-        (k, start): (u64, u64),
-        accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
-    ) -> Vec<(usize, Refusal)> {
+    /// [`InputChanges::follow`].
+    pub fn follow(&mut self, followed: Vec<Vec<Essence>>) {
+        self.changes.follow(followed);
+    }
+
+    /// The observations applied so far.
+    pub fn observed(&self) -> &Observed {
+        &self.observed
+    }
+
+    /// Appends and applies the observations of `seen`, taken at `now`, to
+    /// apply at `start`: `InputLiveness` once an input's readability held
+    /// against its state for the hold, `InputFlow` and `InputHistory` as a
+    /// set of one engine enters them.
+    pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) {
         let mut entries: Vec<Body> = (0..)
             .zip(seen)
             .filter_map(|(input, s)| {
@@ -191,6 +234,19 @@ impl LogOfOne {
         for entry in &entries {
             self.observed.apply(entry);
         }
+    }
+
+    /// [`LogOfOne::observe`] at tick `k`, which starts at `start`. Queues
+    /// the input changes the observations make ([`InputChanges::at`]) and
+    /// returns the new refusals.
+    pub fn append(
+        &mut self,
+        seen: &[Seen],
+        now: u64,
+        (k, start): (u64, u64),
+        accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
+    ) -> Vec<(usize, Refusal)> {
+        self.observe(seen, now, start);
         let own: Vec<Option<String>> = seen.iter().map(|s| s.def.clone()).collect();
         self.changes.at(&self.observed, (k, start), &own, accept)
     }
@@ -420,6 +476,58 @@ mod tests {
         assert_eq!(at(2, None), (vec![], vec![]));
         assert_eq!(at(3, Some(&d48)), (vec![], vec![]));
         assert_eq!(at(5, None), (vec![(0, refused)], vec![absent(5, &d96)]));
+    }
+
+    // The lane builds where the entry applies that gives the last followed
+    // input a flow that passes: two inputs arriving apart build at the
+    // second's apply point, a refused definition is missing as no flow
+    // is, and a passing flow that a refused one replaced before the other
+    // input arrived holds the build until a passing one applies again.
+    #[test]
+    fn a_lane_builds_where_the_last_followed_inputs_flow_to_pass_applies() {
+        let (d48, d96, odd) = (def(48), def(96), def(97));
+        let flow = |input, d: &str, apply_ns| Body::InputFlow {
+            input,
+            digest: digest(d),
+            definition: Some(d.to_owned()),
+            apply_ns,
+        };
+        let passes = |_, digest_of: u64, d: &str| digest_of == digest(d) && d != odd.as_str();
+        let mut observed = Observed::default();
+        observed.apply(&flow(0, &d48, 100));
+        assert_eq!(build_at(&observed, &[0, 1], passes), None);
+        observed.apply(&flow(1, &odd, 200));
+        assert_eq!(build_at(&observed, &[0, 1], passes), None);
+        observed.apply(&flow(1, &d96, 300));
+        let built = Some((300, vec![d48.as_str(), d96.as_str()]));
+        assert_eq!(build_at(&observed, &[0, 1], passes), built);
+        assert_eq!(
+            build_at(&observed, &[0], passes),
+            Some((100, vec![d48.as_str()]))
+        );
+
+        let mut replaced = Observed::default();
+        replaced.apply(&flow(0, &d48, 100));
+        replaced.apply(&flow(0, &odd, 200));
+        replaced.apply(&flow(1, &d96, 300));
+        assert_eq!(build_at(&replaced, &[0, 1], passes), None);
+        replaced.apply(&flow(0, &d48, 400));
+        let built = Some((400, vec![d48.as_str(), d96.as_str()]));
+        assert_eq!(build_at(&replaced, &[0, 1], passes), built);
+    }
+
+    // A committed flow without its definition builds nothing: no replica
+    // could take a followed geometry from it.
+    #[test]
+    fn a_followed_inputs_flow_without_its_definition_builds_nothing() {
+        let mut observed = Observed::default();
+        observed.apply(&Body::InputFlow {
+            input: 0,
+            digest: digest(&def(48)),
+            definition: None,
+            apply_ns: 100,
+        });
+        assert_eq!(build_at(&observed, &[0], |_, _, _| true), None);
     }
 
     // A singleton applies what it observes of its inputs as it appends

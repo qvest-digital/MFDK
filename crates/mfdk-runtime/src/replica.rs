@@ -58,7 +58,7 @@ use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
 use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
-use mfdk_replica::leader::Leader;
+use mfdk_replica::leader::{Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
 use mfdk_replica::observe::{Requirement, derive as timing_for};
@@ -214,6 +214,8 @@ pub struct Setup<'a> {
     pub descriptor: &'a Value,
     /// The timing the contact core holds until the log gives one.
     pub timing: Timing,
+    /// The inputs an output takes its geometry from.
+    pub followed: Vec<u16>,
 }
 
 /// The exit of a replica error: its own code and message.
@@ -398,11 +400,9 @@ impl Replica {
         let joining = fresh && !starts;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
         let endpoint = endpoint.with_epochs(Epochs::of(&store));
-        let commands = Live(Arc::new(Mutex::new(Commands::new(
-            known.clone(),
-            s.replica.config_hash,
-            Default::default(),
-        ))));
+        let mut commands = Commands::new(known.clone(), s.replica.config_hash, Default::default());
+        commands.follow(s.followed.clone());
+        let commands = Live(Arc::new(Mutex::new(commands)));
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
         let network = Network::new(connector.clone(), endpoint.clone());
         let core_network = network.clone();
@@ -546,14 +546,15 @@ impl Replica {
     /// and decides each entry an engine holds unresolved and each command
     /// an engine's fault falls on. `schedule` is the lane's at the margin
     /// the hold cap counts, which gives each tick's instants; `splices` place each output's switch points;
-    /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead.
-    /// It checks `stop` before each write, and a write waits at most
+    /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead;
+    /// `followed` are the inputs an output takes its geometry from, whose
+    /// flows build the lane once `passes` takes them. It checks `stop` before each write, and a write waits at most
     /// [`TURN`].
     pub fn lead<M: IndexMath>(
         &self,
         schedule: &Capped<M>,
         splices: &[Splice],
-        (tick_rate, lead_min): (Rate, u64),
+        (tick_rate, lead_min, followed, passes): (Rate, u64, &[u16], Passes<'_>),
         stop: &AtomicBool,
     ) {
         let schedule = schedule.schedule();
@@ -617,7 +618,8 @@ impl Replica {
             let tau = crate::tick_ns(tick_rate, 1);
             entries.extend(self.exchange.with(|c, now| {
                 let commands = self.commands.get();
-                leader.inputs(math, c, commands.observed(), (inputs, tau), own, term, now)
+                let inputs = (inputs, tau, followed, passes);
+                leader.inputs(math, c, commands.observed(), inputs, own, term, now)
             }));
             let (unresolved, faulted) = self.exchange.with(|c, now| {
                 (

@@ -762,7 +762,14 @@ fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
         let _stop = Stop(&stop);
         for r in replicas {
             let (splices, stop) = (&splices, &stop);
-            s.spawn(move || r.lead(&capped(), splices, (rate, lead_min), stop));
+            s.spawn(move || {
+                r.lead(
+                    &capped(),
+                    splices,
+                    (rate, lead_min, &[], &|_, _, _| true),
+                    stop,
+                )
+            });
         }
         f()
     })

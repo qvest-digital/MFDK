@@ -51,6 +51,13 @@ pub fn quantise(math: &impl IndexMath, rate: Rate, t: u64) -> u64 {
     math.time_of(rate, math.first_index_from(rate, t))
 }
 
+/// The first tick of `block` indices at `rate` whose start, the time of
+/// its first index, is at or after `at`: where a lane built at the apply
+/// point `at` starts, the same on every replica.
+pub fn start_tick(math: &impl IndexMath, rate: Rate, block: u64, at: u64) -> u64 {
+    math.first_index_from(rate, at).div_ceil(block)
+}
+
 /// The adaptive apply lead, in whole ticks of the reference rate.
 ///
 /// It rises at once to keep the 0.01 % quantile of the slack replicas
@@ -287,6 +294,28 @@ mod tests {
             rate(1000, 1),
             rate(48000, 256),
         ]
+    }
+
+    // An apply point on a tick's start starts that tick; one an instant
+    // past it, the next. Video ticks are one grain, audio ticks a block.
+    #[test]
+    fn a_lane_starts_at_the_first_tick_starting_at_or_after_its_apply_point() {
+        let audio = [(rate(48000, 1), 48), (rate(48000, 1), 1024)];
+        for (r, block) in rates().map(|r| (r, 1)).into_iter().chain(audio) {
+            let i = Harness.first_index_from(r, T0).div_ceil(block) + 3;
+            let start = Harness.time_of(r, i * block);
+            assert_eq!(start_tick(&Harness, r, block, start), i, "{r:?}/{block}");
+            assert_eq!(
+                start_tick(&Harness, r, block, start - 1),
+                i,
+                "{r:?}/{block}"
+            );
+            assert_eq!(
+                start_tick(&Harness, r, block, start + 1),
+                i + 1,
+                "{r:?}/{block}"
+            );
+        }
     }
 
     #[test]

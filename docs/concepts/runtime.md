@@ -131,7 +131,37 @@ raises M to it, never lowers it, from the tick after the open on,
 logged as the `input.margin` event. The
 outputs' W stays at the M of the start. The singleton does not measure
 its inputs' arrival or raise M from it, so an input that arrives later
-than M is filled on every tick. An output that follows an input's geometry is refused.
+than M is filled on every tick.
+
+An output that follows an input's geometry takes it from the input's
+committed flow, so its lane is built only once that flow is committed:
+
+```text
+start: the leader and the arrival observer run (a singleton: its log
+       of one); no lane, no output
+  -> every followed input has a committed flow whose definition passes
+     the frame cap, the followed geometry and `accept`?
+     no:  wait; a signal ends the process, exit 0
+     yes: P = the apply point of the entry that gave the last of them
+  -> build the lane, each followed geometry from its input's definition
+  -> first tick: the first i with T(i) >= P, or, built later, the next
+```
+
+The leader enters a followed input's flow only with its definition,
+stamped warm: at least 50 ms past its floor, so that every replica has
+built by P. Until the lane is built it enters one that the frame cap,
+the followed geometry or `accept` refuses without its definition, so
+the build waits for a flow that passes, and, while no engine has
+processed a tick to estimate from, stamps from its clock. The
+replicated state records the build, P and each followed flow, as the
+entry that completes it applies; the record is never pruned and a
+snapshot carries it. Every replica builds on that record and starts at
+the same tick, also one that restarts or joins after a followed flow
+changed; one that learns of the entry too late starts at its next tick.
+`output.built` logs both. The geometry is taken from the definition's
+media fields, as `accept` judges them, and a later flow that changes it
+leaves the input `Absent`. After a restart that empties the store, the
+lane waits for the flow again.
 
 ## Replicas
 
