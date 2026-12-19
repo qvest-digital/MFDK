@@ -427,6 +427,9 @@ impl Obs {
         if !hold.is_null() {
             m.insert("startHold".into(), hold.clone());
         }
+        if let Some(r) = &self.replica {
+            m.insert("auth".into(), json!({"mode": r.auth_mode.get()}));
+        }
         m
     }
 
@@ -1044,6 +1047,7 @@ mod tests {
         o.set_auth_mode("off");
         let text = o.registry.render();
         assert_eq!((mode(&text, "off"), mode(&text, "none")), (1.0, 0.0));
+        assert_eq!(o.status()["auth"], json!({"mode": "off"}));
         let v = |s: &str| value(&text, s);
         assert_eq!(v("mfdk_replica_role{role=\"leader\"}"), 1.0);
         assert_eq!(v("mfdk_replica_role{role=\"follower\"}"), 0.0);
