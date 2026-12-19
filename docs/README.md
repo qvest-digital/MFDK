@@ -89,5 +89,8 @@ holds.
   descriptor, the `mfdk-chart` library and the objects of each mode.
 - [Images](reference/images.md): the runtime, witness and builder images,
   the self-check and the image smoke.
+- [Kind runner](reference/kind.md): the scratch kind cluster of a
+  checkout, the function releases and their handle, the kind cases and
+  their report.
 - [Observability](reference/observability.md): probes, status pages,
   metrics, the JSON log, dashboards and alert rules.
