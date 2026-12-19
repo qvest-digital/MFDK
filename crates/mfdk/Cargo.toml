@@ -15,6 +15,7 @@ harness = ["mfdk-time/harness"]
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-golden = { path = "../mfdk-golden" }
 mfdk-macros = { path = "../mfdk-macros" }
+mfdk-mxl = { path = "../mfdk-mxl" }
 mfdk-rt = { path = "../mfdk-rt" }
 mfdk-runtime = { path = "../mfdk-runtime" }
 mfdk-time = { path = "../mfdk-time" }
