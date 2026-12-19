@@ -354,8 +354,8 @@ jobs:
       # The examples' binaries run as a pod runs them, on this libmxl.
       - name: Process tests
         run: >-
-          cargo test --locked -p mfdk-example-timecode -p mfdk-example-count --test run
-          -- --include-ignored
+          cargo test --locked -p mfdk-example-timecode -p mfdk-example-count
+          -p mfdk-example-stubdev --test run -- --include-ignored
 
       - name: Dry run
         run: |

@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 2
+#define MFDK_ABI_MINOR 3
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -69,6 +69,8 @@ typedef int32_t mfdk_status;
 #define MFDK_FILLED 1 /* the read failed; the view is the input's fill */
 #define MFDK_MISSING 2 /* no view: the read failed or nothing is there */
 #define MFDK_STOPPED 3 /* the pull host stops: the loop returns */
+#define MFDK_ABSENT_LATER 4 /* provision: the device may appear later; exit 75 */
+#define MFDK_ABSENT_UNMET 5 /* provision: the node cannot meet the declaration; exit 78 */
 #define MFDK_ERR_ARG (-1) /* a NULL pointer, a short struct_size, a bad value */
 #define MFDK_ERR_ABI (-2) /* another ABI major or a newer minor */
 #define MFDK_ERR_PANIC (-3) /* the library failed internally; the handle is dead */
@@ -554,6 +556,74 @@ void* mfdk_tick_signal(mfdk_tick* t) MFDK_NONBLOCKING;
 /* [tick] The reason process gives with MFDK_SUSPECT. reason has static
  * storage duration, such as a string literal. */
 mfdk_status mfdk_tick_suspect(mfdk_tick* t, const char* reason) MFDK_NONBLOCKING;
+
+/* ---- devices -------------------------------------------------------- */
+
+/* What a device runs content on; the backend enters the compatibility
+ * key. */
+typedef uint32_t mfdk_backend;
+#define MFDK_BACKEND_NONE 0
+#define MFDK_BACKEND_ACCELERATOR 1 /* kind and arch */
+#define MFDK_BACKEND_BITSTREAM 2 /* digest */
+
+typedef struct mfdk_device_desc {
+    uint32_t struct_size;
+    const char* resource; /* the node resource */
+    uint32_t count;
+    uint32_t memory_mib; /* 0: none declared */
+    mfdk_backend backend;
+    const char* kind; /* accelerator */
+    const char* arch; /* accelerator */
+    const char* digest; /* bitstream */
+} mfdk_device_desc;
+
+/* [describe] A device the function requests. */
+mfdk_status mfdk_d_device(mfdk_describer* d, const mfdk_device_desc* device);
+
+/* ---- extensions ----------------------------------------------------- */
+
+/* A runtime extension: hooks the runtime calls off every real-time
+ * thread, one at a time, each within its deadline (past it: exit 78):
+ * configure, provision, contribute and start, each phase for every
+ * extension in registration order, then the ticks; drain on a SIGTERM,
+ * the extensions in turn within one budget; stop in reverse registration
+ * order, after the drain or its budget ends. A start that fails stops the
+ * extensions it provisioned. Each call may run on a different thread, so
+ * state a device API keeps per thread does not carry from one hook to the
+ * next. A hook and any thread it starts keep SIGTERM, SIGINT and SIGHUP
+ * blocked, which the runtime waits for itself. A NULL hook does nothing. */
+typedef struct mfdk_registry mfdk_registry;
+
+#define MFDK_EXT_CONTENT_AFFECTING 1u /* the extension changes content */
+
+typedef struct mfdk_ext_v1 {
+    uint32_t struct_size;
+    const char* name;
+    uint32_t flags;
+    uint32_t abi_major; /* MFDK_ABI_MAJOR and MFDK_ABI_MINOR it is built at */
+    uint32_t abi_minor;
+    void* user;
+    /* Checks the configuration section, a JSON object, changing nothing;
+     * anything but MFDK_OK refuses it, the reason in reason. */
+    mfdk_status (*configure)(void* user, const char* section_json, mfdk_buf* reason);
+    /* Allocates and opens devices: MFDK_OK, MFDK_ABSENT_LATER or
+     * MFDK_ABSENT_UNMET, the reason in reason. */
+    mfdk_status (*provision)(void* user, mfdk_buf* reason);
+    void (*contribute)(void* user, mfdk_registry* r);
+    /* Anything but MFDK_OK refuses the start, the reason in reason. */
+    mfdk_status (*start)(void* user, mfdk_buf* reason);
+    void (*drain)(void* user, const char* reason, uint64_t budget_ns);
+    void (*stop)(void* user);
+} mfdk_ext_v1;
+
+/* [describe] Registers ext, which outlives the process. MFDK_ERR_ABI for
+ * another ABI major or a newer minor. */
+mfdk_status mfdk_d_extension(mfdk_describer* d, const mfdk_ext_v1* ext);
+
+/* [contribute] Installs the staging-pool allocation hook: alloc returns len
+ * zeroed bytes, or NULL, and release takes them back. A process has one. */
+mfdk_status mfdk_reg_staging(mfdk_registry* r, void* (*alloc)(void* user, size_t len),
+                             void (*release)(void* user, void* p, size_t len), void* user);
 
 #ifdef __cplusplus
 }

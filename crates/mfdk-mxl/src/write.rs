@@ -9,6 +9,7 @@
 use mfdk_time::rtsan;
 use std::ops::Range;
 use std::ptr;
+use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, fence};
 
 use mxl_sys::{
@@ -16,6 +17,7 @@ use mxl_sys::{
     mxlMutableWrappedMultiBufferSlice,
 };
 
+use mfdk_describe::ext::{Staging, StagingAlloc};
 use mfdk_describe::tick::Samples as Block;
 
 use crate::domain::{Domain, Error, check, continuous};
@@ -56,7 +58,7 @@ pub struct GrainWriter<'d, 'l> {
     size: u32,
     data: bool,
     last: Option<u64>,
-    staging: Vec<Vec<u8>>,
+    staging: Vec<Staging>,
     /// The grain held open: its header and its payload in the slot.
     held: Option<(mxlGrainInfo, *mut u8)>,
 }
@@ -213,10 +215,14 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
     }
 
     /// Takes `depth` staging buffers of one grain each, for a domain whose
-    /// ticks overlap.
-    pub fn stage_depth(&mut self, depth: usize) {
-        let size = self.size as usize;
-        self.staging = (0..depth).map(|_| vec![0; size]).collect();
+    /// ticks overlap, from the hook [`install_staging`] installed or else
+    /// from the heap.
+    pub fn stage_depth(&mut self, depth: usize) -> Result<(), Error> {
+        self.staging = staging_buffers(STAGING.get().copied(), depth, self.size as usize)
+            .ok_or_else(|| Error::Staging {
+                flow: self.id.clone(),
+            })?;
+        Ok(())
     }
 
     /// The staging buffer of tick `index`, zeroed first for a data flow.
@@ -243,14 +249,41 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
     /// [`GrainWriter::stage_depth`].
     pub fn commit_staged(&mut self, index: u64) -> Result<(), WriteError> {
         let n = self.staging.len() as u64;
-        let source = std::mem::take(&mut self.staging[(index % n) as usize]);
+        let staging = std::mem::take(&mut self.staging);
         let result = self.open(index).map(|mut grain| {
-            grain.payload().copy_from_slice(&source);
+            grain
+                .payload()
+                .copy_from_slice(&staging[(index % n) as usize]);
             grain.commit()
         });
-        self.staging[(index % n) as usize] = source;
+        self.staging = staging;
         result?
     }
+}
+
+/// The process's staging-pool allocation hook.
+static STAGING: OnceLock<&'static dyn StagingAlloc> = OnceLock::new();
+
+/// Installs the staging-pool allocation hook every grain writer of the
+/// process takes its staging buffers from. A process has one: `false`
+/// when one is installed already.
+pub fn install_staging(alloc: &'static dyn StagingAlloc) -> bool {
+    STAGING.set(alloc).is_ok()
+}
+
+/// `depth` zeroed buffers of `size` bytes from `hook`, or from the heap
+/// without one; `None` when the hook gives none of that size.
+pub fn staging_buffers(
+    hook: Option<&dyn StagingAlloc>,
+    depth: usize,
+    size: usize,
+) -> Option<Vec<Staging>> {
+    (0..depth)
+        .map(|_| match hook {
+            Some(h) => h.alloc(size).filter(|b| b.len() == size),
+            None => Some(Box::new(vec![0u8; size]) as Staging),
+        })
+        .collect()
 }
 
 impl Grain<'_, '_, '_> {
@@ -473,7 +506,45 @@ impl Drop for SampleWriter<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::copy_fragments;
+    use super::{Staging, StagingAlloc, copy_fragments, staging_buffers};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Hands out marked buffers of the length asked, or of one byte less.
+    struct Marked {
+        given: AtomicUsize,
+        short: bool,
+    }
+
+    impl StagingAlloc for Marked {
+        fn alloc(&self, len: usize) -> Option<Staging> {
+            self.given.fetch_add(1, Ordering::Relaxed);
+            let len = if self.short { len - 1 } else { len };
+            Some(Box::new(vec![7u8; len]))
+        }
+    }
+
+    // The staging buffers come from the allocation hook when there is
+    // one, one per tick in flight; a buffer of another length than a
+    // grain is refused, and without a hook they are zeroed heap memory.
+    #[test]
+    fn staging_buffers_come_from_the_hook() {
+        let hook = Marked {
+            given: AtomicUsize::new(0),
+            short: false,
+        };
+        let buffers = staging_buffers(Some(&hook), 3, 16).unwrap();
+        assert_eq!(hook.given.load(Ordering::Relaxed), 3);
+        assert!(buffers.iter().all(|b| b[..] == [7u8; 16]));
+
+        let short = Marked {
+            given: AtomicUsize::new(0),
+            short: true,
+        };
+        assert!(staging_buffers(Some(&short), 2, 16).is_none());
+
+        let heap = staging_buffers(None, 2, 16).unwrap();
+        assert!(heap.iter().all(|b| b[..] == [0u8; 16]));
+    }
 
     // A block split at one place lands in a range split at another.
     #[test]

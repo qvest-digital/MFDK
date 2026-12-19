@@ -26,6 +26,7 @@ pub use mfdk_describe::describe::{
     Scalar, StateClass, TelemetryType, UiBundle, Verify, Video,
 };
 pub use mfdk_describe::envelope::{Envelope, EnvelopeError, EnvelopeWriter};
+pub use mfdk_describe::ext;
 pub use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, Reject, apply, derive};
 pub use mfdk_describe::signal::{self, Snapshot};
 use mfdk_describe::tick::Entry;

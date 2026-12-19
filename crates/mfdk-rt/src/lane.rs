@@ -2483,7 +2483,7 @@ fn output<'d, 'l>(
             let mut w = domain.grain_writer(&spec.def).map_err(Error::Output)?;
             if depth > 1 {
                 // One tick in flight: at most `depth` ticks are pending.
-                w.stage_depth(usize::from(depth));
+                w.stage_depth(usize::from(depth)).map_err(Error::Output)?;
             }
             (Writer::Grains(Box::new(w)), 0)
         }
