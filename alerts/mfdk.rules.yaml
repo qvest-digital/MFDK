@@ -96,7 +96,23 @@ groups:
         labels: {severity: warning}
       - alert: MfdkRestartWaiting
         expr: max by (namespace, release) (mfdk_lifecycle_state{state="restart_wait"}) == 1
+        for: 5m
         labels: {severity: critical}
+      # A restart empty formed the group within the hour: its replicated
+      # state was lost. A majority of a group's voters lost their stores
+      # at once, or every slot's pod restarted.
+      - alert: MfdkRestartedEmpty
+        expr: |
+          time() - max by (namespace, release) (
+            mfdk_replica_restarted_empty_timestamp_seconds{cause="majority_lost"} > 0
+          ) < 3600
+        labels: {severity: critical}
+      - alert: MfdkRestartedEmpty
+        expr: |
+          time() - max by (namespace, release) (
+            mfdk_replica_restarted_empty_timestamp_seconds{cause="all_restarted"} > 0
+          ) < 3600
+        labels: {severity: warning}
       - alert: MfdkWitnessLate
         expr: max by (namespace, release) (mfdk_witness_late) == 1
         for: 5s

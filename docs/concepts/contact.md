@@ -62,6 +62,7 @@ round trip and not of the period lateness.
 |---|---|
 | `from`, `seq`, `sent_at` | the sender, its period on the TAI clock (above its last report's, across a restart too), its TAI send time |
 | `echo` | the addressee's newest report the sender has: its `seq`, when it arrived, and when the sender last held the addressee silent |
+| `names` | how the sender's newest configuration names the addressee's slot: by the addressee's incarnation, as a voter or a learner; by another incarnation of the slot, as a voter in a half of a joint configuration that lost its majority as the sender heard it; or neither ([Replication](replication.md#restart-empty)) |
 | `silent` | the voters the sender holds silent: none heard for w + D |
 | `committed` | the sender's commit index |
 | `config` | the newest configuration in the sender's log, both halves of a joint one, with its log id |
@@ -73,9 +74,13 @@ round trip and not of the period lateness.
 | `heard` | the newest `own` of each voter the sender hears directly, relayed one hop |
 | `status` | sender's status of its recent ticks per output, in at most 16 runs: held, committed or withheld, with digest, rank and the voters whose silence a commit through counted |
 | `unresolved` | log indices of the entries sender holds unresolved: at most 64 |
+| `standing` | what the restart rules read of the sender: its incarnation's start, group epoch, vote while it may vote by rule 4, whether its pod held a group epoch, whether it leads within its quorum and over a voter majority of the booking, and whether it is its group's Raft leader ([Replication](replication.md#restart-empty)) |
 
-Every field has a fixed capacity. A report is at most 12 KiB: a 4-byte
-little-endian length, then postcard.
+Every field has a fixed capacity. A report is at most 12 KiB: the
+frame header of the log's channels, length and group epoch
+(`docs/concepts/replication.md`), then postcard. A voter in a group
+takes reports of its epoch and of replicas in no group; a replica in no
+group takes every report.
 
 ## The fence
 

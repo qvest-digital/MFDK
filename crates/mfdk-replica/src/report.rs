@@ -1,8 +1,9 @@
 //! The contact report each voter sends every other voter every period.
 //!
 //! Every field has a fixed capacity, so a report is built, encoded and
-//! decoded without allocating. A frame is a 4-byte little-endian length
-//! followed by the report in postcard, at most [`MAX_REPORT`] bytes in all.
+//! decoded without allocating. A frame is the epoch header of
+//! [`crate::wire`] followed by the report in postcard, at most
+//! [`MAX_REPORT`] bytes in all.
 
 use heapless::Vec;
 use openraft::LogId;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::NodeId;
 use crate::decide::Stage;
 use crate::timeline::Slot;
+use crate::wire::HEADER;
 
 /// The most voters in one configuration.
 pub const MEMBERS: usize = 7;
@@ -38,6 +40,19 @@ pub const MAX_REPORT: usize = 12 << 10;
 /// Voter ids, as many as a joint configuration holds.
 pub type Ids = Vec<NodeId, { 2 * MEMBERS }>;
 
+/// How a configuration names a slot, as a voter or a learner.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Names {
+    /// Neither of the others.
+    #[default]
+    Unnamed,
+    /// The incarnation running the slot now.
+    This,
+    /// Another incarnation of the slot, as a voter in a half of a joint
+    /// configuration that lost its majority as the sender heard it.
+    Another,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub from: NodeId,
@@ -49,6 +64,8 @@ pub struct Report {
     pub sent_at: u64,
     /// The addressee's newest report the sender holds.
     pub echo: Option<Echo>,
+    /// How the sender's newest configuration names the addressee's slot.
+    pub names: Names,
     /// The voters the sender holds silent.
     pub silent: Ids,
     /// The newest entry the sender knows committed.
@@ -93,6 +110,28 @@ pub struct Report {
     /// The fault in the function's code the sender halted on, until the
     /// leader's verdict on each command it falls on commits.
     pub fault: Option<Fault>,
+    /// What the restart rules read of the sender.
+    pub standing: Standing,
+}
+
+/// What the restart rules ([`crate::restart`]) read of a report's sender.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// When the sender's incarnation started, on its TAI clock in ns: a
+    /// slot runs a later incarnation than another of a higher one.
+    pub incarnation_seq: u64,
+    /// The sender's group epoch, `None` while it is fresh.
+    pub group_epoch: Option<u64>,
+    /// The sender's vote for a new group's epoch, while rule 4 lets it
+    /// vote: empty, and not held beside a live group.
+    pub vote: Option<Ballot>,
+    /// While it is empty: the sender's pod held a group epoch.
+    pub held: bool,
+    /// The sender leads its group, within its quorum and over a voter
+    /// majority of the booking.
+    pub leads: bool,
+    /// The sender is its group's Raft leader, quorum or not.
+    pub leader: bool,
 }
 
 /// A fault a replica raised in `reduce`, `derive` or `process`.
@@ -163,6 +202,15 @@ pub struct Run {
     pub rank: u8,
     /// The voters whose silence a commit through counted.
     pub silence: Ids,
+}
+
+/// A vote for a new group's epoch: the epoch, and the node id of the
+/// replica that proposed it, which names its incarnation. A proposer's
+/// vote is its own proposal.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ballot {
+    pub epoch: u64,
+    pub proposer: NodeId,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,20 +320,27 @@ pub struct Heard {
     pub own: Own,
 }
 
-/// Writes `report` as one frame at the start of `buf` and returns its
-/// length.
+/// Writes `report` as one frame of group epoch `epoch` at the start of
+/// `buf` and returns its length ([`crate::wire`] has the header).
 ///
 /// ```
-/// use mfdk_replica::report::{MAX_REPORT, Report, decode, encode};
+/// use mfdk_replica::report::{MAX_REPORT, Report, decode, encode, epoch};
 /// let report = Report { from: 2, seq: 9, ..Report::default() };
 /// let mut buf = [0; MAX_REPORT];
-/// let len = encode(&report, &mut buf).unwrap();
+/// let len = encode(&report, 5, &mut buf).unwrap();
+/// assert_eq!(epoch(&buf[..len]), Some(5));
 /// assert_eq!(decode(&buf[..len]).unwrap(), report);
 /// ```
-pub fn encode(report: &Report, buf: &mut [u8; MAX_REPORT]) -> postcard::Result<usize> {
-    let len = postcard::to_slice(report, &mut buf[4..])?.len();
+pub fn encode(report: &Report, epoch: u64, buf: &mut [u8; MAX_REPORT]) -> postcard::Result<usize> {
+    let len = postcard::to_slice(report, &mut buf[HEADER..])?.len();
     buf[..4].copy_from_slice(&(len as u32).to_le_bytes());
-    Ok(4 + len)
+    buf[4..HEADER].copy_from_slice(&epoch.to_le_bytes());
+    Ok(HEADER + len)
+}
+
+/// The group epoch in a frame's header, read without its body.
+pub fn epoch(frame: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(frame.get(4..HEADER)?.try_into().ok()?))
 }
 
 /// Reads the report of one whole frame.
@@ -294,7 +349,7 @@ pub fn decode(frame: &[u8]) -> postcard::Result<Report> {
         .get(..4)
         .map(|l| u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize);
     match len {
-        Some(len) if frame.len() == 4 + len => postcard::from_bytes(&frame[4..]),
+        Some(len) if frame.len() == HEADER + len => postcard::from_bytes(&frame[HEADER..]),
         _ => Err(postcard::Error::DeserializeUnexpectedEnd),
     }
 }
@@ -339,6 +394,7 @@ pub(crate) fn full() -> Report {
             received_at: u64::MAX,
             silent_at: Some(u64::MAX),
         }),
+        names: Names::Another,
         silent: Vec::from_slice(&[u64::MAX; 2 * MEMBERS]).unwrap(),
         committed: Some(id(0)),
         config: Config {
@@ -400,6 +456,17 @@ pub(crate) fn full() -> Report {
             .unwrap();
     }
     r.snapshot_index = Some(u64::MAX);
+    r.standing = Standing {
+        incarnation_seq: u64::MAX,
+        group_epoch: Some(u64::MAX),
+        vote: Some(Ballot {
+            epoch: u64::MAX,
+            proposer: u64::MAX,
+        }),
+        held: true,
+        leads: true,
+        leader: true,
+    };
     for _ in 0..UNITS {
         r.units
             .push(UnitRecord {
@@ -439,15 +506,15 @@ mod tests {
     fn a_full_report_fits_one_frame_and_round_trips() {
         let report = full();
         let mut buf = [0; MAX_REPORT];
-        let len = encode(&report, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_170, 118));
+        let len = encode(&report, u64::MAX, &mut buf).unwrap();
+        assert_eq!((len, MAX_REPORT - len), (12_224, 64));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 
     #[test]
     fn a_frame_cut_short_or_padded_does_not_decode() {
         let mut buf = [0; MAX_REPORT];
-        let len = encode(&full(), &mut buf).unwrap();
+        let len = encode(&full(), 1, &mut buf).unwrap();
         for cut in [0, 3, 4, len / 2, len - 1] {
             assert!(decode(&buf[..cut]).is_err(), "cut at {cut}");
         }
@@ -467,6 +534,7 @@ mod tests {
             r.seq,
             r.sent_at,
             r.echo,
+            r.names,
             &r.silent,
             r.committed,
             &r.config,
@@ -475,6 +543,7 @@ mod tests {
         assert_eq!(body[listed_at], 0, "an empty list's length");
         body[listed_at] = LISTED as u8 + 1;
         let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&0u64.to_le_bytes());
         frame.extend_from_slice(&body);
         assert!(decode(&frame).is_err());
     }

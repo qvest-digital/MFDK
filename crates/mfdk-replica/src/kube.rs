@@ -21,6 +21,10 @@
 //!   read the set and the pod again, then
 //! DELETE /api/v1/namespaces/<ns>/pods/<set>-<ordinal>
 //!   preconditions.uid: the pod judged; the pod's own grace
+//!
+//! the bootstrap marker, slot 0 on an empty store only:
+//! POST /api/v1/namespaces/<ns>/configmaps  name: MFDK_MARKER
+//!   201: created, the first start   409: present, a restart
 //! ```
 
 use std::io;
@@ -67,6 +71,8 @@ pub struct Kube {
     /// The pod's `controller-revision-hash`.
     revision: String,
     ordinal: u32,
+    /// The bootstrap marker ConfigMap's name, `MFDK_MARKER`.
+    marker: Option<String>,
 }
 
 impl Kube {
@@ -123,6 +129,7 @@ impl Kube {
             set,
             revision: need("MFDK_REVISION")?,
             ordinal,
+            marker: var("MFDK_MARKER"),
         }))
     }
 
@@ -242,6 +249,60 @@ impl Kube {
             (Err(e), Ok(_)) => Err(e),
             (Err(_), Err(e)) => Err(e),
         }
+    }
+}
+
+/// The set's bootstrap marker: what tells slot 0 on an empty store the
+/// set's first start from a later one, as the empty store cannot. Slot 0
+/// creates it and initialises the set alone; finding it present, it
+/// joins like any other slot.
+pub trait Marker {
+    /// Creates the marker unless it is present; whether this call created
+    /// it.
+    fn claim(&self) -> impl Future<Output = io::Result<bool>> + Send;
+}
+
+impl Marker for Kube {
+    /// Creates the ConfigMap `MFDK_MARKER` names in the pod's namespace;
+    /// that variable unset is an error.
+    async fn claim(&self) -> io::Result<bool> {
+        let name = self
+            .marker
+            .as_deref()
+            .ok_or_else(|| io::Error::other("MFDK_MARKER is not set"))?;
+        let body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": name},
+        })
+        .to_string();
+        let path = format!("/api/v1/namespaces/{}/configmaps", self.namespace);
+        let (status, answer) = self.request("POST", &path, &body).await?;
+        match status {
+            201 => Ok(true),
+            409 => Ok(false),
+            _ => ok(status, answer).map(|_| false),
+        }
+    }
+}
+
+/// A marker in memory: absent until the first claim. Outside a cluster
+/// nothing durable holds one, so every process starts with it absent;
+/// tests share one across the starts of a slot.
+///
+/// ```
+/// use mfdk_replica::kube::{Marker, Memory};
+/// let marker = Memory::default();
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// assert!(rt.block_on(marker.claim()).unwrap(), "created");
+/// assert!(!rt.block_on(marker.claim()).unwrap(), "present");
+/// ```
+#[derive(Clone, Default)]
+pub struct Memory(Arc<std::sync::atomic::AtomicBool>);
+
+impl Marker for Memory {
+    async fn claim(&self) -> io::Result<bool> {
+        Ok(!self.0.swap(true, std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -520,6 +581,7 @@ mod tests {
                 "MFDK_STATEFULSET" => "tc".into(),
                 "MFDK_POD_NAME" => "tc-2".into(),
                 "MFDK_REVISION" => "tc-1".into(),
+                "MFDK_MARKER" => "tc-bootstrap".into(),
                 _ => return None,
             })
         };
@@ -570,6 +632,34 @@ mod tests {
             assert!(request.contains(&bearer), "{request}");
         }
         assert_eq!(requests.len(), 2);
+    }
+
+    // Slot 0 creates the marker once: the API server's 201 is a first
+    // start, its 409 a marker another start created, and anything else an
+    // error, never taken for either.
+    #[tokio::test]
+    async fn the_marker_is_created_once_and_found_present_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let answers = Mutex::new(vec![(500, "{}"), (409, "{}"), (201, "{}")]);
+        let answer = move |_: &str| {
+            let (status, body) = answers.lock().unwrap().pop().unwrap();
+            (status, body.to_owned())
+        };
+        let (var, requests) = api(dir.path(), answer).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        assert!(kube.claim().await.unwrap(), "created");
+        assert!(!kube.claim().await.unwrap(), "present");
+        assert!(kube.claim().await.is_err(), "a server error");
+        let requests = requests.lock().unwrap();
+        let request = &requests[0];
+        assert!(
+            request.starts_with("POST /api/v1/namespaces/ns/configmaps HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["kind"], "ConfigMap");
+        assert_eq!(body["metadata"]["name"], "tc-bootstrap");
     }
 
     // A request the API server takes and never answers ends at

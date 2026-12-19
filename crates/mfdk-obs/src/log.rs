@@ -88,6 +88,8 @@ pub mod events {
     pub const REPLICA_CORE_REFUSED: Event = event("replica.core_refused", Error);
     pub const REPLICA_COMMITTED_LATE: Event = event("replica.committed_late", Warn);
     pub const REPLICA_RESTART_WAIT: Event = event("replica.restart_wait", Warn);
+    pub const REPLICA_RESTARTED_EMPTY: Event = event("replica.restarted_empty", Error);
+    pub const REPLICA_REJOIN: Event = event("replica.rejoin", Warn);
     pub const REPLICA_NO_MAJORITY_HASH: Event = event("replica.no_majority_hash", Error);
     pub const REPLICA_SHADOW_UNRECORDED: Event = event("replica.shadow_unrecorded", Warn);
     pub const FAULT_RECORD: Event = event("fault.record", Warn);
@@ -134,6 +136,8 @@ pub mod events {
         REPLICA_CORE_REFUSED,
         REPLICA_COMMITTED_LATE,
         REPLICA_RESTART_WAIT,
+        REPLICA_RESTARTED_EMPTY,
+        REPLICA_REJOIN,
         REPLICA_NO_MAJORITY_HASH,
         REPLICA_SHADOW_UNRECORDED,
         FAULT_RECORD,

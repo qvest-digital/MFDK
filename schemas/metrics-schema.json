@@ -296,6 +296,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_restarted_empty_timestamp_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "Unix time the group restarted empty, by why; 0 unless a restart empty formed it",
+      "labels": {"cause": ["majority_lost", "all_restarted"]},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_diverged",
       "type": "gauge",
       "unit": "",

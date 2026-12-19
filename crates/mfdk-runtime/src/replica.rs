@@ -6,8 +6,9 @@
 //! ```text
 //! store (bound to the config hash, exit 78 on another)
 //!   -> log, peer channels, contact exchange (Engine)
-//! slot 0, empty store that never held the set: initialises the set alone
-//! slot 0, store emptied after it held the set: waits for restart empty
+//! slot 0, empty store, bootstrap marker created: initialises the set alone
+//! every other voter, slot 0 finding the marker or holding a restart
+//!   ballot included: waits to be added
 //! leader, every 100 ms: the first timing entry, every peer a learner,
 //!                       promotions by membership::next of learners that
 //!                       report the set's config hash
@@ -34,8 +35,9 @@
 //! MFDK_STORE           the store directory, an in-memory emptyDir
 //! MFDK_PEER_LISTEN     address of the log's listener
 //! MFDK_CONTACT_LISTEN  address of the contact listener
-//! MFDK_PEERS           <node id>=<log address>/<contact address> of every
-//!                      other voter, comma separated
+//! MFDK_PEERS           <slot>=<log address>/<contact address> of every
+//!                      other voter, comma separated: an engine by its
+//!                      ordinal, the witness as `w`
 //! MFDK_TLS_CERT        PEM certificate chain of this voter
 //! MFDK_TLS_KEY         PEM private key
 //! MFDK_TLS_CA          PEM certificate of the instance CA
@@ -55,11 +57,12 @@ use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
-use mfdk_replica::kube::{Kube, Remedy};
+use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
 use mfdk_replica::leader::Leader;
 use mfdk_replica::membership::{self, Learner};
-use mfdk_replica::net::{CoreCall, Endpoint, Network, Refusal, serve};
+use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
 use mfdk_replica::observe::{Requirement, derive as timing_for};
+use mfdk_replica::rejoin::Rejoin;
 use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::{State, StateMachine};
@@ -68,7 +71,7 @@ use mfdk_replica::timeline::{self, Commands};
 use mfdk_replica::verify;
 use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::withhold::{self, Computed, Decision, Unit};
-use mfdk_replica::{Error, NodeId, Raft, node_id};
+use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
@@ -76,7 +79,7 @@ use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
-use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
+use openraft::{EntryPayload, LogId, RaftLogReader, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -174,25 +177,30 @@ pub fn skew(timing: &Timing) -> u64 {
 /// Another voter of the set, as `MFDK_PEERS` lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
-    pub id: NodeId,
+    /// Its slot; the node id of the incarnation running it is the one its
+    /// `Hello` names.
+    pub slot: String,
     /// Its log listener's address.
     pub log: String,
     /// Its contact listener's address.
     pub contact: String,
 }
 
-/// The voters of `list`, `<node id>=<log address>/<contact address>`,
-/// comma separated.
-pub fn peers(list: &str) -> Result<Vec<Peer>, Exit> {
+/// The voters of `list` other than slot `own`: `list` names every voter,
+/// `<slot>=<log address>/<contact address>`, comma separated.
+pub fn peers(list: &str, own: &str) -> Result<Vec<Peer>, Exit> {
     list.split(',')
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty() && p.split_once('=').is_none_or(|(s, _)| s != own))
         .map(|p| {
             let refused =
-                || Exit::refused(format!("MFDK_PEERS: {p:?} is not <id>=<log>/<contact>"));
-            let (id, addrs) = p.split_once('=').ok_or_else(refused)?;
+                || Exit::refused(format!("MFDK_PEERS: {p:?} is not <slot>=<log>/<contact>"));
+            let (slot, addrs) = p.split_once('=').ok_or_else(refused)?;
             let (log, contact) = addrs.split_once('/').ok_or_else(refused)?;
+            if slot.is_empty() {
+                return Err(refused());
+            }
             Ok(Peer {
-                id: id.parse().map_err(|_| refused())?,
+                slot: slot.to_owned(),
                 log: log.to_owned(),
                 contact: contact.to_owned(),
             })
@@ -229,10 +237,11 @@ pub struct Replica {
     /// state of the set's, so it withholds every tick until a join hands
     /// it over on the tick thread, which sets it.
     pub built: Arc<AtomicBool>,
-    /// Slot 0 on a store emptied after it held the set's records: it does
-    /// not start the set again and waits, in no configuration and so
-    /// withholding every tick, for restart empty, which this version does
-    /// not run.
+    /// Slot 0 on an empty store that found the bootstrap marker or holds
+    /// a restart ballot: the set started before, so it does not start it
+    /// again and waits, in no
+    /// configuration and so withholding every tick unless it is added,
+    /// for restart empty.
     pub emptied: bool,
     /// Its place in the set for a departure: an engine, at 2 + W or not,
     /// the grace of its pod and the set's skew budget.
@@ -250,6 +259,8 @@ pub struct Replica {
     /// after it is processed.
     pub recorded: Option<Recorded>,
     refusals: Mutex<UnboundedReceiver<Refusal>>,
+    /// The exit an act of the restart rules stopped the replica with.
+    rejoined: Arc<Mutex<Option<Exit>>>,
     endpoint: Endpoint,
     /// A class-3 joiner's way to its donor.
     network: Network,
@@ -271,19 +282,30 @@ impl Replica {
     /// hash and one holding a command digest this build lacks, exit 78,
     /// takes or draws its incarnation, and starts the log, the peer
     /// channels, the contact exchange and the leader's turn. Slot 0 on an
-    /// empty store that never held the set's records initialises the set;
-    /// every other voter waits to be added.
+    /// empty store holding no restart ballot claims the set's bootstrap
+    /// marker through the API ([`Kube`]); creating it, it initialises the
+    /// set alone under a fresh group epoch. Every other voter, slot 0
+    /// finding the marker present or holding a ballot included, waits to
+    /// be added. Outside a cluster no marker survives
+    /// the process, so slot 0 on an empty store always initialises.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
-        Replica::start_on(tai_now, s, var)
+        #[allow(deprecated)]
+        let provider = Arc::new(ring::default_provider());
+        match Kube::from_env(&var, provider).map_err(Exit::refused)? {
+            Some(kube) => Replica::start_on(tai_now, s, var, &kube),
+            None => Replica::start_on(tai_now, s, var, &Memory::default()),
+        }
     }
 
     /// As [`Replica::start`], its contact exchange on the TAI clock `tai`
-    /// ([`Exchange::start_on`]): a test offsets it.
+    /// ([`Exchange::start_on`]), a test offsetting it, and its bootstrap
+    /// marker `marker`.
     #[doc(hidden)]
     pub fn start_on(
         tai: fn() -> u64,
         s: Setup<'_>,
         var: impl Fn(&str) -> Option<String>,
+        marker: &impl Marker,
     ) -> Result<Replica, Exit> {
         let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
         let component = &s.descriptor["components"][0];
@@ -317,17 +339,12 @@ impl Replica {
         timeline::guard(&store, known.clone()).map_err(exit)?;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
-        let id = node_id(
-            &cluster,
-            &slot,
-            store.incarnation(mfdk_replica::draw).map_err(exit)?,
-        );
+        let identity = store.identity(mfdk_replica::fresh).map_err(exit)?;
+        let id = node_id(&cluster, &slot, identity.incarnation);
         // Read after the incarnation, which empties a store that holds
         // records but no incarnation.
         let fresh = store.is_empty();
-        let emptied = fresh && s.replica.slot == 0 && store.held().map_err(exit)?;
-        let starts = fresh && s.replica.slot == 0 && !emptied;
-        let peers = peers(&need("MFDK_PEERS")?)?;
+        let peers = peers(&need("MFDK_PEERS")?, &slot)?;
         // ring builds with a C compiler alone; its provider has no
         // post-quantum key exchange.
         #[allow(deprecated)]
@@ -356,13 +373,31 @@ impl Replica {
             .enable_all()
             .build()
             .map_err(|e| Exit::error(format!("replica runtime: {e}")))?;
+        // A slot 0 whose restart record holds a ballot voted in restart
+        // empty, so the set started before: it neither claims the marker
+        // nor starts the set again.
+        let starts = fresh
+            && s.replica.slot == 0
+            && store.record().is_none_or(|r| r.vote.is_none())
+            && runtime
+                .block_on(marker.claim())
+                .map_err(|e| Exit::error(format!("bootstrap marker: {e}")))?;
+        let emptied = fresh && s.replica.slot == 0 && !starts;
+        if starts {
+            let record = store.record().unwrap_or_default();
+            let epoch = mfdk_replica::epoch_above(record.heard, mfdk_replica::draw());
+            store.take_epoch(epoch).map_err(exit)?;
+        }
         let hello = Hello {
+            slot: slot.clone(),
+            incarnation_seq: identity.seq,
             node: id,
             wire: WIRE,
             digests: known.clone().into_iter().collect(),
         };
         let joining = fresh && !starts;
         let (endpoint, refusals) = Endpoint::new(hello, joining);
+        let endpoint = endpoint.with_epochs(Epochs::of(&store));
         let commands = Live(Arc::new(Mutex::new(Commands::new(
             known.clone(),
             s.replica.config_hash,
@@ -371,6 +406,7 @@ impl Replica {
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
         let network = Network::new(connector.clone(), endpoint.clone());
         let core_network = network.clone();
+        let lead_network = network.clone();
         let raft = runtime
             .block_on(Raft::new(
                 id,
@@ -394,21 +430,24 @@ impl Replica {
             endpoint.clone(),
         ));
         let unbounded = component["state"]["class"] == "unbounded";
-        let built = !(unbounded && !starts);
+        let built = Arc::new(AtomicBool::new(!(unbounded && !starts)));
         let mut contact = Contact::new(id, Role::Engine, s.timing);
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
         // Default and every engine reports itself built from its start,
         // but for one that misses the set's state.
-        contact.set_built(built, false);
+        contact.set_built(built.load(Ordering::Acquire), false);
         contact.restore(commands.get().observed());
         let exchange = Arc::new(
             Exchange::start_on(
                 tai,
                 contact,
                 raft.clone(),
-                peers.iter().map(|p| (p.id, p.contact.clone())).collect(),
+                peers
+                    .iter()
+                    .map(|p| (p.slot.clone(), p.contact.clone()))
+                    .collect(),
                 contact_listener,
                 (acceptor, connector),
                 endpoint.clone(),
@@ -420,20 +459,47 @@ impl Replica {
         let (snapshots, due) = (store.clone(), raft.clone());
         runtime.spawn(async move { snapshots.snapshot_when_due(due).await });
         if starts {
-            let alone = BTreeMap::from([(id, BasicNode { addr: own_log })]);
+            let member = Member {
+                addr: own_log.clone(),
+                slot: slot.clone(),
+                incarnation_seq: identity.seq,
+            };
+            let alone = BTreeMap::from([(id, member)]);
             runtime
                 .block_on(raft.initialize(alone))
                 .map_err(|e| Exit::error(format!("initialise the set: {e}")))?;
         }
         let target = s.replica.engines as usize + usize::from(s.replica.witness);
+        let engines = (0..s.replica.engines).map(|k| k.to_string());
+        let witness = s
+            .replica
+            .witness
+            .then(|| mfdk_replica::witness::SLOT.to_owned());
+        let booking = engines.chain(witness).collect();
+        let rejoined = Arc::new(Mutex::new(None));
+        let others = peers.iter().map(|p| (p.slot.clone(), p.log.clone()));
+        let logs = others.chain([(slot.clone(), own_log.clone())]).collect();
         let mut lead = Form {
             raft: raft.clone(),
             endpoint: joining.then(|| endpoint.clone()),
+            network: lead_network,
             exchange: exchange.clone(),
             commands: commands.clone(),
             peers: peers.clone(),
             target,
             timing: s.timing,
+            rejoin: Rejoin::new(
+                booking,
+                store.clone(),
+                endpoint.epochs().clone(),
+                slot.clone(),
+                id,
+                identity.seq,
+                true,
+                logs,
+            ),
+            rejoined: rejoined.clone(),
+            built: built.clone(),
         };
         runtime.spawn(async move {
             loop {
@@ -449,8 +515,7 @@ impl Replica {
             exchange,
             commands,
             seen: Mutex::default(),
-            built: Arc::new(AtomicBool::new(built)),
-            emptied,
+            built,
             departure: Set {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,
@@ -462,8 +527,10 @@ impl Replica {
             recorded,
             keys,
             refusals: Mutex::new(refusals),
+            rejoined,
             endpoint,
             network: core_network,
+            emptied,
             peers,
             known,
             config_hash: s.replica.config_hash,
@@ -735,10 +802,11 @@ impl Replica {
             .exchange
             .with(|c, now| c.donor(now))
             .ok_or(Failed::NoCore)?;
+        let slot = self.endpoint.peer(donor).ok_or(Failed::NoCore)?.slot;
         let addr = self
             .peers
             .iter()
-            .find(|p| p.id == donor)
+            .find(|p| p.slot == slot)
             .ok_or(Failed::NoCore)?;
         self.runtime.block_on(async {
             let mut core = std::pin::pin!(self.network.core(donor, &addr.log, request, max));
@@ -774,10 +842,15 @@ impl Replica {
         self.endpoint.donate(cores, max);
     }
 
-    /// The exit the replica's log stopped with, if it did: a write the
-    /// store refused, a full store emptied first, or no wire version in
-    /// common with a peer while joining.
+    /// The exit the replica's log stopped with, if it did: an act of the
+    /// restart rules, a write the store refused, a full store emptied
+    /// first, or no wire version in common with a peer while joining.
     pub fn stopped(&self) -> Option<Exit> {
+        let rejoined = self.rejoined.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = rejoined.clone() {
+            return Some(e);
+        }
+        drop(rejoined);
         if let Err(e) = self.store.stopped() {
             return Some(exit(e));
         }
@@ -887,12 +960,20 @@ struct Form {
     raft: Raft,
     /// A joiner's endpoint, until it joined.
     endpoint: Option<Endpoint>,
+    /// The log's network, whose peers' `Hello`s name their slots.
+    network: Network,
     exchange: Arc<Exchange>,
     commands: Live,
     peers: Vec<Peer>,
     /// The voter count of the booking: the engines, and the witness.
     target: usize,
     timing: Timing,
+    rejoin: Rejoin,
+    /// The exit the restart rules stopped the replica with: it starts
+    /// again on its store, as `store_full` does.
+    rejoined: Arc<Mutex<Option<Exit>>>,
+    /// The replica's [`Replica::built`].
+    built: Arc<AtomicBool>,
 }
 
 impl Form {
@@ -908,8 +989,24 @@ impl Form {
     /// time and never added back, though `MFDK_PEERS` names them
     /// ([`next_voters`]).
     async fn turn(&mut self) {
+        if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
+            return;
+        }
+        if let Err(e) = self.rejoin.period(&self.raft, &self.exchange).await {
+            *self.rejoined.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit(e));
+            return;
+        }
         let m = self.raft.metrics().borrow().clone();
-        let timing_known = !self.commands.get().observed().timing.is_empty();
+        let (timing_known, restarted) = {
+            let commands = self.commands.get();
+            let observed = commands.observed();
+            (!observed.timing.is_empty(), observed.restarted.is_some())
+        };
+        // A group a restart empty formed starts from the default state:
+        // that is the set's state, with no donor to hand one over.
+        if restarted && !self.built.swap(true, Ordering::AcqRel) {
+            self.exchange.with(|c, _| c.set_built(true, false));
+        }
         let caught_up = self.exchange.with(|c, now| {
             let caught_up = c.known_commit().is_some_and(|k| m.last_applied >= Some(k));
             if caught_up {
@@ -937,9 +1034,20 @@ impl Form {
                 floor_ns: now,
                 // Stamped one lead cap ahead, so every voter knows it by
                 // its apply deadline.
-                body: Body::Timing {
-                    timing: self.timing,
-                    apply_ns: now + self.timing.cap,
+                body: match self.rejoin.formed() {
+                    // A group a restart empty formed starts once every
+                    // voter's view of the old one aged out: 2g and w past
+                    // the instant it formed.
+                    Some((cause, formed_ns)) => Body::Restart {
+                        timing: self.timing,
+                        start_ns: formed_ns + 2 * self.timing.g + self.timing.w,
+                        formed_ns,
+                        cause,
+                    },
+                    None => Body::Timing {
+                        timing: self.timing,
+                        apply_ns: now + self.timing.cap,
+                    },
                 },
             };
             if let Ok(bytes) = entry.encode() {
@@ -951,11 +1059,23 @@ impl Form {
         let nodes: BTreeSet<NodeId> = membership.nodes().map(|(id, _)| *id).collect();
         let scaled_in: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
         let added = |id: &NodeId| nodes.contains(id) || scaled_in.contains(id);
-        for p in self.peers.iter().filter(|p| !added(&p.id)) {
-            let node = BasicNode {
-                addr: p.log.clone(),
+        for p in &self.peers {
+            if self.exchange.peer_of(&p.slot).is_some_and(|id| added(&id)) {
+                continue;
+            }
+            // Its node id and incarnation are what its Hello says.
+            let Ok(hello) = self.network.hello(&p.slot, &p.log).await else {
+                continue;
             };
-            let _ = self.raft.add_learner(p.id, node, false).await;
+            if added(&hello.node) {
+                continue;
+            }
+            let node = Member {
+                addr: p.log.clone(),
+                slot: hello.slot,
+                incarnation_seq: hello.incarnation_seq,
+            };
+            let _ = self.raft.add_learner(hello.node, node, false).await;
         }
         let last = m.last_log_index;
         let matched = |id: &NodeId| {
@@ -1572,30 +1692,49 @@ mod tests {
         assert!(command_keys(&json!({})).is_empty());
     }
 
-    // MFDK_PEERS lists every other voter by node id, with its log and its
+    // MFDK_PEERS lists every other voter by slot, with its log and its
     // contact address; anything else refuses the start.
     #[test]
-    fn peers_are_read_by_node_id() {
-        let list = peers("7=10.0.0.1:7000/10.0.0.1:7001,9=h:1/h:2").unwrap();
+    fn peers_are_read_by_slot() {
+        let list = peers("1=10.0.0.1:7000/10.0.0.1:7001,w=h:1/h:2", "0").unwrap();
         assert_eq!(
             list,
             [
                 Peer {
-                    id: 7,
+                    slot: "1".into(),
                     log: "10.0.0.1:7000".into(),
                     contact: "10.0.0.1:7001".into(),
                 },
                 Peer {
-                    id: 9,
+                    slot: "w".into(),
                     log: "h:1".into(),
                     contact: "h:2".into(),
                 },
             ]
         );
-        assert_eq!(peers("").unwrap(), []);
-        for bad in ["7=h:1", "x=h:1/h:2", "h:1/h:2"] {
-            assert_eq!(peers(bad).unwrap_err().code, crate::exit::REFUSED, "{bad}");
+        assert_eq!(peers("", "0").unwrap(), []);
+        for bad in ["7=h:1", "=h:1/h:2", "h:1/h:2"] {
+            assert_eq!(
+                peers(bad, "0").unwrap_err().code,
+                crate::exit::REFUSED,
+                "{bad}"
+            );
         }
+    }
+
+    // The chart renders one list of every voter, the reader's own slot
+    // included, at n and at 2w; each engine reads the others, the witness
+    // at 2w with its log address too.
+    #[test]
+    fn an_engine_reads_the_charts_list_without_its_own_slot() {
+        let at = |s: &str| format!("{s}=p-{s}.svc:9443/p-{s}.svc:9444");
+        let slots = |list: &[Peer]| list.iter().map(|p| p.slot.clone()).collect::<Vec<_>>();
+        let n3 = ["0", "1", "2"].map(at).join(",");
+        assert_eq!(slots(&peers(&n3, "1").unwrap()), ["0", "2"]);
+        let w2 = ["0", "1", "w"].map(at).join(",");
+        let list = peers(&w2, "0").unwrap();
+        assert_eq!(slots(&list), ["1", "w"]);
+        assert_eq!(list[1].log, "p-w.svc:9443");
     }
 
     // A set starts at w 8 ms and the descriptor's clock guard, 6 ms when it

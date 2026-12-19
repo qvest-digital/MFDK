@@ -374,6 +374,16 @@ pub enum Body {
         slot: crate::timeline::Slot,
         void: Option<(crate::decide::Stage, u64)>,
     },
+    /// The first entry of a group a restart empty formed, in place of the
+    /// first timing entry: the set's timing from `start_ns` on, the
+    /// instant its proposer formed it and why. An engine that applies it
+    /// counts its function's default state as the set's.
+    Restart {
+        timing: crate::contact::Timing,
+        start_ns: u64,
+        formed_ns: u64,
+        cause: crate::restart::Cause,
+    },
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -429,6 +439,7 @@ impl Body {
             Body::UnitVerdict { .. } | Body::ClockVerdict { .. } => None,
             Body::FaultVerdict { void, .. } => void.map(|(_, apply_ns)| apply_ns),
             Body::Departure(d) => Some(d.apply_ns),
+            Body::Restart { start_ns, .. } => Some(*start_ns),
             Body::Timing { apply_ns, .. }
             | Body::InputLiveness { apply_ns, .. }
             | Body::InputHistory { apply_ns, .. }
@@ -442,7 +453,7 @@ impl Body {
     /// commit.
     pub fn change_at(&self) -> Option<(u64, Option<crate::contact::Timing>)> {
         let raise = match self {
-            Body::Timing { timing, .. } => Some(*timing),
+            Body::Timing { timing, .. } | Body::Restart { timing, .. } => Some(*timing),
             Body::Departure(_) => return None,
             _ => None,
         };

@@ -54,7 +54,7 @@ tests:
     asserts:
       - equal: &witnessTemplate
           path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
-          value: d5ba8c70a2e931593d8cdbf9f21b2f00a0703e790898be9e4592a855c365a7d9
+          value: 0f16d68604822c516e1509615345a3b7ebdcbb2a6c972546456e4c27545685e2
   - it: keeps the witness pod template across an image and a config change
     set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
     documentSelector: *witness
@@ -107,8 +107,8 @@ tests:
     documentSelector: *engine
     asserts:
       - equal: {path: spec.template.spec.runtimeClassName, value: rt}
-  # Both lists name every voter, the reader itself included; the
-  # witness's names the contact listeners only.
+  # Engines and the witness read one list of every voter, the reader
+  # itself included, each by its log and contact address.
   - it: gives the engines every voter's log and contact address
     documentSelector: *engine
     asserts:
@@ -124,7 +124,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: MFDK_PEERS
-            value: "0=r-tcgen-0.r-tcgen-peers.ns1.svc:9444,1=r-tcgen-1.r-tcgen-peers.ns1.svc:9444,w=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9444"
+            value: "0=r-tcgen-0.r-tcgen-peers.ns1.svc:9443/r-tcgen-0.r-tcgen-peers.ns1.svc:9444,1=r-tcgen-1.r-tcgen-peers.ns1.svc:9443/r-tcgen-1.r-tcgen-peers.ns1.svc:9444,w=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9443/r-tcgen-w-0.r-tcgen-peers.ns1.svc:9444"
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: MFDK_CLUSTER_ID, value: ns1/r-tcgen}

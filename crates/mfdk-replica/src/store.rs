@@ -12,9 +12,16 @@
 //! <dir>/config      the config hash the store is bound to, written once
 //! <dir>/log         frames: votes, entries, truncations, the purge point
 //! <dir>/snapshot    one frame of snapshot metadata, then the state bytes
-//! <dir>/incarnation the voter's incarnation, once drawn
-//! <dir>/held        written when the store is emptied holding records, never removed
+//! <dir>/restart     the restart record, which survives emptying
+//! <dir>/epoch       the group epoch the log's records belong to
 //! ```
+//!
+//! The log, vote, snapshot and group epoch are the store's Raft records;
+//! a store without them is fresh. The restart record holds the voter's
+//! incarnation, the highest epochs it heard, its vote and floor, and
+//! whether the pod ever held a group epoch. Each is written before the
+//! voter reports it, so a container restart neither lowers a vote nor
+//! forgets an epoch.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -28,23 +35,24 @@ use tokio::sync::Notify;
 
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{
-    AnyError, BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend,
-    RaftLogReader, SnapshotMeta, StorageError, StorageIOError, Vote,
+    AnyError, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend, RaftLogReader,
+    SnapshotMeta, StorageError, StorageIOError, Vote,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::report::Ballot;
 use crate::wire::{frame, unframe};
-use crate::{Error, NodeId, TypeConfig};
+use crate::{Error, Member, NodeId, TypeConfig};
 
 /// The one storage format of this build.
-const FORMAT: &str = "mfdk-replica-store 1\n";
+const FORMAT: &str = "mfdk-replica-store 2\n";
 
 const FORMAT_FILE: &str = "format";
 const CONFIG_FILE: &str = "config";
 const LOG_FILE: &str = "log";
 const SNAPSHOT_FILE: &str = "snapshot";
-const INCARNATION_FILE: &str = "incarnation";
-const HELD_FILE: &str = "held";
+const RESTART_FILE: &str = "restart";
+const EPOCH_FILE: &str = "epoch";
 
 /// A function's maximum state size when it declares none: the product
 /// state as the state codec encodes it.
@@ -88,7 +96,7 @@ pub const fn store_bound(max_state: u64) -> u64 {
     2 * (max_state + MFDK_STATE_MAX) + COMPACTION_BYTES
 }
 
-type Snapshot = (SnapshotMeta<NodeId, BasicNode>, Vec<u8>);
+type Snapshot = (SnapshotMeta<NodeId, Member>, Vec<u8>);
 
 /// A check of an entry's body before the store keeps it.
 type Guard = Box<dyn Fn(&[u8]) -> Result<(), Error> + Send>;
@@ -129,6 +137,43 @@ enum Record {
     Purged(LogId<NodeId>),
 }
 
+/// A voter's incarnation: the random value its node id hashes, and its
+/// start on its own TAI clock, in ns, which orders the incarnations of a
+/// slot.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub incarnation: u64,
+    pub seq: u64,
+}
+
+/// A vote for another replica's proposal, which bars the voter from
+/// every group below its epoch: the ballot and the proposer's slot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Floor {
+    pub ballot: Ballot,
+    pub slot: String,
+}
+
+/// What survives emptying the store.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestartRecord {
+    /// `None` once the store was emptied in place: the next start draws a
+    /// fresh incarnation.
+    pub identity: Option<Identity>,
+    /// The highest epoch heard, a vote's included; 0 for none.
+    pub heard: u64,
+    /// The highest group epoch heard, in a message or a refusal; 0 for
+    /// none.
+    pub heard_group: u64,
+    /// This voter's vote for a new group's epoch.
+    pub vote: Option<Ballot>,
+    /// The vote for another replica's proposal that bars this voter from
+    /// every group of a lower epoch.
+    pub floor: Option<Floor>,
+    /// The pod has held a group epoch.
+    pub held: bool,
+}
+
 /// A voter's store. Clones share it.
 #[derive(Clone)]
 pub struct Store {
@@ -139,6 +184,10 @@ pub struct Store {
 struct Inner {
     dir: PathBuf,
     bound: u64,
+    /// The restart record, `None` before the first incarnation is drawn.
+    record: Option<RestartRecord>,
+    /// The group epoch of the Raft records.
+    epoch: Option<u64>,
     log: File,
     log_bytes: u64,
     snapshot_bytes: u64,
@@ -202,9 +251,33 @@ impl Store {
             Err(e) => return Err(e.into()),
         }
 
+        let record = match fs::read(dir.join(RESTART_FILE)) {
+            Ok(bytes) => {
+                Some(
+                    postcard::from_bytes(&bytes).map_err(|_| Error::StoreUnreadable {
+                        file: RESTART_FILE,
+                        offset: 0,
+                    })?,
+                )
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let epoch = match fs::read(dir.join(EPOCH_FILE)) {
+            Ok(bytes) => Some(u64::from_le_bytes(bytes.try_into().map_err(|_| {
+                Error::StoreUnreadable {
+                    file: EPOCH_FILE,
+                    offset: 0,
+                }
+            })?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         let mut inner = Inner {
             dir: dir.to_path_buf(),
             bound,
+            record,
+            epoch,
             log: OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -245,12 +318,17 @@ impl Store {
                 .open(dir.join(LOG_FILE))?
                 .set_len(whole)?;
         }
+        // A group epoch without records is one taken or left part way:
+        // the store is fresh.
+        if inner.is_empty() && inner.epoch.take().is_some() {
+            remove(dir, EPOCH_FILE)?;
+        }
         for name in [
             LOG_FILE,
             SNAPSHOT_FILE,
             CONFIG_FILE,
-            INCARNATION_FILE,
-            HELD_FILE,
+            RESTART_FILE,
+            EPOCH_FILE,
         ] {
             match fs::remove_file(dir.join(format!("{name}.tmp"))) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
@@ -295,21 +373,55 @@ impl Store {
         self.lock().is_empty()
     }
 
-    /// Whether the store was emptied while it held a vote, an entry or a
-    /// snapshot. An empty store that held them is one emptied in place,
-    /// never one that holds no set's records yet. A record that cannot be
-    /// read is an error, never taken for none.
+    /// The restart record, `None` before an incarnation was drawn.
+    pub fn record(&self) -> Option<RestartRecord> {
+        self.lock().record.clone()
+    }
+
+    /// The group epoch the store's Raft records belong to; `None` on a
+    /// fresh store.
+    pub fn group_epoch(&self) -> Option<u64> {
+        self.lock().epoch
+    }
+
+    /// Takes `epoch` as the group epoch of the records to come, and
+    /// records that the pod held one. A store that holds records of
+    /// another epoch is not fresh and takes none: it leaves its group
+    /// first ([`Store::leave`]).
     ///
     /// ```
-    /// use mfdk_replica::store::Store;
+    /// use mfdk_replica::store::{Identity, Store};
     /// let dir = tempfile::tempdir().unwrap();
     /// let store = Store::open(dir.path(), 1 << 20).unwrap();
-    /// store.incarnation(|| 7).unwrap();
-    /// store.empty().unwrap();
-    /// assert!(!store.held().unwrap(), "it held nothing");
+    /// store.identity(|| Identity { incarnation: 7, seq: 1 }).unwrap();
+    /// store.take_epoch(9).unwrap();
+    /// assert_eq!(store.group_epoch(), Some(9));
+    /// assert!(store.record().unwrap().held);
     /// ```
-    pub fn held(&self) -> Result<bool, Error> {
-        Ok(self.lock().dir.join(HELD_FILE).try_exists()?)
+    pub fn take_epoch(&self, epoch: u64) -> Result<(), Error> {
+        let mut g = self.lock();
+        match g.epoch {
+            Some(e) if e == epoch => return Ok(()),
+            Some(e) => {
+                let e = format!("the store holds group epoch {e}, not {epoch}");
+                return Err(io::Error::other(e).into());
+            }
+            None => {}
+        }
+        g.update(|r| {
+            r.held = true;
+            r.heard = r.heard.max(epoch);
+            r.heard_group = r.heard_group.max(epoch);
+        })?;
+        write_by_rename(&g.dir, EPOCH_FILE, &epoch.to_le_bytes())?;
+        g.epoch = Some(epoch);
+        Ok(())
+    }
+
+    /// Changes the restart record by `f`, written before it returns. The
+    /// store must hold a record ([`Store::identity`]).
+    pub fn update(&self, f: impl FnOnce(&mut RestartRecord)) -> Result<(), Error> {
+        self.lock().update(f)
     }
 
     /// Whether a write was refused for the bound. openraft stops at the
@@ -378,7 +490,7 @@ impl Store {
     /// replace it.
     pub(crate) fn save_snapshot(
         &self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
+        meta: &SnapshotMeta<NodeId, Member>,
         data: &[u8],
     ) -> Result<(), Error> {
         let mut g = self.lock();
@@ -417,66 +529,75 @@ impl Store {
         self.lock().every = bytes;
     }
 
-    /// This voter's incarnation: the one the store records, or else
-    /// `draw()`, recorded before it is returned. A store that records none
-    /// is emptied first ([`Store::empty`]): nothing tells which voter acked
-    /// what it holds.
+    /// This voter's incarnation: the one the restart record holds, or
+    /// else `draw()`, recorded before it is returned. A store whose record
+    /// holds none is emptied first ([`Store::empty`]): nothing tells which
+    /// voter acked what it holds. A fresh incarnation keeps the highest
+    /// epochs heard and `held`, and starts with no vote and no floor.
     ///
     /// ```
-    /// use mfdk_replica::store::Store;
+    /// use mfdk_replica::store::{Identity, Store};
     /// let dir = tempfile::tempdir().unwrap();
     /// let store = Store::open(dir.path(), 1 << 20).unwrap();
-    /// assert_eq!(store.incarnation(|| 7).unwrap(), 7);
-    /// assert_eq!(store.incarnation(|| 8).unwrap(), 7);
+    /// let first = Identity { incarnation: 7, seq: 1 };
+    /// assert_eq!(store.identity(|| first).unwrap(), first);
+    /// assert_eq!(store.identity(|| unreachable!()).unwrap(), first);
     /// store.empty().unwrap();
-    /// assert_eq!(store.incarnation(|| 8).unwrap(), 8);
+    /// let second = Identity { incarnation: 8, seq: 2 };
+    /// assert_eq!(store.identity(|| second).unwrap(), second);
     /// ```
-    pub fn incarnation(&self, draw: impl FnOnce() -> u64) -> Result<u64, Error> {
-        let dir = self.lock().dir.clone();
-        match fs::read(dir.join(INCARNATION_FILE)) {
-            Ok(found) => {
-                let bytes = found.try_into().map_err(|_| Error::StoreUnreadable {
-                    file: INCARNATION_FILE,
-                    offset: 0,
-                })?;
-                Ok(u64::from_le_bytes(bytes))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.empty()?;
-                let drawn = draw();
-                write_by_rename(&dir, INCARNATION_FILE, &drawn.to_le_bytes())?;
-                Ok(drawn)
-            }
-            Err(e) => Err(e.into()),
+    pub fn identity(&self, draw: impl FnOnce() -> Identity) -> Result<Identity, Error> {
+        if let Some(identity) = self.lock().record.as_ref().and_then(|r| r.identity) {
+            return Ok(identity);
         }
+        self.empty()?;
+        let drawn = draw();
+        let mut g = self.lock();
+        let record = g.record.clone().unwrap_or_default();
+        g.write_record(RestartRecord {
+            identity: Some(drawn),
+            ..record
+        })?;
+        Ok(drawn)
     }
 
-    /// Empties the store in place: its incarnation, snapshot, log and vote
-    /// go, in that order, its format and config hash stay. The voter exits
-    /// next, and its next start draws a fresh incarnation, so it never
-    /// answers as the voter that acked what the store held. A store that
-    /// holds a vote, an entry or a snapshot records that first
-    /// ([`Store::held`]), and no emptying removes the record.
+    /// Empties the store in place, as `store_full` and `log_stranded` do:
+    /// its incarnation, vote and floor go from the restart record, then
+    /// its group epoch, snapshot, log and Raft vote; the highest epochs
+    /// heard and `held` stay, and so do its format and config hash. The
+    /// voter exits next, and its next start draws a fresh incarnation, so
+    /// it never answers as the voter that acked what the store held.
     pub fn empty(&self) -> Result<(), Error> {
         let mut g = self.lock();
-        if !g.is_empty() {
-            write_by_rename(&g.dir, HELD_FILE, &[])?;
+        if g.record.is_some() {
+            g.update(|r| {
+                r.identity = None;
+                r.vote = None;
+                r.floor = None;
+            })?;
         }
-        for name in [INCARNATION_FILE, SNAPSHOT_FILE] {
-            match fs::remove_file(g.dir.join(name)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        g.log.set_len(0)?;
-        g.log_bytes = 0;
-        g.snapshot_bytes = 0;
-        g.vote = None;
-        g.purged = None;
-        g.entries.clear();
-        g.snapshot = None;
-        g.since = (0, 0);
-        Ok(())
+        g.clear()
+    }
+
+    /// Empties the store's Raft records for a restart empty: its group
+    /// epoch, snapshot, log and Raft vote. The restart record stays whole,
+    /// the incarnation included: every message carries the epoch, so the
+    /// epoch, not the id, separates the voter from the group it leaves.
+    ///
+    /// ```
+    /// use mfdk_replica::store::{Identity, Store};
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let store = Store::open(dir.path(), 1 << 20).unwrap();
+    /// let id = Identity { incarnation: 7, seq: 1 };
+    /// store.identity(|| id).unwrap();
+    /// store.take_epoch(9).unwrap();
+    /// store.leave().unwrap();
+    /// assert_eq!(store.group_epoch(), None);
+    /// assert_eq!(store.identity(|| unreachable!()).unwrap(), id);
+    /// assert_eq!(store.record().unwrap().heard_group, 9);
+    /// ```
+    pub fn leave(&self) -> Result<(), Error> {
+        self.lock().clear()
     }
 
     /// Whether the next snapshot is due: [`SNAPSHOT_BYTES`] of log, or
@@ -658,6 +779,41 @@ impl Drop for PurgeHold {
 }
 
 impl Inner {
+    /// Removes the Raft records, the group epoch last: an epoch found
+    /// without records at the next open is dropped there.
+    fn clear(&mut self) -> Result<(), Error> {
+        remove(&self.dir, SNAPSHOT_FILE)?;
+        self.log.set_len(0)?;
+        self.log_bytes = 0;
+        self.snapshot_bytes = 0;
+        self.vote = None;
+        self.purged = None;
+        self.entries.clear();
+        self.snapshot = None;
+        self.since = (0, 0);
+        remove(&self.dir, EPOCH_FILE)?;
+        self.epoch = None;
+        Ok(())
+    }
+
+    fn write_record(&mut self, record: RestartRecord) -> Result<(), Error> {
+        if self.record.as_ref() != Some(&record) {
+            let bytes = postcard::to_stdvec(&record).map_err(io::Error::other)?;
+            write_by_rename(&self.dir, RESTART_FILE, &bytes)?;
+            self.record = Some(record);
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, f: impl FnOnce(&mut RestartRecord)) -> Result<(), Error> {
+        let mut record = self
+            .record
+            .clone()
+            .ok_or_else(|| io::Error::other("the store holds no restart record"))?;
+        f(&mut record);
+        self.write_record(record)
+    }
+
     fn is_empty(&self) -> bool {
         self.vote.is_none()
             && self.purged.is_none()
@@ -773,6 +929,13 @@ impl Inner {
     }
 }
 
+fn remove(dir: &Path, name: &str) -> io::Result<()> {
+    match fs::remove_file(dir.join(name)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn write_by_rename(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
     fs::write(&tmp, bytes)?;
@@ -879,7 +1042,7 @@ mod tests {
         }
     }
 
-    fn snapshot_meta(index: u64) -> SnapshotMeta<NodeId, BasicNode> {
+    fn snapshot_meta(index: u64) -> SnapshotMeta<NodeId, Member> {
         SnapshotMeta {
             last_log_id: Some(entry(index, b"").log_id),
             snapshot_id: format!("at-{index}"),
@@ -971,15 +1134,16 @@ mod tests {
         store.bind_config(&[1; 32]).unwrap();
     }
 
+    // The format before the restart record is another format.
     #[test]
     fn another_format_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("format"), "mfdk-replica-store 2\n").unwrap();
+        fs::write(dir.path().join("format"), "mfdk-replica-store 1\n").unwrap();
         fs::write(dir.path().join("log"), b"anything").unwrap();
         let before = files(dir.path());
 
         let err = Store::open(dir.path(), 1 << 20).err().unwrap();
-        assert!(matches!(&err, Error::StoreFormat { found } if found == "mfdk-replica-store 2"));
+        assert!(matches!(&err, Error::StoreFormat { found } if found == "mfdk-replica-store 1"));
         assert_eq!(err.exit_code(), 78);
         assert_eq!(files(dir.path()), before);
     }
@@ -1439,7 +1603,11 @@ mod tests {
     fn an_emptied_store_draws_a_fresh_incarnation_and_saves_report_their_entry() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 4 << 20).unwrap();
-        assert_eq!(store.incarnation(|| 1).unwrap(), 1);
+        let id = |incarnation| Identity {
+            incarnation,
+            seq: 1,
+        };
+        assert_eq!(store.identity(|| id(1)).unwrap(), id(1));
         store.snapshot_every(1 << 10);
         store.keep(vec![entry(1, &[0; 600])]).unwrap();
         assert!(!store.snapshot_due());
@@ -1463,38 +1631,97 @@ mod tests {
         drop(store);
         let store = Store::open(dir.path(), 4 << 20).unwrap();
         assert!(store.is_empty(), "nothing comes back after a restart");
-        assert_eq!(store.incarnation(|| 2).unwrap(), 2);
+        assert_eq!(store.identity(|| id(2)).unwrap(), id(2));
     }
 
-    // A store emptied while it holds records keeps that it held them
-    // across a reopen and every later emptying, so an emptied store is
-    // never taken for one that holds no set's records yet.
+    // The restart record survives every emptying. A restart empty keeps
+    // the incarnation, vote and floor; an emptying in place draws a fresh
+    // incarnation with no vote and no floor; both keep the epochs heard
+    // and that the pod held a group epoch, across a reopen.
     #[test]
-    fn an_emptied_store_keeps_that_it_held_records() {
+    fn the_restart_record_survives_emptying() {
+        use crate::report::Ballot;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 1 << 20).unwrap();
-        store.incarnation(|| 1).unwrap();
+        let id = |incarnation| Identity {
+            incarnation,
+            seq: incarnation,
+        };
+        store.identity(|| id(1)).unwrap();
+        store.take_epoch(9).unwrap();
         store.keep(vec![entry(1, b"a")]).unwrap();
-        store.empty().unwrap();
-        assert!(store.held().unwrap());
+        let ballot = Ballot {
+            epoch: 20,
+            proposer: 4,
+        };
+        let floor = Floor {
+            ballot,
+            slot: "1".into(),
+        };
+        store
+            .update(|r| {
+                r.vote = Some(ballot);
+                r.floor = Some(floor.clone());
+                r.heard = 20;
+            })
+            .unwrap();
+        store.leave().unwrap();
         drop(store);
         let store = Store::open(dir.path(), 1 << 20).unwrap();
-        assert!(store.is_empty() && store.held().unwrap());
-        assert_eq!(store.incarnation(|| 2).unwrap(), 2);
+        assert!(store.is_empty() && store.group_epoch().is_none());
+        let kept = RestartRecord {
+            identity: Some(id(1)),
+            heard: 20,
+            heard_group: 9,
+            vote: Some(ballot),
+            floor: Some(floor),
+            held: true,
+        };
+        assert_eq!(store.record(), Some(kept.clone()));
+
         store.empty().unwrap();
-        assert!(store.held().unwrap());
+        drop(store);
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        assert_eq!(store.identity(|| id(2)).unwrap(), id(2));
+        let fresh = RestartRecord {
+            identity: Some(id(2)),
+            vote: None,
+            floor: None,
+            ..kept
+        };
+        assert_eq!(store.record(), Some(fresh));
     }
 
-    // A record of having held records that cannot be read is an error,
-    // exit 1: taken for none, it would let slot 0 start a set alone on a
-    // store emptied in place.
+    // Records without the group epoch are a store that took an epoch and
+    // stored nothing, or left part way: an epoch alone is dropped at open,
+    // so the store is fresh.
     #[test]
-    fn an_unreadable_held_record_is_an_error() {
+    fn an_epoch_without_records_is_dropped_at_open() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), 1 << 20).unwrap();
-        // A link to itself: reading it fails with ELOOP, not NotFound.
-        std::os::unix::fs::symlink(HELD_FILE, dir.path().join(HELD_FILE)).unwrap();
-        let e = store.held().expect_err("an unreadable record");
-        assert_eq!(e.exit_code(), 1, "{e}");
+        store
+            .identity(|| Identity {
+                incarnation: 1,
+                seq: 1,
+            })
+            .unwrap();
+        store.take_epoch(9).unwrap();
+        assert_eq!(store.group_epoch(), Some(9));
+        drop(store);
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        assert_eq!(store.group_epoch(), None);
+        assert!(!dir.path().join(EPOCH_FILE).exists());
+    }
+
+    // A restart record that cannot be read is refused, exit 78, and kept:
+    // taken for none, it would lower a vote or forget an epoch.
+    #[test]
+    fn an_unreadable_restart_record_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Store::open(dir.path(), 1 << 20).unwrap());
+        std::fs::write(dir.path().join(RESTART_FILE), [0xff; 3]).unwrap();
+        let e = Store::open(dir.path(), 1 << 20).err().unwrap();
+        assert_eq!(e.exit_code(), 78, "{e}");
+        assert!(dir.path().join(RESTART_FILE).exists());
     }
 }

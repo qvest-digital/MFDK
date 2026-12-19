@@ -12,7 +12,7 @@ use std::time::Duration;
 use mfdk_replica::quorum::{CheckQuorum, check};
 use mfdk_replica::state::StateMachine;
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Store, store_bound};
-use mfdk_replica::{NodeId, Raft, TypeConfig, config};
+use mfdk_replica::{Member, NodeId, Raft, TypeConfig, config};
 use openraft::error::{
     InitializeError, InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError,
     Unreachable,
@@ -24,7 +24,7 @@ use openraft::raft::{
 };
 use openraft::storage::{RaftStateMachine, Snapshot};
 use openraft::{
-    BasicNode, Entry, LogId, OptionalSend, ServerState, SnapshotMeta, SnapshotPolicy, StorageError,
+    Entry, LogId, OptionalSend, ServerState, SnapshotMeta, SnapshotPolicy, StorageError,
     StoredMembership,
 };
 use tempfile::TempDir;
@@ -79,7 +79,7 @@ struct Net(NodeId, Router);
 impl RaftNetworkFactory<TypeConfig> for Net {
     type Network = Client;
 
-    async fn new_client(&mut self, to: NodeId, _: &BasicNode) -> Client {
+    async fn new_client(&mut self, to: NodeId, _: &Member) -> Client {
         Client {
             from: self.0,
             to,
@@ -89,7 +89,7 @@ impl RaftNetworkFactory<TypeConfig> for Net {
 }
 
 type Rpc<T, E = openraft::error::Infallible> =
-    Result<T, RPCError<NodeId, BasicNode, RaftError<NodeId, E>>>;
+    Result<T, RPCError<NodeId, Member, RaftError<NodeId, E>>>;
 
 impl RaftNetwork<TypeConfig> for Client {
     async fn append_entries(
@@ -346,9 +346,10 @@ async fn compact(raft: &Raft) {
         .unwrap();
 }
 
-fn node(id: NodeId) -> BasicNode {
-    BasicNode {
+fn node(id: NodeId) -> Member {
+    Member {
         addr: id.to_string(),
+        ..Default::default()
     }
 }
 
@@ -385,7 +386,7 @@ impl RaftStateMachine<TypeConfig> for NoSnapshot {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>>
+    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, Member>), StorageError<NodeId>>
     {
         self.0.applied_state().await
     }
@@ -410,7 +411,7 @@ impl RaftStateMachine<TypeConfig> for NoSnapshot {
 
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
+        meta: &SnapshotMeta<NodeId, Member>,
         s: Box<mfdk_replica::state::SnapshotBytes>,
     ) -> Result<(), StorageError<NodeId>> {
         self.0.install_snapshot(meta, s).await

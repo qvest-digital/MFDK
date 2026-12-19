@@ -40,18 +40,23 @@ pub enum Error {
     /// openraft stopped on a write or apply the store refused, which
     /// recorded the code to exit with ([`crate::store::Store::exit_code`]).
     Stopped(u8),
+    /// The restart rules stopped the replica on its emptied store, to
+    /// start again and join fresh: a designed rejoin, named by its rule.
+    Restarted(&'static str),
     /// A file or socket operation failed.
     Io(io::Error),
 }
 
 impl Error {
     /// The process exit code: 78 for what this build refuses to read, 70 for
-    /// a full store and an internal error, 1 for anything unexpected.
+    /// a full store and an internal error, 75 for a designed rejoin, 1 for
+    /// anything unexpected.
     ///
     /// ```
     /// use mfdk_replica::Error;
     /// let full = Error::StoreFull { bound: 12 << 20, needed: 13 << 20 };
     /// assert_eq!(full.exit_code(), 70);
+    /// assert_eq!(Error::Restarted("rule 6").exit_code(), 75);
     /// ```
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -64,6 +69,7 @@ impl Error {
             | Error::ConfigHash { .. } => 78,
             Error::Admission(_) => 70,
             Error::StoreFull { .. } | Error::LogStranded => 70,
+            Error::Restarted(_) => 75,
             Error::Stopped(code) => *code,
             Error::Io(_) => 1,
         }
@@ -82,6 +88,7 @@ impl fmt::Display for Error {
             }
             Error::LogStranded => write!(f, "log_stranded: no engine holds the log start"),
             Error::Stopped(code) => write!(f, "the log stopped on a refused write, exit {code}"),
+            Error::Restarted(why) => write!(f, "rejoin: {why}"),
             Error::NoCommonWire { ours, theirs } => write!(
                 f,
                 "no common wire version: ours {}..={}, theirs {}..={}",

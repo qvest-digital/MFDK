@@ -240,17 +240,21 @@ impl Set {
             .zip(1..)
             .map(|(slot, incarnation)| {
                 let store = Store::open(&dir.join(slot), store_bound(1 << 20)).unwrap();
-                let incarnation = store.incarnation(|| incarnation).unwrap();
+                let incarnation = store
+                    .identity(|| mfdk_replica::store::Identity {
+                        incarnation,
+                        seq: incarnation,
+                    })
+                    .unwrap()
+                    .incarnation;
                 (node_id(NAME, slot, incarnation), free(), free())
             })
             .collect();
-        let peers = |k: usize| {
-            let others = voters.iter().enumerate().filter(|(i, _)| *i != k);
-            let list: Vec<String> = others
-                .map(|(_, (id, log, contact))| format!("{id}={log}/{contact}"))
-                .collect();
-            list.join(",")
-        };
+        // Every voter, as the chart lists them: each engine skips its own.
+        let list: Vec<String> = (slots.iter().zip(&voters))
+            .map(|(slot, (_, log, contact))| format!("{slot}={log}/{contact}"))
+            .collect();
+        let peers = list.join(",");
         let file = |n: &str| dir.join(n).display().to_string();
         let engines = (0..engines as usize)
             .map(|k| {
@@ -268,7 +272,7 @@ impl Set {
                 b.set("MFDK_STORE", &file(&k.to_string()));
                 b.set("MFDK_PEER_LISTEN", log);
                 b.set("MFDK_CONTACT_LISTEN", contact);
-                b.set("MFDK_PEERS", &peers(k));
+                b.set("MFDK_PEERS", &peers);
                 b.set("MFDK_TLS_CERT", &file("cert.pem"));
                 b.set("MFDK_TLS_KEY", &file("key.pem"));
                 b.set("MFDK_TLS_CA", &file("ca.pem"));
@@ -297,8 +301,9 @@ impl Set {
         .unwrap();
         let peers = self.voters[..self.engines.len()]
             .iter()
-            .map(|(id, _, contact)| witness::Peer {
-                id: *id,
+            .enumerate()
+            .map(|(k, (_, _, contact))| witness::Peer {
+                slot: k.to_string(),
                 contact: contact.clone(),
             })
             .collect();
@@ -335,6 +340,7 @@ impl Set {
             b.set("MFDK_SERVICE_ACCOUNT", &sa.display().to_string());
             b.set("MFDK_NAMESPACE", "ns");
             b.set("MFDK_REVISION", &format!("{NAME}-1"));
+            b.set("MFDK_MARKER", "marker");
         }
     }
 
@@ -687,7 +693,9 @@ const WITNESS_START: Timing = Timing {
 
 /// An API server on loopback, under the set's CA in `dir`, run on
 /// `runtime`: it answers a GET of the set's StatefulSet in namespace `ns`
-/// with `answer` and every other request with 404. Returns its port.
+/// with `answer`, the first POST of a ConfigMap there, the bootstrap
+/// marker, with 201 and every later one with 409, and every other request
+/// with 404. Returns its port.
 pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsAcceptor;
@@ -713,9 +721,11 @@ pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let port = listener.local_addr().unwrap().port();
+    let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     runtime.spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (acceptor, answer) = (acceptor.clone(), answer.clone());
+            let claimed = claimed.clone();
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
@@ -730,12 +740,18 @@ pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16
                 }
                 let path =
                     format!("GET /apis/apps/v1/namespaces/ns/statefulsets/{NAME} HTTP/1.1\r\n");
-                let reply = match request.starts_with(path.as_bytes()) {
-                    true => format!(
+                let marker = b"POST /api/v1/namespaces/ns/configmaps HTTP/1.1\r\n";
+                let reply = if request.starts_with(path.as_bytes()) {
+                    format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}",
                         answer.len()
-                    ),
-                    false => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                    )
+                } else if !request.starts_with(marker) {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
+                } else if claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: 2\r\n\r\n{}".into()
+                } else {
+                    "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n{}".into()
                 };
                 let _ = tls.write_all(reply.as_bytes()).await;
                 let _ = tls.shutdown().await;

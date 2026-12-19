@@ -37,7 +37,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
 | `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock; an engine only |
-| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only. The witness's also says whether it still measures w, `measuring` |
+| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
 The chart's startup, readiness and liveness probes read `/startupz`,
@@ -119,7 +119,7 @@ stateDiagram-v2
     producing --> starting: not ready
     producing --> clock_unverified
     producing --> fence_held
-    starting --> restart_wait: slot 0 on an emptied store
+    starting --> restart_wait: slot 0 on an empty store, marker present or a ballot held
     producing --> draining: signal
     starting --> draining: signal
 ```
@@ -198,6 +198,8 @@ and not written. A line stdout refuses is counted in
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |
 | `replica.restart_wait` | warn | slot 0 waits for restart empty |
+| `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule |
+| `replica.restarted_empty` | error | this replica formed a group in place by restart empty; `epoch` and `cause` |
 | `replica.no_majority_hash` | error | a unit without a strict majority hash |
 | `replica.shadow_unrecorded` | warn | units withheld in shadow not recorded, the ring to the decider full; `units` |
 | `fault.record`, `fault.record_not_cleared` | warn | the fault record at start; a record not cleared |
@@ -258,7 +260,9 @@ itself, so the scrape renames none.
 | `MfdkCpuThrottled` | warning | the cgroup throttles a process for 5 min |
 | `MfdkRtDegraded` | warning | an RT set-up step degraded |
 | `MfdkTelemetryDropped` | warning | log records or lane reports were dropped in each 5 min window for 5 min |
-| `MfdkRestartWaiting` | critical | slot 0 waits for a restart empty; at once, since this version never leaves the wait |
+| `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
+| `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
+| `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
 

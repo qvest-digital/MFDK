@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
+use mfdk_replica::kube::Memory;
 use mfdk_replica::report::UnitRecord;
-use mfdk_replica::store::{Store, store_bound};
+use mfdk_replica::store::{Identity, Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
@@ -75,6 +76,8 @@ pub struct Set {
     /// Each voter's node id, log address and contact address; the
     /// witness last.
     voters: Vec<(NodeId, String, String)>,
+    /// The set's bootstrap marker.
+    pub marker: Memory,
 }
 
 impl Set {
@@ -94,7 +97,12 @@ impl Set {
                     witness::SLOT.into()
                 };
                 let store = Store::open(&dir.path().join(&slot), store_bound(MAX_STATE)).unwrap();
-                let incarnation = store.incarnation(|| u64::from(k) + 1).unwrap();
+                let n = u64::from(k) + 1;
+                let identity = Identity {
+                    incarnation: n,
+                    seq: n,
+                };
+                let incarnation = store.identity(|| identity).unwrap().incarnation;
                 (node_id(CLUSTER, &slot, incarnation), free(), free())
             })
             .collect();
@@ -104,6 +112,7 @@ impl Set {
             witness,
             class,
             voters,
+            marker: Memory::default(),
         }
     }
 
@@ -111,11 +120,15 @@ impl Set {
         self.dir.path().join(name)
     }
 
-    /// Every voter but `k`, as `MFDK_PEERS` lists them.
-    pub fn peers(&self, k: usize) -> String {
-        let others = self.voters.iter().enumerate().filter(|(i, _)| *i != k);
-        let list: Vec<String> = others
-            .map(|(_, (id, log, contact))| format!("{id}={log}/{contact}"))
+    /// Every voter, as the chart lists them in `MFDK_PEERS`: each engine
+    /// skips its own slot.
+    pub fn peers(&self) -> String {
+        let slot = |i: usize| match i < self.engines as usize {
+            true => i.to_string(),
+            false => witness::SLOT.to_owned(),
+        };
+        let list: Vec<String> = (self.voters.iter().enumerate())
+            .map(|(i, (_, log, contact))| format!("{}={log}/{contact}", slot(i)))
             .collect();
         list.join(",")
     }
@@ -144,7 +157,7 @@ impl Set {
             versions: Default::default(),
         };
         let (_, log, contact) = &self.voters[k as usize];
-        let peers = self.peers(k as usize);
+        let peers = self.peers();
         let var = |name: &str| {
             Some(match name {
                 "MFDK_CLUSTER_ID" => CLUSTER.into(),
@@ -164,7 +177,7 @@ impl Set {
             descriptor: &descriptor,
             timing: TIMING,
         };
-        Replica::start_on(tai, setup, var)
+        Replica::start_on(tai, setup, var, &self.marker)
     }
 
     /// Starts the witness on `runtime`.
@@ -182,8 +195,9 @@ impl Set {
         .unwrap();
         let peers = self.voters[..self.engines as usize]
             .iter()
-            .map(|(id, _, contact)| witness::Peer {
-                id: *id,
+            .enumerate()
+            .map(|(k, (_, _, contact))| witness::Peer {
+                slot: k.to_string(),
                 contact: contact.clone(),
             })
             .collect();

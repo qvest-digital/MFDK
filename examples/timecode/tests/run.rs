@@ -387,7 +387,7 @@ fn an_engine_restarted_under_another_config_is_refused() {
         .bind_config(&[0; 32])
         .expect("the store is still bound");
     store
-        .incarnation(|| unreachable!("the store kept its incarnation"))
+        .identity(|| unreachable!("the store kept its incarnation"))
         .unwrap();
 }
 

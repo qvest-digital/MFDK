@@ -143,8 +143,9 @@ own beside the lane ([Threads](#threads)):
 ```text
 store: MFDK_STORE, bound to the config hash     another: exit 78
 log, peer channels, contact exchange over TLS
-slot 0, empty store that never held the set: initialises the set alone
-slot 0, store emptied after it held the set: waits for restart empty
+slot 0, empty store, bootstrap marker created: initialises the set alone
+slot 0, empty store, bootstrap marker present
+  or a restart ballot in its record: waits for restart empty
 every 100 ms, the leader within its quorum:
   the first timing entry, then every peer a learner,
   then the learners that report the set's config hash
@@ -205,17 +206,26 @@ write, and each write waits at most 100 ms, so it holds a SIGTERM up by
 one write at most. A draining engine reports itself not ready to its
 peers.
 
-Slot 0 starts the set only on an empty store that never held the set's
-records. A store emptied in place, as a full one is before the exit 70,
-keeps a record that it held them, so slot 0 restarted on it does not
-start a second set of its own. It waits, in no configuration, for
-restart empty, which this version does not run, logs
-`replica.restart_wait`, and
-withholds every tick. A slot 0 pod on a new volume has no such record
-and starts the set again. A record that cannot be read ends the start
-with exit 1. A store left with records but no incarnation, by an exit
-in the middle of an emptying, is emptied as the start draws its
-incarnation, and is then one emptied in place.
+Slot 0 on an empty store creates the bootstrap marker, the ConfigMap
+`MFDK_MARKER` names, and starts the set only if it created it. Finding
+it present, as on a store emptied in place when full before the exit 70,
+on a store a rejoin emptied before the exit 75, or on a new volume, it
+does not start a second set of its own. Nor does slot 0 whose restart
+record holds a ballot, which it cast in restart empty after the set
+started: it does not request the marker. Either way it logs
+`replica.restart_wait`, withholds every tick, and waits in no
+configuration until the set adds it, as it adds any fresh slot, or
+restart empty forms a new group
+([replication](replication.md#restart-empty)). Outside a cluster no
+marker outlives the process, so slot 0 on an empty store holding no
+ballot always starts the set. A failed request for the marker ends the
+start with exit 1.
+
+The store keeps a restart record beside the Raft records: the
+incarnation, the highest epoch heard, and whether it held a group
+epoch. A restart record that cannot be decoded ends the start with
+exit 78. A store left with records but no restart record, by an exit in the
+middle of an emptying, is emptied as the start draws its incarnation.
 
 In a set of an `unbounded` component only the engine that started the
 set computes from the set's state. Every other engine, one that joins
@@ -242,8 +252,12 @@ environment, keyed by node id:
 | `MFDK_CLUSTER_ID` | the instance's cluster id |
 | `MFDK_STORE` | the store directory |
 | `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | the log's and the contact listener's addresses |
-| `MFDK_PEERS` | `<node id>=<log address>/<contact address>` of every other voter, comma separated |
+| `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, comma separated: an engine by its ordinal, the witness as `w`; the engine skips its own slot |
 | `MFDK_TLS_CERT`, `MFDK_TLS_KEY`, `MFDK_TLS_CA` | PEM files of its certificate, key and the instance CA |
+
+A peer is named by its slot, not its node id: the node id of the
+incarnation running a slot is the one its `Hello` names, so a slot that
+restarts on an empty store and draws a new incarnation keeps its entry.
 
 A variable unset or a value it cannot read refuses the start, exit 78.
 The chart renders none of them but `MFDK_PEERS`, which it sets to the
@@ -341,7 +355,7 @@ message naming the step.
 | 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
-| 75 | the MXL domain cannot be opened at start, or an extension's device may still appear |
+| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules emptied a replica's store to join fresh, the termination message `rejoin: <cause>` naming the rule ([replication](replication.md#restart-empty)) |
 | 78 | a start check refused the booking, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
 
 The message of every exit but a clean one is logged as `exit.failed`

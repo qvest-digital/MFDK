@@ -54,7 +54,10 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
         .env("MFDK_STORE", file("store"))
         .env("MFDK_PEER_LISTEN", "127.0.0.1:0")
         .env("MFDK_CONTACT_LISTEN", "127.0.0.1:0")
-        .env("MFDK_PEERS", format!("1={},2={}", unused(), unused()))
+        .env(
+            "MFDK_PEERS",
+            format!("1={}/{},2={}/{}", unused(), unused(), unused(), unused()),
+        )
         .env("MFDK_TLS_CERT", file("cert.pem"))
         .env("MFDK_TLS_KEY", file("key.pem"))
         .env("MFDK_TLS_CA", file("ca.pem"))

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use openraft::LogId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
@@ -19,9 +20,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::contact::{Contact, PERIOD, Stats};
 use crate::depart::Silence;
-use crate::net::{Endpoint, HELLO_WITHIN, accept, connect};
+use crate::net::{Endpoint, HELLO_WITHIN, Kind, Target, accept, connect};
 use crate::quorum::{CheckQuorum, check};
-use crate::report::{Config, Ids, MAX_REPORT, Report, Role, decode, encode};
+use crate::report::{Config, Ids, MAX_REPORT, Names, Report, Role, Standing, decode, encode};
+use crate::wire::{HEADER, Hello};
 use crate::{NodeId, Raft};
 
 /// How long a sender waits after a dial to a peer's contact listener before
@@ -69,7 +71,13 @@ fn sleep_until(tai: u64) {
 
 /// One peer's latest report frame, in or out. A newer one replaces it.
 struct Slot {
-    peer: NodeId,
+    /// When its last inbound stream ended, on the TAI clock.
+    broke_at: AtomicU64,
+    /// The peer's slot.
+    name: String,
+    /// The node id of the incarnation the slot runs, as its latest `Hello`
+    /// names it; 0 before one.
+    peer: AtomicU64,
     frame: Mutex<Frame>,
     ready: Notify,
 }
@@ -83,9 +91,11 @@ struct Frame {
 }
 
 impl Slot {
-    fn new(peer: NodeId) -> Arc<Slot> {
+    fn new(name: &str) -> Arc<Slot> {
         Arc::new(Slot {
-            peer,
+            broke_at: AtomicU64::new(0),
+            name: name.to_owned(),
+            peer: AtomicU64::new(0),
             frame: Mutex::new(Frame {
                 buf: Box::new([0; MAX_REPORT]),
                 len: 0,
@@ -96,6 +106,10 @@ impl Slot {
         })
     }
 
+    fn peer(&self) -> NodeId {
+        self.peer.load(Ordering::Acquire)
+    }
+
     fn put(&self, bytes: &[u8], at: u64) {
         let mut f = lock(&self.frame);
         f.buf[..bytes.len()].copy_from_slice(bytes);
@@ -104,13 +118,23 @@ impl Slot {
         self.ready.notify_one();
     }
 
-    fn encode(&self, report: &Report) {
+    fn encode(&self, report: &Report, epoch: u64) {
         let mut f = lock(&self.frame);
-        if let Ok(len) = encode(report, &mut f.buf) {
+        if let Ok(len) = encode(report, epoch, &mut f.buf) {
             (f.len, f.fresh) = (len, true);
             drop(f);
             self.ready.notify_one();
         }
+    }
+
+    /// Puts a refusal: a frame of group epoch `epoch` and no body.
+    fn refuse(&self, epoch: u64) {
+        let mut f = lock(&self.frame);
+        f.buf[..4].copy_from_slice(&0u32.to_le_bytes());
+        f.buf[4..HEADER].copy_from_slice(&epoch.to_le_bytes());
+        (f.len, f.fresh) = (HEADER, true);
+        drop(f);
+        self.ready.notify_one();
     }
 
     /// Copies a frame not taken before into `into`; returns its length and
@@ -146,6 +170,29 @@ struct Shared {
     stop: AtomicBool,
     /// The TAI clock the contact thread reads: [`tai_now`].
     tai: fn() -> u64,
+    /// The epochs of the endpoint the exchange runs on.
+    epochs: crate::net::Epochs,
+    /// The highest epoch heard from each node in a frame refused or a
+    /// refusal, until [`Exchange::take_refused`].
+    refused: Mutex<std::collections::BTreeMap<NodeId, u64>>,
+    /// Each peer's latest report since its contact last broke, in the
+    /// order of the inboxes.
+    latest: Mutex<Vec<Option<Latest>>>,
+}
+
+/// What the restart rules read of a peer's latest report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Latest {
+    pub node: NodeId,
+    pub standing: Standing,
+    /// The seq of this replica's report it echoes.
+    pub echoes: Option<u64>,
+    /// How its newest configuration names this replica's slot.
+    pub names: Names,
+    /// The log id of the newest configuration it holds.
+    pub config: Option<LogId<NodeId>>,
+    /// When it arrived, on the TAI clock.
+    pub at: u64,
 }
 
 /// Aborts the process when the thread holding it ends before the exchange
@@ -170,20 +217,23 @@ impl Drop for Watch<'_> {
 /// A running contact exchange. Dropping it stops both threads.
 pub struct Exchange {
     shared: Arc<Shared>,
+    /// Every peer's inbox and outbox, for the node ids their `Hello`s name.
+    boxes: Vec<Arc<Slot>>,
     stop_io: Option<oneshot::Sender<()>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Exchange {
     /// Starts the contact thread and the contact I/O thread. `peers` holds
-    /// the contact address of every other voter; reports from any other
+    /// the slot and contact address of every other voter; the node id of
+    /// each is the one its latest `Hello` names, and reports from any other
     /// node are dropped. `listener` is this voter's contact listener, and
     /// `endpoint` the one the log's channels use, so a peer's refusal holds
     /// back both.
     pub fn start(
         contact: Contact,
         raft: Raft,
-        peers: Vec<(NodeId, String)>,
+        peers: Vec<(String, String)>,
         listener: std::net::TcpListener,
         acceptor: TlsAcceptor,
         connector: TlsConnector,
@@ -201,14 +251,15 @@ impl Exchange {
         tai: fn() -> u64,
         contact: Contact,
         raft: Raft,
-        peers: Vec<(NodeId, String)>,
+        peers: Vec<(String, String)>,
         listener: std::net::TcpListener,
         (acceptor, connector): (TlsAcceptor, TlsConnector),
         endpoint: Endpoint,
     ) -> io::Result<Exchange> {
         let w = contact.timing(tai()).w;
-        let inboxes: Arc<Vec<_>> = Arc::new(peers.iter().map(|p| Slot::new(p.0)).collect());
-        let outboxes: Vec<_> = peers.iter().map(|p| Slot::new(p.0)).collect();
+        let inboxes: Arc<Vec<_>> = Arc::new(peers.iter().map(|p| Slot::new(&p.0)).collect());
+        let outboxes: Vec<_> = peers.iter().map(|p| Slot::new(&p.0)).collect();
+        let boxes = inboxes.iter().chain(&outboxes).cloned().collect();
         let shared = Arc::new(Shared {
             contact: Mutex::new(contact),
             load: Mutex::default(),
@@ -217,6 +268,9 @@ impl Exchange {
             w: AtomicU64::new(w),
             stop: AtomicBool::new(false),
             tai,
+            epochs: endpoint.epochs().clone(),
+            refused: Mutex::default(),
+            latest: Mutex::new(vec![None; peers.len()]),
         });
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -253,6 +307,7 @@ impl Exchange {
             .spawn(move || run(&thread, &raft, &inboxes, &outboxes))?;
         Ok(Exchange {
             shared,
+            boxes,
             stop_io: Some(stop_io),
             threads: vec![contact, io],
         })
@@ -292,6 +347,52 @@ impl Exchange {
                 contact.restore(&observed);
             }
         });
+    }
+
+    /// The node id of the incarnation running `slot`, as the latest `Hello`
+    /// on its contact streams names it.
+    pub fn peer_of(&self, slot: &str) -> Option<NodeId> {
+        let named = self.boxes.iter().filter(|b| b.name == slot);
+        named.map(|b| b.peer()).find(|&id| id != 0)
+    }
+
+    /// The restart standing every later report carries.
+    pub fn set_standing(&self, standing: Standing) {
+        lock(&self.shared.contact).set_standing(standing);
+    }
+
+    /// The seq of the latest report it sent.
+    pub fn seq(&self) -> u64 {
+        lock(&self.shared.contact).seq()
+    }
+
+    /// Each peer's latest report since its contact last broke, by slot.
+    pub fn latest(&self) -> std::collections::BTreeMap<String, Latest> {
+        let latest = lock(&self.shared.latest);
+        let slots = self.boxes.iter().map(|b| b.name.clone());
+        let pairs = slots
+            .zip(latest.iter())
+            .filter_map(|(s, l)| Some((s, (*l)?)));
+        pairs.collect()
+    }
+
+    /// The peers' slots with no report since their contact last broke:
+    /// those a fresh voter still waits to hear before it proposes.
+    pub fn unheard(&self) -> Vec<String> {
+        let latest = lock(&self.shared.latest);
+        let boxes = self.boxes.iter().zip(latest.iter());
+        boxes
+            .filter(|(_, l)| l.is_none())
+            .map(|(b, _)| b.name.clone())
+            .collect()
+    }
+
+    /// The highest epoch heard from each node, since the last call, in a
+    /// frame of another epoch this voter refused or in a refusal it was
+    /// sent. A refused frame's sender is sent a refusal on this voter's
+    /// contact stream to it, carrying this voter's epoch.
+    pub fn take_refused(&self) -> std::collections::BTreeMap<NodeId, u64> {
+        std::mem::take(&mut *lock(&self.shared.refused))
     }
 
     pub fn load(&self) -> Load {
@@ -382,6 +483,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let witness = lock(&shared.contact).role() == Role::Witness;
     let mut silence = Silence::new(witness);
     let mut seen = None;
+    let mut booking = Ids::new();
     let started = std::time::Instant::now();
     let mut periods = 0;
     let mut next = (shared.tai)().next_multiple_of(PERIOD);
@@ -389,6 +491,21 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         sleep_until(next);
         let mut contact = lock(&shared.contact);
         newest_config(raft, &mut seen, &mut contact);
+        let ids = inboxes
+            .iter()
+            .chain(outboxes)
+            .map(|b| b.peer())
+            .filter(|&id| id != 0);
+        let mut heard = Ids::new();
+        for id in ids {
+            if !heard.contains(&id) && heard.push(id).is_err() {
+                break;
+            }
+        }
+        if heard != booking {
+            contact.set_booking(&heard);
+            booking = heard;
+        }
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
         let monotonic_before = clock(libc::CLOCK_MONOTONIC);
@@ -404,21 +521,54 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         }
         contact.record_jitter(now.saturating_sub(next), now);
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
-        for slot in inboxes {
-            let Some((len, at)) = slot.take(&mut frame[..]) else {
-                continue;
-            };
-            if let Ok(report) = decode(&frame[..len])
-                && report.from == slot.peer
+        let mut latest = lock(&shared.latest);
+        for (slot, latest) in inboxes.iter().zip(latest.iter_mut()) {
+            if let Some((len, at)) = slot.take(&mut frame[..])
+                && let Ok(report) = decode(&frame[..len])
+                && report.from == slot.peer()
             {
                 contact.fold(&report, at, now);
+                *latest = Some(Latest {
+                    node: report.from,
+                    standing: report.standing,
+                    echoes: report.echo.map(|e| e.seq),
+                    names: report.names,
+                    config: report.config.id,
+                    at,
+                });
+            }
+            // A peer held silent broke contact as one whose stream ended;
+            // a report from before its contact last broke no longer counts.
+            if latest.is_some_and(|l| contact.silent(l.node, now)) {
+                slot.broke_at.fetch_max(now, Ordering::AcqRel);
+            }
+            let broke_at = slot.broke_at.load(Ordering::Acquire);
+            if latest.is_some_and(|l| l.at <= broke_at) {
+                *latest = None;
             }
         }
+        drop(latest);
+        let epoch = shared.epochs.header();
         contact.period(now, |to, report| {
-            if let Some(slot) = outboxes.iter().find(|s| s.peer == to) {
-                slot.encode(report);
+            if let Some(slot) = outboxes.iter().find(|s| s.peer() == to) {
+                slot.encode(report, epoch);
             }
         });
+        let refused = shared.epochs.take_refused();
+        for (&node, &e) in &refused {
+            if e != epoch
+                && let Some(slot) = outboxes.iter().find(|s| s.peer() == node)
+            {
+                slot.refuse(epoch);
+            }
+        }
+        if !refused.is_empty() {
+            let mut all = lock(&shared.refused);
+            for (node, e) in refused {
+                let heard = all.entry(node).or_default();
+                *heard = (*heard).max(e);
+            }
+        }
         let majority_contact = contact.majority_contact(now);
         let (leads, successor, caught_up) = led(raft, &contact, now);
         periods += 1;
@@ -470,9 +620,21 @@ async fn send(
     let mut conn = None;
     let mut dial_at = tokio::time::Instant::now();
     loop {
-        slot.ready.notified().await;
+        // Unconnected, it dials each REDIAL even without a frame: the node
+        // id its peer's Hello names is what frames are addressed to.
+        match conn {
+            Some(_) => slot.ready.notified().await,
+            None => {
+                let _ = tokio::time::timeout_at(dial_at, slot.ready.notified()).await;
+            }
+        }
         if conn.is_none() && tokio::time::Instant::now() >= dial_at {
-            conn = dial(&tls, &endpoint, slot.peer, &addr).await;
+            conn = dial(&tls, &endpoint, &slot.name, &addr)
+                .await
+                .map(|(stream, hello)| {
+                    slot.peer.store(hello.node, Ordering::Release);
+                    stream
+                });
             dial_at = tokio::time::Instant::now() + REDIAL;
         }
         let Some((len, _)) = slot.take(&mut buf) else {
@@ -492,15 +654,25 @@ async fn send(
     }
 }
 
-/// Dials `peer`'s contact listener at `addr`, within [`HELLO_WITHIN`].
+/// Dials the contact listener of the incarnation running `slot` at
+/// `addr`, within [`HELLO_WITHIN`].
 pub(crate) async fn dial(
     tls: &TlsConnector,
     endpoint: &Endpoint,
-    peer: NodeId,
+    slot: &str,
     addr: &str,
-) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
-    let dialed = connect(tls, endpoint, peer, addr);
+) -> Option<(tokio_rustls::client::TlsStream<TcpStream>, Hello)> {
+    let dialed = connect(tls, endpoint, Target::Slot(slot), addr);
     tokio::time::timeout(HELLO_WITHIN, dialed).await.ok()?.ok()
+}
+
+/// Marks its slot's contact broken when the stream reading it ends.
+struct Broke<'a>(&'a Slot);
+
+impl Drop for Broke<'_> {
+    fn drop(&mut self) {
+        self.0.broke_at.fetch_max(tai_now(), Ordering::AcqRel);
+    }
 }
 
 /// Accepts peers on the contact listener and puts each report they send
@@ -530,21 +702,30 @@ async fn read_reports(
     endpoint: &Endpoint,
     inboxes: &[Arc<Slot>],
 ) -> io::Result<()> {
-    let (mut stream, from) = accept(tcp, tls, endpoint).await?;
-    let Some(slot) = inboxes.iter().find(|s| s.peer == from) else {
-        return Err(io::Error::other(format!("node {from} is no peer")));
+    let (mut stream, hello) = accept(tcp, tls, endpoint).await?;
+    let Some(slot) = inboxes.iter().find(|s| s.name == hello.slot) else {
+        let e = format!("node {} of slot {:?} is no peer", hello.node, hello.slot);
+        return Err(io::Error::other(e));
     };
+    let from = hello.node;
+    slot.peer.store(from, Ordering::Release);
+    let _broke = Broke(slot);
     let mut buf = vec![0; MAX_REPORT];
     loop {
-        stream.read_exact(&mut buf[..4]).await?;
-        let len = 4 + u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        stream.read_exact(&mut buf[..HEADER]).await?;
+        let len = HEADER + u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         if len > MAX_REPORT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "report too long",
             ));
         }
-        stream.read_exact(&mut buf[4..len]).await?;
-        slot.put(&buf[..len], tai_now());
+        stream.read_exact(&mut buf[HEADER..len]).await?;
+        let epoch = crate::report::epoch(&buf[..len]).unwrap_or_default();
+        if len == HEADER {
+            endpoint.epochs().note(from, epoch);
+        } else if endpoint.epochs().admit(Kind::Report, from, epoch)? {
+            slot.put(&buf[..len], tai_now());
+        }
     }
 }

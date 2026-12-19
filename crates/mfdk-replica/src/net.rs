@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use openraft::Entry;
 use openraft::error::{
     InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
 };
@@ -23,7 +24,6 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::{BasicNode, Entry};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -39,10 +39,11 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 
 use crate::join::{CORE_MAX, Core, CoreRefused, CoreRequest};
 use crate::wire::{
-    Answer, Call, Hello, Request, Response, SNAPSHOT_CHUNK, Wire, negotiate, read_frame,
-    write_frame,
+    Answer, Call, Hello, NO_EPOCH, Request, Response, SNAPSHOT_CHUNK, Wire, decode, negotiate,
+    read_epoch_frame, read_frame, write_epoch_frame, write_frame,
 };
-use crate::{Error, NodeId, Raft, TypeConfig};
+
+use crate::{Error, Member, NodeId, Raft, TypeConfig};
 
 /// The time a connection has for the TLS handshake and its `Hello`, on
 /// either side: an acceptor frees what a silent client holds, and a dialer
@@ -127,6 +128,140 @@ impl Refusal {
     }
 }
 
+/// What a frame is to the voter that reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A call on the control or transfer channel.
+    Call,
+    /// An answer to a call this voter made.
+    Answer,
+    /// A contact report.
+    Report,
+}
+
+/// The group epoch this voter's frames carry, and which frames it admits
+/// by the epoch in their headers. Clones share it.
+///
+/// A voter admits a frame of its own epoch. A report of
+/// [`NO_EPOCH`], a fresh replica's, it admits too, for the restart rules.
+/// A fresh voter admits a frame of an epoch at or above its bar, the
+/// highest group epoch it heard and its floor, and takes the epoch of the
+/// first call it admits, so the leader that adds it gives it the epoch. A
+/// voter in a group refuses its group's calls and answers below its
+/// floor. Every other frame is refused before its body is decoded, and
+/// its epoch is noted for the owner ([`Epochs::take_refused`]).
+///
+/// ```
+/// use mfdk_replica::net::{Epochs, Kind};
+/// let fresh = Epochs::default();
+/// fresh.set(None, 5, 0);
+/// assert!(!fresh.admit(Kind::Call, 1, 4).unwrap(), "below the bar");
+/// assert!(fresh.admit(Kind::Call, 1, 7).unwrap());
+/// assert_eq!(fresh.group(), Some(7), "taken from the first call");
+/// assert!(!fresh.admit(Kind::Call, 2, 8).unwrap(), "another epoch");
+/// assert_eq!(fresh.take_refused(), [(1, 4), (2, 8)].into());
+/// ```
+#[derive(Clone, Default)]
+pub struct Epochs(Arc<Mutex<EpochState>>);
+
+#[derive(Default)]
+struct EpochState {
+    group: Option<u64>,
+    /// The lowest epoch a fresh voter joins.
+    bar: u64,
+    /// The epoch of this voter's vote for another replica's proposal.
+    floor: u64,
+    /// Takes the epoch a fresh voter admits a call of.
+    store: Option<crate::store::Store>,
+    /// The highest epoch of the frames refused from each node.
+    refused: BTreeMap<NodeId, u64>,
+}
+
+impl Epochs {
+    /// The epochs of `store`: its group epoch, its bar and floor from its
+    /// restart record. An admitted call on a fresh voter takes its epoch
+    /// in the store before it is decoded.
+    pub fn of(store: &crate::store::Store) -> Epochs {
+        let record = store.record().unwrap_or_default();
+        let floor = record.floor.map_or(0, |f| f.ballot.epoch);
+        let epochs = Epochs::default();
+        let mut g = lock(&epochs.0);
+        g.group = store.group_epoch();
+        g.bar = record.heard_group.max(floor);
+        g.floor = floor;
+        g.store = Some(store.clone());
+        drop(g);
+        epochs
+    }
+
+    /// The group epoch held, `None` while fresh.
+    pub fn group(&self) -> Option<u64> {
+        lock(&self.0).group
+    }
+
+    /// The epoch this voter's frame headers carry.
+    pub fn header(&self) -> u64 {
+        lock(&self.0).group.unwrap_or(NO_EPOCH)
+    }
+
+    /// Sets the group epoch held, the bar a fresh voter joins at or above
+    /// and the floor.
+    pub fn set(&self, group: Option<u64>, bar: u64, floor: u64) {
+        let mut g = lock(&self.0);
+        (g.group, g.bar, g.floor) = (group, bar.max(floor), floor);
+    }
+
+    /// Sets the bar and the floor, keeping the group epoch, which a fresh
+    /// voter takes from the first call it admits.
+    pub fn raise(&self, bar: u64, floor: u64) {
+        let mut g = lock(&self.0);
+        (g.bar, g.floor) = (bar.max(floor), floor);
+    }
+
+    /// Whether a frame of `kind` and `epoch` from `node` is admitted. A
+    /// fresh voter admitting a call takes its epoch first, in its store if
+    /// it has one; a store that cannot take it is an error.
+    pub fn admit(&self, kind: Kind, node: NodeId, epoch: u64) -> io::Result<bool> {
+        let mut g = lock(&self.0);
+        let own = g.group.unwrap_or(NO_EPOCH);
+        let admitted = match (kind, g.group) {
+            // A fresh voter is in no group a report could fence, and reads
+            // every slot's for the restart rules.
+            (Kind::Report, None) => true,
+            (Kind::Report, Some(_)) => epoch == own || epoch == NO_EPOCH,
+            (Kind::Call | Kind::Answer, Some(group)) => epoch == group && group >= g.floor,
+            (Kind::Answer, None) => epoch == NO_EPOCH,
+            (Kind::Call, None) if epoch == NO_EPOCH => true,
+            (Kind::Call, None) if epoch >= g.bar => {
+                if let Some(store) = &g.store {
+                    store.take_epoch(epoch).map_err(io::Error::other)?;
+                }
+                g.group = Some(epoch);
+                true
+            }
+            (Kind::Call, None) => false,
+        };
+        if !admitted {
+            let e = g.refused.entry(node).or_default();
+            *e = (*e).max(epoch);
+        }
+        Ok(admitted)
+    }
+
+    /// Notes `epoch` as heard from `node` in a refusal.
+    pub fn note(&self, node: NodeId, epoch: u64) {
+        let mut g = lock(&self.0);
+        let e = g.refused.entry(node).or_default();
+        *e = (*e).max(epoch);
+    }
+
+    /// The highest epoch of the frames refused from each node since the
+    /// last call, and of the refusals it sent.
+    pub fn take_refused(&self) -> BTreeMap<NodeId, u64> {
+        std::mem::take(&mut lock(&self.0).refused)
+    }
+}
+
 /// A joiner's core request this voter answers, and where the answer goes.
 pub struct CoreCall {
     pub request: CoreRequest,
@@ -149,6 +284,7 @@ pub struct Endpoint {
     /// after its next refusal.
     backoff: Arc<Mutex<BTreeMap<NodeId, (Instant, Duration)>>>,
     refusals: mpsc::UnboundedSender<Refusal>,
+    epochs: Epochs,
 }
 
 impl Endpoint {
@@ -162,7 +298,7 @@ impl Endpoint {
     /// use mfdk_replica::net::Endpoint;
     /// use mfdk_replica::wire::{Hello, WIRE};
     ///
-    /// let hello = Hello { node: 2, wire: WIRE, digests: vec![] };
+    /// let hello = Hello { slot: String::new(), incarnation_seq: 0, node: 2, wire: WIRE, digests: vec![] };
     /// let (endpoint, mut refusals) = Endpoint::new(hello, true);
     /// assert!(endpoint.peer(1).is_none());
     /// assert!(refusals.try_recv().is_err(), "no peer refused it yet");
@@ -177,8 +313,19 @@ impl Endpoint {
             refused: Default::default(),
             backoff: Default::default(),
             refusals,
+            epochs: Epochs::default(),
         };
         (endpoint, rx)
+    }
+
+    /// This endpoint, its frames carrying and admitted by `epochs`.
+    pub fn with_epochs(self, epochs: Epochs) -> Endpoint {
+        Endpoint { epochs, ..self }
+    }
+
+    /// The epochs its frames carry and are admitted by.
+    pub fn epochs(&self) -> &Epochs {
+        &self.epochs
     }
 
     /// Hands the core requests peers make to `cores`, whose owner answers
@@ -281,12 +428,20 @@ async fn answer(
     raft: Raft,
     endpoint: Endpoint,
 ) -> io::Result<()> {
-    let (stream, _) = accept(tcp, &tls, &endpoint).await?;
+    let (stream, hello) = accept(tcp, &tls, &endpoint).await?;
+    let peer = hello.node;
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let mut calls = JoinSet::new();
     loop {
-        let Request { id, call } = read_frame(&mut reader).await?;
+        let (epoch, body) = read_epoch_frame(&mut reader).await?;
+        if !endpoint.epochs.admit(Kind::Call, peer, epoch)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("a call of epoch {epoch} refused"),
+            ));
+        }
+        let Request { id, call } = decode(&body)?;
         while calls.try_join_next().is_some() {}
         let (raft, writer, endpoint) = (raft.clone(), writer.clone(), endpoint.clone());
         calls.spawn(async move {
@@ -294,9 +449,14 @@ async fn answer(
                 Call::Vote(req) => Answer::Vote(raft.vote(req).await),
                 Call::Append(req) => Answer::Append(raft.append_entries(req).await),
                 Call::Snapshot(req) => Answer::Snapshot(raft.install_snapshot(req).await),
-                Call::Core(req) => return send_core(&writer, id, endpoint.core(req).await).await,
+                Call::Core(req) => {
+                    let core = endpoint.core(req).await;
+                    return send_core(&writer, endpoint.epochs.header(), id, core).await;
+                }
             };
-            let _ = write_frame(&mut *writer.lock().await, &Response { id, answer }).await;
+            let epoch = endpoint.epochs.header();
+            let _ =
+                write_epoch_frame(&mut *writer.lock().await, epoch, &Response { id, answer }).await;
         });
     }
 }
@@ -306,6 +466,7 @@ async fn answer(
 /// other calls on the connection go out between them.
 async fn send_core<W: AsyncWrite + Unpin>(
     writer: &tokio::sync::Mutex<W>,
+    epoch: u64,
     id: u64,
     core: Result<Core, CoreRefused>,
 ) {
@@ -318,7 +479,7 @@ async fn send_core<W: AsyncWrite + Unpin>(
         std::iter::once(Answer::Core(head)).chain(chunks.map(|c| Answer::CoreChunk(c.to_vec())));
     for answer in answers {
         let response = Response { id, answer };
-        if write_frame(&mut *writer.lock().await, &response)
+        if write_epoch_frame(&mut *writer.lock().await, epoch, &response)
             .await
             .is_err()
         {
@@ -333,7 +494,7 @@ pub(crate) async fn accept(
     tcp: TcpStream,
     tls: &TlsAcceptor,
     endpoint: &Endpoint,
-) -> io::Result<(TlsStream<TcpStream>, NodeId)> {
+) -> io::Result<(TlsStream<TcpStream>, Hello)> {
     tcp.set_nodelay(true)?;
     tokio::time::timeout(HELLO_WITHIN, greet(tcp, tls, endpoint))
         .await
@@ -345,7 +506,7 @@ async fn greet(
     tcp: TcpStream,
     tls: &TlsAcceptor,
     endpoint: &Endpoint,
-) -> io::Result<(TlsStream<TcpStream>, NodeId)> {
+) -> io::Result<(TlsStream<TcpStream>, Hello)> {
     let mut stream = tls.accept(tcp).await?;
     if stream.get_ref().1.peer_certificates().is_none() {
         return Err(io::Error::new(
@@ -355,9 +516,16 @@ async fn greet(
     }
     let theirs: Hello = read_frame(&mut stream).await?;
     write_frame(&mut stream, &*endpoint.hello).await?;
-    let node = theirs.node;
-    endpoint.meet(theirs)?;
-    Ok((stream, node))
+    endpoint.meet(theirs.clone())?;
+    Ok((stream, theirs))
+}
+
+/// Whom a dial expects to answer: a node by its id, or whichever
+/// incarnation runs a slot.
+#[derive(Clone, Copy, Debug)]
+pub enum Target<'a> {
+    Node(NodeId),
+    Slot(&'a str),
 }
 
 /// openraft's network. Every client openraft asks for to one peer shares
@@ -401,6 +569,17 @@ impl Network {
             .as_ref()
             .map(|d| std::mem::take(&mut *lock(d)))
             .unwrap_or_default()
+    }
+
+    /// The `Hello` of the incarnation running `slot` at `addr`: its node
+    /// id and incarnation. It dials a connection of its own and closes it.
+    pub async fn hello(&self, slot: &str, addr: &str) -> io::Result<Hello> {
+        let dialed = connect(&self.tls, &self.endpoint, Target::Slot(slot), addr);
+        match tokio::time::timeout(HELLO_WITHIN, dialed).await {
+            Ok(Ok((_, hello))) => Ok(hello),
+            Ok(Err(Fail::Unreachable(e) | Fail::Network(e))) => Err(e),
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        }
     }
 
     /// Asks the voter `target` at `addr` for its core, on the transfer
@@ -458,7 +637,7 @@ impl Network {
 impl RaftNetworkFactory<TypeConfig> for Network {
     type Network = Peer;
 
-    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Peer {
+    async fn new_client(&mut self, target: NodeId, node: &Member) -> Peer {
         let link = lock(&self.links).entry(target).or_default().clone();
         Peer {
             target,
@@ -556,7 +735,7 @@ pub(crate) enum Fail {
 }
 
 impl Fail {
-    fn rpc<E: std::error::Error>(self) -> RPCError<NodeId, BasicNode, E> {
+    fn rpc<E: std::error::Error>(self) -> RPCError<NodeId, Member, E> {
         match self {
             Fail::Unreachable(e) => RPCError::Unreachable(Unreachable::new(&e)),
             Fail::Network(e) => RPCError::Network(NetworkError::new(&e)),
@@ -587,12 +766,12 @@ impl Peer {
     fn remote<E: std::error::Error>(
         &self,
         e: RaftError<NodeId, E>,
-    ) -> RPCError<NodeId, BasicNode, RaftError<NodeId, E>> {
+    ) -> RPCError<NodeId, Member, RaftError<NodeId, E>> {
         RPCError::RemoteError(RemoteError::new(self.target, e))
     }
 }
 
-fn mismatch<E: std::error::Error>(answer: Answer) -> RPCError<NodeId, BasicNode, E> {
+fn mismatch<E: std::error::Error>(answer: Answer) -> RPCError<NodeId, Member, E> {
     let e = io::Error::new(
         io::ErrorKind::InvalidData,
         format!("answer of another kind: {answer:?}"),
@@ -608,7 +787,7 @@ impl RaftNetwork<TypeConfig> for Peer {
         &mut self,
         mut rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, Member, RaftError<NodeId>>> {
         let (sent, bytes) = fitting(&rpc.entries, self.budget.start());
         let cut = sent < rpc.entries.len();
         rpc.entries.truncate(sent);
@@ -631,7 +810,7 @@ impl RaftNetwork<TypeConfig> for Peer {
         &mut self,
         rpc: VoteRequest<NodeId>,
         _: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, Member, RaftError<NodeId>>> {
         match self.call(Call::Vote(rpc)).await.map_err(Fail::rpc)? {
             Answer::Vote(r) => r.map_err(|e| self.remote(e)),
             other => Err(mismatch(other)),
@@ -644,7 +823,7 @@ impl RaftNetwork<TypeConfig> for Peer {
         _: RPCOption,
     ) -> Result<
         InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
+        RPCError<NodeId, Member, RaftError<NodeId, InstallSnapshotError>>,
     > {
         if let Some(declined) = &self.declined {
             lock(declined).insert(self.target);
@@ -665,7 +844,8 @@ async fn dial(
     target: NodeId,
     addr: &str,
 ) -> Result<Conn, Fail> {
-    Ok(Conn::start(connect(tls, endpoint, target, addr).await?))
+    let (stream, _) = connect(tls, endpoint, Target::Node(target), addr).await?;
+    Ok(Conn::start(stream, endpoint.epochs.clone(), target))
 }
 
 /// The TLS handshake and the `Hello` exchange of a dialed connection. A
@@ -675,10 +855,12 @@ async fn dial(
 pub(crate) async fn connect(
     tls: &TlsConnector,
     endpoint: &Endpoint,
-    target: NodeId,
+    target: Target<'_>,
     addr: &str,
-) -> Result<client::TlsStream<TcpStream>, Fail> {
-    if endpoint.backing_off(target) {
+) -> Result<(client::TlsStream<TcpStream>, Hello), Fail> {
+    if let Target::Node(target) = target
+        && endpoint.backing_off(target)
+    {
         let e = io::Error::new(io::ErrorKind::ConnectionRefused, "refused this voter");
         return Err(Fail::Unreachable(e));
     }
@@ -693,12 +875,19 @@ pub(crate) async fn connect(
     let mut stream = tls.connect(name, tcp).await?;
     write_frame(&mut stream, &*endpoint.hello).await?;
     let theirs: Hello = read_frame(&mut stream).await?;
-    if theirs.node != target {
-        let e = format!("{addr} is node {}, not {target}", theirs.node);
+    let expected = match target {
+        Target::Node(node) => theirs.node == node,
+        Target::Slot(slot) => theirs.slot == slot,
+    };
+    if !expected {
+        let e = format!(
+            "{addr} is node {} of slot {:?}, not {target:?}",
+            theirs.node, theirs.slot
+        );
         return Err(io::Error::new(io::ErrorKind::InvalidData, e).into());
     }
-    endpoint.meet(theirs).map_err(Fail::Unreachable)?;
-    Ok(stream)
+    endpoint.meet(theirs.clone()).map_err(Fail::Unreachable)?;
+    Ok((stream, theirs))
 }
 
 /// One connection, dialed when first needed and again once it closed. A
@@ -740,6 +929,7 @@ impl Channel {
 /// answer to the call waiting for its id.
 struct Conn {
     writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    epochs: Epochs,
     waiting: Arc<Mutex<Waiting>>,
     next: AtomicU64,
     reader: JoinHandle<()>,
@@ -761,7 +951,14 @@ enum Waiter {
 }
 
 impl Conn {
-    fn start<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S) -> Conn {
+    /// A connection to `target` over `stream`, its frames carrying and
+    /// admitted by `epochs`. An answer of another epoch is refused before
+    /// it is decoded and closes the connection.
+    fn start<S: AsyncRead + AsyncWrite + Send + 'static>(
+        stream: S,
+        epochs: Epochs,
+        target: NodeId,
+    ) -> Conn {
         let (mut r, w) = tokio::io::split(stream);
         let waiting = Arc::new(Mutex::new(Waiting {
             open: true,
@@ -769,8 +966,15 @@ impl Conn {
             silent_since: None,
         }));
         let shared = waiting.clone();
+        let admits = epochs.clone();
         let reader = tokio::spawn(async move {
-            while let Ok(Response { id, answer }) = read_frame(&mut r).await {
+            while let Ok((epoch, body)) = read_epoch_frame(&mut r).await {
+                if !admits.admit(Kind::Answer, target, epoch).unwrap_or(false) {
+                    break;
+                }
+                let Ok(Response { id, answer }) = decode(&body) else {
+                    break;
+                };
                 let mut g = lock(&shared);
                 g.silent_since = None;
                 match g.calls.remove(&id) {
@@ -789,6 +993,7 @@ impl Conn {
         });
         Conn {
             writer: tokio::sync::Mutex::new(Box::new(w)),
+            epochs,
             waiting,
             next: AtomicU64::new(0),
             reader,
@@ -840,7 +1045,7 @@ impl Conn {
         if !self.is_open() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        write_frame(&mut *writer, &Request { id, call }).await?;
+        write_epoch_frame(&mut *writer, self.epochs.header(), &Request { id, call }).await?;
         pending.written = true;
         Ok(pending)
     }
@@ -919,7 +1124,87 @@ mod tests {
 
     use super::*;
     use crate::join::{CoreHead, Failed};
-    use crate::wire::WIRE;
+    use crate::wire::{HEADER, WIRE, epoch_frame};
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use tokio::io::AsyncWriteExt;
+
+    /// Reads a frame of no epoch, as the far end of a connection.
+    async fn read_frame<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
+        let (epoch, body) = read_epoch_frame(r).await?;
+        assert_eq!(epoch, NO_EPOCH);
+        decode(&body)
+    }
+
+    /// Writes a frame of no epoch, as the far end of a connection.
+    async fn write_frame<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), v: &T) -> io::Result<()> {
+        write_epoch_frame(w, NO_EPOCH, v).await
+    }
+
+    // A fresh voter admits every report, below its bar too: the restart
+    // rules read every slot's, and a floor lapses only on what the slot
+    // it voted for reports. A voter in a group admits reports of its own
+    // epoch and of none, and refuses the rest.
+    #[test]
+    fn a_fresh_voter_admits_a_report_of_any_epoch() {
+        let epochs = Epochs::default();
+        epochs.set(None, 40, 40);
+        for epoch in [NO_EPOCH, 7, 40, 90] {
+            assert!(epochs.admit(Kind::Report, 2, epoch).unwrap(), "{epoch}");
+        }
+        assert!(
+            !epochs.admit(Kind::Call, 2, 7).unwrap(),
+            "a call below the bar"
+        );
+        epochs.set(Some(40), 40, 40);
+        for (epoch, admitted) in [(NO_EPOCH, true), (40, true), (7, false), (90, false)] {
+            assert_eq!(
+                epochs.admit(Kind::Report, 2, epoch).unwrap(),
+                admitted,
+                "{epoch}"
+            );
+        }
+    }
+
+    // A connection's calls carry its group epoch, and an answer of another
+    // epoch is refused before its body is decoded: the connection closes,
+    // the call fails and the epoch is noted for the owner. An answer of
+    // its own epoch is taken.
+    #[tokio::test]
+    async fn an_answer_of_another_epoch_is_refused_before_it_is_decoded() {
+        let epochs = Epochs::default();
+        epochs.set(Some(5), 0, 0);
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let conn = Conn::start(near, epochs.clone(), 2);
+        let peer = tokio::spawn(async move {
+            let (epoch, body) = read_epoch_frame(&mut far).await.unwrap();
+            assert_eq!(epoch, 5);
+            let Request { id, .. } = decode(&body).unwrap();
+            write_epoch_frame(
+                &mut far,
+                5,
+                &Response {
+                    id,
+                    answer: vote_answer(1),
+                },
+            )
+            .await
+            .unwrap();
+            read_epoch_frame(&mut far).await.unwrap();
+            // A body no decoder takes: refused by its header alone.
+            let mut frame = epoch_frame(6, &()).unwrap();
+            frame[..4].copy_from_slice(&3u32.to_le_bytes());
+            frame.extend_from_slice(&[0xff; 3]);
+            assert_eq!(frame.len(), HEADER + 3);
+            far.write_all(&frame).await.unwrap();
+            far
+        });
+        assert_eq!(term_of(conn.call(vote_call(1)).await.unwrap()), 1);
+        assert!(conn.call(vote_call(2)).await.is_err());
+        assert!(!conn.is_open());
+        assert_eq!(epochs.take_refused(), BTreeMap::from([(2, 6)]));
+        drop(peer.await.unwrap());
+    }
 
     fn vote_call(term: u64) -> Call {
         Call::Vote(VoteRequest::new(Vote::new(term, 1), None))
@@ -938,6 +1223,8 @@ mod tests {
 
     fn hello(node: NodeId, wire: Wire) -> Hello {
         Hello {
+            slot: String::new(),
+            incarnation_seq: 0,
             node,
             wire,
             digests: vec![],
@@ -959,7 +1246,11 @@ mod tests {
         let (control, control_far) = tokio::io::duplex(1 << 16);
         let (transfer, transfer_far) = tokio::io::duplex(1 << 16);
         let open = |near| Channel {
-            conn: Arc::new(tokio::sync::Mutex::new(Some(Arc::new(Conn::start(near))))),
+            conn: Arc::new(tokio::sync::Mutex::new(Some(Arc::new(Conn::start(
+                near,
+                Epochs::default(),
+                2,
+            ))))),
         };
         let link = Link {
             control: open(control),
@@ -1053,7 +1344,7 @@ mod tests {
     #[tokio::test]
     async fn answers_reach_their_calls_in_any_order() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let conn = Conn::start(near);
+        let conn = Conn::start(near, Epochs::default(), 2);
         let peer = tokio::spawn(async move {
             let first: Request = read_frame(&mut far).await.unwrap();
             let second: Request = read_frame(&mut far).await.unwrap();
@@ -1082,7 +1373,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_given_up_while_written_closes_its_connection() {
         let (near, _far) = tokio::io::duplex(4);
-        let conn = Conn::start(near);
+        let conn = Conn::start(near, Epochs::default(), 2);
         let timed_out =
             tokio::time::timeout(Duration::from_millis(20), conn.call(vote_call(1))).await;
         assert!(timed_out.is_err());
@@ -1098,7 +1389,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_queued_behind_a_cut_off_write_is_not_sent() {
         let (near, _far) = tokio::io::duplex(4);
-        let conn = Conn::start(near);
+        let conn = Conn::start(near, Epochs::default(), 2);
         let mut first = Box::pin(conn.call(vote_call(1)));
         let mut second = Box::pin(conn.call(vote_call(2)));
         tokio::select! {
@@ -1119,7 +1410,7 @@ mod tests {
     #[tokio::test]
     async fn a_core_call_given_up_keeps_its_connection() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let conn = Conn::start(near);
+        let conn = Conn::start(near, Epochs::default(), 2);
         let mut answers = conn.answers(Call::Core(CoreRequest { horizon: 0 })).await;
         let Request { id, .. } = read_frame(&mut far).await.unwrap();
         for answer in [Answer::Core(Ok(core_head(2))), Answer::CoreChunk(vec![1])] {
@@ -1253,7 +1544,7 @@ mod tests {
             dials.fetch_add(1, Ordering::Relaxed);
             let (near, far) = tokio::io::duplex(1 << 16);
             far_ends.push(far);
-            async move { Ok(Conn::start(near)) }
+            async move { Ok(Conn::start(near, Epochs::default(), 2)) }
         };
         let first = channel.connection(&mut dial).await.unwrap();
         let again = channel.connection(&mut dial).await.unwrap();
@@ -1267,7 +1558,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_hanging_up_fails_the_calls_waiting() {
         let (near, mut far) = tokio::io::duplex(1 << 16);
-        let conn = Conn::start(near);
+        let conn = Conn::start(near, Epochs::default(), 2);
         let hang_up = async move {
             let _: Request = read_frame(&mut far).await.unwrap();
             drop(far);
@@ -1460,7 +1751,7 @@ mod tests {
             far_ends.push(far);
             async move {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                Ok(Conn::start(near))
+                Ok(Conn::start(near, Epochs::default(), 2))
             }
         };
         let deadline = Duration::from_millis(20);
@@ -1488,7 +1779,7 @@ mod tests {
             dials.fetch_add(1, Ordering::Relaxed);
             let (near, far) = tokio::io::duplex(1 << 16);
             far_ends.push(far);
-            async move { Ok(Conn::start(near)) }
+            async move { Ok(Conn::start(near, Epochs::default(), 2)) }
         };
         for _ in 0..2 {
             let conn = channel.connection(&mut dial).await.unwrap();
@@ -1513,7 +1804,7 @@ mod tests {
             dials.fetch_add(1, Ordering::Relaxed);
             let (near, far) = tokio::io::duplex(1 << 16);
             lock(&far_ends).push(far);
-            async move { Ok(Conn::start(near)) }
+            async move { Ok(Conn::start(near, Epochs::default(), 2)) }
         };
         let conn = channel.connection(dial).await.unwrap();
         let mut far = lock(&far_ends).pop().unwrap();
@@ -1550,7 +1841,7 @@ mod tests {
         let (near, _far) = tokio::io::duplex(1 << 16);
         let dialed = || {
             dials.fetch_add(1, Ordering::Relaxed);
-            async move { Ok(Conn::start(near)) }
+            async move { Ok(Conn::start(near, Epochs::default(), 2)) }
         };
         assert!(channel.connection(dialed).await.is_ok());
         assert_eq!(dials.load(Ordering::Relaxed), 2);
@@ -1565,7 +1856,7 @@ mod tests {
         let endpoint = Endpoint::new(hello(1, WIRE), false).0;
         let tls = tls();
         let started = tokio::time::Instant::now();
-        let dial = crate::exchange::dial(&tls, &endpoint, 2, &addr);
+        let dial = crate::exchange::dial(&tls, &endpoint, "2", &addr);
         let dialed = tokio::time::timeout(2 * HELLO_WITHIN, dial).await;
         assert!(matches!(dialed, Ok(None)), "the dial ends within the bound");
         assert!(started.elapsed() >= HELLO_WITHIN);
@@ -1622,7 +1913,9 @@ mod tests {
         let peer = peer(&Arc::default());
         let dials = |peer: &Peer| {
             let (tls, endpoint, addr) = (peer.tls.clone(), peer.endpoint.clone(), addr.clone());
-            tokio::spawn(async move { connect(&tls, &endpoint, 2, &addr).await.err() })
+            tokio::spawn(
+                async move { connect(&tls, &endpoint, Target::Node(2), &addr).await.err() },
+            )
         };
         async fn accepted(joiner: &TcpListener) -> bool {
             let accept = joiner.accept();
