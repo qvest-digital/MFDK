@@ -14,9 +14,8 @@
 //!                    and digest of each content-affecting  |
 //!                    extension ----------------------------+
 //!   booking -------- `breaking` values, mode resolved from the
-//!                    mode keys, family member names, the
-//!                    `breaking` timing keys and the declared
-//!                    `ahead.maxMs` --------------------------> config hash
+//!                    mode keys, family member names and the
+//!                    `breaking` timing keys -----------------> config hash
 //!   descriptor ----- depth, not 1, of a domain with an output ^
 //! ```
 
@@ -348,7 +347,7 @@ pub fn config_hash(
         "inputs": families.inputs,
         "outputs": families.outputs,
     });
-    if let Some(timing) = crate::timing::hashed(descriptor, timing) {
+    if let Some(timing) = crate::timing::hashed(timing) {
         hashed["timing"] = timing;
     }
     if let Some(depths) = output_depths(descriptor) {

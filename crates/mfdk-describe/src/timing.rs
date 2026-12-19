@@ -12,10 +12,9 @@
 //! ```
 //!
 //! A family takes one entry, named by the family, for every member. The
-//! config hash takes the `breaking` keys and the domain's declared
-//! `ahead.maxMs`, each only off its baseline ([`hashed`]): each moves the
-//! write lateness or the earliest commit an output publishes at its
-//! starting values.
+//! config hash takes the `breaking` keys, each only off its baseline
+//! ([`hashed`]): each moves the write lateness or the earliest commit an
+//! output publishes at its starting values.
 
 use serde_json::{Map, Value, json};
 
@@ -163,13 +162,15 @@ pub fn resolve(descriptor: &Value, booked: &Value) -> Result<Value, codec::Error
     codec::decode(&group.ty, &bytes)
 }
 
-/// What the config hash takes of the resolved `timing`: each breaking key
-/// and the declared `ahead.maxMs`, each only where it differs from its
-/// baseline (`raiseMs` 1, `aheadMs` 0, no maximum, each offset 0), so a
-/// booking at the baseline hashes as one without timing keys. An offset is
-/// compared with 0, not with its declared default, so a changed declared
-/// offset moves the hash. `None` when nothing differs.
-pub fn hashed(descriptor: &Value, timing: &Value) -> Option<Value> {
+/// What the config hash takes of the resolved `timing`: each breaking key,
+/// only where it differs from its baseline (`raiseMs` 1, `aheadMs` 0, each
+/// offset 0), so timing configured at the baseline hashes as none. The
+/// declared `ahead.maxMs` is left out: it only bounds `aheadMs`, the
+/// write-ahead a process runs at, so a domain that newly declares `ahead`,
+/// configured at 0, keeps its hash. An offset is compared with 0, not
+/// with its declared default, so a changed declared offset moves the hash.
+/// `None` when nothing differs.
+pub fn hashed(timing: &Value) -> Option<Value> {
     let mut hashed = Map::new();
     if timing["raiseMs"]
         .as_u64()
@@ -179,9 +180,6 @@ pub fn hashed(descriptor: &Value, timing: &Value) -> Option<Value> {
     }
     if timing["aheadMs"].as_u64().is_some_and(|ms| ms != 0) {
         hashed.insert("aheadMs".into(), timing["aheadMs"].clone());
-    }
-    if let Some(max) = ahead_max_ms(descriptor) {
-        hashed.insert("aheadMaxMs".into(), max.into());
     }
     let offsets: Map<String, Value> = timing["inputs"]
         .as_object()
@@ -294,39 +292,51 @@ mod tests {
         assert!(resolve(&none, &json!({"raiseMs": 1})).is_err());
     }
 
-    // The breaking keys and the declared maximum enter the hash; the roll
-    // key floorMs does not.
+    // The breaking keys enter the hash; the roll key floorMs and the
+    // declared maximum do not. A domain that newly declares ahead, or
+    // declares another maximum, configured at 0 keeps its hash: at 0
+    // nothing writes ahead.
     #[test]
-    fn the_hash_takes_the_breaking_keys_and_the_declared_maximum_only() {
+    fn the_hash_takes_the_breaking_keys_only() {
         let d = descriptor(true, true);
         let base = resolve(&d, &Value::Null).unwrap();
-        let hashed = |booked: Value| hashed(&d, &resolve(&d, &booked).unwrap());
+        let hashed = |configured: Value| hashed(&resolve(&d, &configured).unwrap());
         assert_eq!(
             hashed(json!({"inputs": {"a": {"floorMs": 9}}})),
-            super::hashed(&d, &base)
+            super::hashed(&base)
         );
-        for booked in [
+        for configured in [
             json!({"raiseMs": 2}),
             json!({"aheadMs": 5}),
             json!({"inputs": {"mics": {"offset": 4}}}),
         ] {
-            assert_ne!(hashed(booked.clone()), super::hashed(&d, &base), "{booked}");
+            assert_ne!(
+                hashed(configured.clone()),
+                super::hashed(&base),
+                "{configured}"
+            );
         }
         let mut wider = d.clone();
         wider["components"][0]["domains"]["tick"]["ahead"]["maxMs"] = json!(41);
-        assert_ne!(super::hashed(&wider, &base), super::hashed(&d, &base));
+        assert_eq!(
+            super::hashed(&resolve(&wider, &Value::Null).unwrap()),
+            super::hashed(&base)
+        );
+        let behind = descriptor(true, false);
+        let at_clock = resolve(&behind, &Value::Null).unwrap();
+        assert_eq!(super::hashed(&at_clock), super::hashed(&base));
     }
 
-    // A booking at the baseline, raiseMs 1, aheadMs 0, no declared maximum
-    // and every offset 0, hashes nothing, as a booking made before the
-    // timing keys did; any one key off it hashes. An offset is compared
-    // with 0, so a declared offset of 3 hashes, and booking it back to 0
-    // hashes nothing.
+    // Timing at the baseline, raiseMs 1, aheadMs 0 and every offset 0,
+    // with or without a declared maximum, hashes nothing, as an instance
+    // configured before the timing keys did; any one key off it hashes. An
+    // offset is compared with 0, so a declared offset of 3 hashes, and
+    // configuring it back to 0 hashes nothing.
     #[test]
     fn only_a_key_off_its_baseline_is_hashed() {
         let mut d = descriptor(true, false);
         d["components"][0]["inputs"][1]["offset"]["initial"] = json!(0);
-        let hashed = |d: &Value, booked: Value| hashed(d, &resolve(d, &booked).unwrap());
+        let hashed = |d: &Value, configured: Value| hashed(&resolve(d, &configured).unwrap());
         assert_eq!(hashed(&d, Value::Null), None);
         assert_eq!(
             hashed(&d, json!({"raiseMs": 2})),
@@ -346,7 +356,7 @@ mod tests {
         let ahead = descriptor(true, true);
         assert_eq!(
             hashed(&ahead, json!({"inputs": {"mics": {"offset": 0}}})),
-            Some(json!({"aheadMaxMs": 40}))
+            None
         );
         assert_eq!(hashed(&json!({}), Value::Null), None);
     }

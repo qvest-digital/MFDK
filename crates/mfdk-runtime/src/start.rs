@@ -194,6 +194,11 @@ pub fn check<F: Component>(
     let outputs = booked("output", &component["outputs"], &outs, &families.outputs)?;
     let replica = match selected {
         "singleton" => None,
+        _ if timing["aheadMs"].as_u64().is_some_and(|ms| ms > 0) => {
+            return Err(Exit::refused(
+                "timing.aheadMs: a replicated set writes no earlier than the clock in this version",
+            ));
+        }
         _ => Some(replica(
             &var,
             &descriptor,

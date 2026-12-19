@@ -7,8 +7,8 @@
 //! wake jitter J of a singleton.
 //!
 //! ```text
-//! end    due = end + M    earliest = due + K    bound              withhold
-//!  |----M----|------K--------|---------D or C + J--|------w or one tick--|
+//! end    due = end + M - X    earliest = due + K    bound            withhold
+//!  |--M - X--|------K--------|---------D or C + J--|------w or one tick--|
 //! ```
 
 use std::ops::Range;
@@ -106,6 +106,10 @@ pub struct Schedule<M> {
     /// allowance Y, so its write lateness stays within the `W_0 + Y` its
     /// member flows publish.
     ceiling: u64,
+    /// X: how far ahead of the clock the domain writes. A tick's due,
+    /// earliest commit, bound and withhold are X earlier; its start and
+    /// end are not.
+    ahead: u64,
 }
 
 /// Why a schedule cannot be made.
@@ -150,6 +154,7 @@ impl<M: IndexMath> Schedule<M> {
             floor,
             timing: floor,
             ceiling: u64::MAX,
+            ahead: 0,
             budget: CATCH_UP_FLOOR_NS
                 .div_ceil(tick_ns)
                 .max(if continuous { 2 } else { 1 }),
@@ -170,6 +175,28 @@ impl<M: IndexMath> Schedule<M> {
         };
         self.span(&timing).ok_or(Error::Overflow)?;
         Ok(Schedule { timing, ..self })
+    }
+
+    /// Writes `ahead` ns ahead of the clock: a tick's due, earliest commit,
+    /// bound and withhold are that much earlier, its start and end are
+    /// not, and the write lateness and earliest commit it publishes are
+    /// that much lower. A tick commits before its end only where `ahead`
+    /// exceeds M + K, M the margin in force.
+    pub fn write_ahead(&mut self, ahead: u64) -> Result<(), Error> {
+        i64::try_from(ahead).map_err(|_| Error::Overflow)?;
+        self.ahead = ahead;
+        Ok(())
+    }
+
+    /// X, how far ahead of the clock the domain writes.
+    pub fn ahead(&self) -> u64 {
+        self.ahead
+    }
+
+    /// The catch-up budget in ns: the ticks a lane may run behind, each
+    /// one tick period.
+    pub fn catch_up_ns(&self) -> u64 {
+        self.budget.saturating_mul(self.tick_ns)
     }
 
     /// Lets the margin rise by at most `raise` ns past its floor, the
@@ -270,9 +297,11 @@ impl<M: IndexMath> Schedule<M> {
         }
         let start = self.math.time_of(self.rate, range.start);
         let end = self.math.time_of(self.rate, range.end);
-        let [due, earliest, bound, withhold] = self
-            .span(&self.timing)?
-            .map(|d| end.checked_add(d).filter(|t| *t <= LAST_NS));
+        let [due, earliest, bound, withhold] = self.span(&self.timing)?.map(|d| {
+            end.checked_add(d)?
+                .checked_sub(self.ahead)
+                .filter(|t| *t <= LAST_NS)
+        });
         Some(Times {
             start,
             end,
@@ -288,7 +317,8 @@ impl<M: IndexMath> Schedule<M> {
     pub fn first_tick(&self, now: u64, lead: u64) -> Option<u64> {
         // Due at or after `now + lead`: ending at or after `from`.
         let from = now
-            .checked_add(lead)
+            .checked_add(lead)?
+            .checked_add(self.ahead)
             .filter(|t| *t <= LAST_NS)?
             .saturating_sub(self.timing.margin);
         let first = self.math.first_index_from(self.rate, from);
@@ -302,8 +332,9 @@ impl<M: IndexMath> Schedule<M> {
         if now < due {
             return Some(Next::Wait { tick, due });
         }
-        // The last index at or before `now - M` ends the newest due tick.
-        let ends_by = now - self.timing.margin;
+        // The last index at or before `now + X - M` ends the newest due
+        // tick.
+        let ends_by = (now + self.ahead).saturating_sub(self.timing.margin);
         let last = self
             .math
             .first_index_from(self.rate, ends_by.checked_add(1).filter(|t| *t <= LAST_NS)?)
@@ -332,25 +363,42 @@ impl<M: IndexMath> Schedule<M> {
     /// the floor alone, so no measured value enters it.
     pub fn lateness(&self) -> Lateness {
         let [_, earliest, bound, withhold] = self.span(&self.floor).expect("checked at new");
+        let less_ahead = |d: u64| d as i64 - self.ahead as i64;
         Lateness {
-            write: match self.profile {
+            write: less_ahead(match self.profile {
                 Profile::Replicated => withhold,
                 Profile::Singleton => bound,
-            },
-            earliest,
+            }),
+            earliest: less_ahead(earliest),
         }
     }
+}
+
+/// The most a domain may write ahead of the clock on an output whose
+/// readable history is `history` ns: what the fit test of a reference
+/// reader leaves, `H - max(2 tau, 12 ms) - D - catch-up - x - 50 ms`, at
+/// least 0. The reader runs at tick period `tau` with contact window `w`,
+/// clock guard `g` and write jitter `jitter`, so D is `min(10 ms, tau -
+/// w)` and x `2g + jitter`; `catch_up` is its catch-up budget in ns.
+pub fn ring_bound(history: u64, tau: u64, w: u64, g: u64, jitter: u64, catch_up: u64) -> u64 {
+    const MS: u64 = 1_000_000;
+    let d = (10 * MS).min(tau.saturating_sub(w));
+    let x = g.saturating_mul(2).saturating_add(jitter);
+    [(2 * tau).max(12 * MS), d, catch_up, x, 50 * MS]
+        .into_iter()
+        .fold(history, u64::saturating_sub)
 }
 
 /// How long after a tick's end its output becomes readable at the
 /// declared floor, in nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lateness {
-    /// W: `M + K + D + w` for a replica, the commit bound and the
-    /// commit-through hold; `M + K + C + J` for a singleton.
-    pub write: u64,
-    /// E: `M + K`, the earliest an on-time member commits.
-    pub earliest: u64,
+    /// W: `M + K + D + w - X` for a replica, the commit bound and the
+    /// commit-through hold; `M + K + C + J - X` for a singleton. Negative
+    /// when the domain writes further ahead than that.
+    pub write: i64,
+    /// E: `M + K - X`, the earliest an on-time member commits.
+    pub earliest: i64,
 }
 
 /// The period of a tick of `block` indices at `rate`, rounded up to a whole
@@ -454,10 +502,70 @@ mod tests {
     fn write_lateness_is_the_bound_or_the_hold_past_the_end() {
         let r = rate(50, 1);
         let replica = schedule(r, 1, 2, Profile::Replicated).lateness();
-        assert_eq!(replica.write, (10 + 20 + 10 + 8) * MS);
-        assert_eq!(replica.earliest, (10 + 20) * MS);
+        assert_eq!(replica.write, ((10 + 20 + 10 + 8) * MS) as i64);
+        assert_eq!(replica.earliest, ((10 + 20) * MS) as i64);
         let single = schedule(r, 1, 1, Profile::Singleton).lateness();
-        assert_eq!((single.write, single.earliest), (12 * MS, 10 * MS));
+        let ms = MS as i64;
+        assert_eq!((single.write, single.earliest), (12 * ms, 10 * ms));
+    }
+
+    // A reference reader at 50p (w 8 ms, g 6 ms, jitter 0.2 ms, one tick
+    // of catch-up) on libmxl's 200 ms, 9 grains readable, leaves 47.8 ms
+    // to write ahead, 57.8 ms with a 1 ms guard. At 25p the 160 ms it
+    // reads leaves nothing.
+    #[test]
+    fn the_ring_bound_is_what_a_reference_readers_fit_leaves() {
+        let us = MS / 1000;
+        let fifty = schedule(rate(50, 1), 1, 1, Profile::Singleton);
+        let tau = fifty.tick_ns();
+        let bound = |g| ring_bound(180 * MS, tau, 8 * MS, g, 200 * us, fifty.catch_up_ns());
+        assert_eq!(bound(6 * MS), 47_800 * us);
+        assert_eq!(bound(MS), 57_800 * us);
+        let slow = schedule(rate(25, 1), 1, 1, Profile::Singleton);
+        let at25 = ring_bound(
+            160 * MS,
+            slow.tick_ns(),
+            8 * MS,
+            6 * MS,
+            200 * us,
+            slow.catch_up_ns(),
+        );
+        assert_eq!(at25, 0);
+    }
+
+    // Written 15 ms ahead, past M + K = 10 ms, a tick's due, earliest
+    // commit, bound and withhold are 15 ms earlier and its start and end
+    // are not, the tick due at a given instant is that much later on the
+    // timeline, and the earliest commit falls 5 ms before the grain's end.
+    #[test]
+    fn writing_ahead_moves_due_earliest_bound_and_withhold_by_x() {
+        let s = schedule(rate(50, 1), 1, 1, Profile::Singleton);
+        let mut ahead = s;
+        ahead.write_ahead(15 * MS).unwrap();
+        let k = s.first_tick(NOW, 0).unwrap();
+        let (t, a) = (s.times(k).unwrap(), ahead.times(k).unwrap());
+        assert_eq!((a.start, a.end), (t.start, t.end));
+        for (moved, at) in [(a.due, t.due), (a.earliest, t.earliest), (a.bound, t.bound)] {
+            assert_eq!(moved + 15 * MS, at);
+        }
+        assert_eq!(a.withhold + 15 * MS, t.withhold);
+        let ms = MS as i64;
+        let l = ahead.lateness();
+        assert_eq!((l.write, l.earliest), (-3 * ms, -5 * ms));
+        // At its earlier due time tick k runs ahead, and waits in real time.
+        assert_eq!(ahead.next(k, a.due), Some(Next::Run { tick: k, behind: 0 }));
+        assert_eq!(
+            s.next(k, a.due),
+            Some(Next::Wait {
+                tick: k,
+                due: t.due
+            })
+        );
+        // A fresh start runs the first tick due at or after now.
+        let first = ahead.first_tick(NOW, 0).unwrap();
+        assert!(ahead.times(first).unwrap().due >= NOW);
+        assert!(ahead.times(first - 1).unwrap().due < NOW);
+        assert_eq!(ahead.write_ahead(u64::MAX), Err(Error::Overflow));
     }
 
     // The flow tags carry the floor, and every replica writes the same

@@ -116,7 +116,7 @@ const TURN: Duration = Duration::from_millis(100);
 /// The largest hold D, the writer jitter `J_w` and the default skew budget
 /// of a set's merged outputs, in ns.
 const D_MAX: u64 = 10 * MS;
-const J_W: u64 = MS / 5;
+pub(crate) const J_W: u64 = MS / 5;
 const SKEW: u64 = 40 * MS;
 /// The ticks, the answers and the shadow units in flight between a lane's
 /// fence and its decider.

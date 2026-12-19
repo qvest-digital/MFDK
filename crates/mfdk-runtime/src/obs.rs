@@ -258,6 +258,8 @@ pub struct Obs {
     telemetry_dropped: Counter,
     raise_refused: Counter,
     raise_capped: Gauge,
+    ring_short: Gauge,
+    write_ahead: Gauge,
     unlocked: Counter,
     leaked: Counter,
     kernel_tai: Gauge,
@@ -489,6 +491,8 @@ impl Obs {
                 &[("field", "margin_ceiling")],
             ),
             raise_capped: r.gauge("mfdk_replica_raise_capped", &[("field", "margin_ceiling")]),
+            ring_short: r.gauge("mfdk_replica_start_held", &[("reason", "ring_short")]),
+            write_ahead: r.gauge("mfdk_output_write_ahead_seconds", &[]),
             unlocked: r.counter("mfdk_rt_unlocked_buffers_total", &[]),
             leaked: r.counter("mfdk_rt_leaked_buffers_total", &[]),
             kernel_tai: r.gauge("mfdk_clock_kernel_tai_offset_seconds", &[]),
@@ -933,6 +937,17 @@ impl Obs {
         for o in &self.outputs {
             o.commit.reset();
         }
+    }
+
+    /// The start is held: an output's ring bound is below the domain's
+    /// write-ahead, so the lane does not start writing.
+    pub fn ring_short(&self) {
+        self.ring_short.set(1.0);
+    }
+
+    /// X in force: how far ahead of the clock the domain writes, in ns.
+    pub fn write_ahead(&self, ns: u64) {
+        self.write_ahead.set(ns as f64 / 1e9);
     }
 
     /// How late input `input` became readable, in ticks.
@@ -1502,6 +1517,24 @@ mod tests {
         assert_eq!(
             value(&text, "mfdk_rt_heartbeat_total{thread=\"supervisor\"}"),
             2.0
+        );
+    }
+
+    #[test]
+    fn a_held_start_shows_its_reason_and_the_write_ahead() {
+        let o = obs("singleton");
+        let text = o.registry.render();
+        assert_eq!(
+            value(&text, "mfdk_replica_start_held{reason=\"ring_short\"}"),
+            0.0
+        );
+        o.write_ahead(48_000_000);
+        o.ring_short();
+        let text = o.registry.render();
+        assert_eq!(value(&text, "mfdk_output_write_ahead_seconds"), 0.048);
+        assert_eq!(
+            value(&text, "mfdk_replica_start_held{reason=\"ring_short\"}"),
+            1.0
         );
     }
 

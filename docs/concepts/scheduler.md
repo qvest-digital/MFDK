@@ -13,7 +13,7 @@ instant of the tick is that end plus durations:
 
 | instant | replicated | singleton |
 |---|---|---|
-| due: inputs are read | end + M | end + M |
+| due: inputs are read | end + M | end + M - X |
 | earliest commit | due + K | due + K |
 | bound: on time if computed (and fenced) by then | due + K + D | due + K + C + J |
 | last instant | bound + w: the withhold is committed | bound + one tick: committed late until then, filled after |
@@ -34,10 +34,11 @@ every one the clock thread withholds on the pull host. A fresh start
 runs first the first tick due at least the build lead after now.
 
 Each output publishes its write lateness in its member flow's
-definition: W, `M + K + D + w` for a replica and `M + K + C + J` for a
-singleton, and E, `M + K`, the earliest an on-time member commits. Both
-are built from the declared floor the schedule is made with: M at its
-floor, the declared C, and the declared J or 0. The definition is
+definition: W, `M + K + D + w` for a replica and `M + K + C + J - X` for
+a singleton, and E, `M + K - X`, the earliest an on-time member commits,
+X the write-ahead of [Writing ahead](#writing-ahead), 0 for a replica.
+Both are built from the declared floor the schedule is made with: M at
+its floor, the declared C, and the declared J or 0. The definition is
 written once, so the W it carries is that starting W plus the booking's
 raise allowance Y (`timing.raiseMs`), which stays true for the booking's
 life. A raise of the timing in force enters only as far as W stays
@@ -48,6 +49,39 @@ in `mfdk_replica_raise_refused_total{field="margin_ceiling"}`;
 allowance. The set runs on at the values in force, and an input that
 arrives later than they allow fills. The tags are not compared when a
 writer finds its flow exists.
+
+## Writing ahead
+
+A singleton whose domain declares `ahead: {maxMs}` writes ahead of the
+clock by X, the configured `timing.aheadMs`, at most `maxMs`, fixed for
+the process's life. A tick's due time, earliest commit, bound and last
+instant are each X earlier, and its start and end are not: a tick
+commits from `end + M + K - X` on, before its end only where X exceeds
+`M + K`, M the margin in force. The write lateness and earliest commit
+it publishes are X lower, below 0 where X exceeds them. A replicated
+instance configured with `aheadMs` above 0 is refused at start (exit
+78): a set writes no earlier than the clock in this version.
+
+A reader reads behind the clock, so a ring written ahead must still
+hold the grains a reader takes. Once each output's flow is created or
+opened, the runtime takes the ring's readable history H (`grainCount -
+1` grains, or half the ring of samples) and the ring bound
+
+```
+H - max(2 tau, 12 ms) - D - catch-up - x - 50 ms,   at least 0
+```
+
+of a reference reader at the domain's tick period tau: D = `min(10 ms,
+tau - w)` with the table's w of 8 ms, x = `2g + J_w` with the clock
+guard g and the writer jitter J_w of 0.2 ms, and the catch-up budget.
+At 50p on libmxl's 200 ms ring (H = 180 ms) that is 47.8 ms with a
+6 ms guard. H comes from the ring the writer created or opened the flow
+with, so it is known before the first write. Where X exceeds an
+output's bound, the process writes nothing: it stays `starting` with
+`mfdk_replica_start_held{reason="ring_short"}` at 1, logs
+`replica.start_held`, and exits cleanly when stopped. X is never
+lowered to fit. Every input is read as it is written: no read mode
+follows a writer ahead of the clock.
 
 ## Threads and rings
 
