@@ -1,0 +1,6 @@
+{
+  "range": [0, 100],
+  "commands": [
+    {"at": 40, "set_offset": {"offset": 7}}
+  ]
+}

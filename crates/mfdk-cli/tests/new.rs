@@ -1,0 +1,356 @@
+//! `mfdk new` as a caller runs it: what it refuses before writing
+//! anything, and the scaffold it writes passing its own checks and
+//! running as a pod runs it.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use mfdk_golden::Platform;
+
+/// The MFDK checkout these tests build against.
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The workspace's target directory, which the scaffold shares so it
+/// builds the MFDK once.
+fn target() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+
+/// `mfdk` in `dir`, reading git's configuration from `gitconfig` alone.
+fn mfdk(dir: &Path, gitconfig: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mfdk"));
+    c.current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("CARGO_TARGET_DIR", target())
+        .env_remove("RUSTFLAGS");
+    c
+}
+
+/// A git configuration with an identity, or with none. It trusts every
+/// directory, as the checkout in a CI container belongs to another user.
+fn gitconfig(dir: &Path, identity: bool) -> PathBuf {
+    let path = dir.join("gitconfig");
+    let safe = "[safe]\n\tdirectory = *\n";
+    let text = if identity {
+        format!("{safe}[user]\n\tname = test\n\temail = test@example.com\n")
+    } else {
+        safe.to_owned()
+    };
+    fs::write(&path, text).unwrap();
+    path
+}
+
+fn new(dir: &Path, gitconfig: &Path, name: &str) -> Output {
+    mfdk(dir, gitconfig)
+        .args(["new", name, "--arch", "host", "--mfdk-path"])
+        .arg(workspace())
+        .output()
+        .unwrap()
+}
+
+fn refused(out: &Output, code: i32, why: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(code), "{stderr}");
+    assert!(stderr.contains(why), "{stderr}");
+}
+
+// The scaffold's one commit is the caller's, so without an identity
+// nothing is written.
+#[test]
+fn a_caller_without_a_git_identity_is_refused_before_anything_is_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), false);
+    refused(&new(tmp.path(), &config, "demo"), 3, "user.name");
+    assert!(!tmp.path().join("demo").exists());
+}
+
+#[test]
+fn a_directory_that_is_not_empty_is_refused_and_left_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    fs::create_dir(tmp.path().join("demo")).unwrap();
+    fs::write(tmp.path().join("demo/notes"), "mine").unwrap();
+    refused(
+        &new(tmp.path(), &config, "demo"),
+        3,
+        "not an empty directory",
+    );
+    let left: Vec<_> = fs::read_dir(tmp.path().join("demo")).unwrap().collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("demo/notes")).unwrap(),
+        "mine"
+    );
+}
+
+#[test]
+fn a_name_that_is_no_dns_label_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    refused(&new(tmp.path(), &config, "Demo"), 2, "no function name");
+    assert!(!tmp.path().join("Demo").exists());
+}
+
+// The binary under test is built without MFDK_SOURCE_REV, so with no
+// checkout it names no MFDK to pin, and says so before writing.
+#[test]
+fn a_binary_without_its_commit_needs_a_checkout() {
+    assert!(
+        option_env!("MFDK_SOURCE_REV").is_none(),
+        "built with MFDK_SOURCE_REV"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    let out = mfdk(tmp.path(), &config)
+        .args(["new", "demo"])
+        .output()
+        .unwrap();
+    refused(&out, 2, "--mfdk-path");
+    assert!(!tmp.path().join("demo").exists());
+}
+
+/// A git checkout whose mfdk crate does not parse: `mfdk new` pins it,
+/// writes the scaffold, and fails at the first cargo step.
+fn broken_checkout(dir: &Path, config: &Path) -> PathBuf {
+    let checkout = dir.join("checkout");
+    fs::create_dir_all(checkout.join("crates/mfdk")).unwrap();
+    fs::write(checkout.join("crates/mfdk/Cargo.toml"), "not a manifest").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "a checkout"],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    checkout
+}
+
+fn new_on(dir: &Path, config: &Path, checkout: &Path) -> Output {
+    mfdk(dir, config)
+        .args(["new", "demo", "--mfdk-path"])
+        .arg(checkout)
+        .output()
+        .unwrap()
+}
+
+// A step that fails once files are written removes the directory it
+// created, so a rerun fails the same way rather than on a directory left
+// behind.
+#[test]
+fn a_failed_step_removes_the_directory_it_created() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    let checkout = broken_checkout(tmp.path(), &config);
+    for _ in 0..2 {
+        refused(&new_on(tmp.path(), &config, &checkout), 2, "Cargo.toml");
+        assert!(!tmp.path().join("demo").exists());
+    }
+}
+
+// An empty directory that was there before, or a symlink to one, is
+// emptied and kept: its mode stays, and the symlink stays a symlink.
+#[test]
+fn a_failed_step_empties_a_directory_that_was_there_and_keeps_it() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    let checkout = broken_checkout(tmp.path(), &config);
+    let demo = tmp.path().join("demo");
+    fs::create_dir(&demo).unwrap();
+    fs::set_permissions(&demo, fs::Permissions::from_mode(0o750)).unwrap();
+    refused(&new_on(tmp.path(), &config, &checkout), 2, "Cargo.toml");
+    let mode = fs::symlink_metadata(&demo).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o750);
+    assert_eq!(fs::read_dir(&demo).unwrap().count(), 0);
+
+    fs::remove_dir(&demo).unwrap();
+    let real = tmp.path().join("real");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &demo).unwrap();
+    refused(&new_on(tmp.path(), &config, &checkout), 2, "Cargo.toml");
+    assert!(
+        fs::symlink_metadata(&demo)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+}
+
+fn ok(command: &mut Command) {
+    let out = command.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// A fresh scaffold is one commit as the caller with nothing left over,
+// passes fmt, clippy, its tests and the golden dry run unedited, and its
+// hard-rt binary, booked as a singleton, turns ready and exits 0 on
+// SIGTERM.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl, the RT capabilities and ACTIONLINT"]
+fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = gitconfig(tmp.path(), true);
+    let out = new(tmp.path(), &config, "demo");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dir = tmp.path().join("demo");
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");
+    assert_eq!(
+        git(&["log", "-1", "--format=%an <%ae>"]).trim(),
+        "test <test@example.com>"
+    );
+    assert_eq!(git(&["status", "--porcelain"]), "");
+
+    let cargo = |args: &[&str]| {
+        let mut c = Command::new("cargo");
+        c.current_dir(&dir)
+            .env("CARGO_TARGET_DIR", target())
+            .env_remove("RUSTFLAGS")
+            .args(args);
+        c
+    };
+    // The commands the scaffold's CI runs, run here, and its workflow
+    // checked by actionlint, with actionlint's own checks.
+    let actionlint = std::env::var_os("ACTIONLINT").expect("ACTIONLINT names actionlint");
+    ok(Command::new(actionlint).current_dir(&dir).args([
+        "-shellcheck=",
+        "-pyflakes=",
+        ".github/workflows/ci.yml",
+    ]));
+    ok(&mut cargo(&["fmt", "--all", "--check"]));
+    ok(&mut cargo(&[
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ]));
+    ok(&mut cargo(&["test", "--workspace", "--locked"]));
+    ok(mfdk(&dir, &config).args(["bless", "--dry-run", "--arch", "host", "--base", "HEAD"]));
+
+    // The runner the bless built, booked as the chart books a singleton.
+    let bin = target()
+        .join(Platform::host().triple)
+        .join("release")
+        .join("demo");
+    let booking = PathBuf::from(format!("/dev/shm/mfdk-cli-new-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&booking);
+    fs::create_dir_all(booking.join("config")).unwrap();
+    fs::create_dir_all(booking.join("mxl")).unwrap();
+    fs::write(
+        booking.join("config/parameters.json"),
+        r#"{"redundancy":{"enabled":false,"witness":false}}"#,
+    )
+    .unwrap();
+    let flow = "5fbd0c3e-34c8-4a8b-8b1a-6f3a5a0e2c11";
+    fs::write(
+        booking.join("config/io.json"),
+        format!(r#"[{{"direction":"Output","port":"count","type":"MxlFlow","id":"{flow}"}}]"#),
+    )
+    .unwrap();
+    let descriptor = fs::read(dir.join("mfdk.descriptor.json")).unwrap();
+    let mut child = Command::new(&bin)
+        .env_clear()
+        .env(
+            "MFDK_DESCRIPTOR_DIGEST",
+            mfdk_describe::descriptor::sha256(&descriptor),
+        )
+        .env("MFDK_CHART_CONTRACT", env!("CARGO_PKG_VERSION"))
+        .env("MFDK_MODE", "1")
+        .env("MFDK_LOCK", dir.join("mfdk.lock.json"))
+        .env("MFDK_CONFIG", booking.join("config"))
+        .env("MFDK_MXL_DOMAIN", booking.join("mxl"))
+        .env("MFDK_OPS_LISTEN", "127.0.0.1:0")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // Each line is a JSON log record; readiness is the one saying "ready".
+    let ready = |line: &str| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|r| r["msg"] == "ready")
+    };
+    let mut said = Vec::new();
+    while let Ok(line) = rx.recv_timeout(Duration::from_secs(60)) {
+        let done = ready(&line);
+        said.push(line);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        said.last().is_some_and(|l| ready(l)),
+        "never ready:\n{}",
+        said.join("\n")
+    );
+    assert!(
+        booking
+            .join("mxl")
+            .join(format!("{flow}.mxl-flow"))
+            .is_dir()
+    );
+    ok(Command::new("kill").args(["-TERM", &child.id().to_string()]));
+    let mut code = None;
+    for _ in 0..600 {
+        if let Some(status) = child.try_wait().unwrap() {
+            code = status.code();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if code.is_none() {
+        let _ = child.kill();
+    }
+    let _ = fs::remove_dir_all(&booking);
+    assert_eq!(code, Some(0), "a SIGTERM ends it clean");
+}

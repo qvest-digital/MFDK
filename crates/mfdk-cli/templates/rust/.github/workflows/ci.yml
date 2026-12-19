@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # One native cell per declared platform, in the builder image of the
+  # MFDK this function pins. The MFDK publishes no builder image at that
+  # commit yet: until it does, the repository variable MFDK_BUILDER names
+  # the builder image to run in.
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:{{rev}}' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The golden dry run compares with the rows at the merge base.
+          fetch-depth: 0
+
+      - name: Checks
+        run: |
+          set -eu
+          # The checkout belongs to the runner's user, not the container's.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          mfdk bless --dry-run --arch host --base origin/main

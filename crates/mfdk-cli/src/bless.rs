@@ -71,7 +71,7 @@ impl Options {
 }
 
 /// A failure that ends the run, with its exit code.
-struct Fail(u8, String);
+pub(crate) struct Fail(pub(crate) u8, pub(crate) String);
 
 impl<E: std::fmt::Display> From<E> for Fail {
     fn from(e: E) -> Fail {
@@ -89,7 +89,7 @@ pub fn run(options: &Options) -> ExitCode {
     }
 }
 
-fn bless(options: &Options) -> Result<u8, Fail> {
+pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
     let function = Function::locate(&options.manifest)?;
     let golden = function.dir.join("tests/golden");
     let scenarios = function.scenarios()?;
@@ -518,7 +518,7 @@ fn offline_math(stdout: &[u8]) -> Option<String> {
 }
 
 /// Runs `command` and returns its output, or its error output.
-fn run_ok(command: &mut Command) -> Result<Output, Fail> {
+pub(crate) fn run_ok(command: &mut Command) -> Result<Output, Fail> {
     let program = command.get_program().to_string_lossy().into_owned();
     let out = command
         .output()

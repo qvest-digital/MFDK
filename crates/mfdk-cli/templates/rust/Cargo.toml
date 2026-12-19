@@ -1,0 +1,17 @@
+[workspace]
+members = ["compute"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package]
+name = "{{name}}"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+compute = { package = "{{name}}-compute", path = "compute" }
+mfdk = { {{mfdk}} }

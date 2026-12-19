@@ -69,6 +69,8 @@ The documentation of the MFDK is indexed here, one entry per document.
   the CPU baseline preflight, the process and thread steps and their
   report, the CPU plan, the denormal mode, the no-allocation gate,
   RealtimeSanitizer and the deny lists MFDK-LNT-001 to 004.
+- [`mfdk new`](reference/new.md): the scaffold of a function, its
+  refusals, the MFDK it pins and the files it writes.
 - [Golden rows and `mfdk bless`](concepts/goldens.md): the offline
   harness, scenarios, golden mode and its perturbation replay, the row
   table, the bless flow with emulation and CI's dry run, and the three
