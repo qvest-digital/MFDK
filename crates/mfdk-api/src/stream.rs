@@ -79,6 +79,21 @@ enum End {
     Gone,
 }
 
+/// Whether `headers` ask for a WebSocket: an `Upgrade` naming the
+/// `websocket` token, among others or not. The upgrade below and the
+/// session's origin check both decide by it, so a request this upgrades
+/// is never a plain read to that check.
+pub(crate) fn websocket(headers: &header::HeaderMap) -> bool {
+    has(headers, header::UPGRADE, "websocket")
+}
+
+/// Whether a `name` header of `headers` lists `token`, case aside.
+fn has(headers: &header::HeaderMap, name: header::HeaderName, token: &str) -> bool {
+    let values = headers.get_all(name);
+    let mut tokens = values.iter().filter_map(|v| v.to_str().ok());
+    tokens.any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+}
+
 /// Answers a WebSocket upgrade of `/api/v1/ws` and serves the stream on
 /// it; anything else is malformed. A refusal decided after the upgrade
 /// is read completes it and closes with its code at once, which a
@@ -89,15 +104,10 @@ pub(crate) fn upgrade<B: Backend>(
     mut req: HttpRequest<Incoming>,
 ) -> Response<Full<Bytes>> {
     let headers = req.headers();
-    let has = |name: header::HeaderName, token: &str| {
-        let values = headers.get_all(name);
-        let mut tokens = values.iter().filter_map(|v| v.to_str().ok());
-        tokens.any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
-    };
     let upgrades = req.method() == Method::GET
-        && has(header::UPGRADE, "websocket")
-        && has(header::CONNECTION, "upgrade")
-        && has(header::SEC_WEBSOCKET_VERSION, "13");
+        && websocket(headers)
+        && has(headers, header::CONNECTION, "upgrade")
+        && has(headers, header::SEC_WEBSOCKET_VERSION, "13");
     let accept = headers
         .get(header::SEC_WEBSOCKET_KEY)
         .filter(|_| upgrades)

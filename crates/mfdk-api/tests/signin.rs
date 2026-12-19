@@ -215,6 +215,51 @@ async fn a_state_change_by_cookie_needs_the_own_origin() {
     assert!(post(&[("sec-fetch-site", "same-origin")]).await.is_some());
 }
 
+// The upgrade to a view stream is a GET, but the stream carries commands
+// and shows the state, so by cookie it needs the own origin as a state
+// change does; a plain read and a bearer token do not.
+#[tokio::test]
+async fn a_stream_upgrade_by_cookie_needs_the_own_origin() {
+    let ti = TestIssuer::start().await;
+    let a = replica(&ti);
+    let session = sign_in(&ti, &a).await;
+    let ws = [("upgrade", "websocket"), ("connection", "upgrade")];
+    let upgrade = |extra: &[(&'static str, &str)]| {
+        let h = headers(&[&session], &[&ws[..], extra].concat());
+        who(&a, Method::GET, h)
+    };
+    assert!(upgrade(&[]).await.is_none());
+    assert!(upgrade(&[("origin", "https://evil.test")]).await.is_none());
+    assert!(upgrade(&[("sec-fetch-site", "cross-site")]).await.is_none());
+    assert!(upgrade(&[("origin", ORIGIN)]).await.is_some());
+    assert!(
+        upgrade(&[("sec-fetch-site", "same-origin")])
+            .await
+            .is_some()
+    );
+    // Another token beside `websocket` still makes it an upgrade, as the
+    // stream's handler reads it.
+    let listed = [("upgrade", "websocket, foo"), ("connection", "upgrade")];
+    let evil = [&listed[..], &[("origin", "https://evil.test")]].concat();
+    assert!(
+        who(&a, Method::GET, headers(&[&session], &evil))
+            .await
+            .is_none()
+    );
+    let read = headers(&[&session], &[("origin", "https://evil.test")]);
+    assert!(who(&a, Method::GET, read).await.is_some());
+    let token = format!("Bearer {}", ti.token("k1"));
+    let bearer = [
+        ("authorization", token.as_str()),
+        ("origin", "https://evil.test"),
+    ];
+    assert!(
+        who(&a, Method::GET, headers(&[], &[&ws[..], &bearer].concat()))
+            .await
+            .is_some()
+    );
+}
+
 // A bearer token alone authenticates: an invalid one is not saved by a
 // valid cookie.
 #[tokio::test]

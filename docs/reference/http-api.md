@@ -174,8 +174,8 @@ client                               replica
   /api/v1/commands/{name}` takes it, with the command's `name` and as
   `id` the client key it is sent under, as `Idempotency-Key` names it
   over REST. A `cancel` names the command it cancels by `target`. Each
-  is checked as its REST request is, the role it needs included, and
-  answered with `ack` and the record, or with
+  is checked as its REST request is, the role it needs and its 64 KiB
+  body included, and answered with `ack` and the record, or with
   `problem` and the problem. The `ack` of a command that applied comes
   after the `delta` of its change and carries the view's `cursor`; that
   of a scheduled one comes after its `pending` `add`. A stream holds at
@@ -191,13 +191,17 @@ client                               replica
 | 1001 | the replica stopped or departs |
 | 1009 | a client message longer than 65 KiB: a command body's 64 KiB and 1 KiB for the stream's members |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
-| 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked |
+| 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked; by session cookie, also an upgrade from another origin |
 | 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command` or `cancel` |
 | 4005 | the replica could not read its view, or departs |
 
 A request to `/api/v1/ws` that is no WebSocket upgrade is `malformed`.
 An upgrade without the `viewer` role completes and closes 4003 at once,
-since a browser sees a refused handshake only as 1006. The replica
+since a browser sees a refused handshake only as 1006. An upgrade by
+session cookie needs the function's own origin, as a state change by
+cookie does: its `Origin`, or with none `Sec-Fetch-Site: same-origin`,
+since the stream carries commands and shows the state. A bearer token
+needs neither. The replica
 checks the upgrade's credentials again at each `command` and `cancel`
 and every second, and closes 4003 once they no longer carry the
 `viewer` role, so a stream keeps no access past its token or session.

@@ -563,6 +563,9 @@ impl Api {
         key: Option<String>,
         principal: Option<Principal>,
     ) -> Result<(Request, Audit), Problem> {
+        if body.len() > MAX_ENVELOPE {
+            return Err(Problem::new("too_large"));
+        }
         let request = self.request(name, body, key, principal)?;
         let mut audit = Audit::begin(name, &request.principal);
         audit.write = self.audit;

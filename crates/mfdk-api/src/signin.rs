@@ -15,9 +15,10 @@
 //!                             -> 302 the issuer's end-session endpoint
 //! ```
 //!
-//! A request takes a session until its `renewBy`; a state change needs
-//! the function's own origin. A bearer token, valid or not, leaves the
-//! cookies unread.
+//! A request takes a session until its `renewBy`; a state change, and
+//! the upgrade to a view stream, which carries commands and shows the
+//! state, need the function's own origin. A bearer token, valid or not,
+//! leaves the cookies unread.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -614,7 +615,8 @@ impl Authenticator for SignIn {
             if now() >= s["inner_exp"].as_u64()?.max(grace) {
                 return None;
             }
-            let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+            let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+                && !crate::stream::websocket(headers);
             if !safe && !self.same_origin(headers) {
                 return None;
             }

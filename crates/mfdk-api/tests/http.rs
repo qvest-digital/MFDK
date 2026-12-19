@@ -2,6 +2,8 @@
 //! on unanswered commands per HTTP/2 connection. A deadline only ends a
 //! stuck test.
 
+mod common;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -886,6 +888,99 @@ async fn a_stream_checks_its_sender_for_each_command_and_while_open() {
     sending.send(Message::text(jam.to_string())).await.unwrap();
     assert_eq!(next(&mut sending).await, json!({"close": 4003}));
     assert_eq!(next(&mut idle).await, json!({"close": 4003}));
+}
+
+// A stream opened by session cookie serves only the function's own
+// origin: another site's page, which the browser sends the cookie from
+// too, is closed 4003 before it reads or sends anything, as is an
+// upgrade that names no origin, as REST treats a state change.
+#[tokio::test]
+async fn a_cookie_stream_serves_only_the_own_origin() {
+    use hyper::{Method, header};
+    use mfdk_api::Authenticator;
+    use mfdk_api::issuer::Issuer;
+    use mfdk_api::signin::{Keyring, LOGIN_COOKIE, SESSION_COOKIE, Session, SignIn};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    const ORIGIN: &str = "https://fn.test";
+    let ti = common::TestIssuer::start().await;
+    let session = Session {
+        origin: ORIGIN.into(),
+        secret: common::SECRET.into(),
+        scopes: "openid".into(),
+        context: "ns/fn".into(),
+    };
+    let keys = Keyring::new([("k1".to_owned(), vec![7; 32])]).unwrap();
+    let issuer = Issuer::new(ti.settings(), &ti.trust).unwrap();
+    let signin = Arc::new(SignIn::new(issuer, session, keys));
+    let get = async |path: &str, cookie: Option<String>| {
+        let mut h = hyper::HeaderMap::new();
+        if let Some(c) = cookie {
+            h.insert(header::COOKIE, c.parse().unwrap());
+        }
+        let uri = path.parse().unwrap();
+        signin.sign_in(&Method::GET, &uri, &h).unwrap().await
+    };
+    let cookie = |r: &hyper::Response<_>, name: &str| -> String {
+        let set = r.headers().get_all(header::SET_COOKIE).iter();
+        let mut pairs = set.map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned());
+        pairs.find(|c| c.starts_with(&format!("{name}="))).unwrap()
+    };
+    let login = get("/auth/login?return=/ui", None).await;
+    let callback = ti.authorize(login.headers()[header::LOCATION].to_str().unwrap());
+    let path = callback.strip_prefix(ORIGIN).unwrap();
+    let done = get(path, Some(cookie(&login, LOGIN_COOKIE))).await;
+    let session = cookie(&done, SESSION_COOKIE);
+    let (addr, fake) = start_as(Fake::default(), signin.clone()).await;
+    let open = async |extra: &[(&'static str, &str)]| {
+        let tcp = TcpStream::connect(&addr).await.unwrap();
+        let mut req = format!("ws://{addr}/api/v1/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(header::COOKIE, session.parse().unwrap());
+        for (k, v) in extra {
+            req.headers_mut().insert(*k, v.parse().unwrap());
+        }
+        tokio_tungstenite::client_async(req, tcp).await.unwrap().0
+    };
+    for refused in [&[("origin", "https://evil.test")][..], &[]] {
+        let mut ws = open(refused).await;
+        assert_eq!(next(&mut ws).await, json!({"close": 4003}), "{refused:?}");
+    }
+    let hello = json!({"type": "hello", "v": 1, "topics": []});
+    let jam = json!({"type": "command", "id": "k1", "name": "jam", "args": {"tc_frames": 1}});
+    for own in [("origin", ORIGIN), ("sec-fetch-site", "same-origin")] {
+        let mut ws = open(&[own]).await;
+        for m in [&hello, &jam] {
+            ws.send(Message::text(m.to_string())).await.unwrap();
+        }
+        assert_eq!(next(&mut ws).await["type"], "welcome");
+        let ack = next(&mut ws).await;
+        assert_eq!(ack["type"], "ack", "{own:?}: {ack}");
+    }
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+}
+
+// A stream command's body is held to the size REST holds a body to:
+// 64 KiB is taken, a byte more is refused 413, though the message
+// around it fits the stream's cap.
+#[tokio::test]
+async fn a_stream_command_body_is_capped_as_rest_caps_one() {
+    let (addr, _) = start(Fake::default()).await;
+    let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    for (extra, refused) in [(0, false), (1, true)] {
+        let mut body = json!({"args": {"tc_frames": 1}, "pad": ""});
+        let pad = MAX_ENVELOPE - body.to_string().len() + extra;
+        body["pad"] = json!("x".repeat(pad));
+        assert_eq!(body.to_string().len(), MAX_ENVELOPE + extra);
+        let mut m = body;
+        (m["type"], m["id"], m["name"]) =
+            (json!("command"), json!(format!("k{extra}")), json!("jam"));
+        ws.send(Message::text(m.to_string())).await.unwrap();
+        let answer = next(&mut ws).await;
+        assert_eq!(answer["problem"]["status"] == 413, refused, "{answer}");
+    }
 }
 
 // A connection holds at most `IN_FLIGHT` commands unanswered; the next
