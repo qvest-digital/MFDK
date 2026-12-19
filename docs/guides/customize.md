@@ -37,7 +37,8 @@ than one. `redundancy.enabled: true` runs lockstep N; adding
 `redundancy.witness: true` runs 2 + W;
 [Chart](../reference/chart.md#modes) has the keys. The witness pod of
 2 + W runs `ghcr.io/qvest-digital/mfdk-witness` at the MFDK version,
-which [Run 2 + W](#run-2--w) builds. The mode of a running instance does
+which a [release](../reference/images.md#release) publishes and
+[Run 2 + W](#run-2--w) builds. The mode of a running instance does
 not change:
 
 ```sh

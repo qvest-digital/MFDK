@@ -60,12 +60,12 @@ declares.
 `smoke-timecode`, `smoke-count` and `smoke-c`. A function that
 [`mfdk new`](../reference/new.md) scaffolds carries a
 [`Dockerfile`](../../crates/mfdk-cli/templates/rust/Dockerfile) of its
-own. It builds the function in the MFDK builder image of the pinned
-commit, for the platform the image is built for, and adds it to the
-runtime image of that commit; the build arguments `BUILDER` and
-`RUNTIME` name the two images.
+own. It builds the function in the MFDK builder image of the MFDK
+version that scaffolded it, for the platform the image is built for,
+and adds it to the runtime image of that version; the build arguments
+`BUILDER` and `RUNTIME` name other images.
 
-The MFDK publishes neither image yet.
+A [release](../reference/images.md#release) publishes both images.
 [Start a function](install.md#5-start-a-function) builds both from a
 clone, the builder for the machine's arch alone, and
 [Your first function](first-function.md#5-build-its-image) a scaffold's
