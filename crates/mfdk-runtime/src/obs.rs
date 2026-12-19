@@ -20,6 +20,7 @@ use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
 use mfdk_obs::{build_info, cgroup};
+use mfdk_replica::pki;
 use mfdk_replica::restart::Cause;
 use mfdk_rt::lane::{Fate, Reason, Report};
 use mfdk_rt::ring::{Consumer, Producer, ring};
@@ -108,6 +109,7 @@ struct Replica {
     verified: Gauge,
     guard: Gauge,
     lateness: Vec<Histogram>,
+    peer_tls: pki::Watch,
 }
 
 const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
@@ -235,6 +237,17 @@ impl Obs {
                 .iter()
                 .map(|i| r.histogram("mfdk_input_lateness_ratio", &[("input", i)]))
                 .collect(),
+            peer_tls: pki::Watch {
+                ca_expiry: r.gauge(
+                    "mfdk_tls_cert_expiry_timestamp_seconds",
+                    &[("cert", "peer_ca")],
+                ),
+                leaf_expiry: r.gauge(
+                    "mfdk_tls_cert_expiry_timestamp_seconds",
+                    &[("cert", "peer_leaf")],
+                ),
+                reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
+            },
         });
         let setup_series = metrics::closed(metrics::spec("mfdk_rt_setup"), "step")
             .into_iter()
@@ -586,6 +599,12 @@ impl Obs {
     }
 
     /// The replica's state at a turn.
+    /// The series the peer TLS reports to.
+    pub fn peer_tls(&self) -> Option<pki::Watch> {
+        let r = self.replica.as_ref()?;
+        Some(r.peer_tls.clone())
+    }
+
     pub fn replica(&self, s: ReplicaSample) {
         let Some(r) = &self.replica else { return };
         *self
@@ -1000,6 +1019,29 @@ mod tests {
             value(&text, "mfdk_rt_heartbeat_total{thread=\"supervisor\"}"),
             2.0
         );
+    }
+
+    // A replica exports when its peer CA and its leaf expire and counts
+    // the reissues of its leaf that failed; a singleton has none of them.
+    #[test]
+    fn a_replica_exports_its_peer_expiries() {
+        assert!(obs("singleton").peer_tls().is_none());
+        let o = obs("lockstep");
+        let watch = o.peer_tls().unwrap();
+        watch.ca_expiry.set(1_900_000_000.0);
+        watch.leaf_expiry.set(1_800_000_000.0);
+        watch.reissue_failures.inc();
+        let text = o.registry.render();
+        let v = |s: &str| value(&text, s);
+        assert_eq!(
+            v("mfdk_tls_cert_expiry_timestamp_seconds{cert=\"peer_ca\"}"),
+            1_900_000_000.0
+        );
+        assert_eq!(
+            v("mfdk_tls_cert_expiry_timestamp_seconds{cert=\"peer_leaf\"}"),
+            1_800_000_000.0
+        );
+        assert_eq!(v("mfdk_peer_leaf_reissue_failures_total"), 1.0);
     }
 
     #[test]

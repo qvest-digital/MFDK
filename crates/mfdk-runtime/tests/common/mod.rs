@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::kube::Memory;
+use mfdk_replica::pki;
 use mfdk_replica::report::UnitRecord;
 use mfdk_replica::store::{Identity, Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
@@ -93,6 +94,8 @@ pub struct Set {
     voters: Vec<(NodeId, String, String)>,
     /// The set's bootstrap marker.
     pub marker: Memory,
+    /// The `MFDK_CLUSTER_ID` its engines start with.
+    pub cluster: &'static str,
 }
 
 impl Set {
@@ -128,6 +131,7 @@ impl Set {
             class,
             voters,
             marker: Memory::default(),
+            cluster: CLUSTER,
         }
     }
 
@@ -175,14 +179,13 @@ impl Set {
         let peers = self.peers();
         let var = |name: &str| {
             Some(match name {
-                "MFDK_CLUSTER_ID" => CLUSTER.into(),
+                "MFDK_CLUSTER_ID" => self.cluster.into(),
                 "MFDK_STORE" => self.path(&k.to_string()).display().to_string(),
                 "MFDK_PEER_LISTEN" => log.clone(),
                 "MFDK_CONTACT_LISTEN" => contact.clone(),
                 "MFDK_PEERS" => peers.clone(),
-                "MFDK_TLS_CERT" => self.path("cert.pem").display().to_string(),
-                "MFDK_TLS_KEY" => self.path("key.pem").display().to_string(),
-                "MFDK_TLS_CA" => self.path("ca.pem").display().to_string(),
+                "MFDK_PEER_CA" => self.path("peer-ca").display().to_string(),
+                "MFDK_PEER_HOST" => "127.0.0.1".into(),
                 "MFDK_API_LISTEN" => "127.0.0.1:0".into(),
                 _ => return None,
             })
@@ -214,14 +217,11 @@ impl Set {
         let (_, log, contact) = self.voters.last().unwrap();
         #[allow(deprecated)]
         let provider = std::sync::Arc::new(ring::default_provider());
-        let file = |n: &str| self.path(n).display().to_string();
-        let (acceptor, connector) = mfdk_replica::net::tls(
-            provider,
-            &file("cert.pem"),
-            &file("key.pem"),
-            &file("ca.pem"),
-        )
-        .unwrap();
+        let ca = self.path("peer-ca");
+        let at = (CLUSTER, witness::SLOT);
+        let every = pki::Renew::default();
+        let (acceptor, connector) =
+            pki::tls(provider, &ca, at, "127.0.0.1", every, Default::default()).unwrap();
         let peers = self.voters[..self.engines as usize]
             .iter()
             .enumerate()
@@ -249,7 +249,9 @@ impl Set {
     }
 }
 
-/// An instance CA and one leaf for every voter, as PEM files in `dir`.
+/// An instance CA as the chart keeps it, `peer-ca/ca.crt` and
+/// `peer-ca/ca.key` in `dir`, and a leaf of it for the API server, as PEM
+/// files `ca.pem`, `cert.pem` and `key.pem`.
 pub fn pki(dir: &Path) {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -264,6 +266,10 @@ pub fn pki(dir: &Path) {
     fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
     fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
     fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+    let kept = dir.join("peer-ca");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("ca.crt"), ca.pem()).unwrap();
+    fs::write(kept.join("ca.key"), ca.key().serialize_pem()).unwrap();
 }
 
 /// Waits up to 20 s for `leader`'s log to hold `voters` as its voters.

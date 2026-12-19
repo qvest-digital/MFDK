@@ -20,9 +20,10 @@ use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::Format;
 use mfdk_mxl::member_flow_id;
 use mfdk_replica::contact::Timing;
-use mfdk_replica::node_id;
 use mfdk_replica::store::{Store, store_bound};
+use mfdk_replica::wire::Seat;
 use mfdk_replica::witness::{self, Params, Witness};
+use mfdk_replica::{node_id, pki};
 use mfdk_time::Rate;
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use openraft::{EntryPayload, RaftLogReader};
@@ -31,6 +32,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
 use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::{DIR, FLOW, NAME, PORT, bin};
 
@@ -225,6 +227,8 @@ pub struct Set {
     /// Each voter's node id, log address and contact address; the
     /// witness last.
     pub voters: Vec<(u64, String, String)>,
+    /// What each voter's node id derives from, in the same order.
+    pub seats: Vec<Seat>,
 }
 
 impl Set {
@@ -235,7 +239,7 @@ impl Set {
         pki(&dir);
         let slots = (0..engines).map(|k| k.to_string());
         let slots: Vec<String> = slots.chain(witness.then(|| witness::SLOT.into())).collect();
-        let voters: Vec<(u64, String, String)> = slots
+        let seats: Vec<Seat> = slots
             .iter()
             .zip(1..)
             .map(|(slot, incarnation)| {
@@ -247,8 +251,16 @@ impl Set {
                     })
                     .unwrap()
                     .incarnation;
-                (node_id(NAME, slot, incarnation), free(), free())
+                Seat {
+                    cluster: NAME.into(),
+                    slot: slot.clone(),
+                    incarnation,
+                }
             })
+            .collect();
+        let voters: Vec<(u64, String, String)> = seats
+            .iter()
+            .map(|s| (node_id(NAME, &s.slot, s.incarnation), free(), free()))
             .collect();
         // Every voter, as the chart lists them: each engine skips its own.
         let list: Vec<String> = (slots.iter().zip(&voters))
@@ -273,9 +285,8 @@ impl Set {
                 b.set("MFDK_PEER_LISTEN", log);
                 b.set("MFDK_CONTACT_LISTEN", contact);
                 b.set("MFDK_PEERS", &peers);
-                b.set("MFDK_TLS_CERT", &file("cert.pem"));
-                b.set("MFDK_TLS_KEY", &file("key.pem"));
-                b.set("MFDK_TLS_CA", &file("ca.pem"));
+                b.set("MFDK_PEER_CA", &file("peer-ca"));
+                b.set("MFDK_PEER_HOST", "127.0.0.1");
                 b
             })
             .collect();
@@ -283,22 +294,24 @@ impl Set {
             dir,
             engines,
             voters,
+            seats,
         }
+    }
+
+    /// The TLS of the voter of `slot`, as an engine builds it.
+    pub fn tls(&self, slot: &str) -> (TlsAcceptor, TlsConnector) {
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(ring::default_provider());
+        let ca = self.dir.join("peer-ca");
+        let every = pki::Renew::default();
+        let at = (NAME, slot);
+        pki::tls(provider, &ca, at, "127.0.0.1", every, Default::default()).unwrap()
     }
 
     /// Starts the witness on `runtime`.
     pub fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
         let (_, log, contact) = self.voters.last().unwrap();
-        #[allow(deprecated)]
-        let provider = std::sync::Arc::new(ring::default_provider());
-        let file = |n: &str| self.dir.join(n).display().to_string();
-        let (acceptor, connector) = mfdk_replica::net::tls(
-            provider,
-            &file("cert.pem"),
-            &file("key.pem"),
-            &file("ca.pem"),
-        )
-        .unwrap();
+        let (acceptor, connector) = self.tls(witness::SLOT);
         let peers = self.voters[..self.engines.len()]
             .iter()
             .enumerate()
@@ -731,7 +744,6 @@ const WITNESS_START: Timing = Timing {
 /// with 404. Returns its port.
 pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::TlsAcceptor;
     use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::rustls::pki_types::pem::PemObject;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -794,7 +806,9 @@ pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16
     port
 }
 
-/// An instance CA and one leaf for every voter, as PEM files in `dir`.
+/// An instance CA as the chart keeps it, `peer-ca/ca.crt` and
+/// `peer-ca/ca.key` in `dir`, and a leaf of it for the API server, as PEM
+/// files `ca.pem`, `cert.pem` and `key.pem`.
 pub fn pki(dir: &Path) {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -809,4 +823,8 @@ pub fn pki(dir: &Path) {
     fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
     fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
     fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+    let kept = dir.join("peer-ca");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("ca.crt"), ca.pem()).unwrap();
+    fs::write(kept.join("ca.key"), ca.key().serialize_pem()).unwrap();
 }
