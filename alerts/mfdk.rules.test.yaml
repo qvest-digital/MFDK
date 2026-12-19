@@ -315,3 +315,20 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r, pod: p}
       - {eval_time: 50m, alertname: MfdkPeerLeafReissueFailing, exp_alerts: []}
+  # Release r fails to read its secret for 10 min, then reads it again,
+  # and the alert resolves within minutes; b fails once; q never does.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_secret_reload_failures_total{namespace="a", release="r", pod="r-0", secret="license"}'
+        values: '0+1x40 40x80'
+      - series: 'mfdk_secret_reload_failures_total{namespace="a", release="b", pod="b-0", secret="license"}'
+        values: '0x20 1x100'
+      - series: 'mfdk_secret_reload_failures_total{namespace="a", release="q", pod="q-0", secret="license"}'
+        values: '0x120'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: MfdkSecretReloadFailing, exp_alerts: []}
+      - eval_time: 11m
+        alertname: MfdkSecretReloadFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, secret: license}
+      - {eval_time: 13m, alertname: MfdkSecretReloadFailing, exp_alerts: []}
