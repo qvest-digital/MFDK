@@ -30,7 +30,9 @@ use openraft::{BasicNode, CommittedLeaderId, LogId, ServerState, SnapshotMeta};
 use process::{Restarting, Set, lines, refused, wait};
 use tokio::io::AsyncWriteExt;
 
-const BIN: &str = env!("CARGO_BIN_EXE_mfdk-example-count");
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_mfdk-example-count")
+}
 const DIR: &str = env!("CARGO_MANIFEST_DIR");
 const FLOW: &str = "3176ecd1-9525-4b24-86e6-9c4552f7d42b";
 const PORT: &str = "count";

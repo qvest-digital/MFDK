@@ -1,0 +1,8 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/lib
+
+Name: mfdk-libm
+Description: The pinned software libm for MFDK functions in C
+Version: @version@
+Libs: ${libdir}/libmfdk_libm.a @native@
+Cflags: @fp@ @nobuiltin@

@@ -1,0 +1,199 @@
+# C ABI
+
+`crates/mfdk-c` builds the C ABI: the header `include/mfdk.h` and the
+shared library `libmfdk.so.0`. A C function fills one `mfdk_function`
+with its callbacks, and the library runs it on the Rust core as it runs
+a Rust function: the same descriptor, runtime, golden mode and checks.
+Nothing of the core is written again in C.
+
+```mermaid
+flowchart LR
+    main["C main"] -->|mfdk_runtime_create| decl["describe -> declaration"]
+    decl --> rt["mfdk_runtime_run: the Rust runtime"]
+    rt -->|reduce, derive| apply["C reduce / derive on C structs"]
+    rt -->|process| tick["C process: mfdk_tick_* calls"]
+```
+
+## Declaring
+
+`describe` calls `mfdk_d_*` once for each part of the declaration:
+`mfdk_d_function` for the name and compute version, then the profile,
+domains, inputs, outputs, parameters, state and commands. Parameters,
+state and command arguments are plain C structs, each described by a
+table of `mfdk_field`, one entry per member with its type, `offsetof`,
+default and change class. A nested struct is an `MFDK_T_STRUCT` entry
+with its own table and a type name.
+
+| `mfdk_type` | vocabulary type | C member |
+|---|---|---|
+| `MFDK_T_BOOL` | `bool` | `bool` |
+| `MFDK_T_U8` ... `MFDK_T_I64` | `u8` ... `i64`, with an optional range | `uint8_t` ... `int64_t` |
+| `MFDK_T_IDX` | `idx` | `uint64_t` |
+| `MFDK_T_RATIONAL` | `rational` | `mfdk_rational` |
+| `MFDK_T_STRUCT` | a named struct | a nested struct |
+
+`mfdk_d_signal_state` gives `process` a block of bytes, zero at start,
+that it keeps across ticks. With `mfdk_d_state_class(d,
+MFDK_STATE_UNBOUNDED)` a joining replica is handed those bytes from one
+in the set, so they hold no pointers; an unbounded function has no
+soft-rt pull domain.
+
+`mfdk_describe_json` returns the descriptor's canonical bytes, or the
+reason a declaration is refused. `tests/c/tcgen.c` declares the
+timecode generator of `examples/timecode` in C, and its descriptor
+equals the committed one byte for byte. Run through C `reduce`, `derive`
+and `process` in the offline harness, it computes the Rust generator's
+golden rows.
+
+## Running
+
+`mfdk_runtime_create` checks the ABI version, declares the function and
+blocks SIGTERM, SIGINT and SIGHUP. It also ignores SIGPIPE while its
+action is the default, as a Rust program's start-up does, so a write to a
+peer that has closed fails instead of ending the process; an action the
+program set stays. An ignored SIGPIPE stays ignored across exec: children
+a C function starts with fork and exec, `posix_spawn` or `system` inherit
+it, unlike those of Rust's `Command`. `mfdk_runtime_run` runs the runtime
+with the process's command line and returns its exit code, so
+`--mfdk-describe` prints the descriptor as for a Rust function.
+`mfdk_runtime_request_stop` sends the process SIGTERM, which the runtime
+takes as its stop. One runtime exists per process.
+
+`mfdk_runtime_run` runs a hard-rt domain and `mfdk_runtime_run_pull`
+a soft-rt-pull one. Each refuses another class before anything runs,
+naming the call that runs it, unless it prints the descriptor or runs
+golden mode, which every class does. `mfdk_runtime_create` refuses a
+control domain, which no runtime call runs. Each reason is logged as
+`c_abi.refused`.
+
+`process` reaches each port by the call for its kind; a port of another
+kind is `MFDK_ERR_PORT`.
+
+| port kind | input | output |
+|---|---|---|
+| video, data | `mfdk_tick_input`: the grain | `mfdk_tick_output`: the grain |
+| audio | `mfdk_tick_input_samples`: one channel, in two parts | `mfdk_tick_output_samples`: one channel, in two parts |
+| event | `mfdk_tick_input_events`, `mfdk_tick_input_event`: the count, then each event | `mfdk_tick_output_event`: appends one event |
+
+An event output `process` wrote nothing to carries an empty envelope.
+`mfdk_tick_signal` returns the signal state. A `process` that returns
+`MFDK_SUSPECT` names the reason with `mfdk_tick_suspect`, a string of
+static storage duration.
+
+A function whose domain is soft-rt pull runs its own loop:
+`mfdk_runtime_run_pull` calls `body` on the pull thread, and `body`
+drives each tick.
+
+```mermaid
+sequenceDiagram
+    participant body as C body
+    participant lib as libmfdk
+    loop until MFDK_STOPPED
+        body->>lib: mfdk_pull_next
+        alt run
+            body->>lib: mfdk_pull_run (process)
+            body->>lib: mfdk_pull_commit
+        else leave unrun
+            body->>lib: mfdk_pull_withhold
+        end
+    end
+    body-->>lib: return MFDK_OK
+```
+
+`mfdk_pull_withhold` leaves the tick to the clock thread, which
+withholds it; a tick that ran is committed. The ABI has no calls for
+command UI hints, devices or extensions in a declaration.
+
+## Compatibility
+
+- `MFDK_ABI_MAJOR` is the library's SONAME suffix. `mfdk_runtime_create`
+  refuses another major, or a minor newer than the library's.
+- Every struct starts with `struct_size`. The header grows only by
+  adding members at the end of a struct and by adding functions; the
+  library reads the members `struct_size` covers and takes the rest as
+  zero. A member added later starts at or after the struct's size in
+  the release before it, so it never lies in an older caller's tail
+  padding.
+- CI checks the bindings of the header against main's, until a release
+  exists: constants, types and functions keep their definitions, and
+  members their types and offsets. It also checks that the SONAME is
+  `libmfdk.so.<MFDK_ABI_MAJOR>` and that every function of the header
+  is defined with the header's type.
+- `MFDK_NONBLOCKING` marks `process` and the tick calls. clang 20 and
+  later with `-Wfunction-effects` refuse a `process` that calls a
+  function without it, such as `malloc`.
+
+## Floating point
+
+A C function's compute code is built with `-ffp-contract=off` and
+`-fno-fast-math`, which `mfdk::mfdk`, `mfdk::libm`, `mfdk::harness` and
+their pkg-config modules all carry, and `mfdk.h` stops the build with
+fast math on. It links `libmfdk_libm.a` (crate `mfdk-libm`) ahead of the
+system libm. The archive defines `sin`, `pow` and the other
+transcendental functions listed in `crates/mfdk-libm/functions.txt` by
+calling the `libm` crate, version 0.2.16 (MIT licence, installed as
+`share/doc/mfdk/libm-LICENSE.txt`), with `force-soft-floats`, so they
+compute the same bits on every arch and the same as a Rust function. The
+compute code is built with `-fno-builtin-<f>` for each of them, so the
+compiler does not replace a call; `sqrt`, `fabs` and the other exact
+functions stay inline. `bom/bom.yaml` pins the crate under
+`contentPins`, and CI checks that `Cargo.lock` holds that version and
+checksum.
+
+`mfdk-libm-check <binary>` reads the binary and each shared library it
+loads at start, except the C library's and `libmfdk.so`, and fails when
+one of them:
+
+| Refused | Because |
+|---|---|
+| imports a function of `libm.so.6` that is not exact | its code is picked by the CPU |
+| imports a vector function (`_ZGV*`) or loads `libmvec.so.1` | the same |
+| defines a function of the archive with another size, or as an IFUNC | it is not the archive's, such as glibc's static `libm.a` |
+| is a shared library exporting a function of the archive | its own calls can bind to another definition |
+
+A shared library holding the archive passes with
+`-Wl,--exclude-libs,libmfdk_libm.a`, which keeps it local. The check
+reads symbol tables, so it does not see the definitions of a stripped
+binary, nor a library opened later with `dlopen`. The CMake function
+`mfdk_check_libm(<target>)` runs it after each build of the target.
+
+## Harness
+
+`libmfdk_harness.a` (crate `mfdk-c-harness`) runs a C function offline,
+as `mfdk::test::Harness` runs a Rust one: the parameters as JSON,
+commands at chosen indices, inputs fed with `index-stamp@1`, and the
+outcome and output bytes of each tick. The archive holds the C ABI and
+the pinned libm too, so a test links it alone. `mfdk_harness.h` declares
+it. `mfdk_harness_new` takes the ABI major and minor and refuses them as
+`mfdk_runtime_create` does.
+
+## Building and linking
+
+```sh
+cargo build --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
+crates/mfdk-c/install.sh target/release <prefix>
+```
+
+| Installed | pkg-config | CMake target |
+|---|---|---|
+| `lib/libmfdk.so.0`, `include/mfdk.h` | `mfdk` | `mfdk::mfdk` |
+| `lib/libmfdk_libm.a` | `mfdk-libm` | `mfdk::libm` |
+| `lib/libmfdk_harness.a`, `include/mfdk_harness.h` | `mfdk-harness` | `mfdk::harness` |
+| `bin/mfdk-libm-check` | | `MFDK_LIBM_CHECK`, `mfdk_check_libm()` |
+
+The `mfdk-libm` and `mfdk-harness` modules and targets carry the
+compute flags above. `src/bindings.rs` is `mfdk.h` as bindgen reads it;
+`bindings.sh` regenerates it, CI checks that it matches, and the library
+does not compile if a function it exports differs from the header's.
+
+`tests/c` is a CMake project of C tests over an installed prefix:
+
+```sh
+cmake -S crates/mfdk-c/tests/c -B build -DCMAKE_PREFIX_PATH=<prefix>
+cmake --build build && ctest --test-dir build
+```
+
+With `-DMFDK_C_GOLDEN=ON` they also run the timecode generator built for
+hard-rt through golden mode on each scenario of `examples/timecode`, and
+check that each row it writes is one of the Rust function's. Golden mode
+needs a release build and libmxl at `/opt/mxl/lib/libmxl.so.1`.

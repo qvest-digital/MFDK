@@ -205,6 +205,7 @@ and not written. A line stdout refuses is counted in
 | `departure.class`, `departure.step`, `departure.api` | info, info, warn | a replica's departure |
 | `remedy.deleted`, `remedy.api` | info, warn | the leader's remedy at 2 + W |
 | `contact.thread_ended` | error | a contact exchange thread ended; the process aborts |
+| `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
 
 ### A function's log records
 

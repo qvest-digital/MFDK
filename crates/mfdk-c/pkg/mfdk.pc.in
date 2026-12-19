@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: mfdk
+Description: The MFDK C ABI
+Version: @version@
+Libs: -L${libdir} -lmfdk
+Cflags: -I${includedir} @fp@

@@ -122,6 +122,14 @@ jobs:
           python3 -m unittest discover -s .github/scripts
           python3 .github/scripts/crate_versions.py
 
+      # Until a release exists, main's layout is the one to keep.
+      - name: The C ABI layout only grows
+        run: |
+          git fetch --depth=1 origin main
+          git show FETCH_HEAD:crates/mfdk-c/src/bindings.rs > "$RUNNER_TEMP/base.rs" ||
+            rm -f "$RUNNER_TEMP/base.rs"
+          python3 .github/scripts/abi_layout.py "$RUNNER_TEMP/base.rs" crates/mfdk-c/src/bindings.rs
+
       - name: The BOM matches its schema
         run: |
           set -u
@@ -133,6 +141,11 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Cargo.lock holds the BOM's content pins
+        run: |
+          yq -o json bom/bom.yaml > "$RUNNER_TEMP/bom.json"
+          python3 .github/scripts/content_pins.py "$RUNNER_TEMP/bom.json" Cargo.lock
 
       # The domain-runtime build checks this as well, but a cached build
       # skips the check while the BOM is unchanged.
@@ -450,8 +463,80 @@ jobs:
           "$RUNNER_TEMP/promtool" check rules mfdk.rules.yaml
           "$RUNNER_TEMP/promtool" test rules mfdk.rules.test.yaml
 
+  c-abi:
+    needs: domain-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: domain-runtime-${{ runner.arch }}
+          path: /opt/mxl
+
+      - name: Tools
+        run: >-
+          apt-get update && apt-get install -y --no-install-recommends
+          bindgen clang-22 cmake libclang-dev pkg-config rustfmt
+
+      - name: Bindings match mfdk.h
+        run: |
+          crates/mfdk-c/bindings.sh > "$RUNNER_TEMP/bindings.rs"
+          diff -u crates/mfdk-c/src/bindings.rs "$RUNNER_TEMP/bindings.rs"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: c-abi
+
+      - name: Build
+        run: cargo build --locked --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
+
+      - name: Exports are the functions of mfdk.h
+        run: |
+          grep -o 'pub fn mfdk_[a-z0-9_]*' crates/mfdk-c/src/bindings.rs |
+            cut -c 8- | sort > "$RUNNER_TEMP/declared"
+          nm -D --defined-only target/release/libmfdk_c.so |
+            awk '{ print $3 }' | sort > "$RUNNER_TEMP/exported"
+          diff -u "$RUNNER_TEMP/declared" "$RUNNER_TEMP/exported"
+
+      - name: The SONAME carries the ABI major
+        run: |
+          major=$(sed -n 's/^#define MFDK_ABI_MAJOR //p' crates/mfdk-c/include/mfdk.h)
+          readelf -d target/release/libmfdk_c.so |
+            grep -F "Library soname: [libmfdk.so.$major]"
+
+      - name: C tests
+        run: |
+          crates/mfdk-c/install.sh target/release "$RUNNER_TEMP/prefix"
+          cmake -S crates/mfdk-c/tests/c -B "$RUNNER_TEMP/build" -DMFDK_C_GOLDEN=ON \
+            -DCMAKE_C_COMPILER=clang-22 -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/prefix"
+          cmake --build "$RUNNER_TEMP/build"
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+
+      # The C generator, whose loop is the C pull host's, through the Rust
+      # example's runtime tests.
+      - name: The C generator under the runtime tests
+        env:
+          MFDK_TIMECODE_BIN: ${{ runner.temp }}/build/run_tcgen
+        run: cargo test --locked -p mfdk-example-timecode --test run -- --include-ignored
+
+      # The C pull loop and audio output of the fixtures on a lane, whose
+      # domain is on the container's /dev/shm, a tmpfs.
+      - name: The C fixtures on a lane
+        env:
+          MFDK_DOMAIN_RUNTIME: /opt/mxl
+        run: cargo test --locked -p mfdk-c -- --include-ignored
+
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2

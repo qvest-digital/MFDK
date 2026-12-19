@@ -1,0 +1,43 @@
+get_filename_component(_mfdk_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(MFDK_LIBM_CHECK "${_mfdk_prefix}/bin/mfdk-libm-check")
+if(NOT TARGET mfdk::mfdk)
+  separate_arguments(_mfdk_native UNIX_COMMAND "@native@")
+  separate_arguments(_mfdk_fp UNIX_COMMAND "@fp@")
+  separate_arguments(_mfdk_compute UNIX_COMMAND "@fp@ @nobuiltin@")
+
+  add_library(mfdk::mfdk SHARED IMPORTED)
+  set_target_properties(mfdk::mfdk PROPERTIES
+    IMPORTED_LOCATION "${_mfdk_prefix}/lib/libmfdk.so.@major@"
+    IMPORTED_SONAME "libmfdk.so.@major@"
+    INTERFACE_INCLUDE_DIRECTORIES "${_mfdk_prefix}/include"
+    INTERFACE_COMPILE_OPTIONS "${_mfdk_fp}")
+
+  # The pinned libm: linked ahead of the system's, with the compiler's
+  # own versions of its functions turned off.
+  add_library(mfdk::libm STATIC IMPORTED)
+  set_target_properties(mfdk::libm PROPERTIES
+    IMPORTED_LOCATION "${_mfdk_prefix}/lib/libmfdk_libm.a"
+    INTERFACE_COMPILE_OPTIONS "${_mfdk_compute}"
+    INTERFACE_LINK_LIBRARIES "${_mfdk_native}")
+
+  # The harness, which holds the C ABI and the pinned libm itself.
+  add_library(mfdk::harness STATIC IMPORTED)
+  set_target_properties(mfdk::harness PROPERTIES
+    IMPORTED_LOCATION "${_mfdk_prefix}/lib/libmfdk_harness.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${_mfdk_prefix}/include"
+    INTERFACE_COMPILE_OPTIONS "${_mfdk_compute}"
+    INTERFACE_LINK_LIBRARIES "${_mfdk_native}")
+
+  unset(_mfdk_native)
+  unset(_mfdk_fp)
+  unset(_mfdk_compute)
+endif()
+unset(_mfdk_prefix)
+
+# Fails the build of target when it takes a libm function that is not
+# exact from the system's libm.so.6.
+function(mfdk_check_libm target)
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E env CC=${CMAKE_C_COMPILER} ${MFDK_LIBM_CHECK} $<TARGET_FILE:${target}>
+    VERBATIM)
+endfunction()

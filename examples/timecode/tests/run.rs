@@ -20,7 +20,12 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl, MXL_STATUS_OK, mxlFlowConfigInfo, mxlGrainInfo};
 
-const BIN: &str = env!("CARGO_BIN_EXE_mfdk-example-timecode");
+/// The generator's binary: this example's, or another build of the same
+/// function, such as the C one, named by `MFDK_TIMECODE_BIN`.
+fn bin() -> String {
+    std::env::var("MFDK_TIMECODE_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mfdk-example-timecode").to_owned())
+}
 const DIR: &str = env!("CARGO_MANIFEST_DIR");
 const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
@@ -32,7 +37,7 @@ use process::{Booking, Set, lines, ops_code, refused, wait, wait_for};
 // one, with no environment at all.
 #[test]
 fn describe_prints_the_descriptor_without_an_environment() {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .env_clear()
         .arg("--mfdk-describe")
         .output()

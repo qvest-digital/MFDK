@@ -249,7 +249,7 @@ where
     }
     let var = |n| env::var(n).unwrap_or_default();
     mfdk_obs::log::context(&[
-        ("function", F::NAME),
+        ("function", F::mfdk_name()),
         ("namespace", &var("MFDK_NAMESPACE")),
         ("pod", &var("MFDK_POD_NAME")),
     ]);

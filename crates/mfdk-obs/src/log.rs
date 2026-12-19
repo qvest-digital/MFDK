@@ -99,6 +99,7 @@ pub mod events {
     pub const REMEDY_DELETED: Event = event("remedy.deleted", Info);
     pub const REMEDY_API: Event = event("remedy.api", Warn);
     pub const CONTACT_THREAD_ENDED: Event = event("contact.thread_ended", Error);
+    pub const C_ABI_REFUSED: Event = event("c_abi.refused", Error);
 
     /// Every event, in the order the documentation lists them.
     pub const ALL: &[Event] = &[
@@ -141,6 +142,7 @@ pub mod events {
         REMEDY_DELETED,
         REMEDY_API,
         CONTACT_THREAD_ENDED,
+        C_ABI_REFUSED,
     ];
 }
 

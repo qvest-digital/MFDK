@@ -29,15 +29,16 @@ fn the_reference_documents_each_event() {
     }
 }
 
-// The runtime, the replica and the witness write their log through the
-// catalogue only: a line on stderr would be neither JSON nor rate
-// limited.
+// The runtime, the replica, the witness and the C ABI write their log
+// through the catalogue only: a line on stderr would be neither JSON nor
+// rate limited.
 #[test]
 fn the_runtime_writes_no_line_of_its_own() {
     let dirs = [
         "crates/mfdk-runtime/src",
         "crates/mfdk-replica/src",
         "crates/mfdk-witness/src",
+        "crates/mfdk-c/src",
     ];
     for dir in dirs {
         for entry in std::fs::read_dir(Path::new(ROOT).join(dir)).unwrap() {
