@@ -11,10 +11,11 @@
 //! syncs it, renames it over the old one, syncs the directory and only then
 //! empties the journal, so a crash at any point leaves a snapshot and a
 //! journal that [`Journal::open`] replays to the same state: entries at or
-//! below the snapshot's index are skipped. A frame that is cut short or
-//! fails its check is a torn write when it runs to the end of the journal,
-//! and cut off at open; before the end it is damage, and open refuses the
-//! journal.
+//! below the snapshot's index are not replayed but returned as retained. A
+//! compaction keeps the entries from the index its caller names on, those a
+//! fault Void may still look up. A frame that is cut short or fails its
+//! check is a torn write when it runs to the end of the journal, and cut off
+//! at open; before the end it is damage, and open refuses the journal.
 //!
 //! The thresholds are the replicated store's ([`SNAPSHOT_BYTES`],
 //! [`SNAPSHOT_ENTRIES`]).
@@ -62,6 +63,9 @@ pub struct Recovered {
     pub snapshot: Option<(u64, Vec<u8>)>,
     /// Each entry above the snapshot: its index and bytes.
     pub entries: Vec<(u64, Vec<u8>)>,
+    /// Each entry at or below the snapshot the journal still holds, which
+    /// the snapshot covers: its index and bytes.
+    pub retained: Vec<(u64, Vec<u8>)>,
 }
 
 /// The open journal of one singleton.
@@ -114,7 +118,8 @@ impl Journal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let (mut entries, mut at, mut last) = (Vec::new(), 0, floor);
+        let (mut entries, mut retained, mut at, mut last) = (Vec::new(), Vec::new(), 0, floor);
+        let mut above = 0;
         while let Some((record, len)) = unframe::<Record>(&bytes[at..]) {
             let good = record
                 .ok()
@@ -130,11 +135,14 @@ impl Journal {
                 }
                 break;
             };
-            // At or below the snapshot: a compaction crashed before it
-            // emptied the journal.
+            // At or below the snapshot: kept by a compaction, or one that
+            // crashed before it rewrote the journal.
             if r.index > floor {
                 last = r.index;
+                above += len;
                 entries.push((r.index, r.body));
+            } else {
+                retained.push((r.index, r.body));
             }
             at += len;
         }
@@ -143,7 +151,7 @@ impl Journal {
             dir: dir.to_path_buf(),
             log,
             last,
-            bytes: at as u64,
+            bytes: above as u64,
             entries: entries.len() as u64,
             syncs: 0,
         };
@@ -152,7 +160,12 @@ impl Journal {
             journal.sync()?;
         }
         sync_dir(dir)?;
-        Ok((journal, Recovered { snapshot, entries }))
+        let found = Recovered {
+            snapshot,
+            entries,
+            retained,
+        };
+        Ok((journal, found))
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -190,11 +203,34 @@ impl Journal {
     }
 
     /// Replaces the snapshot with `state`, the state after the entry
-    /// [`Journal::last`], and empties the journal.
-    pub fn compact(&mut self, state: &[u8]) -> io::Result<()> {
+    /// [`Journal::last`], and keeps in the journal only the entries from
+    /// index `keep` on; all of them go at `None`.
+    pub fn compact(&mut self, state: &[u8], keep: Option<u64>) -> io::Result<()> {
         self.save(state)?;
-        self.log.set_len(0)?;
-        self.sync()?;
+        let path = self.dir.join(LOG);
+        let bytes = match keep {
+            Some(_) => fs::read(&path)?,
+            None => Vec::new(),
+        };
+        let mut at = 0;
+        while let Some((Ok(r), len)) = unframe::<Record>(&bytes[at..]) {
+            if keep.is_some_and(|k| r.index >= k) {
+                break;
+            }
+            at += len;
+        }
+        if at < bytes.len() {
+            let tmp = self.dir.join(format!("{LOG}.tmp"));
+            let mut file = File::create(&tmp)?;
+            file.write_all(&bytes[at..])?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            sync_dir(&self.dir)?;
+            self.log = OpenOptions::new().append(true).open(&path)?;
+        } else {
+            self.log.set_len(0)?;
+            self.sync()?;
+        }
         self.bytes = 0;
         self.entries = 0;
         Ok(())
@@ -277,7 +313,7 @@ mod tests {
         let (mut j, _) = Journal::open(dir.path()).unwrap();
         j.append(b"a").unwrap();
         j.append(b"b").unwrap();
-        j.compact(b"state-2").unwrap();
+        j.compact(b"state-2", None).unwrap();
         assert_eq!(fs::metadata(dir.path().join(LOG)).unwrap().len(), 0);
         j.append(b"c").unwrap();
         drop(j);
@@ -313,7 +349,7 @@ mod tests {
             j.append(b"x").unwrap();
         }
         assert!(j.due());
-        j.compact(b"s").unwrap();
+        j.compact(b"s", None).unwrap();
         assert!(!j.due());
     }
 
@@ -322,7 +358,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut j, _) = Journal::open(dir.path()).unwrap();
         j.append(b"a").unwrap();
-        j.compact(b"s").unwrap();
+        j.compact(b"s", None).unwrap();
         drop(j);
         fs::write(dir.path().join(SNAPSHOT), b"junk").unwrap();
         assert!(Journal::open(dir.path()).is_err());
@@ -348,5 +384,24 @@ mod tests {
         let e = Journal::open(dir.path()).err().expect("refused");
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         assert_eq!(fs::read(&path).unwrap(), bytes, "nothing was cut");
+    }
+
+    // A compaction keeps the entries from the index it is given on; a
+    // reopen returns them as retained and replays only what follows.
+    #[test]
+    fn a_compaction_keeps_the_entries_from_the_index_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        for body in [b"a", b"b", b"c"] {
+            j.append(body).unwrap();
+        }
+        j.compact(b"s", Some(2)).unwrap();
+        j.append(b"d").unwrap();
+        drop(j);
+        let (j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!(found.snapshot, Some((3, b"s".to_vec())));
+        assert_eq!(found.retained, vec![(2, b"b".to_vec()), (3, b"c".to_vec())]);
+        assert_eq!(bodies(&found), vec![(4, &b"d"[..])]);
+        assert_eq!(j.last(), 4);
     }
 }

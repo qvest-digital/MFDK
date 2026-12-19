@@ -77,8 +77,8 @@ pub struct Single {
     applied: Arc<AtomicU64>,
     me: u64,
     lead: (Rate, u64),
-    /// The entries journaled since the snapshot, by index: what a fault
-    /// Void looks its command up in.
+    /// The entries from the oldest command whose tick is not yet
+    /// processed, by index: what a fault Void looks its command up in.
     log: Vec<(u64, Entry)>,
     /// Serves the command API; none without `MFDK_API_LISTEN`.
     runtime: Option<Runtime>,
@@ -133,6 +133,9 @@ impl Single {
             commands.install(state, Some(at(*index))).map_err(exit)?;
         }
         let mut log = Vec::new();
+        for (index, body) in &found.retained {
+            log.push((*index, Entry::decode(body).map_err(exit)?));
+        }
         for (index, body) in &found.entries {
             commands.apply(at(*index), Some(body)).map_err(exit)?;
             log.push((*index, Entry::decode(body).map_err(exit)?));
@@ -244,9 +247,12 @@ impl Single {
         self.contact.note_commit(at(index));
         self.log.push((index, entry.clone()));
         if self.journal.due() {
-            (self.journal.compact(&commands.encode()))
+            // A fault can still fall on a command whose tick is not
+            // processed, and its Void needs the command's entry.
+            let keep = commands.unprocessed();
+            (self.journal.compact(&commands.encode(), keep))
                 .map_err(|e| Exit::error(format!("journal compact: {e}")))?;
-            self.log.clear();
+            self.log.retain(|(i, _)| keep.is_some_and(|k| *i >= k));
         }
         Ok(index)
     }

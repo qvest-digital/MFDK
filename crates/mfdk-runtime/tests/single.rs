@@ -233,6 +233,52 @@ fn a_fault_in_reduce_is_voided_in_the_journal_and_a_restart_does_not_repeat_it()
     again.end();
 }
 
+// A compaction between a faulting command's write and its reduce keeps
+// the command's entry, so the singleton still journals its Void, and a
+// restart, from the snapshot and the kept entries, replays it.
+#[test]
+fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
+    use mfdk_replica::entry::{Body, Entry};
+    let dir = tempfile::tempdir().unwrap();
+    // Three entries short of a compaction: the first turn's entry that
+    // enables the commands, then set, then park, whose write compacts
+    // before it applies.
+    let (mut journal, _) = mfdk_replica::journal::Journal::open(dir.path()).unwrap();
+    let body = Body::Commands(Vec::new());
+    let empty = (Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body,
+    })
+    .encode()
+    .unwrap();
+    for _ in 0..mfdk_replica::store::SNAPSHOT_ENTRIES - 3 {
+        journal.append(&empty).unwrap();
+    }
+    drop(journal);
+    let mut first = run(dir.path());
+    assert_eq!(post(first.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+    post(first.api, "park", r#"{"args": {"at": 3}}"#);
+    assert_eq!(
+        first.params(first.first + 150),
+        4,
+        "the Void let ticks run on"
+    );
+    first.end();
+    assert!(
+        dir.path().join("journal.snapshot").exists(),
+        "a compaction ran"
+    );
+
+    let mut again = run(dir.path());
+    assert_eq!(
+        again.params(again.first),
+        4,
+        "the replay skips the voided command"
+    );
+    again.end();
+}
+
 // A journal of another booking's config is refused, exit 78, before
 // anything of it is replayed.
 #[test]

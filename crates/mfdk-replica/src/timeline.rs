@@ -1053,6 +1053,23 @@ impl Commands {
         })
     }
 
+    /// The lowest log index of a command whose tick is not yet processed:
+    /// pending, applied in a tick whose state is kept, or held for a
+    /// verdict. A fault can still fall on it, and its Void looks the
+    /// command up in the log from there on.
+    pub fn unprocessed(&self) -> Option<u64> {
+        let kept = self
+            .kept
+            .iter()
+            .flat_map(|k| k.taken.iter().map(|(s, _)| s));
+        self.pending
+            .keys()
+            .chain(kept)
+            .chain(&self.held)
+            .map(|s| s.1)
+            .min()
+    }
+
     /// The tick at boundary `t` was processed without a fault: the states
     /// kept from before it and earlier ticks go, unless a fault falls on
     /// their tick or an earlier one.
