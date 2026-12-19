@@ -55,7 +55,7 @@ fn describe_prints_the_descriptor_without_an_environment() {
 // check; a token that is not --name=value is refused with 78.
 #[test]
 fn the_function_binary_runs_the_roll_gate() {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .env_clear()
         .args(["--mfdk-gate", "engines"])
         .output()
@@ -427,7 +427,7 @@ fn the_roll_gate_lets_a_whole_set_roll() {
                 .unwrap()
         })
         .collect();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("--mfdk-gate")
         .arg("--rolling=engines")
         .arg(format!("--engines={}", ops.join(",")))
