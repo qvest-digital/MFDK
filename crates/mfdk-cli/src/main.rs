@@ -5,10 +5,14 @@
 use std::process::ExitCode;
 
 mod bless;
+mod check;
 mod new;
 
 const USAGE: &str = "usage: mfdk bless [--arch host|all] [--dry-run] [--prune] \
 [--from-ci <dir>] [--base <ref>] [--manifest-path <Cargo.toml>]
+       mfdk check [--require <step>]... [--format json] [--base <ref>] \
+[--manifest-path <Cargo.toml>]
+       mfdk check --merge <report.json> <report.json>...
        mfdk new <name> [--arch host|all] [--mfdk-path <checkout>]";
 
 fn main() -> ExitCode {
@@ -16,6 +20,13 @@ fn main() -> ExitCode {
     match args.split_first() {
         Some((verb, rest)) if verb == "bless" => match bless::Options::parse(rest) {
             Ok(options) => bless::run(&options),
+            Err(e) => {
+                eprintln!("{e}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
+        Some((verb, rest)) if verb == "check" => match check::Options::parse(rest) {
+            Ok(options) => check::run(&options),
             Err(e) => {
                 eprintln!("{e}\n{USAGE}");
                 ExitCode::from(2)

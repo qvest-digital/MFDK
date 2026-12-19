@@ -269,7 +269,8 @@ fn ok(command: &mut Command) {
     let out = command.output().unwrap();
     assert!(
         out.status.success(),
-        "{command:?}: {}",
+        "{command:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -316,25 +317,38 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         c
     };
     // The commands the scaffold's CI runs, run here, and its workflow
-    // checked by actionlint, with actionlint's own checks.
+    // checked by actionlint, with actionlint's own checks. Only the
+    // builder holds the other triple's toolchain, so here that triple's
+    // build may be an error; every other result passes, or skips for a
+    // reason a fresh scaffold has.
     let actionlint = std::env::var_os("ACTIONLINT").expect("ACTIONLINT names actionlint");
     ok(Command::new(actionlint).current_dir(&dir).args([
         "-shellcheck=",
         "-pyflakes=",
         ".github/workflows/ci.yml",
     ]));
-    ok(&mut cargo(&["fmt", "--all", "--check"]));
-    ok(&mut cargo(&[
-        "clippy",
-        "--workspace",
-        "--all-targets",
-        "--locked",
-        "--",
-        "-D",
-        "warnings",
-    ]));
-    ok(&mut cargo(&["test", "--workspace", "--locked"]));
-    ok(mfdk(&dir, &config).args(["bless", "--dry-run", "--arch", "host", "--base", "HEAD"]));
+    ok(&mut cargo(&["fmt", "--check"]));
+    let out = mfdk(&dir, &config)
+        .args(["check", "--base", "HEAD", "--format", "json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!("{e}: {}", String::from_utf8_lossy(&out.stderr));
+    });
+    let other = mfdk_golden::PLATFORMS
+        .iter()
+        .find(|p| **p != Platform::host())
+        .unwrap()
+        .triple;
+    for r in report["results"].as_array().unwrap() {
+        let fine = match (r["status"].as_str(), r["reason"].as_str()) {
+            (Some("pass"), _) => true,
+            (Some("skip"), Some("ci" | "first_release" | "provisional" | "not_built")) => true,
+            (Some("error"), _) => r["step"] == "build" && r["id"].is_null() && r["triple"] == other,
+            _ => false,
+        };
+        assert!(fine, "{r:#}");
+    }
 
     // The runner the bless built, booked as the chart books a singleton.
     let bin = target()
