@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::{Method, Request as HttpRequest, Response, Uri, header};
+use hyper::{Request as HttpRequest, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use mfdk_describe::codec;
@@ -49,7 +49,8 @@ use mfdk_replica::entry::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-pub use hyper::header::HeaderMap;
+pub use hyper::header::{self, HeaderMap};
+pub use hyper::{Method, Uri};
 pub use problem::Problem;
 
 /// The most commands one connection may have unanswered.

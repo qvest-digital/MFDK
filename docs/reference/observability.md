@@ -219,6 +219,8 @@ and not written. A line stdout refuses is counted in
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
 | `audit` | info | a request to the command API, its principal and outcome; `kind` is `audit` and no rate limit applies |
 | `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
+| `auth.off` | warn | sign-in is off: every request to the command API is the admin's |
+| `auth.session_keys_failed` | warn | the session keys could not be read again; the keys held stay |
 
 ### A function's log records
 

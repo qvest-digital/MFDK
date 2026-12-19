@@ -110,6 +110,8 @@ pub mod events {
     pub const EXTENSION_HOOK_STOP_FAILED: Event = event("extension_hook.stop_failed", Error);
     pub const AUDIT: Event = event("audit", Info);
     pub const AUTH_ISSUER_FAILED: Event = event("auth.issuer_failed", Warn);
+    pub const AUTH_OFF: Event = event("auth.off", Warn);
+    pub const AUTH_SESSION_KEYS_FAILED: Event = event("auth.session_keys_failed", Warn);
 
     /// Every event, in the order the documentation lists them.
     pub const ALL: &[Event] = &[
@@ -163,6 +165,8 @@ pub mod events {
         EXTENSION_HOOK_STOP_FAILED,
         AUDIT,
         AUTH_ISSUER_FAILED,
+        AUTH_OFF,
+        AUTH_SESSION_KEYS_FAILED,
     ];
 }
 
