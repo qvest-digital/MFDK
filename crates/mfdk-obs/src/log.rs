@@ -85,6 +85,7 @@ pub mod events {
     pub const OPS_ACCEPT_FAILED: Event = event("ops.accept_failed", Warn);
     pub const BUILD_INFO_INCOMPLETE: Event = event("build_info.incomplete", Warn);
     pub const REPLICA_WITHDRAWAL: Event = event("replica.withdrawal", Info);
+    pub const REPLICA_WITHHOLD_BRANCH: Event = event("replica.withhold_branch", Info);
     pub const REPLICA_JOINED: Event = event("replica.joined", Info);
     pub const REPLICA_REPLAY_TOO_SLOW: Event = event("replica.replay_too_slow", Warn);
     pub const REPLICA_CORE_REFUSED: Event = event("replica.core_refused", Error);
@@ -146,6 +147,7 @@ pub mod events {
         OPS_ACCEPT_FAILED,
         BUILD_INFO_INCOMPLETE,
         REPLICA_WITHDRAWAL,
+        REPLICA_WITHHOLD_BRANCH,
         REPLICA_JOINED,
         REPLICA_REPLAY_TOO_SLOW,
         REPLICA_CORE_REFUSED,
