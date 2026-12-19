@@ -23,10 +23,28 @@ pub const MEMBER_NAMESPACE: [u8; 16] = [
 /// );
 /// ```
 pub fn member_flow_id(output: &str, slot: u32) -> String {
+    let name = format!("{output}\0replica-{slot}");
+    uuid_v5(MEMBER_NAMESPACE, name.as_bytes())
+}
+
+/// The version 5 UUID (RFC 9562) of `name` in `namespace`, in its
+/// hyphenated lower-case form.
+///
+/// ```
+/// // RFC 9562's example: www.example.com in the DNS namespace.
+/// let dns = [
+///     0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4,
+///     0x30, 0xc8,
+/// ];
+/// assert_eq!(
+///     mfdk_mxl::member::uuid_v5(dns, b"www.example.com"),
+///     "2ed6657d-e927-568b-95e1-2665a8aea6a2",
+/// );
+/// ```
+pub fn uuid_v5(namespace: [u8; 16], name: &[u8]) -> String {
     let mut hash = Sha1::new();
-    hash.update(MEMBER_NAMESPACE);
-    hash.update(output.as_bytes());
-    hash.update(format!("\0replica-{slot}").as_bytes());
+    hash.update(namespace);
+    hash.update(name);
     let mut b = [0u8; 16];
     b.copy_from_slice(&hash.finalize()[..16]);
     b[6] = (b[6] & 0x0f) | 0x50;
