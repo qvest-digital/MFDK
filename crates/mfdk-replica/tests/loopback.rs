@@ -1921,7 +1921,21 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
     let [entry] = &entries[..] else {
         panic!("{entries:?}");
     };
-    raft.client_write(entry.encode().unwrap()).await.unwrap();
+    // On a loaded runner the leadership can move on before the write: it
+    // follows to the voter named as the leader. The departed voter is not
+    // that one, its election being off.
+    let (body, mut to) = (entry.encode().unwrap(), new);
+    let departure = async {
+        while let Err(e) = v[to as usize - 1].raft.client_write(body.clone()).await {
+            let forward = e.forward_to_leader::<BasicNode>();
+            to = forward
+                .unwrap_or_else(|| panic!("{e}"))
+                .leader_id
+                .unwrap_or(to);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within("the departure is written", departure).await;
     until("the departed voter knows its departure committed", || {
         contacts.of(old).with(|c, _| c.departure()) == Some((entry.floor_ns, true))
     })
