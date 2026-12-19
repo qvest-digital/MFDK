@@ -2,6 +2,7 @@
  * through the offline harness, beside tests/c/tcgen.c, and fx_audio and
  * its pull loop on a lane over libmxl. */
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <mfdk.h>
@@ -235,3 +236,112 @@ mfdk_status fx_audio_loop(void* user, mfdk_pull* pull) {
     if (mfdk_pull_commit(pull, &fates[1]) != MFDK_ERR_STATE) return MFDK_ERR_ARG;
     return MFDK_OK;
 }
+
+/* fx_dev: declares a device and the extension cext, whose hooks append
+ * their names to fx_dev_log. fx_dev_mode sets what provision finds: 0
+ * the device, 1 none yet, 2 none it can have. Its staging hook counts
+ * what it hands out and takes back. */
+char fx_dev_log[256];
+int fx_dev_mode;
+int fx_dev_allocs, fx_dev_releases;
+mfdk_status fx_dev_bad_ext;
+
+static void note(const char* hook) {
+    strncat(fx_dev_log, hook, sizeof fx_dev_log - strlen(fx_dev_log) - 1);
+    strncat(fx_dev_log, ";", sizeof fx_dev_log - strlen(fx_dev_log) - 1);
+}
+
+static mfdk_status cx_configure(void* user, const char* section, mfdk_buf* reason) {
+    (void)user, (void)reason;
+    note(strcmp(section, "{}") == 0 ? "configure" : "configure?");
+    return MFDK_OK;
+}
+
+static mfdk_status cx_provision(void* user, mfdk_buf* reason) {
+    (void)user;
+    note("provision");
+    if (fx_dev_mode == 0) return MFDK_OK;
+    const char* why = fx_dev_mode == 1 ? "not up yet" : "no such device";
+    mfdk_buf_set(reason, why, strlen(why));
+    return fx_dev_mode == 1 ? MFDK_ABSENT_LATER : MFDK_ABSENT_UNMET;
+}
+
+static void* cx_alloc(void* user, size_t len) {
+    (void)user;
+    fx_dev_allocs++;
+    return calloc(1, len);
+}
+
+static void cx_release(void* user, void* p, size_t len) {
+    (void)user, (void)len;
+    fx_dev_releases++;
+    free(p);
+}
+
+static void cx_contribute(void* user, mfdk_registry* r) {
+    (void)user;
+    note("contribute");
+    mfdk_reg_staging(r, cx_alloc, cx_release, NULL);
+}
+
+static mfdk_status cx_start(void* user, mfdk_buf* reason) {
+    (void)user, (void)reason;
+    note("start");
+    return MFDK_OK;
+}
+
+static void cx_drain(void* user, const char* reason, uint64_t budget_ns) {
+    (void)user;
+    note(strcmp(reason, "signal") == 0 && budget_ns > 0 ? "drain" : "drain?");
+}
+
+static void cx_stop(void* user) {
+    (void)user;
+    note("stop");
+}
+
+static const mfdk_ext_v1 CEXT = {
+    .struct_size = sizeof(mfdk_ext_v1), .name = "cext",
+    .abi_major = MFDK_ABI_MAJOR, .abi_minor = MFDK_ABI_MINOR, .configure = cx_configure,
+    .provision = cx_provision, .contribute = cx_contribute, .start = cx_start,
+    .drain = cx_drain, .stop = cx_stop,
+};
+
+static const mfdk_ext_v1 CEXT_NEXT = {
+    .struct_size = sizeof(mfdk_ext_v1), .name = "next",
+    .abi_major = MFDK_ABI_MAJOR + 1,
+};
+
+static mfdk_port DV_OUT;
+
+static mfdk_status dv_describe(void* user, mfdk_describer* d) {
+    (void)user;
+    mfdk_d_function(d, "fx_dev", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .exec = MFDK_EXEC_SOFT_RT_PULL,
+                                         .compute_us = 1000});
+    mfdk_d_output(d,
+                  &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                      .kind = MFDK_KIND_DATA, .name = "out", .domain = "d",
+                                      .format = "video/smpte291"},
+                  &DV_OUT);
+    mfdk_d_device(d, &(mfdk_device_desc){.struct_size = sizeof(mfdk_device_desc),
+                                         .resource = "example.com/fpga", .count = 1,
+                                         .backend = MFDK_BACKEND_BITSTREAM, .digest = "sha256:00"});
+    fx_dev_bad_ext = mfdk_d_extension(d, &CEXT_NEXT);
+    mfdk_d_extension(d, &CEXT);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+static mfdk_outcome dv_process(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING {
+    (void)user, (void)t, (void)params;
+    return MFDK_INVALID;
+}
+
+const mfdk_function fx_dev = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = dv_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = dv_process,
+};

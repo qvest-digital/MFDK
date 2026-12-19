@@ -1092,6 +1092,72 @@ pub fn user(decl: &Decl) -> *mut c_void {
     decl.table.0.user
 }
 
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_d_device(
+    d: *mut mfdk_describer,
+    device: *const mfdk_device_desc,
+) -> mfdk_status {
+    describe_call!(d, |b| {
+        // SAFETY: NULL or the caller's struct.
+        let Some(dev) = (unsafe { read(device) }) else {
+            return Err("no device".into());
+        };
+        // SAFETY: NUL-terminated strings or NULL.
+        let resource = unsafe { text(dev.resource, "the device resource")? };
+        let mut device = mfdk::Device::new(resource, dev.count);
+        if dev.memory_mib > 0 {
+            device = device.memory_mib(dev.memory_mib);
+        }
+        let backend = match dev.backend {
+            MFDK_BACKEND_NONE => None,
+            MFDK_BACKEND_ACCELERATOR => Some(mfdk::Backend::Accelerator {
+                // SAFETY: NUL-terminated strings or NULL.
+                kind: unsafe { text(dev.kind, "the accelerator kind")? }.into(),
+                // SAFETY: as above.
+                arch: mfdk::Arch::lit(unsafe { text(dev.arch, "the accelerator arch")? }),
+            }),
+            MFDK_BACKEND_BITSTREAM => Some(mfdk::Backend::Bitstream {
+                // SAFETY: a NUL-terminated string or NULL.
+                digest: unsafe { text(dev.digest, "the bitstream digest")? }.into(),
+            }),
+            other => return Err(format!("no backend {other}")),
+        };
+        if let Some(backend) = backend {
+            device = device.backend(backend);
+        }
+        b.describe.device(device);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_d_extension(
+    d: *mut mfdk_describer,
+    ext: *const mfdk_ext_v1,
+) -> mfdk_status {
+    // SAFETY: NULL or the caller's struct, which outlives the process.
+    let Some(table) = (unsafe { read(ext) }) else {
+        return MFDK_ERR_ARG;
+    };
+    if table.abi_major != MFDK_ABI_MAJOR || table.abi_minor > MFDK_ABI_MINOR {
+        return MFDK_ERR_ABI;
+    }
+    describe_call!(d, |b| {
+        // SAFETY: a NUL-terminated string or NULL.
+        let name = unsafe { text(table.name, "the extension name")? };
+        let mut e = mfdk::Extension::new(name).hooks(crate::ext::hooks(ext, table));
+        if table.flags & MFDK_EXT_CONTENT_AFFECTING == 0 {
+            e = e.not_content_affecting();
+        }
+        b.describe.extension(e);
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

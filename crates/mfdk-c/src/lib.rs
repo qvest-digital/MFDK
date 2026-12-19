@@ -20,6 +20,7 @@ pub mod bindings {
 }
 #[doc(hidden)]
 pub mod decl;
+pub mod ext;
 #[doc(hidden)]
 pub mod function;
 
@@ -1183,6 +1184,12 @@ mod tests {
         static tcgen: mfdk_function;
         static fx_copy: mfdk_function;
         static fx_events: mfdk_function;
+        static fx_dev: mfdk_function;
+        static mut fx_dev_log: [c_char; 256];
+        static mut fx_dev_mode: i32;
+        static fx_dev_allocs: i32;
+        static fx_dev_releases: i32;
+        static fx_dev_bad_ext: mfdk_status;
     }
 
     /// The declaration is the process's: one test holds it at a time.
@@ -1305,5 +1312,75 @@ mod tests {
             mfdk_runtime_destroy(rt);
             assert_eq!(status, MFDK_ERR_STATE);
         }
+    }
+
+    // A C extension runs as the runtime runs a Rust one: its hooks in
+    // order around the ticks, its absent device as exit 75 or 78, its
+    // metric family under the extension's name and its staging hook as the
+    // buffers' source. The device and the extension reach the descriptor,
+    // and a table built against another ABI major is refused.
+    #[test]
+    fn a_c_extension_and_device_reach_the_runtime() {
+        use ::mfdk_runtime::ext::{DEADLINES, start};
+        // SAFETY: the fixture's log, which only its hooks and this test
+        // touch, one at a time.
+        let log = || {
+            unsafe { CStr::from_ptr((&raw const fx_dev_log).cast()) }
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        // SAFETY: as above.
+        let clear = || unsafe { (&raw mut fx_dev_log).cast::<c_char>().write(0) };
+        // SAFETY: the fixture's table is a static the C code initialises.
+        let table = unsafe { fx_dev };
+        declared(table, || {
+            let descriptor: serde_json::Value =
+                serde_json::from_slice(&descriptor_bytes().unwrap()).unwrap();
+            assert_eq!(
+                descriptor["components"][0]["devices"],
+                serde_json::json!([{"backend": {"bitstream": {"digest": "sha256:00"}},
+                    "count": 1, "resource": "example.com/fpga"}])
+            );
+            assert_eq!(
+                descriptor["extensions"],
+                serde_json::json!([{"contentAffecting": false, "name": "cext"}])
+            );
+            // SAFETY: a status the fixture's describe wrote.
+            assert_eq!(unsafe { fx_dev_bad_ext }, MFDK_ERR_ABI);
+
+            let extensions = ::mfdk_runtime::start::extensions::<CFn>();
+            for (mode, code, why) in [(1, 75, "not up yet"), (2, 78, "no such device")] {
+                clear();
+                // SAFETY: as for the log.
+                unsafe { (&raw mut fx_dev_mode).write(mode) };
+                let Err(exit) = start(&extensions, &DEADLINES) else {
+                    panic!("mode {mode} started");
+                };
+                assert_eq!(exit.code, code, "{}", exit.message);
+                assert_eq!(exit.message, format!("extension cext: provision: {why}"));
+                assert_eq!(log(), "configure;provision;");
+            }
+            clear();
+            // SAFETY: as for the log.
+            unsafe { (&raw mut fx_dev_mode).write(0) };
+            let mut started = start(&extensions, &DEADLINES).unwrap();
+            assert_eq!(log(), "configure;provision;contribute;start;");
+            started.drain("signal", std::time::Duration::from_secs(1));
+            started.stop().unwrap();
+            assert_eq!(log(), "configure;provision;contribute;start;drain;stop;");
+
+            let mut r = mfdk::ext::Registry::new("cext");
+            extensions[0].hooks_of().unwrap().contribute(&mut r);
+            let mut bufs = mfdk_mxl::write::staging_buffers(r.staging_alloc(), 2, 64).unwrap();
+            bufs[0][63] = 1;
+            assert!(bufs.iter().all(|b| b.len() == 64));
+            // SAFETY: counters only the fixture's hook writes, on this
+            // thread.
+            let counts = || unsafe { (fx_dev_allocs, fx_dev_releases) };
+            assert_eq!(counts(), (2, 0));
+            drop(bufs);
+            assert_eq!(counts(), (2, 2));
+        });
     }
 }

@@ -98,6 +98,8 @@ pub mod events {
     pub const REMEDY_API: Event = event("remedy.api", Warn);
     pub const CONTACT_THREAD_ENDED: Event = event("contact.thread_ended", Error);
     pub const C_ABI_REFUSED: Event = event("c_abi.refused", Error);
+    pub const EXTENSION_HOOK_DRAIN_FAILED: Event = event("extension_hook.drain_failed", Error);
+    pub const EXTENSION_HOOK_STOP_FAILED: Event = event("extension_hook.stop_failed", Error);
 
     /// Every event, in the order the documentation lists them.
     pub const ALL: &[Event] = &[
@@ -139,6 +141,8 @@ pub mod events {
         REMEDY_API,
         CONTACT_THREAD_ENDED,
         C_ABI_REFUSED,
+        EXTENSION_HOOK_DRAIN_FAILED,
+        EXTENSION_HOOK_STOP_FAILED,
     ];
 }
 
