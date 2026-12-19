@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use mfdk_describe::descriptor::sha256;
@@ -113,7 +113,9 @@ fn digests(files: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The manifest's digests; none for a missing manifest.
+/// The manifest's digests; none for a missing manifest. A path that
+/// is not relative and below the skills directory refuses with exit 3:
+/// a sync would remove the file it names.
 fn written(manifest: &Path) -> Result<BTreeMap<String, String>, Fail> {
     let bytes = match fs::read(manifest) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -127,12 +129,37 @@ fn written(manifest: &Path) -> Result<BTreeMap<String, String>, Fail> {
             format!("{}: no {FORMAT} manifest", manifest.display()),
         ));
     }
-    Ok(value["files"]
+    let files: BTreeMap<String, String> = value["files"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-        .collect())
+        .collect();
+    let below = |path: &str| {
+        let mut parts = Path::new(path).components().peekable();
+        parts.peek().is_some() && parts.all(|c| matches!(c, Component::Normal(_)))
+    };
+    if let Some(path) = files.keys().find(|p| !below(p)) {
+        return Err(Fail(
+            3,
+            format!(
+                "refused: {} names {path:?}, which is not a path below the skills \
+                 directory; mfdk skills sync writes and removes nothing for it",
+                manifest.display()
+            ),
+        ));
+    }
+    Ok(files)
+}
+
+/// The first of `target` and its directories below `dir` that is a
+/// symbolic link: a write or removal there would reach past the skills.
+fn linked(dir: &Path, target: &Path) -> Option<PathBuf> {
+    target
+        .ancestors()
+        .take_while(|a| a.starts_with(dir) && *a != dir)
+        .find(|a| fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()))
+        .map(Path::to_path_buf)
 }
 
 /// The digest of the file at `path`, `None` if there is none.
@@ -193,6 +220,25 @@ pub(crate) fn sync(place: &Place) -> Result<Vec<String>, Fail> {
             Some(_) => refused.push(target),
         }
     }
+    let mut links: Vec<PathBuf> = writes
+        .iter()
+        .map(|(target, _)| target)
+        .chain(&removals)
+        .filter_map(|target| linked(&place.dir, target))
+        .collect();
+    links.dedup();
+    if !links.is_empty() {
+        let list: Vec<String> = links.iter().map(|p| p.display().to_string()).collect();
+        return Err(Fail(
+            3,
+            format!(
+                "refused: {} is a symbolic link, which mfdk skills sync writes \
+                 nothing through; replace it with a directory and run mfdk skills \
+                 sync again",
+                list.join(", ")
+            ),
+        ));
+    }
     if !refused.is_empty() {
         let list: Vec<String> = refused.iter().map(|p| p.display().to_string()).collect();
         return Err(Fail(
@@ -217,7 +263,7 @@ pub(crate) fn sync(place: &Place) -> Result<Vec<String>, Fail> {
         // The directories the file leaves empty, up to the skills
         // directory.
         let mut dir = target.parent();
-        while let Some(d) = dir.filter(|d| *d != place.dir) {
+        while let Some(d) = dir.filter(|d| d.starts_with(&place.dir) && *d != place.dir) {
             if fs::remove_dir(d).is_err() {
                 break;
             }

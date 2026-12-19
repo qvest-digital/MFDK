@@ -174,3 +174,47 @@ fn a_user_sync_writes_mfdk_new_and_leaves_the_users_skills_alone() {
         "mine\n"
     );
 }
+
+// A manifest naming a path outside the skills directory, by `..` or
+// absolute, refuses the sync before anything is written or removed,
+// even where the file there holds the digest it records.
+#[test]
+fn a_manifest_naming_a_path_outside_the_skills_refuses_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    fs::create_dir_all(&root).unwrap();
+    let victim = tmp.path().join("victim.md");
+    fs::write(&victim, "kept").unwrap();
+    let sum = mfdk_describe::descriptor::sha256(b"kept");
+    for key in ["../../victim.md".to_owned(), victim.display().to_string()] {
+        let m = serde_json::json!({"format": "mfdk-skills/v1", "files": {&key: &sum}});
+        fs::write(root.join(".mfdk-skills.json"), m.to_string()).unwrap();
+        let out = sync(&root, &home, &[]);
+        exit(&out, 3);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not a path below the skills directory"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept", "{key}");
+        assert!(!root.join(".agents").exists(), "{key}");
+    }
+}
+
+// A skill directory that is a symbolic link refuses the sync: a write
+// through it would land outside the skills.
+#[test]
+fn a_symlinked_skill_directory_refuses_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, home) = (tmp.path().join("f"), tmp.path().join("home"));
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(root.join(".agents/skills")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".agents/skills/mfdk-check")).unwrap();
+    let out = sync(&root, &home, &[]);
+    exit(&out, 3);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mfdk-check is a symbolic link"), "{stderr}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!root.join(".mfdk-skills.json").exists());
+}
