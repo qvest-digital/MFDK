@@ -1,8 +1,8 @@
 # MFDK documentation
 
-Every page, grouped by what a function's author does, in the order to read
-them. Concept pages explain how a part works; reference pages list what it
-holds.
+Every page, grouped by what a function's author does, in the order to
+read them, with the runtime's internals last. Concept pages explain how
+a part works; reference pages list what it holds.
 
 ## Start here
 
@@ -24,6 +24,8 @@ holds.
   outputs by index, input state and fills, and member flows.
 - [Extensions and devices](concepts/extensions.md): hooks around the
   function's start and stop, metric families, and devices.
+- [Change classes](concepts/change-classes.md): what a change of each
+  parameter class does to a running set.
 
 ## Test it
 
@@ -37,45 +39,11 @@ holds.
 
 - [The runtime process](concepts/runtime.md): `mfdk::run` and
   `mfdk::run_pull`, the start checks, readiness, SIGTERM and the exit
-  codes.
-- [Scheduler](concepts/scheduler.md): a tick's instants, the params feed,
-  the hard-rt and pull hosts, and the tick threads' priorities.
+  codes; an author needs its
+  [Start checks](concepts/runtime.md#start-checks) and
+  [Exit codes](concepts/runtime.md#exit-codes).
 - [Time](reference/time.md): index and time math from libmxl and the TAI
   clock check.
-- [RT set-up](concepts/rt-setup.md): the CPU baseline, the process and
-  thread set-up, the denormal mode, and the no-allocation and lint gates.
-- [Domain runtime and BOM](reference/domain-runtime.md): libmxl built per
-  arch from a pinned revision, and the `mxl-sys` bindings.
-
-## Send it commands
-
-- [Commands in the log](concepts/commands.md): a command from receipt to
-  its apply point, admission, dedup and timing.
-- [Command HTTP API](reference/http-api.md): the routes, the checks
-  before the log, the problem registry and the OpenAPI document.
-- [The live reducer](concepts/reducer.md): applying committed commands to
-  the live state and feeding the params each tick reads.
-
-## Run it as replicas
-
-- [Replication](concepts/replication.md): the log, its store and the
-  channels between voters.
-- [Contact and the fence](concepts/contact.md): the contact reports, the
-  fence on committing a tick, and the quorum gate.
-- [Commit and withhold](concepts/commit-and-withhold.md): how each
-  replica commits, holds or withholds a tick, and the leader's decisions.
-- [Verification and observations](concepts/verification.md): clock steps,
-  unit hashes and verdicts, and the timing values the leader observes.
-- [Joins, snapshots and restarts](concepts/joins.md): how a replica joins
-  a running set, the snapshot format, and restarts.
-- [Departures](concepts/departures.md): leaving a set from SIGTERM, the
-  departure gate and the hand-over.
-- [The witness](concepts/witness.md): the third voter of a 2 + W set and
-  the `mfdk-witness` binary.
-- [Common-mode faults](concepts/faults.md): faults in `reduce`, `derive`
-  and `process`, the fault record and the halt rule.
-- [Change classes](concepts/change-classes.md): what a change of each
-  parameter class does to a running set.
 
 ## Write it in C
 
@@ -96,3 +64,44 @@ holds.
   the self-check and the image smoke.
 - [Observability](reference/observability.md): probes, status pages,
   metrics, the JSON log, dashboards and alert rules.
+- [Command HTTP API](reference/http-api.md): the routes, the checks
+  before the log, the problem registry and the OpenAPI document.
+
+## Internals
+
+How the runtime does what the pages above describe.
+
+### Scheduling
+
+- [Scheduler](concepts/scheduler.md): a tick's instants, the params feed,
+  the hard-rt and pull hosts, and the tick threads' priorities.
+- [RT set-up](concepts/rt-setup.md): the CPU baseline, the process and
+  thread set-up, the denormal mode, and the no-allocation and lint gates.
+- [Domain runtime and BOM](reference/domain-runtime.md): libmxl built per
+  arch from a pinned revision, and the `mxl-sys` bindings.
+
+### Commands
+
+- [Commands in the log](concepts/commands.md): a command from receipt to
+  its apply point, admission, dedup and timing.
+- [The live reducer](concepts/reducer.md): applying committed commands to
+  the live state and feeding the params each tick reads.
+
+### Replicas
+
+- [Replication](concepts/replication.md): the log, its store and the
+  channels between voters.
+- [Contact and the fence](concepts/contact.md): the contact reports, the
+  fence on committing a tick, and the quorum gate.
+- [Commit and withhold](concepts/commit-and-withhold.md): how each
+  replica commits, holds or withholds a tick, and the leader's decisions.
+- [Verification and observations](concepts/verification.md): clock steps,
+  unit hashes and verdicts, and the timing values the leader observes.
+- [Joins, snapshots and restarts](concepts/joins.md): how a replica joins
+  a running set, the snapshot format, and restarts.
+- [Departures](concepts/departures.md): leaving a set from SIGTERM, the
+  departure gate and the hand-over.
+- [The witness](concepts/witness.md): the third voter of a 2 + W set and
+  the `mfdk-witness` binary.
+- [Common-mode faults](concepts/faults.md): faults in `reduce`, `derive`
+  and `process`, the fault record and the halt rule.

@@ -6,7 +6,10 @@ runtime owns, or `mfdk::run_pull::<F, _>(body)` for a soft-rt pull
 domain, whose loop `body` is. Both run golden mode when the first
 argument is `--mfdk-golden`. This version runs a component's inputs,
 outputs and families as a singleton, or as an engine of a lockstep or
-2 + W set with the set's control plane: [Replicas](#replicas).
+2 + W set with the set's control plane: [Replicas](#replicas). The
+durations it names, `M`, `K`, `D`, `C`, `J` and `w`, are those of
+[A tick's instants](scheduler.md#a-ticks-instants), and `g` and the
+timing values are those of [Timing](verification.md#timing).
 
 ```text
 main thread                         other threads
@@ -268,7 +271,7 @@ longer names: the replica logs `replica.start_moved` and diverges.
 
 At n and 2w the process is one engine of a set: slot `k` of
 `MFDK_POD_NAME`, writing the member flow of each output for that slot
-(`docs/concepts/mxl-io.md`). Its control plane runs on threads of its
+([MXL I/O](mxl-io.md)). Its control plane runs on threads of its
 own beside the lane ([Threads](#threads)):
 
 ```text
@@ -433,7 +436,7 @@ built, its slots and fills are prefaulted and then the memory is locked,
 so the lock holds what the build mapped. The inputs open after the
 lock, which holds none of their flows' mappings; each input's readable
 history is mapped as it opens. Each thread locks its own stack.
-`docs/concepts/rt-setup.md` lists the steps.
+[RT set-up](rt-setup.md) lists the steps.
 
 | descriptor | effect |
 |---|---|

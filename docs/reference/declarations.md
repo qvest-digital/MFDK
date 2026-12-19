@@ -82,7 +82,7 @@ gain: f32   line: Vec<f32>                                   taps: Box<[f32]>
 | Derive | On | Keys |
 |---|---|---|
 | `Parameters` | field | `default` and `change = roll \| key \| breaking` (both required), `range`, `max_len`, `rates`, `provisional` |
-| `Commands` | variant | `name`, `keys`, `affects`, `timing(modes, max_ahead_ms, late)`, `lock = none \| scheduled`, `role = viewer \| operator \| admin`, `ui(label, unit, group, order, continuous, max_rate_hz)` |
+| `Commands` | variant | `name`, `keys`, `affects`, `effect = set \| step`, `quantise = tick`, `timing(modes, max_ahead_ms, late)`, `lock = none \| scheduled`, `role = viewer \| operator \| admin`, `ui(label, unit, group, order, continuous, max_rate_hz)` |
 | `Commands` | argument | `default`, `range`, `max_len` |
 | `State` | type | `version` |
 | `State` | field | `default`, `range`, `max_len`, `view = skip` |

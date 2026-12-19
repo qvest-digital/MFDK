@@ -78,7 +78,7 @@ round trip and not of the period lateness.
 
 Every field has a fixed capacity. A report is at most 12 KiB: the
 frame header of the log's channels, length and group epoch
-(`docs/concepts/replication.md`), then postcard. A voter in a group
+([Replication](replication.md)), then postcard. A voter in a group
 takes reports of its epoch and of replicas in no group; a replica in no
 group takes every report.
 
