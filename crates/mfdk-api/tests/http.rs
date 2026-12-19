@@ -27,6 +27,7 @@ struct Fake {
     arrived: AtomicUsize,
     seen: Mutex<Vec<(Request, bool)>>,
     cursor: Mutex<Option<Option<u64>>>,
+    cancel_keys: Mutex<Vec<Option<String>>>,
 }
 
 fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
@@ -69,8 +70,9 @@ impl Backend for Fake {
         &self,
         id: CommandId,
         _: Principal,
-        _: Option<String>,
+        key: Option<String>,
     ) -> Result<Record, Problem> {
+        self.cancel_keys.lock().unwrap().push(key);
         if id == CommandId([1; 16]) {
             Ok(record(1, "jam", Status::Cancelled, Requested::Absolute(5)))
         } else {
@@ -284,11 +286,15 @@ async fn records_cancels_and_reads_have_their_routes() {
     )
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = call(&addr, "POST", &format!("{one}:cancel"), &[], "").await;
+    let keyed = [("idempotency-key", "c1")];
+    let r = call(&addr, "POST", &format!("{one}:cancel"), &keyed, "").await;
     assert_eq!(
         (r.status, &r.body["status"]),
         (StatusCode::OK, &json!("cancelled"))
     );
+    // The cancel's key reaches the backend, which dedups the cancel by it.
+    let keys = fake.cancel_keys.lock().unwrap().clone();
+    assert_eq!(keys, [Some("c1".to_owned())]);
     let r = call(
         &addr,
         "POST",
@@ -398,8 +404,8 @@ async fn the_65th_unanswered_command_on_a_connection_is_refused() {
     assert_eq!(res.status(), StatusCode::ACCEPTED);
 }
 
-// Without an established identity, a command and a cancel are refused
-// 401 before they reach the backend, and reads still answer.
+// Without an established identity, a command, a cancel and a read are
+// refused 401 before they reach the backend; a read needs `viewer`.
 #[tokio::test]
 async fn a_write_without_an_identity_is_refused() {
     let (addr, _) = start_as(Fake::default(), |_| None).await;
@@ -412,6 +418,20 @@ async fn a_write_without_an_identity_is_refused() {
     let one = "/api/v1/commands/01010101010101010101010101010101";
     let r = call(&addr, "POST", &format!("{one}:cancel"), &[], "").await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    for path in [
+        one,
+        "/api/v1/state",
+        "/api/v1/commands",
+        "/api/v1/openapi.json",
+    ] {
+        let r = call(&addr, "GET", path, &[], "").await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let nobody = |_: &hyper::HeaderMap| Some(Principal::default());
+    let (addr, _) = start_as(Fake::default(), nobody).await;
     let r = call(&addr, "GET", one, &[], "").await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        (r.status, &r.body["code"]),
+        (StatusCode::FORBIDDEN, &json!("forbidden"))
+    );
 }

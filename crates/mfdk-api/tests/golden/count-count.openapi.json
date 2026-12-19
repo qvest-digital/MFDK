@@ -439,6 +439,9 @@
           "/offset"
         ],
         "x-mfdk-lock": "none",
+        "x-mfdk-quantise": {
+          "mode": "tick"
+        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",

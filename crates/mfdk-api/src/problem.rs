@@ -144,10 +144,19 @@ impl Problem {
         }
     }
 
-    /// With `detail`.
+    /// With `detail`; an `internal` keeps the detail it has before it.
     pub fn detail(mut self, detail: impl Into<String>) -> Problem {
-        self.detail = Some(detail.into());
+        let detail = detail.into();
+        self.detail = Some(match self.detail.take() {
+            Some(before) if self.code == "internal" => format!("{before}: {detail}"),
+            _ => detail,
+        });
         self
+    }
+
+    /// The registered code.
+    pub fn code(&self) -> &'static str {
+        self.code
     }
 
     /// With the field `name` set to `value`.
@@ -250,6 +259,9 @@ mod tests {
         assert_eq!(body["type"], "urn:mfdk:problem:internal");
         assert_eq!(body["title"], "The server failed");
         assert_eq!(body["detail"], "unregistered problem no_such_code");
+        let detailed = Problem::new("no_such_code").detail("at submit").body();
+        let both = "unregistered problem no_such_code: at submit";
+        assert_eq!(detailed["detail"], both);
         let raw = Problem {
             code: "no_such_code",
             detail: None,

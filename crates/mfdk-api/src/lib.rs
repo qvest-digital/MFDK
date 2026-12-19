@@ -349,6 +349,9 @@ impl Api {
             false => not_allowed("GET"),
         };
         let is_get = method == Method::GET;
+        if is_get && let Err(p) = authorised((self.authenticate)(req.headers()), VIEWER_ROLE) {
+            return problem(&p);
+        }
         match rest {
             "openapi.json" => get(is_get, self.openapi.clone()),
             "describe" => get(is_get, self.describe.clone()),
@@ -483,6 +486,9 @@ const ROLES: [&str; 3] = ["viewer", "operator", "admin"];
 /// The role a cancel needs.
 const CANCEL_ROLE: &str = "operator";
 
+/// The role every read needs.
+const VIEWER_ROLE: &str = "viewer";
+
 /// The role a request that preempts a lock needs beside the command's.
 const PREEMPT_ROLE: &str = "preempt";
 
@@ -555,9 +561,11 @@ fn json_response(status: u16, body: &Value) -> Response<Full<Bytes>> {
 fn problem(p: &Problem) -> Response<Full<Bytes>> {
     let mut response = respond(p.status(), "application/problem+json", &p.body());
     if p.retryable() {
+        // A replica not serving yet may serve on the next attempt.
+        let after = if p.code() == "not_serving" { "0" } else { "1" };
         response
             .headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static(after));
     }
     response
 }

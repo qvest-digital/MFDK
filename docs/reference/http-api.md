@@ -88,7 +88,8 @@ An error is an RFC 9457 problem, `application/problem+json`:
 }
 ```
 
-A retryable problem carries `Retry-After`.
+A retryable problem carries `Retry-After`: `0` for `not_serving`, `1`
+for the others.
 
 | Code | Status | Retryable | Fields |
 | --- | --- | --- | --- |
@@ -131,13 +132,14 @@ extensions carry the declaration from the descriptor:
 | `x-mfdk-effect` | `set` or `step` |
 | `x-mfdk-timing` | its apply modes, late policy and `maxAheadMs` |
 | `x-mfdk-lock` | `none` or `scheduled` |
+| `x-mfdk-quantise` | how its apply point is quantised |
 | `x-mfdk-role` | the role it needs |
 
 ## Identity and roles
 
-The API takes writes only from an identity that the function given to
-`Api::new` establishes from the request's headers; without one, a
-command and a cancel are refused 401. Reads need none. A command needs
+The API takes requests only from an identity that the function given
+to `Api::new` establishes from the request's headers; without one,
+every request is refused 401. A read needs `viewer`. A command needs
 the role it declares, or a role above it, in the order `viewer`,
 `operator`, `admin`; a cancel needs `operator`, and a request with
 `preempt: true` needs the role `preempt` as well.

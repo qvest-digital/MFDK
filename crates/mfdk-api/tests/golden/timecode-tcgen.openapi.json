@@ -441,6 +441,9 @@
           "/tc_frames"
         ],
         "x-mfdk-lock": "none",
+        "x-mfdk-quantise": {
+          "mode": "tick"
+        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",
@@ -743,6 +746,9 @@
           "/user_bits"
         ],
         "x-mfdk-lock": "none",
+        "x-mfdk-quantise": {
+          "mode": "tick"
+        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",
@@ -1036,6 +1042,9 @@
           "/mode"
         ],
         "x-mfdk-lock": "none",
+        "x-mfdk-quantise": {
+          "mode": "tick"
+        },
         "x-mfdk-role": "operator",
         "x-mfdk-timing": {
           "late": "earliest",
