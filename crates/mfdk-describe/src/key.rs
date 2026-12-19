@@ -17,6 +17,7 @@
 //!                    mode keys, family member names, the
 //!                    `breaking` timing keys and the declared
 //!                    `ahead.maxMs` --------------------------> config hash
+//!   descriptor ----- depth, not 1, of a domain with an output ^
 //! ```
 
 use crate::declare::Command;
@@ -350,7 +351,25 @@ pub fn config_hash(
     if let Some(timing) = crate::timing::hashed(descriptor, timing) {
         hashed["timing"] = timing;
     }
+    if let Some(depths) = output_depths(descriptor) {
+        hashed["depths"] = depths;
+    }
     digest(&hashed)
+}
+
+/// The depth of each domain with an output, where it is not 1: a depth
+/// moves the write lateness and earliest commit its outputs publish, so
+/// a change of it is a fresh booking. A domain at depth 1, and one
+/// without an output, which publishes nothing, hash as before. `None`
+/// when no domain enters.
+fn output_depths(descriptor: &Value) -> Option<Value> {
+    let component = &descriptor["components"][0];
+    let outputs = component["outputs"].as_array()?;
+    let depths: Map<String, Value> = (component["domains"].as_object()?.iter())
+        .filter(|(name, d)| d["depth"] != 1 && outputs.iter().any(|o| o["domain"] == name.as_str()))
+        .map(|(name, d)| (name.clone(), d["depth"].clone()))
+        .collect();
+    (!depths.is_empty()).then(|| depths.into())
 }
 
 #[cfg(test)]
@@ -598,6 +617,34 @@ mod tests {
             let hash = config_hash(&descriptor(), &config, &enabled, &timing, &families);
             assert_eq!(hash, before, "{timing}");
         }
+    }
+
+    // A deeper domain with an output publishes a later write lateness and
+    // earliest commit, so its depth is a fresh booking; a domain without
+    // an output publishes none and keeps its depth in the compatibility
+    // key alone, and depth 1 hashes as before.
+    #[test]
+    fn the_depth_of_a_domain_with_an_output_enters_the_config_hash() {
+        let hash = |depth: u8, output: bool| {
+            let mut d = descriptor();
+            d["components"][0]["domains"]["audio"]["depth"] = depth.into();
+            if output {
+                d["components"][0]["outputs"] = json!([{"name": "out", "domain": "audio"}]);
+            }
+            config_hash(
+                &d,
+                &json!({}),
+                &json!({}),
+                &Value::Null,
+                &Families::default(),
+            )
+        };
+        let shallow = hash(1, true);
+        assert_eq!(shallow, hash(1, false));
+        assert_ne!(hash(2, true), shallow);
+        assert_ne!(hash(3, true), hash(2, true));
+        assert_eq!(hash(2, false), shallow);
+        assert_eq!(hash(3, false), shallow);
     }
 
     #[test]
