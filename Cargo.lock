@@ -1354,6 +1354,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "x509-parser",
  "xxhash-rust",
 ]
 

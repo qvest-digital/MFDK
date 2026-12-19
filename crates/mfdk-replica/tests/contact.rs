@@ -106,6 +106,7 @@ async fn three(ca: &Ca) -> Vec<Voter> {
             node: id,
             wire: WIRE,
             digests: vec![],
+            seat: None,
         };
         let (endpoint, _) = Endpoint::new(hello, false);
         let (acceptor, connector) = ca.tls();

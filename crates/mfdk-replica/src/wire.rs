@@ -37,7 +37,10 @@ pub const MAX_FRAME: usize = 4 << 20;
 pub const SNAPSHOT_CHUNK: usize = 1 << 20;
 
 /// The wire versions this build speaks. A build speaks its own version and
-/// the one before it, so a roll may cross one version and no more.
+/// the one before it, so a roll may cross one version and no more. Version
+/// 2 adds [`Call::Command`] and appends the [`Seat`] to `Hello`. Version 3
+/// drops version 1, and with it the leaf that names no slot
+/// ([`crate::pki::admit`]).
 pub const WIRE: Wire = Wire { min: 1, max: 2 };
 
 /// The first wire version with [`Call::Command`]: a build before it drops
@@ -57,7 +60,8 @@ pub struct Wire {
 /// reads `node`, `wire` and `digests` from any later build's `Hello`. An
 /// older peer's `Hello` ends before an appended field, and postcard fails
 /// on a struct cut short, so the build that appends a field decodes it from
-/// the bytes after the old ones itself.
+/// the bytes after the old ones itself: [`read_hello`] and [`write_hello`]
+/// carry `seat` that way.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
     pub node: NodeId,
@@ -68,6 +72,19 @@ pub struct Hello {
     pub slot: String,
     /// When the sender's incarnation started, on its TAI clock in ns.
     pub incarnation_seq: u64,
+    /// What `node` derives from; none from a build before wire version 2.
+    #[serde(skip)]
+    pub seat: Option<Seat>,
+}
+
+/// The instance, slot and incarnation a voter's node id derives from, by
+/// [`crate::node_id`]. A peer checks them against the slot its
+/// certificate names.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Seat {
+    pub cluster: String,
+    pub slot: String,
+    pub incarnation: u64,
 }
 
 /// The highest wire version both ranges hold.
@@ -231,13 +248,35 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
+    postcard::from_bytes(&read_body(r).await?).map_err(invalid)
+}
+
+async fn read_body<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
     let len = r.read_u32_le().await? as usize;
     if len > MAX_FRAME {
         return Err(invalid(format!("frame of {len} bytes")));
     }
     let mut body = vec![0; len];
     r.read_exact(&mut body).await?;
-    postcard::from_bytes(&body).map_err(invalid)
+    Ok(body)
+}
+
+/// Writes `hello` as one frame, its seat after the older fields.
+pub async fn write_hello<W: AsyncWrite + Unpin>(w: &mut W, hello: &Hello) -> io::Result<()> {
+    match &hello.seat {
+        Some(seat) => write_frame(w, &(hello, seat)).await,
+        None => write_frame(w, hello).await,
+    }
+}
+
+/// Reads a `Hello` and the seat after its older fields, if any.
+pub async fn read_hello<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Hello> {
+    let body = read_body(r).await?;
+    let (mut hello, rest) = postcard::take_from_bytes::<Hello>(&body).map_err(invalid)?;
+    if !rest.is_empty() {
+        hello.seat = Some(postcard::from_bytes(rest).map_err(invalid)?);
+    }
+    Ok(hello)
 }
 
 fn invalid(e: impl ToString) -> io::Error {
@@ -293,6 +332,7 @@ mod tests {
             node: 7,
             wire: WIRE,
             digests: vec![("gain".into(), [9; 32])],
+            seat: None,
         };
         assert_eq!(round_trip(&hello), hello);
 
@@ -350,6 +390,7 @@ mod tests {
             node: 7,
             wire: WIRE,
             digests: vec![("gain".into(), [9; 32])],
+            seat: None,
         };
         let later = frame(&(hello.clone(), "a field appended later", 5u32)).unwrap();
         let (read, _) = unframe::<Hello>(&later).unwrap();
@@ -361,6 +402,34 @@ mod tests {
         assert!(unframe::<(Hello, u32)>(&older).unwrap().0.is_err());
     }
 
+    #[tokio::test]
+    async fn a_seat_travels_after_the_older_fields() {
+        let mut hello = Hello {
+            slot: "0".into(),
+            incarnation_seq: 5,
+            node: 7,
+            wire: WIRE,
+            digests: vec![("gain".into(), [9; 32])],
+            seat: None,
+        };
+        let mut buf = Vec::new();
+        write_hello(&mut buf, &hello).await.unwrap();
+        assert_eq!(read_hello(&mut &buf[..]).await.unwrap(), hello);
+
+        hello.seat = Some(Seat {
+            cluster: "ns/set".into(),
+            slot: "1".into(),
+            incarnation: 9,
+        });
+        let mut buf = Vec::new();
+        write_hello(&mut buf, &hello).await.unwrap();
+        assert_eq!(read_hello(&mut &buf[..]).await.unwrap(), hello);
+        // A build before the seat reads the older fields of this one's.
+        let older: Hello = read_frame(&mut &buf[..]).await.unwrap();
+        assert_eq!(older.node, 7);
+        assert_eq!(older.seat, None);
+    }
+
     #[test]
     fn a_partial_frame_is_not_a_frame() {
         let buf = frame(&Hello {
@@ -369,6 +438,7 @@ mod tests {
             node: 1,
             wire: WIRE,
             digests: vec![],
+            seat: None,
         })
         .unwrap();
         for cut in 0..buf.len() {

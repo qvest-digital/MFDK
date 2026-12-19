@@ -4,7 +4,8 @@
 //! appends, and a transfer connection for snapshot chunks, so a snapshot
 //! never holds up a heartbeat. The transfer connection also carries a
 //! class-3 joiner's request for a donor's core, which the donor answers in
-//! chunks. Both run over TLS with client certificates.
+//! chunks. Both run over TLS with client certificates, which
+//! [`crate::pki`] issues and checks.
 //! Each side sends its [`Hello`] first; a connection without a wire version
 //! in common is dropped and reported to the [`Endpoint`]'s owner. Calls
 //! carry a request id, and answers may come in any order.
@@ -29,11 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
-use tokio_rustls::rustls::crypto::CryptoProvider;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio_rustls::rustls::server::WebPkiClientVerifier;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client};
 
@@ -42,10 +39,10 @@ use crate::join::{CORE_MAX, Core, CoreRefused, CoreRequest};
 use crate::leader::Forward;
 use crate::wire::{
     Answer, COMMAND_WIRE, Call, Hello, NO_EPOCH, Request, Response, SNAPSHOT_CHUNK, Wire, decode,
-    negotiate, read_epoch_frame, read_frame, write_epoch_frame, write_frame,
+    negotiate, read_epoch_frame, read_hello, write_epoch_frame, write_hello,
 };
 
-use crate::{Error, Member, NodeId, Raft, TypeConfig};
+use crate::{Error, Member, NodeId, Raft, TypeConfig, pki};
 
 /// The time a connection has for the TLS handshake and its `Hello`, on
 /// either side: an acceptor frees what a silent client holds, and a dialer
@@ -63,47 +60,6 @@ const APPEND_MIN: usize = 64 << 10;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The TLS of a voter that presents the certificate chain in the PEM file
-/// `cert` with the key in `key` and accepts only peers holding one of the
-/// instance CA in `ca`, over the crypto `provider` the caller picks.
-pub fn tls(
-    provider: Arc<CryptoProvider>,
-    cert: &str,
-    key: &str,
-    ca: &str,
-) -> Result<(TlsAcceptor, TlsConnector), String> {
-    let read = |e: &dyn std::fmt::Display| format!("{e}");
-    let chain = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| read(&e))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| read(&e))?;
-    let key = || PrivateKeyDer::from_pem_file(key).map_err(|e| read(&e));
-    let mut roots = RootCertStore::empty();
-    for c in CertificateDer::pem_file_iter(ca).map_err(|e| read(&e))? {
-        roots.add(c.map_err(|e| read(&e))?).map_err(|e| read(&e))?;
-    }
-    let roots = Arc::new(roots);
-    let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-        .build()
-        .map_err(|e| read(&e))?;
-    let server = ServerConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| read(&e))?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(chain.clone(), key()?)
-        .map_err(|e| read(&e))?;
-    let client = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| read(&e))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key()?)
-        .map_err(|e| read(&e))?;
-    Ok((
-        TlsAcceptor::from(Arc::new(server)),
-        TlsConnector::from(Arc::new(client)),
-    ))
 }
 
 /// A connection dropped because its peer speaks no wire version this build
@@ -308,7 +264,7 @@ impl Endpoint {
     /// use mfdk_replica::net::Endpoint;
     /// use mfdk_replica::wire::{Hello, WIRE};
     ///
-    /// let hello = Hello { slot: String::new(), incarnation_seq: 0, node: 2, wire: WIRE, digests: vec![] };
+    /// let hello = Hello { slot: String::new(), incarnation_seq: 0, node: 2, wire: WIRE, digests: vec![], seat: None };
     /// let (endpoint, mut refusals) = Endpoint::new(hello, true);
     /// assert!(endpoint.peer(1).is_none());
     /// assert!(refusals.try_recv().is_err(), "no peer refused it yet");
@@ -484,6 +440,7 @@ async fn answer(
             Some(request) => request,
             None => decode(&body)?,
         };
+        called_by(peer, &call)?;
         while calls.try_join_next().is_some() {}
         let (raft, writer, endpoint) = (raft.clone(), writer.clone(), endpoint.clone());
         calls.spawn(async move {
@@ -507,6 +464,32 @@ async fn answer(
             let _ =
                 write_epoch_frame(&mut *writer.lock().await, epoch, &Response { id, answer }).await;
         });
+    }
+}
+
+/// Refuses `call` from the admitted `node` when its vote names another
+/// node, so a voter speaks in the raft as no node but its own.
+fn called_by(node: NodeId, call: &Call) -> io::Result<()> {
+    let refuse = |from: NodeId| -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("node {node} calls as node {from}"),
+        ))
+    };
+    let vote = match call {
+        Call::Vote(req) => req.vote,
+        Call::Append(req) => req.vote,
+        Call::Snapshot(req) => req.vote,
+        // The replica a client reached stamps the receipt, and only that
+        // replica forwards the command.
+        Call::Command(envelope) if envelope.received.replica != node => {
+            return refuse(envelope.received.replica);
+        }
+        Call::Command(_) | Call::Core(_) => return Ok(()),
+    };
+    match vote.leader_id().voted_for() {
+        Some(from) if from != node => refuse(from),
+        _ => Ok(()),
     }
 }
 
@@ -557,14 +540,21 @@ async fn greet(
     endpoint: &Endpoint,
 ) -> io::Result<(TlsStream<TcpStream>, Hello)> {
     let mut stream = tls.accept(tcp).await?;
-    if stream.get_ref().1.peer_certificates().is_none() {
+    let Some(cert) = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+    else {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "no client certificate",
         ));
-    }
-    let theirs: Hello = read_frame(&mut stream).await?;
-    write_frame(&mut stream, &*endpoint.hello).await?;
+    };
+    let cert = cert.clone().into_owned();
+    let theirs = read_hello(&mut stream).await?;
+    pki::admit(&endpoint.hello, &cert, &theirs)?;
+    write_hello(&mut stream, &endpoint.hello).await?;
     endpoint.meet(theirs.clone())?;
     Ok((stream, theirs))
 }
@@ -955,8 +945,8 @@ pub(crate) async fn connect(
     let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut stream = tls.connect(name, tcp).await?;
-    write_frame(&mut stream, &*endpoint.hello).await?;
-    let theirs: Hello = read_frame(&mut stream).await?;
+    write_hello(&mut stream, &endpoint.hello).await?;
+    let theirs = read_hello(&mut stream).await?;
     let expected = match target {
         Target::Node(node) => theirs.node == node,
         Target::Slot(slot) => theirs.slot == slot,
@@ -968,6 +958,16 @@ pub(crate) async fn connect(
         );
         return Err(io::Error::new(io::ErrorKind::InvalidData, e).into());
     }
+    let Some(cert) = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+    else {
+        let e = format!("{addr} presents no certificate");
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, e).into());
+    };
+    pki::admit(&endpoint.hello, cert, &theirs)?;
     endpoint.meet(theirs.clone()).map_err(Fail::Unreachable)?;
     Ok((stream, theirs))
 }
@@ -1297,6 +1297,26 @@ mod tests {
         Answer::Vote(Ok(VoteResponse::new(Vote::new(term, 2), None, true)))
     }
 
+    #[test]
+    fn a_call_naming_another_node_is_refused() {
+        assert!(called_by(1, &vote_call(3)).is_ok());
+        let refused = called_by(2, &vote_call(3)).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        let append = AppendEntriesRequest {
+            vote: Vote::new_committed(3, 1),
+            prev_log_id: None,
+            entries: vec![],
+            leader_commit: None,
+        };
+        assert!(called_by(1, &Call::Append(append.clone())).is_ok());
+        assert!(called_by(2, &Call::Append(append)).is_err());
+        let (mut envelope, _) = crate::timeline::tests::command(1, None, 0);
+        envelope.received.replica = 3;
+        assert!(called_by(3, &Call::Command(envelope.clone())).is_ok());
+        let refused = called_by(2, &Call::Command(envelope)).unwrap_err();
+        assert!(refused.to_string().contains("calls as node 3"), "{refused}");
+    }
+
     fn term_of(answer: Answer) -> u64 {
         match answer {
             Answer::Vote(Ok(r)) => r.vote.leader_id().term,
@@ -1311,6 +1331,7 @@ mod tests {
             node,
             wire,
             digests: vec![],
+            seat: None,
         }
     }
 
