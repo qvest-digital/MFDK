@@ -48,6 +48,7 @@ impl<F> Signal<F> {
     /// still holds it, so the state lies at another address whatever the
     /// allocator hands out. A state that did not move panics with both
     /// addresses.
+    #[doc(hidden)]
     pub fn moved(self) -> Self {
         let from: *const F = &*self.state;
         let state = Box::write(Box::new_uninit(), *self.state);
@@ -232,6 +233,14 @@ mod tests {
         let signal = signal.moved();
         assert_ne!(from, &*signal.state as *const u64);
         assert_eq!(*signal.state, 7);
+    }
+
+    // A zero-sized state has no address of its own, so it moves without
+    // the check that it lies elsewhere.
+    #[test]
+    fn a_moved_signal_of_a_zero_sized_state_does_not_panic() {
+        let signal = Signal::<()>::default();
+        let _ = signal.moved();
     }
 
     fn class3(built: bool) -> (Class3<Vec<u8>>, donor::Donor, handoff::Giver<Vec<u8>>) {

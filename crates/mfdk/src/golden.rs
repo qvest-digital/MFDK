@@ -215,10 +215,12 @@ where
         e => bad(e.to_string()),
     };
     let setup = run.setup().map_err(fails)?;
-    let plain = run
+    // The plain run's own value is held through the perturbed run, so no
+    // perturbed tick's value lands at its address.
+    let (plain, _held) = run
         .run(&setup, range.clone(), Mode::Hash, math)
         .map_err(fails)?;
-    let perturbed = run
+    let (perturbed, _) = run
         .run(&setup, range.clone(), Mode::Perturb, math)
         .map_err(fails)?;
     if perturbed.hashes != plain.hashes {
@@ -234,7 +236,7 @@ where
     if setup.stateless && ticks > 1 {
         let skip = ticks / 2;
         let later = range.start + skip * setup.block;
-        let shifted = run
+        let (shifted, _) = run
             .run(&setup, later..range.end, Mode::Perturb, math)
             .map_err(fails)?;
         let differs = plain.ticks.iter().find_map(|(output, digests)| {

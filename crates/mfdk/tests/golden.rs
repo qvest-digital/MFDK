@@ -488,6 +488,13 @@ fn each_perturbation_changes_the_run_and_the_row_stays_equal() {
     // The function's own value moves on every perturbed tick.
     let this = column(perturbed, 2);
     assert!(this.windows(2).all(|w| w[0] != w[1]), "{this:x?}");
+    // ... and never to where it lies in the plain run, whose value the
+    // harness holds through the perturbed run.
+    let plain_this = column(plain, 2);
+    assert!(
+        this.iter().all(|t| !plain_this.contains(t)),
+        "{this:x?} {plain_this:x?}"
+    );
     assert_ne!(states[..10], states[10..20]);
 
     // Timing: every fourth tick starts late.

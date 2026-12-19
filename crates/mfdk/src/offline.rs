@@ -209,14 +209,16 @@ where
     F::State: Clone + PartialEq + Send,
     F::Params: Send,
 {
-    /// Runs the ticks of `range` on the index math `math`.
+    /// Runs the ticks of `range` on the index math `math`; with the run,
+    /// the function's own value after its last tick, which a caller holds
+    /// to keep a later run's value off its address.
     pub(crate) fn run(
         &self,
         setup: &Setup,
         range: Range<u64>,
         mode: Mode,
         math: &(dyn IndexMath + Sync),
-    ) -> Result<Run, Error> {
+    ) -> Result<(Run, Signal<F>), Error> {
         thread::scope(|s| {
             s.spawn(|| {
                 if !fpenv::set() {
@@ -235,7 +237,7 @@ where
         range: Range<u64>,
         mode: Mode,
         math: &(dyn IndexMath + Sync),
-    ) -> Result<Run, Error> {
+    ) -> Result<(Run, Signal<F>), Error> {
         let block = setup.block;
         if range.is_empty() || !range.start.is_multiple_of(block) {
             return Err(Error::Range);
@@ -319,7 +321,7 @@ where
                 .insert(name.clone(), format!("{:032x}", h.digest128()));
         }
         run.hashes.state = format!("{:032x}", live.state_hash.digest128());
-        Ok(run)
+        Ok((run, live.signal))
     }
 }
 
