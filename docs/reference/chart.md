@@ -121,7 +121,7 @@ flowchart TB
 | witness `spec.replicas`, `ready-min` | - | - | 1, 0 |
 | PDB `minAvailable` | - | floor(N/2) + 1 | 2 |
 | `terminationGracePeriodSeconds` | 30 | 150 | 690 |
-| engine store | emptyDir, or the claim when persistent | Memory emptyDir | Memory emptyDir |
+| engine store | disk emptyDir, or the claim when persistent | Memory emptyDir | Memory emptyDir |
 
 `replicaCount: 0` renders 0 replicas in every set and keeps each set's
 `ready-min`. The engine selector carries the mode label
@@ -233,19 +233,20 @@ The engine's environment:
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
 | `MFDK_MARKER` | the bootstrap marker ConfigMap |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
-| `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port, at n and 2w |
-| `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN` | from `auth` and `oidc` at n and 2w, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
+| `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port |
+| `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN` | from `auth` and `oidc`, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
 | `MFDK_PUBLIC_ORIGIN`, `MFDK_SESSION_KEYS` | with `oidc` and the route: `https://` and the route host, and the mounted session keys |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
+| `MFDK_STORE` | `/var/lib/mfdk/store` at 1, the singleton's journal directory |
 
 At n and 2w the engines and the witness also get:
 
 | variable | value |
 |---|---|
 | `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | `0.0.0.0:9443`, `0.0.0.0:9444` |
-| `MFDK_STORE` | `/var/lib/mfdk/store` |
+| `MFDK_STORE` | `/var/lib/mfdk/store`, the replicated store |
 | `MFDK_CLUSTER_ID` | `<namespace>/<release>-<component>` |
 | `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, itself included, comma separated, the same list for engines and the witness; slots `0` to N-1, and `w` at 2w, each at `<pod>.<release>-<component>-peers.<namespace>.svc`; each reader skips its own slot |
 | `MFDK_TLS_CERT`, `MFDK_TLS_KEY` | the pod's leaf in `r-c-peer-tls`: `<pod>.crt`, `<pod>.key` |

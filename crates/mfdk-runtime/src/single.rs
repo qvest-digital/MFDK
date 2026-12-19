@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
 use mfdk_replica::contact::{Contact, Timing};
 use mfdk_replica::entry::{Body, CommandDigest, CommandId, Decls, Entry, Stamp};
@@ -126,6 +127,14 @@ impl Single {
             commands.apply(at(*index), Some(body)).map_err(exit)?;
             log.push((*index, Entry::decode(body).map_err(exit)?));
         }
+        log::log(
+            events::JOURNAL_REPLAYED,
+            &format!("journal replayed: {} entries", found.entries.len()),
+            serde_json::json!({
+                "entries": found.entries.len(),
+                "snapshot": found.snapshot.as_ref().map(|(i, _)| i),
+            }),
+        );
         let me = mfdk_replica::draw();
         let (own, calls) = mpsc::channel(1024);
         let mut single = Single {

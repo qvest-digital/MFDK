@@ -54,7 +54,7 @@ struct Running {
 }
 
 fn run(dir: &std::path::Path) -> Running {
-    start(dir, [1; 32]).ok().expect("starts")
+    start(dir, [1; 32]).unwrap_or_else(|e| panic!("{}", e.message))
 }
 
 fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime::exit::Exit> {
@@ -117,7 +117,7 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
         let seen = Mutex::new(Vec::<Seen>::new());
         let margin = AtomicU64::new(schedule.timing().margin);
         let ticks = (&schedule, first, &margin);
-        let run = reducer::run_single(reducer, single, &seen, ticks, || tai_now(), stop);
+        let run = reducer::run_single(reducer, single, &seen, ticks, tai_now, stop);
         run.unwrap();
     });
     Ok(Running {

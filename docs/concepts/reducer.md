@@ -156,10 +156,41 @@ nothing and is recorded failed, `args_invalid`, on every replica, as is
 a command `reduce` refuses, with its code. One whose apply point lies
 past its `expires` leaves without applying, recorded `expired`.
 
+## A singleton's journal
+
+A singleton is its own leader in a log of one. Commands take the replicated
+path with no quorum: the leader stamps each against a contact core of one
+engine, and the entry is appended to a file before it applies.
+
+```text
+command -> leader stamps -> append + fdatasync -> apply to the timeline
+input observation -----------^                        |
+                                          reducer reduces through the tick
+```
+
+- The journal, `MFDK_STORE/journal`, holds one frame per entry: its index,
+  the entry and a check. An append returns once `fdatasync` returned, and
+  a command is answered after that.
+- A start replays the snapshot, `journal.snapshot`, then the entries above
+  it. A frame cut short or failing its check at the end is a torn write
+  and is cut off. The journal carries the booking's config hash in
+  `MFDK_STORE/config`; a journal of another hash is refused, exit 78.
+- At 4096 entries or 6 MiB above the snapshot, the state is written to a
+  new snapshot, synced and renamed over the old one, and only then is the
+  journal emptied. Replay skips entries at or below the snapshot, so a
+  crash between the rename and the truncate replays each entry once.
+- A fault in `reduce` or `derive` falls on a command. The singleton decides
+  the fault Void from its own report, as a lockstep leader does, and
+  journals it; replay applies the Void and does not fault on the command
+  again.
+- The stamp lead is the contact core's `c + M`, with no window, skew or
+  hold, since no peer is waited for.
+
+The directory is the pod's `emptyDir` on disk, or the claim of a
+`persistent` profile. An `emptyDir` lives as long as the pod: a container
+restart replays the journal, a pod replacement starts empty.
+
 ## Not done yet
 
 - The lane's schedule does not follow timing entries; the contact
   core's timing does, and so does each later apply deadline.
-- A singleton takes no commands yet: it runs every tick with the params
-  of the default state. Its log of one holds its input observations
-  only, in memory ([Verification](verification.md#inputs)).

@@ -112,9 +112,8 @@ kill $!
 `mfdk_tick_total{output="timecode"}` counts the ticks it ran, and grows
 at 50 a second, the domain's rate.
 
-A singleton serves no command API. At lockstep N and 2 + W a replica
-serves it on the `api` port, 8080, to the identities the chart's `auth`
-keys set up. With `auth.mode` unset, the default and what this guide's
+A singleton and each replica of a lockstep set serve the command API on
+the `api` port, 8080, to the identities the chart's `auth` keys set up. With `auth.mode` unset, the default and what this guide's
 values leave, it refuses every request 401: [Identity and
 roles](../reference/http-api.md#identity-and-roles).
 

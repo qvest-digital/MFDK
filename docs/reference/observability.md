@@ -247,6 +247,7 @@ runtime leaves it as the environment gives it.
 | `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule, or the divergence a donor resyncs, and the restart record counts the rejoin under `fresh` (rule 5), `leave` (rule 6), `form` (rule 4) or `diverged` (a resync), which `mfdk_replica_rejoins_total{cause}` exports from the next start |
 | `replica.rebuilt` | warn | a diverged replica with no donor committing on its key took its own state as the set's: withdrawn from tick 0 and a naming candidate again |
 | `replica.diverged` | warn | a replica diverged and withholds every tick from `tick` on until a resync, logged at that first tick; `unit` and `log_index` name the committed verdict that diverged it, null for another cause |
+| `replica.journal_replayed` | info | a singleton started on its journal; `entries` replayed above the snapshot, `snapshot` the index the snapshot covers or null |
 | `replica.restamped` | warn | a leader stamps a `Restart` no voter held by its start tick again; `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.restart_turn` | debug | a turn of the restart rules whose reading or decision differs from the last one logged: the replica's group, leading, emptiness, vote and act, and each slot's report as read, each ballot with its proposer's slot |
 | `replica.build_restamped` | warn | the leader restamped the building flow, learned late by every engine; `input`, `restamps` counts them, `lead_ns` is the lead it stamps with |

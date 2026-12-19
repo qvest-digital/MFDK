@@ -423,7 +423,7 @@ environment:
 | variable | |
 |---|---|
 | `MFDK_CLUSTER_ID` | the instance's cluster id |
-| `MFDK_STORE` | the store directory |
+| `MFDK_STORE` | the store directory; a singleton's journal directory |
 | `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | the log's and the contact listener's addresses |
 | `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, comma separated: an engine by its ordinal, the witness as `w`; the engine skips its own slot |
 | `MFDK_API_LISTEN` | optional: the command API's address ([Command HTTP API](../reference/http-api.md)) |
