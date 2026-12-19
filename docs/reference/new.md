@@ -12,6 +12,7 @@ name, git identity, empty ./<name>   checked first; nothing is written on a refu
 templates -> ./<name>/               the same bytes for the same name and pin
 Cargo.lock                           the MFDK's own, settled by cargo
 MFDK_BLESS=1 cargo test              the descriptor and the lock
+mfdk skills sync                     the project skills, their link and manifest
 git init, commit                     the base the golden rows bless against
 mfdk bless --base HEAD               the rows, amended into that one commit
 ```
@@ -51,7 +52,7 @@ same. A step that fails after the first file is written removes what
 
 | path | what |
 |---|---|
-| `Cargo.toml` | the function crate and the workspace with `compute` |
+| `Cargo.toml` | the function crate and the workspace with `compute`, both default members, so a plain `cargo test` takes both |
 | `src/lib.rs`, `src/main.rs` | a counter: one data output on a hard-rt domain at 50 grains per second, each grain the ticks processed plus an `offset` a command sets; the hard-rt host |
 | `compute/` | the deterministic code the function crate calls, its dependencies the allowlist, `libm` pinned with software floats, and the MFDK's MFDK-LNT-001 list as its `clippy.toml` |
 | `mfdk.descriptor.json`, `mfdk.lock.json` | blessed |
@@ -60,6 +61,7 @@ same. A step that fails after the first file is written removes what
 | `.github/workflows/ci.yml` | a native cell per arch in the builder image running fmt and [`mfdk check`](check.md), uploading its report and native golden rows, and a job merging the cells' reports |
 | `.github/release-please-*.json`, `renovate.json` | release-please, tags `v<version>`, and Renovate |
 | `rust-toolchain.toml` | the MFDK's toolchain |
+| `.agents/skills/`, `.claude/skills`, `.mfdk-skills.json` | the project [skills](skills.md) of the `mfdk` that ran |
 
 The profile offers the singleton, lockstep N and 2 + W by the booking's
 `redundancy` keys, with the singleton as default and N = 3, and is

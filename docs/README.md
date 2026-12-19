@@ -11,6 +11,9 @@ holds.
   build and test them.
 - [`mfdk new`](reference/new.md): the scaffold of a function, its
   refusals, the MFDK it pins and the files it writes.
+- [Skills and `mfdk skills sync`](reference/skills.md): the four skills
+  the MFDK ships, where a sync writes them, its manifest and what it
+  refuses.
 
 ## Declare a function
 

@@ -604,7 +604,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -eu
-          paths='^(images/|domain-runtime/|crates/|examples/timecode/|schemas/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          paths='^(images/|domain-runtime/|crates/|examples/timecode/|schemas/|skills/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           builder=true
           if git cat-file -e "$BASE^{commit}" 2> /dev/null; then
             if ! git diff --name-only "$BASE...HEAD" | grep -qE "$paths"; then

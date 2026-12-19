@@ -52,7 +52,8 @@ fn main_rs(hash: &str) -> String {
 }
 
 /// A function crate that passes every step, committed on `main`: like a
-/// scaffold, a compute crate takes the BOM's libm; an `mfdk` package by
+/// scaffold, it holds this mfdk's skills and a compute crate takes the
+/// BOM's libm; an `mfdk` package by
 /// path takes num-traits with std as MFDK's runtime does; and its blessed
 /// row matches what its binary writes.
 fn repository() -> tempfile::TempDir {
@@ -92,6 +93,12 @@ fn repository() -> tempfile::TempDir {
     write(dir, "tests/golden/s.json", r#"{"range": [0, 1]}"#);
     write(dir, "tests/golden/s.rows.json", &rows("computed"));
     lock(dir);
+    let synced = Command::new(env!("CARGO_BIN_EXE_mfdk"))
+        .current_dir(dir)
+        .args(["skills", "sync"])
+        .status()
+        .unwrap();
+    assert!(synced.success());
     git(dir, &["init", "-q", "-b", "main"]);
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", "f"]);
@@ -154,6 +161,7 @@ fn a_function_that_meets_every_check_exits_0() {
     exit(&out, 0);
     assert_eq!(report["function"], "f");
     for (step, id) in [
+        ("skills", Some("MFDK-SKL-001")),
         ("environment", Some("MFDK-PIN-001")),
         ("build", None),
         ("build", Some("MFDK-LNT-001")),
@@ -239,11 +247,11 @@ fn a_change_since_the_release_without_a_version_bump_fails_the_keys() {
     assert!(reason.starts_with("unintended change"), "{reason}");
 }
 
-// With no remote, the merged rows are the local main's, and a review
-// finding says so; with no main either there is no base, and the error
-// names --base HEAD.
+// With no origin/HEAD the merged rows are origin/main's, else the local
+// main's, and a review finding says which; with neither there is no
+// base, and the error names --base HEAD.
 #[test]
-fn without_a_remote_the_base_is_the_local_main() {
+fn without_origin_head_the_base_is_origin_main_or_the_local_main() {
     let tmp = repository();
     let dir = tmp.path();
     let (out, report) = check(dir, &[]);
@@ -255,7 +263,23 @@ fn without_a_remote_the_base_is_the_local_main() {
     });
     assert!(notice, "{report:#}");
 
+    // A remote that names no default branch: its main.
+    git(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     git(dir, &["branch", "-m", "main", "work"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    let messages: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    assert!(
+        messages.iter().any(|m| m.contains("origin/main's")),
+        "{report:#}"
+    );
+
+    git(dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
     let (out, report) = check(dir, &[]);
     exit(&out, 2);
     let (status, reason) = result(&report, "golden", Some("MFDK-GLD-001"));
@@ -337,6 +361,29 @@ fn a_build_that_fails_skips_the_steps_that_need_it() {
     for step in ["unit", "golden", "keys"] {
         assert_eq!(result(&report, step, None), ("skip", "build"), "{step}");
     }
+}
+
+// Skills off this mfdk's refuse the check before any other step, and
+// the report names the file and `mfdk skills sync`.
+#[test]
+fn skills_edited_by_hand_refuse_the_check() {
+    let tmp = repository();
+    let dir = tmp.path();
+    fs::write(dir.join(".agents/skills/mfdk-check/SKILL.md"), "mine\n").unwrap();
+    let (out, report) = check(dir, &[]);
+    exit(&out, 3);
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{report:#}");
+    let (status, reason) = result(&report, "skills", Some("MFDK-SKL-001"));
+    assert_eq!(status, "fail");
+    assert!(reason.contains("mfdk skills sync"), "{reason}");
+    assert!(
+        results[0]["observed"]
+            .as_str()
+            .unwrap()
+            .contains("mfdk-check/SKILL.md"),
+        "{report:#}"
+    );
 }
 
 #[test]
