@@ -71,6 +71,10 @@ tests:
         values: '0 1x4 0x10'
       - series: 'mfdk_rt_setup{namespace="a", release="q", step="fifo", outcome="degraded"}'
         values: '0x15'
+      - series: 'mfdk_auth_mode{namespace="a", release="r", pod="r-0", mode="off"}'
+        values: '0 1x8 0x4'
+      - series: 'mfdk_auth_mode{namespace="a", release="q", pod="q-0", mode="off"}'
+        values: '0x13'
       - series: 'mfdk_log_records_dropped_total{namespace="a", release="r", thread_class="rt"}'
         values: '0+1x40 40x40'
       - series: 'mfdk_telemetry_dropped_total{namespace="a", release="p"}'
@@ -200,6 +204,12 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 2m, alertname: MfdkRtDegraded, exp_alerts: []}
+      - {eval_time: 0s, alertname: MfdkAuthOff, exp_alerts: []}
+      - eval_time: 15s
+        alertname: MfdkAuthOff
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r}
+      - {eval_time: 3m, alertname: MfdkAuthOff, exp_alerts: []}
       - {eval_time: 4m, alertname: MfdkTelemetryDropped, exp_alerts: []}
       - eval_time: 10m
         alertname: MfdkTelemetryDropped

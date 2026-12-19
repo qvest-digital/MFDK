@@ -389,6 +389,20 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         },
         "networkPolicy": {"enabled": false, "apiFrom": [], "opsFrom": []},
         "monitoring": {"serviceMonitor": {"enabled": false, "labels": {}}},
+        "auth": {"mode": "", "token": false},
+        "oidc": {
+            "issuer": "",
+            "clientId": "",
+            "clientSecret": "",
+            "scopes": "openid",
+            "roleClaim": "roles",
+            "roleMap": {},
+            "defaultRole": "none",
+            "allowedClients": [],
+            "aggregatorAudience": "",
+            "audience": "",
+            "trustBundle": "",
+        },
     }));
     let string_map = json!({"type": "object", "additionalProperties": {"type": "string"}});
     let list = json!({"type": "array"});
@@ -441,6 +455,23 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         }))),
         "monitoring": closed(object(json!({
             "serviceMonitor": closed(object(json!({"enabled": {"type": "boolean"}, "labels": string_map}))),
+        }))),
+        "auth": closed(object(json!({
+            "mode": {"enum": ["", "oidc", "token", "off"]},
+            "token": {"type": "boolean"},
+        }))),
+        "oidc": closed(object(json!({
+            "issuer": {"type": "string"},
+            "clientId": {"type": "string"},
+            "clientSecret": {"type": "string"},
+            "scopes": {"type": "string"},
+            "roleClaim": {"type": "string"},
+            "roleMap": string_map,
+            "defaultRole": {"type": "string"},
+            "allowedClients": names,
+            "aggregatorAudience": {"type": "string"},
+            "audience": {"type": "string"},
+            "trustBundle": {"type": "string"},
         }))),
     }));
     // Helm adds `global` only when it is set.

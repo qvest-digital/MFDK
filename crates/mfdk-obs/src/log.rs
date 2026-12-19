@@ -108,6 +108,11 @@ pub mod events {
     pub const C_ABI_REFUSED: Event = event("c_abi.refused", Error);
     pub const EXTENSION_HOOK_DRAIN_FAILED: Event = event("extension_hook.drain_failed", Error);
     pub const EXTENSION_HOOK_STOP_FAILED: Event = event("extension_hook.stop_failed", Error);
+    pub const AUDIT: Event = event("audit", Info);
+    pub const AUTH_ISSUER_FAILED: Event = event("auth.issuer_failed", Warn);
+    pub const AUTH_OFF: Event = event("auth.off", Warn);
+    pub const AUTH_SESSION_KEYS_FAILED: Event = event("auth.session_keys_failed", Warn);
+    pub const AUTH_REFUSED: Event = event("auth.refused", Info);
 
     /// Every event, in the order the documentation lists them.
     pub const ALL: &[Event] = &[
@@ -159,6 +164,11 @@ pub mod events {
         C_ABI_REFUSED,
         EXTENSION_HOOK_DRAIN_FAILED,
         EXTENSION_HOOK_STOP_FAILED,
+        AUDIT,
+        AUTH_ISSUER_FAILED,
+        AUTH_OFF,
+        AUTH_SESSION_KEYS_FAILED,
+        AUTH_REFUSED,
     ];
 }
 
@@ -180,6 +190,7 @@ pub struct Logger {
     buckets: Mutex<HashMap<String, (f64, Instant)>>,
     suppressed: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
+    audit_dropped: Arc<AtomicU64>,
 }
 
 impl Logger {
@@ -190,6 +201,7 @@ impl Logger {
             buckets: Mutex::new(HashMap::new()),
             suppressed: Arc::default(),
             dropped: Arc::default(),
+            audit_dropped: Arc::default(),
         }
     }
 
@@ -201,6 +213,12 @@ impl Logger {
     /// Lines the writer refused.
     pub fn dropped(&self) -> Arc<AtomicU64> {
         self.dropped.clone()
+    }
+
+    /// Audit records the writer refused, counted in [`Logger::dropped`]
+    /// too.
+    pub fn audit_dropped(&self) -> Arc<AtomicU64> {
+        self.audit_dropped.clone()
     }
 
     /// Writes `event` with `msg` and `fields`, unless over its rate limit.
@@ -228,15 +246,29 @@ impl Logger {
             self.suppressed.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let line = self.line(id, level, msg, fields, SystemTime::now());
+        self.emit(&self.line(id, level, "event", msg, fields, SystemTime::now()));
+    }
+
+    /// Writes one audit record of [`events::AUDIT`], `fields` a JSON
+    /// object. No rate limit holds it: each request it records has one.
+    pub fn audit(&self, msg: &str, fields: Value) {
+        let (id, level) = (events::AUDIT.id, events::AUDIT.level);
+        if !self.emit(&self.line(id, level, "audit", msg, fields, SystemTime::now())) {
+            self.audit_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Writes `line`; false, and counted dropped, when the writer refuses.
+    fn emit(&self, line: &str) -> bool {
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        if out
+        let written = out
             .write_all(line.as_bytes())
             .and_then(|()| out.flush())
-            .is_err()
-        {
+            .is_ok();
+        if !written {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        written
     }
 
     /// Whether the token bucket of event `id` holds a record at `now`.
@@ -256,13 +288,21 @@ impl Logger {
         }
     }
 
-    fn line(&self, id: &str, level: Level, msg: &str, fields: Value, ts: SystemTime) -> String {
+    fn line(
+        &self,
+        id: &str,
+        level: Level,
+        kind: &str,
+        msg: &str,
+        fields: Value,
+        ts: SystemTime,
+    ) -> String {
         let mut r = Map::new();
         r.insert("ts".into(), timestamp(ts).into());
         r.insert("level".into(), level.name().into());
         r.insert("event".into(), id.into());
         r.insert("msg".into(), msg.into());
-        r.insert("kind".into(), "event".into());
+        r.insert("kind".into(), kind.into());
         r.extend(self.context.clone());
         if let Value::Object(fields) = fields {
             for (k, v) in fields {
@@ -300,6 +340,11 @@ pub fn log(event: Event, msg: &str, fields: Value) {
     logger().log(event, msg, fields);
 }
 
+/// Writes an audit record through the process's logger.
+pub fn audit(msg: &str, fields: Value) {
+    logger().audit(msg, fields);
+}
+
 /// RFC 3339 in UTC with nanoseconds.
 fn timestamp(t: SystemTime) -> String {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -328,6 +373,7 @@ fn timestamp(t: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::time::Duration;
 
     #[derive(Clone, Default)]
@@ -411,6 +457,24 @@ mod tests {
         assert_eq!(l.suppressed().load(Ordering::Relaxed), 6);
     }
 
+    // Every request an audit record covers has its record, however many
+    // come at once.
+    #[test]
+    fn audit_records_are_not_rate_limited() {
+        let lines = Lines::default();
+        let l = Logger::new(Box::new(lines.clone()));
+        for n in 0..2 * BURST {
+            l.audit("command", json!({"n": n}));
+        }
+        let records = lines.records();
+        assert_eq!(records.len(), 2 * BURST as usize);
+        assert_eq!(
+            (&records[0]["kind"], &records[0]["event"]),
+            (&json!("audit"), &json!("audit"))
+        );
+        assert_eq!(l.suppressed().load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn an_rt_record_takes_the_declared_names() {
         let lines = Lines::default();
@@ -452,6 +516,10 @@ mod tests {
         let l = Logger::new(Box::new(Broken));
         l.log(events::SIGNAL, "signal 15", Value::Null);
         assert_eq!(l.dropped().load(Ordering::Relaxed), 1);
+        assert_eq!(l.audit_dropped().load(Ordering::Relaxed), 0);
+        l.audit("command", Value::Null);
+        assert_eq!(l.dropped().load(Ordering::Relaxed), 2);
+        assert_eq!(l.audit_dropped().load(Ordering::Relaxed), 1);
     }
 
     #[test]

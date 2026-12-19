@@ -17,21 +17,28 @@
 //! ```
 //!
 //! [`Backend`] takes a checked request to the log and answers with its
-//! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener.
+//! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener. An
+//! [`Authenticator`] says who sent each request and answers the GETs
+//! under `/auth/`.
 
 pub mod activation;
+pub mod issuer;
+pub mod oidc;
 pub mod openapi;
 pub mod problem;
+pub mod signin;
+pub mod token;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::{Method, Request as HttpRequest, Response, header};
+use hyper::{Request as HttpRequest, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use mfdk_describe::codec;
@@ -42,6 +49,8 @@ use mfdk_replica::entry::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+pub use hyper::header::{self, HeaderMap};
+pub use hyper::{Method, Uri};
 pub use problem::Problem;
 
 /// The most commands one connection may have unanswered.
@@ -248,6 +257,8 @@ pub struct Api {
     describe: Value,
     commands: BTreeMap<String, Declared>,
     authenticate: Authenticate,
+    /// Where audit records go.
+    audit: fn(Value),
 }
 
 fn digest(s: &str) -> Option<CommandDigest> {
@@ -309,6 +320,7 @@ impl Api {
             describe,
             commands,
             authenticate,
+            audit: |r| mfdk_obs::log::audit("command", r),
         })
     }
 
@@ -384,6 +396,13 @@ impl Api {
     ) -> Response<Full<Bytes>> {
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or_default().to_owned();
+        if path.starts_with("/auth/")
+            && let Some(answer) = self
+                .authenticate
+                .sign_in(req.method(), req.uri(), req.headers())
+        {
+            return answer.await;
+        }
         let Some(rest) = path.strip_prefix("/api/v1/") else {
             return problem(&Problem::new("not_found"));
         };
@@ -393,8 +412,11 @@ impl Api {
             false => not_allowed("GET"),
         };
         let is_get = method == Method::GET;
-        if is_get && let Err(p) = authorised((self.authenticate)(req.headers()), VIEWER_ROLE) {
-            return problem(&p);
+        if is_get {
+            let principal = self.authenticate.principal(&method, req.headers()).await;
+            if let Err(p) = authorised(principal, VIEWER_ROLE) {
+                return problem(&p);
+            }
         }
         match rest {
             "openapi.json" => get(is_get, self.openapi.clone()),
@@ -434,7 +456,8 @@ impl Api {
     }
 
     /// `GET /commands/{id}`, `POST /commands/{id}:cancel` or `POST
-    /// /commands/{name}`.
+    /// /commands/{name}`; each POST past its role checks leaves an audit
+    /// record, one refused 401 or 403 an `auth.refused` line.
     async fn command<B: Backend>(
         &self,
         backend: &B,
@@ -443,7 +466,67 @@ impl Api {
         target: &str,
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
-        let principal = (self.authenticate)(req.headers());
+        let principal = self.authenticate.principal(&method, req.headers()).await;
+        let who = principal.clone();
+        let mut audit = None;
+        let response = self
+            .answer(backend, in_flight, req, target, principal, &mut audit)
+            .await;
+        let status = response.status().as_u16();
+        if let Some(audit) = audit {
+            let body = response.body().clone().collect().await;
+            let body = body.map(|b| b.to_bytes()).unwrap_or_default();
+            let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            audit.answered(status, &body);
+        } else if let Some(line) = refusal(&method, target, who.as_ref(), status) {
+            mfdk_obs::log::log(
+                mfdk_obs::log::events::AUTH_REFUSED,
+                "a command request refused for its identity or role",
+                line,
+            );
+        }
+        response
+    }
+
+    /// The submission of `name` with `body`, as [`Api::request`] checks
+    /// it, and its audit record, begun once its role and preempt checks
+    /// passed.
+    fn submission(
+        &self,
+        name: &str,
+        body: &[u8],
+        key: Option<String>,
+        principal: Option<Principal>,
+    ) -> Result<(Request, Audit), Problem> {
+        let request = self.request(name, body, key, principal)?;
+        let mut audit = Audit::begin(name, &request.principal);
+        audit.write = self.audit;
+        Ok((request, audit))
+    }
+
+    /// The sender of a cancel of `target`, once it holds the role a cancel
+    /// needs, and the cancel's audit record.
+    fn cancelling(
+        &self,
+        target: &str,
+        principal: Option<Principal>,
+    ) -> Result<(Principal, Audit), Problem> {
+        let principal = authorised(principal, CANCEL_ROLE)?;
+        let mut audit = Audit::begin(target, &principal);
+        audit.write = self.audit;
+        Ok((principal, audit))
+    }
+
+    async fn answer<B: Backend>(
+        &self,
+        backend: &B,
+        in_flight: &AtomicUsize,
+        req: HttpRequest<Incoming>,
+        target: &str,
+        principal: Option<Principal>,
+        audit: &mut Option<Audit>,
+    ) -> Response<Full<Bytes>> {
+        let method = req.method().clone();
         let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
             None => None,
             Some(Ok(k)) if !k.is_empty() && k.len() <= MAX_KEY => Some(k.to_owned()),
@@ -458,8 +541,11 @@ impl Api {
             let Some(id) = parse_id(id) else {
                 return problem(&Problem::new("malformed").detail("no command id"));
             };
-            let principal = match authorised(principal, CANCEL_ROLE) {
-                Ok(p) => p,
+            let principal = match self.cancelling(target, principal) {
+                Ok((principal, begun)) => {
+                    *audit = Some(begun);
+                    principal
+                }
                 Err(p) => return problem(&p),
             };
             let Some(_slot) = Slot::take(in_flight) else {
@@ -494,8 +580,11 @@ impl Api {
             }
             Err(e) => return problem(&Problem::new("malformed").detail(e.to_string())),
         };
-        let request = match self.request(target, &body, key, principal) {
-            Ok(request) => request,
+        let request = match self.submission(target, &body, key, principal) {
+            Ok((request, begun)) => {
+                *audit = Some(begun);
+                request
+            }
             Err(p) => return problem(&p),
         };
         let record = match backend.submit(request, respond_async).await {
@@ -536,9 +625,145 @@ const VIEWER_ROLE: &str = "viewer";
 /// The role a request that preempts a lock needs beside the command's.
 const PREEMPT_ROLE: &str = "preempt";
 
-/// Says who sent a request, from its headers, once it is authenticated;
-/// `None` for a request whose identity is not established.
-pub type Authenticate = fn(&header::HeaderMap) -> Option<Principal>;
+/// The `auth.refused` line of a command request answered `status`: a
+/// request refused 401 or 403 for its identity or role leaves one, under
+/// the event rate limit, and no audit record, so a client cannot flood
+/// the audit log.
+fn refusal(
+    method: &Method,
+    target: &str,
+    principal: Option<&Principal>,
+    status: u16,
+) -> Option<Value> {
+    if !matches!(status, 401 | 403) {
+        return None;
+    }
+    let mut line = json!({"method": method.as_str(), "target": target, "status": status});
+    if let Some(p) = principal {
+        line["issuer"] = json!(p.iss);
+        line["subject"] = json!(p.sub);
+        line["roles"] = json!(p.roles);
+    }
+    Some(line)
+}
+
+/// The audit record of one command submission, written once: with its
+/// answer, or with the outcome `abandoned` when the request ends first,
+/// as when its client goes away. Its outcome is what the client was
+/// answered, not whether the command committed.
+pub struct Audit {
+    record: Option<Value>,
+    write: fn(Value),
+}
+
+impl Audit {
+    /// Starts the record of a submission to `target` by `principal`.
+    pub fn begin(target: &str, principal: &Principal) -> Audit {
+        Audit {
+            record: Some(json!({
+                "target": target,
+                "issuer": principal.iss,
+                "subject": principal.sub,
+                "client": principal.client_id,
+                "roles": principal.roles,
+            })),
+            write: |r| mfdk_obs::log::audit("command", r),
+        }
+    }
+
+    /// Writes the record, answered `status` with `body`: a record's status
+    /// or a problem's code is its outcome.
+    pub fn answered(mut self, status: u16, body: &Value) {
+        if let Some(mut r) = self.record.take() {
+            r["id"] = body["id"].clone();
+            r["status"] = json!(status);
+            r["outcome"] = json!(body["status"].as_str().or(body["code"].as_str()));
+            (self.write)(r);
+        }
+    }
+}
+
+impl Drop for Audit {
+    fn drop(&mut self) {
+        if let Some(mut r) = self.record.take() {
+            r["outcome"] = json!("abandoned");
+            (self.write)(r);
+        }
+    }
+}
+
+/// What an [`Authenticator`] answers with, later.
+pub type Answer<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Says who sent a request and serves sign-in.
+pub trait Authenticator: Send + Sync + 'static {
+    /// The sender of a request with `method` and `headers`, once its
+    /// identity is established; `None` otherwise.
+    fn principal<'a>(
+        &'a self,
+        method: &'a Method,
+        headers: &'a header::HeaderMap,
+    ) -> Answer<'a, Option<Principal>>;
+
+    /// The answer to a request with `method` for `uri` under `/auth/`,
+    /// or `None` where no sign-in is served.
+    fn sign_in<'a>(
+        &'a self,
+        method: &'a Method,
+        uri: &'a Uri,
+        headers: &'a header::HeaderMap,
+    ) -> Option<Answer<'a, Response<Full<Bytes>>>> {
+        let _ = (method, uri, headers);
+        None
+    }
+
+    /// Whether sign-in is off: every answer then carries
+    /// [`AUTH_HEADER`] `off`.
+    fn off(&self) -> bool {
+        false
+    }
+}
+
+/// The header naming that sign-in is off.
+pub const AUTH_HEADER: &str = "mfdk-auth";
+
+/// Sign-in off: every request is the admin's.
+pub struct Off;
+
+impl Authenticator for Off {
+    fn principal<'a>(
+        &'a self,
+        _: &'a Method,
+        _: &'a header::HeaderMap,
+    ) -> Answer<'a, Option<Principal>> {
+        Box::pin(std::future::ready(Some(Principal {
+            sub: "anonymous".into(),
+            roles: vec!["admin".into()],
+            ..Principal::default()
+        })))
+    }
+
+    fn off(&self) -> bool {
+        true
+    }
+}
+
+/// A function of the headers alone, which serves no sign-in.
+impl<F> Authenticator for F
+where
+    F: Fn(&header::HeaderMap) -> Option<Principal> + Send + Sync + 'static,
+{
+    fn principal<'a>(
+        &'a self,
+        _: &'a Method,
+        headers: &'a header::HeaderMap,
+    ) -> Answer<'a, Option<Principal>> {
+        Box::pin(std::future::ready(self(headers)))
+    }
+}
+
+/// The [`Authenticator`] of an [`Api`].
+pub type Authenticate = Arc<dyn Authenticator>;
 
 /// Whether `principal` holds `role`, or a role that holds it.
 fn holds(principal: &Principal, role: &str) -> bool {
@@ -602,7 +827,7 @@ fn json_response(status: u16, body: &Value) -> Response<Full<Bytes>> {
     respond(status, "application/json", body)
 }
 
-fn problem(p: &Problem) -> Response<Full<Bytes>> {
+pub(crate) fn problem(p: &Problem) -> Response<Full<Bytes>> {
     let mut response = respond(p.status(), "application/problem+json", &p.body());
     if p.retryable() {
         // A replica not serving yet may serve on the next attempt.
@@ -614,7 +839,7 @@ fn problem(p: &Problem) -> Response<Full<Bytes>> {
     response
 }
 
-fn not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
+pub(crate) fn not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
     let mut response = problem(&Problem::new("method_not_allowed"));
     response
         .headers_mut()
@@ -646,7 +871,14 @@ pub async fn serve<B: Backend>(
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |req| {
                 let (api, backend, in_flight) = (api.clone(), backend.clone(), in_flight.clone());
-                async move { Ok::<_, Infallible>(api.handle(&*backend, &in_flight, req).await) }
+                async move {
+                    let mut response = api.handle(&*backend, &in_flight, req).await;
+                    if api.authenticate.off() {
+                        let off = header::HeaderValue::from_static("off");
+                        response.headers_mut().insert(AUTH_HEADER, off);
+                    }
+                    Ok::<_, Infallible>(response)
+                }
             });
             let builder = auto::Builder::new(TokioExecutor::new());
             let _ = builder

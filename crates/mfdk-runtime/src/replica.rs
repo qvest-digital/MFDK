@@ -481,7 +481,7 @@ impl Replica {
             api_addr = listener.local_addr().ok();
             let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
             let name = component["name"].as_str().unwrap_or_default();
-            let api = mfdk_api::Api::new(s.descriptor, name, &digest, s.authenticate)
+            let api = mfdk_api::Api::new(s.descriptor, name, &digest, s.authenticate.clone())
                 .map_err(Exit::refused)?;
             let types = s.descriptor["types"]
                 .as_object()

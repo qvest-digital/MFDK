@@ -4,6 +4,27 @@
     "affinity": {
       "type": "object"
     },
+    "auth": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "",
+            "oidc",
+            "token",
+            "off"
+          ]
+        },
+        "token": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "token"
+      ],
+      "type": "object"
+    },
     "config": {
       "additionalProperties": false,
       "properties": {
@@ -334,6 +355,64 @@
       },
       "type": "object"
     },
+    "oidc": {
+      "additionalProperties": false,
+      "properties": {
+        "aggregatorAudience": {
+          "type": "string"
+        },
+        "allowedClients": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "audience": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": "string"
+        },
+        "clientSecret": {
+          "type": "string"
+        },
+        "defaultRole": {
+          "type": "string"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "roleClaim": {
+          "type": "string"
+        },
+        "roleMap": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "scopes": {
+          "type": "string"
+        },
+        "trustBundle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "aggregatorAudience",
+        "allowedClients",
+        "audience",
+        "clientId",
+        "clientSecret",
+        "defaultRole",
+        "issuer",
+        "roleClaim",
+        "roleMap",
+        "scopes",
+        "trustBundle"
+      ],
+      "type": "object"
+    },
     "redundancy": false,
     "replicaCount": {
       "enum": [
@@ -459,6 +538,7 @@
   },
   "required": [
     "affinity",
+    "auth",
     "config",
     "identity",
     "image",
@@ -469,6 +549,7 @@
     "mxl",
     "networkPolicy",
     "nodeSelector",
+    "oidc",
     "replicaCount",
     "resources",
     "rt",

@@ -116,6 +116,12 @@ pub const REGISTRY: &[(&str, u16, bool, &str)] = &[
     ("not_applied", 503, true, "No leader took the command"),
     ("not_serving", 503, true, "This replica serves no stream"),
     ("not_commitable", 503, true, "This replica takes no writes"),
+    (
+        "issuer_unreachable",
+        503,
+        true,
+        "The identity provider cannot be reached",
+    ),
 ];
 
 /// A problem the API answers with.

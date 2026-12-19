@@ -29,6 +29,7 @@
 //! and the SIGTERM sequence.
 
 pub mod arrivals;
+pub mod auth;
 pub mod catch;
 pub mod class3;
 pub mod exit;
@@ -811,16 +812,16 @@ where
         Some(r) => {
             let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
                 .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
-            // No authenticator is built yet, so the command API refuses
-            // every request.
             let setup = replica::Setup {
                 replica: r,
                 descriptor: &booking.descriptor,
                 timing,
                 followed: followed.clone(),
-                authenticate: |_| None,
+                authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
             };
+            let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
+            obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;
             r.remedy(|n| env::var(n).ok(), replica::REMEDY);
             if r.emptied {

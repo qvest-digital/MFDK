@@ -87,6 +87,10 @@ groups:
       - alert: MfdkRtDegraded
         expr: max by (namespace, release) (mfdk_rt_setup{outcome="degraded"}) == 1
         labels: {severity: warning}
+      # Sign-in off makes every request that reaches the API the admin's.
+      - alert: MfdkAuthOff
+        expr: max by (namespace, release) (mfdk_auth_mode{mode="off"}) == 1
+        labels: {severity: warning}
       - alert: MfdkTelemetryDropped
         expr: |
           sum by (namespace, release) (
