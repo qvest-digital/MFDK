@@ -26,6 +26,7 @@ use crate::baseline::{Current, Naming, Splice};
 use crate::contact::Contact;
 use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
 use crate::entry::{Batch, Body, CommandDigest, CommandId, Entry, Envelope, Stamp, Verdict, When};
+use crate::observe::{Liveness, Observed};
 use crate::stamp::Lead;
 use crate::timeline::{Commands, Slot};
 
@@ -68,6 +69,8 @@ pub struct Leader {
     /// The departures stamped in this term, of voters the configuration
     /// still names.
     granted: Vec<(crate::NodeId, crate::depart::Class)>,
+    /// The liveness votes on the inputs, once [`Leader::inputs`] ran.
+    liveness: Option<Liveness>,
 }
 
 impl Leader {
@@ -82,6 +85,7 @@ impl Leader {
             judged: BTreeSet::new(),
             naming: Naming::default(),
             granted: Vec::new(),
+            liveness: None,
         }
     }
 
@@ -516,6 +520,57 @@ impl Leader {
                     class,
                     apply_ns: floor,
                 }),
+            })
+            .collect()
+    }
+
+    /// The input observations to enter for `inputs` inputs on ticks of
+    /// `tau` ns, stamped like any entry of this leader: `InputLiveness`
+    /// once an input's readable vote held against the state in force for
+    /// the hold ([`Liveness`]), and
+    /// `InputFlow` and `InputHistory` from the engines' input records
+    /// ([`Observed::input_entries`]), `own` giving this replica's
+    /// definition of an input's flow of a digest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inputs(
+        &mut self,
+        math: &impl IndexMath,
+        contact: &mut Contact,
+        observed: &Observed,
+        (inputs, tau): (u16, u64),
+        own: impl Fn(u16, u64) -> Option<String>,
+        term: u64,
+        now: u64,
+    ) -> Vec<Entry> {
+        self.enter(term);
+        let Some(e) = contact.estimate(now) else {
+            return Vec::new();
+        };
+        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let liveness = self.liveness.get_or_insert_with(|| Liveness::new(tau));
+        let mut bodies: Vec<Body> = (0..inputs)
+            .filter_map(|input| {
+                let committed = observed.live_at(input, floor);
+                let live =
+                    liveness.observe(input, committed, contact.readable_vote(input, now), now)?;
+                Some(Body::InputLiveness {
+                    input,
+                    live,
+                    apply_ns: floor,
+                })
+            })
+            .collect();
+        let records = contact.input_records(now);
+        bodies.extend(observed.input_entries(&records, contact.engines(), own, floor));
+        if !bodies.is_empty() {
+            contact.raise_floor(floor);
+        }
+        bodies
+            .into_iter()
+            .map(|body| Entry {
+                e_ns: e,
+                floor_ns: floor,
+                body,
             })
             .collect()
     }
@@ -1322,6 +1377,75 @@ mod tests {
         assert_eq!(entry.body, Body::Departure(departure));
         assert!(entry.floor_ns > entry.e_ns);
         assert!(l.depart(&Harness, &mut cs[0], 1, at).is_empty());
+    }
+
+    // Engines that read input 0's flow but report it unreadable: the
+    // leader enters the flow, with its own definition, and the least
+    // history at once, and takes the input down once the vote held, each
+    // at the floor it stamps with. What is in force is not entered again.
+    #[test]
+    fn the_leader_enters_the_engines_input_observations_at_its_floor() {
+        use crate::observe::Observed;
+        use crate::report::InputRecord;
+        let mut cs = three_hashes([7; 32]);
+        for (c, history_ns) in cs.iter_mut().zip([40 * MS, 30 * MS, 50 * MS]) {
+            c.set_readable(0);
+            c.set_inputs(&[InputRecord {
+                input: 0,
+                history_ns,
+                flow: 99,
+            }]);
+        }
+        let own = |input: u16, digest: u64| (input, digest) == (0, 99);
+        let own = |input, digest| own(input, digest).then(|| "def".to_string());
+        let mut l = leader();
+        let mut observed = Observed::default();
+        let mut entered = Vec::new();
+        let period = crate::contact::PERIOD as usize;
+        for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
+            let mut sent = Vec::new();
+            for c in cs.iter_mut() {
+                c.period(now, |to, r| sent.push((to, r.clone())));
+            }
+            for (to, r) in sent {
+                cs[to as usize - 1].fold(&r, now, now);
+            }
+            for e in l.inputs(&Harness, &mut cs[0], &observed, (1, 20 * MS), own, 1, now) {
+                assert!(e.floor_ns > e.e_ns);
+                observed.apply(&e.body);
+                entered.push((now, e));
+            }
+        }
+        let [(t0, history), (t1, flow), (t2, down)] = &entered[..] else {
+            panic!("{entered:?}");
+        };
+        assert_eq!(
+            history.body,
+            Body::InputHistory {
+                input: 0,
+                history_ns: 30 * MS,
+                apply_ns: history.floor_ns
+            }
+        );
+        assert_eq!(
+            flow.body,
+            Body::InputFlow {
+                input: 0,
+                digest: 99,
+                definition: Some("def".into()),
+                apply_ns: flow.floor_ns
+            }
+        );
+        assert_eq!(
+            down.body,
+            Body::InputLiveness {
+                input: 0,
+                live: false,
+                apply_ns: down.floor_ns
+            }
+        );
+        assert_eq!(t0, t1);
+        assert!(t2 - t0 >= 60 * MS, "the hold at 50p is three ticks");
     }
 
     #[test]

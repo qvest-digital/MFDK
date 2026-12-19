@@ -315,6 +315,26 @@ flowchart LR
     D --> R
 ```
 
+At each tick's apply deadline the reducer reads the input state in force
+at the tick's start, judges a newly committed flow, and pushes each input
+whose state or flow changed to the tick thread before it covers the tick.
+A committed digest is judged until a definition of it judges it, and that
+judgment holds until another digest is committed:
+
+```text
+refused flow             -> Absent, each refused flow logged as input.refused
+InputLiveness down       -> Filled(fill)
+otherwise                -> Live
+```
+
+A singleton is a log of one. It enters the same observations from what
+its own arrival observer sees, as a set of one engine would, and applies
+each as it appends it, with no quorum to wait for. Its input loop appends
+for a tick once the tick is within the arming window of its start, 1 s,
+then covers it, so a change in what it sees reaches `process` about 1 s
+later: for that second an input it lost still reads live, and its reads
+fail. The log is not durable: a restart starts it empty.
+
 No replica fetches a definition it lacks. A replica compares the
 committed digest with its own flow's: one that reads another flow does
 not read the input the set reads. The flow applies from the entry's

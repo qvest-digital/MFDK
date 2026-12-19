@@ -182,6 +182,7 @@ and not written. A line stdout refuses is counted in
 | `replica.roll_passed`, `replica.roll_refused` | info, error | the roll gate lets the upgrade roll, or refuses it; `code` |
 | `input.margin` | info | a singleton raised its margin for an input |
 | `input.unopened` | warn | an input's flow was not opened |
+| `input.refused` | warn | the input does not take its committed flow; `input` and `reason` |
 | `output.write_failed` | warn | the first failed write of a run |
 | `tick.gap` | warn | ticks not computed |
 | `clock.stepped` | warn | the clock stepped |

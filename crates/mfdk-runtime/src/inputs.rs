@@ -1,0 +1,520 @@
+//! The input changes a replica's reducer hands its tick thread: the
+//! state the set's `InputLiveness` and `InputFlow` observations put each
+//! input in at a tick's start, the committed flow judged on this replica
+//! ([`mfdk_rt::accept::judge`]).
+//!
+//! ```text
+//! observed at T(k), per input:
+//!   InputFlow in force -> judge(digest, carried, own) -> refused: Absent
+//!   InputLiveness down ------------------------------> Filled(fill)
+//!   else ---------------------------------------------> Live
+//!   state or judged flow differs from the last pushed -> Change { from: k }
+//! ```
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use mfdk_describe::describe::{FlowDef, Refuse};
+use mfdk_describe::tick::InputState;
+use mfdk_obs::log::{self, events};
+use mfdk_replica::entry::Body;
+use mfdk_replica::observe::Liveness;
+use mfdk_replica::observe::Observed;
+use mfdk_rt::accept::{Judged, Refusal, judge};
+use mfdk_rt::lane::InputSpec;
+use mfdk_rt::params::{Change, Feeder, Flow, W_ARM_NS};
+use mfdk_rt::schedule::Schedule;
+use mfdk_time::IndexMath;
+use serde_json::json;
+
+use crate::arrivals::{Seen, own, records};
+
+/// How often the singleton's input loop looks at the clock.
+const POLL: Duration = Duration::from_millis(5);
+
+/// Per input, the state and judged flow pushed last; the changes to push.
+pub struct InputChanges {
+    specs: Vec<InputSpec>,
+    last: Vec<(InputState, Option<Flow>)>,
+    /// Per input, the committed digest and this replica's judgment of it,
+    /// kept once judged: the definition of a digest does not change.
+    judged: Vec<Option<(u64, Judged)>>,
+    pending: VecDeque<Change>,
+}
+
+impl InputChanges {
+    /// Inputs `specs`, in the lane's order, each live with no committed
+    /// flow, as the lane starts them.
+    pub fn new(specs: Vec<InputSpec>) -> Self {
+        let last = vec![(InputState::Live, None); specs.len()];
+        InputChanges {
+            last,
+            judged: vec![None; specs.len()],
+            specs,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// Queues the change of each input whose state or judged flow at tick
+    /// `k`, which starts at `start`, differs from the one pushed last.
+    /// `own` is this replica's definition of each input's flow, `accept`
+    /// the function's for an input. A committed digest is judged until a
+    /// definition of it judges it, and that judgment holds until another
+    /// digest is committed. Returns the refusals of the judgments made.
+    pub fn at(
+        &mut self,
+        observed: &Observed,
+        (k, start): (u64, u64),
+        own: &[Option<String>],
+        accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
+    ) -> Vec<(usize, Refusal)> {
+        let mut refusals = Vec::new();
+        for (i, spec) in self.specs.iter().enumerate() {
+            let Ok(input) = u16::try_from(i) else { break };
+            let committed = observed.flow_at(input, start);
+            let kept = |(d, j): &(u64, Judged)| {
+                committed.is_some_and(|f| f.digest == *d) && j.flow != Flow::Unjudged
+            };
+            if !self.judged[i].as_ref().is_some_and(kept) {
+                self.judged[i] = committed.map(|f| {
+                    let own = own.get(i).and_then(Option::as_deref);
+                    let judged = judge(spec, f.digest, f.definition.as_deref(), own, &[], |def| {
+                        accept(spec, def)
+                    });
+                    if let Some(r) = &judged.refused {
+                        refusals.push((i, r.clone()));
+                    }
+                    (f.digest, judged)
+                });
+            }
+            let judged = self.judged[i].as_ref().map(|(_, j)| j);
+            let state = match (
+                judged.is_some_and(|j| j.refused.is_some()),
+                observed.live_at(input, start),
+            ) {
+                (true, _) => InputState::Absent,
+                (false, false) => InputState::Filled(spec.fill),
+                (false, true) => InputState::Live,
+            };
+            let flow = judged.map(|j| j.flow.clone());
+            let (last_state, last_flow) = &mut self.last[i];
+            if state == *last_state && flow == *last_flow {
+                continue;
+            }
+            self.pending.push_back(Change {
+                from: k,
+                input: i,
+                state,
+                flow: flow.clone().filter(|f| last_flow.as_ref() != Some(f)),
+            });
+            (*last_state, *last_flow) = (state, flow);
+        }
+        refusals
+    }
+
+    /// The change to push next, until [`InputChanges::pushed`].
+    pub fn next(&self) -> Option<&Change> {
+        self.pending.front()
+    }
+
+    /// The change [`InputChanges::next`] gave is pushed.
+    pub fn pushed(&mut self) {
+        self.pending.pop_front();
+    }
+}
+
+/// Logs each refusal [`InputChanges::at`] returns.
+pub fn log_refusals(refusals: Vec<(usize, Refusal)>) {
+    for (input, refusal) in refusals {
+        log::log(
+            events::INPUT_REFUSED,
+            &format!(
+                "input {input} does not take its committed flow: {}",
+                refusal.reason()
+            ),
+            json!({"input": input, "reason": refusal.reason()}),
+        );
+    }
+}
+
+/// A singleton's log of one: it appends what it observes of its own
+/// inputs, applies it with [`Observed::apply`] as a replica applies what
+/// its set committed, and judges it as a replica does. An entry applies
+/// once appended, with no quorum to wait for.
+pub struct LogOfOne {
+    observed: Observed,
+    liveness: Liveness,
+    changes: InputChanges,
+}
+
+impl LogOfOne {
+    /// Inputs `specs`, in the lane's order, on ticks of `tau` ns.
+    pub fn new(specs: Vec<InputSpec>, tau: u64) -> Self {
+        LogOfOne {
+            observed: Observed::default(),
+            liveness: Liveness::new(tau),
+            changes: InputChanges::new(specs),
+        }
+    }
+
+    /// Appends the observations of `seen`, taken at `now`, to apply at
+    /// tick `k`, which starts at `start`: `InputLiveness` once an input's
+    /// readability held against its state for the hold, `InputFlow` and
+    /// `InputHistory` as a set of one engine enters them. Queues the input
+    /// changes they make ([`InputChanges::at`]) and returns the new
+    /// refusals.
+    pub fn append(
+        &mut self,
+        seen: &[Seen],
+        now: u64,
+        (k, start): (u64, u64),
+        accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
+    ) -> Vec<(usize, Refusal)> {
+        let mut entries: Vec<Body> = (0..)
+            .zip(seen)
+            .filter_map(|(input, s)| {
+                let live = self.observed.live_at(input, start);
+                let live = self.liveness.observe(input, live, Some(s.readable), now)?;
+                Some(Body::InputLiveness {
+                    input,
+                    live,
+                    apply_ns: start,
+                })
+            })
+            .collect();
+        let records: Vec<_> = records(seen).into_iter().map(|r| (0, r)).collect();
+        let own = |input, digest| own(seen, input, digest);
+        entries.extend(self.observed.input_entries(&records, 1, own, start));
+        for entry in &entries {
+            self.observed.apply(entry);
+        }
+        let own: Vec<Option<String>> = seen.iter().map(|s| s.def.clone()).collect();
+        self.changes.at(&self.observed, (k, start), &own, accept)
+    }
+}
+
+/// A singleton's input loop, from tick `first` until `stop`: once tick
+/// k is within [`W_ARM_NS`] of its start by `clock`, appends what `seen`
+/// holds to `log`, pushes the input changes it queued and covers k.
+pub fn run<P, M: IndexMath>(
+    mut log: LogOfOne,
+    mut feeder: Feeder<P>,
+    seen: &Mutex<Vec<Seen>>,
+    (schedule, first): (&Schedule<M>, u64),
+    accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
+    clock: impl Fn() -> u64,
+    stop: &AtomicBool,
+) {
+    for k in first.. {
+        let Some(start) = schedule.times(k).map(|t| t.start) else {
+            return;
+        };
+        let at = start.saturating_sub(W_ARM_NS);
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match at.checked_sub(clock()) {
+                Some(wait) if wait > 0 => thread::sleep(POLL.min(Duration::from_nanos(wait))),
+                _ => break,
+            }
+        }
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        log_refusals(log.append(&seen, clock(), (k, start), &accept));
+        while let Some(change) = log.changes.next() {
+            // Only a full ring refuses it: k is not covered yet.
+            if feeder.change(change.clone()).is_err() {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(POLL);
+                continue;
+            }
+            log.changes.pushed();
+        }
+        feeder.cover(k + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mfdk_describe::describe::Fill;
+    use mfdk_mxl::flow::{Format, digest};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Instant;
+
+    use mfdk_rt::params::{Slot, Take, Taker, feed};
+    use mfdk_rt::schedule::{Profile, Timing};
+    use mfdk_time::{Harness, Rate};
+
+    use super::*;
+
+    fn spec(name: &str) -> InputSpec {
+        InputSpec {
+            name: name.into(),
+            flow: "flow".into(),
+            format: Format::Video,
+            events: false,
+            rate: Rate::new(50, 1).unwrap(),
+            offset: 0,
+            floor: None,
+            fill: Fill::Black,
+            constant: vec![],
+            channels: 0,
+            frame: None,
+        }
+    }
+
+    fn def(width: u32) -> String {
+        json!({"media_type": "video/v210", "frame_width": width, "frame_height": 2,
+            "interlace_mode": "progressive", "colorspace": "BT709"})
+        .to_string()
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Stops the input loop when dropped, so a failed assertion ends it.
+    struct Stop<'a>(&'a AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn takes(_: &InputSpec, _: &FlowDef) -> Result<(), Refuse> {
+        Ok(())
+    }
+
+    fn changes(inputs: &mut InputChanges) -> Vec<Change> {
+        let mut changes = Vec::new();
+        while let Some(c) = inputs.next() {
+            changes.push(c.clone());
+            inputs.pushed();
+        }
+        changes
+    }
+
+    // An input committed down is filled from the first tick that starts at
+    // or after the entry's apply point, and live again from the one at or
+    // after the entry that brings it back up; ticks between change
+    // nothing.
+    #[test]
+    fn an_input_taken_down_is_filled_and_brought_back_up_is_live() {
+        let mut observed = Observed::default();
+        let liveness = |live, apply_ns| Body::InputLiveness {
+            input: 0,
+            live,
+            apply_ns,
+        };
+        observed.apply(&liveness(false, 100));
+        observed.apply(&liveness(true, 300));
+        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut at = |k, start| {
+            let refusals = inputs.at(&observed, (k, start), &[None], takes);
+            assert_eq!(refusals, []);
+            changes(&mut inputs)
+        };
+        assert_eq!(at(1, 50), []);
+        let change = |from, state| Change {
+            from,
+            input: 0,
+            state,
+            flow: None,
+        };
+        assert_eq!(at(2, 100), [change(2, InputState::Filled(Fill::Black))]);
+        assert_eq!(at(3, 200), []);
+        assert_eq!(at(4, 300), [change(4, InputState::Live)]);
+        assert_eq!(at(5, 400), []);
+    }
+
+    // A committed flow is judged once on the definition the entry carries
+    // or else the replica's own: an input whose `accept` refuses it is
+    // absent and its refusal reported once, and a flow neither carries is
+    // taken unjudged.
+    #[test]
+    fn a_committed_flow_is_judged_and_a_refused_one_leaves_the_input_absent() {
+        let d = def(48);
+        let mut observed = Observed::default();
+        for (input, definition) in [(0, Some(d.clone())), (1, Some(d.clone())), (2, None)] {
+            observed.apply(&Body::InputFlow {
+                input,
+                digest: digest(&d),
+                definition,
+                apply_ns: 100,
+            });
+        }
+        let specs = vec![spec("in"), spec("picky"), spec("far")];
+        let accept = |s: &InputSpec, _: &FlowDef| match s.name.as_str() {
+            "picky" => Err(Refuse::new("odd_frame_width")),
+            _ => Ok(()),
+        };
+        let mut inputs = InputChanges::new(specs.clone());
+        let refusals = inputs.at(&observed, (2, 100), &[None, None, None], accept);
+        let judged = judge(&specs[0], digest(&d), Some(&d), None, &[], |_| Ok(()));
+        let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
+        assert_eq!(refusals, [(1, refused)]);
+        let change = |input, state, flow| Change {
+            from: 2,
+            input,
+            state,
+            flow: Some(flow),
+        };
+        assert_eq!(
+            changes(&mut inputs),
+            [
+                change(0, InputState::Live, judged.flow.clone()),
+                change(1, InputState::Absent, judged.flow.clone()),
+                change(2, InputState::Live, Flow::Unjudged),
+            ]
+        );
+        assert_eq!(
+            inputs.at(&observed, (3, 200), &[None, None, None], accept),
+            []
+        );
+        assert_eq!(changes(&mut inputs), []);
+        // The replica's own flow of the committed digest judges it.
+        let mut inputs = InputChanges::new(specs);
+        let own = [None, None, Some(d.clone())];
+        inputs.at(&observed, (2, 100), &own, accept);
+        assert_eq!(changes(&mut inputs)[2].flow, Some(judged.flow));
+    }
+
+    // A committed flow judged on the replica's own definition keeps its
+    // judgment once that definition is gone or back, so the input's state
+    // changes only with another committed flow; each refused flow is
+    // reported once, the next one too while the input is already absent.
+    #[test]
+    fn a_judgment_holds_until_another_flow_is_committed() {
+        let (d48, d96) = (def(48), def(96));
+        let mut observed = Observed::default();
+        let flow = |d: &str, definition, apply_ns| Body::InputFlow {
+            input: 0,
+            digest: digest(d),
+            definition,
+            apply_ns,
+        };
+        observed.apply(&flow(&d48, None, 100));
+        observed.apply(&flow(&d96, Some(d96.clone()), 500));
+        let refuse = |_: &InputSpec, _: &FlowDef| Err(Refuse::new("odd_frame_width"));
+        let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
+        let mut inputs = InputChanges::new(vec![spec("picky")]);
+        let mut at = |k, own: Option<&String>| {
+            let refusals = inputs.at(&observed, (k, k * 100), &[own.cloned()], refuse);
+            (refusals, changes(&mut inputs))
+        };
+        let judged = |d: &str| judge(&spec("picky"), digest(d), Some(d), None, &[], |_| Ok(()));
+        let absent = |from, d: &str| Change {
+            from,
+            input: 0,
+            state: InputState::Absent,
+            flow: Some(judged(d).flow),
+        };
+        assert_eq!(
+            at(1, Some(&d48)),
+            (vec![(0, refused.clone())], vec![absent(1, &d48)])
+        );
+        assert_eq!(at(2, None), (vec![], vec![]));
+        assert_eq!(at(3, Some(&d48)), (vec![], vec![]));
+        assert_eq!(at(5, None), (vec![(0, refused)], vec![absent(5, &d96)]));
+    }
+
+    // A singleton applies what it observes of its inputs as it appends
+    // it: the flow it reads at once, judged on its own definition, and the
+    // input down once it was seen unreadable for the hold, up again once
+    // seen readable for the hold, each from the tick it applies at.
+    #[test]
+    fn a_singleton_applies_its_own_observations_as_it_appends_them() {
+        let d = def(48);
+        let mut log = LogOfOne::new(vec![spec("in")], 20 * MS);
+        let seen = |readable| {
+            [Seen {
+                def: Some(d.clone()),
+                history_ns: 40 * MS,
+                readable,
+            }]
+        };
+        let mut append = |readable, now, k| {
+            let refusals = log.append(&seen(readable), now, (k, k * 20 * MS), takes);
+            assert_eq!(refusals, []);
+            changes(&mut log.changes)
+        };
+        let judged = judge(&spec("in"), digest(&d), Some(&d), None, &[], |_| Ok(()));
+        let change = |from, state, flow| Change {
+            from,
+            input: 0,
+            state,
+            flow,
+        };
+        let live = InputState::Live;
+        assert_eq!(append(false, 0, 1), [change(1, live, Some(judged.flow))]);
+        assert_eq!(append(false, 59 * MS, 2), []);
+        let filled = InputState::Filled(Fill::Black);
+        assert_eq!(append(false, 60 * MS, 3), [change(3, filled, None)]);
+        assert_eq!(append(true, 80 * MS, 4), []);
+        assert_eq!(append(true, 139 * MS, 5), []);
+        assert_eq!(append(true, 140 * MS, 6), [change(6, live, None)]);
+    }
+
+    // A singleton's input loop covers each tick once its clock is within
+    // the arming window of the tick's start, and none before; a change it
+    // pushes is in force from the tick it was appended for. The deadline
+    // only ends a stuck test.
+    #[test]
+    fn a_singletons_input_loop_covers_each_tick_within_the_arming_window() {
+        let timing = Timing {
+            margin: 0,
+            hold: 0,
+            window: 0,
+            compute: 0,
+            jitter: 0,
+        };
+        let rate = Rate::new(50, 1).unwrap();
+        let schedule = Schedule::new(Harness, rate, 1, 1, false, Profile::Singleton, timing);
+        let schedule = schedule.unwrap();
+        let (mut feeder, mut taker) = feed::<u32>();
+        let slot = Slot {
+            from: 0,
+            params: Some(Box::new(7)),
+        };
+        assert!(feeder.push(slot, 0, 0).is_ok());
+        let unreadable = Seen {
+            readable: false,
+            ..Seen::default()
+        };
+        let seen = Mutex::new(vec![unreadable]);
+        let (clock, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let covered = |taker: &mut Taker<u32>, k| loop {
+            if taker.take(k) == Take::Params(&7) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "tick {k} was not covered");
+            thread::sleep(Duration::from_millis(1));
+        };
+        thread::scope(|s| {
+            let _stop = Stop(&stop);
+            let (seen, schedule, clock, stop) = (&seen, &schedule, &clock, &stop);
+            let log = LogOfOne::new(vec![spec("in")], 20 * MS);
+            let now = move || clock.load(Ordering::Acquire);
+            s.spawn(move || run(log, feeder, seen, (schedule, 0), takes, now, stop));
+            // Tick 50 starts 1 s in, tick 51 20 ms after.
+            covered(&mut taker, 50);
+            assert_eq!(taker.take(51), Take::Uncovered);
+            clock.store(60 * MS, Ordering::Release);
+            covered(&mut taker, 53);
+        });
+        assert_eq!(taker.take(54), Take::Uncovered);
+        assert_eq!(taker.change(50), None);
+        let down = Change {
+            from: 51,
+            input: 0,
+            state: InputState::Filled(Fill::Black),
+            flow: None,
+        };
+        assert_eq!(taker.change(51), Some(down));
+    }
+}
