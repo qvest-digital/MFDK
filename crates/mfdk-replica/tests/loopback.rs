@@ -297,6 +297,44 @@ async fn a_fresh_voter_takes_the_leaders_epoch_and_another_epoch_is_refused() {
     }
 }
 
+// A command is no evidence of membership: a fresh voter answers one
+// `not leading` and takes no group epoch from it, though the epoch it
+// carries is at the voter's bar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_voter_takes_no_epoch_from_a_command() {
+    use mfdk_replica::entry::*;
+    use mfdk_replica::leader::Forward;
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = started(&ca, &dirs, Log::default).await;
+    v[0].store.take_epoch(5).unwrap();
+    v[0].endpoint.epochs().set(Some(5), 0, 0);
+    let network = Network::new(ca.tls().1, v[0].endpoint.clone());
+    within("2 says hello", network.hello("2", &v[1].addr))
+        .await
+        .unwrap();
+    let request = Request {
+        key: None,
+        principal: Principal::default(),
+        name: "cut".into(),
+        digest: [1; 32],
+        args: vec![0],
+        requested: Requested::Relative(0),
+        late: Late::Earliest,
+        expires: None,
+        preempt: false,
+    };
+    let receipt = Receipt { replica: 1, tai: 0 };
+    let envelope = Envelope::receive(request, CommandId([7; 16]), receipt).unwrap();
+    let answer = within("2 answers", network.command(2, &v[1].addr, envelope)).await;
+    assert_eq!(answer.unwrap(), Err(Forward::NotLeading));
+    assert_eq!(v[1].endpoint.epochs().group(), None);
+    assert_eq!(v[1].store.group_epoch(), None);
+    for voter in v {
+        voter.stop().await;
+    }
+}
+
 // A fresh voter that heard group epoch 9 refuses a late leader of group
 // 5, before decoding its calls, and stays fresh and empty; a leader of
 // group 9 adds it.

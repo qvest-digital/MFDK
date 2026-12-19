@@ -463,13 +463,27 @@ async fn answer(
     let mut calls = JoinSet::new();
     loop {
         let (epoch, body) = read_epoch_frame(&mut reader).await?;
-        if !endpoint.epochs.admit(Kind::Call, peer, epoch)? {
+        // A command is no evidence of membership: a fresh voter, which
+        // leads nothing, answers it before admitting it, so it takes no
+        // group epoch from one.
+        let fresh = endpoint.epochs.group().is_none();
+        let decoded = match fresh {
+            true => Some(decode::<Request>(&body)?),
+            false => None,
+        };
+        let answered = decoded
+            .as_ref()
+            .is_some_and(|r| matches!(r.call, Call::Command(_)));
+        if !answered && !endpoint.epochs.admit(Kind::Call, peer, epoch)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("a call of epoch {epoch} refused"),
             ));
         }
-        let Request { id, call } = decode(&body)?;
+        let Request { id, call } = match decoded {
+            Some(request) => request,
+            None => decode(&body)?,
+        };
         while calls.try_join_next().is_some() {}
         let (raft, writer, endpoint) = (raft.clone(), writer.clone(), endpoint.clone());
         calls.spawn(async move {
@@ -481,9 +495,15 @@ async fn answer(
                     let core = endpoint.core(req).await;
                     return send_core(&writer, endpoint.epochs.header(), id, core).await;
                 }
+                Call::Command(_) if answered => Answer::Command(Err(Forward::NotLeading)),
                 Call::Command(envelope) => Answer::Command(endpoint.command(envelope).await),
             };
-            let epoch = endpoint.epochs.header();
+            // A command answered unadmitted echoes its epoch, which its
+            // caller admits, and the voter takes none.
+            let epoch = match answered {
+                true => epoch,
+                false => endpoint.epochs.header(),
+            };
             let _ =
                 write_epoch_frame(&mut *writer.lock().await, epoch, &Response { id, answer }).await;
         });
