@@ -24,7 +24,7 @@ use mfdk_replica::observe::read_window;
 use mfdk_replica::store::Store;
 use mfdk_rt::clock::Clock;
 use mfdk_rt::donor::Donor;
-use mfdk_rt::fault::{self, Armed, Id};
+use mfdk_rt::fault::{self, Armed, Id, Recorded};
 use mfdk_rt::halt::Halts;
 use mfdk_rt::handoff::{Giver, Offer};
 use mfdk_rt::lane::{ReplayLane, Replayed};
@@ -36,7 +36,7 @@ use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::exit::{self, Exit};
-use crate::reducer::Reduction;
+use crate::reducer::{self, Reduction};
 use crate::replica::Replica;
 
 /// How often the donor looks for a request, and for the tick thread's
@@ -124,6 +124,8 @@ pub struct Reducing<'a, 'r, F: Component> {
     /// those that tick applied.
     last: Option<Id>,
     ids: Vec<Id>,
+    /// A fault an earlier run recorded, until the copy reaches its tick.
+    recorded: Option<&'a Recorded>,
 }
 
 impl<'a, 'r, F> Reducing<'a, 'r, F>
@@ -144,6 +146,7 @@ where
             start: 0,
             last: None,
             ids: Vec::new(),
+            recorded: None,
         };
         reducing.load()?;
         Ok(reducing)
@@ -156,6 +159,22 @@ where
         loaded.map_err(|e| Error::StateUndecodable(e.to_string()))?;
         (self.resets, self.derived) = (self.replay.resets(), false);
         Ok(())
+    }
+
+    /// The command applied last before the tick advanced to last, and those
+    /// that tick applied: what its `process` call is entered with.
+    pub fn applied(&self) -> (Option<Id>, &[Id]) {
+        (self.last, &self.ids)
+    }
+
+    /// Halts the copy on `fault`, which a fatal signal recorded before the
+    /// process exited, as the live reducer halts its timeline on restart
+    /// ([`crate::reducer::Reducer::restart`]): once the copy reaches the
+    /// faulted tick, if its state is the one the fault was raised on. A
+    /// copy seeded past that tick halts only if it applied no command
+    /// since.
+    pub fn halt_on(&mut self, fault: Option<&'a Recorded>) {
+        self.recorded = fault;
     }
 
     /// Applies the entries `store` holds through index `through`
@@ -195,6 +214,11 @@ where
     ) -> Result<bool, Error> {
         if self.replay.resets() != self.resets {
             self.load()?;
+        }
+        let due = |f: &&Recorded| f.call.as_ref().is_none_or(|c| c.tick <= start);
+        let fault = self.recorded.take_if(|f| due(f));
+        if let Some((stage, at, first)) = fault.and_then(|f| reducer::halt(f, self.replay.last())) {
+            self.replay.halt(stage, at, first);
         }
         let last = self.replay.last().map(|id| id.0);
         let (reduction, mut changed) = (&mut *self.reduction, false);
@@ -276,7 +300,7 @@ where
     }
 
     fn applied(&self) -> (Option<Id>, &[Id]) {
-        (self.commands.last, &self.commands.ids)
+        self.commands.applied()
     }
 
     fn halts(&self) -> bool {
@@ -468,7 +492,8 @@ where
     };
     // A seed whose state does not decode fails before a donor copies.
     let request = replay.request();
-    let commands = Reducing::new(replay, &mut j.reduction).map_err(Failed::Exit)?;
+    let mut commands = Reducing::new(replay, &mut j.reduction).map_err(Failed::Exit)?;
+    commands.halt_on(j.replica.recorded.as_ref());
     let core = j.replica.core(request, j.max, stop)?;
     core.check(F::COMPUTE_VERSION)?;
     let state = install(&core.bytes, F::mfdk_signal)?;

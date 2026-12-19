@@ -207,6 +207,19 @@ Recorded::halts(Commands::last()) names the tick
 otherwise -> no halt: the state differs from the one that faulted
 ```
 
+A class-3 joiner's replay copy takes the same halt on each join attempt
+(`Reducing::halt_on`), so a restart after a fault in a replayed call
+does not run that call again. The copy advances one tick at a time from
+its seed, so it compares on its own state at the record's tick, or at
+its first tick if it was seeded past that one:
+
+```text
+copy reaches the record's tick, or starts past it
+  Recorded::halts(Replay::last()) names the tick
+    -> Replay::halt(stage, tick, the record's first command)
+  otherwise -> no halt
+```
+
 The record names the command applied last before the faulted tick: the
 reducer captures `Commands::last()` before it takes each tick's
 commands, and hands it to the tick thread with the commands the tick

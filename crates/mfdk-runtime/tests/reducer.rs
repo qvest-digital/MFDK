@@ -1411,3 +1411,97 @@ fn a_crash_in_reduce_on_a_replay_copy_is_recorded() {
     assert!(call.last.is_some());
     assert_eq!(recorded.halts(call.last), Some(t(4)));
 }
+
+/// Set in the child processes of
+/// [`a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there`]: the
+/// path of the record a restarted run halts on, empty in the first run.
+const JOIN_CHILD: &str = "MFDK_JOIN_CHILD";
+
+// A joiner whose replayed `process` died of a fatal signal restarts and
+// joins again: its new copy halts at the recorded tick, on the state the
+// fault was raised on, as the live reducer halts its timeline, so the
+// replay does not run that call again. Each run is a child whose replay
+// thread takes a set's log into a copy and runs a `process` that aborts
+// once the params are 5, entered as `replay::run` enters it.
+#[test]
+fn a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there() {
+    let name = "a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there";
+    if let Some(record) = std::env::var_os(JOIN_CHILD) {
+        // No core file: the child dies on purpose.
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `none` is a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) }, 0);
+        // A stuck child dies of SIGALRM instead of hanging the case.
+        // SAFETY: alarm only schedules the signal.
+        unsafe { libc::alarm(180) };
+        let (_set, replicas, leader, term) = set();
+        let runtime = current_thread();
+        let cmds = [(Cmd::Set { to: 3 }, t(2)), (Cmd::Set { to: 5 }, t(4))];
+        let mut last = 0;
+        for e in [enable(), commands(0, term, &cmds)] {
+            last = write(&runtime, &replicas[leader], &e);
+        }
+        // The handler writes the record installed last, the last
+        // engine's, so the replay thread enters its calls there.
+        let mut armed = replicas.last().unwrap().record.arm().unwrap();
+        let recorded = (!record.is_empty()).then(|| {
+            let opened = mfdk_rt::fault::Record::open(std::path::Path::new(&record));
+            opened.unwrap().1.expect("the crash's record")
+        });
+        let at = (1 << 20, Domain::new("tick"), rate(), 1);
+        let mut reduction = Reduction::<Counter>::new(&CONFIG, at, &Harness);
+        let r = &replicas[leader];
+        let seed = r
+            .seed()
+            .unwrap()
+            .expect("a store that purged nothing seeds");
+        let mut copy = Reducing::new(seed, &mut reduction).unwrap();
+        copy.halt_on(recorded.as_ref());
+        copy.catch_up(&r.store, last).unwrap();
+        for k in 0..8 {
+            let taken = copy.advance(t(k), u64::MAX, |_| false, || last, Some(&mut armed));
+            assert!(taken.unwrap(), "tick {k} taken");
+            // A tick the copy does not halt runs `process`.
+            if let Some(&params) = copy.params() {
+                let (last, ids) = copy.applied();
+                let _call = armed.enter(mfdk_rt::fault::Stage::Process, t(k), last, ids);
+                if params == 5 {
+                    std::process::abort();
+                }
+            }
+        }
+        return;
+    }
+    let run = |record: &std::path::Path| {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(JOIN_CHILD, record)
+            .env("TMPDIR", dir.path())
+            .output()
+            .unwrap();
+        (out, dir)
+    };
+    let (out, dir) = run(std::path::Path::new(""));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{stderr}");
+    // Engine 2, the last of the three `set` starts.
+    let record = (std::fs::read_dir(dir.path()).unwrap())
+        .map(|e| e.unwrap().path().join("2").join("fault"))
+        .find(|f| f.exists())
+        .expect("the last engine's store");
+    let recorded = mfdk_rt::fault::Record::open(&record).unwrap().1;
+    let call = recorded.expect("the crash is recorded").call;
+    let call = call.expect("the record names the call");
+    assert_eq!(
+        (call.stage, call.tick),
+        (mfdk_rt::fault::Stage::Process, t(4))
+    );
+    let (out, _dir) = run(&record);
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "the restarted joiner runs on: {text}");
+    assert!(text.contains("1 passed"), "{name} did not run: {text}");
+}

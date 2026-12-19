@@ -514,14 +514,8 @@ where
         };
         self.reset(commands, call.tick, &held, armed)?;
         let mut c = lock(commands);
-        if fault.halts(c.last().map(|id| id.0)) == Some(call.tick) {
-            let stage = match call.stage {
-                fault::Stage::Reduce => Stage::Reduce,
-                fault::Stage::Derive => Stage::Derive,
-                fault::Stage::Process => Stage::Process,
-            };
-            let first = call.applied.first().map(|id| CommandId(*id));
-            c.halt(stage, call.tick, first);
+        if let Some((stage, at, first)) = halt(fault, c.last()) {
+            c.halt(stage, at, first);
         }
         Ok(())
     }
@@ -599,6 +593,25 @@ where
             self.told = told.after;
         }
     }
+}
+
+/// The halt a restart puts on a state whose last applied command is
+/// `last`, from `fault`, which a fatal signal recorded before the process
+/// exited: the call's stage and tick and the first command the tick
+/// applied, when the state is the one the fault was raised on
+/// ([`Recorded::halts`]).
+pub(crate) fn halt(
+    fault: &Recorded,
+    last: Option<CommandId>,
+) -> Option<(Stage, u64, Option<CommandId>)> {
+    let call = fault.call.as_ref()?;
+    let at = fault.halts(last.map(|id| id.0))?;
+    let stage = match call.stage {
+        fault::Stage::Reduce => Stage::Reduce,
+        fault::Stage::Derive => Stage::Derive,
+        fault::Stage::Process => Stage::Process,
+    };
+    Some((stage, at, call.applied.first().map(|id| CommandId(*id))))
 }
 
 /// Runs `reducer` on `replica`'s command timeline from tick `first` of
