@@ -431,7 +431,18 @@ flowchart LR
   kv["booking: key values"] --> key
   core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline, version and digest<br/>of content-affecting extensions"] --> key
   bv["booking: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
+  depth["descriptor: depth of a domain<br/>with an output, if not 1"] --> hash
 ```
+
+A domain's depth is a key component. The depth of a domain with an
+output also enters the config hash where it is not 1: it moves the
+write lateness and earliest commit the outputs publish, which readers
+size their margins by, so a change of it books the function again
+rather than rolling it. A domain without an output publishes nothing
+and keeps its depth in the compatibility key alone. A set booked before
+this whose domain with an output is deeper than 1 hashes anew once: its
+upgrade halts at exit 78 on the first restarted pod, and the operator
+books it anew.
 
 Each command entry carries `digest`: the SHA-256 of the RFC 8785 bytes
 of the entry with every default resolved and descriptions and `ui` left
