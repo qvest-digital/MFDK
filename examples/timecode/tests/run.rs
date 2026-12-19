@@ -46,6 +46,20 @@ fn describe_prints_the_descriptor_without_an_environment() {
     assert_eq!(out.stdout, committed);
 }
 
+// The roll gate runs from the function's own binary, before any start
+// check; a token that is not --name=value is refused with 78.
+#[test]
+fn the_function_binary_runs_the_roll_gate() {
+    let out = Command::new(BIN)
+        .env_clear()
+        .args(["--mfdk-gate", "engines"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(78), "{log}");
+    assert!(log.contains("replica.roll_refused"), "{log}");
+}
+
 // An image whose binary is not the one the chart was rendered for, or a
 // chart for another MFDK, never starts.
 #[test]
@@ -391,6 +405,32 @@ fn an_engine_outside_the_set_the_profile_allows_is_refused() {
     let b = &mut set.engines[0];
     b.set("MFDK_ENGINES", "3");
     refused(&b.run(), "MFDK_ENGINES 3: 2 + W runs 2 engines");
+}
+
+// The gate Job of a roll of a whole set whose voters all hear each
+// other passes at once.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn the_roll_gate_lets_a_whole_set_roll() {
+    let set = Set::new("gate", 3, false);
+    let (_children, said) = set.start();
+    let ops: Vec<&str> = said
+        .iter()
+        .map(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+                .unwrap()
+        })
+        .collect();
+    let out = Command::new(BIN)
+        .arg("--mfdk-gate")
+        .arg("--rolling=engines")
+        .arg(format!("--engines={}", ops.join(",")))
+        .arg("--voters=3")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{log}");
 }
 
 // A replica that loses its majority stays ready through T_unready, so a

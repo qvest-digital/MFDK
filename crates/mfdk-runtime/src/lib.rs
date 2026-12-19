@@ -6,6 +6,7 @@
 //! ```text
 //! main thread                       other threads
 //!   --mfdk-describe: print, exit 0
+//!   --mfdk-gate: the roll gate, exit 0, 1 or 78
 //!   block SIGTERM, SIGINT, SIGHUP
 //!   start checks           (exit 78)
 //!   RT set-up, open the MXL domain (exit 75), build the lane,
@@ -230,6 +231,9 @@ where
     F::Params: Send,
 {
     let args: Vec<String> = args.into_iter().collect();
+    if args.get(1).map(String::as_str) == Some(mfdk_obs::gate::GATE) {
+        return mfdk_obs::gate::main(&args[2..]).into();
+    }
     if args.get(1).map(String::as_str) == Some(DESCRIBE) {
         return match start::descriptor_bytes::<F>() {
             Ok((_, bytes)) => {

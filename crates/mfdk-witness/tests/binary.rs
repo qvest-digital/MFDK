@@ -111,3 +111,34 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// The chart's gate Job runs the live witness's image. An unknown
+// --name=value token is skipped, a voter that gives no answer is absent,
+// and a Job that reaches no voter passes; a token of another form is
+// refused with 78.
+#[test]
+fn the_witness_binary_runs_the_roll_gate() {
+    let gate = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mfdk-witness"))
+            .arg("--mfdk-gate")
+            .args(args)
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap()
+    };
+    let none = unused();
+    let out = gate(&[
+        "--rolling=witness",
+        &format!("--engines={none},{none}"),
+        &format!("--witness={none}"),
+        "--voters=3",
+        "--later=x",
+    ]);
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{log}");
+    assert!(log.contains("replica.roll_passed"), "{log}");
+    let out = gate(&["witness"]);
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(78), "{log}");
+    assert!(log.contains("replica.roll_refused"), "{log}");
+}

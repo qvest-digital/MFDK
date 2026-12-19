@@ -67,6 +67,8 @@ pub mod events {
     pub const SIGNAL: Event = event("signal", Info);
     pub const EXIT: Event = event("exit", Info);
     pub const EXIT_FAILED: Event = event("exit.failed", Error);
+    pub const GATE_PASSED: Event = event("replica.roll_passed", Info);
+    pub const GATE_REFUSED: Event = event("replica.roll_refused", Error);
     pub const INPUT_MARGIN: Event = event("input.margin", Info);
     pub const INPUT_UNOPENED: Event = event("input.unopened", Warn);
     pub const OUTPUT_WRITE_FAILED: Event = event("output.write_failed", Warn);
@@ -107,6 +109,8 @@ pub mod events {
         SIGNAL,
         EXIT,
         EXIT_FAILED,
+        GATE_PASSED,
+        GATE_REFUSED,
         INPUT_MARGIN,
         INPUT_UNOPENED,
         OUTPUT_WRITE_FAILED,

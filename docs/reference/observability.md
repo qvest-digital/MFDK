@@ -179,6 +179,7 @@ and not written. A line stdout refuses is counted in
 | `readiness` | info | readiness changed |
 | `signal` | info | a signal starts the drain |
 | `exit`, `exit.failed` | info, error | the process ends with a message; `code` and `reason` |
+| `replica.roll_passed`, `replica.roll_refused` | info, error | the roll gate lets the upgrade roll, or refuses it; `code` |
 | `input.margin` | info | a singleton raised its margin for an input |
 | `input.unopened` | warn | an input's flow was not opened |
 | `output.write_failed` | warn | the first failed write of a run |
