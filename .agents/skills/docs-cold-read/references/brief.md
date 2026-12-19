@@ -45,6 +45,11 @@ it links to contain.
   finding.
 - Work alone: start no other agent.
 
+## Coverage
+
+Walk every page linked from `README.md` and from `docs/README.md`. A page
+you did not walk goes under "Not covered" in the report.
+
 ## Report
 
 Write `REPORT`, one entry per finding:
@@ -57,4 +62,4 @@ Write `REPORT`, one entry per finding:
 - what the page should have said.
 
 End with the commands that worked as written, the results you reached,
-and the count per severity.
+the pages not covered, and the count per severity.

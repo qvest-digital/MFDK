@@ -43,6 +43,8 @@ flowchart LR
   careful newcomer could misread it the same way: reword the page.
 - Push, and start round `n + 1` with a new agent. A reader that has seen
   an earlier round or the fixes is not cold.
+- A round whose report lists pages under "Not covered" is unfinished and
+  does not count toward the stop rule.
 - The pull request states how many rounds ran and the last round's counts.
 
 Reports are not committed. They hold paths and output of the machine the
