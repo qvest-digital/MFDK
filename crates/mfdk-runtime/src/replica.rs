@@ -218,6 +218,9 @@ pub struct Setup<'a> {
     pub descriptor: &'a Value,
     /// The timing the contact core holds until the log gives one.
     pub timing: Timing,
+    /// The booking's write-ahead, ns: how far ahead of the clock its
+    /// domains may write.
+    pub ahead_ns: u64,
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,
     /// Who sends a request to the command API; with `MFDK_API_LISTEN`
@@ -546,6 +549,7 @@ impl Replica {
             peers: peers.clone(),
             target,
             timing: s.timing,
+            ahead: s.ahead_ns,
             rejoin: Rejoin::new(
                 booking,
                 store.clone(),
@@ -1044,12 +1048,22 @@ fn lead(t: &mfdk_replica::contact::Timing, restamps: u32) -> u64 {
 
 /// The apply point of the `Restart` a leader writes at `now` for a group
 /// formed at `formed`, after `restamps` restamps: once every voter's view
-/// of the old group aged out, `2g + w` past `formed`, and no earlier than
-/// the [`lead`] ahead of `now`, so every voter knows the entry by its
-/// reducer's step for the start tick, which comes up to `w + 2g` before
-/// the tick.
-fn restart_at(formed: u64, now: u64, t: &mfdk_replica::contact::Timing, restamps: u32) -> u64 {
-    (formed + 2 * t.g + t.w).max(now + lead(t, restamps))
+/// of the old group aged out, `2g + w` past `formed`; and the booked
+/// write-ahead `ahead` plus the larger of `2g + w` and the [`lead`] past
+/// `now`. With `2g + w`, no index the old group wrote ahead lies at or
+/// past the start tick: the start bound asks for the start tick i that
+/// `T(i+1) - ahead - w >= now + 2g`, and this is that bound without the
+/// credit of the tick's own length. With the lead, every voter knows the
+/// entry by its reducer's step for the start tick, which comes up to
+/// `ahead + w + 2g` before the tick under the write-ahead.
+fn restart_at(
+    formed: u64,
+    now: u64,
+    t: &mfdk_replica::contact::Timing,
+    restamps: u32,
+    ahead: u64,
+) -> u64 {
+    (formed + 2 * t.g + t.w).max(now + ahead + (2 * t.g + t.w).max(lead(t, restamps)))
 }
 
 /// The cause and instant formed of a `Restart` no engine held by its start
@@ -1120,6 +1134,8 @@ struct Form {
     /// The voter count of the booking: the engines, and the witness.
     target: usize,
     timing: Timing,
+    /// The booking's write-ahead, ns.
+    ahead: u64,
     rejoin: Rejoin,
     /// The exit the restart rules stopped the replica with: it starts
     /// again on its store, as `store_full` does.
@@ -1213,7 +1229,9 @@ impl Form {
                 body: match missed.or(self.rejoin.formed()) {
                     Some((cause, formed_ns)) => Body::Restart {
                         timing: self.timing,
-                        start_ns: restart_at(formed_ns, now, &self.timing, restamps),
+                        // g and w are the Restart's own, the maxima while
+                        // no Timing entry raises them.
+                        start_ns: restart_at(formed_ns, now, &self.timing, restamps, self.ahead),
                         formed_ns,
                         cause,
                     },
@@ -1897,7 +1915,7 @@ mod tests {
             cap: 80 * MS,
         };
         let now = 1_000_000 * MS;
-        let lead = |n| restart_at(0, now, &t, n) - now;
+        let lead = |n| restart_at(0, now, &t, n, 0) - now;
         assert_eq!([lead(0), lead(1), lead(2)], [t.cap, 2 * t.cap, 4 * t.cap]);
         assert_eq!([lead(6), lead(40)], [64 * t.cap, 64 * t.cap]);
     }
@@ -1957,8 +1975,46 @@ mod tests {
             let formed = 1_000_000 * MS;
             for now in [formed, formed + 100 * MS, formed + 10 * t.cap] {
                 let lead = t.guard().min(mfdk_rt::params::W_ARM_NS);
-                let step = restart_at(formed, now, &t, 0) - lead;
+                let step = restart_at(formed, now, &t, 0, 0) - lead;
                 assert!(step >= now + t.cap - t.guard(), "{w} {g} {cap} {now}");
+            }
+        }
+    }
+
+    // A booking that writes further ahead than the lead cap covers moves the
+    // start tick later: past it, the tick after the start tick less the
+    // write-ahead and w still lies 2g past the stamp, at every tick rate
+    // and wherever the stamp falls in a tick. The start tick itself lies
+    // that far past it too, the bound without the tick's own credit, and
+    // the write-ahead moves the lead past the stamp as well, so every voter
+    // knows the entry by its step for the start tick.
+    #[test]
+    fn a_restart_starts_past_the_booked_write_ahead() {
+        let t = mfdk_replica::contact::Timing {
+            w: 8 * MS,
+            g: 6 * MS,
+            d: 0,
+            m: 0,
+            cap: 80 * MS,
+        };
+        for tau in [20 * MS, 16_683_350, 40 * MS, 1_000 * MS / 48] {
+            for (ahead, phase) in [0, t.cap, 3 * t.cap]
+                .into_iter()
+                .flat_map(|a| (0..tau).step_by(MS as usize).map(move |p| (a, p)))
+            {
+                let now = 1_000_000 * MS + phase;
+                let at = restart_at(0, now, &t, 0, ahead);
+                let start = at.div_ceil(tau);
+                let next = (start + 1) * tau;
+                assert!(
+                    next - ahead - t.w >= now + 2 * t.g,
+                    "{tau} {ahead} {phase}: tick {start}"
+                );
+                assert!(
+                    start * tau >= now + 2 * t.g + t.w + ahead,
+                    "{tau} {ahead} {phase}: tick {start} without the tick's credit"
+                );
+                assert!(at >= now + ahead + lead(&t, 0), "{tau} {ahead}: the lead");
             }
         }
     }
