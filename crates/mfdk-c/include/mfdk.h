@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 5
+#define MFDK_ABI_MINOR 6
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -78,6 +78,7 @@ typedef int32_t mfdk_status;
 #define MFDK_ERR_STATE (-5) /* not in this state, such as a second runtime */
 #define MFDK_ERR_PORT (-6) /* no such port of this direction and kind */
 #define MFDK_ERR_EVENT (-7) /* the envelope is full or the event too long */
+#define MFDK_ERR_SHORT (-8) /* the buffer is shorter than the value */
 
 typedef struct mfdk_runtime mfdk_runtime;
 typedef struct mfdk_describer mfdk_describer;
@@ -458,6 +459,14 @@ mfdk_status mfdk_pull_withhold(mfdk_pull* p);
 mfdk_status mfdk_runtime_request_stop(mfdk_runtime* rt);
 /* [main] */
 void mfdk_runtime_destroy(mfdk_runtime* rt);
+
+/* [any] Key key of the secret name the function declares, as the runtime
+ * last read it: sets *len to its length and copies it into buf.
+ * MFDK_MISSING for a secret or key not declared, or not read yet;
+ * MFDK_ERR_SHORT, nothing copied, when cap is below *len. Locks and
+ * copies, so process must not call it; logs nothing. */
+mfdk_status mfdk_secret(const char* name, const char* key, uint8_t* buf, size_t cap,
+                        size_t* len);
 
 /* ---- Ticks ------------------------------------------------------------ */
 

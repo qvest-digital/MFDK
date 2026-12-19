@@ -494,6 +494,43 @@ pub unsafe extern "C" fn mfdk_runtime_destroy(rt: *mut mfdk_runtime) {
     release();
 }
 
+/// # Safety
+/// See `mfdk.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mfdk_secret(
+    name: *const c_char,
+    key: *const c_char,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> mfdk_status {
+    if name.is_null() || key.is_null() || len.is_null() || (buf.is_null() && cap != 0) {
+        return MFDK_ERR_ARG;
+    }
+    guard(|| {
+        // SAFETY: the caller's NUL-terminated strings.
+        let (name, key) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(key)) };
+        let (Ok(name), Ok(key)) = (name.to_str(), key.to_str()) else {
+            return MFDK_ERR_ARG;
+        };
+        let Some(secret) = mfdk::secret(name, key) else {
+            return MFDK_MISSING as mfdk_status;
+        };
+        let value = secret.expose();
+        // SAFETY: the caller's size_t.
+        unsafe { len.write(value.len()) };
+        if cap < value.len() {
+            return MFDK_ERR_SHORT;
+        }
+        if !value.is_empty() {
+            // SAFETY: the caller passes cap bytes at buf, which value fits
+            // in, so buf is not NULL, and they are not the library's.
+            unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), buf, value.len()) };
+        }
+        OK
+    })
+}
+
 // ---- ticks -----------------------------------------------------------------
 
 /// The tick process received.

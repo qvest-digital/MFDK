@@ -153,6 +153,15 @@ int main(void) {
     CHECK(strcmp(text(buf), "xy") == 0);
     CHECK(mfdk_buf_set(NULL, "xy", 2) == MFDK_ERR_ARG);
 
+    /* No runtime has read a secret; the buffer is left alone. */
+    uint8_t value[4] = {7, 7, 7, 7};
+    size_t len = 99;
+    CHECK(mfdk_secret("license", "key", value, sizeof value, &len) == MFDK_MISSING);
+    CHECK(value[0] == 7 && len == 99);
+    CHECK(mfdk_secret(NULL, "key", value, sizeof value, &len) == MFDK_ERR_ARG);
+    CHECK(mfdk_secret("license", "key", NULL, sizeof value, &len) == MFDK_ERR_ARG);
+    CHECK(mfdk_secret("license", "key", value, sizeof value, NULL) == MFDK_ERR_ARG);
+
     /* Field tables of an older, shorter mfdk_field. */
     variant = 0;
     CHECK(describe_json(&fn, buf) == MFDK_OK);
