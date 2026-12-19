@@ -109,6 +109,9 @@ pub struct Commands {
     /// a fault Void. The reducer reloads its live state from
     /// [`Commands::product`] when it changed.
     resets: u64,
+    /// The log index of the entry applied last, or of the last entry of
+    /// the snapshot installed since.
+    applied: u64,
     /// The state from before each tick that applied commands, oldest
     /// first, until the tick is processed or a fault on it is decided.
     kept: Vec<Kept>,
@@ -434,6 +437,7 @@ impl Commands {
             reversals: 0,
             flight: None,
             resets: 0,
+            applied: 0,
         }
     }
 
@@ -627,6 +631,14 @@ impl Commands {
     /// another count reloads it from [`Commands::product`].
     pub fn resets(&self) -> u64 {
         self.resets
+    }
+
+    /// The log index of the entry applied last, or of the last entry of
+    /// the snapshot installed since: what the commands a reducer takes
+    /// were applied from. It is current under the timeline's lock, unlike
+    /// the log's metrics, which report an apply later.
+    pub fn applied(&self) -> u64 {
+        self.applied
     }
 
     /// The id of the last command the function's state applied: a fault
@@ -1037,8 +1049,11 @@ impl Commands {
         (self.through, &self.product)
     }
 
-    /// What admission did with each command committed since the last
-    /// call, in log order.
+    /// What became of each command since the last call, in the order it
+    /// was recorded, not in log order: admission's answer when its entry
+    /// applies; an expiry or a refusal by `reduce` when its tick is
+    /// recorded; a fault Void when the verdicts that void it apply. Each
+    /// names the command's log index.
     pub fn take_outcomes(&mut self) -> Vec<(u64, CommandId, Admitted)> {
         std::mem::take(&mut self.outcomes)
     }
@@ -1046,6 +1061,7 @@ impl Commands {
 
 impl State for Commands {
     fn apply(&mut self, log_id: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
+        self.applied = log_id.index;
         let Some(body) = body else {
             return Ok(());
         };
@@ -1138,6 +1154,12 @@ impl State for Commands {
         self.hold = None;
         self.flight = None;
         self.resets += 1;
+        Ok(())
+    }
+
+    fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
+        self.decode(bytes)?;
+        self.applied = last.map_or(0, |id| id.index);
         Ok(())
     }
 }

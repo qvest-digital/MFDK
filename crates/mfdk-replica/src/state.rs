@@ -27,6 +27,12 @@ pub trait State: Send + Sync + 'static {
     fn encode(&self) -> Vec<u8>;
     /// Replaces the state with the one `bytes` encodes.
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error>;
+    /// Replaces the state with a snapshot's, which `bytes` encodes and
+    /// `last` is the last entry of: [`State::decode`] unless the state
+    /// keeps the index of the entry it applied last.
+    fn install(&mut self, bytes: &[u8], _last: Option<LogId<NodeId>>) -> Result<(), Error> {
+        self.decode(bytes)
+    }
     /// Whether a leader's snapshot is received whole and the store keeps
     /// it as sent. When not, as for the witness, the snapshot is a
     /// [`Commands`](crate::timeline::Commands) one and streams in without
@@ -134,7 +140,7 @@ impl<S: State> StateMachine<S> {
     pub fn new(store: Store, mut state: S) -> Result<Self, Error> {
         let (applied, membership) = match store.snapshot() {
             Some((meta, data)) => {
-                state.decode(&data)?;
+                state.install(&data, meta.last_log_id)?;
                 (meta.last_log_id, meta.last_membership)
             }
             None => (None, StoredMembership::default()),
@@ -251,7 +257,7 @@ impl<S: State> RaftStateMachine<TypeConfig> for StateMachine<S> {
         snapshot: Box<SnapshotBytes>,
     ) -> Result<(), StorageError<NodeId>> {
         let decoded = snapshot.into_bytes().and_then(|data| {
-            self.state.decode(&data)?;
+            self.state.install(&data, meta.last_log_id)?;
             Ok(data)
         });
         let data = match decoded {
@@ -437,6 +443,9 @@ mod tests {
             fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
                 self.0.lock().unwrap().decode(bytes)
             }
+            fn install(&mut self, b: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
+                self.0.lock().unwrap().install(b, last)
+            }
         }
 
         const S: u64 = 1_000_000_000;
@@ -455,7 +464,7 @@ mod tests {
                 }
             }
         });
-        let mut sm = StateMachine::new(store, Shared(commands)).unwrap();
+        let mut sm = StateMachine::new(store, Shared(commands.clone())).unwrap();
         let entry = |i, b: Vec<u8>| Entry::<TypeConfig> {
             log_id: at(i),
             payload: EntryPayload::Normal(b),
@@ -477,6 +486,12 @@ mod tests {
                 (3, vec![], vec![(9 * S, 3, 0)])
             ]
         );
+        // The timeline keeps the index it applied last, an install's too.
+        assert_eq!(commands.lock().unwrap().applied(), 3);
+        let snapshot = commands.lock().unwrap().encode();
+        let snapshot = Box::new(SnapshotBytes::Whole(Cursor::new(snapshot)));
+        sm.install_snapshot(&meta(9), snapshot).await.unwrap();
+        assert_eq!(commands.lock().unwrap().applied(), 9);
     }
 
     #[tokio::test]

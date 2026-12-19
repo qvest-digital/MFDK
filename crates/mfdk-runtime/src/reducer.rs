@@ -57,7 +57,7 @@ use std::time::Duration;
 use mfdk_describe::codec;
 use mfdk_describe::declare::{Commands as _, Vocabulary};
 use mfdk_describe::describe::{Component, Domain};
-use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, apply, derive};
+use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply, derive};
 use mfdk_describe::vocab::Type;
 use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{CommandId, Envelope, When};
@@ -76,14 +76,10 @@ use crate::replica::Replica;
 /// The longest the reducer sleeps before it looks at the stop again.
 const POLL: Duration = Duration::from_millis(5);
 
-/// The live state of a function and what reduces it.
-pub struct Reducer<'a, F: Component> {
+/// A function's state, the commands that reduce it and the params derived
+/// from it: the live reducer's, and a class-3 replay's copy of it.
+pub struct Reduction<'a, F: Component> {
     state: F::State,
-    /// The timeline's [`Commands::resets`] the state was loaded at.
-    resets: u64,
-    /// The boundary of the state loaded last: a tick that starts before
-    /// it cannot be computed from it.
-    loaded_at: u64,
     config: &'a F::Config,
     /// The state's declared `maxBytes`: a result encoded above it is
     /// refused with `state_too_large`.
@@ -94,6 +90,16 @@ pub struct Reducer<'a, F: Component> {
     math: &'a (dyn IndexMath + Sync),
     /// The argument type of each command, by name.
     args: BTreeMap<String, Type>,
+}
+
+/// The live state of a function and what reduces it.
+pub struct Reducer<'a, F: Component> {
+    reduction: Reduction<'a, F>,
+    /// The timeline's [`Commands::resets`] the state was loaded at.
+    resets: u64,
+    /// The boundary of the state loaded last: a tick that starts before
+    /// it cannot be computed from it.
+    loaded_at: u64,
     feeder: Feeder<F::Params>,
     /// The slot not pushed yet.
     next: Option<Slot<F::Params>>,
@@ -112,6 +118,94 @@ fn lock(commands: &Mutex<Commands>) -> MutexGuard<'_, Commands> {
     commands.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl<'a, F> Reduction<'a, F>
+where
+    F: EntryPoints,
+    F::State: Clone + PartialEq,
+{
+    /// The `Default` state of a function booked with `config`.
+    pub fn new(
+        config: &'a F::Config,
+        (max_bytes, domain, rate, block): (usize, Domain, Rate, u64),
+        math: &'a (dyn IndexMath + Sync),
+    ) -> Self {
+        let args = F::Command::commands()
+            .into_iter()
+            .map(|c| (c.name.clone(), c.args_type()))
+            .collect();
+        Reduction {
+            state: F::State::default(),
+            config,
+            max_bytes,
+            rates: [(domain, rate)],
+            block,
+            math,
+            args,
+        }
+    }
+
+    /// Loads the state a product recorded, `Default` when it is empty.
+    pub fn load(&mut self, product: &[u8]) -> Result<(), codec::Error> {
+        self.state = if product.is_empty() {
+            F::State::default()
+        } else {
+            F::State::decode(product)?
+        };
+        Ok(())
+    }
+
+    /// The params `derive` makes of the state.
+    pub fn derive(&self) -> Result<F::Params, Fault> {
+        derive::<F>(&self.state, self.config)
+    }
+
+    /// Applies `due` in order to the state; a fault stops it at the
+    /// command it was raised on. The result carries the state encoded
+    /// when a command changed it.
+    pub fn reduce(&mut self, due: &[(mfdk_replica::timeline::Slot, Envelope)]) -> Reduced {
+        let mut reduced = Reduced::default();
+        let mut changed = false;
+        for (i, ((apply_at, _, _), envelope)) in due.iter().enumerate() {
+            // Every replica holds the same bytes, so a command whose
+            // arguments do not decode fails alike on each.
+            let Some(cmd) = self.command(envelope) else {
+                reduced.failed.push((i, "args_invalid"));
+                continue;
+            };
+            let requested_at = match envelope.requested {
+                When::Absolute(t) => Some(t),
+                When::Immediate => None,
+            };
+            let ctx = ApplyCtx::new(self.config, *apply_at, requested_at, &self.rates, self.math);
+            match apply::<F>(&mut self.state, &cmd, &ctx, self.max_bytes) {
+                Ok(Effect::Applied) => changed = true,
+                Ok(Effect::Unchanged) => {}
+                Ok(Effect::Failed(code)) => reduced.failed.push((i, code)),
+                Err(_) => {
+                    reduced.fault = Some(i);
+                    break;
+                }
+            }
+        }
+        if changed {
+            // `apply` kept each result only once it encoded, so this
+            // encodes.
+            reduced.state = self.state.encode().ok();
+        }
+        reduced
+    }
+
+    /// The command `envelope` carries, if its arguments decode as the
+    /// declared arguments of a command of its name. The name stands for
+    /// the digest the entry recorded: the store refuses an entry whose
+    /// command this build does not know under that name and digest
+    /// ([`mfdk_replica::timeline::guard`]).
+    fn command(&self, envelope: &Envelope) -> Option<F::Command> {
+        let args = codec::decode(self.args.get(&envelope.name)?, &envelope.args).ok()?;
+        F::Command::from_args(&envelope.name, &args)?.ok()
+    }
+}
+
 impl<'a, F> Reducer<'a, F>
 where
     F: EntryPoints,
@@ -126,24 +220,14 @@ where
     pub fn new(
         commands: &Commands,
         config: &'a F::Config,
-        (max_bytes, domain, rate, block): (usize, Domain, Rate, u64),
+        at: (usize, Domain, Rate, u64),
         math: &'a (dyn IndexMath + Sync),
         (feeder, applied): (Feeder<F::Params>, Producer<Applied>),
     ) -> Result<Self, Exit> {
-        let args = F::Command::commands()
-            .into_iter()
-            .map(|c| (c.name.clone(), c.args_type()))
-            .collect();
         let mut reducer = Reducer {
-            state: F::State::default(),
+            reduction: Reduction::new(config, at, math),
             resets: 0,
             loaded_at: 0,
-            config,
-            max_bytes,
-            rates: [(domain, rate)],
-            block,
-            math,
-            args,
             feeder,
             next: None,
             derived: false,
@@ -158,12 +242,9 @@ where
     /// Loads the live state from `commands`' product.
     fn load(&mut self, commands: &Commands) -> Result<(), Exit> {
         let (through, product) = commands.product();
-        self.state = if product.is_empty() {
-            F::State::default()
-        } else {
-            F::State::decode(product)
-                .map_err(|e| Exit::refused(format!("the stored state does not decode: {e}")))?
-        };
+        self.reduction
+            .load(product)
+            .map_err(|e| Exit::refused(format!("the stored state does not decode: {e}")))?;
         (self.resets, self.loaded_at, self.derived) = (commands.resets(), through, false);
         Ok(())
     }
@@ -194,7 +275,10 @@ where
                 }
                 (c.last(), c.take(start, &held))
             };
-            let reduced = self.reduce(&due);
+            let reduced = self.reduction.reduce(&due);
+            if reduced.state.is_some() {
+                self.derived = false;
+            }
             let mut c = lock(commands);
             if let Some(applied) = c.record(reduced) {
                 break (last, applied, c.halts(start) || start < self.loaded_at);
@@ -206,7 +290,7 @@ where
         } else if self.derived && !self.halted {
             return Ok(());
         } else {
-            match derive::<F>(&self.state, self.config) {
+            match self.reduction.derive() {
                 Ok(params) => Some(Box::new(params)),
                 Err(_) => {
                     let mut c = lock(commands);
@@ -305,7 +389,7 @@ where
                 };
                 (at, c.take(at, held))
             };
-            let reduced = self.reduce(&due);
+            let reduced = self.reduction.reduce(&due);
             let mut c = lock(commands);
             if c.record(reduced).is_some() && c.product().0 < at {
                 return Ok(());
@@ -316,9 +400,13 @@ where
     /// The tick boundary the commands that apply at `t` are taken through:
     /// the start of the first tick that starts at or after it.
     fn boundary(&self, t: u64) -> u64 {
-        let rate = self.rates[0].1;
-        let first = self.math.first_index_from(rate, t).div_ceil(self.block);
-        self.math.time_of(rate, first * self.block)
+        let (rate, block, math) = (
+            self.reduction.rates[0].1,
+            self.reduction.block,
+            self.reduction.math,
+        );
+        let first = math.first_index_from(rate, t).div_ceil(block);
+        math.time_of(rate, first * block)
     }
 
     /// Hands the tick thread the command applied last before the tick at
@@ -342,52 +430,6 @@ where
         if self.applied.push(told).is_ok() {
             self.told = told.after;
         }
-    }
-
-    /// Applies `due` in order to the live state; a fault stops it at the
-    /// command it was raised on.
-    fn reduce(&mut self, due: &[(SlotOf, Envelope)]) -> Reduced {
-        let mut reduced = Reduced::default();
-        let mut changed = false;
-        for (i, ((apply_at, _, _), envelope)) in due.iter().enumerate() {
-            // Every replica holds the same bytes, so a command whose
-            // arguments do not decode fails alike on each.
-            let Some(cmd) = self.command(envelope) else {
-                reduced.failed.push((i, "args_invalid"));
-                continue;
-            };
-            let requested_at = match envelope.requested {
-                When::Absolute(t) => Some(t),
-                When::Immediate => None,
-            };
-            let ctx = ApplyCtx::new(self.config, *apply_at, requested_at, &self.rates, self.math);
-            match apply::<F>(&mut self.state, &cmd, &ctx, self.max_bytes) {
-                Ok(Effect::Applied) => changed = true,
-                Ok(Effect::Unchanged) => {}
-                Ok(Effect::Failed(code)) => reduced.failed.push((i, code)),
-                Err(_) => {
-                    reduced.fault = Some(i);
-                    break;
-                }
-            }
-        }
-        if changed {
-            self.derived = false;
-            // `apply` kept each result only once it encoded, so this
-            // encodes.
-            reduced.state = self.state.encode().ok();
-        }
-        reduced
-    }
-
-    /// The command `envelope` carries, if its arguments decode as the
-    /// declared arguments of a command of its name. The name stands for
-    /// the digest the entry recorded: the store refuses an entry whose
-    /// command this build does not know under that name and digest
-    /// ([`mfdk_replica::timeline::guard`]).
-    fn command(&self, envelope: &Envelope) -> Option<F::Command> {
-        let args = codec::decode(self.args.get(&envelope.name)?, &envelope.args).ok()?;
-        F::Command::from_args(&envelope.name, &args)?.ok()
     }
 }
 

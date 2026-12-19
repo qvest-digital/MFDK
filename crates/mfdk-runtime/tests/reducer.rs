@@ -12,18 +12,21 @@ use std::time::{Duration, Instant};
 use common::function::{
     Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, enable, entry, timeline,
 };
-use common::{MS, Set, TIMING, fences, formed};
+use common::{MS, STUCK, Set, TIMING, fences, formed};
 use mfdk_describe::describe::Domain;
+use mfdk_replica::admission::Admitted;
 use mfdk_replica::decide::Stage;
-use mfdk_replica::entry::{Body, Entry, Verdict};
+use mfdk_replica::entry::{Body, CommandId, Entry, Verdict};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
-use mfdk_runtime::reducer::{self, Reducer};
+use mfdk_runtime::class3::Reducing;
+use mfdk_runtime::reducer::{self, Reducer, Reduction};
 use mfdk_runtime::replica::Replica;
 use mfdk_time::{Harness, IndexMath, Rate};
+use openraft::{CommittedLeaderId, LogId};
 
 const CONFIG: Config = Config { level: 0 };
 
@@ -365,22 +368,20 @@ fn set() -> (Set, Vec<Replica>, usize, u64) {
     (set, replicas, leader, term)
 }
 
-/// Commits `entry` through `leader`, within 10 s; its log index.
+/// Commits `entry` through `leader`, within [`STUCK`]; its log index.
 fn write(runtime: &tokio::runtime::Runtime, leader: &Replica, entry: &Entry) -> u64 {
     let bytes = entry.encode().unwrap();
     let write = async {
         let write = leader.raft.client_write(bytes);
-        tokio::time::timeout(Duration::from_secs(10), write).await
+        tokio::time::timeout(STUCK, write).await
     };
-    let written = runtime
-        .block_on(write)
-        .expect("the log commits within 10 s");
+    let written = runtime.block_on(write).expect("the log commits");
     written.unwrap().log_id.index
 }
 
-/// Waits up to 30 s for `done`.
+/// Waits up to [`STUCK`] for `done`.
 fn wait(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + STUCK;
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(5));
@@ -448,6 +449,214 @@ fn a_committed_command_reaches_every_engines_params_at_its_apply_point() {
     for r in replicas {
         r.stop();
     }
+}
+
+/// What a reducer made of a log: each tick's params, `None` for a tick
+/// halted, and the outcome of each command.
+type Made = (Vec<Option<u64>>, Vec<(u64, CommandId, Admitted)>);
+
+/// Reduces ticks `0..end` of a running set's log twice: on a live
+/// reducer over a timeline of its own, and on a joiner's replay copy
+/// seeded from the leader's store, which takes each tick once the live
+/// reducer reduced through it, and not before. Both hold `entries` of the
+/// set's term at the log indices the set gave them; `verdict`, made from
+/// the index of the last of them, is committed once both took tick `at`.
+/// Returns what the live reducer and the copy made.
+fn live_and_replayed(
+    entries: impl Fn(u64) -> Vec<Entry>,
+    verdict: Option<(u64, &dyn Fn(u64) -> Entry)>,
+    end: u64,
+) -> (Made, Made) {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    let r = &replicas[leader];
+    let live = Mutex::new(timeline());
+    let both = |e: &Entry| {
+        let index = write(&runtime, r, e);
+        commit(&mut live.lock().unwrap(), index, e);
+        index
+    };
+    both(&enable());
+    let last = entries(term).iter().map(both).last().unwrap();
+    let (mut reducer, mut rx) = reducer(&live);
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let mut reduction = Reduction::<Counter>::new(&CONFIG, at, &Harness);
+    let seed = r
+        .seed()
+        .unwrap()
+        .expect("a store that purged nothing seeds");
+    let mut copy = Reducing::new(seed, &mut reduction).unwrap();
+    let through = || live.lock().unwrap().product().0;
+    let mut params = (Vec::new(), Vec::new());
+    // The live reducer records no tick its commands halt, so the copy may
+    // take a tick only some ticks after the live reducer reduced it: the
+    // live reducer runs on past `end` until the copy took every tick.
+    for k in 0..end + 16 {
+        let next = params.1.len() as u64;
+        if next == end {
+            break;
+        }
+        if t(next) > through() {
+            let early = copy.advance(t(next), through(), |_| false, || 0).unwrap();
+            assert!(!early, "tick {next} taken before the live reducer's");
+        }
+        let reduced = run(&mut reducer, &mut rx, &live, k..k + 1, |_| false);
+        params.0.extend(reduced.into_iter().filter(|_| k < end));
+        while (params.1.len() as u64) < end.min(k + 1) {
+            let j = params.1.len() as u64;
+            if t(j) > through() {
+                break;
+            }
+            // The copy holds what the live timeline applied before it
+            // takes a tick, as a replica's horizon reads it; the deadline
+            // only ends a stuck test.
+            let applied = || live.lock().unwrap().applied();
+            let deadline = Instant::now() + STUCK;
+            while !copy.advance(t(j), through(), |_| false, applied).unwrap() {
+                assert!(Instant::now() < deadline, "tick {j} not taken");
+                copy.catch_up(&r.store, applied()).unwrap();
+            }
+            params.1.push(copy.params().copied());
+            if let Some((_, verdict)) = verdict.filter(|(at, _)| *at == j) {
+                both(&verdict(last));
+            }
+        }
+    }
+    assert_eq!(params.1.len() as u64, end, "the copy took every tick");
+    let outcomes = (live.lock().unwrap().take_outcomes(), copy.take_outcomes());
+    for r in replicas {
+        r.stop();
+    }
+    ((params.0, outcomes.0), (params.1, outcomes.1))
+}
+
+// A replay holds every entry the live reducer took commands from before
+// it takes a tick. The live timeline keeps the index it applied last
+// under its own lock, while the log's metrics report an apply later: here
+// the timeline applies an entry the metrics never report, as they do not
+// yet in the moment after an apply, and the replica's horizon names it.
+// The log is shut down first, so nothing it applies moves the metrics.
+#[test]
+fn a_replicas_horizon_is_the_entry_its_live_timeline_applied_last() {
+    let set = Set::new(1, false);
+    let r = set.engine(0, [7; 32]).unwrap();
+    formed(std::slice::from_ref(&r), &set.ids());
+    current_thread().block_on(r.raft.shutdown()).unwrap();
+    let metrics = || r.raft.metrics().borrow().clone();
+    let applied = || metrics().last_applied.map_or(0, |id| id.index);
+    let index = applied();
+    let next = LogId::new(
+        CommittedLeaderId::new(metrics().current_term, r.id),
+        index + 1,
+    );
+    r.commands
+        .timeline()
+        .lock()
+        .unwrap()
+        .apply(next, None)
+        .unwrap();
+    assert_eq!(r.horizon().1, index + 1);
+    assert_eq!(applied(), index);
+    r.stop();
+}
+
+// A joiner's replay copies the commands the log committed: they reduce
+// the state it was seeded with, and each tick's params derive from it as
+// on the live reducer. A command changes them from its apply point on, a
+// command that fails, here on arguments that do not decode, changes
+// nothing and is recorded as the live reducer records it, the valid
+// command after it applies at its apply point, and a fault in `derive`
+// halts the ticks from its tick until the next command applies.
+#[test]
+fn a_replay_derives_each_ticks_params_as_the_live_reducer_does() {
+    let entries = |term| {
+        let mut e = commands(
+            0,
+            term,
+            &[
+                (Cmd::Set { to: 5 }, t(2)),
+                (Cmd::Set { to: 3 }, t(3)),
+                (Cmd::Add { by: 2 }, t(4)),
+                (Cmd::Set { to: u32::MAX }, t(6)),
+                (Cmd::Set { to: 1 }, t(8)),
+            ],
+        );
+        if let Body::Commands(cmds) = &mut e.body {
+            cmds[1].0.args = vec![0xff; 3];
+        }
+        vec![e]
+    };
+    let (live, replayed) = live_and_replayed(entries, None, 10);
+    let (n, five, seven) = (None, Some(5), Some(7));
+    let params = [
+        Some(0),
+        Some(0),
+        five,
+        five,
+        seven,
+        seven,
+        n,
+        n,
+        Some(1),
+        Some(1),
+    ];
+    assert_eq!(live.0, params);
+    let failed: Vec<_> = (live.1.iter())
+        .filter(|(_, _, a)| *a != Admitted::Yes)
+        .map(|(_, id, a)| (*id, *a))
+        .collect();
+    assert_eq!(
+        failed,
+        [(CommandId([2; 16]), Admitted::Refused("args_invalid"))]
+    );
+    assert_eq!(replayed, live);
+}
+
+// A fault in `derive` that the set voids restores the state from before
+// the faulted tick: from the Void's apply point on, the replay derives
+// the params from that state, as the live reducer does, and no longer
+// from the voided command's.
+#[test]
+fn a_replay_derives_from_the_state_a_fault_void_restores() {
+    let entries = |term| {
+        let cmds = [
+            (Cmd::Set { to: 5 }, t(2)),
+            (Cmd::Set { to: u32::MAX }, t(4)),
+        ];
+        vec![commands(0, term, &cmds)]
+    };
+    let void = |index| {
+        let slot = (t(4), index, 1);
+        entry(
+            0,
+            Body::FaultVerdict {
+                slot,
+                void: Some((Stage::Derive, t(6))),
+            },
+        )
+    };
+    let (live, replayed) = live_and_replayed(entries, Some((4, &void)), 9);
+    let (n, five) = (None, Some(5));
+    assert_eq!(
+        live.0,
+        [Some(0), Some(0), five, five, n, n, five, five, five]
+    );
+    assert_eq!(replayed, live);
+}
+
+// A fault in `reduce` reaches the replay's copy as it reaches the set's:
+// the copy holds the command and halts from its tick, as the live
+// reducer does.
+#[test]
+fn a_fault_in_reduce_halts_a_replay_as_it_halts_the_live_reducer() {
+    let entries = |term| {
+        let cmds = [(Cmd::Set { to: 5 }, t(2)), (Cmd::Park { at: 3 }, t(4))];
+        vec![commands(0, term, &cmds)]
+    };
+    let (live, replayed) = live_and_replayed(entries, None, 7);
+    let (n, five) = (None, Some(5));
+    assert_eq!(live.0, [Some(0), Some(0), five, five, n, n, n]);
+    assert_eq!(replayed, live);
 }
 
 // Under a timing whose apply guard w + 2g is shorter than the arming

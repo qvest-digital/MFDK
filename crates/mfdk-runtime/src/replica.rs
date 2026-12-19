@@ -154,6 +154,10 @@ impl State for Live {
     fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.get().decode(bytes)
     }
+
+    fn install(&mut self, bytes: &[u8], last: Option<LogId<NodeId>>) -> Result<(), Error> {
+        self.get().install(bytes, last)
+    }
 }
 
 /// The skew budget a departing engine withholds for past its A: the
@@ -691,10 +695,13 @@ impl Replica {
         Replay::seed(&self.store, empty)
     }
 
-    /// The index of the last entry applied to the live state: committed.
-    pub fn applied(&self) -> u64 {
-        let applied = self.raft.metrics().borrow().last_applied;
-        applied.map_or(0, |id| id.index)
+    /// The live reducer's horizon, the tick boundary its state was last
+    /// recorded at, and the log index the live timeline applied last,
+    /// read under one lock: every command the live reducer took came from
+    /// an entry up to that index. The log's metrics report an apply later.
+    pub fn horizon(&self) -> (u64, u64) {
+        let c = self.commands.get();
+        (c.product().0, c.applied())
     }
 
     /// Hands the core requests peers make of this replica to `cores`, for

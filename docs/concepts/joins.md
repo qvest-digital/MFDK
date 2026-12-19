@@ -304,10 +304,13 @@ flowchart LR
 - **Replay.** The replay thread runs the attempts: it seeds a replay of
   its own store, asks the donor `Contact::donor` names for a core,
   installs it on a fresh `Default` and runs `mfdk_rt::replay::run`. The
-  copy of the command log applies no command yet: it derives every
-  tick's params from the default state and takes every tick, without the
-  live reducer's horizon, so a replay across a command runs its ticks
-  with other params than the set. The history reads the inputs through a
+  copy of the command log (`class3::Reducing`) reduces the seed's state
+  with the commands it takes and derives each tick's params from it,
+  with the live reducer's `reducer::Reduction`, and takes no tick the
+  live reducer has not reduced through. A fault in `derive` halts the
+  copy's commands at its tick, as it halts the set's, and a fault Void
+  that restores the state from before the fault is loaded into the copy
+  as into the live reducer. The history reads the inputs through a
   libmxl instance of the replay's own, since an instance holds one
   reader per flow, and the outputs go to scratch.
 - **Ends.** A hand-off marks the replica built and reports it to the

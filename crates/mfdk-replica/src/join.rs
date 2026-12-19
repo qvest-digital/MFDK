@@ -38,11 +38,12 @@ use openraft::EntryPayload;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::admission::Admitted;
 use crate::decide::Stage;
-use crate::entry::Envelope;
+use crate::entry::{CommandId, Envelope};
 use crate::state::State;
 use crate::store::{PurgeHold, Store};
-use crate::timeline::{Commands, Slot};
+use crate::timeline::{Commands, Reduced, Slot};
 
 /// The largest core any donor sends, in bytes: the transport ceiling,
 /// above the component's declared largest signal state, which bounds a
@@ -527,18 +528,18 @@ impl Replay {
     ///   [`Contact::unresolved_anywhere`](crate::contact::Contact::unresolved_anywhere)
     ///   lists it: the replay applies what the log decided, so it waits
     ///   for the decision;
-    /// - while the copy has not applied through `committed`, the last
-    ///   index the log committed, read after `live` and `unresolved` were
-    ///   judged. A decision that settled an entry, and a command the live
-    ///   reducer took, committed before that read, so the copy holds them
+    /// - while the copy has not applied through `committed`, the index
+    ///   the live timeline applied last, read with `live` under the
+    ///   timeline's lock ([`Commands::applied`]): every command the live
+    ///   reducer took came from an entry up to it, so the copy holds them
     ///   before it takes anything: [`Replay::catch_up`], then again.
-    pub fn advance(
+    pub fn advance<R: Into<Reduced>>(
         &mut self,
         start: u64,
         live: u64,
         unresolved: impl Fn(u64) -> bool,
         committed: impl FnOnce() -> u64,
-        reduce: impl FnOnce(&[(Slot, Envelope)]) -> Vec<u8>,
+        reduce: impl FnOnce(&[(Slot, Envelope)]) -> R,
     ) -> Option<Vec<(Slot, Envelope)>> {
         if start > live
             || self.commands.due_through(start).any(|s| unresolved(s.1))
@@ -561,6 +562,19 @@ impl Replay {
         }
     }
 
+    /// A fault raised in `stage` for the tick at boundary `at`: the copy's
+    /// commands halt there, as the live reducer halts the set's on a fault
+    /// in `derive` ([`Commands::halt`]).
+    pub fn halt(&mut self, stage: Stage, at: u64, command: Option<CommandId>) {
+        self.commands.halt(stage, at, command);
+    }
+
+    /// What became of each command in the copy since the last call, in
+    /// the order it was recorded ([`Commands::take_outcomes`]).
+    pub fn take_outcomes(&mut self) -> Vec<(u64, CommandId, Admitted)> {
+        self.commands.take_outcomes()
+    }
+
     /// The tick boundaries the copy's commands halt at
     /// ([`Commands::halt_intervals`]), as a tick thread reads them.
     pub fn halt_intervals(&self) -> [Option<(u64, u64)>; 2] {
@@ -571,6 +585,12 @@ impl Replay {
     /// that state as the function encoded it.
     pub fn product(&self) -> (u64, &[u8]) {
         self.commands.product()
+    }
+
+    /// How often the copy's product state was replaced
+    /// ([`Commands::resets`]).
+    pub fn resets(&self) -> u64 {
+        self.commands.resets()
     }
 
     /// The last entry applied to the copy.
