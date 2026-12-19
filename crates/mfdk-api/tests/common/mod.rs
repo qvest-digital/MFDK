@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,6 +56,8 @@ struct State {
     issued: AtomicUsize,
     /// The roles of the user signed in at the issuer.
     roles: Mutex<Vec<String>>,
+    /// Seconds from issue to a token's exp.
+    lifetime: AtomicI64,
 }
 
 pub struct TestIssuer {
@@ -116,7 +118,7 @@ impl State {
     fn claims(&self, typ: &str) -> Value {
         json!({
             "iss": self.url, "sub": "u1", "name": "User One", "azp": CLIENT,
-            "exp": now() + 300, "typ": typ, "roles": *self.roles.lock().unwrap(),
+            "exp": now().saturating_add_signed(self.lifetime.load(Ordering::Relaxed)), "typ": typ, "roles": *self.roles.lock().unwrap(),
         })
     }
 
@@ -135,9 +137,33 @@ impl State {
             "id_token": self.sign(&kid, &id),
             "refresh_token": refresh,
             "token_type": "Bearer",
-            "expires_in": 300,
+            "expires_in": self.lifetime.load(Ordering::Relaxed).max(0),
             "refresh_expires_in": 1800,
         })
+    }
+
+    /// Where the authorization endpoint sends the signed-in user for
+    /// `query`.
+    fn authorize(&self, query: &BTreeMap<String, String>) -> Option<String> {
+        let ok = query.get("response_type").map(String::as_str) == Some("code")
+            && query.get("client_id").map(String::as_str) == Some(CLIENT)
+            && query.get("code_challenge_method").map(String::as_str) == Some("S256");
+        if !ok {
+            return None;
+        }
+        let code = format!("c{}", self.issued.fetch_add(1, Ordering::Relaxed));
+        let grant = Grant {
+            nonce: query.get("nonce")?.clone(),
+            challenge: query.get("code_challenge")?.clone(),
+            redirect: query.get("redirect_uri")?.clone(),
+        };
+        let location = format!(
+            "{}?code={code}&state={}",
+            grant.redirect,
+            query.get("state")?
+        );
+        self.codes.lock().unwrap().insert(code, grant);
+        Some(location)
     }
 
     async fn answer(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -177,27 +203,14 @@ impl State {
                     .collect();
                 json(200, json!({ "keys": jwks }))
             }
-            "/authorize" => {
-                let ok = query.get("response_type").map(String::as_str) == Some("code")
-                    && query.get("client_id").map(String::as_str) == Some(CLIENT)
-                    && query.get("code_challenge_method").map(String::as_str) == Some("S256");
-                if !ok {
-                    return json(400, json!({"error": "invalid_request"}));
-                }
-                let code = format!("c{}", self.issued.fetch_add(1, Ordering::Relaxed));
-                let grant = Grant {
-                    nonce: query["nonce"].clone(),
-                    challenge: query["code_challenge"].clone(),
-                    redirect: query["redirect_uri"].clone(),
-                };
-                let location = format!("{}?code={code}&state={}", grant.redirect, query["state"]);
-                self.codes.lock().unwrap().insert(code, grant);
-                Response::builder()
+            "/authorize" => match self.authorize(&query) {
+                Some(location) => Response::builder()
                     .status(302)
                     .header(header::LOCATION, location)
                     .body(Full::default())
-                    .unwrap()
-            }
+                    .unwrap(),
+                None => json(400, json!({"error": "invalid_request"})),
+            },
             "/token" => {
                 let body = req.into_body().collect().await.unwrap().to_bytes();
                 let form = pairs(std::str::from_utf8(&body).unwrap());
@@ -268,6 +281,7 @@ impl TestIssuer {
         let state = Arc::new(State {
             url: url.clone(),
             roles: Mutex::new(vec!["fn-operator".into()]),
+            lifetime: AtomicI64::new(300),
             ..State::default()
         });
         let issuer = TestIssuer {
@@ -334,6 +348,17 @@ impl TestIssuer {
     /// From now on, the keys answer 503.
     pub fn down(&self) {
         self.state.down.store(true, Ordering::Relaxed);
+    }
+
+    /// Where the authorization endpoint at `url` sends the signed-in user.
+    pub fn authorize(&self, url: &str) -> String {
+        let (_, query) = url.split_once('?').unwrap();
+        self.state.authorize(&pairs(query)).unwrap()
+    }
+
+    /// Seconds from issue to the exp of the tokens issued from now on.
+    pub fn set_lifetime(&self, seconds: i64) {
+        self.state.lifetime.store(seconds, Ordering::Relaxed);
     }
 
     /// The roles of the user signed in at the issuer, from now on.

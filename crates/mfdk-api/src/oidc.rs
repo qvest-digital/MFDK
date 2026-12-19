@@ -215,9 +215,6 @@ fn claims(keys: &Keys, token: &str, now: u64) -> Result<Value, Invalid> {
     if !tried.contains(&true) {
         return Err(Invalid::Signature);
     }
-    if !claims["nonce"].is_null() || claims["typ"] == "ID" {
-        return Err(Invalid::NotAccessToken);
-    }
     let exp = claims["exp"].as_u64().ok_or(Invalid::Malformed)?;
     if now > exp.saturating_add(LEEWAY) {
         return Err(Invalid::Expired);
@@ -249,6 +246,9 @@ pub fn verify(
     now: u64,
 ) -> Result<Principal, Invalid> {
     let claims = claims(keys, token, now)?;
+    if !claims["nonce"].is_null() || claims["typ"] == "ID" {
+        return Err(Invalid::NotAccessToken);
+    }
     if claims["iss"] != settings.issuer.as_str() {
         return Err(Invalid::Issuer);
     }
@@ -276,6 +276,31 @@ pub fn verify(
         roles: roles(settings, &claims),
         ..Principal::default()
     })
+}
+
+/// The claims of an ID `token` issued to this client for `nonce`,
+/// verified with `keys` at `now` in Unix seconds.
+pub fn verify_id(
+    settings: &Settings,
+    keys: &Keys,
+    token: &str,
+    nonce: &str,
+    now: u64,
+) -> Result<Value, Invalid> {
+    let claims = claims(keys, token, now)?;
+    if claims["iss"] != settings.issuer.as_str() {
+        return Err(Invalid::Issuer);
+    }
+    let azp = claims["azp"].as_str();
+    if !holds_audience(&claims["aud"], &settings.client_id)
+        || azp.is_some_and(|a| a != settings.client_id)
+    {
+        return Err(Invalid::Party);
+    }
+    if claims["nonce"] != nonce || claims["sub"].as_str().is_none() {
+        return Err(Invalid::NotAccessToken);
+    }
+    Ok(claims)
 }
 
 /// The ranked roles, least powerful first.
@@ -565,6 +590,31 @@ mod tests {
         s.default_role = Some("viewer".into());
         assert_eq!(roles(&s, &at(json!(["x"]))), ["viewer"]);
         assert_eq!(roles(&s, &at(json!(["fn-preempt"]))), ["viewer", "preempt"]);
+    }
+
+    // An ID token proves a sign-in to this client for this nonce only.
+    #[test]
+    fn an_id_token_is_checked_for_its_client_and_nonce() {
+        let (pair, jwks) = es256("k1");
+        let keys = Keys::parse(&jwks);
+        let mut c = access();
+        c["typ"] = json!("ID");
+        c["aud"] = json!("mfdk");
+        c["nonce"] = json!("n1");
+        let s = settings();
+        let token = sign(&pair, &header(), &c);
+        assert_eq!(
+            verify_id(&s, &keys, &token, "n1", NOW).unwrap()["sub"],
+            "u1"
+        );
+        assert_eq!(
+            verify_id(&s, &keys, &token, "n2", NOW),
+            Err(Invalid::NotAccessToken)
+        );
+        assert_eq!(verify(&s, &keys, &token, NOW), Err(Invalid::NotAccessToken));
+        c["aud"] = json!("other");
+        let token = sign(&pair, &header(), &c);
+        assert_eq!(verify_id(&s, &keys, &token, "n1", NOW), Err(Invalid::Party));
     }
 
     #[test]

@@ -173,6 +173,7 @@ for the others.
 | `not_applied` | 503 | yes | |
 | `not_serving` | 503 | yes | |
 | `not_commitable` | 503 | yes | |
+| `issuer_unreachable` | 503 | yes | sign-in only |
 
 ## OpenAPI
 

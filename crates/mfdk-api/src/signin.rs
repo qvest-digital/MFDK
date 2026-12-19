@@ -1,0 +1,626 @@
+//! Browser sign-in, the function being its own backend: the browser
+//! holds sealed cookies and no token, and every replica holding the
+//! session keys serves each step.
+//!
+//! ```text
+//! GET /auth/login?return=/p   login cookie: state, nonce, PKCE verifier, return
+//!                             -> 302 the issuer's authorization endpoint
+//! GET /auth/callback          state equal, code exchanged with the verifier,
+//!                             ID token for the nonce, role of the access token
+//!                             -> session cookie, 302 the return path
+//! GET /auth/session           {sub, name, role, ends, renewBy}; past renewBy
+//!                             the refresh token renews the session and role
+//! GET /auth/logout            session revoked on this replica, cookie cleared
+//!                             -> 302 the issuer's end-session endpoint
+//! ```
+//!
+//! A request takes a session until its `renewBy`; a state change needs
+//! the function's own origin. A bearer token, valid or not, leaves the
+//! cookies unread.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::{Method, Response, Uri, header};
+use mfdk_replica::entry::Principal;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::digest::{SHA256, digest};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{Value, json};
+
+use crate::issuer::{Issuer, bearer, now};
+use crate::{Answer, Authenticator, HeaderMap, Problem, problem};
+
+pub const LOGIN_COOKIE: &str = "__Host-mfdk_login";
+pub const SESSION_COOKIE: &str = "__Host-mfdk_session";
+
+/// Seconds a sign-in at the issuer may take.
+pub const LOGIN_TTL: u64 = 600;
+
+/// Seconds a session lasts that cannot be renewed.
+pub const SESSION_TTL: u64 = 8 * 3600;
+
+/// Seconds a renewable session lasts when the issuer names no end.
+pub const RENEW_TTL: u64 = 12 * 3600;
+
+/// Seconds a session lasts at most from its sign-in.
+pub const MAX_SESSION: u64 = 7 * 24 * 3600;
+
+/// Seconds past its `renewBy` a session holds while the issuer cannot be
+/// reached to renew it.
+pub const RENEW_GRACE: u64 = 15 * 60;
+
+/// The largest session cookie; a larger one drops its refresh token and
+/// cannot be renewed.
+pub const MAX_COOKIE: usize = 3800;
+
+/// The sessions signed out on a replica that it remembers.
+pub const MAX_REVOKED: usize = 65_536;
+
+/// What sign-in needs beside the issuer.
+#[derive(Clone, Debug, Default)]
+pub struct Session {
+    /// The function's public origin, `https://<host>`.
+    pub origin: String,
+    /// The client secret.
+    pub secret: String,
+    /// The scopes asked for, separated by spaces.
+    pub scopes: String,
+    /// What cookies are sealed for: `<namespace>/<release>`.
+    pub context: String,
+}
+
+/// The keys cookies are sealed with, by kid: the greatest kid seals, and
+/// every key opens.
+#[derive(Default)]
+pub struct Keyring(BTreeMap<String, LessSafeKey>);
+
+impl Keyring {
+    /// A keyring of `keys`, each kid of ASCII letters, digits, `-` and `_`,
+    /// each key at least 32 bytes.
+    pub fn new(keys: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Keyring, String> {
+        let mut ring = BTreeMap::new();
+        for (kid, key) in keys {
+            let named = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+            if kid.is_empty() || !kid.bytes().all(named) {
+                return Err(format!("session key {kid:?}: not a kid"));
+            }
+            if key.len() < 32 {
+                return Err(format!("session key {kid}: shorter than 32 bytes"));
+            }
+            let aead = UnboundKey::new(&AES_256_GCM, digest(&SHA256, &key).as_ref())
+                .map_err(|_| format!("session key {kid}: refused"))?;
+            ring.insert(kid, LessSafeKey::new(aead));
+        }
+        Ok(Keyring(ring))
+    }
+
+    fn seal(&self, aad: &str, value: &Value) -> Option<String> {
+        let (kid, key) = self.0.last_key_value()?;
+        let mut nonce = [0; NONCE_LEN];
+        SystemRandom::new().fill(&mut nonce).ok()?;
+        let mut data = value.to_string().into_bytes();
+        let n = Nonce::assume_unique_for_key(nonce);
+        key.seal_in_place_append_tag(n, Aad::from(aad), &mut data)
+            .ok()?;
+        let mut sealed = nonce.to_vec();
+        sealed.extend(data);
+        Some(format!("{kid}.{}", URL_SAFE_NO_PAD.encode(sealed)))
+    }
+
+    fn open(&self, aad: &str, cookie: &str) -> Option<Value> {
+        let (kid, sealed) = cookie.split_once('.')?;
+        let key = self.0.get(kid)?;
+        let mut nonce = URL_SAFE_NO_PAD.decode(sealed).ok()?;
+        if nonce.len() < NONCE_LEN {
+            return None;
+        }
+        let mut data = nonce.split_off(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(&nonce).ok()?;
+        let plain = key.open_in_place(nonce, Aad::from(aad), &mut data).ok()?;
+        serde_json::from_slice(plain).ok()
+    }
+}
+
+fn random() -> Option<String> {
+    let mut bytes = [0; 32];
+    SystemRandom::new().fill(&mut bytes).ok()?;
+    Some(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Whether `a` and `b` are equal, in a time that depends on their length
+/// only.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// `s` with every byte but the unreserved ones percent-encoded.
+fn escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn unescape(s: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let hex = [bytes.next()?, bytes.next()?];
+                u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+            }
+            b => b,
+        });
+    }
+    String::from_utf8(out).ok()
+}
+
+fn query(uri: &Uri) -> BTreeMap<String, String> {
+    let q = uri.query().unwrap_or_default();
+    q.split('&')
+        .filter_map(|p| p.split_once('='))
+        .filter_map(|(k, v)| Some((unescape(k)?, unescape(v)?)))
+        .collect()
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let all = headers.get_all(header::COOKIE).into_iter();
+    all.filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| v)
+}
+
+fn set_cookie(name: &str, value: &str, max_age: u64) -> String {
+    format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}")
+}
+
+fn with_cookies(mut response: Response<Full<Bytes>>, cookies: &[String]) -> Response<Full<Bytes>> {
+    for c in cookies {
+        if let Ok(v) = c.parse() {
+            response.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    let no_store = header::HeaderValue::from_static("no-store");
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, no_store);
+    response
+}
+
+fn redirect(location: &str, cookies: &[String]) -> Response<Full<Bytes>> {
+    let response = Response::builder()
+        .status(302)
+        .header(header::LOCATION, location)
+        .body(Full::default())
+        .unwrap_or_default();
+    with_cookies(response, cookies)
+}
+
+fn refused(detail: &str, cookies: &[String]) -> Response<Full<Bytes>> {
+    with_cookies(
+        problem(&Problem::new("unauthenticated").detail(detail)),
+        cookies,
+    )
+}
+
+fn unreachable(detail: String) -> Response<Full<Bytes>> {
+    problem(&Problem::new("issuer_unreachable").detail(detail))
+}
+
+/// How an exchange at the token endpoint failed.
+enum Exchange {
+    /// The issuer refused the grant.
+    Refused(String),
+    Unreachable(String),
+}
+
+/// Bearer tokens and browser sign-in.
+pub struct SignIn {
+    issuer: Issuer,
+    session: Session,
+    keys: Mutex<Keyring>,
+    /// The sessions signed out here, until their end.
+    revoked: Mutex<BTreeMap<String, u64>>,
+}
+
+impl SignIn {
+    pub fn new(issuer: Issuer, session: Session, keys: Keyring) -> SignIn {
+        SignIn {
+            issuer,
+            session,
+            keys: Mutex::new(keys),
+            revoked: Mutex::default(),
+        }
+    }
+
+    /// Replaces the keys cookies are sealed with.
+    pub fn set_keys(&self, keys: Keyring) {
+        *self.keys.lock().unwrap() = keys;
+    }
+
+    fn aad(&self, what: &str) -> String {
+        format!("mfdk-{what}:v1:{}", self.session.context)
+    }
+
+    fn redirect_uri(&self) -> String {
+        format!("{}/auth/callback", self.session.origin)
+    }
+
+    fn clear(name: &str) -> String {
+        set_cookie(name, "", 0)
+    }
+
+    /// The open, unrevoked, unended session `headers` carry.
+    fn session_of(&self, headers: &HeaderMap) -> Option<Value> {
+        let sealed = cookie(headers, SESSION_COOKIE)?;
+        let s = self
+            .keys
+            .lock()
+            .unwrap()
+            .open(&self.aad("session"), sealed)?;
+        let revoked = self
+            .revoked
+            .lock()
+            .unwrap()
+            .contains_key(s["sid"].as_str()?);
+        (!revoked && now() < s["ends"].as_u64()?).then_some(s)
+    }
+
+    fn principal_of(&self, s: &Value) -> Principal {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        Principal {
+            iss: text(&s["iss"]),
+            sub: text(&s["sub"]),
+            client_id: self.issuer.settings().client_id.clone(),
+            roles: s["roles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(text)
+                .collect(),
+            ..Principal::default()
+        }
+    }
+
+    /// The cookie of session `s`. A cookie larger than [`MAX_COOKIE`]
+    /// drops the refresh token and lasts [`SESSION_TTL`] from sign-in.
+    fn seal_session(&self, s: &mut Value) -> Option<String> {
+        let keys = self.keys.lock().unwrap();
+        let aad = self.aad("session");
+        let mut sealed = keys.seal(&aad, s)?;
+        if sealed.len() > MAX_COOKIE {
+            let ends = s["signed_in"].as_u64()? + SESSION_TTL;
+            s["refresh"] = Value::Null;
+            s["ends"] = json!(ends);
+            s["inner_exp"] = json!(ends);
+            sealed = keys.seal(&aad, s)?;
+        }
+        let max_age = s["ends"].as_u64()?.saturating_sub(now());
+        Some(set_cookie(SESSION_COOKIE, &sealed, max_age))
+    }
+
+    /// The tokens the issuer answers `grant` with, as this client.
+    async fn exchange(&self, grant: &[(&str, &str)]) -> Result<Value, Exchange> {
+        let m = self
+            .issuer
+            .metadata()
+            .await
+            .map_err(Exchange::Unreachable)?;
+        let url = m["token_endpoint"]
+            .as_str()
+            .ok_or_else(|| Exchange::Unreachable("no token_endpoint".into()))?;
+        let client = [
+            ("client_id", self.issuer.settings().client_id.as_str()),
+            ("client_secret", self.session.secret.as_str()),
+        ];
+        let form: Vec<String> = client
+            .iter()
+            .chain(grant)
+            .map(|(k, v)| format!("{k}={}", escape(v)))
+            .collect();
+        let call = self.issuer.call(Method::POST, url, Some(form.join("&")));
+        match call.await {
+            Ok((status, tokens)) if status.is_success() => Ok(tokens),
+            Ok((status, e)) if status.is_client_error() => Err(Exchange::Refused(format!(
+                "{status} {}",
+                e["error"].as_str().unwrap_or_default()
+            ))),
+            Ok((status, _)) => Err(Exchange::Unreachable(format!("{url}: {status}"))),
+            Err(e) => Err(Exchange::Unreachable(e)),
+        }
+    }
+
+    /// When a session renewed at `now` with `tokens` ends.
+    fn ends(tokens: &Value, signed_in: u64, now: u64) -> u64 {
+        let renew = tokens["refresh_expires_in"].as_u64().unwrap_or(RENEW_TTL);
+        (now + renew).min(signed_in + MAX_SESSION)
+    }
+
+    async fn login(&self, uri: &Uri) -> Response<Full<Bytes>> {
+        let q = query(uri);
+        let back = q
+            .get("return")
+            .filter(|r| r.starts_with('/') && !r.starts_with("//") && !r.contains('\\'))
+            .map_or("/", String::as_str);
+        let m = match self.issuer.metadata().await {
+            Ok(m) => m,
+            Err(e) => return unreachable(e),
+        };
+        let Some(endpoint) = m["authorization_endpoint"].as_str() else {
+            return unreachable("no authorization_endpoint".into());
+        };
+        let (Some(state), Some(nonce), Some(verifier)) = (random(), random(), random()) else {
+            return problem(&Problem::new("internal").detail("no randomness"));
+        };
+        let login = json!({
+            "state": state, "nonce": nonce, "verifier": verifier,
+            "return": back, "exp": now() + LOGIN_TTL,
+        });
+        let Some(sealed) = self.keys.lock().unwrap().seal(&self.aad("login"), &login) else {
+            return problem(&Problem::new("internal").detail("no session key"));
+        };
+        let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()));
+        let sep = if endpoint.contains('?') { '&' } else { '?' };
+        let location = format!(
+            "{endpoint}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}\
+             &state={state}&nonce={nonce}&code_challenge={challenge}&code_challenge_method=S256",
+            escape(&self.issuer.settings().client_id),
+            escape(&self.redirect_uri()),
+            escape(&self.session.scopes),
+        );
+        redirect(&location, &[set_cookie(LOGIN_COOKIE, &sealed, LOGIN_TTL)])
+    }
+
+    async fn callback(&self, uri: &Uri, headers: &HeaderMap) -> Response<Full<Bytes>> {
+        let clear = [Self::clear(LOGIN_COOKIE)];
+        let q = query(uri);
+        let login = cookie(headers, LOGIN_COOKIE)
+            .and_then(|c| self.keys.lock().unwrap().open(&self.aad("login"), c))
+            .filter(|l| l["exp"].as_u64().is_some_and(|exp| now() <= exp));
+        let Some(login) = login else {
+            return refused("no sign-in in progress", &clear);
+        };
+        let field = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let state = q.get("state").map_or("", String::as_str);
+        if !same(state, &field(&login["state"])) {
+            return refused("the sign-in state does not match", &clear);
+        }
+        if let Some(e) = q.get("error") {
+            return refused(&format!("the issuer refused the sign-in: {e}"), &clear);
+        }
+        let code = q.get("code").map_or("", String::as_str);
+        let grant = [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &self.redirect_uri()),
+            ("code_verifier", &field(&login["verifier"])),
+        ];
+        let tokens = match self.exchange(&grant).await {
+            Ok(t) => t,
+            Err(Exchange::Refused(e)) => return refused(&e, &clear),
+            Err(Exchange::Unreachable(e)) => return unreachable(e),
+        };
+        let id_token = tokens["id_token"].as_str().unwrap_or_default();
+        let Ok(id) = self
+            .issuer
+            .verify_id(id_token, &field(&login["nonce"]))
+            .await
+        else {
+            return refused("the ID token does not verify", &clear);
+        };
+        let access = tokens["access_token"].as_str().unwrap_or_default();
+        let p = match self.issuer.verify(access).await {
+            Ok(p) => p,
+            Err(e) => return refused(&format!("the access token: {e:?}"), &clear),
+        };
+        let now = now();
+        let name = ["name", "preferred_username", "sub"]
+            .iter()
+            .find_map(|n| id[n].as_str())
+            .unwrap_or_default();
+        let (Some(sid), Some(inner_exp)) = (random(), id["exp"].as_u64()) else {
+            return refused("the ID token has no exp", &clear);
+        };
+        let refresh = tokens["refresh_token"].as_str();
+        let ends = match refresh {
+            Some(_) => Self::ends(&tokens, now, now),
+            None => now + SESSION_TTL,
+        };
+        let mut s = json!({
+            "sid": sid, "iss": p.iss, "sub": p.sub, "name": name, "roles": p.roles,
+            "inner_exp": if refresh.is_some() { inner_exp } else { ends },
+            "signed_in": now, "renewed_at": now, "ends": ends, "refresh": refresh,
+        });
+        let Some(session) = self.seal_session(&mut s) else {
+            return problem(&Problem::new("internal").detail("no session key"));
+        };
+        redirect(
+            &field(&login["return"]),
+            &[session, Self::clear(LOGIN_COOKIE)],
+        )
+    }
+
+    async fn current(&self, headers: &HeaderMap) -> Response<Full<Bytes>> {
+        let clear = [Self::clear(SESSION_COOKIE)];
+        let Some(mut s) = self.session_of(headers) else {
+            return refused("signed out", &clear);
+        };
+        let (now, renew_by) = (now(), s["inner_exp"].as_u64().unwrap_or_default());
+        let mut cookies = Vec::new();
+        if now >= renew_by {
+            let refresh = s["refresh"].as_str().unwrap_or_default().to_owned();
+            let grant = [("grant_type", "refresh_token"), ("refresh_token", &refresh)];
+            match self.exchange(&grant).await {
+                Ok(tokens) => {
+                    let access = tokens["access_token"].as_str().unwrap_or_default();
+                    let Ok(p) = self.issuer.verify(access).await else {
+                        return refused("the renewed access token does not verify", &clear);
+                    };
+                    let signed_in = s["signed_in"].as_u64().unwrap_or(now);
+                    let lifetime = tokens["expires_in"].as_u64().unwrap_or_default();
+                    s["roles"] = json!(p.roles);
+                    s["inner_exp"] = json!(now + lifetime);
+                    s["renewed_at"] = json!(now);
+                    s["ends"] = json!(Self::ends(&tokens, signed_in, now));
+                    if let Some(r) = tokens["refresh_token"].as_str() {
+                        s["refresh"] = json!(r);
+                    }
+                    let Some(c) = self.seal_session(&mut s) else {
+                        return problem(&Problem::new("internal").detail("no session key"));
+                    };
+                    cookies.push(c);
+                }
+                Err(Exchange::Unreachable(_)) if now < renew_by + RENEW_GRACE => {}
+                Err(Exchange::Refused(e) | Exchange::Unreachable(e)) => {
+                    return refused(&format!("the session was not renewed: {e}"), &clear);
+                }
+            }
+        }
+        let body = json!({
+            "sub": s["sub"], "name": s["name"], "role": s["roles"][0],
+            "ends": s["ends"], "renewBy": s["inner_exp"],
+        });
+        let response = Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap_or_default();
+        with_cookies(response, &cookies)
+    }
+
+    async fn logout(&self, headers: &HeaderMap) -> Response<Full<Bytes>> {
+        if let Some(s) = self.session_of(headers) {
+            let mut revoked = self.revoked.lock().unwrap();
+            let sid = s["sid"].as_str().unwrap_or_default().to_owned();
+            revoked.insert(sid, s["ends"].as_u64().unwrap_or_default());
+            if revoked.len() > MAX_REVOKED
+                && let Some(first) = revoked.iter().min_by_key(|(_, ends)| **ends)
+            {
+                let first = first.0.clone();
+                revoked.remove(&first);
+            }
+        }
+        let back = format!("{}/", self.session.origin);
+        let location = match self.issuer.metadata().await {
+            Ok(m) => match m["end_session_endpoint"].as_str() {
+                Some(end) => format!(
+                    "{end}{}client_id={}&post_logout_redirect_uri={}",
+                    if end.contains('?') { '&' } else { '?' },
+                    escape(&self.issuer.settings().client_id),
+                    escape(&back),
+                ),
+                None => back,
+            },
+            Err(_) => back,
+        };
+        redirect(&location, &[Self::clear(SESSION_COOKIE)])
+    }
+
+    /// Whether a request carrying `headers` comes from the function's
+    /// own origin.
+    fn same_origin(&self, headers: &HeaderMap) -> bool {
+        match headers.get(header::ORIGIN) {
+            Some(origin) => origin == self.session.origin.as_str(),
+            None => headers
+                .get("sec-fetch-site")
+                .is_some_and(|v| v == "same-origin"),
+        }
+    }
+}
+
+impl Authenticator for SignIn {
+    fn principal<'a>(
+        &'a self,
+        method: &'a Method,
+        headers: &'a HeaderMap,
+    ) -> Answer<'a, Option<Principal>> {
+        Box::pin(async move {
+            if let Some(token) = bearer(headers) {
+                return self.issuer.verify(token).await.ok();
+            }
+            let s = self.session_of(headers)?;
+            if now() >= s["inner_exp"].as_u64()? {
+                return None;
+            }
+            let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+            if !safe && !self.same_origin(headers) {
+                return None;
+            }
+            Some(self.principal_of(&s))
+        })
+    }
+
+    fn sign_in<'a>(
+        &'a self,
+        uri: &'a Uri,
+        headers: &'a HeaderMap,
+    ) -> Option<Answer<'a, Response<Full<Bytes>>>> {
+        let answer: Answer<'a, Response<Full<Bytes>>> = match uri.path() {
+            "/auth/login" => Box::pin(self.login(uri)),
+            "/auth/callback" => Box::pin(self.callback(uri, headers)),
+            "/auth/session" => Box::pin(self.current(headers)),
+            "/auth/logout" => Box::pin(self.logout(headers)),
+            _ => return None,
+        };
+        Some(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keyring(kids: &[&str]) -> Keyring {
+        Keyring::new(
+            kids.iter()
+                .map(|k| ((*k).to_owned(), k.repeat(32).into_bytes())),
+        )
+        .unwrap()
+    }
+
+    // The newest key seals; an older one still opens what it sealed, and
+    // a cookie opens only for what it was sealed for.
+    #[test]
+    fn a_cookie_opens_with_its_key_for_its_context() {
+        let old = keyring(&["a"]);
+        let sealed = old.seal("ctx", &json!({"x": 1})).unwrap();
+        assert!(sealed.starts_with("a."));
+        let both = keyring(&["a", "b"]);
+        assert_eq!(both.open("ctx", &sealed), Some(json!({"x": 1})));
+        assert!(both.seal("ctx", &json!(1)).unwrap().starts_with("b."));
+        assert_eq!(both.open("other", &sealed), None);
+        assert_eq!(keyring(&["b"]).open("ctx", &sealed), None);
+        let mut forged = sealed.clone();
+        forged.push('A');
+        assert_eq!(both.open("ctx", &forged), None);
+    }
+
+    #[test]
+    fn a_keyring_refuses_short_keys_and_odd_kids() {
+        assert!(Keyring::new([("k".to_owned(), vec![0; 31])]).is_err());
+        assert!(Keyring::new([("k.1".to_owned(), vec![0; 32])]).is_err());
+        assert!(Keyring::new([("k-1_a".to_owned(), vec![0; 32])]).is_ok());
+    }
+
+    #[test]
+    fn query_values_round_trip_through_escape() {
+        let v = "https://h/auth/callback?a=b c&d";
+        let uri: Uri = format!("/x?v={}&w=1", escape(v)).parse().unwrap();
+        let q = query(&uri);
+        assert_eq!((q["v"].as_str(), q["w"].as_str()), (v, "1"));
+        assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
+    }
+}

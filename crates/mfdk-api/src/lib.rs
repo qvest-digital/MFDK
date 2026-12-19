@@ -26,6 +26,7 @@ pub mod issuer;
 pub mod oidc;
 pub mod openapi;
 pub mod problem;
+pub mod signin;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -655,7 +656,7 @@ fn json_response(status: u16, body: &Value) -> Response<Full<Bytes>> {
     respond(status, "application/json", body)
 }
 
-fn problem(p: &Problem) -> Response<Full<Bytes>> {
+pub(crate) fn problem(p: &Problem) -> Response<Full<Bytes>> {
     let mut response = respond(p.status(), "application/problem+json", &p.body());
     if p.retryable() {
         // A replica not serving yet may serve on the next attempt.

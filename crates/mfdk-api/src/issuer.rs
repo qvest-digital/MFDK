@@ -115,11 +115,23 @@ impl Issuer {
 
     /// The principal of the bearer `token`, now.
     pub async fn verify(&self, token: &str) -> Result<Principal, Invalid> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let check = || oidc::verify(&self.settings, &self.keys.lock().unwrap(), token, now);
+        self.checked(|keys, now| oidc::verify(&self.settings, keys, token, now))
+            .await
+    }
+
+    /// The claims of the ID `token` issued for `nonce`, now.
+    pub async fn verify_id(&self, token: &str, nonce: &str) -> Result<Value, Invalid> {
+        self.checked(|keys, now| oidc::verify_id(&self.settings, keys, token, nonce, now))
+            .await
+    }
+
+    /// `check` with the keys held and the time now, again with the keys
+    /// fetched if it names a key not held.
+    async fn checked<T>(
+        &self,
+        check: impl Fn(&Keys, u64) -> Result<T, Invalid>,
+    ) -> Result<T, Invalid> {
+        let check = || check(&self.keys.lock().unwrap(), now());
         match check() {
             Err(Invalid::UnknownKey) => {
                 if let Err(e) = self.refresh().await {
@@ -188,6 +200,14 @@ impl Issuer {
             .await
             .map_err(|_| format!("{url}: no answer within {TIMEOUT:?}"))?
     }
+}
+
+/// The time in Unix seconds.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// The token of an `Authorization: Bearer` header.
