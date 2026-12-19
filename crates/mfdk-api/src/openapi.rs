@@ -28,16 +28,35 @@ pub const STATUSES: &[&str] = &[
 pub fn request_schema(entry: &Value, types: &Map<String, Value>) -> Result<Value, String> {
     let args = from_vocabulary(&json!({"struct": entry["args"]}), types)?;
     let args = args.json_schema().map_err(|e| e.to_string())?;
+    let declared = entry["timing"]["modes"].as_array().into_iter().flatten();
+    let modes: Vec<&str> = declared
+        .filter_map(|m| match m.as_str()? {
+            "immediate" => Some("activate_immediate"),
+            "absolute" => Some("activate_scheduled_absolute"),
+            "relative" => Some("activate_scheduled_relative"),
+            _ => None,
+        })
+        .collect();
+    // A request without an activation is immediate.
+    let mut required = vec!["args"];
+    if !modes.contains(&"activate_immediate") {
+        required.push("activation");
+    }
+    // A command declared `late: reject` is never stamped late.
+    let late = match entry["timing"]["late"].as_str() {
+        Some("reject") => json!(["reject"]),
+        _ => json!(["earliest", "reject"]),
+    };
     Ok(json!({
         "type": "object",
         "properties": {
             "args": args,
-            "activation": activation::schema(),
-            "late": {"enum": ["earliest", "reject"]},
+            "activation": activation::schema(&modes),
+            "late": {"enum": late},
             "expires": {"type": "string", "pattern": TIME_PATTERN},
             "preempt": {"type": "boolean"},
         },
-        "required": ["args"],
+        "required": required,
         "additionalProperties": false,
     }))
 }
@@ -107,9 +126,8 @@ fn command(name: &str, entry: &Value, schema: Value) -> Value {
         "too_many_in_flight",
         "not_applied",
     ]));
-    json!({"post": {
+    let mut operation = json!({
         "operationId": name,
-        "description": entry["description"],
         "parameters": [
             {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 256}},
             {"name": "Prefer", "in": "header", "schema": {"const": "respond-async"}},
@@ -125,7 +143,11 @@ fn command(name: &str, entry: &Value, schema: Value) -> Value {
         "x-mfdk-timing": entry["timing"],
         "x-mfdk-lock": entry["lock"],
         "x-mfdk-role": entry["role"],
-    }})
+    });
+    if let Some(description) = entry["description"].as_str() {
+        operation["description"] = json!(description);
+    }
+    json!({"post": operation})
 }
 
 /// The document for the component `component` of `descriptor`, and the
@@ -238,6 +260,9 @@ pub fn document(
                     "late_by": {"type": "integer"},
                     "restamps": {"type": "integer"},
                     "reason": {"type": "string"},
+                    "idem": {"type": "string"},
+                    "revision": {"type": "integer"},
+                    "cancellable_until": {"type": "string", "pattern": TIME_PATTERN},
                 },
                 "required": ["id", "name", "status", "activation"],
             },

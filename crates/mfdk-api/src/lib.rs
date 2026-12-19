@@ -4,10 +4,13 @@
 //!
 //! ```text
 //! POST /api/v1/commands/<name>
-//!   -> body at most 64 KiB          413 too_large
-//!   -> JSON, Idempotency-Key        400 malformed
-//!   -> schema of its operation      404 not_found, 422 schema
+//!   -> Idempotency-Key              400 malformed
 //!   -> 64 unanswered on the conn?   429 too_many_in_flight
+//!   -> body at most 64 KiB, JSON    413 too_large, 400 malformed
+//!   -> an established identity      401 unauthenticated
+//!   -> a declared command           404 not_found
+//!   -> its role, then its schema    403 forbidden, 422 schema
+//!   -> preempt with that role       403 forbidden
 //!   -> Backend::submit -> record    202 scheduled, 200 applied or unchanged,
 //!                                   422 refused_at_apply or expired
 //!                    -> problem     its status
@@ -106,6 +109,13 @@ pub struct Record {
     pub restamps: u8,
     /// Why it failed or was voided.
     pub reason: Option<String>,
+    /// The idempotency key it was sent under.
+    pub idem: Option<String>,
+    /// The log index of the entry that admitted it.
+    pub revision: Option<u64>,
+    /// The latest instant a cancel can still take it out, in TAI ns: an
+    /// estimate, its apply point less the lead it was stamped with.
+    pub cancellable_until: Option<u64>,
 }
 
 impl Record {
@@ -124,6 +134,15 @@ impl Record {
         if let Some(reason) = &self.reason {
             record["reason"] = json!(reason);
         }
+        if let Some(idem) = &self.idem {
+            record["idem"] = json!(idem);
+        }
+        if let Some(revision) = self.revision {
+            record["revision"] = json!(revision);
+        }
+        if let Some(t) = self.cancellable_until {
+            record["cancellable_until"] = json!(activation::format_time(t));
+        }
         record
     }
 }
@@ -141,12 +160,13 @@ pub trait Backend: Send + Sync + 'static {
         respond_async: bool,
     ) -> impl Future<Output = Result<Record, Problem>> + Send;
 
-    /// Cancels command `id`, sent by `principal`, and answers with the
-    /// target's record.
+    /// Cancels command `id`, sent by `principal` under the idempotency
+    /// key `key`, and answers with the target's record.
     fn cancel(
         &self,
         id: CommandId,
         principal: Principal,
+        key: Option<String>,
     ) -> impl Future<Output = Result<Record, Problem>> + Send;
 
     /// The record of command `id`.
@@ -171,6 +191,10 @@ struct Declared {
     args: Type,
     digest: CommandDigest,
     schema: jsonschema::Validator,
+    /// The late policy it declares, for a request that names none.
+    late: Late,
+    /// The role it is declared for.
+    role: String,
 }
 
 /// The documents the API serves and the checks of each command, built
@@ -179,6 +203,7 @@ pub struct Api {
     openapi: Value,
     describe: Value,
     commands: BTreeMap<String, Declared>,
+    authenticate: Authenticate,
 }
 
 fn digest(s: &str) -> Option<CommandDigest> {
@@ -193,8 +218,14 @@ fn digest(s: &str) -> Option<CommandDigest> {
 
 impl Api {
     /// The API of the component named `component` of `descriptor`, whose
-    /// digest is `digest`.
-    pub fn new(descriptor: &Value, component: &str, digest: &str) -> Result<Api, String> {
+    /// digest is `digest`, taking writes only from whom `authenticate`
+    /// establishes.
+    pub fn new(
+        descriptor: &Value,
+        component: &str,
+        digest: &str,
+        authenticate: Authenticate,
+    ) -> Result<Api, String> {
         let c = descriptor["components"]
             .as_array()
             .into_iter()
@@ -212,12 +243,19 @@ impl Api {
                 .ok_or_else(|| format!("command {name} has no digest"))?;
             let schema = jsonschema::draft202012::new(&schemas[name])
                 .map_err(|e| format!("command {name}: {e}"))?;
+            let late = match entry["timing"]["late"].as_str() {
+                Some("reject") => Late::Reject,
+                _ => Late::Earliest,
+            };
+            let role = entry["role"].as_str().unwrap_or("operator").to_owned();
             commands.insert(
                 name.clone(),
                 Declared {
                     args,
                     digest,
                     schema,
+                    late,
+                    role,
                 },
             );
         }
@@ -226,6 +264,7 @@ impl Api {
             openapi,
             describe,
             commands,
+            authenticate,
         })
     }
 
@@ -235,17 +274,22 @@ impl Api {
     }
 
     /// The request for the command `name` with JSON `body`, under the
-    /// idempotency key `key`.
+    /// idempotency key `key`, sent by `principal`: none is refused, and so
+    /// is one without the command's declared role, or without `preempt`
+    /// for a request that preempts.
     pub fn request(
         &self,
         name: &str,
         body: &[u8],
         key: Option<String>,
+        principal: Option<Principal>,
     ) -> Result<Request, Problem> {
+        let principal = principal.ok_or_else(|| Problem::new("unauthenticated"))?;
         let command = self
             .commands
             .get(name)
             .ok_or_else(|| Problem::new("not_found").detail(format!("no command {name}")))?;
+        let principal = authorised(Some(principal), &command.role)?;
         let body: Value = serde_json::from_slice(body)
             .map_err(|e| Problem::new("malformed").detail(e.to_string()))?;
         let errors: Vec<Value> = command
@@ -267,22 +311,24 @@ impl Api {
             ),
             None => None,
         };
+        let preempt = body["preempt"].as_bool().unwrap_or(false);
+        if preempt && !holds(&principal, PREEMPT_ROLE) {
+            return Err(Problem::new("forbidden").detail("preempt needs the preempt role"));
+        }
         Ok(Request {
             key,
-            principal: Principal {
-                via: Via::Http,
-                ..Principal::default()
-            },
+            principal,
             name: name.to_owned(),
             digest: command.digest,
             args,
             requested,
             late: match body["late"].as_str() {
                 Some("reject") => Late::Reject,
-                _ => Late::Earliest,
+                Some(_) => Late::Earliest,
+                None => command.late,
             },
             expires,
-            preempt: body["preempt"].as_bool().unwrap_or(false),
+            preempt,
         })
     }
 
@@ -350,6 +396,14 @@ impl Api {
         target: &str,
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
+        let principal = (self.authenticate)(req.headers());
+        let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
+            None => None,
+            Some(Ok(k)) if !k.is_empty() && k.len() <= MAX_KEY => Some(k.to_owned()),
+            Some(_) => {
+                return problem(&Problem::new("malformed").detail("Idempotency-Key"));
+            }
+        };
         if let Some(id) = target.strip_suffix(":cancel") {
             if method != Method::POST {
                 return not_allowed("POST");
@@ -357,14 +411,14 @@ impl Api {
             let Some(id) = parse_id(id) else {
                 return problem(&Problem::new("malformed").detail("no command id"));
             };
+            let principal = match authorised(principal, CANCEL_ROLE) {
+                Ok(p) => p,
+                Err(p) => return problem(&p),
+            };
             let Some(_slot) = Slot::take(in_flight) else {
                 return problem(&Problem::new("too_many_in_flight"));
             };
-            let principal = Principal {
-                via: Via::Http,
-                ..Principal::default()
-            };
-            return match backend.cancel(id, principal).await {
+            return match backend.cancel(id, principal, key).await {
                 Ok(record) => json_response(200, &record.json()),
                 Err(p) => problem(&p),
             };
@@ -378,13 +432,6 @@ impl Api {
         if method != Method::POST {
             return not_allowed("GET, POST");
         }
-        let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
-            None => None,
-            Some(Ok(k)) if !k.is_empty() && k.len() <= MAX_KEY => Some(k.to_owned()),
-            Some(_) => {
-                return problem(&Problem::new("malformed").detail("Idempotency-Key"));
-            }
-        };
         let respond_async = req
             .headers()
             .get_all("prefer")
@@ -400,7 +447,7 @@ impl Api {
             }
             Err(e) => return problem(&Problem::new("malformed").detail(e.to_string())),
         };
-        let request = match self.request(target, &body, key) {
+        let request = match self.request(target, &body, key, principal) {
             Ok(request) => request,
             Err(p) => return problem(&p),
         };
@@ -428,6 +475,38 @@ impl Api {
         }
         response
     }
+}
+
+/// The roles a command can be declared for, each holding those before it.
+const ROLES: [&str; 3] = ["viewer", "operator", "admin"];
+
+/// The role a cancel needs.
+const CANCEL_ROLE: &str = "operator";
+
+/// The role a request that preempts a lock needs beside the command's.
+const PREEMPT_ROLE: &str = "preempt";
+
+/// Says who sent a request, from its headers, once it is authenticated;
+/// `None` for a request whose identity is not established.
+pub type Authenticate = fn(&header::HeaderMap) -> Option<Principal>;
+
+/// Whether `principal` holds `role`, or a role that holds it.
+fn holds(principal: &Principal, role: &str) -> bool {
+    let rank = |r: &str| ROLES.iter().position(|x| *x == r);
+    principal.roles.iter().any(|r| match (rank(r), rank(role)) {
+        (Some(has), Some(needs)) => has >= needs,
+        _ => r == role,
+    })
+}
+
+/// `principal`, sent over HTTP, if there is one and it holds `role`.
+fn authorised(principal: Option<Principal>, role: &str) -> Result<Principal, Problem> {
+    let mut principal = principal.ok_or_else(|| Problem::new("unauthenticated"))?;
+    if !holds(&principal, role) {
+        return Err(Problem::new("forbidden").detail(format!("{role} needed")));
+    }
+    principal.via = Via::Http;
+    Ok(principal)
 }
 
 /// One unanswered command on a connection, released when dropped.

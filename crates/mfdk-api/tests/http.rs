@@ -39,6 +39,9 @@ fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
         late_by: 0,
         restamps: 0,
         reason: None,
+        idem: Some("k".into()),
+        revision: Some(9),
+        cancellable_until: Some(6_000_000_000),
     }
 }
 
@@ -62,7 +65,12 @@ impl Backend for Fake {
         Ok(record(1, &request.name, status, request.requested))
     }
 
-    async fn cancel(&self, id: CommandId, _: Principal) -> Result<Record, Problem> {
+    async fn cancel(
+        &self,
+        id: CommandId,
+        _: Principal,
+        _: Option<String>,
+    ) -> Result<Record, Problem> {
         if id == CommandId([1; 16]) {
             Ok(record(1, "jam", Status::Cancelled, Requested::Absolute(5)))
         } else {
@@ -99,8 +107,20 @@ impl Backend for Fake {
 }
 
 async fn start(fake: Fake) -> (String, Arc<Fake>) {
+    // Every request is the operator's: the identity is established below
+    // the API.
+    let operator = |_: &hyper::HeaderMap| {
+        Some(Principal {
+            roles: vec!["operator".into()],
+            ..Principal::default()
+        })
+    };
+    start_as(fake, operator).await
+}
+
+async fn start_as(fake: Fake, authenticate: mfdk_api::Authenticate) -> (String, Arc<Fake>) {
     let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
-    let api = Arc::new(Api::new(&descriptor, "tcgen", "sha256:00").unwrap());
+    let api = Arc::new(Api::new(&descriptor, "tcgen", "sha256:00", authenticate).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let fake = Arc::new(fake);
@@ -252,6 +272,9 @@ async fn records_cancels_and_reads_have_their_routes() {
     let one = "/api/v1/commands/01010101010101010101010101010101";
     let r = call(&addr, "GET", one, &[], "").await;
     assert_eq!((r.status, &r.body["name"]), (StatusCode::OK, &json!("jam")));
+    let (idem, revision) = (&r.body["idem"], &r.body["revision"]);
+    assert_eq!((idem, revision), (&json!("k"), &json!(9)));
+    assert_eq!(r.body["cancellable_until"], "6:0");
     let r = call(
         &addr,
         "GET",
@@ -373,4 +396,22 @@ async fn the_65th_unanswered_command_on_a_connection_is_refused() {
     }
     let res = post(&mut send.clone()).await.unwrap();
     assert_eq!(res.status(), StatusCode::ACCEPTED);
+}
+
+// Without an established identity, a command and a cancel are refused
+// 401 before they reach the backend, and reads still answer.
+#[tokio::test]
+async fn a_write_without_an_identity_is_refused() {
+    let (addr, _) = start_as(Fake::default(), |_| None).await;
+    let body = r#"{"args": {"tc_frames": 1}}"#;
+    let r = call(&addr, "POST", "/api/v1/commands/jam", &[], body).await;
+    assert_eq!(
+        (r.status, &r.body["code"]),
+        (StatusCode::UNAUTHORIZED, &json!("unauthenticated"))
+    );
+    let one = "/api/v1/commands/01010101010101010101010101010101";
+    let r = call(&addr, "POST", &format!("{one}:cancel"), &[], "").await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = call(&addr, "GET", one, &[], "").await;
+    assert_eq!(r.status, StatusCode::OK);
 }

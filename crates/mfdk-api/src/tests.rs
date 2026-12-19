@@ -4,7 +4,19 @@ const DESCRIPTOR: &str = include_str!("../../../examples/timecode/mfdk.descripto
 
 fn api() -> Api {
     let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
-    Api::new(&descriptor, "tcgen", "sha256:00").unwrap()
+    Api::new(&descriptor, "tcgen", "sha256:00", |_| None).unwrap()
+}
+
+/// A principal holding `roles`.
+fn with(roles: &[&str]) -> Option<Principal> {
+    Some(Principal {
+        roles: roles.iter().map(|r| r.to_string()).collect(),
+        ..Principal::default()
+    })
+}
+
+fn operator() -> Option<Principal> {
+    with(&["operator"])
 }
 
 fn commands() -> Vec<(String, Value)> {
@@ -89,7 +101,12 @@ fn the_server_checks_a_request_with_the_schema_it_serves() {
     let jam = served("jam");
     for (body, ok) in bodies {
         let bytes = body.to_string();
-        let checked = api.request("jam", bytes.as_bytes(), None);
+        let checked = api.request(
+            "jam",
+            bytes.as_bytes(),
+            None,
+            with(&["operator", "preempt"]),
+        );
         assert_eq!(checked.is_ok(), ok, "{body}");
         assert_eq!(jam.is_valid(&body), ok, "{body}");
         if !ok {
@@ -112,7 +129,12 @@ fn a_request_carries_what_the_body_asks_for() {
         "preempt": true,
     });
     let r = api
-        .request("jam", body.to_string().as_bytes(), Some("k1".into()))
+        .request(
+            "jam",
+            body.to_string().as_bytes(),
+            Some("k1".into()),
+            with(&["operator", "preempt"]),
+        )
         .unwrap();
     let entry = &commands().into_iter().find(|(n, _)| n == "jam").unwrap().1;
     assert_eq!(Some(r.digest), digest(entry["digest"].as_str().unwrap()));
@@ -128,7 +150,7 @@ fn a_request_carries_what_the_body_asks_for() {
         json!({"tc_frames": 90000})
     );
     let plain = api
-        .request("jam", br#"{"args": {"tc_frames": 1}}"#, None)
+        .request("jam", br#"{"args": {"tc_frames": 1}}"#, None, operator())
         .unwrap();
     assert_eq!(
         (plain.requested, plain.late, plain.expires, plain.preempt),
@@ -140,17 +162,21 @@ fn a_request_carries_what_the_body_asks_for() {
 fn an_unknown_command_or_a_body_that_is_no_json_is_refused() {
     let api = api();
     assert_eq!(
-        api.request("nope", b"{}", None).unwrap_err().code,
+        api.request("nope", b"{}", None, operator())
+            .unwrap_err()
+            .code,
         "not_found"
     );
     assert_eq!(
-        api.request("jam", b"{", None).unwrap_err().code,
+        api.request("jam", b"{", None, operator()).unwrap_err().code,
         "malformed"
     );
     let scheduled =
         br#"{"args": {"tc_frames": 1}, "activation": {"mode": "activate_scheduled_absolute"}}"#;
     assert_eq!(
-        api.request("jam", scheduled, None).unwrap_err().code,
+        api.request("jam", scheduled, None, operator())
+            .unwrap_err()
+            .code,
         "schema"
     );
 }
@@ -194,4 +220,43 @@ fn a_connection_holds_at_most_64_unanswered_commands() {
     drop(slots);
     assert!(Slot::take(&in_flight).is_some());
     assert_eq!(in_flight.load(Ordering::Acquire), 0);
+}
+
+// Only an established identity writes, holding the command's declared
+// role or one above it; preempting a lock needs the preempt role as well.
+#[test]
+fn a_request_needs_an_identity_with_the_declared_role() {
+    let api = api();
+    let body = br#"{"args": {"tc_frames": 1}}"#;
+    let code = |principal| api.request("jam", body, None, principal).unwrap_err().code;
+    assert_eq!(code(None), "unauthenticated");
+    assert_eq!(code(with(&["viewer"])), "forbidden");
+    let admin = api.request("jam", body, None, with(&["admin"])).unwrap();
+    assert_eq!(admin.principal.via, Via::Http);
+    let preempt = br#"{"args": {"tc_frames": 1}, "preempt": true}"#;
+    let refused = api.request("jam", preempt, None, operator()).unwrap_err();
+    assert_eq!(refused.code, "forbidden");
+    let both = with(&["operator", "preempt"]);
+    assert!(api.request("jam", preempt, None, both).unwrap().preempt);
+}
+
+// The served schema offers only the modes a command declares, and a
+// command declared `late: reject` is never stamped late, whether the
+// request names a policy or not.
+#[test]
+fn a_request_is_held_to_the_declared_timing() {
+    let mut descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
+    let timing = &mut descriptor["components"][0]["commands"]["jam"]["timing"];
+    timing["modes"] = json!(["absolute"]);
+    timing["late"] = json!("reject");
+    let api = Api::new(&descriptor, "tcgen", "sha256:00", |_| None).unwrap();
+    let request = |body: &str| api.request("jam", body.as_bytes(), None, operator());
+    let code = |body: &str| request(body).unwrap_err().code;
+    assert_eq!(code(r#"{"args": {"tc_frames": 1}}"#), "schema");
+    let immediate = r#"{"args": {"tc_frames": 1}, "activation": {"mode": "activate_immediate"}}"#;
+    assert_eq!(code(immediate), "schema");
+    let absolute = r#"{"args": {"tc_frames": 1}, "activation": {"mode": "activate_scheduled_absolute", "requested_time": "9:0"}}"#;
+    assert_eq!(request(absolute).unwrap().late, Late::Reject);
+    let earliest = r#"{"args": {"tc_frames": 1}, "activation": {"mode": "activate_scheduled_absolute", "requested_time": "9:0"}, "late": "earliest"}"#;
+    assert_eq!(code(earliest), "schema");
 }

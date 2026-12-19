@@ -16,16 +16,13 @@ use serde_json::{Value, json};
 /// The schema of an instant or a duration string.
 pub const TIME_PATTERN: &str = "^[0-9]+:[0-9]+$";
 
-/// The schema of the activation object.
-pub fn schema() -> Value {
+/// The schema of the activation object, offering the activation modes
+/// `modes`.
+pub fn schema(modes: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "mode": {"enum": [
-                "activate_immediate",
-                "activate_scheduled_absolute",
-                "activate_scheduled_relative",
-            ]},
+            "mode": {"enum": modes},
             "requested_time": {"type": ["string", "null"], "pattern": TIME_PATTERN},
         },
         "required": ["mode"],

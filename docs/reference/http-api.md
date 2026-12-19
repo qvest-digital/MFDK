@@ -33,7 +33,9 @@ A command id is 32 lowercase hex digits.
 }
 ```
 
-Only `args` is required. An instant is written as IS-05 writes one,
+Only `args` is required, and `activation` for a command that does not
+declare the immediate mode. The schema offers only the modes the command
+declares in `timing.modes`. An instant is written as IS-05 writes one,
 `<seconds>:<nanoseconds>` since the TAI epoch.
 
 | `activation.mode` | `requested_time` | Apply point |
@@ -42,7 +44,8 @@ Only `args` is required. An instant is written as IS-05 writes one,
 | `activate_scheduled_absolute` | an instant | that instant |
 | `activate_scheduled_relative` | a duration | that long after the receiving replica got it |
 
-`late` is `earliest` (the default) or `reject`; [Commands in the
+`late` is `earliest` or `reject`, by default what the command declares,
+and only `reject` for a command declared `late: reject`; [Commands in the
 log](../concepts/commands.md) says what each does, and what `expires`
 and `preempt` do.
 
@@ -54,12 +57,15 @@ The headers a command request reads:
 | `Prefer: respond-async` | answer once the command is admitted, without waiting for the reducer |
 
 ```text
-request -> body at most 64 KiB        413 too_large
-        -> JSON, Idempotency-Key      400 malformed
-        -> a declared command          404 not_found
-        -> its operation's schema     422 schema
+request -> Idempotency-Key                400 malformed
         -> 64 unanswered on the connection?  429 too_many_in_flight
-        -> the backend                the record, or a problem
+        -> body at most 64 KiB, JSON      413 too_large, 400 malformed
+        -> an established identity        401 unauthenticated
+        -> a declared command             404 not_found
+        -> the command's role             403 forbidden
+        -> its operation's schema         422 schema
+        -> preempt with the preempt role  403 forbidden
+        -> the backend                    the record, or a problem
 ```
 
 The body is checked against the request schema of the command's
@@ -87,6 +93,8 @@ A retryable problem carries `Retry-After`.
 | Code | Status | Retryable | Fields |
 | --- | --- | --- | --- |
 | `malformed` | 400 | no | |
+| `unauthenticated` | 401 | no | |
+| `forbidden` | 403 | no | |
 | `not_found` | 404 | no | |
 | `method_not_allowed` | 405 | no | `Allow` header |
 | `too_late` | 409 | no | |
@@ -99,10 +107,14 @@ A retryable problem carries `Retry-After`.
 | `idempotency_mismatch` | 422 | no | |
 | `idempotency_expired` | 422 | no | |
 | `refused_at_apply` | 422 | no | `record` |
+| `check` | 422 | no | |
 | `locked` | 423 | no | `pending`, `activation_time` |
 | `schedule_full` | 429 | yes | |
 | `too_many_in_flight` | 429 | yes | |
+| `internal` | 500 | no | the code the server failed to find |
 | `not_applied` | 503 | yes | |
+| `not_serving` | 503 | yes | |
+| `not_commitable` | 503 | yes | |
 
 ## OpenAPI
 
@@ -120,3 +132,29 @@ extensions carry the declaration from the descriptor:
 | `x-mfdk-timing` | its apply modes, late policy and `maxAheadMs` |
 | `x-mfdk-lock` | `none` or `scheduled` |
 | `x-mfdk-role` | the role it needs |
+
+## Identity and roles
+
+The API takes writes only from an identity that the function given to
+`Api::new` establishes from the request's headers; without one, a
+command and a cancel are refused 401. Reads need none. A command needs
+the role it declares, or a role above it, in the order `viewer`,
+`operator`, `admin`; a cancel needs `operator`, and a request with
+`preempt: true` needs the role `preempt` as well.
+
+A cancel takes an `Idempotency-Key` as a command does.
+
+## Records
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `name`, `status` | the command, and where it stands |
+| `activation` | the requested activation and `activation_time`, the apply point |
+| `late_by`, `restamps` | how late it was stamped, how often it was restamped |
+| `reason` | why it failed or was voided |
+| `idem` | the idempotency key it was sent under |
+| `revision` | the log index of the entry that admitted it |
+| `cancellable_until` | its apply point less the lead it was stamped with: an estimate |
+
+A command voided or cancelled before it applied is answered 200 with
+its record, whose `status` says so.

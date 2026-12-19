@@ -14,6 +14,18 @@ use crate::activation::format_time;
 /// and its title.
 pub const REGISTRY: &[(&str, u16, bool, &str)] = &[
     ("malformed", 400, false, "The request is malformed"),
+    (
+        "unauthenticated",
+        401,
+        false,
+        "The request carries no valid identity",
+    ),
+    (
+        "forbidden",
+        403,
+        false,
+        "The identity lacks the role the request needs",
+    ),
     ("not_found", 404, false, "No such command or record"),
     (
         "method_not_allowed",
@@ -81,6 +93,7 @@ pub const REGISTRY: &[(&str, u16, bool, &str)] = &[
         false,
         "The reducer refused the command",
     ),
+    ("check", 422, false, "The command's check refused it"),
     (
         "locked",
         423,
@@ -99,7 +112,10 @@ pub const REGISTRY: &[(&str, u16, bool, &str)] = &[
         true,
         "The connection has 64 commands unanswered",
     ),
+    ("internal", 500, false, "The server failed"),
     ("not_applied", 503, true, "No leader took the command"),
+    ("not_serving", 503, true, "This replica serves no stream"),
+    ("not_commitable", 503, true, "This replica takes no writes"),
 ];
 
 /// A problem the API answers with.
@@ -114,12 +130,16 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// A problem with `code`, which must be in [`REGISTRY`].
+    /// A problem with `code`; a code not in [`REGISTRY`] answers
+    /// `internal`, naming it.
     pub fn new(code: &'static str) -> Problem {
-        debug_assert!(entry(code).is_some(), "unregistered code {code}");
+        let (code, detail) = match registered(code) {
+            Some(_) => (code, None),
+            None => ("internal", Some(format!("unregistered problem {code}"))),
+        };
         Problem {
             code,
-            detail: None,
+            detail,
             fields: Map::new(),
         }
     }
@@ -150,25 +170,22 @@ impl Problem {
 
     /// The HTTP status.
     pub fn status(&self) -> u16 {
-        entry(self.code).map_or(500, |e| e.1)
+        entry(self.code).1
     }
 
     /// Whether resending the same request may succeed.
     pub fn retryable(&self) -> bool {
-        entry(self.code).is_some_and(|e| e.2)
+        entry(self.code).2
     }
 
     /// The `application/problem+json` body.
     pub fn body(&self) -> Value {
-        let (_, status, retryable, title) = entry(self.code).unwrap_or(("", 500, false, ""));
+        let (code, status, retryable, title) = entry(self.code);
         let mut body = Map::new();
-        body.insert(
-            "type".into(),
-            json!(format!("urn:mfdk:problem:{}", self.code)),
-        );
+        body.insert("type".into(), json!(format!("urn:mfdk:problem:{code}")));
         body.insert("title".into(), json!(title));
         body.insert("status".into(), json!(status));
-        body.insert("code".into(), json!(self.code));
+        body.insert("code".into(), json!(code));
         body.insert("retryable".into(), json!(retryable));
         if let Some(detail) = &self.detail {
             body.insert("detail".into(), json!(detail));
@@ -178,8 +195,15 @@ impl Problem {
     }
 }
 
-fn entry(code: &str) -> Option<(&'static str, u16, bool, &'static str)> {
+fn registered(code: &str) -> Option<(&'static str, u16, bool, &'static str)> {
     REGISTRY.iter().copied().find(|e| e.0 == code)
+}
+
+/// The entry of `code`, or of `internal` when the code is not registered.
+fn entry(code: &str) -> (&'static str, u16, bool, &'static str) {
+    registered(code)
+        .or_else(|| registered("internal"))
+        .expect("internal is registered")
 }
 
 #[cfg(test)]
@@ -214,5 +238,26 @@ mod tests {
             })
         );
         assert!(Problem::new("not_applied").retryable());
+    }
+
+    // A code the registry lacks never panics and never answers an empty
+    // 500: it is the registered `internal`, naming the code.
+    #[test]
+    fn an_unregistered_code_answers_internal() {
+        let p = Problem::new("no_such_code");
+        assert_eq!((p.code, p.status()), ("internal", 500));
+        let body = p.body();
+        assert_eq!(body["type"], "urn:mfdk:problem:internal");
+        assert_eq!(body["title"], "The server failed");
+        assert_eq!(body["detail"], "unregistered problem no_such_code");
+        let raw = Problem {
+            code: "no_such_code",
+            detail: None,
+            fields: Map::new(),
+        };
+        assert_eq!(
+            (raw.status(), raw.body()["code"].clone()),
+            (500, json!("internal"))
+        );
     }
 }
