@@ -76,3 +76,6 @@ The documentation of the MFDK is indexed here, one entry per document.
   its metadata-only snapshot, its store bound, log cap and purge rule,
   `log_stranded` and a fresh incarnation, its readiness, and the static
   `mfdk-witness` binary.
+- [C ABI](reference/c-abi.md): `mfdk.h` and `libmfdk.so`, declaring a
+  function with field tables, running it, struct growth and the ABI
+  check, and building, installing and linking.

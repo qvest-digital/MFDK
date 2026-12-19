@@ -263,7 +263,7 @@ where
     let key = Key::new(
         name,
         Platform::host().triple,
-        [CONTENT_VERSION, F::COMPUTE_VERSION, state_version],
+        [CONTENT_VERSION, F::mfdk_compute_version(), state_version],
     );
     let outputs = plain
         .hashes

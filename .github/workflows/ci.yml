@@ -122,6 +122,14 @@ jobs:
           python3 -m unittest discover -s .github/scripts
           python3 .github/scripts/crate_versions.py
 
+      # Until a release exists, main's layout is the one to keep.
+      - name: The C ABI layout only grows
+        run: |
+          git fetch --depth=1 origin main
+          git show FETCH_HEAD:crates/mfdk-c/src/bindings.rs > "$RUNNER_TEMP/base.rs" ||
+            rm -f "$RUNNER_TEMP/base.rs"
+          python3 .github/scripts/abi_layout.py "$RUNNER_TEMP/base.rs" crates/mfdk-c/src/bindings.rs
+
       - name: The BOM matches its schema
         run: |
           set -u
@@ -450,8 +458,60 @@ jobs:
           "$RUNNER_TEMP/promtool" check rules mfdk.rules.yaml
           "$RUNNER_TEMP/promtool" test rules mfdk.rules.test.yaml
 
+  c-abi:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tools
+        run: >-
+          apt-get update && apt-get install -y --no-install-recommends
+          bindgen clang-22 cmake libclang-dev pkg-config rustfmt
+
+      - name: Bindings match mfdk.h
+        run: |
+          crates/mfdk-c/bindings.sh > "$RUNNER_TEMP/bindings.rs"
+          diff -u crates/mfdk-c/src/bindings.rs "$RUNNER_TEMP/bindings.rs"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: c-abi
+
+      - name: Build
+        run: cargo build --locked --release -p mfdk-c
+
+      - name: Exports are the functions of mfdk.h
+        run: |
+          grep -o 'pub fn mfdk_[a-z0-9_]*' crates/mfdk-c/src/bindings.rs |
+            cut -c 8- | sort > "$RUNNER_TEMP/declared"
+          nm -D --defined-only target/release/libmfdk_c.so |
+            awk '{ print $3 }' | sort > "$RUNNER_TEMP/exported"
+          diff -u "$RUNNER_TEMP/declared" "$RUNNER_TEMP/exported"
+
+      - name: The SONAME carries the ABI major
+        run: |
+          major=$(sed -n 's/^#define MFDK_ABI_MAJOR //p' crates/mfdk-c/include/mfdk.h)
+          readelf -d target/release/libmfdk_c.so |
+            grep -F "Library soname: [libmfdk.so.$major]"
+
+      - name: C tests
+        run: |
+          crates/mfdk-c/install.sh target/release/libmfdk_c.so "$RUNNER_TEMP/prefix"
+          cmake -S crates/mfdk-c/tests/c -B "$RUNNER_TEMP/build" \
+            -DCMAKE_C_COMPILER=clang-22 -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/prefix"
+          cmake --build "$RUNNER_TEMP/build"
+          ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
