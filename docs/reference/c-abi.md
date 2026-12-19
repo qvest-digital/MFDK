@@ -140,6 +140,12 @@ withholds it; a tick that ran is committed. The ABI has no calls for
 command UI hints, devices or extensions in a declaration. A command it
 declares has the effect `set` and the grid `tick`.
 
+`mfdk_secret` copies a key of a declared secret, as the runtime last
+read it, into the caller's buffer and sets the length; a buffer too
+short for it gets `MFDK_ERR_SHORT`, the length and no bytes. It locks
+and copies, so `process` must not call it, and it logs nothing. It is in
+the ABI from minor 6.
+
 ## Compatibility
 
 - `MFDK_ABI_MAJOR` is the library's SONAME suffix. `mfdk_runtime_create`

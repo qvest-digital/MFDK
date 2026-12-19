@@ -57,7 +57,7 @@ tests:
     asserts:
       - equal: &witnessTemplate
           path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
-          value: 0f16d68604822c516e1509615345a3b7ebdcbb2a6c972546456e4c27545685e2
+          value: 95c8d5a867bb8bce47d7c1220da283cda7a4ce3a141838d01d9a1b7311edd60d
   - it: keeps the witness pod template across an image and a config change
     set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
     documentSelector: *witness
@@ -133,15 +133,10 @@ tests:
           content: {name: MFDK_CLUSTER_ID, value: ns1/r-tcgen}
       - contains:
           path: spec.template.spec.containers[0].env
-          content: {name: MFDK_TLS_CERT, value: "/etc/mfdk/peer-tls/$(MFDK_POD_NAME).crt"}
+          content: {name: MFDK_PEER_HOST, value: "$(MFDK_POD_NAME).r-tcgen-peers.ns1.svc"}
       - contains:
           path: spec.template.spec.containers[0].ports
           content: {name: contact, containerPort: 9444}
-  - it: lists the witness's leaf beside the engines'
-    documentSelector: {path: metadata.name, value: r-tcgen-peer-tls}
-    asserts:
-      - exists: {path: 'data["r-tcgen-w-0.crt"]'}
-      - exists: {path: 'data["r-tcgen-1.key"]'}
   - it: parks both sets at replicaCount 0 and keeps their minimums
     set: {replicaCount: 0}
     asserts:

@@ -117,8 +117,10 @@ the environment:
 | `MFDK_PEER_LISTEN` | the log's listener address |
 | `MFDK_CONTACT_LISTEN` | the contact listener address |
 | `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, comma separated, an engine by its ordinal; the witness skips its own slot `w` and reads the contact address |
-| `MFDK_TLS_CERT`, `MFDK_TLS_KEY`, `MFDK_TLS_CA` | PEM files of its certificate, key and the instance CA |
+| `MFDK_PEER_CA` | the directory of the instance CA, `ca.crt` and `ca.key` |
+| `MFDK_PEER_HOST` | its host name, which its leaf names |
 | `MFDK_NAMESPACE`, `MFDK_STATEFULSET`, `MFDK_POD_NAME`, `MFDK_REVISION` | its pod, which a departure classifies against |
 
 It exits 0 once departed, 78 for a configuration, store or wire version
-it refuses, 70 for `store_full` and `log_stranded`, and 1 otherwise.
+it refuses, 70 for `store_full` and `log_stranded`, and 1 otherwise. An
+unset or empty variable is a configuration it refuses.

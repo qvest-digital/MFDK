@@ -50,6 +50,7 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
+| `mfdk.secrets.<secret>` | `""` | per declared secret, the Secret it is read from; an empty one refuses the render |
 
 `redundancy`, `witness` and `nmos` are refused where the profile does not
 offer them, and `timing` where the component takes no timing key. Any
@@ -88,7 +89,6 @@ flowchart TB
     peers["Service r-c-peers, headless, voters"]
     pdb["PodDisruptionBudget r-c, voters"]
     ca["Secret r-c-peer-ca"]
-    tls["Secret r-c-peer-tls"]
     gate["Job r-c-mfdk-gate, pre-upgrade hook"]
     set["MxlFlowRedundancySet ns.r.output, one per output flow"]
   end
@@ -223,6 +223,7 @@ The engine's environment:
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
+| `MFDK_SECRETS` | `/etc/mfdk/secrets`, with a declared secret; each secret's Secret is mounted at `/etc/mfdk/secrets/<secret>` |
 
 At n and 2w the engines and the witness also get:
 
@@ -232,13 +233,12 @@ At n and 2w the engines and the witness also get:
 | `MFDK_STORE` | `/var/lib/mfdk/store` |
 | `MFDK_CLUSTER_ID` | `<namespace>/<release>-<component>` |
 | `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, itself included, comma separated, the same list for engines and the witness; slots `0` to N-1, and `w` at 2w, each at `<pod>.<release>-<component>-peers.<namespace>.svc`; each reader skips its own slot |
-| `MFDK_TLS_CERT`, `MFDK_TLS_KEY` | the pod's leaf in `r-c-peer-tls`: `<pod>.crt`, `<pod>.key` |
-| `MFDK_TLS_CA` | `ca.crt` of `r-c-peer-ca` |
+| `MFDK_PEER_CA` | `/etc/mfdk/peer-ca`, where `r-c-peer-ca` is mounted |
+| `MFDK_PEER_HOST` | `$(MFDK_POD_NAME).<release>-<component>-peers.<namespace>.svc` |
 
-A render signs a P-256 leaf for each voter that has none yet, with the
-kept CA, for the pod's name under the peer Service, valid for five years
-for server and client authentication; a leaf a previous render signed
-with the same CA is kept.
+An install generates the peer CA in `r-c-peer-ca`, and an upgrade keeps
+the one the release holds; each voter issues its own leaf from it
+([peer certificates](../concepts/replication.md#peer-certificates)).
 
 The engines' Role grants `get` on their StatefulSet, and the witness's
 at 2w; at n and 2w `get` on the bootstrap marker and `create` on

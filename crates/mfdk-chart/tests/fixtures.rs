@@ -144,6 +144,7 @@ fixture!(detector::Detector, "detector", |d| {
         }),
     );
     d.platforms(&[Platform::LinuxAmd64], "the accelerator's driver");
+    d.secret("license", &["key"]);
 });
 
 fixture!(pair::Pair, "pair", |d| {

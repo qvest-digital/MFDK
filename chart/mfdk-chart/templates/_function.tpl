@@ -176,12 +176,13 @@ spec:
     matchLabels:
       {{- include "mfdk.voterSelector" . | nindent 6 }}
 ---
-{{- $ca := lookup "v1" "Secret" .Release.Namespace (include "mfdk.caName" .) }}
-{{- $data := dig "data" dict $ca }}
-{{- if not $data }}
-{{- $new := genCAWithKey $name 1826 (genPrivateKey "ecdsa") }}
-{{- $data = dict "ca.crt" ($new.Cert | b64enc) "ca.key" ($new.Key | b64enc) }}
-{{- end }}
+{{- /*
+The instance CA, which every voter issues its own peer leaf from. Only an
+install renders it; an upgrade renders none, and the keep policy holds
+the Secret, so no upgrade replaces the CA a running set trusts.
+*/}}
+{{- if .Release.IsInstall }}
+{{- $ca := genCAWithKey $name 1826 (genPrivateKey "ecdsa") }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -193,40 +194,9 @@ metadata:
     helm.sh/resource-policy: keep
 type: Opaque
 data:
-  ca.crt: {{ get $data "ca.crt" }}
-  ca.key: {{ get $data "ca.key" }}
----
-{{- /*
-Each voter's leaf, signed by the kept CA, for its name under the peer
-Service. A leaf a previous render signed with the same CA is kept.
-*/}}
-{{- $signer := buildCustomCert (get $data "ca.crt") (get $data "ca.key") }}
-{{- $leaves := dict }}
-{{- if $ca }}
-{{- $leaves = dig "data" dict (lookup "v1" "Secret" .Release.Namespace (include "mfdk.tlsName" .)) }}
+  ca.crt: {{ $ca.Cert | b64enc }}
+  ca.key: {{ $ca.Key | b64enc }}
 {{- end }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ include "mfdk.tlsName" . }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "mfdk.labels" . | nindent 4 }}
-type: Opaque
-data:
-  {{- range fromJsonArray (include "mfdk.voterPods" .) }}
-  {{- $host := include "mfdk.peerHost" (dict "root" $ "pod" (index . 1)) }}
-  {{- $crt := printf "%s.crt" (index . 1) }}
-  {{- $key := printf "%s.key" (index . 1) }}
-  {{- if and (hasKey $leaves $crt) (hasKey $leaves $key) }}
-  {{ $crt }}: {{ get $leaves $crt }}
-  {{ $key }}: {{ get $leaves $key }}
-  {{- else }}
-  {{- $leaf := genSignedCertWithKey $host nil (list $host) 1826 $signer (genPrivateKey "ecdsa") }}
-  {{ $crt }}: {{ $leaf.Cert | b64enc }}
-  {{ $key }}: {{ $leaf.Key | b64enc }}
-  {{- end }}
-  {{- end }}
 {{- range .Values.mfdk.io }}
 {{- if and (eq .direction "Output") (eq .type "MxlFlow") }}
 {{- $out := include "mfdk.outputOf" (dict "port" (.port | default "") "outputs" $.Values.mfdk.outputs) }}

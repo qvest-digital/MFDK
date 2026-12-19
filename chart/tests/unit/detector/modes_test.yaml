@@ -49,3 +49,27 @@ tests:
     asserts:
       - equal: {path: spec.skewBudget, value: 60.4ms}
       - lengthEqual: {path: spec.members, count: 2}
+  - it: mounts the Secret of each declared secret in every engine and names the directory
+    values: [modes/detector/2w.yaml]
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: secret-0, secret: {secretName: detector-license}}
+        documentSelector: *engine
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: secret-0, mountPath: /etc/mfdk/secrets/license, readOnly: true}
+        documentSelector: *engine
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_SECRETS, value: /etc/mfdk/secrets}
+        documentSelector: *engine
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: secret-0, secret: {secretName: detector-license}}
+        documentSelector: *witness
+  - it: refuses a declared secret without its Secret
+    set: {mfdk: {secrets: {license: ""}}}
+    asserts:
+      - failedTemplate:
+          errorMessage: "mfdk.secrets.license: the function declares secret license; name the Secret it is read from"

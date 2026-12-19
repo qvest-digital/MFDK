@@ -244,8 +244,9 @@ fn a_producing_singleton_serves_its_metrics() {
             .series
             .iter()
             .filter(|s| s.profiles.iter().any(|p| p == "singleton"))
-            // The function reads no input, so it has no input's series.
-            .filter(|s| all || !s.labels.contains_key("input"))
+            // The function reads no input and declares no secret, so it has
+            // neither's series.
+            .filter(|s| all || !(s.labels.contains_key("input") || s.labels.contains_key("secret")))
             .map(|s| s.name.as_str())
             .collect()
     };

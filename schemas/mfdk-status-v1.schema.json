@@ -118,6 +118,16 @@
         }
       ]
     },
+    "secrets": {
+      "description": "Per declared secret, when the values in use were read, in seconds since the Unix epoch; null before the first read. Never a value.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["loadedAt"],
+        "additionalProperties": false,
+        "properties": {"loadedAt": {"type": ["number", "null"]}}
+      }
+    },
     "witness": {
       "type": "object",
       "required": ["role", "term", "commitIndex", "appliedIndex", "clockVerified", "timing", "logBytes", "logCapBytes", "late", "measuring", "engines"],

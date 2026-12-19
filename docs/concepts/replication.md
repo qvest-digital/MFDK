@@ -76,7 +76,7 @@ snapshot carries and what an install changes.
 ## Channels
 
 A voter dials each peer twice, both connections over TLS with client
-certificates.
+certificates (see [Peer certificates](#peer-certificates)).
 
 | channel | carries |
 |---|---|
@@ -153,6 +153,9 @@ Each side of a connection first sends a `Hello`:
 | `node` | the voter's id in the log |
 | `wire` | the wire versions it speaks, `min` to `max`: its own and the one before |
 | `digests` | per command, the digest it knows the command under |
+| `slot` | the slot it runs, which a dial by slot checks |
+| `incarnation_seq` | when its incarnation started, on its TAI clock in ns |
+| `seat` | from wire version 2: the cluster id, slot and incarnation `node` derives from |
 
 The connection uses the highest version both sides speak. With none in
 common, both sides drop the connection and report the refusal to their
@@ -169,7 +172,73 @@ endpoint, and marks it joined later.
 
 A later wire version only appends fields to `Hello`. postcard ignores
 the bytes after the fields it reads, so every build reads `node`, `wire`
-and `digests` from a later build's `Hello`.
+and `digests` from a later build's `Hello`, and a build of wire version
+2 reads a `Hello` without `seat` from version 1.
+
+## Peer certificates
+
+The chart renders one CA at install in the Secret
+`<release>-<component>-peer-ca` (`ca.crt`, `ca.key`), P-256 and valid for
+five years, and none on upgrade: the `keep` resource policy holds the
+Secret. Every voter mounts it at `MFDK_PEER_CA`.
+
+Each voter trusts every certificate in `ca.crt` and issues its own leaf
+from the newest one whose public key is that of `ca.key`, in memory; no
+leaf is written to disk. The leaf is P-256, valid from 5 minutes before
+its issue for 24 h, for server and client authentication, and names:
+
+| SAN | value |
+|---|---|
+| URI | `urn:mfdk:peer:<namespace>:<release>-<component>:<slot>`, the slot an ordinal or `w` |
+| DNS or IP | `MFDK_PEER_HOST`, the name the voter is dialed at |
+
+Every 10 s a voter re-reads `MFDK_PEER_CA`, and it issues a new leaf
+when the CA it issues from changed or its leaf is 8 h old. A read that
+fails keeps the last CA read and logs `replica.peer_ca_unread`; an issue that
+fails keeps the current leaf, counts in
+`mfdk_peer_leaf_reissue_failures_total` and logs `replica.peer_leaf_unissued`.
+Each logs once as it starts failing.
+
+The CA rotates without a restart, in three writes to the Secret, each
+once every voter has read the one before:
+
+1. `ca.crt` holds the old and the new certificate; `ca.key` stays.
+2. `ca.key` is the new key; every voter reissues its leaf from the new
+   certificate.
+3. `ca.crt` holds the new certificate alone.
+
+TLS checks that a peer's certificate chains to a certificate in
+`ca.crt`. After the `Hello` exchange, a seated voter checks the peer's
+certificate against its `Hello`:
+
+```mermaid
+flowchart TD
+  o{"our Hello carries a seat?"} -->|no| t["admitted: TLS alone"]
+  o -->|yes| c
+  c{"certificate names a slot?"} -->|no| v{"Hello of wire version 1?"}
+  v -->|yes| ok["admitted: a build before wire version 2, in a roll"]
+  v -->|no| r
+  c -->|yes| s{"Hello carries a seat?"}
+  s -->|no| r["dropped"]
+  s -->|yes| i{"seat's cluster is ours, its slot the certificate's?"}
+  i -->|no| r
+  i -->|yes| n{"node = node_id(cluster, slot, incarnation)?"}
+  n -->|no| r
+  n -->|yes| h{"Hello's slot is the seat's?"}
+  h -->|no| r
+  h -->|yes| ok2["admitted"]
+```
+
+A voter holding the leaf of slot 1 cannot speak as the node of slot 2
+nor answer a dial for slot 2. A vote, append or snapshot call whose
+vote names another node than the admitted one closes the connection, as
+does a forwarded command whose receipt names another replica.
+Wire version 3 drops version 1, and with it the certificate that names
+no slot. A voter without a seat binds nothing beyond the TLS its caller
+builds; the runtime and the witness refuse to start without one. Every
+voter holds the CA key, so one instance is one trust domain; the
+binding keeps misrouted connections and other instances out, not a
+compromised voter.
 
 ## Restart empty
 

@@ -14,9 +14,8 @@
 //!                      the witness skips its own slot `w` and reads the
 //!                      contact address; a node id is the one its `Hello`
 //!                      names
-//! MFDK_TLS_CERT        PEM certificate chain of this voter
-//! MFDK_TLS_KEY         PEM private key
-//! MFDK_TLS_CA          PEM certificate of the instance CA
+//! MFDK_PEER_CA         directory of the instance CA: ca.crt and ca.key
+//! MFDK_PEER_HOST       this voter's host name, which its leaf names
 //! ```
 //!
 //! On SIGTERM it departs: it classifies against its own StatefulSet,
@@ -38,6 +37,7 @@
 //! `/startupz`, `/readyz`, `/metrics`, `/status` and `/replicas` on
 //! `MFDK_OPS_LISTEN`, `0.0.0.0:9090` when unset ([`mfdk_obs`]).
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::{mem, ptr};
@@ -49,7 +49,8 @@ use mfdk_obs::selfcheck;
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Kube;
-use mfdk_replica::witness::{LOG_CAP, Params, Peer, TURN, Witness};
+use mfdk_replica::pki;
+use mfdk_replica::witness::{self, LOG_CAP, Params, Peer, TURN, Witness};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_rustls::rustls::crypto::ring;
@@ -70,8 +71,13 @@ const START: Timing = Timing {
     cap: 50 * MS,
 };
 
+/// The value of `name`. An empty value counts as unset, so the witness
+/// never starts without the cluster id of its seat.
 fn var(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| format!("{name} is not set"))
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{name} is not set"))
 }
 
 /// The engines of `list`, which names every voter, the witness included,
@@ -91,29 +97,38 @@ fn peers(list: &str) -> Result<Vec<Peer>, String> {
         .collect()
 }
 
-/// TLS that presents this voter's certificate and accepts only peers
-/// holding one of the instance CA.
-fn tls() -> Result<(TlsAcceptor, TlsConnector), String> {
+/// TLS that presents a leaf this voter issues from the instance CA and
+/// accepts only peers holding one; the expiries and failed reissues go
+/// to `s`.
+fn tls(cluster: &str, s: &Series) -> Result<(TlsAcceptor, TlsConnector), String> {
     // ring builds with a C compiler alone, musl's included; its provider
     // has no post-quantum key exchange.
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
-    let (cert, key, ca) = (
-        var("MFDK_TLS_CERT")?,
-        var("MFDK_TLS_KEY")?,
-        var("MFDK_TLS_CA")?,
-    );
-    mfdk_replica::net::tls(provider, &cert, &key, &ca)
+    let ca = var("MFDK_PEER_CA")?;
+    let host = var("MFDK_PEER_HOST")?;
+    let at = (cluster, witness::SLOT);
+    let every = pki::Renew::default();
+    pki::tls(
+        provider,
+        Path::new(&ca),
+        at,
+        &host,
+        every,
+        s.peer_tls.clone(),
+    )
+    .map_err(|e| format!("MFDK_PEER_CA {ca}: {e}"))
 }
 
-fn params() -> Result<Params, String> {
+fn params(s: &Series) -> Result<Params, String> {
     let bind = |name| {
         let addr = var(name)?;
         std::net::TcpListener::bind(&addr).map_err(|e| format!("{name} {addr}: {e}"))
     };
-    let (acceptor, connector) = tls()?;
+    let cluster = var("MFDK_CLUSTER_ID")?;
+    let (acceptor, connector) = tls(&cluster, s)?;
     Ok(Params {
-        cluster: var("MFDK_CLUSTER_ID")?,
+        cluster,
         store: var("MFDK_STORE")?.into(),
         peers: peers(&var("MFDK_PEERS")?)?,
         listener: bind("MFDK_PEER_LISTEN")?,
@@ -185,6 +200,7 @@ struct Series {
     late: Gauge,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
+    peer_tls: pki::Watch,
 }
 
 impl Series {
@@ -238,6 +254,17 @@ impl Series {
             late: r.gauge("mfdk_witness_late", &[]),
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
+            peer_tls: pki::Watch {
+                ca_expiry: r.gauge(
+                    "mfdk_tls_cert_expiry_timestamp_seconds",
+                    &[("cert", "peer_ca")],
+                ),
+                leaf_expiry: r.gauge(
+                    "mfdk_tls_cert_expiry_timestamp_seconds",
+                    &[("cert", "peer_leaf")],
+                ),
+                reissue_failures: r.counter("mfdk_peer_leaf_reissue_failures_total", &[]),
+            },
         }
     }
 
@@ -369,12 +396,12 @@ fn main() -> ExitCode {
         ("pod", &env("MFDK_POD_NAME")),
     ]);
     let signals = block_signals();
-    let params = match params() {
+    let registry = Arc::new(Registry::new());
+    let series = Series::new(&registry);
+    let params = match params(&series) {
         Ok(p) => p,
         Err(e) => return refuse(78, &e),
     };
-    let registry = Arc::new(Registry::new());
-    let series = Series::new(&registry);
     let health = Arc::new(Health::default());
     let listen = std::env::var("MFDK_OPS_LISTEN").ok();
     let served = mfdk_obs::ops::bind(listen.as_deref())

@@ -20,7 +20,7 @@ mfdk:
   chartContract: "0.0.0"
   component:
     name: "detector"
-  descriptorDigest: "sha256:c466ad02f656018abc4fdcd0b25abc300d5657f77b0915deabe5a3a2df1db3e5"
+  descriptorDigest: "sha256:14582117e86caf562a9572c64619f9b226af01cbcfb6daa80bd016822cafe331"
   devices:
   -
     count: 1
@@ -45,6 +45,8 @@ mfdk:
     witness: true
   rollGate:
     skipOnce: ""
+  secrets:
+    license: ""
 monitoring:
   serviceMonitor:
     enabled: false

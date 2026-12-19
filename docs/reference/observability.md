@@ -98,7 +98,9 @@ such as `output`, takes the booking's port names.
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
 | telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped |
-| witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock and telemetry |
+| secrets | `mfdk_secret_loaded_timestamp_seconds{secret}`, when the values in use were read; `mfdk_secret_reload_failures_total{secret}` |
+| peer TLS | `mfdk_tls_cert_expiry_timestamp_seconds{cert="peer_ca"}`, when the CA certificate the voter issues from expires; `{cert="peer_leaf"}`, when its leaf expires; `mfdk_peer_leaf_reissue_failures_total` |
+| witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock, telemetry and peer TLS |
 
 `mfdk_build_info` carries the MFDK version, the function's compute
 version, the compatibility key, and of the libmxl the process mapped, as
@@ -214,6 +216,9 @@ and not written. A line stdout refuses is counted in
 | `departure.class`, `departure.step`, `departure.api` | info, info, warn | a replica's departure |
 | `remedy.deleted`, `remedy.api` | info, warn | the leader's remedy at 2 + W |
 | `contact.thread_ended` | error | a contact exchange thread ended; the process aborts |
+| `replica.peer_ca_unread` | warn | the peer CA directory failed to read, so the last CA read stays; once as it starts failing; `dir` and `error` |
+| `replica.peer_leaf_unissued` | warn | the peer leaf failed to issue, so the current leaf stays; once as it starts failing; `slot` and `error` |
+| `function.secret_unread` | warn | a key of a declared secret failed to read, so the last value read stays; once as it starts failing; `secret`, `key` and `error`, never a value |
 | `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
 | `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
@@ -272,6 +277,9 @@ itself, so the scrape renames none.
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
+| `MfdkCertExpiring` | warning | the peer CA certificate a voter issues from expires in under 180 days, or a voter's leaf in under 12 h, for 1 h |
+| `MfdkPeerLeafReissueFailing` | warning | a voter's leaf failed to reissue in each 5 min window for 30 min |
+| `MfdkSecretReloadFailing` | warning | a declared secret failed to reload in each 2 min window for 10 min |
 
 A test checks that the rules and the dashboard name only series of the
 schema; CI runs `promtool check rules` and `promtool test rules`.

@@ -17,12 +17,13 @@ use mfdk_replica::contact::{Contact, Held, PERIOD, Tick, Timing};
 use mfdk_replica::exchange::Exchange;
 use mfdk_replica::join::{CORE_MAX, Core, CoreRefused, CoreRequest, Failed};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
+use mfdk_replica::pki;
 use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{DEFAULT_MAX_STATE, Identity, Store, store_bound};
-use mfdk_replica::wire::{Hello, MAX_FRAME, WIRE, Wire};
+use mfdk_replica::wire::{Hello, MAX_FRAME, Seat, WIRE, Wire};
 use mfdk_replica::withhold::{self, Computed, Decision};
-use mfdk_replica::{Error, Member, NodeId, Raft};
+use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
 use openraft::error::RPCError;
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::VoteRequest;
@@ -33,6 +34,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use common::{Log, Shared};
 use tls::Ca;
@@ -58,6 +60,15 @@ struct Voter<S = Log> {
     endpoint: Endpoint,
     refusals: mpsc::UnboundedReceiver<Refusal>,
     server: JoinHandle<std::io::Result<()>>,
+    /// Its TLS, which its contact exchange takes too.
+    tls: (TlsAcceptor, TlsConnector),
+}
+
+fn digests(id: NodeId) -> Vec<(String, [u8; 32])> {
+    vec![
+        ("cut".to_string(), [1; 32]),
+        (format!("command-{id}"), [id as u8; 32]),
+    ]
 }
 
 /// How a voter starts: a new pod joining the set, or a voter already in it.
@@ -66,6 +77,9 @@ enum Start {
     Joining,
     Member,
 }
+
+/// The wire of a build before wire version 2, whose leaf names no slot.
+const V1: Wire = Wire { min: 1, max: 1 };
 
 impl Voter {
     async fn start(
@@ -77,6 +91,29 @@ impl Voter {
         listener: TcpListener,
     ) -> Voter {
         Voter::start_with(ca, id, dir, wire, start, listener, Log::default()).await
+    }
+
+    /// A voter as a pod starts: its node id derives from `seat`, and it
+    /// presents a leaf naming its slot that it issues from `ca`, reissued
+    /// after `every`.
+    async fn seated(
+        ca: &Ca,
+        seat: Seat,
+        every: Duration,
+        dir: &Path,
+        start: Start,
+        listener: TcpListener,
+    ) -> Voter {
+        let tls = ca.peer(&seat.cluster, &seat.slot, every);
+        let hello = Hello {
+            slot: seat.slot.clone(),
+            incarnation_seq: 0,
+            node: node_id(&seat.cluster, &seat.slot, seat.incarnation),
+            wire: WIRE,
+            digests: vec![],
+            seat: Some(seat),
+        };
+        Voter::open(tls, hello, dir, start, listener, Log::default()).await
     }
 }
 
@@ -90,27 +127,61 @@ impl<S: State + Clone> Voter<S> {
         listener: TcpListener,
         log: S,
     ) -> Voter<S> {
-        let addr = listener.local_addr().unwrap().to_string();
-        let store = Store::open(dir, store_bound(DEFAULT_MAX_STATE)).unwrap();
-        let identity = || Identity {
-            incarnation: id,
-            seq: id,
-        };
-        store.identity(identity).unwrap();
-        let state = StateMachine::new(store.clone(), log.clone()).unwrap();
         let hello = Hello {
             slot: id.to_string(),
             incarnation_seq: 0,
             node: id,
             wire,
-            digests: vec![
-                ("cut".to_string(), [1; 32]),
-                (format!("command-{id}"), [id as u8; 32]),
-            ],
+            digests: digests(id),
+            seat: None,
         };
+        Voter::open(ca.tls(), hello, dir, start, listener, log).await
+    }
+
+    /// A voter of `seat`, its node id derived from it, with its own leaf.
+    async fn seated_with(
+        ca: &Ca,
+        seat: Seat,
+        wire: Wire,
+        dir: &Path,
+        start: Start,
+        listener: TcpListener,
+        log: S,
+    ) -> Voter<S> {
+        let id = node_id(&seat.cluster, &seat.slot, seat.incarnation);
+        let tls = ca.peer(&seat.cluster, &seat.slot, pki::REISSUE_EVERY);
+        let hello = Hello {
+            slot: seat.slot.clone(),
+            incarnation_seq: 0,
+            node: id,
+            wire,
+            digests: digests(id),
+            seat: Some(seat),
+        };
+        Voter::open(tls, hello, dir, start, listener, log).await
+    }
+
+    async fn open(
+        (acceptor, connector): (TlsAcceptor, TlsConnector),
+        hello: Hello,
+        dir: &Path,
+        start: Start,
+        listener: TcpListener,
+        log: S,
+    ) -> Voter<S> {
+        let id = hello.node;
+        let addr = listener.local_addr().unwrap().to_string();
+        let store = Store::open(dir, store_bound(DEFAULT_MAX_STATE)).unwrap();
+        let incarnation = hello.seat.as_ref().map_or(id, |s| s.incarnation);
+        let identity = || Identity {
+            incarnation,
+            seq: id,
+        };
+        store.identity(identity).unwrap();
+        let state = StateMachine::new(store.clone(), log.clone()).unwrap();
         let (endpoint, refusals) = Endpoint::new(hello, start == Start::Joining);
         let endpoint = endpoint.with_epochs(Epochs::of(&store));
-        let (acceptor, connector) = ca.tls();
+        let tls = (acceptor.clone(), connector.clone());
         let network = Network::new(connector, endpoint.clone());
         let raft = Raft::new(id, Arc::new(config()), network, store.clone(), state)
             .await
@@ -125,6 +196,7 @@ impl<S: State + Clone> Voter<S> {
             endpoint,
             refusals,
             server,
+            tls,
         }
     }
 
@@ -188,12 +260,12 @@ async fn started<S: State + Clone>(
 /// Makes the set of `v` as [`three`] does, at each voter's `addr`.
 async fn form<S: State + Clone>(v: &[Voter<S>]) {
     v[0].raft
-        .initialize(std::collections::BTreeMap::from([(1, v[0].node())]))
+        .initialize(std::collections::BTreeMap::from([(v[0].id, v[0].node())]))
         .await
         .unwrap();
     v[0].raft
         .wait(WAIT)
-        .state(ServerState::Leader, "1 leads")
+        .state(ServerState::Leader, "the first leads")
         .await
         .unwrap();
     for i in 1..v.len() {
@@ -521,6 +593,7 @@ fn stranger() -> Endpoint {
         node: 9,
         wire: WIRE,
         digests: vec![],
+        seat: None,
     };
     Endpoint::new(hello, false).0
 }
@@ -540,6 +613,7 @@ async fn a_joiner_takes_a_donors_core_over_mutual_tls() {
         node: 2,
         wire: WIRE,
         digests: vec![],
+        seat: None,
     };
     let joiner = Network::new(ca.tls().1, Endpoint::new(hello, true).0);
     let request = CoreRequest { horizon: 40 };
@@ -670,6 +744,7 @@ async fn a_signal_state_round_trips_from_the_donors_copy_to_the_joiners_install(
         node: 2,
         wire: WIRE,
         digests: vec![],
+        seat: None,
     };
     let joiner = Network::new(ca.tls().1, Endpoint::new(hello, true).0);
     let request = CoreRequest { horizon: 40 };
@@ -775,6 +850,216 @@ async fn a_peer_answering_as_another_node_is_dropped() {
         Default::default(),
         "the vote never arrived"
     );
+}
+
+fn seat(slot: &str) -> Seat {
+    Seat {
+        cluster: "ns/set".into(),
+        slot: slot.into(),
+        incarnation: 1,
+    }
+}
+
+// Each handshake after a voter's leaf grew `every` old presents a new one,
+// on both sides; the set keeps replicating, and a restarted voter catches
+// up over connections made with reissued leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seated_voters_replicate_across_leaf_reissues() {
+    let ca = Ca::new();
+    let every = Duration::from_millis(100);
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let mut v = Vec::new();
+    for (k, dir) in dirs.iter().enumerate() {
+        let start = if k == 0 {
+            Start::Member
+        } else {
+            Start::Joining
+        };
+        let at = listener().await;
+        v.push(Voter::seated(&ca, seat(&k.to_string()), every, dir.path(), start, at).await);
+    }
+    form(&v).await;
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
+
+    tokio::time::sleep(3 * every).await;
+    let last = v.pop().unwrap();
+    let addr = last.addr.clone();
+    last.stop().await;
+    let at = TcpListener::bind(&addr).await.unwrap();
+    let restarted = Voter::seated(&ca, seat("2"), every, dirs[2].path(), Start::Member, at).await;
+    write(&v[0].raft, &[&v[1], &restarted], b"b").await;
+    assert_eq!(restarted.log.bodies(), [b"a", b"b"]);
+}
+
+// A roll from a build of wire version 1: a pod of that build, with a leaf
+// that names no slot and a Hello without a seat, and a seated pod of this
+// build form a set. The same leaf with a version 2 Hello is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_1_pod_and_a_seated_pod_form_a_set() {
+    let ca = Ca::new();
+    let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+    let every = pki::REISSUE_EVERY;
+    let at = listener().await;
+    let seated = Voter::seated(&ca, seat("0"), every, dirs[0].path(), Start::Member, at).await;
+    let node = node_id("ns/set", "1", 1);
+    let at = listener().await;
+    let old = Voter::start_with(
+        &ca,
+        node,
+        dirs[1].path(),
+        V1,
+        Start::Joining,
+        at,
+        Log::default(),
+    );
+    let v = [seated, old.await];
+    form(&v).await;
+    write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
+    assert_eq!(v[1].log.bodies(), [b"a"]);
+
+    let hello = Hello {
+        slot: "2".into(),
+        incarnation_seq: 0,
+        node: node_id("ns/set", "2", 1),
+        wire: WIRE,
+        digests: vec![],
+        seat: None,
+    };
+    let mut client = Network::new(ca.tls().1, Endpoint::new(hello, false).0)
+        .new_client(v[0].id, &v[0].node())
+        .await;
+    let vote = VoteRequest::new(Vote::new(9, node_id("ns/set", "2", 1)), None);
+    let err = client
+        .vote(vote, RPCOption::new(Duration::from_secs(5)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RPCError::Network(_)), "{err:?}");
+}
+
+/// Whether a peer holding only a leaf of `ca` that names no slot, with
+/// a version 1 Hello, gets an answer from `to` rather than a failed TLS.
+async fn reaches(ca: &Ca, to: &Voter) -> bool {
+    let node = node_id("ns/set", "9", 1);
+    let hello = Hello {
+        slot: "9".into(),
+        incarnation_seq: 0,
+        node,
+        wire: V1,
+        digests: vec![],
+        seat: None,
+    };
+    let mut client = Network::new(ca.tls().1, Endpoint::new(hello, false).0)
+        .new_client(to.id, &to.node())
+        .await;
+    let vote = VoteRequest::new(Vote::new(0, node), None);
+    let answer = client
+        .vote(vote, RPCOption::new(Duration::from_secs(5)))
+        .await;
+    !matches!(answer, Err(RPCError::Network(_)))
+}
+
+// The instance CA rotates under a running set: the new certificate joins
+// the bundle, the key moves to it, and the old certificate leaves. Each
+// voter re-reads the CA and reissues its leaf as it changes, so the set
+// replicates throughout, and at the end a peer of the new CA alone
+// reaches every voter while one of the old CA alone reaches none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_set_rotates_its_ca() {
+    let (ca, new) = (Ca::new(), Ca::new());
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let every = pki::REISSUE_EVERY;
+    let mut v = Vec::new();
+    for (k, dir) in dirs.iter().enumerate() {
+        let start = if k == 0 {
+            Start::Member
+        } else {
+            Start::Joining
+        };
+        let at = listener().await;
+        v.push(Voter::seated(&ca, seat(&k.to_string()), every, dir.path(), start, at).await);
+    }
+    form(&v).await;
+    assert!(!reaches(&new, &v[0]).await);
+    let all: Vec<&Voter> = v.iter().collect();
+    let steps: [(&[&Ca], &Ca, &[u8]); 3] = [
+        (&[&ca, &new], &ca, b"a"),
+        (&[&ca, &new], &new, b"b"),
+        (&[&new], &new, b"c"),
+    ];
+    for (roots, key, body) in steps {
+        ca.mount(roots, key);
+        tokio::time::sleep(tls::RELOAD * 10).await;
+        write(&v[0].raft, &all, body).await;
+    }
+    assert_eq!(v[2].log.bodies(), [b"a", b"b", b"c"]);
+    for voter in &v {
+        assert!(reaches(&new, voter).await);
+        assert!(!reaches(&ca, voter).await);
+    }
+}
+
+// A voter's leaf binds it to its slot: a peer holding a valid leaf of slot
+// 1 cannot speak as slot 2, whether its seat names slot 2 or slot 1 with
+// slot 2's node id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_cannot_speak_as_another_slot() {
+    let ca = Ca::new();
+    let dir = tempfile::tempdir().unwrap();
+    let every = pki::REISSUE_EVERY;
+    let zero = Voter::seated(
+        &ca,
+        seat("0"),
+        every,
+        dir.path(),
+        Start::Member,
+        listener().await,
+    );
+    let zero = zero.await;
+    let two = node_id("ns/set", "2", 1);
+    for claimed in [seat("2"), seat("1")] {
+        let hello = Hello {
+            slot: claimed.slot.clone(),
+            incarnation_seq: 0,
+            node: two,
+            wire: WIRE,
+            digests: vec![],
+            seat: Some(claimed),
+        };
+        let endpoint = Endpoint::new(hello, false).0;
+        let (_, one) = ca.peer("ns/set", "1", every);
+        let mut client = Network::new(one, endpoint)
+            .new_client(zero.id, &zero.node())
+            .await;
+        let vote = VoteRequest::new(Vote::new(1, two), None);
+        let err = client
+            .vote(vote, RPCOption::new(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RPCError::Network(_)), "{err:?}");
+        assert!(zero.endpoint.peer(two).is_none());
+    }
+
+    // The same leaf with its own seat and node id is admitted.
+    let one = seat("1");
+    let node = node_id("ns/set", "1", 1);
+    let hello = Hello {
+        slot: one.slot.clone(),
+        incarnation_seq: 0,
+        node,
+        wire: WIRE,
+        digests: vec![],
+        seat: Some(one),
+    };
+    let (_, tls) = ca.peer("ns/set", "1", every);
+    let mut client = Network::new(tls, Endpoint::new(hello, false).0)
+        .new_client(zero.id, &zero.node())
+        .await;
+    let vote = VoteRequest::new(Vote::new(1, node), None);
+    client
+        .vote(vote, RPCOption::new(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert!(zero.endpoint.peer(node).is_some());
 }
 
 async fn refused(refusals: &mut mpsc::UnboundedReceiver<Refusal>) -> Refusal {
@@ -977,12 +1262,11 @@ struct Contacts {
 }
 
 fn exchange<S>(
-    ca: &Ca,
     voter: &Voter<S>,
     peers: Vec<(String, String)>,
     listener: std::net::TcpListener,
 ) -> Exchange {
-    let (acceptor, connector) = ca.tls();
+    let (acceptor, connector) = voter.tls.clone();
     let contact = Contact::new(voter.id, Role::Engine, TIMING);
     let (raft, endpoint) = (voter.raft.clone(), voter.endpoint.clone());
     Exchange::start(
@@ -992,7 +1276,7 @@ fn exchange<S>(
 }
 
 impl Contacts {
-    async fn start<S>(ca: &Ca, voters: &[Voter<S>], links: bool) -> Contacts {
+    async fn start<S>(voters: &[Voter<S>], links: bool) -> Contacts {
         let listeners: Vec<_> = voters
             .iter()
             .map(|_| std::net::TcpListener::bind(port::free()).unwrap())
@@ -1022,7 +1306,7 @@ impl Contacts {
                 })
                 .collect();
             dialed.push((contact_addr(voter.id), peers.clone()));
-            exchanges.push(exchange(ca, voter, peers, listener));
+            exchanges.push(exchange(voter, peers, listener));
         }
         Contacts {
             exchanges,
@@ -1033,13 +1317,12 @@ impl Contacts {
 
     /// Replaces `voter`'s exchange with a new core on the same contact
     /// address, as the voter's restarted process starts one.
-    fn restart<S>(&mut self, ca: &Ca, voter: &Voter<S>) {
+    fn restart<S>(&mut self, voter: &Voter<S>) {
         let i = voter.id as usize - 1;
         drop(self.exchanges.remove(i));
         let (addr, peers) = self.addrs[i].clone();
         let listener = std::net::TcpListener::bind(addr).unwrap();
-        self.exchanges
-            .insert(i, exchange(ca, voter, peers, listener));
+        self.exchanges.insert(i, exchange(voter, peers, listener));
     }
 
     fn cut(&self, from: NodeId, to: NodeId, cut: bool) {
@@ -1153,7 +1436,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3], links: bool) -> (Vec<Voter>, Contacts) {
     let v = three(ca, dirs).await;
     write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
-    let contacts = Contacts::start(ca, &v, links).await;
+    let contacts = Contacts::start(&v, links).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     (v, contacts)
 }
@@ -1332,7 +1615,7 @@ async fn contact_holds_while_the_logs_connections_are_stalled() {
     }
     form(&v).await;
     write(&v[0].raft, &v.iter().collect::<Vec<_>>(), b"a").await;
-    let contacts = Contacts::start(&ca, &v, false).await;
+    let contacts = Contacts::start(&v, false).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
 
     for link in &links {
@@ -1663,7 +1946,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
         Shared::new(Commands::new(known.clone(), [0; 32], Default::default()))
     })
     .await;
-    let contacts = Contacts::start(&ca, &v, false).await;
+    let contacts = Contacts::start(&v, false).await;
     until("every voter passes", || (1..=3).all(|i| contacts.passes(i))).await;
     for voter in &v {
         contacts.of(voter.id).follow(&voter.store);
@@ -1793,7 +2076,7 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
     let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
     let mut v = voters_with(&ca, &dirs, commands).await;
-    let mut contacts = Contacts::start(&ca, &v[..2], false).await;
+    let mut contacts = Contacts::start(&v[..2], false).await;
     contacts.of(1).follow(&v[0].store);
     let enable = Entry {
         e_ns: 0,
@@ -1837,7 +2120,7 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
         Voter::start_with(&ca, id, dir, WIRE, Start::Member, listener, commands()).await
     };
     let two = restart(2).await;
-    contacts.restart(&ca, &two);
+    contacts.restart(&two);
     contacts.of(2).follow(&two.store);
     for id in [1, 2] {
         contacts.of(id).with(|c, now| {
@@ -2359,7 +2642,7 @@ async fn a_stale_sole_successor_does_not_leave_the_set_without_a_leader() {
     )
     .await;
     v.push(back);
-    contacts.restart(&ca, &v[2]);
+    contacts.restart(&v[2]);
     for other in [1, 2] {
         contacts.cut(3, other, false);
         contacts.cut(other, 3, false);
@@ -2454,13 +2737,48 @@ mod two_plus_w {
         contact: [String; 3],
     }
 
+    /// The seat of engine `k`, 1 or 2: slot `k - 1` of the set.
+    fn seat_of(k: NodeId) -> Seat {
+        Seat {
+            cluster: "set".into(),
+            slot: (k - 1).to_string(),
+            incarnation: 1,
+        }
+    }
+
+    /// The node id of engine `k`.
+    fn engine(k: NodeId) -> NodeId {
+        node_id("set", &(k - 1).to_string(), 1)
+    }
+
+    /// Engines 1 and 2, seated, formed into a set as [`voters_with`] does.
+    async fn seated_engines<S: State + Clone>(
+        ca: &Ca,
+        dirs: &[TempDir; 2],
+        state: impl Fn() -> S,
+    ) -> Vec<Voter<S>> {
+        let mut v = Vec::new();
+        for (k, dir) in (1..).zip(dirs) {
+            let start = if k == 1 {
+                Start::Member
+            } else {
+                Start::Joining
+            };
+            let l = listener().await;
+            let seat = seat_of(k);
+            v.push(Voter::seated_with(ca, seat, WIRE, dir.path(), start, l, state()).await);
+        }
+        form(&v).await;
+        v
+    }
+
     async fn witness(ca: &Ca, dir: &TempDir, contact: &[String; 3]) -> (Witness, String) {
         let (listener, addr) = bind();
-        let (acceptor, connector) = ca.tls();
+        let (acceptor, connector) = ca.peer("set", "w", pki::REISSUE_EVERY);
         let peers = (1..=2)
-            .map(|id: usize| Peer {
-                slot: id.to_string(),
-                contact: contact[id - 1].clone(),
+            .map(|k| Peer {
+                slot: seat_of(k).slot,
+                contact: contact[k as usize - 1].clone(),
             })
             .collect();
         let params = Params {
@@ -2510,11 +2828,29 @@ mod two_plus_w {
         let [(c1, _), (c2, _), (cw, _)] = listeners;
         drop(cw);
         let (l1, l2) = (listener().await, listener().await);
-        let e1 = Voter::start_with(ca, 1, dirs[0].path(), WIRE, Start::Member, l1, state()).await;
-        let e2 = Voter::start_with(ca, 2, dirs[1].path(), WIRE, Start::Joining, l2, state()).await;
+        let e1 = Voter::seated_with(
+            ca,
+            seat_of(1),
+            WIRE,
+            dirs[0].path(),
+            Start::Member,
+            l1,
+            state(),
+        );
+        let e1 = e1.await;
+        let e2 = Voter::seated_with(
+            ca,
+            seat_of(2),
+            WIRE,
+            dirs[1].path(),
+            Start::Joining,
+            l2,
+            state(),
+        );
+        let e2 = e2.await;
         let (w, waddr) = witness(ca, &dirs[2], &contact).await;
         e1.raft
-            .initialize(BTreeMap::from([(1, e1.node())]))
+            .initialize(BTreeMap::from([(e1.id, e1.node())]))
             .await
             .unwrap();
         e1.raft
@@ -2522,25 +2858,28 @@ mod two_plus_w {
             .state(ServerState::Leader, "1 leads")
             .await
             .unwrap();
-        e1.raft.add_learner(2, e2.node(), true).await.unwrap();
+        e1.raft.add_learner(e2.id, e2.node(), true).await.unwrap();
         let node = Member {
             addr: waddr,
             ..Default::default()
         };
         e1.raft.add_learner(w.id, node, true).await.unwrap();
         e1.raft
-            .change_membership(BTreeSet::from([1, 2, w.id]), false)
+            .change_membership(BTreeSet::from([e1.id, e2.id, w.id]), false)
             .await
             .unwrap();
         let peers = |me: usize| {
             (0..3)
                 .filter(|&i| i != me)
-                .map(|i| (["1", "2", SLOT][i].to_owned(), contact[i].clone()))
+                .map(|i| {
+                    let slot = [seat_of(1).slot, seat_of(2).slot, SLOT.to_owned()];
+                    (slot[i].clone(), contact[i].clone())
+                })
                 .collect::<Vec<_>>()
         };
         let exchanges = vec![
-            Some(exchange(ca, &e1, peers(0), c1)),
-            Some(exchange(ca, &e2, peers(1), c2)),
+            Some(exchange(&e1, peers(0), c1)),
+            Some(exchange(&e2, peers(1), c2)),
         ];
         Set {
             engines: vec![e1, e2],
@@ -2555,13 +2894,13 @@ mod two_plus_w {
             self.exchanges[engine as usize - 1].as_ref().unwrap()
         }
 
-        /// Stops engine `id`: its log and its contact exchange.
-        async fn stop(&mut self, id: NodeId) -> String {
-            let exchange = self.exchanges[id as usize - 1].take();
+        /// Stops engine `k`: its log and its contact exchange.
+        async fn stop(&mut self, k: NodeId) -> String {
+            let exchange = self.exchanges[k as usize - 1].take();
             drop_within("an exchange stops", exchange).await;
             let e = self
                 .engines
-                .remove(self.engines.iter().position(|e| e.id == id).unwrap());
+                .remove(self.engines.iter().position(|e| e.id == engine(k)).unwrap());
             let addr = e.addr.clone();
             e.stop().await;
             addr
@@ -2572,7 +2911,10 @@ mod two_plus_w {
             until("every voter in contact", || {
                 self.of(1)
                     .with(|c, now| c.majority_contact(now) && c.in_contact(w, now))
-                    && self.witness.exchange.with(|c, now| c.in_contact(2, now))
+                    && self
+                        .witness
+                        .exchange
+                        .with(|c, now| c.in_contact(engine(2), now))
             })
             .await;
         }
@@ -2718,15 +3060,23 @@ mod two_plus_w {
         let l2 = within("engine 2 binds", TcpListener::bind(&e2_addr))
             .await
             .unwrap();
-        let start = Voter::start_with(&ca, 2, dirs[1].path(), WIRE, Start::Member, l2, Nothing);
+        let start = Voter::seated_with(
+            &ca,
+            seat_of(2),
+            WIRE,
+            dirs[1].path(),
+            Start::Member,
+            l2,
+            Nothing,
+        );
         let e2 = within("engine 2 starts", start).await;
         e2.raft.runtime_config().elect(false);
         let peers = vec![
-            ("1".to_owned(), s.contact[0].clone()),
+            (seat_of(1).slot, s.contact[0].clone()),
             (SLOT.to_owned(), s.contact[2].clone()),
         ];
         let c2 = std::net::TcpListener::bind(&s.contact[1]).unwrap();
-        s.exchanges[1] = Some(exchange(&ca, &e2, peers, c2));
+        s.exchanges[1] = Some(exchange(&e2, peers, c2));
         s.engines.push(e2);
 
         // The witness strands once it leads, after an election timeout,
@@ -2795,7 +3145,7 @@ mod two_plus_w {
         }
     }
 
-    /// Voter 7, of a wire version the witness does not speak, leads a set
+    /// The voter of slot 7, of a wire version the witness does not speak, leads a set
     /// of its own and adds the witness at `addr` as a learner. Returns
     /// once the witness's `Hello` refused it.
     async fn refuser(ca: &Ca, dir: &TempDir, witness: NodeId, addr: String) -> Voter {
@@ -2804,11 +3154,25 @@ mod two_plus_w {
             max: WIRE.max + 2,
         };
         let l = listener().await;
-        let mut v = Voter::start(ca, 7, dir.path(), later, Start::Member, l).await;
-        v.raft.initialize(BTreeSet::from([7])).await.unwrap();
+        let seat = Seat {
+            cluster: "set".into(),
+            slot: "7".into(),
+            incarnation: 1,
+        };
+        let v = Voter::seated_with(
+            ca,
+            seat,
+            later,
+            dir.path(),
+            Start::Member,
+            l,
+            Log::default(),
+        );
+        let mut v = v.await;
+        v.raft.initialize(BTreeSet::from([v.id])).await.unwrap();
         v.raft
             .wait(WAIT)
-            .state(ServerState::Leader, "7 leads")
+            .state(ServerState::Leader, "slot 7 leads")
             .await
             .unwrap();
         let node = Member {
@@ -2923,7 +3287,7 @@ mod two_plus_w {
         let ca = Ca::new();
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
         let state = || Shared::new(Commands::new(BTreeMap::new(), [1; 32], Default::default()));
-        let v = voters_with(&ca, &dirs, state).await;
+        let v = seated_engines(&ca, &dirs, state).await;
         write(&v[0].raft, &v.iter().collect::<Vec<_>>(), &timing(ENGINES)).await;
         v[0].log.get().advance(1, |_| false, |_| STATE.repeat(64));
         let leader = &v[0].raft;
@@ -3020,7 +3384,7 @@ async fn fault_case(
         Shared::new(Commands::new(known.clone(), [0; 32], Default::default()))
     })
     .await;
-    let contacts = Contacts::start(&ca, &v, false).await;
+    let contacts = Contacts::start(&v, false).await;
     for x in &v {
         contacts.of(x.id).follow(&x.store);
     }
@@ -3283,7 +3647,7 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
     let mut v = voters_with(&ca, &dirs, commands).await;
     let addrs: Vec<_> = v.iter().map(|x| x.addr.clone()).collect();
-    let contacts = Contacts::start(&ca, &v[..3], false).await;
+    let contacts = Contacts::start(&v[..3], false).await;
     for x in &v[..3] {
         contacts.of(x.id).follow(&x.store);
     }

@@ -4,9 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use serde_json::Value;
 
 /// The status and body of a GET of `path` on the ops listener at `addr`.
@@ -37,16 +35,8 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
-    let key = KeyPair::generate().unwrap();
-    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
-    leaf.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-    let leaf = leaf.signed_by(&key, &ca).unwrap();
-    std::fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
-    std::fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
-    std::fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+    std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
+    std::fs::write(dir.join("ca.key"), ca.key().serialize_pem()).unwrap();
     let file = |name: &str| dir.join(name).display().to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mfdk-witness"))
         .env_clear()
@@ -58,9 +48,8 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
             "MFDK_PEERS",
             format!("1={}/{},2={}/{}", unused(), unused(), unused(), unused()),
         )
-        .env("MFDK_TLS_CERT", file("cert.pem"))
-        .env("MFDK_TLS_KEY", file("key.pem"))
-        .env("MFDK_TLS_CA", file("ca.pem"))
+        .env("MFDK_PEER_CA", file(""))
+        .env("MFDK_PEER_HOST", "127.0.0.1")
         .env("MFDK_OPS_LISTEN", "127.0.0.1:0")
         .stdout(Stdio::piped())
         .spawn()
@@ -113,6 +102,21 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     child.kill().unwrap();
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The witness never runs unseated: an empty cluster id refuses its
+// start with exit 78, as an unset one does.
+#[test]
+fn a_witness_without_a_cluster_id_is_refused() {
+    let out = Command::new(env!("CARGO_BIN_EXE_mfdk-witness"))
+        .env_clear()
+        .env("MFDK_CLUSTER_ID", "")
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(78), "{log}");
+    assert!(log.contains("MFDK_CLUSTER_ID is not set"), "{log}");
 }
 
 // The chart's gate Job runs the live witness's image. An unknown

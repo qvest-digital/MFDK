@@ -172,6 +172,7 @@ impl Set {
             node: id,
             wire: WIRE,
             digests: vec![],
+            seat: None,
         };
         let (endpoint, _) = Endpoint::new(hello, store.group_epoch().is_none());
         let endpoint = endpoint.with_epochs(Epochs::of(&store));
@@ -378,6 +379,7 @@ async fn late_append(set: &Set, old: u64) {
         node: 99,
         wire: WIRE,
         digests: vec![],
+        seat: None,
     };
     let (endpoint, _) = Endpoint::new(hello, false);
     let (_, connector) = set.ca.tls();

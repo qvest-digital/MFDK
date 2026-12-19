@@ -333,6 +333,21 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     again.stop();
 }
 
+// An engine never runs unseated: an empty cluster id refuses its start
+// with exit 78, as an unset one does.
+#[test]
+fn an_engine_without_a_cluster_id_is_refused() {
+    let mut set = Set::new(3, false);
+    set.cluster = "";
+    let e = set.engine(0, [7; 32]).err().expect("an empty cluster id");
+    assert_eq!(e.code, REFUSED, "{}", e.message);
+    assert!(
+        e.message.contains("MFDK_CLUSTER_ID is not set"),
+        "{}",
+        e.message
+    );
+}
+
 // A restart record that slot 0 cannot read refuses its start with exit
 // 78 and is kept: taken for none, it would forget the epochs heard.
 #[test]
