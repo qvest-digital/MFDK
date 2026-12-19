@@ -3,10 +3,14 @@ templates: [templates/function.yaml]
 release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml, modes/timecode/n.yaml]
 tests:
-  - it: refuses a key the chart does not read
+  - it: refuses a key the chart does not read below a key it reads
+    set: {rt: {unknown: 1}}
+    asserts:
+      - failedTemplate: {errorPattern: "additional properties 'unknown' not allowed"}
+  - it: admits and ignores a top-level key the chart does not read
     set: {replicas: 3}
     asserts:
-      - failedTemplate: {errorPattern: "additional properties 'replicas' not allowed"}
+      - notFailedTemplate: {}
   - it: refuses another descriptor digest
     set: {mfdk: {descriptorDigest: "sha256:00"}}
     asserts:

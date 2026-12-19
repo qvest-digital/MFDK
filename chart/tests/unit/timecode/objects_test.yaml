@@ -56,7 +56,7 @@ tests:
           value: {httpGet: {path: /startupz, port: ops}, periodSeconds: 2, timeoutSeconds: 1, failureThreshold: 30}
       - equal: {path: 'spec.template.spec.containers[0].readinessProbe.failureThreshold', value: 2}
       - equal:
-          path: spec.template.spec.volumes[4]
+          path: spec.template.spec.volumes[5]
           value: {name: mxl, csi: {driver: mxl.qvest-digital.com, volumeAttributes: {domain: d1, access: write}}}
   - it: gives a soft-rt engine Burstable resources with memory request equal to limit
     documentSelector: *engine
@@ -89,7 +89,7 @@ tests:
     documentSelector: {path: kind, value: NetworkPolicy}
     asserts:
       - equal: {path: spec.policyTypes, value: [Ingress]}
-      - equal: {path: 'spec.ingress[0].ports', value: [{port: peer}]}
+      - equal: {path: 'spec.ingress[0].ports', value: [{port: peer}, {port: contact}]}
       - equal: {path: 'spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/instance"]', value: r}
       - equal: {path: 'spec.ingress[1].ports', value: [{port: ops}]}
       - equal: {path: 'spec.ingress[1].from[1].namespaceSelector.matchExpressions[0].values', value: [monitoring]}
@@ -101,7 +101,7 @@ tests:
       networkPolicy: {enabled: false}
       monitoring: {serviceMonitor: {enabled: false}}
     asserts:
-      - hasDocuments: {count: 10}
+      - hasDocuments: {count: 11}
   - it: scrapes the client Service's ops port
     documentSelector: {path: kind, value: ServiceMonitor}
     asserts:
