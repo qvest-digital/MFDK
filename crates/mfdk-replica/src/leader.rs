@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mfdk_time::IndexMath;
+use mfdk_time::{IndexMath, W_ARM_NS};
 
 use crate::admission::{Admission, to_enable, too_old};
 use crate::baseline::{Current, Naming, Splice};
@@ -28,7 +28,7 @@ use crate::contact::Contact;
 use crate::decide::{FaultVerdict, Unresolved, on_fault, unattributed, verdict};
 use crate::entry::{
     Batch, Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, Late, Stamp,
-    Verdict, When,
+    Verdict, Void, When,
 };
 use crate::observe::{Liveness, Observed};
 use crate::stamp::Lead;
@@ -140,6 +140,9 @@ pub struct Leader {
     granted: Vec<(crate::NodeId, crate::depart::Class)>,
     /// The liveness votes on the inputs, once [`Leader::inputs`] ran.
     liveness: Option<Liveness>,
+    /// The input, apply point, digest and new count of the building flow
+    /// this leader restamped last in its term.
+    restamped: Option<(u16, u64, u64, u8)>,
 }
 
 impl Leader {
@@ -160,6 +163,7 @@ impl Leader {
             naming: Naming::default(),
             granted: Vec::new(),
             liveness: None,
+            restamped: None,
         }
     }
 
@@ -196,6 +200,7 @@ impl Leader {
             self.lead.new_term();
             self.term = term;
             self.granted.clear();
+            self.restamped = None;
         }
     }
 
@@ -326,7 +331,13 @@ impl Leader {
     /// is left to [`Leader::faults`], whether this leader holds it pending
     /// or took it out. A command later in this log counts against a
     /// restamp whether or not it committed, or admission took it: that
-    /// voids more, never reverts a newer command. Nothing is decided before
+    /// voids more, never reverts a newer command. A late `InputFlow` the
+    /// build is on, decided the same way, is restamped past the floor by
+    /// [`W_ARM_NS`] doubled at each restamp, up to 8 [`W_ARM_NS`], or voided
+    /// superseded where a later `InputFlow` of its input in this log,
+    /// committed or not, applies after it and at or before that point; any
+    /// other late input observation stands, with no verdict. Nothing is
+    /// decided before
     /// an entry of this term committed, so a decision an earlier term
     /// appended is applied to `commands` before this leader decides again.
     #[allow(clippy::too_many_arguments)]
@@ -340,6 +351,7 @@ impl Leader {
         term: u64,
         now: u64,
     ) -> Vec<Entry> {
+        self.enter(term);
         let unresolved = contact.unresolved_anywhere(now);
         self.decided.retain(|i| unresolved.contains(i));
         if contact
@@ -386,6 +398,47 @@ impl Leader {
                     body: Body::Decide {
                         index,
                         verdicts: vec![verdict],
+                    },
+                });
+                continue;
+            }
+            // A late followed flow the build is on is restamped where the
+            // lane will be built, or voided where a later flow of its
+            // input committed, which a restamp would revert. Any other
+            // late flow stands.
+            if let Some((origin, input, digest, at, count)) = flow_at(log, index) {
+                let count = count.saturating_add(1);
+                let armed = self.armed(math, floor, lead(count), term);
+                let verdict = if contact.applied_by_some(index, at, now) || at >= restamp_at {
+                    None
+                } else if !contact.processed_past(at, now) {
+                    continue;
+                } else if !(commands.observed()).built_on(commands.followed(), input, at, digest) {
+                    None
+                } else if superseded(log, (origin, input, at), armed) {
+                    Some(Verdict::Void(Void::Superseded))
+                } else {
+                    self.restamped = Some((input, at, digest, count));
+                    let lead_ns = lead(count);
+                    mfdk_obs::log::log(
+                        mfdk_obs::log::events::REPLICA_BUILD_RESTAMPED,
+                        &format!(
+                            "restamped the building flow of input {input}: restamp {count}, lead {} ms",
+                            lead_ns / 1_000_000
+                        ),
+                        serde_json::json!({"input": input, "restamps": count, "lead_ns": lead_ns}),
+                    );
+                    Some(Verdict::Restamp {
+                        apply_ns: armed,
+                        count,
+                    })
+                };
+                entries.push(Entry {
+                    e_ns: e,
+                    floor_ns: floor,
+                    body: Body::Decide {
+                        index,
+                        verdicts: verdict.into_iter().collect(),
                     },
                 });
                 continue;
@@ -647,11 +700,16 @@ impl Leader {
     /// ([`Observed::input_entries`]), `own` giving this replica's
     /// definition of an input's flow of a digest. The flow of an input in
     /// `followed`, which an output takes its geometry from, is entered
-    /// only with its definition and stamped warm, at least [`BUILD_NS`],
-    /// and not again while it waits to apply. Until the lane is built
-    /// ([`Observed::built`]) one `passes` refuses is entered without its
-    /// definition, and the estimate is the clock while no engine has
-    /// processed a tick.
+    /// only with its definition, and not again while it waits to apply.
+    /// While no build is recorded ([`Observed::built`]) or the recorded
+    /// one applies after the floor, it is stamped past the floor by the
+    /// lead of the building flow's latest stamp, so that it applies after
+    /// that flow, and only once an entry of this term committed, so that
+    /// a restamp an earlier term appended is applied; otherwise it is
+    /// stamped warm, at least [`BUILD_NS`]. While no build is recorded,
+    /// one `passes` refuses is entered without its definition. Until the
+    /// recorded build applies, the estimate is the clock while no engine
+    /// has processed a tick.
     #[allow(clippy::too_many_arguments)]
     pub fn inputs(
         &mut self,
@@ -664,11 +722,20 @@ impl Leader {
         now: u64,
     ) -> Vec<Entry> {
         self.enter(term);
-        let building = !followed.is_empty() && observed.built.is_none();
-        let Some(e) = contact.estimate(now).or(building.then_some(now)) else {
+        let unbuilt = !followed.is_empty() && observed.built.is_none();
+        let early = !followed.is_empty() && (observed.built.as_ref()).is_none_or(|b| b.at > now);
+        let Some(e) = contact.estimate(now).or(early.then_some(now)) else {
             return Vec::new();
         };
         let floor = self.floor(math, contact, e);
+        let building =
+            !followed.is_empty() && (observed.built.as_ref()).is_none_or(|b| b.at > floor);
+        let settled = contact
+            .last_committed()
+            .is_some_and(|c| c.leader_id.term == term);
+        let mine = (self.restamped)
+            .filter(|&(input, at, digest, _)| observed.built_on(followed, input, at, digest));
+        let restamps = observed.restamps(followed).max(mine.map_or(0, |r| r.3));
         let liveness = self.liveness.get_or_insert_with(|| Liveness::new(tau));
         let mut bodies: Vec<Body> = (0..inputs)
             .filter_map(|input| {
@@ -687,6 +754,7 @@ impl Leader {
         let warm = self
             .lead
             .stamp(math, floor, build, When::Immediate, false, term);
+        let armed = self.armed(math, floor, lead(restamps), term);
         let entries = observed.input_entries(&records, contact.engines(), own, floor);
         bodies.extend(entries.into_iter().filter_map(|body| match body {
             Body::InputFlow {
@@ -701,12 +769,15 @@ impl Leader {
                 // its definition: it is the input's flow, and the build waits
                 // for one that passes.
                 let def = definition?;
-                let definition = (!building || passes(input, digest, &def)).then_some(def);
+                if building && !settled {
+                    return None;
+                }
+                let definition = (!unbuilt || passes(input, digest, &def)).then_some(def);
                 (entered != Some(digest)).then_some(Body::InputFlow {
                     input,
                     digest,
                     definition,
-                    apply_ns: warm.apply_at,
+                    apply_ns: if building { armed } else { warm.apply_at },
                 })
             }
             body => Some(body),
@@ -722,6 +793,13 @@ impl Leader {
                 body,
             })
             .collect()
+    }
+
+    /// Where a followed flow applies while the lane is building: `lead`
+    /// past the floor, so that one input's flows apply in log order.
+    fn armed(&self, math: &impl IndexMath, floor: u64, lead: u64, term: u64) -> u64 {
+        let armed = (self.lead).stamp(math, floor, lead, When::Immediate, false, term);
+        armed.apply_at
     }
 
     /// The caller appended `entry` at log index `index`: its commands'
@@ -744,6 +822,50 @@ impl Leader {
 /// `index` that applies after `a`, at or before `restamp_at`: a restamp of
 /// a command at `a` to `restamp_at` would revert it. `sets` says whether a
 /// command is a `set`.
+/// The log index, input, digest and apply point of the flow the entry at
+/// `index` of `log` gives, an `InputFlow` or a decision that restamped
+/// one, with how often it was restamped.
+fn flow_at(log: &[(u64, Entry)], index: u64) -> Option<(u64, u16, u64, u64, u8)> {
+    let i = log.binary_search_by_key(&index, |(i, _)| *i).ok()?;
+    match &log[i].1.body {
+        &Body::InputFlow {
+            input,
+            digest,
+            apply_ns,
+            ..
+        } => Some((index, input, digest, apply_ns, 0)),
+        Body::Decide {
+            index: of,
+            verdicts,
+        } => match verdicts[..] {
+            [Verdict::Restamp { apply_ns, count }] => {
+                let (origin, input, digest, ..) = flow_at(log, *of)?;
+                Some((origin, input, digest, apply_ns, count))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether an `InputFlow` of `input` later in `log` than `origin`,
+/// committed or not, applies after `at` and at or before `restamp_at`: a
+/// restamp of the flow from `at` would revert it. The decision commits
+/// only after every entry before it.
+fn superseded(log: &[(u64, Entry)], (origin, input, at): (u64, u16, u64), restamp_at: u64) -> bool {
+    log.iter().any(|(i, e)| {
+        *i > origin
+            && matches!(e.body, Body::InputFlow { input: j, apply_ns: a, .. }
+                if j == input && a > at && a <= restamp_at)
+    })
+}
+
+/// The lead of a building flow's stamp restamped `restamps` times:
+/// [`W_ARM_NS`], doubled at each restamp up to 8 [`W_ARM_NS`].
+fn lead(restamps: u8) -> u64 {
+    W_ARM_NS << restamps.min(3)
+}
+
 fn reverted(
     placed: &BTreeMap<Slot, &Envelope>,
     index: u64,
@@ -1583,7 +1705,8 @@ mod tests {
     }
 
     // A followed flow the lane cannot build on goes in without its
-    // definition while the lane is unbuilt, so the build waits instead of
+    // definition while the lane is unbuilt, stamped W_arm past the floor
+    // as every followed flow then is, so the build waits instead of
     // taking an earlier flow the source has left: input 0's flow A
     // passes, B does not, input 1 arrives and nothing builds; A again,
     // and it builds on A and input 1's flow.
@@ -1599,6 +1722,10 @@ mod tests {
         };
         let def = |flow| ["A", "B", "C"][flow as usize - 1].to_string();
         let mut cs = three_hashes([7; 32]);
+        cs[0].note_commit(openraft::LogId::new(
+            openraft::CommittedLeaderId::new(1, 1),
+            1,
+        ));
         let mut l = leader();
         let mut observed = Observed::default();
         let period = crate::contact::PERIOD as usize;
@@ -1626,6 +1753,12 @@ mod tests {
                     1,
                     now,
                 ) {
+                    // Unbuilt, a followed flow applies W_arm past the floor.
+                    if let Body::InputFlow { apply_ns, .. } = e.body
+                        && observed.built.is_none()
+                    {
+                        assert!(apply_ns >= e.floor_ns + W_ARM_NS, "{e:?}");
+                    }
                     observed.apply(&e.body);
                     observed.record_build(&[0, 1]);
                 }
@@ -1710,6 +1843,110 @@ mod tests {
         c.follow(Change::Committed(&raft(2, decision)), apply);
         assert!(!c.unresolved_through(apply, apply));
         assert_eq!(c.unresolved_digest(apply, apply), 0);
+    }
+
+    // A building flow every engine voter learned past its deadline is
+    // restamped past the floor, where the lane will be built, by W_arm
+    // doubled at each restamp up to 8 W_arm. Where a later flow of its
+    // input is in the log, committed or not, applying after it and before
+    // that point, a restamp would revert that flow, so it is voided
+    // superseded instead. An engine that started built still reports its
+    // state built throughout: the build record is the replicated state's.
+    #[test]
+    fn a_late_building_flow_is_restamped_or_superseded() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::state::State;
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let raft = |index, entry: &Entry| openraft::Entry::<crate::TypeConfig> {
+            log_id: id(index),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        };
+        let apply = NOW + 20 * MS;
+        let flow = |digest, apply_ns| Entry {
+            e_ns: NOW,
+            floor_ns: NOW,
+            body: Body::InputFlow {
+                input: 0,
+                digest,
+                definition: Some(format!("{digest}")),
+                apply_ns,
+            },
+        };
+        let restamped = |count| Entry {
+            e_ns: NOW,
+            floor_ns: NOW,
+            body: Body::Decide {
+                index: 1,
+                verdicts: vec![Verdict::Restamp {
+                    apply_ns: apply + 10 * MS,
+                    count,
+                }],
+            },
+        };
+        let (building, later) = (flow(1, apply), flow(2, apply + 100 * MS));
+        // Whether a later flow is in the log and committed, how often the
+        // building flow was restamped before, and the verdict's count and
+        // lead, none for superseded.
+        let cases = [
+            (None, 0, Some((1, 2 * W_ARM_NS))),
+            (Some(true), 0, None),
+            (Some(false), 0, None),
+            (None, 2, Some((3, 8 * W_ARM_NS))),
+            (None, 5, Some((6, 8 * W_ARM_NS))),
+        ];
+        for (later_committed, before, verdict) in cases {
+            let mut l = leader();
+            let mut c = contact();
+            c.set_built(true, false);
+            let mut commands =
+                Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
+            commands.follow(vec![0]);
+            let mut log = vec![(1, building.clone())];
+            if before > 0 {
+                log.push((2, restamped(before)));
+            }
+            let late = log.len() as u64;
+            for (index, e) in &log {
+                let bytes = e.encode().unwrap();
+                commands.apply(id(*index), Some(&bytes)).unwrap();
+                c.follow(Change::Committed(&raft(*index, e)), apply);
+            }
+            if let Some(committed) = later_committed {
+                let index = late + 1;
+                if committed {
+                    let bytes = later.encode().unwrap();
+                    commands.apply(id(index), Some(&bytes)).unwrap();
+                    c.follow(Change::Committed(&raft(index, &later)), apply);
+                }
+                log.push((index, later.clone()));
+            }
+            let built = commands.observed().built.as_ref().unwrap().at;
+            assert_eq!(built, if before > 0 { apply + 10 * MS } else { apply });
+            c.set_processed(Some(built), None);
+            let decided = l.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
+            let [decision] = &decided[..] else {
+                panic!("{decided:?}");
+            };
+            let Body::Decide { index, verdicts } = &decision.body else {
+                panic!("{decision:?}");
+            };
+            assert_eq!(*index, late);
+            let next = log.last().unwrap().0 + 1;
+            c.follow(Change::Committed(&raft(next, decision)), apply);
+            assert!(c.built());
+            match (&verdicts[..], verdict) {
+                ([Verdict::Void(Void::Superseded)], None) => {}
+                ([Verdict::Restamp { apply_ns, count }], Some((n, lead))) => {
+                    assert_eq!(*count, n);
+                    let floor = decision.floor_ns;
+                    assert!((floor + lead..floor + lead + 100 * MS).contains(apply_ns));
+                }
+                _ => panic!("{verdicts:?}, expected {verdict:?}"),
+            }
+        }
     }
 
     // Every engine voter's fault on a tick the Void ends halts it short of
@@ -2086,15 +2323,124 @@ mod tests {
     }
 
     // A followed input's flow builds the lane where it applies: the leader
-    // enters it only with its definition, a build lead after its floor so
-    // that every replica builds by then, and once.
+    // enters it only with its definition, once an entry of its term
+    // committed, so that every replica builds by then, and once. While the
+    // lane is building it applies after the building flow's latest stamp,
+    // committed or this leader's own: with no build recorded or one ahead
+    // of the floor W_arm past the floor, and after a restamp by its lead.
     #[test]
-    fn a_followed_inputs_flow_is_entered_warm_and_only_with_its_definition() {
+    fn a_followed_inputs_flow_is_entered_after_the_building_flow() {
+        use openraft::{CommittedLeaderId, LogId};
+
+        use crate::observe::Observed;
+        use crate::report::InputRecord;
+
+        // Stamped at NOW, the building flow applies W_arm on, or after two
+        // restamps 4 W_arm on.
+        let (armed, restamped_to) = (NOW + W_ARM_NS, NOW + 4 * W_ARM_NS);
+        // The building flow's apply point and restamps, the count this
+        // leader restamped it to, and where the new flow applies at the
+        // earliest past its floor, or absolutely.
+        let cases = [
+            (None, None, W_ARM_NS, 0),
+            (Some((armed, 0)), None, W_ARM_NS, armed + 1),
+            (Some((restamped_to, 2)), None, 0, restamped_to + 1),
+            (Some((armed, 0)), Some(2), 4 * W_ARM_NS, 0),
+        ];
+        for (built, mine, past_floor, at_least) in cases {
+            let mut cs = three_hashes([7; 32]);
+            for c in cs.iter_mut() {
+                c.set_processed(None, Some(30 * MS));
+                c.set_inputs(&[InputRecord {
+                    input: 0,
+                    history_ns: 40 * MS,
+                    flow: 99,
+                }]);
+            }
+            let mut l = leader();
+            let mut observed = Observed::default();
+            if let Some((at, restamps)) = built {
+                let before = if restamps > 0 { NOW } else { at };
+                observed.apply(&Body::InputFlow {
+                    input: 0,
+                    digest: 1,
+                    definition: Some("1".into()),
+                    apply_ns: before,
+                });
+                observed.entered(1, 0, before, 1);
+                observed.record_build(&[0]);
+                if restamps > 0 {
+                    let restamp = Verdict::Restamp {
+                        apply_ns: at,
+                        count: restamps,
+                    };
+                    assert!(observed.decide_flow(1, 2, Some(&restamp), &[0]));
+                }
+                assert_eq!(observed.built.as_ref().unwrap().at, at);
+                l.enter(1);
+                l.restamped = mine.map(|count| (0, at, 1, count));
+            }
+            let mut entered = Vec::new();
+            let period = crate::contact::PERIOD as usize;
+            for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
+                // This term's first entry commits after the flow is read.
+                if now == NOW + 150 * MS {
+                    cs[0].note_commit(LogId::new(CommittedLeaderId::new(1, 1), 1));
+                }
+                let mut sent = Vec::new();
+                for c in cs.iter_mut() {
+                    c.period(now, |to, r| sent.push((to, r.clone())));
+                }
+                for (to, r) in sent {
+                    cs[to as usize - 1].fold(&r, now, now);
+                }
+                // Until 100 ms on, this replica reads another flow.
+                let own = |_, _| (now >= NOW + 100 * MS).then(|| "def".to_string());
+                for e in l.inputs(
+                    &Harness,
+                    &mut cs[0],
+                    &observed,
+                    (1, 20 * MS, &[0], &|_, _, _| true),
+                    own,
+                    1,
+                    now,
+                ) {
+                    if let Body::InputFlow { digest: 99, .. } = e.body {
+                        observed.apply(&e.body);
+                        entered.push((now, e));
+                    }
+                }
+            }
+            let [(at, flow)] = &entered[..] else {
+                panic!("{built:?} {mine:?}: {entered:?}");
+            };
+            assert!(*at >= NOW + 150 * MS, "{at}");
+            let Body::InputFlow {
+                definition,
+                apply_ns,
+                ..
+            } = &flow.body
+            else {
+                unreachable!()
+            };
+            assert_eq!(definition.as_deref(), Some("def"));
+            assert!(
+                *apply_ns >= flow.floor_ns + past_floor.max(30 * MS),
+                "{apply_ns}"
+            );
+            assert!(*apply_ns >= at_least, "{apply_ns}");
+        }
+    }
+
+    // Once the lane is built, a followed input's flow is stamped warm, a
+    // build lead after its floor, with no term's commit awaited.
+    #[test]
+    fn a_followed_inputs_flow_is_entered_warm_once_built() {
         use crate::observe::Observed;
         use crate::report::InputRecord;
         let mut cs = three_hashes([7; 32]);
         for c in cs.iter_mut() {
-            c.set_processed(None, Some(30 * MS));
+            c.set_processed(Some(NOW), Some(30 * MS));
             c.set_inputs(&[InputRecord {
                 input: 0,
                 history_ns: 40 * MS,
@@ -2103,6 +2449,13 @@ mod tests {
         }
         let mut l = leader();
         let mut observed = Observed::default();
+        observed.apply(&Body::InputFlow {
+            input: 0,
+            digest: 1,
+            definition: Some("1".into()),
+            apply_ns: NOW,
+        });
+        observed.record_build(&[0]);
         let mut entered = Vec::new();
         let period = crate::contact::PERIOD as usize;
         for now in (NOW + 12 * MS..=NOW + 200 * MS).step_by(period) {
@@ -2113,8 +2466,7 @@ mod tests {
             for (to, r) in sent {
                 cs[to as usize - 1].fold(&r, now, now);
             }
-            // Until 100 ms on, this replica reads another flow.
-            let own = |_, _| (now >= NOW + 100 * MS).then(|| "def".to_string());
+            let own = |_, _| Some("def".to_string());
             for e in l.inputs(
                 &Harness,
                 &mut cs[0],
@@ -2124,28 +2476,22 @@ mod tests {
                 1,
                 now,
             ) {
-                observed.apply(&e.body);
-                if let Body::InputFlow { .. } = e.body {
-                    entered.push((now, e));
+                if let Body::InputFlow { digest: 99, .. } = e.body {
+                    observed.apply(&e.body);
+                    entered.push(e);
                 }
             }
         }
-        let [(at, flow)] = &entered[..] else {
+        let [flow] = &entered[..] else {
             panic!("{entered:?}");
         };
-        assert!(*at >= NOW + 100 * MS);
-        let Body::InputFlow {
-            definition,
-            apply_ns,
-            ..
-        } = &flow.body
-        else {
+        let Body::InputFlow { apply_ns, .. } = flow.body else {
             unreachable!()
         };
-        assert_eq!(definition.as_deref(), Some("def"));
+        let floor = flow.floor_ns;
         assert!(
-            *apply_ns >= flow.floor_ns + 30 * MS,
-            "warm by the build lead"
+            (floor + 30 * MS..floor + W_ARM_NS).contains(&apply_ns),
+            "{apply_ns}"
         );
     }
 
