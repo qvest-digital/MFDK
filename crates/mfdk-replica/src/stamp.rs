@@ -86,20 +86,29 @@ impl Lead {
     /// ns: at least that, capped at `max(50 ms, lead_min + tau)` and at
     /// least two ticks.
     pub fn new(math: &impl IndexMath, rate: Rate, lead_min: u64) -> Lead {
-        let min = ticks(math, rate, lead_min);
-        let cap = ticks(math, rate, CAP_MIN).max(min + 1).max(2);
-        Lead {
+        let mut lead = Lead {
             rate,
-            ticks: min,
-            min,
-            cap,
+            ticks: 0,
+            min: 0,
+            cap: 0,
             extra: ticks(math, rate, EXTRA_LEAD),
             window: BTreeMap::new(),
             stamped: BTreeMap::new(),
             capped: None,
             lower_since: None,
             fell_at: 0,
-        }
+        };
+        lead.least(math, lead_min);
+        lead
+    }
+
+    /// Sets the least lead to `lead_min` in ns, and the cap with it. The
+    /// lead rises to it at once and falls towards a lower one a tick a
+    /// minute, as it does from its slack.
+    pub fn least(&mut self, math: &impl IndexMath, lead_min: u64) {
+        self.min = ticks(math, self.rate, lead_min);
+        self.cap = ticks(math, self.rate, CAP_MIN).max(self.min + 1).max(2);
+        self.ticks = self.ticks.max(self.min).min(self.cap);
     }
 
     /// The lead in whole ticks.
@@ -316,6 +325,20 @@ mod tests {
                 "{r:?}/{block}"
             );
         }
+    }
+
+    // At 50 fps a least lead of 64 ms is four ticks under a cap of five;
+    // lowered to 24 ms, the cap is the 50 ms floor of three ticks, and the
+    // lead falls to it at once.
+    #[test]
+    fn the_least_lead_moves_the_lead_and_its_cap() {
+        let r = rate(50, 1);
+        let mut lead = Lead::new(&Harness, r, 24 * MS);
+        assert_eq!(lead.ticks(), 2);
+        lead.least(&Harness, 64 * MS);
+        assert_eq!(lead.ticks(), 4);
+        lead.least(&Harness, 24 * MS);
+        assert_eq!(lead.ticks(), 3);
     }
 
     #[test]

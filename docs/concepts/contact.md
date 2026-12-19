@@ -130,7 +130,14 @@ entry, or reach the `unlisted_min` of a voter not held silent.
 
 A change of w or g in the log applies from its apply point, once the
 voter stores it and holds it in time. Each entry is judged under the
-timing in force at its own apply point and index.
+timing in force at its own apply point and index; an entry after a
+change, in apply point and then index, under the new values. The change
+itself is held in time only by the earlier of its deadlines under the
+values before it and after it, whichever way it moves them: judged under
+the later one, a voter learning it between the two could take it after
+reducing a tick at its apply point without it. A commit learned from a
+listing before the voter stores the change is judged again once it
+does.
 
 ## Measured w
 

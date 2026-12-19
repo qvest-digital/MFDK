@@ -163,6 +163,15 @@ impl Leader {
         }
     }
 
+    /// The stamping floor for the estimate `e`, the lead at least that of
+    /// the largest values `contact` holds in force or stored from `e` on.
+    /// An entry so stamped is in time under the values at its apply point
+    /// whatever change, committed or not, lies between.
+    fn floor(&mut self, math: &impl IndexMath, contact: &Contact, e: u64) -> u64 {
+        self.lead.least(math, contact.largest_from(e).lead_min());
+        self.lead.floor(math, e, contact.floor().unwrap_or(0))
+    }
+
     /// Whether commands wait in the queue for a turn to stamp them.
     pub fn queued(&self) -> bool {
         !self.queue.is_empty()
@@ -228,7 +237,7 @@ impl Leader {
         let Some(e) = contact.estimate(now) else {
             return turn;
         };
-        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let floor = self.floor(math, contact, e);
         contact.raise_floor(floor);
         let enable = to_enable(admission.enabled(), announced.iter().copied());
         if !enable.is_empty() {
@@ -342,7 +351,7 @@ impl Leader {
         let Some(e) = contact.estimate(now) else {
             return Vec::new();
         };
-        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let floor = self.floor(math, contact, e);
         contact.raise_floor(floor);
         let build = contact.build_lead(now);
         let stamp = self
@@ -481,7 +490,7 @@ impl Leader {
         let Some(e) = contact.estimate(now).filter(|_| !covered.is_empty()) else {
             return (Vec::new(), alarm);
         };
-        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let floor = self.floor(math, contact, e);
         contact.raise_floor(floor);
         let build = contact.build_lead(now);
         let stamp = self
@@ -573,7 +582,7 @@ impl Leader {
         now: u64,
     ) -> Option<Entry> {
         let e = contact.estimate(now)?;
-        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let floor = self.floor(math, contact, e);
         let lead = self.lead.ns(math);
         let current = contact.current(math, splices, lead, now);
         let current = current.as_ref().map(|(named, silent, stalled)| Current {
@@ -613,7 +622,7 @@ impl Leader {
         let Some(e) = contact.estimate(now).filter(|_| !grants.is_empty()) else {
             return Vec::new();
         };
-        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let floor = self.floor(math, contact, e);
         contact.raise_floor(floor);
         self.granted.extend(&grants);
         grants
@@ -659,7 +668,7 @@ impl Leader {
         let Some(e) = contact.estimate(now).or(building.then_some(now)) else {
             return Vec::new();
         };
-        let floor = self.lead.floor(math, e, contact.floor().unwrap_or(0));
+        let floor = self.floor(math, contact, e);
         let liveness = self.liveness.get_or_insert_with(|| Liveness::new(tau));
         let mut bodies: Vec<Body> = (0..inputs)
             .filter_map(|input| {
@@ -1177,6 +1186,41 @@ mod tests {
             panic!("{:?}", turn.entries);
         };
         assert!(commands[0].1.apply_at >= start, "before the start tick");
+    }
+
+    // A command is stamped with the lead of the largest values in force at
+    // any apply point from E on. At 50 fps the lead of c + w + 2g, 24 ms,
+    // is two ticks; a raise of M to 40 ms, stored and not committed, makes
+    // it four at once, and a lowering from there keeps four until E
+    // passes its apply point.
+    #[test]
+    fn a_command_is_stamped_with_the_lead_of_the_largest_timing_ahead() {
+        use openraft::{CommittedLeaderId, LogId};
+
+        let low = contact().timing(0);
+        let high = crate::contact::Timing { m: 40 * MS, ..low };
+        let rate = Rate::new(50, 1).unwrap();
+        let floor = |from: crate::contact::Timing, to| {
+            let mut l = Leader::new(Lead::new(&Harness, rate, from.lead_min()), Decls::new());
+            let mut c = Contact::new(1, Role::Engine, from);
+            c.set_processed(Some(NOW), None);
+            if let Some(to) = to {
+                let id = LogId::new(CommittedLeaderId::new(1, 1), 4);
+                c.stored(id, NOW + S, Some(to), NOW);
+            }
+            l.receive(envelope(1, None, NOW, 0)).unwrap();
+            let all = cut();
+            let a = Admission::default();
+            let turn = l.turn(&Harness, &mut c, &a, &[&all, &all], 1, 5, NOW);
+            let commands = turn
+                .entries
+                .iter()
+                .find(|e| matches!(e.body, Body::Commands(_)));
+            commands.expect("a command stamped").floor_ns - NOW
+        };
+        assert_eq!(floor(low, None), 40 * MS);
+        assert_eq!(floor(low, Some(high)), 80 * MS);
+        assert_eq!(floor(high, Some(low)), 80 * MS);
     }
 
     // Each apply mode against the command's timing: immediate at the

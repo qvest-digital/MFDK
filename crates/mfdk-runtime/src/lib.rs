@@ -60,7 +60,6 @@ use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::leader::Passes;
-use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::UNITS;
 use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
@@ -936,7 +935,7 @@ where
             if let Some((r, t)) = r {
                 let (held, splices, followed) = (&held, &splices, &followed);
                 let leading: (_, _, &[u16], Passes<'_>) =
-                    (tick_rate, lead_min(t), followed, &passes);
+                    (tick_rate, t.lead_min(), followed, &passes);
                 s.spawn(move || r.lead(held, splices, leading, wait));
             }
             let owned = |(at, defs): (u64, Vec<&str>)| {
@@ -1301,7 +1300,7 @@ where
             }
         }
         if let Some((r, t)) = &replica {
-            let lead_min = lead_min(t);
+            let lead_min = t.lead_min();
             let (stop, splices, followed, passes) = (&stop, &splices, &followed, &passes);
             let spawned = control.spawn(s, "leader", move || {
                 r.lead(
@@ -1837,12 +1836,6 @@ fn departure(step: &Step, timed_out: bool) -> String {
     }
 }
 
-/// The least apply lead the leader stamps with, `c + w + 2g + M`: c the
-/// leader's commit time, never the function's compute time.
-fn lead_min(t: &mfdk_replica::contact::Timing) -> u64 {
-    COMMIT_NS + t.w + 2 * t.g + t.m
-}
-
 /// The length of a tick of `block` indices at `rate`, in ns.
 pub(crate) fn tick_ns(rate: Rate, block: u64) -> u64 {
     let ns = u128::from(block) * 1_000_000_000 * u128::from(rate.denominator().unsigned_abs());
@@ -2166,21 +2159,6 @@ mod tests {
         assert!(ready(&s, Some(10), last));
         assert!(!ready(&s, Some(10), last + 1));
         assert!(ready(&s, Some(11), last + 1));
-    }
-
-    // The leader stamps a lead that covers its own commit, 4 ms, whatever
-    // the function's compute time: a function declaring 500 us still
-    // gets c + w + 2g + M.
-    #[test]
-    fn the_leader_stamps_its_commit_time_not_the_compute_time() {
-        let t = mfdk_replica::contact::Timing {
-            w: 8_000_000,
-            g: 6_000_000,
-            d: 20_000_000,
-            m: 1_000_000,
-            cap: 30_000_000,
-        };
-        assert_eq!(lead_min(&t), 25_000_000);
     }
 
     // The supervisor never waits on the verifier: a committed tick that

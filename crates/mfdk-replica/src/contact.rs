@@ -74,6 +74,11 @@ impl Timing {
         self.w + 2 * self.g
     }
 
+    /// The least stamping lead `c + M + w + 2g`.
+    pub fn lead_min(&self) -> u64 {
+        crate::observe::COMMIT_NS + self.m + self.guard()
+    }
+
     /// A voter not heard for this long is held silent.
     pub fn silence(&self) -> u64 {
         self.w + self.d
@@ -103,8 +108,9 @@ pub struct Known {
     pub stored: bool,
     /// The timing the entry changes to, from its apply point.
     pub raise: Option<Timing>,
-    /// Whether its slack was queued for the reports.
-    pub slack_sent: bool,
+    /// When this replica first knew its commit, on its own clock; its
+    /// slack was queued for the reports then.
+    pub committed_ns: Option<u64>,
     /// Whether it was restored at a restart with its apply point passed:
     /// it is awaited until its commit is known, past its deadline too.
     pub restored: bool,
@@ -1290,8 +1296,40 @@ impl Contact {
         self.timing_at((start, u64::MAX))
     }
 
+    /// The largest values in force at any apply point from `e` on, each
+    /// on its own: the timing in force at `e`, every later one, and every
+    /// change this voter stores and holds not yet in force, committed or
+    /// not. The leader stamps with their lead.
+    pub fn largest_from(&self, e: u64) -> Timing {
+        let later = self
+            .timings
+            .iter()
+            .filter(|((at, _), _)| *at > e)
+            .map(|(_, t)| t);
+        let stored = self
+            .known
+            .iter()
+            .filter(|k| k.stored && k.apply_ns > e)
+            .filter_map(|k| k.raise.as_ref());
+        later.chain(stored).fold(self.timing(e), |a, t| Timing {
+            w: a.w.max(t.w),
+            g: a.g.max(t.g),
+            d: a.d.max(t.d),
+            m: a.m.max(t.m),
+            cap: a.cap.max(t.cap),
+        })
+    }
+
+    /// An entry's apply deadline: its apply point less the guard in force
+    /// there. A change of timing is held only by the earlier of its
+    /// deadlines under the values before it and after it, whichever way it
+    /// moves them.
     fn deadline(&self, k: &Known) -> u64 {
-        let guard = self.timing_at((k.apply_ns, k.log_id.index)).guard();
+        let key = (k.apply_ns, k.log_id.index);
+        let before = self.timings[self.timings.partition_point(|(t, _)| *t < key).max(1) - 1]
+            .1
+            .guard();
+        let guard = k.raise.map_or(before, |t| before.max(t.guard()));
         k.apply_ns.saturating_sub(guard)
     }
 
@@ -1318,7 +1356,7 @@ impl Contact {
             held: Held::Awaited,
             stored: false,
             raise: None,
-            slack_sent: false,
+            committed_ns: None,
             restored: false,
         };
         if now >= self.deadline(&k) {
@@ -1346,8 +1384,8 @@ impl Contact {
                 Held::InTime
             };
         }
-        if !self.known[i].slack_sent {
-            self.known[i].slack_sent = true;
+        if self.known[i].committed_ns.is_none() {
+            self.known[i].committed_ns = Some(now);
             let k = self.known[i];
             let slack = self.deadline(&k) as i128 - now as i128;
             self.slack(Slack {
@@ -1393,8 +1431,16 @@ impl Contact {
     ) {
         self.expire(now);
         let i = self.learn(log_id, apply_ns, now);
-        self.known[i].stored = true;
-        self.known[i].raise = raise;
+        let k = &mut self.known[i];
+        k.stored = true;
+        k.raise = raise;
+        // A commit known from a listing before the entry was stored was
+        // judged without its change; under the earlier deadline it may be
+        // late.
+        let k = *k;
+        if k.held == Held::InTime && k.committed_ns.is_some_and(|at| at >= self.deadline(&k)) {
+            self.known[i].held = Held::Unresolved;
+        }
         self.take_raise(log_id);
     }
 
@@ -3394,6 +3440,72 @@ mod tests {
         assert_eq!(held(&c, id(1, 6)), Some(Held::InTime));
         c.committed(id(1, 8), A + 10 * MS, None, 87 * MS);
         assert_eq!(held(&c, id(1, 8)), Some(Held::Unresolved));
+    }
+
+    // A change of w at A, 100 ms, between 8 and 12 ms with g 6 ms: its
+    // deadlines are 80 ms under 8 and 76 ms under 12. Either way it moves,
+    // a commit known by 76 ms holds it in time and one known at 76 ms
+    // leaves it unresolved, so it never takes effect there.
+    #[test]
+    fn a_change_of_timing_is_held_by_the_earlier_of_its_deadlines() {
+        let wide = Timing { w: 12 * MS, ..T };
+        for (from, to) in [(T, wide), (wide, T)] {
+            for (at, held_as, w) in [
+                (76 * MS - 1, Held::InTime, to.w),
+                (76 * MS, Held::Unresolved, from.w),
+            ] {
+                let mut c = Contact::new(1, Role::Engine, from);
+                c.stored(id(1, 7), A, Some(to), MS);
+                c.committed(id(1, 7), A, Some(to), at);
+                assert_eq!(held(&c, id(1, 7)), Some(held_as), "{from:?} {at}");
+                assert_eq!(c.timing(A).w, w, "{from:?} {at}");
+            }
+        }
+    }
+
+    // A change's commit learned from a peer's listing before this voter
+    // stores it is judged without the change; once stored, a commit known
+    // between its two deadlines, 77 ms, is late and the change not taken.
+    #[test]
+    fn a_change_listed_before_it_is_stored_is_judged_again_by_the_earlier_deadline() {
+        let raised = Timing { w: 12 * MS, ..T };
+        let mut c = Contact::new(1, Role::Engine, T);
+        let listing = report(2, 1, &[(id(1, 7), A)], Some(id(1, 7)));
+        c.fold(&listing, 77 * MS, 77 * MS);
+        assert_eq!(held(&c, id(1, 7)), Some(Held::InTime));
+        c.stored(id(1, 7), A, Some(raised), 78 * MS);
+        assert_eq!(held(&c, id(1, 7)), Some(Held::Unresolved));
+        assert_eq!(c.timing(A).w, T.w);
+    }
+
+    // The leader stamps with the largest values in force at any apply
+    // point from E on: a change stored and not committed counts from E up
+    // to its apply point, one in force before E does not.
+    #[test]
+    fn the_largest_timing_from_e_counts_every_change_ahead_committed_or_not() {
+        let low = Timing { m: 0, ..T };
+        let high = Timing { m: 40 * MS, ..T };
+        let mut c = Contact::new(1, Role::Engine, high);
+        c.stored(id(1, 7), A, Some(low), MS);
+        assert_eq!(c.largest_from(A - 1).m, high.m, "a lowering ahead");
+        c.committed(id(1, 7), A, Some(low), 2 * MS);
+        assert_eq!(c.largest_from(A - 1).m, high.m, "in force at E");
+        assert_eq!(c.largest_from(A).m, low.m, "E at the lowering");
+        c.stored(id(1, 8), 2 * A, Some(high), 3 * MS);
+        assert_eq!(c.largest_from(A).m, high.m, "a raise not committed");
+        assert_eq!(
+            c.largest_from(2 * A - 1).lead_min(),
+            crate::observe::COMMIT_NS + high.m + high.guard()
+        );
+    }
+
+    // The least lead covers the leader's commit, 4 ms, never the
+    // function's compute time: a function declaring 500 us still gets
+    // c + M + w + 2g.
+    #[test]
+    fn the_least_lead_is_the_commit_time_not_the_compute_time() {
+        let t = Timing { m: MS, ..T };
+        assert_eq!(t.lead_min(), 25 * MS);
     }
 
     #[test]
