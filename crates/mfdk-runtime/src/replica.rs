@@ -220,6 +220,10 @@ pub struct Replica {
     pub store: Store,
     pub exchange: Arc<Exchange>,
     pub commands: Live,
+    /// What the arrival observer last saw of each input, in the lane's
+    /// order: the `own` definition an `InputFlow` this replica leads
+    /// carries, and that it judges.
+    pub seen: Mutex<Vec<crate::arrivals::Seen>>,
     /// Whether the function's state is the set's. False on an engine of
     /// an `unbounded` component that did not start the set: it has no
     /// state of the set's, so it withholds every tick until a join hands
@@ -443,6 +447,7 @@ impl Replica {
             store,
             exchange,
             commands,
+            seen: Mutex::default(),
             built: Arc::new(AtomicBool::new(built)),
             emptied,
             departure: Set {
@@ -535,6 +540,14 @@ impl Replica {
                 self.exchange
                     .with(|c, now| leader.depart(math, c, term, now)),
             );
+            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let own = |input, digest| crate::arrivals::own(&seen, input, digest);
+            let inputs = u16::try_from(seen.len()).unwrap_or(u16::MAX);
+            let tau = crate::tick_ns(tick_rate, 1);
+            entries.extend(self.exchange.with(|c, now| {
+                let commands = self.commands.get();
+                leader.inputs(math, c, commands.observed(), (inputs, tau), own, term, now)
+            }));
             let (unresolved, faulted) = self.exchange.with(|c, now| {
                 (
                     !c.unresolved_anywhere(now).is_empty(),

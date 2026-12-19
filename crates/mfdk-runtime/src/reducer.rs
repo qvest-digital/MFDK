@@ -71,6 +71,7 @@ use mfdk_time::{IndexMath, Rate};
 
 use crate::catch::Applied;
 use crate::exit::Exit;
+use crate::inputs::InputChanges;
 use crate::replica::Replica;
 
 /// The longest the reducer sleeps before it looks at the stop again.
@@ -112,6 +113,8 @@ pub struct Reducer<'a, F: Component> {
     /// The command the tick thread takes as applied last after what it
     /// was handed.
     told: Option<Id>,
+    /// The input changes for the tick thread; none until set.
+    pub inputs: InputChanges,
 }
 
 fn lock(commands: &Mutex<Commands>) -> MutexGuard<'_, Commands> {
@@ -234,6 +237,7 @@ where
             halted: false,
             applied,
             told: None,
+            inputs: InputChanges::new(Vec::new()),
         };
         reducer.load(commands)?;
         Ok(reducer)
@@ -310,8 +314,9 @@ where
         Ok(())
     }
 
-    /// Pushes the slot of the last step, if any, and covers tick `k`:
-    /// every params change for ticks up to `k` is then on the ring. False
+    /// Pushes the slot of the last step, if any, and the input changes
+    /// queued, and covers tick `k`: every params change for ticks up to
+    /// `k` is then on the ring. False
     /// while the ring is full or `start`, tick `k`'s start, lies beyond the
     /// arming window at `now`; the call is then repeated.
     pub fn push(&mut self, k: u64, start: u64, now: u64) -> bool {
@@ -323,6 +328,12 @@ where
                 Refused::Busy(s) | Refused::NotArmed(s) => s,
             });
             return false;
+        }
+        while let Some(change) = self.inputs.next() {
+            if self.feeder.change(change.clone()).is_err() {
+                return false;
+            }
+            self.inputs.pushed();
         }
         self.feeder.cover(k + 1);
         true
@@ -512,6 +523,19 @@ where
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
         reducer.step(replica.commands.timeline(), k, start, held)?;
+        let own: Vec<Option<String>> = (replica.seen.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| s.def.clone())
+            .collect();
+        let config = reducer.reduction.config;
+        let refusals = reducer.inputs.at(
+            replica.commands.get().observed(),
+            (k, start),
+            &own,
+            |spec, def| F::accept(&spec.name, def, config),
+        );
+        crate::inputs::log_refusals(refusals);
         while !reducer.push(k, start, tai_now()) {
             if stop.load(Ordering::Acquire) {
                 return Ok(());

@@ -33,6 +33,7 @@ pub mod catch;
 pub mod class3;
 pub mod exit;
 pub mod ext;
+pub mod inputs;
 pub mod obs;
 pub mod reducer;
 pub mod replica;
@@ -67,7 +68,7 @@ use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
     Reports, Stop, continuous_rate,
 };
-use mfdk_rt::params::{PENDING, Slot, Taker, feed};
+use mfdk_rt::params::{PENDING, Slot, Taker, W_ARM_NS, feed};
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
@@ -879,8 +880,9 @@ where
     // fault record its tick thread enters each call in.
     let (told, applied) = ring(PENDING);
     // A replica's reducer pushes the params of each tick from the live
-    // state; a singleton, which has no log in this version, runs every
-    // tick with the params of the default state.
+    // state; a singleton, which keeps no commands in this version, runs
+    // every tick with the params of the default state, and its log of one
+    // ([`inputs::LogOfOne`]) pushes its input changes.
     let at = match &replica {
         Some(_) => {
             let max_bytes = component["state"]["maxBytes"]
@@ -892,16 +894,14 @@ where
         }
         None => None,
     };
+    let mut single = None;
     let reducer = match (&replica, at) {
         (Some((r, _)), Some(at)) => {
             let commands = r.commands.get();
-            Some(Reducer::<F>::new(
-                &commands,
-                &booking.config,
-                at,
-                &math,
-                (feeder, told),
-            )?)
+            let mut reducer =
+                Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
+            reducer.inputs = inputs::InputChanges::new(watched.clone());
+            Some(reducer)
         }
         _ => {
             let mut feeder = feeder;
@@ -914,7 +914,14 @@ where
             if feeder.push(slot, start, now).is_err() {
                 return Err(Exit::error("the first params were not armed"));
             }
-            feeder.cover(u64::MAX);
+            // The ticks within the arming window now are covered at once:
+            // nothing is observed of the inputs yet. The input loop covers
+            // each later one.
+            let armed = (first..)
+                .find(|&k| schedule.times(k).is_none_or(|t| t.start > now + W_ARM_NS))
+                .unwrap_or(first);
+            feeder.cover(armed);
+            single = Some((inputs::LogOfOne::new(watched.clone(), tau), feeder, armed));
             None
         }
     };
@@ -1022,6 +1029,11 @@ where
             .filter(|_| hard_rt),
         priority: hard_rt.then_some(priority),
     };
+    // What the arrival observer last saw of each input: a replica's, which
+    // its leader and reducer read, or a singleton's, which its input loop
+    // reads.
+    let single_seen = std::sync::Mutex::default();
+    let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
     let ended = thread::scope(|s| {
         // The control plane's threads, each until the stop.
         let mut control = Control(Vec::new());
@@ -1135,7 +1147,8 @@ where
             }
         }
         // The arrival observer measures how late each input becomes
-        // readable, for the margin the replica reports it needs.
+        // readable, for the margin a replica reports it needs, and sees
+        // the flow each input reads.
         if let Some((r, _)) = &replica {
             // A grain arrives each index, audio each tick.
             r.exchange.with(|c, now| {
@@ -1148,14 +1161,36 @@ where
                     c.arrival_period(i, every, now);
                 }
             });
-            let (stop, libmxl, watched) = (&stop, &libmxl, &watched);
+        }
+        {
+            let (stop, libmxl, watched, replica, seen) =
+                (&stop, &libmxl, &watched, &replica, seen_store);
             let path = booking.domain.as_path();
             let spawned = control.spawn(s, ARRIVALS, move || {
-                let observed =
-                    arrivals::observe(libmxl, path, watched, (rate, block), stop, |input, late| {
+                let arrival = |input: u16, late| {
+                    if let Some((r, _)) = replica {
                         obs.arrival(usize::from(input), late as f64 / tau as f64);
-                        r.exchange.with(|c, now| c.record_arrival(input, late, now))
-                    });
+                        r.exchange.with(|c, now| c.record_arrival(input, late, now));
+                    }
+                };
+                // What an engine reports of its inputs: each flow's digest
+                // and history, and which inputs it reads.
+                let seen = |now: &[arrivals::Seen]| {
+                    if let Some((r, _)) = replica {
+                        let records = arrivals::records(now);
+                        let readable = (0..64)
+                            .zip(now)
+                            .filter(|(_, s)| s.readable)
+                            .fold(0u64, |mask, (i, _)| mask | 1 << i);
+                        r.exchange.with(|c, _| {
+                            c.set_inputs(&records);
+                            c.set_readable(readable);
+                        });
+                    }
+                    *seen.lock().unwrap_or_else(|e| e.into_inner()) = now.to_vec();
+                };
+                let observed =
+                    arrivals::observe(libmxl, path, watched, (rate, block), stop, arrival, seen);
                 if let Err(e) = observed {
                     log(
                         events::ARRIVALS_FAILED,
@@ -1163,6 +1198,18 @@ where
                         Value::Null,
                     );
                 }
+            });
+            if let Err(e) = spawned {
+                return e;
+            }
+        }
+        if let Some((log_of_one, feeder, armed)) = single {
+            let (stop, seen, config) = (&stop, seen_store, &booking.config);
+            let spawned = control.spawn(s, "inputs", move || {
+                let accept = |spec: &InputSpec, def: &_| F::accept(&spec.name, def, config);
+                let clock = || math.now();
+                let ticks = (&schedule, armed);
+                inputs::run(log_of_one, feeder, seen, ticks, accept, clock, stop);
             });
             if let Err(e) = spawned {
                 return e;
