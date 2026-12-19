@@ -153,6 +153,11 @@ pub struct Admission {
     /// The locks held, by the slot of the command that holds each, with
     /// its id and the keys it locks.
     locks: BTreeMap<Slot, (CommandId, Vec<String>)>,
+    /// Each cancel that took a pending target, by the cancel's slot,
+    /// with the target's id. The target stays pending and locked until E
+    /// passes the cancel's slot, so a cancel restamped past its target or
+    /// voided leaves it scheduled.
+    claims: BTreeMap<Slot, CommandId>,
     /// The bytes the pending commands and the locks add to the state.
     pending_bytes: u64,
 }
@@ -239,8 +244,13 @@ impl Admission {
     }
 
     /// A decision moved the pending command at `from` to `to`, or voided
-    /// it.
+    /// it. A cancel's claim on its target moves or goes with it.
     pub(crate) fn decided(&mut self, from: &Slot, to: Option<Slot>) {
+        if let Some(target) = self.claims.remove(from)
+            && let Some(to) = to
+        {
+            self.claims.insert(to, target);
+        }
         let lock = self.locks.remove(from);
         if let Some(lock) = &lock {
             self.pending_bytes -= lock_size(from, lock);
@@ -286,6 +296,13 @@ impl Admission {
             self.pending_bytes -= lock_size(&slot, &lock);
         }
         self.retire();
+        // A cancel E passed has taken effect: its target leaves.
+        let claims = self.claims.split_off(&(self.e, 0, 0));
+        for target in std::mem::replace(&mut self.claims, claims).into_values() {
+            if let Some(slot) = self.pending_slot(target) {
+                self.drop_pending(&slot);
+            }
+        }
         let pending = self.pending.split_off(&(self.e, 0, 0));
         let passed = std::mem::replace(&mut self.pending, pending);
         for (slot, (id, timeline)) in passed {
@@ -323,7 +340,7 @@ impl Admission {
                     Some(seen) => seen,
                     None => match self.pending_slot(target).filter(|t| *t > slot) {
                         Some(t) => {
-                            self.drop_pending(&t);
+                            self.claims.insert(slot, target);
                             Admitted::Cancels(t)
                         }
                         None => Admitted::Refused("too_late"),
@@ -920,8 +937,9 @@ mod tests {
         assert_eq!(a.admit(4, &probe, &d).unwrap()[0].1, Admitted::Yes);
     }
 
-    // A cancel applying before its target removes it and its lock; one
-    // at or after it, or for a command not pending, is too late.
+    // A cancel applying before its target removes it and its lock once E
+    // passes the cancel; one at or after it, or for a command not
+    // pending, is too late.
     #[test]
     fn a_cancel_removes_a_target_applying_after_it_and_no_other() {
         let d = locking();
@@ -937,9 +955,10 @@ mod tests {
             a.admit(4, &early, &d).unwrap()[0].1,
             Admitted::Cancels((at, 2, 0))
         );
-        assert_eq!(a.pending_slot(CommandId([1; 16])), None);
+        assert_eq!(a.pending_slot(CommandId([1; 16])), Some((at, 2, 0)));
         let probe = commands(12 * S, vec![(named(4, "mix", None), 12 * S)]);
         assert_eq!(a.admit(5, &probe, &d).unwrap()[0].1, Admitted::Yes);
+        assert_eq!(a.pending_slot(CommandId([1; 16])), None);
         let again = commands(12 * S, vec![(cancel(5, 1), 12 * S)]);
         assert_eq!(a.admit(6, &again, &d).unwrap()[0].1, too_late);
     }

@@ -1523,6 +1523,89 @@ pub(crate) mod tests {
         assert_eq!(outcomes.last(), Some(&(4, CommandId([2; 16]), locked)));
     }
 
+    // A cancel takes its target out of admission only once E passes the
+    // cancel's own slot. Until then the target keeps its lock, and a
+    // decision on the cancel moves or drops the claim: a cancel restamped
+    // past its target leaves it locked, a voided one leaves it
+    // cancellable.
+    #[test]
+    fn a_cancelled_target_keeps_its_lock_until_the_cancel_applies() {
+        let lock = crate::entry::Decl {
+            keys: vec!["/k".into()],
+            lock: true,
+            ..Default::default()
+        };
+        let scheduled = |id: u8, at: u64| {
+            let (mut e, s) = command(id, None, at);
+            e.requested = When::Absolute(at);
+            (e, s)
+        };
+        let cancel = |id: u8, at| {
+            let (mut e, s) = command(id, None, at);
+            e.name = CANCEL.into();
+            e.digest = [0; 32];
+            e.args = vec![1; 16];
+            (e, s)
+        };
+        let entry = |e_ns: u64, body: Body| {
+            let floor_ns = e_ns;
+            Entry {
+                e_ns,
+                floor_ns,
+                body,
+            }
+            .encode()
+            .unwrap()
+        };
+        let commands = |c: Vec<(Envelope, Stamp)>| entry(S, Body::Commands(c));
+        let decide = |verdict| {
+            let verdicts = vec![verdict];
+            entry(S, Body::Decide { index: 3, verdicts })
+        };
+        let start = || {
+            let mut c = known_under(Decls::from([("cut".into(), lock.clone())]));
+            let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
+            c.apply(at(1), Some(&enable)).unwrap();
+            c.apply(at(2), Some(&commands(vec![scheduled(1, 5 * S)])))
+                .unwrap();
+            c.apply(at(3), Some(&commands(vec![cancel(2, 3 * S)])))
+                .unwrap();
+            c
+        };
+        let target = (5 * S, 2, 0);
+        let by = CommandId([1; 16]);
+
+        let mut c = start();
+        assert!(c.admission().holds_lock(&target), "claimed, not taken");
+        let restamp = Verdict::Restamp {
+            apply_ns: 7 * S,
+            count: 1,
+        };
+        c.apply(at(4), Some(&decide(restamp))).unwrap();
+        c.apply(at(5), Some(&commands(vec![scheduled(3, 6 * S)])))
+            .unwrap();
+        let locked = Admitted::Locked { by, at: 5 * S };
+        let last = c.take_outcomes().pop();
+        assert_eq!(last, Some((5, CommandId([3; 16]), locked)));
+
+        let mut c = start();
+        c.apply(at(4), Some(&decide(Verdict::Void(Void::Late))))
+            .unwrap();
+        c.apply(at(5), Some(&commands(vec![cancel(4, 4 * S)])))
+            .unwrap();
+        let last = c.take_outcomes().pop();
+        assert_eq!(
+            last,
+            Some((5, CommandId([4; 16]), Admitted::Cancels(target)))
+        );
+
+        let mut c = start();
+        c.apply(at(4), Some(&entry(4 * S, Body::Commands(vec![]))))
+            .unwrap();
+        assert!(!c.admission().holds_lock(&target));
+        assert_eq!(c.admission().pending_slot(by), None);
+    }
+
     #[test]
     fn a_snapshot_carries_admission_and_the_timeline() {
         let mut c = enabled();

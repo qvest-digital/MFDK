@@ -136,7 +136,10 @@ are its target's id. The leader refuses one whose arguments are not an
 id (`malformed`), and stamps the others at the earliest instant, also
 when the pending set is full, since a cancel frees room. Admission
 claims the target in log order when it is still pending and applies
-after the cancel, and refuses the cancel `too_late` otherwise.
+after the cancel, and refuses the cancel `too_late` otherwise. The
+claimed target keeps its place in the pending set and its lock until
+an entry's E passes the cancel's slot; a decision on the cancel moves
+the claim, and a void drops it.
 
 The cancel then waits in the timeline at its own apply point, like any
 command. When the timeline reaches it, it removes its target if the
@@ -167,7 +170,7 @@ stateDiagram-v2
     [*] --> Held: scheduled command admitted
     Held --> Held: a restamp moves it, before the decision's own floor passes it
     Held --> [*]: an entry whose floor P passes the apply point
-    Held --> [*]: the command voided or cancelled
+    Held --> [*]: the command voided, or an entry whose E passes its cancel
 ```
 
 From the release on, every new command applies after the locked one.
