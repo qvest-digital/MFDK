@@ -295,7 +295,10 @@ flowchart LR
 
 - **Built.** A replica that starts the set is built from its start,
   and one that reset at a restart empty's start tick from that tick
-  ([reducer](reducer.md#restart-empty)): its
+  ([reducer](reducer.md#restart-empty)). That one takes the default
+  state as a joiner takes the set's: no longer diverged for the ticks
+  it decided without a state, and withdrawn until it resumes on a unit
+  that matches the set's. A built replica's
   tick thread copies the signal state into the donor buffer once a
   tick settled that no fault or command halted, while a core request
   waits whose horizon the tick's boundary reaches, and the donor thread
