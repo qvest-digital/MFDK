@@ -15,6 +15,7 @@ MFDK_BLESS=1 cargo test              the descriptor and the lock
 mfdk skills sync                     the project skills, their link and manifest
 git init, commit                     the base the golden rows bless against
 mfdk bless --base HEAD               the rows, amended into that one commit
+rm -r ./<name>/target                what both built, unless CARGO_TARGET_DIR is set
 ```
 
 | exit | when |

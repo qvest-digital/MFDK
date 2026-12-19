@@ -323,6 +323,13 @@ fn scaffold(options: &Options, dir: &Path, pin: &Pin) -> Result<(), Fail> {
     }
     git(&["add", "-A"])?;
     git(&["commit", "-q", "--amend", "--no-edit"])?;
+    // The descriptor test and the bless built in the scaffold's own target
+    // directory unless CARGO_TARGET_DIR named another; the scaffold keeps
+    // its sources only, and its first build makes the directory again.
+    let target = dir.join("target");
+    if std::env::var_os("CARGO_TARGET_DIR").is_none() && target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
     Ok(())
 }
 
