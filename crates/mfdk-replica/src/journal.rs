@@ -12,8 +12,9 @@
 //! empties the journal, so a crash at any point leaves a snapshot and a
 //! journal that [`Journal::open`] replays to the same state: entries at or
 //! below the snapshot's index are skipped. A frame that is cut short or
-//! fails its check at the end of the journal is a torn write; it is cut off
-//! at open.
+//! fails its check is a torn write when it runs to the end of the journal,
+//! and cut off at open; before the end it is damage, and open refuses the
+//! journal.
 //!
 //! The thresholds are the replicated store's ([`SNAPSHOT_BYTES`],
 //! [`SNAPSHOT_ENTRIES`]).
@@ -101,7 +102,8 @@ fn read_snapshot(dir: &Path) -> io::Result<Option<(u64, Vec<u8>)>> {
 
 impl Journal {
     /// Opens the journal in `dir`, creating it empty, and returns what it
-    /// held. A torn frame at the end of the journal is cut off.
+    /// held. A torn frame at the end of the journal is cut off; a bad frame
+    /// before the end is [`io::ErrorKind::InvalidData`].
     pub fn open(dir: &Path) -> io::Result<(Journal, Recovered)> {
         fs::create_dir_all(dir)?;
         let snapshot = read_snapshot(dir)?;
@@ -114,16 +116,23 @@ impl Journal {
         };
         let (mut entries, mut at, mut last) = (Vec::new(), 0, floor);
         while let Some((record, len)) = unframe::<Record>(&bytes[at..]) {
-            let Ok(r) = record else { break };
-            if !r.sound() {
+            let good = record
+                .ok()
+                .filter(|r| r.sound() && (r.index <= floor || r.index == last + 1));
+            let Some(r) = good else {
+                // Each append is synced before the next, so only the last
+                // frame can be torn.
+                if at + len < bytes.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: a damaged entry at byte {at}", path.display()),
+                    ));
+                }
                 break;
-            }
+            };
             // At or below the snapshot: a compaction crashed before it
             // emptied the journal.
             if r.index > floor {
-                if r.index != last + 1 {
-                    break;
-                }
                 last = r.index;
                 entries.push((r.index, r.body));
             }
@@ -317,5 +326,27 @@ mod tests {
         drop(j);
         fs::write(dir.path().join(SNAPSHOT), b"junk").unwrap();
         assert!(Journal::open(dir.path()).is_err());
+    }
+
+    // A bad frame with sound frames after it is damage, not a torn write:
+    // each of those was synced and answered, so open refuses rather than
+    // cut them off.
+    #[test]
+    fn a_damaged_entry_before_the_end_refuses_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        for body in [b"a", b"b", b"c"] {
+            j.append(body).unwrap();
+        }
+        drop(j);
+        let path = dir.path().join(LOG);
+        let mut bytes = fs::read(&path).unwrap();
+        let first = frame(&Record::new(1, b"a".to_vec())).unwrap().len();
+        // A byte of the second frame's body.
+        bytes[first + first / 2] ^= 0xff;
+        fs::write(&path, &bytes).unwrap();
+        let e = Journal::open(dir.path()).err().expect("refused");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "nothing was cut");
     }
 }
