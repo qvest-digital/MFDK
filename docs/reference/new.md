@@ -35,7 +35,12 @@ built without it refuses unless `--mfdk-path` names a checkout, which
 the scaffold then depends on by path. The commit also names the builder
 image the scaffold's CI runs in; the MFDK publishes no builder image at a
 commit yet, so until it does the repository variable `MFDK_BUILDER`
-names the one to run in.
+names the one to run in. The same holds for the runtime image the
+`Dockerfile` builds on: until the MFDK publishes images, `BUILDER` and
+`RUNTIME` name ones built from its `images/Dockerfile`.
+
+The builder image carries `mfdk`, built from the commit the image is
+built from, so `mfdk new` run there pins that commit.
 
 The identity is git's configuration where `mfdk new` runs; the new
 repository has no configuration of its own, so its commit takes the
@@ -51,6 +56,7 @@ same. A step that fails after the first file is written removes what
 | `compute/` | the deterministic code the function crate calls, its dependencies the allowlist, `libm` pinned with software floats, and the MFDK's MFDK-LNT-001 list as its `clippy.toml` |
 | `mfdk.descriptor.json`, `mfdk.lock.json` | blessed |
 | `tests/golden/count.json` and its rows | one scenario with a command |
+| `Dockerfile`, `.dockerignore` | the function's image: built in the builder image at the pin for the target platform, its binary given `cap_ipc_lock` and `cap_sys_nice`, on the runtime image at the pin; the build arguments `BUILDER` and `RUNTIME` name other images |
 | `.github/workflows/ci.yml` | a native cell per arch in the builder image: fmt, clippy, tests and the golden dry run |
 | `.github/release-please-*.json`, `renovate.json` | release-please, tags `v<version>`, and Renovate |
 | `rust-toolchain.toml` | the MFDK's toolchain |

@@ -1,7 +1,9 @@
 #!/bin/sh
 # The builder's test, run in the builder with the repository as the
 # working directory and the privilege to register binfmt_misc. It checks
-# the timecode example's golden rows for both triples, the other arch's
+# that the builder's mfdk names this commit and scaffolds a function with
+# golden rows for both triples, the timecode example's golden rows for
+# both triples, the other arch's
 # built for its triple and run under qemu-user against its sysroot, and
 # builds the C timecode generator for both triples against each
 # sysroot's libmfdk.so; their descriptors must be the same bytes.
@@ -22,6 +24,19 @@ if [ ! -e "$binfmt/qemu-$other" ]; then
 fi
 
 git config --global --add safe.directory "$PWD"
+
+# The mfdk CLI pins what it scaffolds at the commit the builder was built
+# from; a scaffold on this checkout blesses its golden rows for both
+# triples.
+grep -qa "$(git rev-parse HEAD)" "$(command -v mfdk)"
+scaffold=$(mktemp -d)
+(
+    cd "$scaffold"
+    git config --global user.name builder
+    git config --global user.email builder@example.com
+    mfdk new demo --arch all --mfdk-path "$OLDPWD"
+)
+rm -rf "$scaffold"
 cargo run -q --locked -p mfdk-cli -- bless --dry-run --arch all --base origin/main \
     --manifest-path examples/timecode/Cargo.toml
 
