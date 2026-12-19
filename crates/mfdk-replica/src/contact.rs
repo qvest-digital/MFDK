@@ -1885,6 +1885,21 @@ impl Contact {
                 .all(|set| 2 * set.iter().filter(|&&v| self.in_contact(v, now)).count() > set.len())
     }
 
+    /// Whether a majority of every set of this voter's configuration, this
+    /// voter included, was heard after `t`, on the TAI clock: a quorum that
+    /// outlived an incarnation started at `t`.
+    pub fn heard_after(&self, t: u64) -> bool {
+        let heard = |v: NodeId| {
+            v == self.me
+                || self
+                    .peer(v)
+                    .is_some_and(|p| p.last.is_some() && p.rx_at > t)
+        };
+        !self.config.sets.is_empty()
+            && (self.config.sets.iter())
+                .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
+    }
+
     /// Whether this voter heard `voter` directly within w of `now`; itself
     /// always.
     pub fn in_contact(&self, voter: NodeId, now: u64) -> bool {
@@ -3058,6 +3073,20 @@ mod tests {
         cs[2].stats(&mut stats);
         let longest = |h: &Histogram| h.quantile(1_000_000);
         assert!(stats.rtt.iter().all(|(_, _, h)| longest(h) < Some(MS)));
+    }
+
+    // A leader adds an incarnation only once a quorum was heard after it
+    // first heard it: after a minority loss the rest keep reporting and
+    // pass at once; after a majority loss only the leader is heard since.
+    #[test]
+    fn a_quorum_heard_after_an_instant_outlived_it() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+        c.fold(&report(2, 1, &[], None), 10 * MS, 10 * MS);
+        assert!(!c.heard_after(20 * MS), "a majority lost before 20");
+        c.fold(&report(3, 1, &[], None), 30 * MS, 30 * MS);
+        assert!(c.heard_after(20 * MS), "a majority heard since 20");
+        assert!(!c.heard_after(30 * MS), "only the leader heard since 30");
     }
 
     /// A report from `from` that lists `listed` and knows `committed`.

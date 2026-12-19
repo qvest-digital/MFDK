@@ -10,7 +10,7 @@ use openraft::ServerState;
 
 use crate::exchange::{Exchange, tai_now};
 use crate::net::Epochs;
-use crate::report::Standing;
+use crate::report::{Ballot, Standing};
 use crate::restart::{self, Act, Cause, Heard, Me, Named, Newest, Restart};
 use crate::store::Store;
 use crate::{Error, Member, NodeId, Raft};
@@ -32,6 +32,8 @@ pub struct Rejoin {
     swapping: Arc<AtomicBool>,
     /// Why and when, in TAI ns, this voter formed its group in place.
     formed: Option<(Cause, u64)>,
+    /// The last turn logged: what the rules read and decided.
+    told: String,
     /// How many slots the booking holds.
     slots: usize,
 }
@@ -64,6 +66,7 @@ impl Rejoin {
             joined: None,
             swapping: Arc::default(),
             formed: None,
+            told: String::new(),
             slots,
         }
     }
@@ -100,6 +103,7 @@ impl Rejoin {
             self.restart.joined(g);
             self.joined = Some(g);
         }
+        let (group, in_place) = read(group, stored.log_id().is_some());
         let me = Me {
             slot: &self.slot,
             node: self.id,
@@ -138,6 +142,47 @@ impl Rejoin {
         let refused = exchange.take_refused().into_values();
         let refused = refused.filter_map(|e| self.restart.refused(&me, e)).last();
         let turn = self.restart.turn(tai_now(), &me, &heard, crate::draw);
+        // What the rules read and decided, each time it changes, for a
+        // set that does not re-form. A ballot names its proposer's slot.
+        let by = |b: Option<Ballot>| {
+            b.map(|b| {
+                let slot = match b.proposer == me.node {
+                    true => me.slot,
+                    false => (heard.iter().find(|(_, h)| h.node == b.proposer))
+                        .map_or("?", |(k, _)| k.as_str()),
+                };
+                format!("{} by {slot}", b.epoch)
+            })
+        };
+        let read: Vec<String> = (heard.iter())
+            .map(|(k, h)| {
+                let (g, l, held, n) = (h.group_epoch, h.leads, h.held, h.names);
+                let (inc, vote) = (h.incarnation_seq, by(h.vote));
+                format!(
+                    "{k}: group {g:?} leads {l} held {held} names {n:?} inc {inc} vote {vote:?}"
+                )
+            })
+            .collect();
+        let (g, l, e, v) = (me.group, me.leads, turn.empty, turn.votes);
+        let act = match &turn.act {
+            None => "none",
+            Some(Act::Leave) => "leave",
+            Some(Act::Fresh) => "fresh",
+            Some(Act::Form(_)) => "form",
+        };
+        let told = format!(
+            "group {g:?} leads {l} empty {e} votes {v} vote {:?} act {act}; {}",
+            by(self.restart.vote(turn.votes)),
+            read.join("; ")
+        );
+        if told != self.told {
+            mfdk_obs::log::log(
+                mfdk_obs::log::events::REPLICA_RESTART_TURN,
+                &format!("restart turn: {told}"),
+                serde_json::json!({}),
+            );
+            self.told = told;
+        }
         exchange.set_standing(Standing {
             incarnation_seq: self.incarnation_seq,
             group_epoch: me.group,
@@ -151,7 +196,6 @@ impl Rejoin {
             (h.node, restart::names(&me, &heard, slot, named))
         });
         exchange.with(|c, _| c.set_names(names));
-        let fresh = group.is_none() && stored.log_id().is_none();
         self.keep()?;
         match refused.or(turn.act) {
             None if me.leads && !turn.empty => {
@@ -159,7 +203,7 @@ impl Rejoin {
                 Ok(())
             }
             None => Ok(()),
-            Some(Act::Form(formed)) if fresh => {
+            Some(Act::Form(formed)) if in_place => {
                 let members = formed.members.iter().map(|n| {
                     let member = Member {
                         addr: self.logs.get(&n.slot).cloned().unwrap_or_default(),
@@ -285,6 +329,19 @@ fn leads(leader: bool, may_lead: bool, voters: usize, slots: usize) -> bool {
     leader && may_lead && 2 * voters > slots
 }
 
+/// What a turn reads of a store holding the group epoch `group`, and an
+/// entry if `logged`. First, the group epoch the restart rules and the
+/// voter's report take: none while it holds no entry, so one that took an
+/// epoch from a RequestVote whose proposer then died stays fresh for the
+/// rules. Second, whether a proposal of its that formed forms the group in
+/// place: only on a store with no group epoch and no entry. One that holds
+/// a group's log, or a Raft vote alone with the epoch of the call it
+/// granted it to, leaves and starts again on an emptied store, forming
+/// fresh there.
+fn read(group: Option<u64>, logged: bool) -> (Option<u64>, bool) {
+    (group.filter(|_| logged), group.is_none() && !logged)
+}
+
 /// A designed rejoin: logged with its rule before the voter exits 75 and
 /// starts again on its emptied store.
 fn rejoin(why: &'static str) -> Error {
@@ -300,6 +357,28 @@ fn rejoin(why: &'static str) -> Error {
 mod tests {
     use super::*;
     use crate::restart::Named;
+
+    // A voter that granted a RequestVote took the proposer's epoch before
+    // any entry came: should that proposer die, the rules read it fresh,
+    // not as a member of a group that never formed.
+    #[test]
+    fn a_voter_holding_an_epoch_and_no_entry_reads_fresh() {
+        assert_eq!(read(Some(7), false).0, None, "an epoch and no entry");
+        assert_eq!(read(Some(7), true).0, Some(7), "a group's log");
+        assert_eq!(read(None, false).0, None);
+    }
+
+    // A proposer whose store holds a Raft vote alone, the epoch taken from
+    // a RequestVote and no entry, is fresh for the rules but forms by rule
+    // 4's exit, as one holding a log does: only an untouched store forms in
+    // place.
+    #[test]
+    fn a_proposer_holding_a_raft_vote_alone_forms_fresh() {
+        assert!(read(None, false).1);
+        assert!(!read(Some(7), false).1, "a Raft vote alone");
+        assert!(!read(Some(7), true).1, "a group's log");
+        assert!(!read(None, true).1, "a log");
+    }
 
     // A leader leads, as its report says, only while its newest
     // configuration names a majority of the booking as voters: slot 0

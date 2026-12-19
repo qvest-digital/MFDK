@@ -550,6 +550,7 @@ impl Replica {
             rejoined: rejoined.clone(),
             built: built.clone(),
             restamps: 0,
+            first_heard: BTreeMap::new(),
         };
         runtime.spawn(async move {
             loop {
@@ -1111,6 +1112,9 @@ struct Form {
     built: Arc<AtomicBool>,
     /// How many times this leader stamped a `Restart` again.
     restamps: u32,
+    /// For each peer slot, the incarnation this leader has yet to add and
+    /// when it first heard it, on its own clock: one entry per slot.
+    first_heard: BTreeMap<String, (NodeId, u64)>,
 }
 
 impl Form {
@@ -1139,15 +1143,8 @@ impl Form {
             let observed = commands.observed();
             (!observed.timing.is_empty(), observed.restarted)
         };
-        // A group a restart empty formed starts from the default state,
-        // which the tick thread swaps in at the start tick: from then on
-        // the replica reports itself built.
         if self.built.load(Ordering::Acquire) {
-            self.exchange.with(|c, _| {
-                if !c.built() {
-                    c.set_built(true, false);
-                }
-            });
+            self.exchange.with(|c, _| reset(c));
         }
         let caught_up = self.exchange.with(|c, now| {
             let caught_up = c.known_commit().is_some_and(|k| m.last_applied >= Some(k));
@@ -1228,6 +1225,16 @@ impl Form {
                 continue;
             };
             if added(&hello.node) {
+                continue;
+            }
+            let quorum = |t| self.exchange.with(|c, _| c.heard_after(t));
+            if !admits(
+                &mut self.first_heard,
+                &p.slot,
+                hello.node,
+                tai_now(),
+                quorum,
+            ) {
                 continue;
             }
             let node = Member {
@@ -1787,6 +1794,46 @@ fn verdict(decided: &[Option<bool>]) -> Option<bool> {
     }
 }
 
+/// Whether a leader adds the incarnation `node` its Hello on `slot` names,
+/// at `now`: only once a quorum, per `heard_after`, was heard after the
+/// leader first heard that incarnation. A quorum not heard since may have
+/// been lost with the incarnation's store, and adding it would draw a
+/// fresh engine into a group with no majority. An admitted incarnation's
+/// instant is dropped, so an add that failed is judged again from when
+/// it is heard next, on a quorum heard after that.
+fn admits(
+    first_heard: &mut BTreeMap<String, (NodeId, u64)>,
+    slot: &str,
+    node: NodeId,
+    now: u64,
+    heard_after: impl Fn(u64) -> bool,
+) -> bool {
+    let first = match first_heard.get(slot) {
+        Some(&(n, at)) if n == node => at,
+        _ => {
+            first_heard.insert(slot.to_owned(), (node, now));
+            now
+        }
+    };
+    let admits = heard_after(first);
+    if admits {
+        first_heard.remove(slot);
+    }
+    admits
+}
+
+/// A group a restart empty formed starts from the default state, which
+/// the tick thread swaps in at the start tick. That state is the set's,
+/// since every engine resets to the start values there, so the replica
+/// takes it as a joiner takes the set's state: built, no longer diverged
+/// for the ticks it decided without a state, and withdrawn from tick 0
+/// until it resumes ([`Contact::took_state`]).
+fn reset(contact: &mut Contact) {
+    if !contact.built() {
+        contact.took_state();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1837,6 +1884,48 @@ mod tests {
         let lead = |n| restart_at(0, now, &t, n) - now;
         assert_eq!([lead(0), lead(1), lead(2)], [t.cap, 2 * t.cap, 4 * t.cap]);
         assert_eq!([lead(6), lead(40)], [64 * t.cap, 64 * t.cap]);
+    }
+
+    // An incarnation is added once a quorum was heard after the leader
+    // first heard it. An add that failed is judged again from when the
+    // incarnation is heard next: a quorum lost since then, its last reports
+    // before that instant, admits nothing, though it was heard after the
+    // first instant. A slot's later incarnation takes the slot's entry.
+    #[test]
+    fn a_leader_adds_an_incarnation_only_past_a_quorum_heard_after_it() {
+        let mut first = BTreeMap::new();
+        // The quorum was last heard at 50.
+        let quorum = |t: u64| t < 50;
+        assert!(admits(&mut first, "1", 7, 10, quorum));
+        assert!(first.is_empty());
+        // The add failed and the quorum was lost at 50: heard again at 60.
+        assert!(!admits(&mut first, "1", 7, 60, quorum));
+        assert!(!admits(&mut first, "1", 7, 70, quorum), "lost since 60");
+        assert!(!admits(&mut first, "1", 8, 80, quorum));
+        assert_eq!(first.len(), 1, "one entry per slot");
+        assert_eq!(first["1"], (8, 80), "the later incarnation");
+        assert!(admits(&mut first, "1", 8, 90, |t| t < 100));
+    }
+
+    // A replica without the default state decided ticks without a state,
+    // and diverged on them; the state swapped in at the start tick is the
+    // set's, so the divergence ends and it resumes as a joiner does.
+    #[test]
+    fn a_replica_reset_at_the_start_tick_ends_its_divergence() {
+        let timing = Timing {
+            w: 8_000_000,
+            g: 6_000_000,
+            d: 10_000_000,
+            m: 0,
+            cap: 80_000_000,
+        };
+        let mut c = Contact::new(1, mfdk_replica::report::Role::Engine, timing);
+        c.set_built(false, false);
+        c.diverge();
+        reset(&mut c);
+        assert!(c.built());
+        assert!(!c.diverged(), "the ticks decided without a state");
+        assert_eq!(c.withdrawn(), Some(0));
     }
 
     #[test]

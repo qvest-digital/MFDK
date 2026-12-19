@@ -309,10 +309,15 @@ impl Restart {
                     h.group_epoch >= Some(self.record.heard_group) && live
                 });
         let votes = empty && !led;
+        // A proposal proposed again is one that did not form: its votes
+        // are counted first.
         let act = if votes {
             self.vote_for(me, slots);
-            self.propose(now, me, slots, &mut random);
-            self.form(me, slots)
+            let formed = self.form(me, slots);
+            if formed.is_none() {
+                self.propose(now, me, slots, &mut random);
+            }
+            formed
         } else {
             None
         };
@@ -1209,6 +1214,28 @@ mod tests {
         r.turn(wait, &me0, &s, fixed(0));
         let again = r.record().vote.unwrap();
         assert!(again.epoch > first.epoch, "{again:?} {first:?}");
+    }
+
+    // A proposal that holds a majority in the turn its wait ends forms:
+    // only one that did not form is proposed again, and proposing first
+    // would count its votes for the new epoch.
+    #[test]
+    fn rule_4_a_proposal_with_a_majority_at_the_end_of_its_wait_forms() {
+        let none = Newest::default();
+        let me0 = me("0", None, &none);
+        let mut r = rules(&["0", "1", "w"]);
+        assert_eq!(r.refused(&me0, 30), None);
+        let s = slots([("1", heard("1", 3)), ("w", heard("w", 2))]);
+        r.turn(0, &me0, &s, fixed(0));
+        let own = r.record().vote.unwrap();
+        let mut voting = heard("1", 3);
+        voting.vote = Some(own);
+        let s = slots([("1", voting), ("w", heard("w", 2))]);
+        let wait = RETRY_PERIODS.0 * PERIOD;
+        let Some(Act::Form(formed)) = r.turn(wait, &me0, &s, fixed(0)).act else {
+            panic!("a majority at the end of the wait forms");
+        };
+        assert_eq!(formed.epoch, own.epoch);
     }
 
     // Rule 5, the floor: a vote for another's epoch E bars the voter from
