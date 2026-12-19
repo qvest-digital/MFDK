@@ -102,7 +102,9 @@ decoded: a call closes its connection, and the refuser sends the sender
 a refusal on its own contact stream, a frame of its epoch and no body.
 A replica in no group takes the epoch of the first call it admits,
 written to its store before the call is decoded, so the leader that
-adds it gives it the epoch. Slot 0 starting the set draws the first
+adds it gives it the epoch. It admits every report, of any epoch: it
+is in no group a report could fence, and the restart rules read every
+slot's. Slot 0 starting the set draws the first
 epoch, 1 to 2^32 above the highest epoch it heard. A call carries a
 request id, and answers come back in any order. A call that openraft gives up on while it is written closes
 its connection, and the next call dials anew. One it gives up on once
@@ -192,15 +194,33 @@ broke:
    old half alone. A joint configuration is also lost when one half is,
    the replica does not lead, and every slot not gone answered a report
    the replica sent after it saw that half lost, reporting neither a
-   newer configuration nor leading.
+   newer configuration nor leading. Leading here is the Raft role, with
+   or without a quorum; rule 4 reads leading within a quorum.
 4. Restart. An empty engine that heard every other slot of the booking
-   proposes an epoch: the highest epoch it heard plus an increment in
-   [1, 2^32], proposed again above every epoch heard when it did not
-   form within 10 to 20 report periods. An empty replica votes for the
-   highest proposal it hears from its proposer that is above every
-   other epoch it heard, and only upwards. A majority of the booking's
-   slots voting for a proposal forms the group: every slot of the
-   booking, by the incarnation the proposer heard it run.
+   and some group epoch proposes an epoch: the highest epoch it heard
+   plus an increment in [1, 2^32], proposed again above every epoch
+   heard when it did not form within 10 to 20 report periods. An empty
+   replica votes for the highest proposal it hears from its proposer
+   that is above every other epoch it heard, and only upwards. A fresh
+   replica neither proposes nor votes while it hears a slot of a group
+   at or above the highest group epoch it heard that leads it, or that
+   is not empty and whose newest configuration is no joint one with a
+   half that names another incarnation of the replica's slot as a voter
+   and lost its majority, as that slot heard the set: that group holds
+   its majority, as a leader that loses its quorum steps down, or has
+   the replica to add or to swap in, and the replica joins it. So a
+   group whose leader holds a joint configuration it cannot commit,
+   naming the slot's earlier incarnation, does not hold back the
+   replaced slot's vote, while a single half naming that incarnation, or
+   a joint configuration both of whose halves keep their majority, holds
+   it, and the slots slot 0 adds at a first start stay held before and
+   after their addition. An engine that heard no group epoch at all is
+   at a first start, which only slot 0 begins, through the bootstrap
+   marker. A majority of the booking's slots voting for a proposal forms
+   the group: every slot of the booking, by the incarnation the proposer
+   heard it run. A proposer whose replica holds a group epoch at or
+   above its proposal's epoch forms nothing. A proposer whose proposal
+   forms counts the proposal's epoch as a group epoch it heard.
 5. Floor. A vote for another replica's epoch E bars the voter from
    every group below E and its entries, through joining E and through
    rule 6. It lapses when that slot runs another incarnation or reports
@@ -211,8 +231,41 @@ broke:
    the highest epoch it heard. An epoch heard only in a vote never does.
 
 A report carries what the rules read of its sender: its incarnation's
-start, its group epoch, its vote while it is empty, whether its pod held
-a group epoch, and whether it leads.
+start, its group epoch, its vote while rule 4 lets it vote, whether its
+pod held a group epoch, whether it leads within its quorum, whether it
+holds the Raft leader role, and whether its newest configuration names
+the addressee's incarnation, another incarnation of the addressee's
+slot, or none.
+
+`mfdk_replica::rejoin` runs the rules each turn of an engine and of the
+witness. A fresh proposer forms in place: it takes the epoch and
+initialises its log with every slot. Every other act stops the voter
+on its emptied store with exit 75, apart from a full store's 70. It
+writes `rejoin: <cause>`, naming the rule, as the termination message,
+and the next start joins fresh:
+
+```
+rule 6, newer epoch          -> leave: empty the log, keep the record -> exit 75
+rule 4, forming, holds a log -> leave                                  -> exit 75
+rule 5, floor lapsed, fresh  -> empty the store, incarnation dropped    -> exit 75
+rule 4, forming, fresh       -> take the epoch, initialise every slot
+```
+
+The first leader of a group formed in place enters a `Restart` entry
+first: the set's timing from `2g + w` past the instant it formed, the
+cause, and that instant. An engine that applies it counts its function's
+default state as the set's, since no member holds another to hand over.
+
+An engine leader that holds its quorum, with a committed configuration
+of one half, replaces a slot's incarnation in it with a later one that
+slot reports: it adds the new one as a learner, then changes the voters.
+A witness leader replaces none, since it knows no engine's log address
+to dial the new one at. A replica counts as leading only while it holds
+its quorum, since openraft does not step down a leader that lost it, and
+while its newest configuration names a majority of the booking's slots
+as voters, which slot 0's of itself alone at a first start does not; its
+quorum gate, which runs the turn that adds and promotes learners, is not
+changed by that.
 
 ## What openraft 0.9.26 does
 

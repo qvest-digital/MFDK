@@ -228,7 +228,7 @@ At n and 2w the engines and the witness also get:
 | `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | `0.0.0.0:9443`, `0.0.0.0:9444` |
 | `MFDK_STORE` | `/var/lib/mfdk/store` |
 | `MFDK_CLUSTER_ID` | `<namespace>/<release>-<component>` |
-| `MFDK_PEERS` | every voter, itself included, comma separated: `<slot>=<log address>/<contact address>` for an engine, `<slot>=<contact address>` for the witness; slots `0` to N-1, and `w` at 2w, each at `<pod>.<release>-<component>-peers.<namespace>.svc` |
+| `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, itself included, comma separated, the same list for engines and the witness; slots `0` to N-1, and `w` at 2w, each at `<pod>.<release>-<component>-peers.<namespace>.svc`; each reader skips its own slot |
 | `MFDK_TLS_CERT`, `MFDK_TLS_KEY` | the pod's leaf in `r-c-peer-tls`: `<pod>.crt`, `<pod>.key` |
 | `MFDK_TLS_CA` | `ca.crt` of `r-c-peer-ca` |
 

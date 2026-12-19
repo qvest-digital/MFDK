@@ -101,7 +101,7 @@ async fn three(ca: &Ca) -> Vec<Voter> {
         let store = Store::open(dir.path(), store_bound(DEFAULT_MAX_STATE)).unwrap();
         let state = StateMachine::new(store.clone(), Log::default()).unwrap();
         let hello = Hello {
-            slot: String::new(),
+            slot: id.to_string(),
             incarnation_seq: 0,
             node: id,
             wire: WIRE,
@@ -122,7 +122,7 @@ async fn three(ca: &Ca) -> Vec<Voter> {
         };
         let peers = (1..=3)
             .filter(|&p| p != id)
-            .map(|p: NodeId| (p, addrs[p as usize - 1].clone()))
+            .map(|p: NodeId| (p.to_string(), addrs[p as usize - 1].clone()))
             .collect();
         let exchange = Exchange::start(
             Contact::new(id, Role::Engine, timing),

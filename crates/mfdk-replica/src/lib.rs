@@ -26,6 +26,7 @@ pub mod membership;
 pub mod net;
 pub mod observe;
 pub mod quorum;
+pub mod rejoin;
 pub mod report;
 pub mod restart;
 pub mod stamp;

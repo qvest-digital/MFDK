@@ -17,6 +17,7 @@
 //! SIGTERM --> classify, hand over if it leads, its Departure, leave
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,6 +33,7 @@ use crate::entry::{Body, Entry};
 use crate::exchange::{Exchange, tai_now};
 use crate::net::{Endpoint, Epochs, Network, serve};
 use crate::observe::Observed;
+use crate::rejoin::Rejoin;
 use crate::report::Role;
 use crate::state::{State, StateMachine};
 use crate::store::{Identity, Store};
@@ -104,7 +106,7 @@ impl State for Timings {
     /// decode included: a later build's entry is the engines' to read.
     fn apply(&mut self, _: LogId<NodeId>, body: Option<&[u8]>) -> Result<(), Error> {
         if let Some(Ok(Entry {
-            body: body @ Body::Timing { .. },
+            body: body @ (Body::Timing { .. } | Body::Restart { .. }),
             ..
         })) = body.map(Entry::decode)
         {
@@ -247,7 +249,8 @@ impl Readiness {
 /// One engine voter the witness runs beside.
 #[derive(Clone, Debug)]
 pub struct Peer {
-    pub id: NodeId,
+    /// Its slot: an engine's ordinal.
+    pub slot: String,
     /// Its contact listener's address.
     pub contact: String,
 }
@@ -281,6 +284,7 @@ pub struct Witness {
     refusals: tokio::sync::mpsc::UnboundedReceiver<crate::net::Refusal>,
     tasks: Vec<JoinHandle<()>>,
     readiness: Readiness,
+    rejoin: Rejoin,
 }
 
 impl Witness {
@@ -320,7 +324,24 @@ impl Witness {
         let server = serve(listener, p.acceptor.clone(), raft.clone(), endpoint.clone());
         let mut contact = Contact::new(id, Role::Witness, p.timing);
         contact.restore(&timings.observed());
-        let peers = p.peers.iter().map(|x| (x.id, x.contact.clone())).collect();
+        let engines = p.peers.iter().map(|x| x.slot.clone());
+        let booking = engines.chain([SLOT.to_owned()]).collect();
+        let epochs = endpoint.epochs().clone();
+        let rejoin = Rejoin::new(
+            booking,
+            store.clone(),
+            epochs,
+            SLOT.into(),
+            id,
+            identity.seq,
+            false,
+            BTreeMap::new(),
+        );
+        let peers = p
+            .peers
+            .iter()
+            .map(|x| (x.slot.clone(), x.contact.clone()))
+            .collect();
         let exchange = Exchange::start(
             contact,
             raft.clone(),
@@ -350,17 +371,20 @@ impl Witness {
             refusals,
             tasks,
             readiness: Readiness::default(),
+            rejoin,
         })
     }
 
-    /// One turn of the rules at `now`: purges what [`purge_to`] allows
-    /// and returns whether the witness is ready, or the error it exits
-    /// with: a refused write or apply, for `store_full` with its store
+    /// One turn of the rules at `now`: runs the restart rules, purges what
+    /// [`purge_to`] allows and returns whether the witness is ready, or
+    /// the error it exits with: an act of the restart rules, a refused
+    /// write or apply, for `store_full` with its store
     /// emptied, no wire version in common with a peer while joining, or a
     /// stranded log, for which it empties its store first. Once joined,
     /// it is no longer refused as a joiner.
     pub async fn turn(&mut self, now: u64) -> Result<bool, Error> {
         self.store.stopped()?;
+        self.rejoin.period(&self.raft, &self.exchange).await?;
         while let Ok(refusal) = self.refusals.try_recv() {
             if let Some(e) = refusal.exit() {
                 return Err(e);

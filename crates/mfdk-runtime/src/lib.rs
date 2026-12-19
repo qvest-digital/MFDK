@@ -808,8 +808,8 @@ where
                 log(
                     events::REPLICA_RESTART_WAIT,
                     "slot 0 started on an empty store after the set started: \
-                     waiting for restart empty, which this version does not run, \
-                     every tick withheld unless it is added",
+                     waiting for restart empty or to be added, \
+                     every tick withheld meanwhile",
                     Value::Null,
                 );
             }

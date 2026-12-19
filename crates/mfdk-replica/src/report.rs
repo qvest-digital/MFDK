@@ -40,6 +40,19 @@ pub const MAX_REPORT: usize = 12 << 10;
 /// Voter ids, as many as a joint configuration holds.
 pub type Ids = Vec<NodeId, { 2 * MEMBERS }>;
 
+/// How a configuration names a slot, as a voter or a learner.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Names {
+    /// Neither of the others.
+    #[default]
+    Unnamed,
+    /// The incarnation running the slot now.
+    This,
+    /// Another incarnation of the slot, as a voter in a half of a joint
+    /// configuration that lost its majority as the sender heard it.
+    Another,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub from: NodeId,
@@ -51,6 +64,8 @@ pub struct Report {
     pub sent_at: u64,
     /// The addressee's newest report the sender holds.
     pub echo: Option<Echo>,
+    /// How the sender's newest configuration names the addressee's slot.
+    pub names: Names,
     /// The voters the sender holds silent.
     pub silent: Ids,
     /// The newest entry the sender knows committed.
@@ -107,12 +122,16 @@ pub struct Standing {
     pub incarnation_seq: u64,
     /// The sender's group epoch, `None` while it is fresh.
     pub group_epoch: Option<u64>,
-    /// The sender's vote for a new group's epoch, while it is empty.
+    /// The sender's vote for a new group's epoch, while rule 4 lets it
+    /// vote: empty, and not held beside a live group.
     pub vote: Option<Ballot>,
     /// While it is empty: the sender's pod held a group epoch.
     pub held: bool,
-    /// The sender leads its group.
+    /// The sender leads its group, within its quorum and over a voter
+    /// majority of the booking.
     pub leads: bool,
+    /// The sender is its group's Raft leader, quorum or not.
+    pub leader: bool,
 }
 
 /// A fault a replica raised in `reduce`, `derive` or `process`.
@@ -375,6 +394,7 @@ pub(crate) fn full() -> Report {
             received_at: u64::MAX,
             silent_at: Some(u64::MAX),
         }),
+        names: Names::Another,
         silent: Vec::from_slice(&[u64::MAX; 2 * MEMBERS]).unwrap(),
         committed: Some(id(0)),
         config: Config {
@@ -445,6 +465,7 @@ pub(crate) fn full() -> Report {
         }),
         held: true,
         leads: true,
+        leader: true,
     };
     for _ in 0..UNITS {
         r.units
@@ -486,7 +507,7 @@ mod tests {
         let report = full();
         let mut buf = [0; MAX_REPORT];
         let len = encode(&report, u64::MAX, &mut buf).unwrap();
-        assert_eq!((len, MAX_REPORT - len), (12_222, 66));
+        assert_eq!((len, MAX_REPORT - len), (12_224, 64));
         assert_eq!(decode(&buf[..len]).unwrap(), report);
     }
 
@@ -513,6 +534,7 @@ mod tests {
             r.seq,
             r.sent_at,
             r.echo,
+            r.names,
             &r.silent,
             r.committed,
             &r.config,

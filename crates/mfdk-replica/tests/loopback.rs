@@ -99,7 +99,7 @@ impl<S: State + Clone> Voter<S> {
         store.identity(identity).unwrap();
         let state = StateMachine::new(store.clone(), log.clone()).unwrap();
         let hello = Hello {
-            slot: String::new(),
+            slot: id.to_string(),
             incarnation_seq: 0,
             node: id,
             wire,
@@ -292,6 +292,55 @@ async fn a_fresh_voter_takes_the_leaders_epoch_and_another_epoch_is_refused() {
     .await;
     assert!(v[2].store.is_empty());
     assert_eq!(v[2].store.group_epoch(), Some(9));
+    for voter in v {
+        voter.stop().await;
+    }
+}
+
+// A fresh voter that heard group epoch 9 refuses a late leader of group
+// 5, before decoding its calls, and stays fresh and empty; a leader of
+// group 9 adds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_voter_refuses_a_group_below_the_highest_it_heard() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let v = started(&ca, &dirs, Log::default).await;
+    for (voter, epoch) in [(&v[0], 5), (&v[2], 9)] {
+        voter.store.take_epoch(epoch).unwrap();
+        voter.endpoint.epochs().set(Some(epoch), 0, 0);
+    }
+    v[1].endpoint.epochs().set(None, 9, 0);
+    for leader in [&v[0], &v[2]] {
+        let id = leader.store.group_epoch().unwrap();
+        let node = if id == 5 { 1 } else { 3 };
+        leader
+            .raft
+            .initialize(BTreeMap::from([(node, leader.node())]))
+            .await
+            .unwrap();
+        within(
+            "it leads",
+            leader.raft.wait(None).state(ServerState::Leader, ""),
+        )
+        .await
+        .unwrap();
+    }
+    v[0].raft.add_learner(2, v[1].node(), false).await.unwrap();
+    within("2 refuses 1", async {
+        while v[1].endpoint.epochs().take_refused().get(&1) != Some(&5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(v[1].store.is_empty());
+    assert_eq!(v[1].store.group_epoch(), None);
+    within("3 adds 2", v[2].raft.add_learner(2, v[1].node(), true))
+        .await
+        .unwrap();
+    within("2 has the log", v[1].raft.wait(None).log_index(Some(2), ""))
+        .await
+        .unwrap();
+    assert_eq!(v[1].store.group_epoch(), Some(9));
     for voter in v {
         voter.stop().await;
     }
@@ -886,13 +935,13 @@ struct Contacts {
     exchanges: Vec<Exchange>,
     links: BTreeMap<(NodeId, NodeId), Link>,
     /// Each voter's contact address and the peers its exchange dials.
-    addrs: Vec<(String, Vec<(NodeId, String)>)>,
+    addrs: Vec<(String, Vec<(String, String)>)>,
 }
 
 fn exchange<S>(
     ca: &Ca,
     voter: &Voter<S>,
-    peers: Vec<(NodeId, String)>,
+    peers: Vec<(String, String)>,
     listener: std::net::TcpListener,
 ) -> Exchange {
     let (acceptor, connector) = ca.tls();
@@ -930,8 +979,8 @@ impl Contacts {
                 .iter()
                 .filter(|p| p.id != voter.id)
                 .map(|p| match proxies.get(&(voter.id, p.id)) {
-                    Some(link) => (p.id, link.addr.clone()),
-                    None => (p.id, contact_addr(p.id)),
+                    Some(link) => (p.id.to_string(), link.addr.clone()),
+                    None => (p.id.to_string(), contact_addr(p.id)),
                 })
                 .collect();
             dialed.push((contact_addr(voter.id), peers.clone()));
@@ -2186,7 +2235,7 @@ mod two_plus_w {
     use mfdk_replica::entry::{Body, Entry};
     use mfdk_replica::exchange::tai_now;
     use mfdk_replica::timeline::Commands;
-    use mfdk_replica::witness::{Params, Peer, TURN, Witness};
+    use mfdk_replica::witness::{Params, Peer, SLOT, TURN, Witness};
 
     /// Applies the witness's rules every [`TURN`] until one returns the
     /// error the witness exits with.
@@ -2226,9 +2275,9 @@ mod two_plus_w {
         let (listener, addr) = bind();
         let (acceptor, connector) = ca.tls();
         let peers = (1..=2)
-            .map(|id| Peer {
-                id,
-                contact: contact[id as usize - 1].clone(),
+            .map(|id: usize| Peer {
+                slot: id.to_string(),
+                contact: contact[id - 1].clone(),
             })
             .collect();
         let params = Params {
@@ -2303,7 +2352,7 @@ mod two_plus_w {
         let peers = |me: usize| {
             (0..3)
                 .filter(|&i| i != me)
-                .map(|i| ([1, 2, w.id][i], contact[i].clone()))
+                .map(|i| (["1", "2", SLOT][i].to_owned(), contact[i].clone()))
                 .collect::<Vec<_>>()
         };
         let exchanges = vec![
@@ -2489,7 +2538,10 @@ mod two_plus_w {
         let start = Voter::start_with(&ca, 2, dirs[1].path(), WIRE, Start::Member, l2, Nothing);
         let e2 = within("engine 2 starts", start).await;
         e2.raft.runtime_config().elect(false);
-        let peers = vec![(1, s.contact[0].clone()), (old, s.contact[2].clone())];
+        let peers = vec![
+            ("1".to_owned(), s.contact[0].clone()),
+            (SLOT.to_owned(), s.contact[2].clone()),
+        ];
         let c2 = std::net::TcpListener::bind(&s.contact[1]).unwrap();
         s.exchanges[1] = Some(exchange(&ca, &e2, peers, c2));
         s.engines.push(e2);

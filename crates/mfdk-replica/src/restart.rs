@@ -33,8 +33,10 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::contact::PERIOD;
-use crate::report::Ballot;
+use crate::report::{Ballot, Names};
 use crate::store::{Floor, RestartRecord};
 use crate::{NodeId, epoch_above};
 
@@ -68,10 +70,14 @@ pub struct Heard {
     pub held: bool,
     /// It leads its group.
     pub leads: bool,
+    /// It is its group's Raft leader, quorum or not.
+    pub leader: bool,
     /// Its newest configuration is past the replica's newest one.
     pub past: bool,
     /// The seq of the replica's own report it echoes.
     pub echoes: Option<u64>,
+    /// How its newest configuration names the replica's slot.
+    pub names: Names,
 }
 
 /// The replica as it stands this period.
@@ -85,13 +91,49 @@ pub struct Me<'a> {
     pub group: Option<u64>,
     /// It leads its group.
     pub leads: bool,
+    /// It is its group's Raft leader, quorum or not: rule 3's joint
+    /// clause reads this, and rule 4 reads `leads`.
+    pub leader: bool,
     pub newest: &'a Newest,
     /// The seq of its report this period.
     pub seq: u64,
 }
 
+/// Whether `me` heard voter `v` replaced: its own slot running another
+/// incarnation, or another slot running a later one.
+fn gone(me: &Me<'_>, slots: &BTreeMap<String, Heard>, v: &Named) -> bool {
+    match v.slot == me.slot {
+        true => v.incarnation_seq != me.incarnation_seq,
+        false => slots
+            .get(&v.slot)
+            .is_some_and(|h| h.incarnation_seq > v.incarnation_seq),
+    }
+}
+
+/// Whether a configuration's half lost its majority as `me` heard it.
+fn lost(me: &Me<'_>, slots: &BTreeMap<String, Heard>, half: &[Named]) -> bool {
+    2 * half.iter().filter(|v| !gone(me, slots, v)).count() <= half.len()
+}
+
+/// How `me`'s newest configuration names an incarnation of `slot`, as
+/// `me` heard the set: by that incarnation, as a voter or a learner
+/// (`named`); by another, when the configuration is joint and a half
+/// naming another incarnation of `slot` as a voter lost its majority, a
+/// configuration its leader may never commit; or neither.
+pub fn names(me: &Me<'_>, slots: &BTreeMap<String, Heard>, slot: &str, named: bool) -> Names {
+    let halves = &me.newest.halves;
+    let lost = |half: &Vec<Named>| half.iter().any(|v| v.slot == slot) && lost(me, slots, half);
+    if named {
+        Names::This
+    } else if halves.len() == 2 && halves.iter().any(lost) {
+        Names::Another
+    } else {
+        Names::Unnamed
+    }
+}
+
 /// Why a group restarted empty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// The proposer or a slot it heard held a group epoch: a majority of
     /// a group's voters lost their stores.
@@ -136,8 +178,11 @@ pub enum Act {
 /// One period's outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Turn {
-    /// Empty by rule 3: it may propose and vote, and reports its vote.
+    /// Empty by rule 3.
     pub empty: bool,
+    /// Empty and not held beside a live group: it may propose and vote,
+    /// and reports its vote.
+    pub votes: bool,
     pub act: Option<Act>,
 }
 
@@ -182,9 +227,10 @@ impl Restart {
         self.record.floor.as_ref().map_or(0, |f| f.ballot.epoch)
     }
 
-    /// The vote its report carries: its vote while it is empty.
-    pub fn vote(&self, empty: bool) -> Option<Ballot> {
-        self.record.vote.filter(|_| empty)
+    /// The vote its report carries: its vote while it votes
+    /// ([`Turn::votes`]).
+    pub fn vote(&self, votes: bool) -> Option<Ballot> {
+        self.record.vote.filter(|_| votes)
     }
 
     /// Notes a group epoch heard in a refusal; in a group below it, the
@@ -232,24 +278,45 @@ impl Restart {
         if me.group.is_some_and(|g| self.record.heard_group > g) {
             return Turn {
                 empty: false,
+                votes: false,
                 act: Some(Act::Leave),
             };
         }
         if let Some(act) = self.lapse(me, slots) {
             return Turn {
                 empty: true,
+                votes: true,
                 act: Some(act),
             };
         }
         let empty = self.empty(me, slots);
-        let act = if empty {
+        // A fresh replica beside a live group joins it: a slot of a group
+        // at or above every group epoch heard that leads it keeps a
+        // quorum, as a leader that loses it steps down, and one that is
+        // not empty, between two leaders too, keeps its majority or is
+        // yet to add the replica. One whose configuration names another
+        // incarnation of the replica's slot holds nothing: the replica's
+        // vote may be the only way out of a joint configuration whose
+        // leader never steps down.
+        let led = me.group.is_none()
+            && self
+                .booking
+                .iter()
+                .filter(|s| *s != me.slot)
+                .filter_map(|s| slots.get(s))
+                .any(|h| {
+                    let live = h.leads || (!h.held && h.names != Names::Another);
+                    h.group_epoch >= Some(self.record.heard_group) && live
+                });
+        let votes = empty && !led;
+        let act = if votes {
             self.vote_for(me, slots);
             self.propose(now, me, slots, &mut random);
             self.form(me, slots)
         } else {
             None
         };
-        Turn { empty, act }
+        Turn { empty, votes, act }
     }
 
     fn hear_group(&mut self, epoch: u64) {
@@ -281,17 +348,12 @@ impl Restart {
             return true;
         }
         let halves = &me.newest.halves;
-        let gone = |v: &Named| match v.slot == me.slot {
-            true => v.incarnation_seq != me.incarnation_seq,
-            false => slots
-                .get(&v.slot)
-                .is_some_and(|h| h.incarnation_seq > v.incarnation_seq),
-        };
-        let lost = |half: &Vec<Named>| 2 * half.iter().filter(|v| !gone(v)).count() <= half.len();
+        let gone = |v: &Named| gone(me, slots, v);
+        let lost = |half: &Vec<Named>| lost(me, slots, half);
         let joint = halves.len() == 2;
         // A leader whose joint configuration is not committed judges by
         // the old half alone.
-        let judged = match joint && me.leads && !me.newest.committed {
+        let judged = match joint && me.leader && !me.newest.committed {
             true => &halves[..1],
             false => &halves[..],
         };
@@ -306,13 +368,13 @@ impl Restart {
         let answered = |v: &Named| {
             slots
                 .get(&v.slot)
-                .is_some_and(|h| h.echoes.is_some_and(|e| e > since) && !h.past && !h.leads)
+                .is_some_and(|h| h.echoes.is_some_and(|e| e > since) && !h.past && !h.leader)
         };
         let mut others = halves
             .iter()
             .flatten()
             .filter(|v| v.slot != me.slot && !gone(v));
-        !me.leads && others.all(answered)
+        !me.leader && others.all(answered)
     }
 
     /// Rule 4's vote: for the highest proposal heard from its proposer, if
@@ -355,13 +417,17 @@ impl Restart {
             .booking
             .iter()
             .all(|s| s == me.slot || slots.contains_key(s));
-        if !me.engine || !every {
+        // One that heard no group epoch at all is at a first start, which
+        // only slot 0 begins, through the bootstrap marker.
+        if !me.engine || !every || self.record.heard_group == 0 {
             return;
         }
+        // As for the floor: live while its proposer reports the proposal,
+        // or the group it formed.
         let live = |v: Ballot| {
-            slots
-                .values()
-                .any(|h| h.node == v.proposer && h.vote == Some(v))
+            slots.values().any(|h| {
+                h.node == v.proposer && (h.vote == Some(v) || h.group_epoch == Some(v.epoch))
+            })
         };
         let own = match self.record.vote {
             Some(v) if v.proposer == me.node => true,
@@ -391,7 +457,12 @@ impl Restart {
     /// Rule 4's forming: a majority of the booking's slots votes for its
     /// own proposal, and every slot is heard.
     fn form(&mut self, me: &Me<'_>, slots: &BTreeMap<String, Heard>) -> Option<Act> {
-        let vote = self.record.vote.filter(|v| v.proposer == me.node)?;
+        // A proposer that joined the group its vote formed, or another at
+        // or above its epoch, holds that group's log and acked its entries:
+        // forming would make it leave, under the same id, a group still
+        // running.
+        let vote = self.record.vote.filter(|v| v.proposer == me.node);
+        let vote = vote.filter(|v| me.group.is_none_or(|g| g < v.epoch))?;
         let mut members = Vec::new();
         let mut votes = 0;
         for slot in &self.booking {
@@ -426,6 +497,10 @@ impl Restart {
             false => Cause::AllRestarted,
         };
         self.retry = None;
+        // Its proposer hears the group formed: one that holds a lower
+        // group's log empties it and starts again, and that group's calls
+        // must not reach it under the same id.
+        self.hear_group(vote.epoch);
         Some(Act::Form(Formed {
             epoch: vote.epoch,
             members,
@@ -478,6 +553,7 @@ mod tests {
             engine: slot != "w",
             group,
             leads: false,
+            leader: false,
             newest,
             seq: 100,
         }
@@ -514,23 +590,26 @@ mod tests {
         let me = me("0", None, &none);
         let mut s = slots(booking.map(|b| (b, heard(b, 1))));
         s.remove("0");
+        // The epoch of the group the set lost.
+        assert_eq!(r.refused(&me, 30), None);
         let turn = r.turn(0, &me, &s, fixed(4));
         assert_eq!(
             turn,
             Turn {
                 empty: true,
+                votes: true,
                 act: None
             }
         );
         let own = r.record().vote.unwrap();
-        assert_eq!(own, ballot("0", 1, 5));
+        assert_eq!(own, ballot("0", 1, 35));
         s.get_mut("1").unwrap().vote = Some(own);
         assert_eq!(r.turn(1, &me, &s, fixed(4)).act, None, "two of five");
         s.get_mut("2").unwrap().vote = Some(own);
         let Some(Act::Form(formed)) = r.turn(2, &me, &s, fixed(4)).act else {
             panic!("three of five form a group");
         };
-        assert_eq!(formed.epoch, 5);
+        assert_eq!(formed.epoch, 35);
         assert_eq!(formed.members, booking.map(|b| named(b, 1)));
     }
 
@@ -648,7 +727,7 @@ mod tests {
         ]);
         newest.committed = false;
         let mut me = me("0", Some(5), &newest);
-        me.leads = true;
+        me.leader = true;
         let s = slots([
             ("1", heard("1", 2)),
             ("2", heard("2", 2)),
@@ -703,10 +782,10 @@ mod tests {
         past.past = true;
         assert!(!r.turn(4, &me1, &s(past), fixed(0)).empty);
         let mut leads = three(101);
-        leads.leads = true;
+        leads.leader = true;
         assert!(!r.turn(5, &me1, &s(leads), fixed(0)).empty);
         let leader = Me {
-            leads: true,
+            leader: true,
             ..me1.clone()
         };
         assert!(!r.turn(6, &leader, &s(three(101)), fixed(0)).empty);
@@ -722,7 +801,7 @@ mod tests {
         let mut r = rules(&["0", "1", "w"]);
         let me0 = me("0", None, &none);
         let mut one = heard("1", 1);
-        one.group_epoch = Some(30);
+        (one.group_epoch, one.held) = (Some(30), true);
         r.turn(0, &me0, &slots([("w", heard("w", 1))]), fixed(7));
         assert_eq!(r.record().vote, None);
         r.turn(
@@ -736,6 +815,279 @@ mod tests {
         let all = slots([("0", heard("0", 1)), ("1", heard("1", 1))]);
         w.turn(0, &me("w", None, &none), &all, fixed(7));
         assert_eq!(w.record().vote, None, "a witness never proposes");
+    }
+
+    // A fresh replica accepts entries of an epoch not below the highest
+    // group epoch it heard, which its own proposal does not raise: a
+    // replaced pod whose proposal drew above its group's epoch still
+    // takes that group's InstallSnapshot, and a group below it is
+    // refused.
+    #[test]
+    fn an_own_proposal_above_the_group_leaves_the_group_acceptable() {
+        let none = Newest::default();
+        let mut r = rules(&["0", "1", "w"]);
+        let mut one = heard("1", 1);
+        (one.group_epoch, one.held) = (Some(30), true);
+        let all = slots([("w", heard("w", 1)), ("1", one)]);
+        r.turn(0, &me("0", None, &none), &all, fixed(7));
+        assert_eq!(r.record().vote, Some(ballot("0", 1, 38)));
+        let epochs = crate::net::Epochs::default();
+        epochs.set(None, r.bar(), r.floor());
+        assert!(
+            epochs.admit(crate::net::Kind::Call, 2, 30).unwrap(),
+            "its group"
+        );
+        assert!(
+            !epochs.admit(crate::net::Kind::Call, 2, 29).unwrap(),
+            "a lower one"
+        );
+    }
+
+    // Rule 4 at a first start: slot 0 formed its group alone, and slot 1
+    // and the witness are fresh, so empty, and a majority of the booking.
+    // While they hear slot 0 lead, or not count itself empty as between
+    // two leaders, neither proposes nor votes, so they join its group;
+    // once it no longer leads and is empty, as after a majority loss,
+    // they do.
+    #[test]
+    fn rule_4_a_fresh_replica_beside_a_leading_group_neither_proposes_nor_votes() {
+        let none = Newest::default();
+        let mut zero = heard("0", 1);
+        zero.group_epoch = Some(30);
+        zero.leads = true;
+        let mut one = rules(&["0", "1", "w"]);
+        let all = slots([("0", zero.clone()), ("w", heard("w", 1))]);
+        let turn = one.turn(0, &me("1", None, &none), &all, fixed(7));
+        assert_eq!((turn.empty, one.record().vote), (true, None));
+        let mut w = rules(&["0", "1", "w"]);
+        let mut proposing = heard("1", 1);
+        proposing.vote = Some(ballot("1", 1, 38));
+        let all = slots([("0", zero.clone()), ("1", proposing.clone())]);
+        w.turn(0, &me("w", None, &none), &all, fixed(7));
+        assert_eq!(w.record().vote, None, "no vote beside a leader");
+        (zero.leads, zero.names) = (false, Names::This);
+        let all = slots([("0", zero.clone()), ("1", proposing.clone())]);
+        w.turn(1, &me("w", None, &none), &all, fixed(7));
+        assert_eq!(w.record().vote, None, "no vote beside a group not empty");
+        zero.held = true;
+        let all = slots([("0", zero.clone()), ("1", proposing.clone())]);
+        let turn = w.turn(2, &me("w", None, &none), &all, fixed(7));
+        assert_eq!(w.record().vote, Some(ballot("1", 1, 38)));
+        assert_eq!(w.vote(turn.votes), Some(ballot("1", 1, 38)));
+        zero.held = false;
+        let all = slots([("0", zero), ("1", proposing)]);
+        let turn = w.turn(3, &me("w", None, &none), &all, fixed(7));
+        assert_eq!(w.vote(turn.votes), None, "a held replica reports none");
+    }
+
+    // Rule 4 at a first start: an engine that heard no group epoch at all
+    // proposes nothing, slot 0 included, since only slot 0 begins a set,
+    // through the bootstrap marker. A group epoch heard lets it propose.
+    #[test]
+    fn rule_4_an_engine_that_heard_no_group_epoch_proposes_nothing() {
+        let none = Newest::default();
+        let all = slots([("1", heard("1", 1)), ("w", heard("w", 1))]);
+        let mut zero = rules(&["0", "1", "w"]);
+        let me0 = me("0", None, &none);
+        let turn = zero.turn(0, &me0, &all, fixed(7));
+        assert!(turn.votes && turn.act.is_none());
+        assert_eq!(zero.record().vote, None, "no group epoch heard");
+        assert_eq!(zero.refused(&me0, 30), None);
+        zero.turn(1, &me0, &all, fixed(7));
+        assert_eq!(zero.record().vote, Some(ballot("0", 1, 38)));
+    }
+
+    // Rule 4's guard holds a fresh replica only beside a group at or
+    // above the highest group epoch it heard: a slot still leading a
+    // lower group, which a newer one superseded, holds nothing.
+    #[test]
+    fn rule_4_a_leader_of_a_group_below_the_highest_heard_holds_no_one() {
+        let none = Newest::default();
+        let mut zero = heard("0", 1);
+        (zero.group_epoch, zero.leads) = (Some(30), true);
+        let all = slots([("0", zero), ("w", heard("w", 1))]);
+        let mut one = rules(&["0", "1", "w"]);
+        let me1 = me("1", None, &none);
+        assert_eq!(one.refused(&me1, 40), None);
+        let turn = one.turn(0, &me1, &all, fixed(7));
+        assert!(turn.votes, "a lower group's leader holds no one");
+        assert!(one.record().vote.is_some_and(|v| v.epoch > 40));
+    }
+
+    // Rule 4's guard beside a group that is not empty and leads no one, as
+    // slot 0's at a first start until its quorum gate opens: the other
+    // slots stay held before slot 0 adds them, its configuration naming
+    // no incarnation of theirs, and after, naming theirs.
+    #[test]
+    fn rule_4_slot_0s_group_holds_a_slot_before_and_after_adding_it() {
+        let none = Newest::default();
+        for names in [Names::Unnamed, Names::This] {
+            let mut zero = heard("0", 1);
+            (zero.group_epoch, zero.names) = (Some(30), names);
+            let all = slots([("0", zero), ("w", heard("w", 1))]);
+            let mut one = rules(&["0", "1", "w"]);
+            let turn = one.turn(0, &me("1", None, &none), &all, fixed(7));
+            assert!(turn.empty && !turn.votes, "{names:?}");
+            assert_eq!(one.record().vote, None, "{names:?}");
+        }
+    }
+
+    /// How the slot `slot`, at incarnation `seq` in group 30 under
+    /// `newest`, names an incarnation of `asker` not in its configuration,
+    /// having heard `slots`.
+    fn view(
+        newest: &Newest,
+        slot: &str,
+        seq: u64,
+        slots: &BTreeMap<String, Heard>,
+        asker: &str,
+    ) -> Names {
+        let mut me = me(slot, Some(30), newest);
+        (me.node, me.incarnation_seq) = (node(slot, seq), seq);
+        names(&me, slots, asker, false)
+    }
+
+    // Two store events at five slots: the leader promotes slot 1's new
+    // incarnation by a joint configuration that reaches every follower,
+    // then loses its store. Both halves keep their majority as the
+    // followers heard them, so they hold the leader's fresh incarnation,
+    // and a new leader of theirs swaps it in.
+    #[test]
+    fn rule_4_a_joint_whose_halves_keep_their_majority_holds_a_fresh_slot() {
+        let booking = ["0", "1", "2", "3", "4"];
+        let old = booking.map(|b| named(b, 1)).to_vec();
+        let mut new = old.clone();
+        new[1] = named("1", 2);
+        let joint = Newest {
+            halves: vec![old, new],
+            committed: false,
+        };
+        let seqs = [("0", 2), ("1", 2), ("2", 1), ("3", 1), ("4", 1)];
+        let all: BTreeMap<String, Heard> = seqs.map(|(b, q)| (b.to_owned(), heard(b, q))).into();
+        let mut followers = all.clone();
+        followers.remove("0");
+        for (b, h) in followers.iter_mut() {
+            h.group_epoch = Some(30);
+            h.names = view(&joint, b, h.incarnation_seq, &all, "0");
+            assert_eq!(h.names, Names::Unnamed, "slot {b}");
+        }
+        let none = Newest::default();
+        let mut fresh = me("0", None, &none);
+        (fresh.node, fresh.incarnation_seq) = (node("0", 2), 2);
+        let mut zero = rules(&booking);
+        let turn = zero.turn(0, &fresh, &followers, fixed(7));
+        assert!(turn.empty && !turn.votes, "{turn:?}");
+        assert_eq!(zero.record().vote, None, "no proposal");
+    }
+
+    // A majority lost during a joint promotion at three slots: slot 2's
+    // new incarnation is promoted and slot 1 loses its store. The half
+    // naming slot 1's earlier incarnation lost its majority as the leader
+    // and slot 2 heard it, so both release slot 1's fresh incarnation,
+    // which proposes: its vote is the only way out.
+    #[test]
+    fn rule_4_a_joint_whose_half_lost_its_majority_releases_a_fresh_slot() {
+        let booking = ["0", "1", "2"];
+        let old = booking.map(|b| named(b, 1)).to_vec();
+        let mut new = old.clone();
+        new[2] = named("2", 2);
+        let joint = Newest {
+            halves: vec![old, new],
+            committed: false,
+        };
+        let all = slots([
+            ("0", heard("0", 1)),
+            ("1", heard("1", 2)),
+            ("2", heard("2", 2)),
+        ]);
+        let mut others = all.clone();
+        others.remove("1");
+        for (b, h) in others.iter_mut() {
+            h.group_epoch = Some(30);
+            h.names = view(&joint, b, h.incarnation_seq, &all, "1");
+            assert_eq!(h.names, Names::Another, "slot {b}");
+        }
+        others.get_mut("0").unwrap().leader = true;
+        let none = Newest::default();
+        let mut fresh = me("1", None, &none);
+        (fresh.node, fresh.incarnation_seq) = (node("1", 2), 2);
+        let mut one = rules(&booking);
+        let turn = one.turn(0, &fresh, &others, fixed(7));
+        assert!(turn.empty && turn.votes, "{turn:?}");
+        assert_eq!(one.record().vote, Some(ballot("1", 2, 38)));
+    }
+
+    // A majority lost during a joint promotion: the survivor stays not
+    // empty beside a leader without its quorum that never steps down.
+    // Their configuration names the replaced slot's earlier incarnation,
+    // so the replaced slot proposes: its vote is the only way out.
+    #[test]
+    fn rule_4_a_replaced_slot_votes_beside_a_group_naming_another_incarnation() {
+        let none = Newest::default();
+        let mut one = heard("1", 1);
+        (one.group_epoch, one.names) = (Some(30), Names::Another);
+        let mut w = heard("w", 1);
+        (w.group_epoch, w.leader, w.names) = (Some(30), true, Names::Another);
+        let all = slots([("1", one.clone()), ("w", w.clone())]);
+        let mut zero = rules(&["0", "1", "w"]);
+        let turn = zero.turn(0, &me("0", None, &none), &all, fixed(7));
+        assert!(turn.votes, "a group naming another incarnation holds none");
+        assert_eq!(zero.record().vote, Some(ballot("0", 1, 38)));
+        (one.names, w.names) = (Names::This, Names::This);
+        let all = slots([("1", one), ("w", w)]);
+        let mut named = rules(&["0", "1", "w"]);
+        let turn = named.turn(0, &me("0", None, &none), &all, fixed(7));
+        assert!(!turn.votes, "a group naming this incarnation holds it");
+    }
+
+    // Rule 4 after a proposer joined a group at or above its own
+    // proposal, by a call: the votes it heard still name its proposal,
+    // and it forms nothing. A proposal that forms is a group heard, so a
+    // proposer leaving a lower group for it refuses that group's calls.
+    #[test]
+    fn rule_4_a_proposer_in_a_group_at_or_above_its_proposal_forms_nothing() {
+        let none = Newest::default();
+        let mut r = rules(&["0", "1", "w"]);
+        r.record.vote = Some(ballot("0", 1, 38));
+        let voted = |slot| {
+            let mut h = heard(slot, 1);
+            h.vote = Some(ballot("0", 1, 38));
+            h
+        };
+        let all = slots([("1", voted("1")), ("w", voted("w"))]);
+        assert!(matches!(
+            r.form(&me("0", None, &none), &all),
+            Some(Act::Form(_))
+        ));
+        assert_eq!(r.bar(), 38, "the proposer hears the group it formed");
+        assert_eq!(
+            r.form(&me("0", Some(30), &none), &all).map(|_| ()),
+            Some(())
+        );
+        for group in [38, 40] {
+            assert_eq!(r.form(&me("0", Some(group), &none), &all), None, "{group}");
+        }
+    }
+
+    // Rule 4 right after a group formed: the voter heard its proposer
+    // report the group, not yet a leader within its quorum, and not yet
+    // the call that adds it. Its vote formed that group, so it is still
+    // live, and the voter proposes nothing of its own over it.
+    #[test]
+    fn rule_4_a_vote_whose_proposal_formed_is_still_live() {
+        let none = Newest::default();
+        let mut zero = rules(&["0", "1", "w"]);
+        let mut one = heard("1", 1);
+        one.vote = Some(ballot("1", 1, 40));
+        let all = slots([("1", one.clone()), ("w", heard("w", 1))]);
+        zero.turn(0, &me("0", None, &none), &all, fixed(7));
+        assert_eq!(zero.record().vote, Some(ballot("1", 1, 40)));
+        (one.vote, one.group_epoch) = (None, Some(40));
+        let all = slots([("1", one), ("w", heard("w", 1))]);
+        for now in 1..=30 {
+            zero.turn(now * PERIOD, &me("0", None, &none), &all, fixed(7));
+        }
+        assert_eq!(zero.record().vote, Some(ballot("1", 1, 40)));
     }
 
     // Rule 4, only above every epoch heard and only upwards: a replica
@@ -819,6 +1171,7 @@ mod tests {
             h
         };
         let mut r = rules(&["0", "1", "w"]);
+        assert_eq!(r.refused(&me0, 30), None);
         r.turn(
             0,
             &me0,
@@ -847,6 +1200,7 @@ mod tests {
 
         let mut r = rules(&["0", "1", "w"]);
         let s = slots([("1", heard("1", 3)), ("w", heard("w", 2))]);
+        assert_eq!(r.refused(&me0, 30), None);
         r.turn(0, &me0, &s, fixed(0));
         let first = r.record().vote.unwrap();
         let wait = RETRY_PERIODS.0 * PERIOD;

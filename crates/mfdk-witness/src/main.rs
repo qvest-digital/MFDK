@@ -9,10 +9,11 @@
 //! MFDK_STORE           the store directory, an in-memory emptyDir
 //! MFDK_PEER_LISTEN     address of the log's listener
 //! MFDK_CONTACT_LISTEN  address of the contact listener
-//! MFDK_PEERS           <node id>=<contact address>, comma separated; an
-//!                      engine's node id hashes the incarnation it draws
-//!                      at its start, so the list is written once the
-//!                      engines run; the keying is interim
+//! MFDK_PEERS           <slot>=<log address>/<contact address> of every
+//!                      voter, comma separated, an engine by its ordinal;
+//!                      the witness skips its own slot `w` and reads the
+//!                      contact address; a node id is the one its `Hello`
+//!                      names
 //! MFDK_TLS_CERT        PEM certificate chain of this voter
 //! MFDK_TLS_KEY         PEM private key
 //! MFDK_TLS_CA          PEM certificate of the instance CA
@@ -73,14 +74,20 @@ fn var(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is not set"))
 }
 
+/// The engines of `list`, which names every voter, the witness included,
+/// as `<slot>=<log address>/<contact address>`: the witness reads the
+/// contact address.
 fn peers(list: &str) -> Result<Vec<Peer>, String> {
     list.split(',')
+        .filter(|p| !p.is_empty())
         .map(|p| {
-            let (id, contact) = p.split_once('=').ok_or(format!("peer {p:?}"))?;
-            let id = id.parse().map_err(|_| format!("peer id {id:?}"))?;
-            let contact = contact.to_string();
-            Ok(Peer { id, contact })
+            let refused = || format!("peer {p:?} is not <slot>=<log>/<contact>");
+            let (slot, addrs) = p.split_once('=').ok_or_else(refused)?;
+            let (_, contact) = addrs.split_once('/').ok_or_else(refused)?;
+            let (slot, contact) = (slot.to_string(), contact.to_string());
+            Ok(Peer { slot, contact })
         })
+        .filter(|p| !matches!(p, Ok(p) if p.slot == mfdk_replica::witness::SLOT))
         .collect()
 }
 
@@ -433,6 +440,22 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The chart renders one list of every voter at 2w, the witness's own
+    // entry included: the witness reads each engine's contact address.
+    #[test]
+    fn the_witness_reads_the_charts_list_without_its_own_slot() {
+        let list =
+            "0=p-0.svc:9443/p-0.svc:9444,1=p-1.svc:9443/p-1.svc:9444,w=p-w.svc:9443/p-w.svc:9444";
+        let read: Vec<_> = (peers(list).unwrap().into_iter())
+            .map(|p| (p.slot, p.contact))
+            .collect();
+        let engine = |s: &str| (s.to_string(), format!("p-{s}.svc:9444"));
+        assert_eq!(read, [engine("0"), engine("1")]);
+        for bad in ["0p-0.svc:9444", "0=p-0.svc:9444"] {
+            assert!(peers(bad).is_err(), "{bad}");
+        }
+    }
 
     // The witness exports every series the schema gives the `witness`
     // profile, and no other.

@@ -250,13 +250,11 @@ impl Set {
                 (node_id(NAME, slot, incarnation), free(), free())
             })
             .collect();
-        let peers = |k: usize| {
-            let others = voters.iter().enumerate().filter(|(i, _)| *i != k);
-            let list: Vec<String> = others
-                .map(|(_, (id, log, contact))| format!("{id}={log}/{contact}"))
-                .collect();
-            list.join(",")
-        };
+        // Every voter, as the chart lists them: each engine skips its own.
+        let list: Vec<String> = (slots.iter().zip(&voters))
+            .map(|(slot, (_, log, contact))| format!("{slot}={log}/{contact}"))
+            .collect();
+        let peers = list.join(",");
         let file = |n: &str| dir.join(n).display().to_string();
         let engines = (0..engines as usize)
             .map(|k| {
@@ -274,7 +272,7 @@ impl Set {
                 b.set("MFDK_STORE", &file(&k.to_string()));
                 b.set("MFDK_PEER_LISTEN", log);
                 b.set("MFDK_CONTACT_LISTEN", contact);
-                b.set("MFDK_PEERS", &peers(k));
+                b.set("MFDK_PEERS", &peers);
                 b.set("MFDK_TLS_CERT", &file("cert.pem"));
                 b.set("MFDK_TLS_KEY", &file("key.pem"));
                 b.set("MFDK_TLS_CA", &file("ca.pem"));
@@ -303,8 +301,9 @@ impl Set {
         .unwrap();
         let peers = self.voters[..self.engines.len()]
             .iter()
-            .map(|(id, _, contact)| witness::Peer {
-                id: *id,
+            .enumerate()
+            .map(|(k, (_, _, contact))| witness::Peer {
+                slot: k.to_string(),
                 contact: contact.clone(),
             })
             .collect();

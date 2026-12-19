@@ -120,11 +120,15 @@ impl Set {
         self.dir.path().join(name)
     }
 
-    /// Every voter but `k`, as `MFDK_PEERS` lists them.
-    pub fn peers(&self, k: usize) -> String {
-        let others = self.voters.iter().enumerate().filter(|(i, _)| *i != k);
-        let list: Vec<String> = others
-            .map(|(_, (id, log, contact))| format!("{id}={log}/{contact}"))
+    /// Every voter, as the chart lists them in `MFDK_PEERS`: each engine
+    /// skips its own slot.
+    pub fn peers(&self) -> String {
+        let slot = |i: usize| match i < self.engines as usize {
+            true => i.to_string(),
+            false => witness::SLOT.to_owned(),
+        };
+        let list: Vec<String> = (self.voters.iter().enumerate())
+            .map(|(i, (_, log, contact))| format!("{}={log}/{contact}", slot(i)))
             .collect();
         list.join(",")
     }
@@ -153,7 +157,7 @@ impl Set {
             versions: Default::default(),
         };
         let (_, log, contact) = &self.voters[k as usize];
-        let peers = self.peers(k as usize);
+        let peers = self.peers();
         let var = |name: &str| {
             Some(match name {
                 "MFDK_CLUSTER_ID" => CLUSTER.into(),
@@ -191,8 +195,9 @@ impl Set {
         .unwrap();
         let peers = self.voters[..self.engines as usize]
             .iter()
-            .map(|(id, _, contact)| witness::Peer {
-                id: *id,
+            .enumerate()
+            .map(|(k, (_, _, contact))| witness::Peer {
+                slot: k.to_string(),
                 contact: contact.clone(),
             })
             .collect();

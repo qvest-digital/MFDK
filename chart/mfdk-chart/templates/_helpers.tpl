@@ -179,22 +179,16 @@ per booked port of an output family.
 {{- end -}}
 
 {{/*
-A voter's replica environment, .root's, for the witness when .witness:
-its listeners, store, instance id, every voter, itself included, as
-<slot>=<log address>/<contact address> for an engine and
-<slot>=<contact address> for the witness, and its TLS files.
+A voter's replica environment: its listeners, store, instance id, every
+voter, itself included, as <slot>=<log address>/<contact address>, and
+its TLS files. Engines and the witness read the same list.
 */}}
 {{- define "mfdk.replicaEnv" -}}
-{{- $root := .root -}}
-{{- $witness := .witness -}}
+{{- $root := . -}}
 {{- $peers := list -}}
 {{- range fromJsonArray (include "mfdk.voterPods" $root) -}}
 {{- $host := include "mfdk.peerHost" (dict "root" $root "pod" (index . 1)) -}}
-{{- if $witness -}}
-{{- $peers = append $peers (printf "%s=%s:9444" (index . 0) $host) -}}
-{{- else -}}
 {{- $peers = append $peers (printf "%s=%s:9443/%s:9444" (index . 0) $host $host) -}}
-{{- end -}}
 {{- end -}}
 - name: MFDK_PEER_LISTEN
   value: "0.0.0.0:9443"

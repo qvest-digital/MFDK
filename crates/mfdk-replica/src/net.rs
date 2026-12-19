@@ -211,6 +211,13 @@ impl Epochs {
         (g.group, g.bar, g.floor) = (group, bar.max(floor), floor);
     }
 
+    /// Sets the bar and the floor, keeping the group epoch, which a fresh
+    /// voter takes from the first call it admits.
+    pub fn raise(&self, bar: u64, floor: u64) {
+        let mut g = lock(&self.0);
+        (g.bar, g.floor) = (bar.max(floor), floor);
+    }
+
     /// Whether a frame of `kind` and `epoch` from `node` is admitted. A
     /// fresh voter admitting a call takes its epoch first, in its store if
     /// it has one; a store that cannot take it is an error.
@@ -218,9 +225,10 @@ impl Epochs {
         let mut g = lock(&self.0);
         let own = g.group.unwrap_or(NO_EPOCH);
         let admitted = match (kind, g.group) {
-            (Kind::Report, _) if epoch == own || epoch == NO_EPOCH => true,
-            (Kind::Report, None) => epoch >= g.bar,
-            (Kind::Report, Some(_)) => false,
+            // A fresh voter is in no group a report could fence, and reads
+            // every slot's for the restart rules.
+            (Kind::Report, None) => true,
+            (Kind::Report, Some(_)) => epoch == own || epoch == NO_EPOCH,
             (Kind::Call | Kind::Answer, Some(group)) => epoch == group && group >= g.floor,
             (Kind::Answer, None) => epoch == NO_EPOCH,
             (Kind::Call, None) if epoch == NO_EPOCH => true,
@@ -420,7 +428,8 @@ async fn answer(
     raft: Raft,
     endpoint: Endpoint,
 ) -> io::Result<()> {
-    let (stream, peer) = accept(tcp, &tls, &endpoint).await?;
+    let (stream, hello) = accept(tcp, &tls, &endpoint).await?;
+    let peer = hello.node;
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let mut calls = JoinSet::new();
@@ -485,7 +494,7 @@ pub(crate) async fn accept(
     tcp: TcpStream,
     tls: &TlsAcceptor,
     endpoint: &Endpoint,
-) -> io::Result<(TlsStream<TcpStream>, NodeId)> {
+) -> io::Result<(TlsStream<TcpStream>, Hello)> {
     tcp.set_nodelay(true)?;
     tokio::time::timeout(HELLO_WITHIN, greet(tcp, tls, endpoint))
         .await
@@ -497,7 +506,7 @@ async fn greet(
     tcp: TcpStream,
     tls: &TlsAcceptor,
     endpoint: &Endpoint,
-) -> io::Result<(TlsStream<TcpStream>, NodeId)> {
+) -> io::Result<(TlsStream<TcpStream>, Hello)> {
     let mut stream = tls.accept(tcp).await?;
     if stream.get_ref().1.peer_certificates().is_none() {
         return Err(io::Error::new(
@@ -507,9 +516,16 @@ async fn greet(
     }
     let theirs: Hello = read_frame(&mut stream).await?;
     write_frame(&mut stream, &*endpoint.hello).await?;
-    let node = theirs.node;
-    endpoint.meet(theirs)?;
-    Ok((stream, node))
+    endpoint.meet(theirs.clone())?;
+    Ok((stream, theirs))
+}
+
+/// Whom a dial expects to answer: a node by its id, or whichever
+/// incarnation runs a slot.
+#[derive(Clone, Copy, Debug)]
+pub enum Target<'a> {
+    Node(NodeId),
+    Slot(&'a str),
 }
 
 /// openraft's network. Every client openraft asks for to one peer shares
@@ -555,22 +571,15 @@ impl Network {
             .unwrap_or_default()
     }
 
-    /// The `Hello` of the voter `target` at `addr`: its slot and
-    /// incarnation. Unless a connection told it already, it dials the
-    /// control connection, which the log's calls then take.
-    pub async fn hello(&self, target: NodeId, addr: &str) -> io::Result<Hello> {
-        if let Some(hello) = self.endpoint.peer(target) {
-            return Ok(hello);
+    /// The `Hello` of the incarnation running `slot` at `addr`: its node
+    /// id and incarnation. It dials a connection of its own and closes it.
+    pub async fn hello(&self, slot: &str, addr: &str) -> io::Result<Hello> {
+        let dialed = connect(&self.tls, &self.endpoint, Target::Slot(slot), addr);
+        match tokio::time::timeout(HELLO_WITHIN, dialed).await {
+            Ok(Ok((_, hello))) => Ok(hello),
+            Ok(Err(Fail::Unreachable(e) | Fail::Network(e))) => Err(e),
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
         }
-        let link = lock(&self.links).entry(target).or_default().clone();
-        let (tls, endpoint, addr) = (self.tls.clone(), self.endpoint.clone(), addr.to_string());
-        let dial = || async move { dial(&tls, &endpoint, target, &addr).await };
-        link.control.connection(dial).await.map_err(|f| match f {
-            Fail::Unreachable(e) | Fail::Network(e) => e,
-        })?;
-        self.endpoint
-            .peer(target)
-            .ok_or_else(|| io::Error::other("a connection without a Hello"))
     }
 
     /// Asks the voter `target` at `addr` for its core, on the transfer
@@ -835,7 +844,7 @@ async fn dial(
     target: NodeId,
     addr: &str,
 ) -> Result<Conn, Fail> {
-    let stream = connect(tls, endpoint, target, addr).await?;
+    let (stream, _) = connect(tls, endpoint, Target::Node(target), addr).await?;
     Ok(Conn::start(stream, endpoint.epochs.clone(), target))
 }
 
@@ -846,10 +855,12 @@ async fn dial(
 pub(crate) async fn connect(
     tls: &TlsConnector,
     endpoint: &Endpoint,
-    target: NodeId,
+    target: Target<'_>,
     addr: &str,
-) -> Result<client::TlsStream<TcpStream>, Fail> {
-    if endpoint.backing_off(target) {
+) -> Result<(client::TlsStream<TcpStream>, Hello), Fail> {
+    if let Target::Node(target) = target
+        && endpoint.backing_off(target)
+    {
         let e = io::Error::new(io::ErrorKind::ConnectionRefused, "refused this voter");
         return Err(Fail::Unreachable(e));
     }
@@ -864,12 +875,19 @@ pub(crate) async fn connect(
     let mut stream = tls.connect(name, tcp).await?;
     write_frame(&mut stream, &*endpoint.hello).await?;
     let theirs: Hello = read_frame(&mut stream).await?;
-    if theirs.node != target {
-        let e = format!("{addr} is node {}, not {target}", theirs.node);
+    let expected = match target {
+        Target::Node(node) => theirs.node == node,
+        Target::Slot(slot) => theirs.slot == slot,
+    };
+    if !expected {
+        let e = format!(
+            "{addr} is node {} of slot {:?}, not {target:?}",
+            theirs.node, theirs.slot
+        );
         return Err(io::Error::new(io::ErrorKind::InvalidData, e).into());
     }
-    endpoint.meet(theirs).map_err(Fail::Unreachable)?;
-    Ok(stream)
+    endpoint.meet(theirs.clone()).map_err(Fail::Unreachable)?;
+    Ok((stream, theirs))
 }
 
 /// One connection, dialed when first needed and again once it closed. A
@@ -1121,6 +1139,31 @@ mod tests {
     /// Writes a frame of no epoch, as the far end of a connection.
     async fn write_frame<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), v: &T) -> io::Result<()> {
         write_epoch_frame(w, NO_EPOCH, v).await
+    }
+
+    // A fresh voter admits every report, below its bar too: the restart
+    // rules read every slot's, and a floor lapses only on what the slot
+    // it voted for reports. A voter in a group admits reports of its own
+    // epoch and of none, and refuses the rest.
+    #[test]
+    fn a_fresh_voter_admits_a_report_of_any_epoch() {
+        let epochs = Epochs::default();
+        epochs.set(None, 40, 40);
+        for epoch in [NO_EPOCH, 7, 40, 90] {
+            assert!(epochs.admit(Kind::Report, 2, epoch).unwrap(), "{epoch}");
+        }
+        assert!(
+            !epochs.admit(Kind::Call, 2, 7).unwrap(),
+            "a call below the bar"
+        );
+        epochs.set(Some(40), 40, 40);
+        for (epoch, admitted) in [(NO_EPOCH, true), (40, true), (7, false), (90, false)] {
+            assert_eq!(
+                epochs.admit(Kind::Report, 2, epoch).unwrap(),
+                admitted,
+                "{epoch}"
+            );
+        }
     }
 
     // A connection's calls carry its group epoch, and an answer of another
@@ -1813,7 +1856,7 @@ mod tests {
         let endpoint = Endpoint::new(hello(1, WIRE), false).0;
         let tls = tls();
         let started = tokio::time::Instant::now();
-        let dial = crate::exchange::dial(&tls, &endpoint, 2, &addr);
+        let dial = crate::exchange::dial(&tls, &endpoint, "2", &addr);
         let dialed = tokio::time::timeout(2 * HELLO_WITHIN, dial).await;
         assert!(matches!(dialed, Ok(None)), "the dial ends within the bound");
         assert!(started.elapsed() >= HELLO_WITHIN);
@@ -1870,7 +1913,9 @@ mod tests {
         let peer = peer(&Arc::default());
         let dials = |peer: &Peer| {
             let (tls, endpoint, addr) = (peer.tls.clone(), peer.endpoint.clone(), addr.clone());
-            tokio::spawn(async move { connect(&tls, &endpoint, 2, &addr).await.err() })
+            tokio::spawn(
+                async move { connect(&tls, &endpoint, Target::Node(2), &addr).await.err() },
+            )
         };
         async fn accepted(joiner: &TcpListener) -> bool {
             let accept = joiner.accept();

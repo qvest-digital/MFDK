@@ -1,0 +1,345 @@
+//! The restart rules ([`crate::restart`]) as a running voter applies
+//! them each turn: what it reads of its log and its peers' reports, the
+//! standing its own reports carry, and the act the rules give.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use openraft::ServerState;
+
+use crate::exchange::{Exchange, tai_now};
+use crate::net::Epochs;
+use crate::report::Standing;
+use crate::restart::{self, Act, Cause, Heard, Me, Named, Newest, Restart};
+use crate::store::Store;
+use crate::{Error, Member, NodeId, Raft};
+
+/// A voter's restart rules, its store and its place in the booking.
+pub struct Rejoin {
+    restart: Restart,
+    store: Store,
+    epochs: Epochs,
+    slot: String,
+    id: NodeId,
+    incarnation_seq: u64,
+    engine: bool,
+    /// Each slot's log listener address, for the group it forms.
+    logs: BTreeMap<String, String>,
+    /// The group epoch the rules saw it join.
+    joined: Option<u64>,
+    /// Whether a swap of the incarnation rule runs.
+    swapping: Arc<AtomicBool>,
+    /// Why and when, in TAI ns, this voter formed its group in place.
+    formed: Option<(Cause, u64)>,
+    /// How many slots the booking holds.
+    slots: usize,
+}
+
+impl Rejoin {
+    /// The rules for the voter `id` of `slot` in `booking`, every slot,
+    /// from the restart record of `store`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        booking: Vec<String>,
+        store: Store,
+        epochs: Epochs,
+        slot: String,
+        id: NodeId,
+        incarnation_seq: u64,
+        engine: bool,
+        logs: BTreeMap<String, String>,
+    ) -> Rejoin {
+        let slots = booking.len();
+        let restart = Restart::new(booking, store.record().unwrap_or_default());
+        Rejoin {
+            restart,
+            store,
+            epochs,
+            slot,
+            id,
+            incarnation_seq,
+            engine,
+            logs,
+            joined: None,
+            swapping: Arc::default(),
+            formed: None,
+            slots,
+        }
+    }
+
+    /// One period: the rules over each slot's latest report since its
+    /// contact broke and each epoch refused, the standing every later
+    /// report carries, and the act the rules give. A fresh voter forms
+    /// in place; leaving a group, forming one while holding a log and a
+    /// lapsed floor shut the log down, empty the store and return
+    /// [`Error::Restarted`]: the voter starts again on it.
+    pub async fn period(&mut self, raft: &Raft, exchange: &Exchange) -> Result<(), Error> {
+        let m = raft.metrics().borrow().clone();
+        let stored = &m.membership_config;
+        let named = |id: &NodeId| {
+            let node = stored.membership().get_node(id);
+            Named {
+                node: *id,
+                slot: node.map(|n| n.slot.clone()).unwrap_or_default(),
+                incarnation_seq: node.map_or(0, |n| n.incarnation_seq),
+            }
+        };
+        let joint = stored.membership().get_joint_config();
+        let newest = Newest {
+            halves: joint
+                .iter()
+                .map(|set| set.iter().map(named).collect())
+                .collect(),
+            committed: m.last_applied >= *stored.log_id(),
+        };
+        // A fresh voter takes its epoch from the first call it admits, on
+        // the log's channels: the rules then record the join.
+        let group = self.store.group_epoch();
+        if let Some(g) = group.filter(|&g| self.joined != Some(g)) {
+            self.restart.joined(g);
+            self.joined = Some(g);
+        }
+        let me = Me {
+            slot: &self.slot,
+            node: self.id,
+            incarnation_seq: self.incarnation_seq,
+            engine: self.engine,
+            group,
+            leads: leads(
+                m.state == ServerState::Leader,
+                exchange.may_lead(),
+                stored.membership().voter_ids().count(),
+                self.slots,
+            ),
+            leader: m.state == ServerState::Leader,
+            newest: &newest,
+            seq: exchange.seq(),
+        };
+        let heard: BTreeMap<String, Heard> = exchange
+            .latest()
+            .into_iter()
+            .map(|(slot, l)| {
+                let heard = Heard {
+                    node: l.node,
+                    incarnation_seq: l.standing.incarnation_seq,
+                    group_epoch: l.standing.group_epoch,
+                    vote: l.standing.vote,
+                    held: l.standing.held,
+                    leads: l.standing.leads,
+                    leader: l.standing.leader,
+                    past: l.config > *stored.log_id(),
+                    echoes: l.echoes,
+                    names: l.names,
+                };
+                (slot, heard)
+            })
+            .collect();
+        let refused = exchange.take_refused().into_values();
+        let refused = refused.filter_map(|e| self.restart.refused(&me, e)).last();
+        let turn = self.restart.turn(tai_now(), &me, &heard, crate::draw);
+        exchange.set_standing(Standing {
+            incarnation_seq: self.incarnation_seq,
+            group_epoch: me.group,
+            vote: self.restart.vote(turn.votes),
+            held: turn.empty && self.restart.record().held,
+            leads: me.leads,
+            leader: me.leader,
+        });
+        let names = heard.iter().map(|(slot, h)| {
+            let named = stored.membership().get_node(&h.node).is_some();
+            (h.node, restart::names(&me, &heard, slot, named))
+        });
+        exchange.with(|c, _| c.set_names(names));
+        let fresh = group.is_none() && stored.log_id().is_none();
+        self.keep()?;
+        match refused.or(turn.act) {
+            None if me.leads && !turn.empty => {
+                self.swap(raft, &newest, &heard);
+                Ok(())
+            }
+            None => Ok(()),
+            Some(Act::Form(formed)) if fresh => {
+                let members = formed.members.iter().map(|n| {
+                    let member = Member {
+                        addr: self.logs.get(&n.slot).cloned().unwrap_or_default(),
+                        slot: n.slot.clone(),
+                        incarnation_seq: n.incarnation_seq,
+                    };
+                    (n.node, member)
+                });
+                let members: BTreeMap<_, _> = members.collect();
+                self.store.take_epoch(formed.epoch)?;
+                self.formed = Some((formed.cause, tai_now()));
+                self.restart.joined(formed.epoch);
+                self.joined = Some(formed.epoch);
+                self.keep()?;
+                let (bar, floor) = (self.restart.bar(), self.restart.floor());
+                self.epochs.set(Some(formed.epoch), bar, floor);
+                let _ = raft.initialize(members).await;
+                Ok(())
+            }
+            Some(Act::Fresh) => {
+                let _ = raft.shutdown().await;
+                self.store.empty()?;
+                Err(Error::Restarted(
+                    "rule 5: its vote's floor lapsed, a fresh incarnation joins",
+                ))
+            }
+            Some(Act::Leave) => {
+                let _ = raft.shutdown().await;
+                self.store.leave()?;
+                Err(Error::Restarted(
+                    "rule 6: a newer group epoch, it leaves its group",
+                ))
+            }
+            Some(Act::Form(_)) => {
+                let _ = raft.shutdown().await;
+                self.store.leave()?;
+                Err(Error::Restarted(
+                    "rule 4: its proposal formed, it leaves the group it held",
+                ))
+            }
+        }
+    }
+
+    /// Why and when, in TAI ns, this voter formed its group in place: its
+    /// first leader, since only it holds the configuration, enters
+    /// `Restart` as the group's first entry.
+    pub fn formed(&self) -> Option<(Cause, u64)> {
+        self.formed
+    }
+
+    /// The incarnation rule, on a leader within its quorum whose
+    /// configuration holds its majority: a slot its committed
+    /// configuration names, heard running a later incarnation, has the
+    /// old one replaced by the new, one slot at a time, on a task of its
+    /// own so the rules' periods go on meanwhile.
+    fn swap(&self, raft: &Raft, newest: &Newest, heard: &BTreeMap<String, Heard>) {
+        if self.swapping.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((node, member, to)) = self.swap_of(newest, heard) else {
+            return;
+        };
+        let (raft, swapping) = (raft.clone(), self.swapping.clone());
+        swapping.store(true, Ordering::Release);
+        tokio::spawn(async move {
+            if raft.add_learner(node, member, false).await.is_ok() {
+                let _ = raft.change_membership(to, false).await;
+            }
+            swapping.store(false, Ordering::Release);
+        });
+    }
+
+    /// The swap [`Rejoin::swap`] makes: the later incarnation's node, its
+    /// member and the voters after it. Only an engine swaps: a witness
+    /// knows no engine's log address, so an incarnation it added would be
+    /// a voter nobody dials.
+    fn swap_of(
+        &self,
+        newest: &Newest,
+        heard: &BTreeMap<String, Heard>,
+    ) -> Option<(NodeId, Member, BTreeSet<NodeId>)> {
+        let [voters] = newest.halves.as_slice() else {
+            return None;
+        };
+        if !self.engine || !newest.committed {
+            return None;
+        }
+        let (old, new) = voters.iter().find_map(|n| {
+            let h = heard.get(&n.slot)?;
+            (h.node != n.node && h.incarnation_seq > n.incarnation_seq).then_some((n, h))
+        })?;
+        let member = Member {
+            addr: self.logs.get(&old.slot).cloned().unwrap_or_default(),
+            slot: old.slot.clone(),
+            incarnation_seq: new.incarnation_seq,
+        };
+        let others = voters.iter().map(|n| n.node).filter(|&id| id != old.node);
+        Some((new.node, member, others.chain([new.node]).collect()))
+    }
+
+    /// Writes the rules' record to the store, and the bar and floor the
+    /// voter's channels admit by.
+    fn keep(&self) -> Result<(), Error> {
+        let record = self.restart.record();
+        if self.store.record().as_ref() != Some(record) {
+            self.store.update(|r| *r = record.clone())?;
+        }
+        self.epochs.raise(self.restart.bar(), self.restart.floor());
+        Ok(())
+    }
+}
+
+/// Whether a Raft leader leads its group: only within its quorum, as the
+/// quorum gate last found, since one that lost it no longer holds its
+/// group, and only while its newest configuration names a majority of
+/// the booking's `slots` as voters, which slot 0's of itself alone at a
+/// first start does not. The gate, which runs the leader's turn that adds
+/// and promotes learners, is not changed by it.
+fn leads(leader: bool, may_lead: bool, voters: usize, slots: usize) -> bool {
+    leader && may_lead && 2 * voters > slots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restart::Named;
+
+    // A leader leads, as its report says, only while its newest
+    // configuration names a majority of the booking as voters: slot 0
+    // alone at a first start does not, at three slots or five.
+    #[test]
+    fn a_leader_short_of_a_voter_majority_leads_no_one() {
+        assert!(!leads(true, true, 1, 3));
+        assert!(leads(true, true, 2, 3));
+        assert!(!leads(true, true, 2, 5));
+        assert!(leads(true, true, 3, 5));
+        assert!(!leads(true, false, 3, 5), "without its quorum");
+        assert!(!leads(false, true, 3, 5), "a follower");
+    }
+
+    // A leader swaps a slot's later incarnation into its configuration
+    // only on an engine: a witness has no engine's log address to give it.
+    #[test]
+    fn only_an_engine_leader_swaps_in_a_later_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        let named = |slot: &str, node| Named {
+            node,
+            slot: slot.to_owned(),
+            incarnation_seq: 1,
+        };
+        let newest = Newest {
+            halves: vec![vec![named("0", 10), named("1", 11), named("w", 12)]],
+            committed: true,
+        };
+        let later = Heard {
+            node: 21,
+            incarnation_seq: 2,
+            ..Heard::default()
+        };
+        let heard = BTreeMap::from([("1".to_owned(), later)]);
+        let logs = BTreeMap::from([("1".to_owned(), "log-1:9443".to_owned())]);
+        let booking = ["0", "1", "w"].map(str::to_owned).to_vec();
+        let rejoin = |slot: &str, id, engine| {
+            let epochs = Epochs::default();
+            let (store, logs) = (store.clone(), logs.clone());
+            Rejoin::new(
+                booking.clone(),
+                store,
+                epochs,
+                slot.into(),
+                id,
+                1,
+                engine,
+                logs,
+            )
+        };
+        let (node, member, to) = rejoin("0", 10, true).swap_of(&newest, &heard).unwrap();
+        assert_eq!((node, member.addr.as_str()), (21, "log-1:9443"));
+        assert_eq!(to, BTreeSet::from([10, 12, 21]));
+        assert_eq!(rejoin("w", 12, false).swap_of(&newest, &heard), None);
+    }
+}

@@ -63,7 +63,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 3;
+pub const SNAPSHOT_FORMAT: u16 = 4;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -2569,6 +2569,18 @@ pub(crate) mod tests {
         let err = known().decode(&later).unwrap_err();
         assert!(matches!(err, Error::StateUndecodable(_)), "{err:?}");
         assert!(known().decode(&snapshot).is_ok());
+    }
+
+    // Format 3's observations end before the restart empty that formed
+    // the group: a build that reads 4 refuses such a snapshot, exit 78,
+    // rather than read its observations short.
+    #[test]
+    fn a_snapshot_of_format_3_is_refused() {
+        let mut earlier = enabled().encode();
+        earlier[0] = 3;
+        let err = known().decode(&earlier).unwrap_err();
+        assert!(matches!(err, Error::StateUndecodable(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 78);
     }
 
     // The rank orders travel in the snapshot, the one in force at the

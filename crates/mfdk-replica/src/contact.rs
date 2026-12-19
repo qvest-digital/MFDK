@@ -19,8 +19,8 @@ use crate::decide::Seen;
 use crate::depart::{Class, Departing, Departure};
 use crate::observe::{Requirement, required_margin};
 use crate::report::{
-    Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Own, RUNS, Report, Role, Run,
-    SLACK, Slack, Standing, UNITS, UnitRecord,
+    Config, Echo, Heard, INPUTS, Ids, InputRecord, Kind, Listed, Names, Own, RUNS, Report, Role,
+    Run, SLACK, Slack, Standing, UNITS, UnitRecord,
 };
 use crate::store::Change;
 use crate::withhold::Unit;
@@ -236,6 +236,12 @@ pub struct Contact {
     /// The timing in force from each (apply point, log index), in order.
     timings: Vec<((u64, u64), Timing)>,
     config: Config,
+    learners: Ids,
+    /// How the newest configuration names each addressee's slot, by the
+    /// addressee's node id.
+    names: Fixed<(NodeId, Names), DEPARTURES>,
+    /// The node ids of the other slots of the booking, members or not.
+    booking: Ids,
     addressees: Ids,
     seq: u64,
     /// The seq of the last report sent before this voter's clock last
@@ -337,6 +343,9 @@ impl Contact {
             },
             timings,
             config: Config::default(),
+            learners: Ids::new(),
+            names: Fixed::new(),
+            booking: Ids::new(),
             addressees: Ids::new(),
             seq: 0,
             stepped_seq: 0,
@@ -380,26 +389,64 @@ impl Contact {
     /// was heard of it, so a replaced member's slot goes to its
     /// replacement.
     pub fn set_config(&mut self, config: Config, learners: &[NodeId]) {
+        self.learners = learners
+            .iter()
+            .copied()
+            .take(self.learners.capacity())
+            .collect();
+        self.address(&config);
+        // A voter removed before its A keeps its own, so it still withholds
+        // from A and leaves once it committed.
+        self.departures
+            .retain(|(_, d, _)| d.voter == self.me || config.contains(d.voter));
+        self.config = config;
+    }
+
+    /// How the newest configuration names each addressee's slot, by the
+    /// addressee's node id; an addressee not given is `Unnamed`.
+    pub fn set_names(&mut self, names: impl IntoIterator<Item = (NodeId, Names)>) {
+        self.names.clear();
+        for n in names.into_iter().take(self.names.capacity()) {
+            let _ = self.names.push(n);
+        }
+    }
+
+    /// The node ids of the incarnations running the booking's other slots,
+    /// as their `Hello`s name them. The voter reports to each of them as
+    /// well, in a configuration or not, so a slot that restarted on an
+    /// empty store hears and is heard by the others.
+    pub fn set_booking(&mut self, booking: &[NodeId]) {
+        self.booking = booking
+            .iter()
+            .copied()
+            .take(self.booking.capacity())
+            .collect();
+        let config = std::mem::take(&mut self.config);
+        self.address(&config);
+        self.config = config;
+    }
+
+    fn address(&mut self, config: &Config) {
         let mut to = Ids::new();
-        let members = config.sets.iter().flatten().chain(learners);
+        let members = config.sets.iter().flatten().chain(&self.learners);
         for &id in members {
             if id != self.me && !to.contains(&id) {
                 let _ = to.push(id);
             }
         }
-        if !config.contains(self.me) && !learners.contains(&self.me) {
+        if !config.contains(self.me) && !self.learners.contains(&self.me) {
             to.clear();
+        }
+        for &id in &self.booking {
+            if id != self.me && !to.contains(&id) {
+                let _ = to.push(id);
+            }
         }
         self.peers.retain(|p| to.contains(&p.id));
         for &id in &to {
             self.peer_mut(id);
         }
         self.addressees = to;
-        // A voter removed before its A keeps its own, so it still withholds
-        // from A and leaves once it committed.
-        self.departures
-            .retain(|(_, d, _)| d.voter == self.me || config.contains(d.voter));
-        self.config = config;
     }
 
     /// This voter departs, of `class` once classified; `gated` while it
@@ -654,6 +701,11 @@ impl Contact {
     /// A digest of the revision this voter's pod runs, for its reports.
     pub fn set_revision(&mut self, revision: u64) {
         self.revision = Some(revision);
+    }
+
+    /// The seq of the latest report it sent.
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     /// What the restart rules read of this voter, for its reports.
@@ -2573,6 +2625,8 @@ impl Contact {
             let Some(p) = self.peers.iter().find(|p| p.id == to) else {
                 continue;
             };
+            let names = self.names.iter().find(|(id, _)| *id == to);
+            out.names = names.map_or(Names::Unnamed, |&(_, n)| n);
             out.echo = p.last.as_ref().map(|r| Echo {
                 seq: r.seq,
                 received_at: p.rx_at,
@@ -2874,11 +2928,27 @@ mod tests {
             vote: None,
             held: true,
             leads: true,
+            leader: true,
         };
         c.set_standing(standing);
         let mut sent = Vec::new();
         c.period(0, |_, r| sent.push(r.standing));
         assert_eq!(sent, [standing; 2]);
+    }
+
+    // A report tells its addressee whether the sender's newest
+    // configuration names the addressee's incarnation, voter or learner.
+    #[test]
+    fn a_report_says_how_the_senders_configuration_names_its_addressee() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_config(config(&[&[1, 2]]), &[3]);
+        c.set_booking(&[4]);
+        c.set_names([(2, Names::This), (3, Names::Another)]);
+        let mut sent = Vec::new();
+        c.period(0, |to, r| sent.push((to, r.names)));
+        sent.sort_by_key(|s| s.0);
+        let named = [(2, Names::This), (3, Names::Another), (4, Names::Unnamed)];
+        assert_eq!(sent, named);
     }
 
     #[test]

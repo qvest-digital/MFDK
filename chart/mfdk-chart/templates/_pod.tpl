@@ -139,7 +139,7 @@ spec:
         - name: MFDK_MARKER
           value: {{ include "mfdk.markerName" . }}
         {{- if $replicated }}
-        {{- include "mfdk.replicaEnv" (dict "root" . "witness" false) | nindent 8 }}
+        {{- include "mfdk.replicaEnv" . | nindent 8 }}
         {{- end }}
         - name: MFDK_STATEFULSET
           value: {{ include "mfdk.name" . }}
@@ -273,7 +273,7 @@ spec:
         - {name: contact, containerPort: 9444}
       env:
         {{- include "mfdk.identityEnv" . | nindent 8 }}
-        {{- include "mfdk.replicaEnv" (dict "root" . "witness" true) | nindent 8 }}
+        {{- include "mfdk.replicaEnv" . | nindent 8 }}
         - name: MFDK_STATEFULSET
           value: {{ include "mfdk.witnessName" . }}
       resources:

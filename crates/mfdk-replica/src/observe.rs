@@ -375,6 +375,9 @@ pub struct Observed {
     /// The engine replicas' rank order from each apply point on, best
     /// first.
     pub baselines: Vec<(u64, crate::baseline::Named)>,
+    /// The restart empty that formed the group, if one did: why, when its
+    /// proposer formed it and the instant its engines start from, in ns.
+    pub restarted: Option<(crate::restart::Cause, u64, u64)>,
 }
 
 fn keep<T>(schedule: &mut Vec<(u64, T)>, at: u64, value: T) {
@@ -400,6 +403,15 @@ impl Observed {
     pub fn apply(&mut self, body: &Body) {
         match body {
             Body::Timing { timing, apply_ns } => keep(&mut self.timing, *apply_ns, *timing),
+            Body::Restart {
+                timing,
+                start_ns,
+                formed_ns,
+                cause,
+            } => {
+                keep(&mut self.timing, *start_ns, *timing);
+                self.restarted = Some((*cause, *formed_ns, *start_ns));
+            }
             Body::InputLiveness {
                 input,
                 live,
@@ -979,6 +991,24 @@ mod tests {
         assert_eq!(clock_outliers(&at(5 * MS as i64), g, &out), out);
         assert!(clock_outliers(&at(5 * MS as i64), g, &BTreeSet::new()).is_empty());
         assert!(clock_outliers(&at(2 * MS as i64), g, &out).is_empty());
+    }
+
+    // A group a restart empty formed takes its first timing from the
+    // `Restart` entry, from the start on, and keeps why and when it
+    // formed for its gauge and its alert.
+    #[test]
+    fn a_restart_is_the_first_timing_from_its_start() {
+        let mut o = Observed::default();
+        let t = derive(FLOOR, TAU, true).unwrap();
+        let cause = crate::restart::Cause::MajorityLost;
+        o.apply(&Body::Restart {
+            timing: t,
+            start_ns: 80,
+            formed_ns: 20,
+            cause,
+        });
+        assert_eq!((o.timing_at(79), o.timing_at(80)), (None, Some(t)));
+        assert_eq!(o.restarted, Some((cause, 20, 80)));
     }
 
     #[test]

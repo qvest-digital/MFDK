@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    DATA_BYTES, KEY, Lane, MS, STUCK, Set, TIMING, all_commit, decide, decide_at, decide_computed,
-    decide_from, decide_hashed, fences, fences_hashing, formed,
+    DATA_BYTES, KEY, Lane, MAX_STATE, MS, STUCK, Set, TIMING, all_commit, decide, decide_at,
+    decide_computed, decide_from, decide_hashed, fences, fences_hashing, formed,
 };
 use mfdk_describe::tick::Outcome;
 use mfdk_replica::NodeId;
@@ -17,7 +17,10 @@ use mfdk_replica::contact::PERIOD;
 use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
+use mfdk_replica::kube::Marker;
 use mfdk_replica::observe::COMMIT_NS;
+use mfdk_replica::report::Ballot;
+use mfdk_replica::store::{Store, store_bound};
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
 use mfdk_runtime::catch::HALTED;
@@ -367,6 +370,28 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
     let m = again.raft.metrics().borrow().clone();
     assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
     again.stop();
+}
+
+// A slot 0 whose restart record holds a ballot voted in restart empty,
+// so the set started before: on an empty store it neither starts the set
+// alone nor claims the bootstrap marker, which stays for no one.
+#[test]
+fn slot_0_holding_a_restart_ballot_never_starts_a_set_alone() {
+    let set = Set::new(3, false);
+    let store = Store::open(&set.path("0"), store_bound(MAX_STATE)).unwrap();
+    let ballot = Ballot {
+        epoch: 40,
+        proposer: 9,
+    };
+    store.update(|r| r.vote = Some(ballot)).unwrap();
+    drop(store);
+    let zero = set.engine(0, [7; 32]).unwrap();
+    assert!(zero.emptied);
+    let m = zero.raft.metrics().borrow().clone();
+    assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
+    zero.stop();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(runtime.block_on(set.marker.claim()).unwrap(), "unclaimed");
 }
 
 // The leader's order of baselines ranks a ready engine before one that
