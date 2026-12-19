@@ -589,7 +589,8 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
     if data.variants.is_empty() {
         return Err(Error::new(
             input.ident.span(),
-            "Commands derives on an enum with a variant",
+            "Commands derives on an enum with a variant; a function without commands \
+             takes `type Command = mfdk::NoCommands;`",
         ));
     }
     let (k, name) = (krate(), &input.ident);
