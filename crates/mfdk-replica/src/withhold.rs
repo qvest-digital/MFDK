@@ -907,6 +907,7 @@ mod tests {
         // The naming applies at tick 5; the join is done at tick 5 or 6.
         for (joined, leaves) in [(0, 5), (6 * 20 * MS, 6)] {
             let mut cs = mismatched();
+            cs[0].set_built(true, false);
             cs[0].set_joined(joined);
             for c in &mut cs {
                 c.follow(Change::Committed(&naming(&[3, 1], 1, 100 * MS, 8)), 0);

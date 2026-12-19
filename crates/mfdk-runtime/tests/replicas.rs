@@ -1467,3 +1467,80 @@ fn an_unverified_shadow_voter_leaves_after_its_first_whole_unit() {
         [true; 3]
     );
 }
+
+// A class-3 voter whose outputs are all L2 audio takes the set's state by
+// hand-off while in shadow, each page of its output two ticks long. The
+// page begun before the hand-off holds samples computed without that
+// state, so completing it does not take the voter out of shadow: it
+// leaves at the end of a page begun after the hand-off, and commits the
+// next tick.
+#[test]
+fn an_unverified_shadow_voter_leaves_on_no_page_begun_before_its_hand_off() {
+    use mfdk_replica::baseline::{PAGE, Splice};
+    use mfdk_time::{Harness, IndexMath};
+
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    all_commit(&mut fences(&replicas), 0);
+    let rate = common::rate();
+    let mut lanes: Vec<Lane> = replicas
+        .iter()
+        .map(|r| {
+            let (fence, decider, _) = mfdk_runtime::replica::fence(
+                r,
+                vec![Splice::new(0, rate, 1, false)],
+                vec![false],
+                PAGE / 2,
+                mfdk_rt::ring::ring(1).1,
+                Shadow::new(vec![None], 0, rate),
+            );
+            (fence, decider, r.exchange.clone())
+        })
+        .collect();
+    let times = |tick| {
+        let (start, end) = (Harness.time_of(rate, tick), Harness.time_of(rate, tick + 1));
+        Times {
+            start,
+            end,
+            due: end,
+            earliest: end,
+            bound: end + TIMING.d,
+            withhold: end + TIMING.d + TIMING.w,
+        }
+    };
+    let s = 2;
+    lanes[s].2.with(|c, _| {
+        c.set_built(false, false);
+        c.set_shadow(true);
+    });
+    let withheld = [true, true, false];
+    let page = Harness
+        .first_index_from(rate, tai_now() + 20 * MS)
+        .next_multiple_of(2);
+    assert_eq!(decide_at(&mut lanes, page, times(page), [0; 3]).0, withheld);
+    let handed = tai_now();
+    lanes[s].2.with(|c, _| c.took_state());
+    let deadline = Instant::now() + STUCK;
+    while !lanes[s].2.with(|c, now| c.established(now)) {
+        assert!(Instant::now() < deadline, "not joined since the hand-off");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let end = page + 1;
+    assert_eq!(decide_at(&mut lanes, end, times(end), [0; 3]).0, withheld);
+    assert!(
+        lanes[s].2.with(|c, _| c.shadow()),
+        "left on a page begun before the hand-off"
+    );
+    let mut tick = end + 1;
+    while lanes[s].2.with(|c, _| c.shadow()) {
+        assert!(Instant::now() < deadline, "never left shadow");
+        assert_eq!(decide_at(&mut lanes, tick, times(tick), [0; 3]).0, withheld);
+        tick += 1;
+    }
+    assert!(Harness.time_of(rate, tick - 2) >= handed);
+    assert_eq!(
+        decide_at(&mut lanes, tick, times(tick), [0; 3]).0,
+        [true; 3]
+    );
+}

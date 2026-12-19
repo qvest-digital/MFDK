@@ -436,8 +436,10 @@ writes the tick, and the fence hashes it as the verifier hashes a
 committed tick (`verifier::Shadow`). A replica whose outputs are all L2
 hashes nothing: it leaves shadow unverified once a tick withheld there
 completes, on every output, a unit it computed whole in shadow after its
-state was established, its join done and its key the one in force
-(`Contact::leave_shadow_unverified`).
+state was established, its join done with its state built and its key
+the one in force (`Contact::leave_shadow_unverified`). A class-3
+hand-off starts the join again, so a unit begun before it, which holds
+samples computed without the state, does not count.
 
 ```mermaid
 sequenceDiagram

@@ -654,10 +654,14 @@ impl Contact {
     }
 
     /// Whether this engine's function state is built, and whether it still
-    /// fills its inputs' history.
+    /// fills its inputs' history. A state not built drops the join
+    /// ([`Contact::set_joined`]).
     pub fn set_built(&mut self, built: bool, filling: bool) {
         self.own.built = built;
         self.own.filling = filling;
+        if !built {
+            self.joined = None;
+        }
     }
 
     pub fn set_estimate(&mut self, estimate: Option<u64>) {
@@ -1559,11 +1563,14 @@ impl Contact {
     /// tick it decided; with the set's state it no longer is. Its
     /// divergence ends as on an install, and it is withdrawn from tick 0:
     /// it commits again only once it resumes on a unit that matches the
-    /// set's ([`Contact::resume`]).
+    /// set's ([`Contact::resume`]). Its join counts again from the next
+    /// [`Contact::set_joined`]: a unit begun before the hand-off holds
+    /// samples computed without the state.
     pub fn took_state(&mut self) {
         self.set_built(true, false);
         self.undiverge();
         self.withdraw(0);
+        self.joined = None;
     }
 
     /// Whether this voter holds its signal state: reported built at its
@@ -1886,13 +1893,17 @@ impl Contact {
     }
 
     /// The join of this voter is done at `now`: its log applied through
-    /// the newest commit it knew. The first call counts.
+    /// the newest commit it knew, and its state built
+    /// ([`Contact::built`]). The first such call counts.
     pub fn set_joined(&mut self, now: u64) {
-        self.joined.get_or_insert(now);
+        if self.own.built {
+            self.joined.get_or_insert(now);
+        }
     }
 
     /// Whether this voter's state is established at `t`: its join was
-    /// done by then, and the naming in force at `t` names its key.
+    /// done by then, its state built since, and the naming in force at
+    /// `t` names its key.
     pub fn established(&self, t: u64) -> bool {
         self.joined.is_some_and(|j| t >= j) && !self.version_mismatch(t)
     }
@@ -3889,6 +3900,7 @@ mod tests {
     fn an_unverified_voter_leaves_shadow_at_a_unit_whole_there_once_joined() {
         let mut cs = mesh(1);
         let c = &mut cs[0];
+        c.set_built(true, false);
         let first = Tick {
             start: 5 * MS,
             ..TICK
@@ -3918,6 +3930,50 @@ mod tests {
             !c.leave_shadow_unverified(at(first.start + 1)),
             "outside shadow"
         );
+    }
+
+    // A voter's join counts only once its state is built, and a hand-off
+    // of the set's state starts it again: a unit begun before the hand-off
+    // holds samples computed without that state, so it does not take the
+    // voter out of shadow unverified, whether the voter joined missing its
+    // state or joined built and took the set's state since. A unit begun
+    // at the join after the hand-off does.
+    #[test]
+    fn an_unverified_voter_leaves_shadow_on_no_unit_begun_before_a_hand_off() {
+        let first = Tick {
+            start: 5 * MS,
+            ..TICK
+        };
+        let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
+        for missing in [true, false] {
+            let mut cs = mesh(1);
+            let c = &mut cs[0];
+            c.set_shadow(true);
+            c.set_status(&first, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+            c.set_built(!missing, false);
+            c.set_joined(first.start);
+            if missing {
+                assert!(
+                    !c.leave_shadow_unverified(at(first.start)),
+                    "joined missing its state"
+                );
+            }
+            c.took_state();
+            c.set_joined(first.start + 2 * MS);
+            assert!(
+                !c.leave_shadow_unverified(at(first.start + MS)),
+                "begun before the hand-off, missing {missing}"
+            );
+            assert!(c.leave_shadow_unverified(at(first.start + 2 * MS)));
+        }
+        // A state no longer built drops the join.
+        let mut cs = mesh(1);
+        let c = &mut cs[0];
+        c.set_built(true, false);
+        c.set_joined(first.start);
+        assert!(c.established(first.start));
+        c.set_built(false, false);
+        assert!(!c.established(first.start));
     }
 
     // A hash of a tick withheld in shadow is compared to resume the voter
