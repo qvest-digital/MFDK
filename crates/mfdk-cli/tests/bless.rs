@@ -199,13 +199,16 @@ fn a_dry_run_with_a_finding_exits_1_and_writes_nothing() {
     let tmp = repository();
     let dir = tmp.path();
     let before = fs::read_to_string(dir.join("tests/golden/s.rows.json")).unwrap();
-    let out = bless(dir, &["--dry-run", "--arch", "host", "--base", "main"]);
+    // No --base and no remote: the local main's rows, which a line says.
+    let out = bless(dir, &["--dry-run", "--arch", "host"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains("MFDK-GLD-001 missed bless: s on"),
         "{stderr}"
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("the local main's"), "{stdout}");
     assert_eq!(
         fs::read_to_string(dir.join("tests/golden/s.rows.json")).unwrap(),
         before

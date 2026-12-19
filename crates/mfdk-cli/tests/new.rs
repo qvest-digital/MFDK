@@ -327,7 +327,7 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     ]));
     ok(&mut cargo(&["fmt", "--check"]));
     let out = mfdk(&dir, &config)
-        .args(["check", "--base", "HEAD", "--format", "json"])
+        .args(["check", "--format", "json"])
         .output()
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
@@ -366,6 +366,9 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         (Some(0), &serde_json::json!(0)),
         "{report:#}"
     );
+    // So does the golden dry run, with no --base: the scaffold has no
+    // remote, and its rows are the local main's.
+    ok(mfdk(&dir, &config).args(["bless", "--dry-run", "--arch", "host"]));
 
     // The runner the bless built, booked as the chart books a singleton.
     let bin = target()

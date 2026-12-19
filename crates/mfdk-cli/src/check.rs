@@ -87,7 +87,7 @@ impl Step {
 pub struct Options {
     require: Vec<Step>,
     json: bool,
-    base: String,
+    base: Option<String>,
     manifest: PathBuf,
     /// The reports of each CI cell, to check against each other.
     merge: Vec<PathBuf>,
@@ -98,7 +98,7 @@ impl Options {
         let mut options = Options {
             require: Vec::new(),
             json: false,
-            base: "origin/HEAD".into(),
+            base: None,
             manifest: "Cargo.toml".into(),
             merge: Vec::new(),
         };
@@ -123,7 +123,7 @@ impl Options {
                     "json" => options.json = true,
                     other => return Err(format!("--format is json, not {other}")),
                 },
-                "--base" => options.base = value()?,
+                "--base" => options.base = Some(value()?),
                 "--manifest-path" => options.manifest = value()?.into(),
                 "--merge" => merge = true,
                 flag if flag.starts_with('-') => return Err(format!("unknown argument {flag}")),
@@ -335,7 +335,7 @@ fn check(function: &Function, options: &Options) -> Report {
     let built = build(function, &triples, &mut report);
     if built {
         unit(function, &triples, &mut report);
-        let rows = golden_step(function, &options.base, &mut report);
+        let rows = golden_step(function, options.base.as_deref(), &mut report);
         keys(function, rows.as_deref(), &mut report);
     } else {
         let why = format!("{host} did not build");
@@ -773,11 +773,19 @@ fn unit(function: &Function, triples: &[&str], report: &mut Report) {
 // --- golden ---
 
 /// The dry run on the host's triple; the native rows it computed.
-fn golden_step(function: &Function, base: &str, report: &mut Report) -> Option<Vec<Row>> {
+fn golden_step(function: &Function, base: Option<&str>, report: &mut Report) -> Option<Vec<Row>> {
     let step = Step::Golden;
     let id = Some("MFDK-GLD-001");
     let host = Platform::host().triple;
-    let computed = Golden::of(function, base).and_then(|g| {
+    let computed = function.base(base).and_then(|(base, notice)| {
+        if let Some(message) = notice {
+            report.findings.push(Finding {
+                step,
+                fix: "review",
+                message,
+            });
+        }
+        let g = Golden::of(function, &base)?;
         let rows = bless::compute(function, &g.scenarios, &g.triples, false)?;
         Ok((g, rows))
     });
@@ -1080,7 +1088,7 @@ mod tests {
     fn options_take_required_steps_the_format_and_reports_to_merge() {
         let o = parse(&[]).unwrap();
         assert!(o.require.is_empty() && !o.json && o.merge.is_empty());
-        assert_eq!(o.base, "origin/HEAD");
+        assert_eq!(o.base, None);
         let o = parse(&[
             "--require",
             "keys",

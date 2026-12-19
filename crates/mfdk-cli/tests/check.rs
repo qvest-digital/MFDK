@@ -111,7 +111,7 @@ fn check(dir: &Path, args: &[&str]) -> (Output, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
         .env("CARGO_TARGET_DIR", dir.join("target"))
         .env_remove("RUSTFLAGS")
-        .args(["check", "--format", "json", "--base", "main"])
+        .args(["check", "--format", "json"])
         .args(["--manifest-path", &dir.join("Cargo.toml").to_string_lossy()])
         .args(args)
         .output()
@@ -237,6 +237,33 @@ fn a_change_since_the_release_without_a_version_bump_fails_the_keys() {
     let (status, reason) = result(&report, "golden", Some("MFDK-GLD-001"));
     assert_eq!(status, "fail");
     assert!(reason.starts_with("unintended change"), "{reason}");
+}
+
+// With no remote, the merged rows are the local main's, and a review
+// finding says so; with no main either there is no base, and the error
+// names --base HEAD.
+#[test]
+fn without_a_remote_the_base_is_the_local_main() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let (out, report) = check(dir, &[]);
+    exit(&out, 0);
+    let notice = report["findings"].as_array().unwrap().iter().any(|f| {
+        f["step"] == "golden"
+            && f["fix"] == "review"
+            && f["message"].as_str().unwrap().contains("local main")
+    });
+    assert!(notice, "{report:#}");
+
+    git(dir, &["branch", "-m", "main", "work"]);
+    let (out, report) = check(dir, &[]);
+    exit(&out, 2);
+    let (status, reason) = result(&report, "golden", Some("MFDK-GLD-001"));
+    assert_eq!(status, "error");
+    assert!(
+        reason.contains("no_baseline") && reason.contains("--base HEAD"),
+        "{reason}"
+    );
 }
 
 // A shallow clone holds no tag to compare with: an error, never a pass
