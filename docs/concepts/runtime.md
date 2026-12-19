@@ -147,21 +147,45 @@ start: the leader and the arrival observer run (a singleton: its log
   -> first tick: the first i with T(i) >= P, or, built later, the next
 ```
 
-The leader enters a followed input's flow only with its definition,
-stamped warm: at least 50 ms past its floor, so that every replica has
-built by P. Until the lane is built it enters one that the frame cap,
-the followed geometry or `accept` refuses without its definition, so
-the build waits for a flow that passes, and, while no engine has
-processed a tick to estimate from, stamps from its clock. The
-replicated state records the build, P and each followed flow, as the
-entry that completes it applies; the record is never pruned and a
-snapshot carries it. Every replica builds on that record and starts at
-the same tick, also one that restarts or joins after a followed flow
-changed; one that learns of the entry too late starts at its next tick.
-`output.built` logs both. The geometry is taken from the definition's
-media fields, as `accept` judges them, and a later flow that changes it
-leaves the input `Absent`. After a restart that empties the store, the
-lane waits for the flow again.
+The leader enters a followed input's flow only with its definition.
+While no build is recorded, or the recorded build applies after its
+floor, it stamps each one past its floor by the lead of the building
+flow's latest stamp, `W_arm`, 1 s, or a restamp's doubled lead, and
+only once an entry of its term has committed. So one input's flows
+apply in the order of the log, after the building flow, and every
+replica has built by P. While no build is recorded it enters one that
+the frame cap, the followed geometry or `accept` refuses without its
+definition, so the build waits for a flow that passes. Until the
+recorded build applies, while no engine has processed a tick to
+estimate from, it stamps from its clock. Once built it stamps them
+warm, at least 50 ms past its floor. The replicated state records the
+build, P and each followed flow, as the entry that completes it
+applies; the record is never pruned and a snapshot carries it. Every
+replica builds on that record and starts at the same tick, also one
+that restarts or joins after a followed flow changed; one that learns
+of the entry too late starts at its next tick. `output.built` logs
+both. The geometry is taken from the definition's media fields, as
+`accept` judges them, and a later flow that changes it leaves the input
+`Absent`. After a restart that empties the store, the lane waits for
+the flow again.
+
+The building entry, learned past its deadline by every engine, is
+decided by the leader:
+
+```text
+building entry late on every engine
+  -> a later flow of its input in the log, committed or not, applying
+     after it and at or before the restamp point?
+     yes: void it `superseded`; the build record moves to that flow
+     no:  restamp it past the floor by W_arm doubled at each restamp,
+          up to 8 W_arm; the build record moves with it
+```
+
+A late flow the build is not on stands. Each decision moves the build
+record, so a replica that applies it records the build where every
+other one does; an engine that already built its lane on the earlier
+entry keeps that lane. The leader logs each restamp,
+`replica.build_restamped`, with its count.
 
 While the lane waits the start is held: `/status` carries `startHold`,
 naming each followed input still pending and why, `absent` with no
@@ -177,7 +201,8 @@ heartbeat, as no tick runs yet. It turns ready, so that an install
 completes while the lane waits, once the first start's 120 s have
 passed, and at once on a later start: a replica whose store held
 records at its start, or slot 0 that found the bootstrap marker. A
-replica is ready only in majority contact. From its first ready on, a
+singleton has no store, so it waits on every start. A replica is ready
+only in majority contact. From its first ready on, a
 process keeps `/readyz` through T_unready unhealthy, so it stays ready
 while the lane builds and starts.
 

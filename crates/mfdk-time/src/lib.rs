@@ -75,6 +75,11 @@ pub use clock::{ClockStatus, Reading, Step, Steps, TAI_UTC_OFFSET_S, sleep_monot
 #[cfg(any(test, feature = "harness"))]
 pub use harness::Harness;
 
+/// The arming window: a parameter slot is pushed only once the first tick
+/// it covers starts within this many nanoseconds, and a followed input's
+/// flow is stamped this far past the floor while its lane is unbuilt.
+pub const W_ARM_NS: u64 = 1_000_000_000;
+
 /// A rate of indices per second, as a fraction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rate {

@@ -66,7 +66,7 @@ use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 5;
+pub const SNAPSHOT_FORMAT: u16 = 6;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -563,6 +563,11 @@ impl Commands {
         self.followed = followed;
     }
 
+    /// The inputs an output takes its geometry from.
+    pub fn followed(&self) -> &[u16] {
+        &self.followed
+    }
+
     /// The observations and clock verdicts committed so far.
     pub fn observed(&self) -> &Observed {
         &self.observed
@@ -1022,6 +1027,9 @@ impl Commands {
     /// point. One that stands takes effect; where it ended this replica's
     /// fault and was held back past its apply point, this state diverged.
     fn decide(&mut self, index: u64, of: u64, verdicts: &[Verdict]) {
+        if (self.observed).decide_flow(of, index, verdicts.first(), &self.followed) {
+            return;
+        }
         if let Some((a_v, _)) = self.voids.remove(&of) {
             let mut own = self.fault.iter_mut().flat_map(|f| &mut f.voids);
             let own = own.find(|(i, _)| *i == of);
@@ -1405,7 +1413,14 @@ impl State for Commands {
             Body::FaultVerdict { slot, void } => self.fault_verdict(index, slot, void),
             body => {
                 self.observed.apply(&body);
-                if matches!(body, Body::InputFlow { .. }) {
+                if let Body::InputFlow {
+                    input,
+                    digest,
+                    apply_ns,
+                    ..
+                } = body
+                {
+                    self.observed.entered(index, input, apply_ns, digest);
                     self.observed.record_build(&self.followed);
                 }
             }
@@ -2078,6 +2093,55 @@ pub(crate) mod tests {
             "pruned past the change"
         );
         assert_eq!(restored.observed().built, Some(built));
+    }
+
+    // A decision on the late flow the build is on moves the build: a
+    // restamp to the flow's new apply point, a void to the later flow of
+    // its input that superseded it. A decision on a flow the build is not
+    // on leaves it, and none of them diverges the replica.
+    #[test]
+    fn a_decision_on_the_building_flow_moves_the_build() {
+        let flow = |digest, apply_ns| {
+            body(Body::InputFlow {
+                input: 0,
+                digest,
+                definition: Some(format!("{digest}")),
+                apply_ns,
+            })
+        };
+        let decide = |index, verdict| {
+            body(Body::Decide {
+                index,
+                verdicts: vec![verdict],
+            })
+        };
+        let built = |c: &Commands| {
+            let b = c.observed().built.clone().unwrap();
+            (b.at, b.flows[0].digest)
+        };
+        let mut c = enabled();
+        c.follow(vec![0]);
+        c.apply(at(2), Some(&flow(1, 9 * S))).unwrap();
+        let restamp = Verdict::Restamp {
+            apply_ns: 12 * S,
+            count: 1,
+        };
+        c.apply(at(3), Some(&decide(2, restamp))).unwrap();
+        assert_eq!(built(&c), (12 * S, 1));
+        c.apply(at(4), Some(&flow(2, 13 * S))).unwrap();
+        assert_eq!(built(&c), (12 * S, 1), "a later flow does not move it");
+        // The restamped flow is the decision's from then on.
+        let superseded = Verdict::Void(Void::Superseded);
+        c.apply(at(5), Some(&decide(3, superseded))).unwrap();
+        assert_eq!(built(&c), (13 * S, 2));
+        let flows: Vec<_> = (c.observed().flow[&0].iter())
+            .map(|(a, f)| (*a, f.digest))
+            .collect();
+        assert_eq!(flows, [(13 * S, 2)]);
+        c.apply(at(6), Some(&flow(3, 14 * S))).unwrap();
+        c.apply(at(7), Some(&decide(6, superseded))).unwrap();
+        assert_eq!(built(&c), (13 * S, 2));
+        assert!(!c.diverged());
     }
 
     // A replica restored from a snapshot reads the inputs down that the

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::NodeId;
 use crate::contact::Timing;
-use crate::entry::Body;
+use crate::entry::{Body, Verdict};
 use crate::report::InputRecord;
 
 const MS: u64 = 1_000_000;
@@ -380,8 +380,13 @@ pub struct Observed {
     pub restarted: Option<(crate::restart::Cause, u64, u64)>,
     /// The lane's build on its followed inputs, once recorded. Never
     /// pruned: a replica that starts later builds on it, whatever flows
-    /// were entered since.
+    /// were entered since. A decision on the entry that gave it moves it.
     pub built: Option<Built>,
+    /// The input, apply point and digest of the flow each `InputFlow`
+    /// entry gave, and how often a decision restamped it, by log index of
+    /// its latest stamp, kept while its flow is: a decision on a late one
+    /// moves or drops that flow.
+    pub entered: BTreeMap<u64, (u16, u64, u64, u8)>,
 }
 
 /// A lane's build on its followed inputs: the apply point of the entry
@@ -587,6 +592,72 @@ impl Observed {
         Ok(least)
     }
 
+    /// The `InputFlow` entry at log `index` gave `input` the flow of
+    /// `digest` from `apply_ns`.
+    pub fn entered(&mut self, index: u64, input: u16, apply_ns: u64, digest: u64) {
+        self.entered.insert(index, (input, apply_ns, digest, 0));
+    }
+
+    /// Whether the build is on the flow of `digest` that `input`, one of
+    /// `followed`, reads from `at`.
+    pub fn built_on(&self, followed: &[u16], input: u16, at: u64, digest: u64) -> bool {
+        let position = followed.iter().position(|&f| f == input);
+        let on = |b: &Built| b.at == at && position.is_some_and(|p| b.flows[p].digest == digest);
+        self.built.as_ref().is_some_and(on)
+    }
+
+    /// How often a decision restamped the flow the build is on, of an
+    /// input in `followed`.
+    pub fn restamps(&self, followed: &[u16]) -> u8 {
+        let on = |&&(input, at, digest, _): &&(u16, u64, u64, u8)| {
+            self.built_on(followed, input, at, digest)
+        };
+        (self.entered.values().filter(on))
+            .map(|e| e.3)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The leader's decision, entered at log `index`, on the `InputFlow`
+    /// entry at log index `of`, false if `of` entered no flow kept here.
+    /// A restamp moves the flow to its new apply point, the decision
+    /// entry's from then on, and a void drops it; where the build was on
+    /// that flow, it is recorded anew on `followed`.
+    pub fn decide_flow(
+        &mut self,
+        of: u64,
+        index: u64,
+        verdict: Option<&Verdict>,
+        followed: &[u16],
+    ) -> bool {
+        let Some(&(input, at, digest, _)) = self.entered.get(&of) else {
+            return false;
+        };
+        let to = match verdict {
+            Some(&Verdict::Restamp { apply_ns, count }) => Some((apply_ns, count)),
+            Some(Verdict::Void(_)) => None,
+            _ => return true,
+        };
+        let schedule = self.flow.entry(input).or_default();
+        let Some(i) = schedule
+            .iter()
+            .position(|(a, f)| *a == at && f.digest == digest)
+        else {
+            return true;
+        };
+        let (_, flow) = schedule.remove(i);
+        self.entered.remove(&of);
+        if let Some((to, count)) = to {
+            keep(schedule, to, flow);
+            self.entered.insert(index, (input, to, digest, count));
+        }
+        if self.built_on(followed, input, at, digest) {
+            self.built = None;
+            self.record_build(followed);
+        }
+        true
+    }
+
     /// Records the build once each input in `followed` has a flow with its
     /// definition: at the latest of their apply points, as the entries
     /// that gave them apply in log order. The leader enters a followed
@@ -626,6 +697,11 @@ impl Observed {
         for s in self.history.values_mut() {
             prune(s, through);
         }
+        let flow = &self.flow;
+        self.entered.retain(|_, (input, at, digest, _)| {
+            let kept = |(a, f): &(u64, Flow)| a == at && f.digest == *digest;
+            flow.get(input).is_some_and(|s| s.iter().any(kept))
+        });
     }
 }
 

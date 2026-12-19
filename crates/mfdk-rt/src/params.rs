@@ -21,9 +21,7 @@ use mfdk_describe::tick::InputState;
 use crate::ring::{Consumer, Producer, ring};
 use crate::sync::{AtomicU64, Ordering, Padded};
 
-/// The arming window: a slot is pushed only once the first tick it covers
-/// starts within this many nanoseconds.
-pub const W_ARM_NS: u64 = 1_000_000_000;
+pub use mfdk_time::W_ARM_NS;
 
 /// The slots the RT side holds pending.
 pub const PENDING: usize = 256;

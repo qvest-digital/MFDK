@@ -93,6 +93,7 @@ pub mod events {
     pub const REPLICA_REJOIN: Event = event("replica.rejoin", Warn);
     pub const REPLICA_RESTAMPED: Event = event("replica.restamped", Warn);
     pub const REPLICA_RESTART_TURN: Event = event("replica.restart_turn", Debug);
+    pub const REPLICA_BUILD_RESTAMPED: Event = event("replica.build_restamped", Warn);
     pub const REPLICA_NO_MAJORITY_HASH: Event = event("replica.no_majority_hash", Error);
     pub const REPLICA_SHADOW_UNRECORDED: Event = event("replica.shadow_unrecorded", Warn);
     pub const FAULT_RECORD: Event = event("fault.record", Warn);
@@ -144,6 +145,7 @@ pub mod events {
         REPLICA_REJOIN,
         REPLICA_RESTAMPED,
         REPLICA_RESTART_TURN,
+        REPLICA_BUILD_RESTAMPED,
         REPLICA_NO_MAJORITY_HASH,
         REPLICA_SHADOW_UNRECORDED,
         FAULT_RECORD,
