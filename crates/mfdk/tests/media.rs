@@ -1,6 +1,7 @@
 //! The harness on audio and video ports: synthesised inputs, outputs laid
 //! out by their geometry, and the rows they give.
 
+use mfdk::golden;
 use mfdk::test::{Harness, Synth};
 use mfdk::{
     ApplyCtx, Audio, Caps, Component, Describe, Domain, EntryPoints, Exec, Expr, Function,
@@ -104,11 +105,58 @@ impl Component for Halver {
         };
         let half = outs.samples(HALF);
         for c in 0..half.channels() {
-            let [out, _] = half.channel(c);
-            let [mic, _] = mic.channel(c);
-            for (o, i) in out.chunks_mut(4).zip(mic.chunks(4)) {
-                let v = f32::from_le_bytes(i.try_into().unwrap()) / 2.0;
-                o.copy_from_slice(&v.to_le_bytes());
+            // A channel comes in two fragments where a ring wraps.
+            let [a, b] = mic.channel(c);
+            let mic = a.as_chunks::<4>().0.iter().chain(b.as_chunks::<4>().0);
+            let [a, b] = half.channel(c);
+            let half = a.as_chunks_mut::<4>().0.iter_mut();
+            for (o, i) in half.chain(b.as_chunks_mut::<4>().0).zip(mic) {
+                *o = (f32::from_le_bytes(*i) / 2.0).to_le_bytes();
+            }
+        }
+        Outcome::Write
+    }
+}
+
+/// Halves only each channel's first fragment, as a function that
+/// ignores a ring's wrap does.
+#[derive(Default)]
+pub struct FirstOnly;
+entry_points!(FirstOnly);
+
+impl Component for FirstOnly {
+    type Config = Config;
+    type Command = Cmd;
+    type State = St;
+    type Params = St;
+
+    fn describe(d: &mut Describe) {
+        Halver::describe(d);
+    }
+
+    fn reduce(s: &mut St, cmd: &Cmd, ctx: &ApplyCtx<'_, Config>) -> Result<(), Reject> {
+        Halver::reduce(s, cmd, ctx)
+    }
+
+    fn derive(s: &St, cfg: &Config) -> St {
+        Halver::derive(s, cfg)
+    }
+
+    fn process(&mut self, t: &mut Tick<'_>, _: &St) -> Outcome {
+        let (ins, mut outs) = t.split();
+        let Read::Ready(mic) = ins.samples(MIC) else {
+            return Outcome::Invalid;
+        };
+        let half = outs.samples(HALF);
+        for c in 0..half.channels() {
+            let ([out, _], [mic, _]) = (half.channel(c), mic.channel(c));
+            for (o, i) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mic.as_chunks::<4>().0)
+            {
+                *o = (f32::from_le_bytes(*i) / 2.0).to_le_bytes();
             }
         }
         Outcome::Write
@@ -206,4 +254,24 @@ fn a_followed_v210_output_takes_the_frame_of_its_input() {
     assert_eq!(word(0), 2 | 2 << 10 | 2 << 20);
     assert_eq!(word(3), 5 | 5 << 10 | 5 << 20);
     assert_ne!(run.hashes(), Harness::<Pass>::new().run(0..3).hashes());
+}
+
+const AUDIO: &[u8] = br#"{"range": [0, 480], "inputs": {"mic": "index-stamp@1"}}"#;
+const VIDEO: &[u8] = br#"{"range": [0, 10], "inputs": {"src": "index-stamp@1"}}"#;
+
+// The perturbed run lends each audio channel in two fragments, split at a
+// sample that varies by tick, and places every grain off a page: a
+// function that reads its ports whole hashes alike in both runs.
+#[test]
+fn audio_and_video_rows_hash_alike_when_perturbed() {
+    golden::row::<Halver>("audio", AUDIO, &mfdk_time::Harness).unwrap();
+    golden::row::<Pass>("video", VIDEO, &mfdk_time::Harness).unwrap();
+}
+
+// A function that reads and writes only each channel's first fragment
+// hashes otherwise in the perturbed run, so its row is refused.
+#[test]
+fn a_function_reading_only_the_first_fragment_is_refused() {
+    let err = golden::row::<FirstOnly>("first", AUDIO, &mfdk_time::Harness).unwrap_err();
+    assert!(matches!(err, golden::Error::Determinism(_)), "{err}");
 }

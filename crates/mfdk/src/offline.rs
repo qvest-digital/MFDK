@@ -30,14 +30,14 @@ use std::time::Duration;
 
 use mfdk_describe::codec;
 use mfdk_describe::declare::{AsValue, Commands, Vocabulary};
-use mfdk_describe::describe::{Component, DATA_GRAIN_BYTES, Domain, InputFlows};
+use mfdk_describe::describe::{Component, DATA_GRAIN_BYTES, Domain, InputFlows, Plan};
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
 use mfdk_describe::tick::{
     Entry, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
 };
-use mfdk_mxl::flow::{Essence, FlowDef, Scan, Unresolved, black, geometry};
+use mfdk_mxl::flow::{Essence, FlowDef, Scan, Unresolved, black_planes, geometry};
 use mfdk_rt::fpenv;
 use mfdk_rt::host::Signal;
 use mfdk_time::{IndexMath, Rate};
@@ -149,11 +149,17 @@ impl Layout {
             }),
             Essence::Video {
                 ref media_type,
-                width,
+                height,
+                scan,
                 ..
             } if media_type == "video/v210" => {
-                let bytes = black(&flow(essence.clone(), rate))?.len();
-                let stride = (width as usize).div_ceil(48) * 128;
+                let (bytes, _) = black_planes(&flow(essence.clone(), rate))?;
+                let lines = if scan == Scan::Progressive {
+                    height
+                } else {
+                    height / 2
+                };
+                let stride = bytes / lines.max(1) as usize;
                 Some(Layout::Video { stride, bytes })
             }
             _ => None,
@@ -653,8 +659,21 @@ impl Setup {
             .ok_or_else(|| Error::Describe("the state has no maxBytes".into()))?;
         let stateless = component["state"]["class"] == "stateless";
 
-        let planned = F::plan(config, &InputFlows::default())
-            .map_err(|e| Error::Describe(format!("plan refuses the defaults: {}", e.reason)))?;
+        // Only an audio or video input's layout reads planned caps.
+        let media = component["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|port| matches!(port["kind"].as_str(), Some("audio" | "video")));
+        let planned = match media {
+            true => F::plan(config, &InputFlows::default()).map_err(|e| {
+                Error::Describe(format!(
+                    "plan refuses the scenario's parameters: {}",
+                    e.reason
+                ))
+            })?,
+            false => Plan::default(),
+        };
         let unsupported = |port: &str, kind: &str| Error::Unsupported {
             port: port.to_owned(),
             kind: kind.to_owned(),
@@ -783,17 +802,28 @@ struct Grain {
     block: Vec<u8>,
     start: usize,
     layout: Layout,
+    /// The bytes of each audio channel lent as its first fragment, the
+    /// rest as its second, as a ring that wraps lends them.
+    split: usize,
 }
 
 impl Grain {
-    /// `off` is below `PAGE`.
+    /// `off` is below `PAGE`. An audio grain off a page boundary lends
+    /// each channel in two fragments, split at a sample that varies with
+    /// `off`; one on it lends each channel whole.
     fn new(off: usize, layout: Layout) -> Grain {
         let block = vec![0; 2 * PAGE + layout.bytes()];
         let start = (PAGE - block.as_ptr() as usize % PAGE) % PAGE + off;
+        let split = match layout {
+            Layout::Audio { samples, .. } if off > 0 => 4 * (off / ALIGN % samples),
+            Layout::Audio { samples, .. } => 4 * samples,
+            _ => 0,
+        };
         Grain {
             block,
             start,
             layout,
+            split,
         }
     }
 
@@ -823,7 +853,8 @@ impl Samples for Grain {
     fn channel(&self, channel: usize) -> [&[u8]; 2] {
         let (channels, bytes) = Grain::channels(self);
         assert!(channel < channels, "channel {channel} of {channels}");
-        [&self.bytes()[channel * bytes..][..bytes], &[]]
+        let (a, b) = self.bytes()[channel * bytes..][..bytes].split_at(self.split);
+        [a, b]
     }
 }
 
@@ -835,7 +866,9 @@ impl SamplesMut for Grain {
     fn channel(&mut self, channel: usize) -> [&mut [u8]; 2] {
         let (channels, bytes) = Grain::channels(self);
         assert!(channel < channels, "channel {channel} of {channels}");
-        [&mut self.bytes_mut()[channel * bytes..][..bytes], &mut []]
+        let split = self.split;
+        let (a, b) = self.bytes_mut()[channel * bytes..][..bytes].split_at_mut(split);
+        [a, b]
     }
 }
 
