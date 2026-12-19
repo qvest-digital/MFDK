@@ -95,6 +95,41 @@ libmxl at that path the tests panic with `DlOpen { desc:
 copied to `/opt/mxl`, which needs root, runs the same `cargo` command
 without the container.
 
+## 5. Start a function
+
+`mfdk new` writes a new function's repository, a counter, and blesses
+its golden rows, so it needs libmxl like `mfdk bless`. A binary that
+`cargo install` built names no MFDK commit to pin, so `mfdk new` takes
+this checkout with `--mfdk-path`, and the new function depends on the
+MFDK by that path. This writes `../functions/demo` from the same
+container, mounting the checkout at its own path so the dependency
+holds outside the container too, and hands the files to this machine's
+user. The commit takes the name and email `git config` gives here:
+
+```sh
+image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
+mkdir -p ../functions
+docker run --rm -v "$PWD:$PWD:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mxl:ro" \
+  -v "$(cd ../functions && pwd):/work" -e CARGO_TARGET_DIR=/tmp/target -e MFDK="$PWD" \
+  -e NAME="$(git config user.name)" -e EMAIL="$(git config user.email)" -e OWNER="$(id -u):$(id -g)" \
+  "$image" sh -euc '
+    git config --global user.name "$NAME"
+    git config --global user.email "$EMAIL"
+    git config --global --add safe.directory "*"
+    cd "$MFDK" && cargo build -q --locked -p mfdk-cli
+    cd /work && /tmp/target/debug/mfdk new demo --arch host --mfdk-path "$MFDK"
+    chown -R "$OWNER" demo'
+```
+
+It ends with `/work/demo: demo on the MFDK at <commit>`, and
+`../functions/demo` holds one commit. `--arch host` blesses rows for
+this machine's arch only. `all`, the default, also runs the other
+arch's binary under qemu-user, which needs that arch's Rust target,
+linker and sysroot with libmxl: [The bless
+flow](../concepts/goldens.md#the-bless-flow). `cargo test --locked` in
+`../functions/demo` runs on this machine without libmxl.
+[`mfdk new`](../reference/new.md) lists what it writes.
+
 ## Next
 
 [Build an image](build.md) packs an example into a container image.

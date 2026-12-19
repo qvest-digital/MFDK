@@ -88,10 +88,31 @@ the line with `"event":"readiness"` says `"ready":true`:
 kubectl logs timecode-tcgen-0 | grep '"event":"readiness"'
 ```
 
-[Observability](../reference/observability.md) describes the log, the
-probes and the metrics.
+## 6. Look at it
 
-## 6. Remove it
+The pod serves its probes and metrics on the `ops` port, 9090;
+[Observability](../reference/observability.md) lists every endpoint,
+metric and log event. Forward the port to this machine and read two of
+them:
+
+```sh
+kubectl port-forward service/timecode 9090 > target/port-forward.log 2>&1 &
+sleep 3
+curl -s -w '%{http_code}\n' localhost:9090/readyz
+curl -s localhost:9090/metrics | grep '^mfdk_tick_total'
+kill $!
+```
+
+`/readyz` prints `ok` and `200` while the function is ready.
+`mfdk_tick_total{output="timecode"}` counts the ticks it ran, and grows
+at 50 a second, the domain's rate.
+
+A singleton serves no command API. At lockstep N and 2 + W a replica
+serves it on the `api` port, 8080, but this version builds no
+authenticator, so it answers every request 401:
+[Command HTTP API](../reference/http-api.md).
+
+## 7. Remove it
 
 ```sh
 kind delete cluster --name mfdk
