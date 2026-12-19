@@ -41,6 +41,17 @@
 //! the Void's apply point A_v, so the params derived from the restored
 //! state take over at A_v's tick.
 //!
+//! A group a restart empty formed starts at the start tick i its
+//! `Restart` entry names: the first tick that starts at or after the
+//! entry's apply point. A reducer that knows the entry by its step for i
+//! withholds every tick before i and pushes one reset plan at i: the
+//! params derived at i and, on a class-3 replica, a `Default` signal
+//! state, which the tick thread swaps in at i whether it was built or not
+//! ([`mfdk_rt::host::Class3`]). Every replica that reset at i runs from
+//! the same state. A reducer that steps i before it knows the entry has
+//! passed i and resets nothing: its class-3 replica stays unbuilt and
+//! joins like any joiner, by a core from a replica that reset at i.
+//!
 //! A replica that restarts with a fault record a fatal signal wrote runs
 //! the same reset first, up to the tick boundary before the faulted
 //! tick, and halts there when its state applied the command the record
@@ -64,6 +75,7 @@ use mfdk_replica::entry::{CommandId, Envelope, When};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::timeline::{Commands, Reduced, Slot as SlotOf};
 use mfdk_rt::fault::{self, APPLIED, Id, Recorded};
+use mfdk_rt::handoff::Giver;
 use mfdk_rt::params::{Feeder, Refused, Slot, W_ARM_NS};
 use mfdk_rt::ring::Producer;
 use mfdk_rt::schedule::Schedule;
@@ -93,6 +105,10 @@ pub struct Reduction<'a, F: Component> {
     args: BTreeMap<String, Type>,
 }
 
+/// The giver of a reset plan's signal state to the tick thread, and the
+/// `Default` state it gives, built and touched off RT.
+pub type Plans<F> = (Giver<F>, fn() -> Box<F>);
+
 /// The live state of a function and what reduces it.
 pub struct Reducer<'a, F: Component> {
     reduction: Reduction<'a, F>,
@@ -115,6 +131,8 @@ pub struct Reducer<'a, F: Component> {
     told: Option<Id>,
     /// The input changes for the tick thread; none until set.
     pub inputs: InputChanges,
+    /// On a class-3 replica, its reset plans; none until set.
+    pub plans: Option<Plans<F>>,
 }
 
 fn lock(commands: &Mutex<Commands>) -> MutexGuard<'_, Commands> {
@@ -238,6 +256,7 @@ where
             applied,
             told: None,
             inputs: InputChanges::new(Vec::new()),
+            plans: None,
         };
         reducer.load(commands)?;
         Ok(reducer)
@@ -259,7 +278,10 @@ where
     /// with the timeline unlocked, records the state, and derives the
     /// params from tick `k` on when the state changed. A tick the timeline
     /// halts gets a slot without params; so does one whose `derive`
-    /// faults, which halts the timeline at `k`. A state the timeline
+    /// faults, which halts the timeline at `k`, and one before the start
+    /// tick of a `Restart` the timeline holds, at which the params are
+    /// derived again and a class-3 replica's reset plan is offered. A
+    /// state the timeline
     /// replaced is loaded and reduced again one tick boundary at a time
     /// before the tick is taken; one that does not decode stops the
     /// reducer, exit 78.
@@ -270,14 +292,14 @@ where
         start: u64,
         held: impl Fn(u64) -> bool,
     ) -> Result<(), Exit> {
-        let (last, applied, halts) = loop {
+        let (last, applied, halts, restart) = loop {
             self.reset(commands, start, &held)?;
-            let (last, due) = {
+            let (last, due, restart) = {
                 let mut c = lock(commands);
                 if c.resets() != self.resets {
                     continue;
                 }
-                (c.last(), c.take(start, &held))
+                (c.last(), c.take(start, &held), c.observed().restarted)
             };
             let reduced = self.reduction.reduce(&due);
             if reduced.state.is_some() {
@@ -285,13 +307,28 @@ where
             }
             let mut c = lock(commands);
             if let Some(applied) = c.record(reduced) {
-                break (last, applied, c.halts(start) || start < self.loaded_at);
+                break (
+                    last,
+                    applied,
+                    c.halts(start) || start < self.loaded_at,
+                    restart,
+                );
             }
         };
         self.tell(start, last, &applied);
-        let params = if halts {
+        let i = restart.map(|(_, _, at)| self.tick_from(at));
+        let reset = i == Some(k);
+        // A plan held for an earlier start tick a restamp moved is never
+        // taken: the replica then joins.
+        if reset && let Some((plans, fresh)) = &mut self.plans {
+            drop(plans.answer());
+            if !plans.out() {
+                plans.offer(k, fresh());
+            }
+        }
+        let params = if halts || i.is_some_and(|i| k < i) {
             None
-        } else if self.derived && !self.halted {
+        } else if self.derived && !self.halted && !reset {
             return Ok(());
         } else {
             match self.reduction.derive() {
@@ -321,6 +358,10 @@ where
     /// arming window at `now`; the call is then repeated.
     pub fn push(&mut self, k: u64, start: u64, now: u64) -> bool {
         self.feeder.reclaim();
+        if let Some((plans, _)) = &mut self.plans {
+            // The state a plan replaced, freed here, off RT.
+            drop(plans.answer());
+        }
         if let Some(slot) = self.next.take()
             && let Err(refused) = self.feeder.push(slot, start, now)
         {
@@ -411,13 +452,17 @@ where
     /// The tick boundary the commands that apply at `t` are taken through:
     /// the start of the first tick that starts at or after it.
     fn boundary(&self, t: u64) -> u64 {
-        let (rate, block, math) = (
-            self.reduction.rates[0].1,
-            self.reduction.block,
-            self.reduction.math,
-        );
-        let first = math.first_index_from(rate, t).div_ceil(block);
-        math.time_of(rate, first * block)
+        let (rate, block) = (self.reduction.rates[0].1, self.reduction.block);
+        self.reduction.math.time_of(rate, self.tick_from(t) * block)
+    }
+
+    /// The first tick that starts at or after `t`.
+    fn tick_from(&self, t: u64) -> u64 {
+        let (rate, block) = (self.reduction.rates[0].1, self.reduction.block);
+        self.reduction
+            .math
+            .first_index_from(rate, t)
+            .div_ceil(block)
     }
 
     /// Hands the tick thread the command applied last before the tick at

@@ -157,7 +157,8 @@ pub enum End<F> {
 /// Replays the ticks from `core`, the donor's state after tick `k0`
 /// offered for tick `k0 + 1`, through `process`, a
 /// [`crate::host::Signal`]'s as a rule, until the tick thread takes the
-/// state over `giver`, the attempt fails, or `stop` is set.
+/// state over `giver`, the attempt fails, `stop` is set, or a reset plan
+/// closed `giver`.
 /// `touch` runs on the state before each offer, off RT: a state's
 /// [`mfdk_describe::signal::Snapshot::prefault`] as a rule, so the tick
 /// thread that takes it over takes no page fault on it.
@@ -198,7 +199,7 @@ where
         // The state is the one after tick k - 1 until tick k runs.
         let mut advanced = false;
         loop {
-            if stop.load(Ordering::Acquire) {
+            if stop.load(Ordering::Acquire) || giver.closed() {
                 return End::Stopped { out: None };
             }
             if giver.asked().is_some_and(|asked| asked < k) {
@@ -359,7 +360,7 @@ fn hand<S>(
                 return Hand::Taken;
             }
             Some(Answer::Missed(offer)) => return Hand::Missed(offer.state),
-            None if stop.load(Ordering::Acquire) => return Hand::Stopped,
+            None if stop.load(Ordering::Acquire) || giver.closed() => return Hand::Stopped,
             None => clock.sleep(POLL_NS),
         }
     }
@@ -862,6 +863,37 @@ mod tests {
         let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
         assert_eq!(end, End::Stopped { out: None });
         assert!(!taker.take(12, &mut live), "nothing offered");
+    }
+
+    // A reset plan closed the hand-off: the replay ends at once and
+    // replays nothing, since no state it offered would be taken.
+    #[test]
+    fn a_closed_hand_off_ends_the_replay() {
+        fpenv::set();
+        let s = schedule();
+        let stop = AtomicBool::new(false);
+        let clock = driven(due(100), || stop.store(true, Ordering::Release));
+        let inputs = [input(0)];
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log: Script::default(),
+            history: ring(0, 100),
+            started: 0,
+        };
+        let (mut giver, mut taker) = slot();
+        let mut live = Box::new(0u64);
+        assert!(!taker.take(10, &mut live));
+        taker.close();
+        let process = |_: &mut u64, _: &mut Tick<'_>, _: &u64| Outcome::Write;
+        let core = Offer {
+            at: 11,
+            state: Box::new(11),
+        };
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Stopped { out: None });
+        assert!(a.log.advanced.is_empty());
+        assert!(giver.answer().is_none());
     }
 
     // The tick thread passes the offer for tick 11, asking for 12 while

@@ -99,6 +99,34 @@ halts there when the state is the one the fault was raised on
 the tick thread the command applied last and the commands the tick
 applies, for the fault record.
 
+## Restart empty
+
+A group a restart empty formed starts at the start tick i its `Restart`
+entry names: the first tick that starts at or after the entry's apply
+point, the same tick on every engine. The reducer reads the entry from
+the timeline at each step k:
+
+```text
+Restart known, k < i:          a slot without params: k is withheld
+k = i:                         the params derived at i; on a class-3
+                               replica a Default signal state, touched
+                               once, offered for i
+known first at a step k > i:   nothing reset: the params as at any step
+```
+
+At i the tick thread takes the params and swaps the offered state in,
+whether the replica was built or not, marks it built, and closes the
+hand-off slot, which ends a replay in flight
+([joins](joins.md#in-the-runtime)). Every engine that reset at i runs
+from the same state. The tick thread never runs a tick before its params
+cover it, so an engine whose reducer knew the entry by its step for i
+resets at i, never in the past. One whose reducer stepped i first resets
+nothing: its params are the set's from its next step, and a class-3
+replica stays unbuilt and joins by a core from an engine that reset at
+i. A late class-1 replica runs on the booking's params, which after a
+restart empty are the others' up to the first command's tick: the
+leader stamps no command before i while the entry is pending.
+
 ## What other threads read
 
 - `Commands::product`: the tick boundary the live state is recorded
@@ -129,5 +157,3 @@ past its `expires` leaves without applying, recorded `expired`.
 - A singleton takes no commands yet: it runs every tick with the params
   of the default state. Its log of one holds its input observations
   only, in memory ([Verification](verification.md#inputs)).
-- The reset plan at restart empty, which swaps in a `Default` signal
-  state.

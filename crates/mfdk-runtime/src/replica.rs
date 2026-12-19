@@ -546,6 +546,7 @@ impl Replica {
             ),
             rejoined: rejoined.clone(),
             built: built.clone(),
+            restamps: 0,
         };
         runtime.spawn(async move {
             loop {
@@ -1011,6 +1012,41 @@ impl<M> Capped<M> {
     }
 }
 
+/// The most times a restamp doubles the lead it stamps with: 64 lead caps.
+const RESTAMP_DOUBLINGS: u32 = 6;
+
+/// The lead of the `restamps`-th restamp of a `Restart`: one lead cap, and
+/// twice the last one's for each restamp, up to [`RESTAMP_DOUBLINGS`], so
+/// a commit and apply that outlast one lead cap do not miss each restamp.
+fn lead(t: &mfdk_replica::contact::Timing, restamps: u32) -> u64 {
+    t.cap << restamps.min(RESTAMP_DOUBLINGS)
+}
+
+/// The apply point of the `Restart` a leader writes at `now` for a group
+/// formed at `formed`, after `restamps` restamps: once every voter's view
+/// of the old group aged out, `2g + w` past `formed`, and no earlier than
+/// the [`lead`] ahead of `now`, so every voter knows the entry by its
+/// reducer's step for the start tick, which comes up to `w + 2g` before
+/// the tick.
+fn restart_at(formed: u64, now: u64, t: &mfdk_replica::contact::Timing, restamps: u32) -> u64 {
+    (formed + 2 * t.g + t.w).max(now + lead(t, restamps))
+}
+
+/// The cause and instant formed of a `Restart` no engine held by its start
+/// tick, which its leader stamps again: `2g + w` past that apply point, a
+/// reset there would have been reported, and `alone` says the leader is
+/// unbuilt with no built peer to join from, so no voter holds the set's
+/// state to hand over.
+fn missed(
+    restarted: Option<(mfdk_replica::restart::Cause, u64, u64)>,
+    now: u64,
+    t: &mfdk_replica::contact::Timing,
+    alone: impl FnOnce() -> bool,
+) -> Option<(mfdk_replica::restart::Cause, u64)> {
+    let (cause, formed, start) = restarted?;
+    (now >= start + 2 * t.g + t.w && alone()).then_some((cause, formed))
+}
+
 /// The hold cap of the tick a command with apply point `a` applies in, the
 /// first tick of `schedule` that starts at or after `a`: its due and K from
 /// the lane's schedule, and D, w and g from `timing` in force at its start
@@ -1070,6 +1106,8 @@ struct Form {
     rejoined: Arc<Mutex<Option<Exit>>>,
     /// The replica's [`Replica::built`].
     built: Arc<AtomicBool>,
+    /// How many times this leader stamped a `Restart` again.
+    restamps: u32,
 }
 
 impl Form {
@@ -1096,12 +1134,17 @@ impl Form {
         let (timing_known, restarted) = {
             let commands = self.commands.get();
             let observed = commands.observed();
-            (!observed.timing.is_empty(), observed.restarted.is_some())
+            (!observed.timing.is_empty(), observed.restarted)
         };
-        // A group a restart empty formed starts from the default state:
-        // that is the set's state, with no donor to hand one over.
-        if restarted && !self.built.swap(true, Ordering::AcqRel) {
-            self.exchange.with(|c, _| c.set_built(true, false));
+        // A group a restart empty formed starts from the default state,
+        // which the tick thread swaps in at the start tick: from then on
+        // the replica reports itself built.
+        if self.built.load(Ordering::Acquire) {
+            self.exchange.with(|c, _| {
+                if !c.built() {
+                    c.set_built(true, false);
+                }
+            });
         }
         let caught_up = self.exchange.with(|c, now| {
             let caught_up = c.known_commit().is_some_and(|k| m.last_applied >= Some(k));
@@ -1119,8 +1162,29 @@ impl Form {
         if m.state != ServerState::Leader || !self.exchange.may_lead() {
             return;
         }
-        if !timing_known {
-            let now = tai_now();
+        let now = tai_now();
+        let missed = missed(restarted, now, &self.timing, || {
+            !self.built.load(Ordering::Acquire)
+                && self.exchange.with(|c, now| c.donor(now).is_none())
+        });
+        let restamps = match missed {
+            Some(_) => {
+                self.restamps += 1;
+                let lead = lead(&self.timing, self.restamps);
+                log::log(
+                    events::REPLICA_RESTAMPED,
+                    &format!(
+                        "restamped the restart: restamp {}, lead {} ms",
+                        self.restamps,
+                        lead / 1_000_000
+                    ),
+                    serde_json::json!({"restamps": self.restamps, "lead_ns": lead}),
+                );
+                self.restamps
+            }
+            None => 0,
+        };
+        if !timing_known || missed.is_some() {
             // Off the reference grid: the leader's turn runs on the log's
             // runtime, which has no index math, and the entry carries the
             // values every engine holds from its start, so where it applies
@@ -1130,13 +1194,10 @@ impl Form {
                 floor_ns: now,
                 // Stamped one lead cap ahead, so every voter knows it by
                 // its apply deadline.
-                body: match self.rejoin.formed() {
-                    // A group a restart empty formed starts once every
-                    // voter's view of the old one aged out: 2g and w past
-                    // the instant it formed.
+                body: match missed.or(self.rejoin.formed()) {
                     Some((cause, formed_ns)) => Body::Restart {
                         timing: self.timing,
-                        start_ns: formed_ns + 2 * self.timing.g + self.timing.w,
+                        start_ns: restart_at(formed_ns, now, &self.timing, restamps),
                         formed_ns,
                         cause,
                     },
@@ -1732,6 +1793,67 @@ mod tests {
     use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    // A leader writes the `Restart` once the group formed. A reducer steps
+    // the start tick up to `w + 2g` before it starts, within the arming
+    // window: the stamp leaves the entry a lead cap less that guard to
+    // commit, at the short timing of a set as at a test's long one.
+    // A leader stamps a `Restart` again only once its start tick is
+    // `2g + w` past and no voter holds the set's state: itself unbuilt and
+    // no built peer to join from.
+    #[test]
+    fn a_restart_no_engine_held_is_stamped_again() {
+        let t = mfdk_replica::contact::Timing {
+            w: 2000 * MS,
+            g: 1000 * MS,
+            d: 0,
+            m: 0,
+            cap: 5000 * MS,
+        };
+        use mfdk_replica::restart::Cause;
+        let r = Some((Cause::MajorityLost, 7, 100 * t.cap));
+        let past = 100 * t.cap + 2 * t.g + t.w;
+        assert_eq!(missed(None, past, &t, || true), None, "no restart");
+        assert_eq!(missed(r, past - 1, &t, || true), None, "not yet past");
+        assert_eq!(missed(r, past, &t, || false), None, "a voter holds it");
+        assert_eq!(missed(r, past, &t, || true), Some((Cause::MajorityLost, 7)));
+    }
+
+    // Each restamp doubles the lead it stamps with, so a commit and apply
+    // that outlast one lead cap do not miss every restamp, up to 64 caps.
+    #[test]
+    fn a_restamp_doubles_its_lead_up_to_a_bound() {
+        let t = mfdk_replica::contact::Timing {
+            w: 8 * MS,
+            g: 6 * MS,
+            d: 0,
+            m: 0,
+            cap: 80 * MS,
+        };
+        let now = 1_000_000 * MS;
+        let lead = |n| restart_at(0, now, &t, n) - now;
+        assert_eq!([lead(0), lead(1), lead(2)], [t.cap, 2 * t.cap, 4 * t.cap]);
+        assert_eq!([lead(6), lead(40)], [64 * t.cap, 64 * t.cap]);
+    }
+
+    #[test]
+    fn a_restart_commits_before_any_step_for_its_start_tick() {
+        for (w, g, cap) in [(8, 6, 80), (2000, 1000, 5000)] {
+            let t = mfdk_replica::contact::Timing {
+                w: w * MS,
+                g: g * MS,
+                d: 0,
+                m: 0,
+                cap: cap * MS,
+            };
+            let formed = 1_000_000 * MS;
+            for now in [formed, formed + 100 * MS, formed + 10 * t.cap] {
+                let lead = t.guard().min(mfdk_rt::params::W_ARM_NS);
+                let step = restart_at(formed, now, &t, 0) - lead;
+                assert!(step >= now + t.cap - t.guard(), "{w} {g} {cap} {now}");
+            }
+        }
+    }
 
     // A tick's hold cap is its hold end kept by the clock offset, at the
     // timing in force at the tick's start: at 50 ticks a second with

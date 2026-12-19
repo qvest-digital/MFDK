@@ -3966,6 +3966,7 @@ fn donor_copy(copy_ns: u64, fence: impl Fn(u64) -> Box<dyn Fence + Send>, fates_
     let class3 = Class3 {
         copier,
         taker: handoff,
+        reset: handoff::slot().1,
         snapshot: |s| Some(s),
         built: Arc::new(AtomicBool::new(true)),
     };

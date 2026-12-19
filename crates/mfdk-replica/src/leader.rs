@@ -1130,6 +1130,55 @@ mod tests {
         assert!(commands[0].1.apply_at >= floor && floor > NOW);
     }
 
+    // A command stamped while a `Restart` is pending applies at its start
+    // or later, after the reset there, not in the ticks before it that
+    // every engine knowing the entry withholds.
+    #[test]
+    fn a_command_stamped_while_a_restart_is_pending_applies_from_its_start() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::store::Change;
+
+        let mut l = leader();
+        let mut c = contact();
+        let mut a = Admission::default();
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(cut()),
+        };
+        a.admit(1, &enable, &Decls::new()).unwrap();
+        let start = NOW + 500 * MS;
+        let restart = Entry {
+            e_ns: NOW,
+            floor_ns: NOW,
+            body: Body::Restart {
+                timing: Timing {
+                    w: 8 * MS,
+                    g: 6 * MS,
+                    d: 10 * MS,
+                    m: 0,
+                    cap: 80 * MS,
+                },
+                start_ns: start,
+                formed_ns: 0,
+                cause: crate::restart::Cause::MajorityLost,
+            },
+        };
+        let stored = openraft::Entry::<crate::TypeConfig> {
+            log_id: LogId::new(CommittedLeaderId::new(1, 1), 2),
+            payload: EntryPayload::Normal(restart.encode().unwrap()),
+        };
+        c.follow(Change::Stored(&stored), NOW);
+        l.receive(envelope(1, None, NOW, 0)).unwrap();
+        let all = cut();
+        let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 3, NOW);
+        let Body::Commands(commands) = &turn.entries[0].body else {
+            panic!("{:?}", turn.entries);
+        };
+        assert!(commands[0].1.apply_at >= start, "before the start tick");
+    }
+
     // Each apply mode against the command's timing: immediate at the
     // earliest, late at the earliest with how late, or refused under
     // `late: reject` with the earliest; too far past P by the declared

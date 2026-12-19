@@ -376,8 +376,9 @@ pub enum Body {
     },
     /// The first entry of a group a restart empty formed, in place of the
     /// first timing entry: the set's timing from `start_ns` on, the
-    /// instant its proposer formed it and why. An engine that applies it
-    /// counts its function's default state as the set's.
+    /// instant its proposer formed it and why. An engine that knows it by
+    /// its start tick, the first tick at or after `start_ns`, resets its
+    /// lane there to its function's default state.
     Restart {
         timing: crate::contact::Timing,
         start_ns: u64,

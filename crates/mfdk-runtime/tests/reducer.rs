@@ -5,8 +5,8 @@
 
 mod common;
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{
@@ -14,14 +14,18 @@ use common::function::{
 };
 use common::{MS, STUCK, Set, TIMING, fences, formed};
 use mfdk_describe::describe::Domain;
+use mfdk_describe::tick::Outcome;
 use mfdk_replica::admission::Admitted;
 use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{Body, CommandId, Entry, Verdict};
 use mfdk_replica::exchange::tai_now;
+use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
+use mfdk_rt::host::Class3;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
+use mfdk_rt::{donor, handoff};
 use mfdk_runtime::class3::Reducing;
 use mfdk_runtime::reducer::{self, Reducer, Reduction};
 use mfdk_runtime::replica::Replica;
@@ -325,6 +329,185 @@ fn a_command_whose_arguments_do_not_decode_records_its_failure() {
 
 /// Starts `replica`'s reducer from tick `first` on a thread of its own,
 /// and returns the tick thread's end of its params.
+/// A `Restart` whose apply point lies an instant before tick 6's start:
+/// tick 6 is its start tick.
+fn restart() -> Entry {
+    let body = Body::Restart {
+        timing: TIMING,
+        start_ns: t(6) - 1,
+        formed_ns: 0,
+        cause: Cause::MajorityLost,
+    };
+    entry(0, body)
+}
+
+/// The reducer of a class-3 replica, its params, and the tick thread's
+/// end of its reset plans.
+fn class3_reducer(
+    c: &Mutex<Commands>,
+) -> (
+    Reducer<'static, Counter>,
+    Taker<u64>,
+    handoff::Taker<Counter>,
+) {
+    let (mut r, rx) = reducer(c);
+    let (giver, plans) = handoff::slot();
+    r.plans = Some((giver, Box::<Counter>::default as fn() -> Box<Counter>));
+    (r, rx, plans)
+}
+
+// A reducer that knows the `Restart` before its start tick withholds
+// every tick before it, and pushes the reset plan at it: the params
+// derived from every entry that applies by its start, a command before it
+// included, and a `Default` signal state for that tick alone.
+#[test]
+fn a_restart_withholds_until_its_start_tick_and_resets_there() {
+    let c = holding(&[restart(), commands(0, 1, &[(Cmd::Set { to: 7 }, t(3))])]);
+    let (mut r, mut rx, mut plans) = class3_reducer(&c);
+    let params = run(&mut r, &mut rx, &c, 0..9, |_| false);
+    assert_eq!(params[..6], [None; 6]);
+    assert_eq!(params[6..], [Some(7); 3]);
+    let mut state = Box::new(Counter { sum: 9 });
+    assert!(!plans.take(5, &mut state));
+    assert!(plans.take(6, &mut state));
+    assert_eq!(state.sum, 0);
+}
+
+// A reducer that steps the start tick before it knows the `Restart` has
+// passed it and never resets in the past: it withholds nothing and offers
+// no plan, so its class-3 replica stays unbuilt and joins.
+#[test]
+fn a_reducer_that_knows_a_restart_after_its_start_tick_resets_nothing() {
+    let c = holding(&[]);
+    let (mut r, mut rx, mut plans) = class3_reducer(&c);
+    let mut params = run(&mut r, &mut rx, &c, 0..8, |_| false);
+    commit(&mut c.lock().unwrap(), 2, &restart());
+    params.extend(run(&mut r, &mut rx, &c, 8..10, |_| false));
+    assert_eq!(params, [Some(0); 10]);
+    let mut state = Box::new(Counter::default());
+    assert!((0..10).all(|k| !plans.take(k, &mut state)));
+}
+
+/// A class-3 replica: its reducer over its own timeline, and its tick
+/// thread's step on `state`, which adds each tick's params plus one.
+struct Engine {
+    c: Mutex<Commands>,
+    r: Reducer<'static, Counter>,
+    rx: Taker<u64>,
+    step: Class3<Counter>,
+    join: handoff::Giver<Counter>,
+    state: Box<Counter>,
+}
+
+impl Engine {
+    fn new(built: bool, state: u64) -> Self {
+        let c = holding(&[]);
+        let (r, rx, reset) = class3_reducer(&c);
+        let (join, taker) = handoff::slot();
+        let step = Class3 {
+            copier: donor::donor(64).1,
+            taker,
+            reset,
+            snapshot: |_| None,
+            built: Arc::new(AtomicBool::new(built)),
+        };
+        let state = Box::new(Counter { sum: state });
+        Engine {
+            c,
+            r,
+            rx,
+            step,
+            join,
+            state,
+        }
+    }
+
+    /// Commits the set's `Restart` and a command proposed before its start
+    /// tick, which a leader stamps past the start while the `Restart` is
+    /// pending: here at tick 7.
+    fn applies(&self) {
+        let mut c = self.c.lock().unwrap();
+        commit(&mut c, 2, &restart());
+        commit(&mut c, 3, &commands(0, 1, &[(Cmd::Set { to: 7 }, t(7))]));
+    }
+
+    /// Runs tick `k`: the params it took, `None` for a tick withheld, and
+    /// the state after it, `None` for one not processed.
+    fn tick(&mut self, k: u64) -> (Option<u64>, Option<u64>) {
+        self.r.step(&self.c, k, t(k), |_| false).unwrap();
+        assert!(self.r.push(k, t(k), t(k)));
+        let p = match self.rx.take(k) {
+            Take::Params(p) => *p,
+            Take::Halted => return (None, None),
+            Take::Uncovered => panic!("tick {k} not covered"),
+        };
+        let add = |s: &mut Counter| {
+            s.sum += p + 1;
+            Outcome::Write
+        };
+        match self.step.step(&mut self.state, k, add) {
+            Outcome::Write => (Some(p), Some(self.state.sum)),
+            _ => (Some(p), None),
+        }
+    }
+}
+
+// Engines of a group a restart empty formed apply its `Restart` at
+// different ticks and run alike from its start tick 6. One built on a
+// state of its own knows the entry from the start, an unbuilt one knows
+// it at tick 6 itself: both withhold until 6 and run from the `Default`
+// state there, on the booking's params until the command at tick 7. One
+// that knows it at tick 8 resets nothing: it takes the set's params from
+// tick 8, stays unbuilt, and runs alike from the tick it takes the state
+// of an engine that reset at 6 over. Its params equal the others' before
+// the command's tick; the command it learns past its tick is a late
+// commit like any other.
+#[test]
+fn engines_that_know_a_restart_apart_run_alike_from_its_start_tick() {
+    let (mut a, mut b, mut late) = (
+        Engine::new(true, 100),
+        Engine::new(false, 0),
+        Engine::new(false, 0),
+    );
+    a.applies();
+    let (mut ran_a, mut ran_b, mut ran_late) = (vec![], vec![], vec![]);
+    for k in 0..12 {
+        if k == 6 {
+            b.applies();
+        }
+        if k == 8 {
+            late.applies();
+        }
+        if k == 10 {
+            let after = Box::new(Counter { sum: a.state.sum });
+            late.join.offer(10, after);
+        }
+        ran_a.push(a.tick(k));
+        ran_b.push(b.tick(k));
+        ran_late.push(late.tick(k));
+    }
+    let outputs = |ran: &[(Option<u64>, Option<u64>)]| ran.iter().map(|r| r.1).collect::<Vec<_>>();
+    let (out_a, out_b, out_late) = (outputs(&ran_a), outputs(&ran_b), outputs(&ran_late));
+    assert_eq!(out_a[..6], [None; 6], "withheld before the start tick");
+    assert_eq!(out_a[6..8], [Some(1), Some(9)], "from the Default state");
+    assert_eq!(out_b[..6], [None; 6]);
+    assert_eq!(out_b[6..], out_a[6..]);
+    assert_eq!(out_late[..10], [None; 10], "unbuilt until it joins");
+    assert_eq!(out_late[10..], out_a[10..]);
+    let params = |ran: &[(Option<u64>, Option<u64>)]| ran.iter().map(|r| r.0).collect::<Vec<_>>();
+    let (params_a, params_late) = (params(&ran_a), params(&ran_late));
+    assert_eq!(
+        params_a[..8],
+        [None, None, None, None, None, None, Some(0), Some(7)]
+    );
+    assert_eq!(params_late[..8], [Some(0); 8], "the booking's params");
+    assert_eq!(
+        params_late[6], params_a[6],
+        "alike before the command's tick"
+    );
+    assert_eq!(params_late[8..], params_a[8..], "the set's params from 8");
+}
+
 fn start<'s>(
     s: &'s std::thread::Scope<'s, '_>,
     replica: &'s Replica,

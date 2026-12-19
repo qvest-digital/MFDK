@@ -252,9 +252,28 @@ rule 4, forming, fresh       -> take the epoch, initialise every slot
 ```
 
 The first leader of a group formed in place enters a `Restart` entry
-first: the set's timing from `2g + w` past the instant it formed, the
-cause, and that instant. An engine that applies it counts its function's
-default state as the set's, since no member holds another to hand over.
+first: the set's timing, the cause, and the instant the group formed.
+Its apply point is `2g + w` past that instant, and no earlier than one
+lead cap after the leader writes the entry, so the entry commits before
+any reducer steps the tick it names. Its start tick is the first tick
+that starts at or after that apply point. An engine whose reducer knows
+the entry by its step for the start tick withholds every tick before it
+and resets its lane there to the function's default state, since no
+member holds another to hand over
+([reducer](reducer.md#restart-empty)). One whose reducer knows it later
+resets nothing and joins like any joiner. A leader that finds the start
+tick `2g + w` past, itself unbuilt and no built peer to join from,
+writes the entry again with a new apply point, its lead doubled per
+restamp up to 64 lead caps. While the entry is pending, a command the
+leader stamps applies at its start tick or later, after the reset there.
+
+An engine that knows the entry late is withheld until it joins when its
+function is class 3, as it is unbuilt until then. A class-1 engine runs
+on the booking's params until it knows the entries, and after a restart
+empty those are every engine's params up to the first command's tick. A
+command it learns past its apply point is a late commit like any other.
+A survivor still on an older group's params produces other units, and
+the leader's unit hash compare marks it diverged.
 
 An engine leader that holds its quorum, with a committed configuration
 of one half, replaces a slot's incarnation in it with a later one that

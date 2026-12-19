@@ -303,7 +303,8 @@ enum Attempted {
 }
 
 /// Joins: attempts until the tick thread takes the replayed state, then
-/// marks the replica built. Ends at `stop`, or on an end no attempt
+/// marks the replica built. Ends at `stop`, once a reset plan closed the
+/// hand-off ([`mfdk_rt::handoff::Taker::close`]), or on an end no attempt
 /// retries: `Err` with the exit of a copy that refused an entry, `Ok`
 /// for a core refused for good, after which the replica stays unbuilt.
 pub fn join<F>(
@@ -319,7 +320,7 @@ where
     let mut wait = Duration::ZERO;
     let mut too_slow = false;
     loop {
-        if !pause(wait, stop) {
+        if !pause(wait, stop) || j.giver.closed() {
             return Ok(());
         }
         wait = POLL;
@@ -482,6 +483,16 @@ where
     ))
 }
 
+/// A `Default` signal state, touched once off RT, so the tick thread that
+/// takes it over in a reset plan takes no page fault on it.
+pub fn fresh<F: Entry + Default>() -> Box<F> {
+    let mut state = Box::<F>::default();
+    if let Some(s) = F::mfdk_signal(&mut state) {
+        s.prefault();
+    }
+    state
+}
+
 /// A core's state on a fresh `Default`, which `restore` partly overwrites
 /// when it refuses the bytes, so the next attempt starts on another.
 fn install<S: Default>(
@@ -499,7 +510,8 @@ fn install<S: Default>(
 fn ended(end: End<Failed>) -> Result<Attempted, Failed> {
     match end {
         End::Handed { at } => Ok(Attempted::Handed(at)),
-        // The process is stopping: no attempt follows on the giver.
+        // The process is stopping, or a reset plan closed the giver: no
+        // attempt follows on it.
         End::Stopped { .. } => Ok(Attempted::Stopped),
         End::TooSlow => Err(Failed::TooSlow),
         End::Failed(failed) => Err(failed),
