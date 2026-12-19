@@ -1,9 +1,9 @@
-{{/* Pod and container security, per the pod security baseline. */}}
+{{/* Pod and container security, per the pod security baseline, as .uid and .gid. */}}
 {{- define "mfdk.podSecurity" -}}
 runAsNonRoot: true
-runAsUser: {{ .Values.identity.uid }}
-runAsGroup: {{ .Values.identity.gid }}
-fsGroup: {{ .Values.identity.gid }}
+runAsUser: {{ .uid }}
+runAsGroup: {{ .gid }}
+fsGroup: {{ .gid }}
 supplementalGroupsPolicy: Strict
 seccompProfile:
   type: RuntimeDefault
@@ -20,12 +20,13 @@ capabilities:
   {{- end }}
 {{- end -}}
 
+{{/* The probes of a container that starts within .seconds. */}}
 {{- define "mfdk.probes" -}}
 startupProbe:
   httpGet: {path: /startupz, port: ops}
   periodSeconds: 2
   timeoutSeconds: 1
-  failureThreshold: {{ div (add (int .Values.startup.maxSeconds) 1) 2 }}
+  failureThreshold: {{ div (add (int .seconds) 1) 2 }}
 readinessProbe:
   httpGet: {path: /readyz, port: ops}
   periodSeconds: 1
@@ -51,8 +52,6 @@ livenessProbe:
   valueFrom: {fieldRef: {fieldPath: "metadata.labels['controller-revision-hash']"}}
 - name: MFDK_CHART_CONTRACT
   value: {{ .Values.mfdk.chartContract | quote }}
-- name: MFDK_PEERS
-  value: {{ include "mfdk.peersName" . }}
 - name: MFDK_MARKER
   value: {{ include "mfdk.markerName" . }}
 {{- end -}}
@@ -92,7 +91,10 @@ spec:
   serviceAccountName: {{ include "mfdk.name" . }}
   terminationGracePeriodSeconds: {{ ternary 30 (ternary 690 150 (eq $mode "2w")) (eq $mode "1") }}
   securityContext:
-    {{- include "mfdk.podSecurity" . | nindent 4 }}
+    {{- include "mfdk.podSecurity" .Values.identity | nindent 4 }}
+  {{- with .Values.runtimeClassName }}
+  runtimeClassName: {{ . }}
+  {{- end }}
   {{- with .Values.imagePullSecrets }}
   imagePullSecrets:
     {{- toYaml . | nindent 4 }}
@@ -129,12 +131,16 @@ spec:
         - {name: ops, containerPort: 9090}
         {{- if $replicated }}
         - {name: peer, containerPort: 9443}
+        - {name: contact, containerPort: 9444}
         {{- end }}
         {{- if .Values.mfdk.nmos }}
         - {name: nmos, containerPort: 8081}
         {{- end }}
       env:
         {{- include "mfdk.identityEnv" . | nindent 8 }}
+        {{- if $replicated }}
+        {{- include "mfdk.replicaEnv" . | nindent 8 }}
+        {{- end }}
         - name: MFDK_STATEFULSET
           value: {{ include "mfdk.name" . }}
         {{- if eq $mode "2w" }}
@@ -181,13 +187,14 @@ spec:
           {{- range .Values.mfdk.devices }}
           {{ .resource }}: {{ .count }}
           {{- end }}
-      {{- include "mfdk.probes" . | nindent 6 }}
+      {{- include "mfdk.probes" (dict "seconds" .Values.startup.maxSeconds) | nindent 6 }}
       volumeMounts:
         - {name: store, mountPath: /var/lib/mfdk/store}
         - {name: config, mountPath: /etc/mfdk/config, readOnly: true}
         - {name: tmp, mountPath: /tmp}
         {{- if $replicated }}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
+        - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
         {{- end }}
         - {name: mxl, mountPath: /run/mxl}
   volumes:
@@ -209,6 +216,8 @@ spec:
     {{- if $replicated }}
     - name: peer-ca
       secret: {secretName: {{ include "mfdk.caName" . }}}
+    - name: peer-tls
+      secret: {secretName: {{ include "mfdk.tlsName" . }}}
     {{- end }}
     - name: mxl
       {{- if .Values.mxl.csi.enabled }}
@@ -225,8 +234,9 @@ spec:
 {{- end -}}
 
 {{/*
-The witness pod template. It carries MFDK-level settings only, so a
-function release leaves it unchanged.
+The witness pod template. It carries MFDK-level settings, witness.* and
+affinity only, so a function release leaves it unchanged: its own
+identity and probes, and no runtimeClassName.
 */}}
 {{- define "mfdk.witnessPod" -}}
 {{- $affinity := deepCopy .Values.affinity -}}
@@ -240,7 +250,7 @@ spec:
   serviceAccountName: {{ include "mfdk.witnessName" . }}
   terminationGracePeriodSeconds: 690
   securityContext:
-    {{- include "mfdk.podSecurity" . | nindent 4 }}
+    {{- include "mfdk.podSecurity" (dict "uid" 65532 "gid" 65532) | nindent 4 }}
   {{- with .Values.witness.nodeSelector }}
   nodeSelector:
     {{- toYaml . | nindent 4 }}
@@ -260,18 +270,21 @@ spec:
       ports:
         - {name: ops, containerPort: 9090}
         - {name: peer, containerPort: 9443}
+        - {name: contact, containerPort: 9444}
       env:
         {{- include "mfdk.identityEnv" . | nindent 8 }}
+        {{- include "mfdk.replicaEnv" . | nindent 8 }}
         - name: MFDK_STATEFULSET
           value: {{ include "mfdk.witnessName" . }}
       resources:
         requests: {cpu: 50m, memory: 64Mi}
         limits: {memory: 64Mi}
-      {{- include "mfdk.probes" . | nindent 6 }}
+      {{- include "mfdk.probes" (dict "seconds" 60) | nindent 6 }}
       volumeMounts:
         - {name: store, mountPath: /var/lib/mfdk/store}
         - {name: tmp, mountPath: /tmp}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
+        - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
   volumes:
     - name: store
       emptyDir: {medium: Memory, sizeLimit: 32Mi}
@@ -279,4 +292,6 @@ spec:
       emptyDir: {sizeLimit: 64Mi}
     - name: peer-ca
       secret: {secretName: {{ include "mfdk.caName" . }}}
+    - name: peer-tls
+      secret: {secretName: {{ include "mfdk.tlsName" . }}}
 {{- end -}}

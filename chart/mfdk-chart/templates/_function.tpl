@@ -158,6 +158,7 @@ spec:
     {{- include "mfdk.voterSelector" . | nindent 4 }}
   ports:
     - {name: peer, port: 9443, targetPort: peer}
+    - {name: contact, port: 9444, targetPort: contact}
     - {name: ops, port: 9090, targetPort: ops}
 ---
 apiVersion: policy/v1
@@ -193,6 +194,24 @@ type: Opaque
 data:
   ca.crt: {{ get $data "ca.crt" }}
   ca.key: {{ get $data "ca.key" }}
+---
+{{- /* Each voter's leaf, signed by the kept CA, for its name under the peer Service. */}}
+{{- $signer := buildCustomCert (get $data "ca.crt") (get $data "ca.key") }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "mfdk.tlsName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mfdk.labels" . | nindent 4 }}
+type: Opaque
+data:
+  {{- range fromJsonArray (include "mfdk.voterPods" .) }}
+  {{- $host := include "mfdk.peerHost" (dict "root" $ "pod" (index . 1)) }}
+  {{- $leaf := genSignedCertWithKey $host nil (list $host) 1826 $signer (genPrivateKey "ecdsa") }}
+  {{ index . 1 }}.crt: {{ $leaf.Cert | b64enc }}
+  {{ index . 1 }}.key: {{ $leaf.Key | b64enc }}
+  {{- end }}
 {{- range .Values.mfdk.io }}
 {{- if and (eq .direction "Output") (eq .type "MxlFlow") }}
 {{- $out := include "mfdk.outputOf" (dict "port" (.port | default "") "outputs" $.Values.mfdk.outputs) }}

@@ -54,12 +54,73 @@ tests:
     asserts:
       - equal: &witnessTemplate
           path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
-          value: 7334daf9ff4c473fd173d6a72bea05dfc612749b7100ed542e23dfb67c5b7f34
+          value: 023389cfec16946f79b123c6c2ba237b225ed0b5b7725bece9f2aa296492a13d
   - it: keeps the witness pod template across an image and a config change
     set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
     documentSelector: *witness
     asserts:
       - equal: *witnessTemplate
+  # Every value of a booking but witness.* and affinity leaves it too: the
+  # witness has its own identity, probes and placement, and no runtime
+  # class.
+  - it: keeps the witness pod template under every other value
+    set:
+      identity: {uid: 1000, gid: 1000}
+      startup: {maxSeconds: 300}
+      runtimeClassName: rt
+      imagePullSecrets: [{name: pull}]
+      nodeSelector: {node-role: media}
+      tolerations: [{key: media, operator: Exists}]
+      resources: {cpu: "4", memoryBaseMiB: 512}
+      rt: {smt: false}
+      mxl: {csi: {enabled: true}}
+      ingress: {hostname: tc.example.org}
+      networkPolicy: {opsFrom: [monitoring]}
+      monitoring: {serviceMonitor: {enabled: true}}
+      mfdk: {rollGate: {skipOnce: "1.0.0"}}
+    documentSelector: *witness
+    asserts:
+      - equal: *witnessTemplate
+      - notExists: {path: spec.template.spec.runtimeClassName}
+      - equal: {path: spec.template.spec.securityContext.runAsUser, value: 65532}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 30}
+  - it: follows witness.* with the witness pod template
+    set: {witness: {nodeSelector: {node-role: witness}}}
+    documentSelector: *witness
+    asserts:
+      - notEqual: *witnessTemplate
+  - it: follows affinity with the witness pod template
+    set: {affinity: {nodeAffinity: {preferredDuringSchedulingIgnoredDuringExecution: [{weight: 1, preference: {matchExpressions: [{key: zone, operator: In, values: [a]}]}}]}}}
+    documentSelector: *witness
+    asserts:
+      - notEqual: *witnessTemplate
+  - it: runs the engines in the runtime class asked for
+    set: {runtimeClassName: rt}
+    documentSelector: *engine
+    asserts:
+      - equal: {path: spec.template.spec.runtimeClassName, value: rt}
+  - it: gives every voter the voters, its listeners and its leaf
+    documentSelector: *witness
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MFDK_PEERS
+            value: "0=r-tcgen-0.r-tcgen-peers.ns1.svc:9443/r-tcgen-0.r-tcgen-peers.ns1.svc:9444,1=r-tcgen-1.r-tcgen-peers.ns1.svc:9443/r-tcgen-1.r-tcgen-peers.ns1.svc:9444,w=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9443/r-tcgen-w-0.r-tcgen-peers.ns1.svc:9444"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_CLUSTER_ID, value: ns1/r-tcgen}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_TLS_CERT, value: "/etc/mfdk/peer-tls/$(MFDK_POD_NAME).crt"}
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content: {name: contact, containerPort: 9444}
+  - it: lists the witness's leaf beside the engines'
+    documentSelector: {path: metadata.name, value: r-tcgen-peer-tls}
+    asserts:
+      - exists: {path: 'data["r-tcgen-w-0.crt"]'}
+      - exists: {path: 'data["r-tcgen-1.key"]'}
   - it: parks both sets at replicaCount 0 and keeps their minimums
     set: {replicaCount: 0}
     asserts:

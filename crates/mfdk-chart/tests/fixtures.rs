@@ -349,9 +349,27 @@ fn the_schema_is_closed_and_pins_the_descriptor() {
                 .unwrap_or_else(|| panic!("{name}: {path}")) = value;
             assert!(!v.is_valid(&bad), "{name}: {path} accepted");
         };
-        let mut unknown = values.clone();
-        unknown["replicas"] = json!(3);
-        assert!(!v.is_valid(&unknown), "{name}: an unknown key accepted");
+        // A platform sets top-level keys of its own on every chart it
+        // installs; below a key the chart reads, an unknown key is refused.
+        let mut platform = values.clone();
+        platform["replicas"] = json!(3);
+        assert!(v.is_valid(&platform), "{name}: a top-level key refused");
+        for key in ["redundancy", "witness", "nmos"] {
+            if values.get(key).is_none() {
+                let mut offered = values.clone();
+                offered[key] = json!({});
+                assert!(!v.is_valid(&offered), "{name}: {key} accepted");
+            }
+        }
+        let mut mfdk = values["mfdk"].clone();
+        mfdk["unknown"] = json!(1);
+        refused("/mfdk", mfdk);
+        let mut gate = values["mfdk"]["rollGate"].clone();
+        gate["unknown"] = json!(1);
+        refused("/mfdk/rollGate", gate);
+        let mut rt = values["rt"].clone();
+        rt["unknown"] = json!(1);
+        refused("/rt", rt);
         refused("/mfdk/descriptorDigest", json!("sha256:00"));
         refused("/mfdk/chartContract", json!("0.0.1"));
         refused("/replicaCount", json!(2));

@@ -8,6 +8,8 @@
 {{- define "mfdk.markerName" -}}{{ include "mfdk.name" . }}-bootstrap{{- end -}}
 {{- define "mfdk.configName" -}}{{ .Release.Name }}-config{{- end -}}
 {{- define "mfdk.caName" -}}{{ include "mfdk.name" . }}-peer-ca{{- end -}}
+{{- define "mfdk.tlsName" -}}{{ include "mfdk.name" . }}-peer-tls{{- end -}}
+{{- define "mfdk.gateName" -}}{{ include "mfdk.name" . }}-mfdk-gate{{- end -}}
 
 {{/*
 The mode a booking runs in: 1 (singleton), n (lockstep N) or 2w (two
@@ -156,4 +158,50 @@ per booked port of an output family.
 {{- $bytes = add $bytes (mul $flows $out.ringBytes) -}}
 {{- end -}}
 {{- div (add (mul $bytes 11) 10485759) 10485760 -}}
+{{- end -}}
+
+{{/* Pod .pod's stable name under the peer Service. */}}
+{{- define "mfdk.peerHost" -}}
+{{- printf "%s.%s.%s.svc" .pod (include "mfdk.peersName" .root) .root.Release.Namespace -}}
+{{- end -}}
+
+{{/* The voters' pods, engines first, then the witness at 2 + W: a list of [slot, pod]. */}}
+{{- define "mfdk.voterPods" -}}
+{{- $name := include "mfdk.name" . -}}
+{{- $pods := list -}}
+{{- range $k := until (int (include "mfdk.engines" .)) -}}
+{{- $pods = append $pods (list (toString $k) (printf "%s-%d" $name $k)) -}}
+{{- end -}}
+{{- if eq (include "mfdk.mode" .) "2w" -}}
+{{- $pods = append $pods (list "w" (printf "%s-0" (include "mfdk.witnessName" .))) -}}
+{{- end -}}
+{{- toJson $pods -}}
+{{- end -}}
+
+{{/*
+A voter's replica environment: its listeners, store, instance id, the
+voters as <slot>=<log address>/<contact address>, and its TLS files.
+*/}}
+{{- define "mfdk.replicaEnv" -}}
+{{- $peers := list -}}
+{{- range fromJsonArray (include "mfdk.voterPods" .) -}}
+{{- $host := include "mfdk.peerHost" (dict "root" $ "pod" (index . 1)) -}}
+{{- $peers = append $peers (printf "%s=%s:9443/%s:9444" (index . 0) $host $host) -}}
+{{- end -}}
+- name: MFDK_PEER_LISTEN
+  value: "0.0.0.0:9443"
+- name: MFDK_CONTACT_LISTEN
+  value: "0.0.0.0:9444"
+- name: MFDK_STORE
+  value: /var/lib/mfdk/store
+- name: MFDK_CLUSTER_ID
+  value: {{ printf "%s/%s" .Release.Namespace (include "mfdk.name" .) }}
+- name: MFDK_PEERS
+  value: {{ join "," $peers | quote }}
+- name: MFDK_TLS_CERT
+  value: /etc/mfdk/peer-tls/$(MFDK_POD_NAME).crt
+- name: MFDK_TLS_KEY
+  value: /etc/mfdk/peer-tls/$(MFDK_POD_NAME).key
+- name: MFDK_TLS_CA
+  value: /etc/mfdk/peer-ca/ca.crt
 {{- end -}}

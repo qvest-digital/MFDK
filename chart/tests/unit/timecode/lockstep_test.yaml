@@ -77,13 +77,23 @@ tests:
         - apiVersion: v1
           kind: Secret
           metadata: {name: r-tcgen-peer-ca, namespace: ns1}
-          data: {ca.crt: Y2VydA==, ca.key: a2V5}
-    documentSelector: {path: kind, value: Secret}
+          data: &ca
+            ca.crt: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJlVENDQVIrZ0F3SUJBZ0lVUGFXcU9vZnJaUmttQXByMUVqYlRDUkFsWUpVd0NnWUlLb1pJemowRUF3SXcKRWpFUU1BNEdBMVVFQXd3SGNpMTBZMmRsYmpBZUZ3MHlOakV5TVRrd01qTXlNVFJhRncwek1URXlNVGt3TWpNeQpNVFJhTUJJeEVEQU9CZ05WQkFNTUIzSXRkR05uWlc0d1dUQVRCZ2NxaGtqT1BRSUJCZ2dxaGtqT1BRTUJCd05DCkFBU0JVU1FQb3JKajdROWQ3NTlRMFBjYU5EdVBDOHp5SFdYYU5hRWxXR2VibEp5NVRCUktLTzdhSHhNRVdTM28KdkVIeXFMUk9TbDdVYjFheGVSbC92QWFlbzFNd1VUQWRCZ05WSFE0RUZnUVVpempmaFNCNkhhNzV6NUNrK3ZpbgpNUnZucHhBd0h3WURWUjBqQkJnd0ZvQVVpempmaFNCNkhhNzV6NUNrK3Zpbk1Sdm5weEF3RHdZRFZSMFRBUUgvCkJBVXdBd0VCL3pBS0JnZ3Foa2pPUFFRREFnTklBREJGQWlFQW81VlhsS2pReEkxVEtEN01mSzdPaUIrZWY1VzMKUUpwdzhBWk9SM3VOdFhzQ0lITGIzTkEyUUNsTERLN3I0ZUQzSTQ4R2crdGNjWEhXWDhtckphUlhxT1BWCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+            ca.key: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0tCk1IY0NBUUVFSUNRRFdUeFloOER2eFhGTEpVS01RcTFpVG9TaTk1R2gxVXFMdk5IY3dZVVFvQW9HQ0NxR1NNNDkKQXdFSG9VUURRZ0FFZ1ZFa0Q2S3lZKzBQWGUrZlVORDNHalE3and2TThoMWwyaldoSlZobm01U2N1VXdVU2lqdQoyaDhUQkZrdDZMeEI4cWkwVGtwZTFHOVdzWGtaZjd3R25nPT0KLS0tLS1FTkQgRUMgUFJJVkFURSBLRVktLS0tLQo=
+    documentSelector: {path: metadata.name, value: r-tcgen-peer-ca}
     asserts:
-      - equal: {path: data, value: {ca.crt: Y2VydA==, ca.key: a2V5}}
+      - equal: {path: data, value: *ca}
       - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
+  - it: gives each voter a leaf for its name under the peer Service
+    documentSelector: {path: metadata.name, value: r-tcgen-peer-tls}
+    asserts:
+      - exists: {path: 'data["r-tcgen-0.crt"]'}
+      - exists: {path: 'data["r-tcgen-0.key"]'}
+      - exists: {path: 'data["r-tcgen-2.crt"]'}
+      - notExists: {path: 'data["r-tcgen-3.crt"]'}
+      - notExists: {path: 'metadata.annotations'}
   - it: creates a peer CA on the first render
-    documentSelector: {path: kind, value: Secret}
+    documentSelector: {path: metadata.name, value: r-tcgen-peer-ca}
     asserts:
       - matchRegex: {path: 'data["ca.crt"]', pattern: '^[A-Za-z0-9+/]+=*$'}
       - notEqual: {path: 'data["ca.crt"]', value: Y2VydA==}

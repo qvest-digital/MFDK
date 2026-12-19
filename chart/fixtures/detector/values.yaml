@@ -43,6 +43,8 @@ mfdk:
     persistent: true
     singleton: true
     witness: true
+  rollGate:
+    skipOnce: ""
 monitoring:
   serviceMonitor:
     enabled: false
@@ -67,6 +69,7 @@ resources:
 rt:
   mode: "none"
   smt: true
+runtimeClassName: ""
 startup:
   maxSeconds: 60
 tolerations: []

@@ -325,6 +325,12 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     io_item["properties"]["mediaType"] = json!({"type": "string"});
     mfdk.insert("io".into(), json!([]));
     mfdk_schema.insert("io".into(), json!({"type": "array", "items": io_item}));
+    // The chart version whose upgrade renders no roll gate Job.
+    mfdk.insert("rollGate".into(), json!({"skipOnce": ""}));
+    mfdk_schema.insert(
+        "rollGate".into(),
+        closed(object(json!({"skipOnce": {"type": "string"}}))),
+    );
 
     let mut replica_counts = vec![json!(0), json!(1)];
     if lockstep {
@@ -368,6 +374,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         "nodeSelector": {},
         "tolerations": [],
         "affinity": {},
+        "runtimeClassName": "",
         "rt": {"mode": rt_mode, "smt": true},
         "resources": {"cpu": "", "memoryBaseMiB": 256},
         "startup": {"maxSeconds": 60},
@@ -396,6 +403,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         "nodeSelector": string_map,
         "tolerations": list,
         "affinity": {"type": "object"},
+        "runtimeClassName": {"type": "string"},
         "rt": closed(object(json!({
             "mode": {"enum": if hard_rt > 0 { json!(["capabilities", "none"]) } else { json!(["none"]) }},
             "smt": {"type": "boolean"},
@@ -476,10 +484,14 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             .push("nmosFrom".into());
     }
     required.sort();
+    // An MFDK key the profile does not offer is refused; any other key the
+    // platform sets for its own charts is admitted and ignored.
+    for key in [vocab::RESERVED_PARAMETER, "witness", "nmos"] {
+        schema.entry(key).or_insert(Value::Bool(false));
+    }
     let schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
-        "additionalProperties": false,
         "required": required,
         "properties": schema,
     });

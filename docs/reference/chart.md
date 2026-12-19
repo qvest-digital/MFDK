@@ -13,7 +13,7 @@ returns four files:
 |---|---|
 | `Chart.yaml` | the function's name, `options.version`, and a dependency on `mfdk-chart` at the MFDK version from `oci://ghcr.io/qvest-digital/charts` |
 | `values.yaml` | the values below, with their defaults |
-| `values.schema.json` | a closed JSON Schema (draft 7) of those values |
+| `values.schema.json` | a JSON Schema (draft 7) of those values: closed below every top-level key, while an unknown top-level key is admitted and ignored |
 | `templates/function.yaml` | `{{- include "mfdk.function" . }}` |
 
 The schema refuses a key the chart does not read. The values under `mfdk`
@@ -32,6 +32,7 @@ descriptor's parameters.
 | `replicaCount` | `1` | 0 parks the booking, 1 runs it; a lockstep-only profile also takes N |
 | `image` | `options.image` | the engine image |
 | `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity` | empty | engine placement |
+| `runtimeClassName` | `""` | the engines' RuntimeClass; never the witness's |
 | `witness.nodeSelector`, `witness.tolerations` | empty | witness placement, only where 2 + W is offered |
 | `rt.mode` | the descriptor's | `capabilities` or `none`; `capabilities` only with a hard-rt domain |
 | `rt.smt` | `true` | whether hard-rt cores have an SMT sibling |
@@ -45,6 +46,10 @@ descriptor's parameters.
 | `networkPolicy.enabled`, `apiFrom`, `opsFrom`, `nmosFrom` | `false`, `[]` | a NetworkPolicy and the namespaces each port admits; `nmosFrom` only with NMOS |
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
+| `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
+
+`redundancy`, `witness` and `nmos` are refused where the profile does not
+offer them. Any other top-level key is admitted and ignored.
 
 ## Modes
 
@@ -79,6 +84,8 @@ flowchart TB
     peers["Service r-c-peers, headless, voters"]
     pdb["PodDisruptionBudget r-c, voters"]
     ca["Secret r-c-peer-ca"]
+    tls["Secret r-c-peer-tls"]
+    gate["Job r-c-mfdk-gate, pre-upgrade hook"]
     set["MxlFlowRedundancySet ns.r.output, one per output flow"]
   end
   subgraph tw["2w"]
@@ -133,16 +140,18 @@ run time and `int(string(...))` evaluates.
 |---|---|---|
 | `api` | 8080 | engines |
 | `ops` | 9090 | probes and metrics, engines and witness |
-| `peer` | 9443 | n and 2w, engines and witness |
+| `peer` | 9443 | n and 2w, engines and witness: the log |
+| `contact` | 9444 | n and 2w, engines and witness: the contact exchange |
 | `nmos` | 8081 | engines, with IS-04 on |
 
 | probe | path | period | timeout | failures |
 |---|---|---|---|---|
-| startup | `/startupz` | 2 s | 1 s | ceil(`startup.maxSeconds` / 2) |
+| startup | `/startupz` | 2 s | 1 s | ceil(`startup.maxSeconds` / 2); the witness's 30 |
 | readiness | `/readyz` | 1 s | 1 s | 2 |
 | liveness | `/livez` | 10 s | 2 s | 3 |
 
-Pods run as non-root with `identity.uid` and `identity.gid`, a
+Engines run as non-root with `identity.uid` and `identity.gid`, the
+witness and the gate Job as 65532, with a
 RuntimeDefault seccomp profile, `supplementalGroupsPolicy: Strict`, a
 read-only root filesystem and every capability dropped. With
 `rt.mode: capabilities` and a hard-rt domain the engine adds `SYS_NICE`
@@ -193,8 +202,49 @@ Every StatefulSet carries `mfdk.qvest-digital.com/template`, the sha256 of
 its pod template. The engine pod template carries
 `mfdk.qvest-digital.com/static-config`, the sha256 of the ConfigMap's
 data, which holds `parameters.json` (`config` with the mode keys) and
-`io.json` (`mfdk.io`). The include point `mfdk.rollGate` renders no
-object in this version.
+`io.json` (`mfdk.io`).
+
+## Roll gate
+
+At n and 2w an upgrade runs the Job `<release>-<component>-mfdk-gate` as
+a `pre-upgrade` hook before Helm applies anything. It runs
+`--mfdk-gate` from the live set's image, the witness's at 2w and the
+engines' at n, with the image pull secrets, `kubernetes.io/arch` node
+selector, tolerations and runtime class of the ControllerRevision the
+set's `status.currentRevision` names. A broken new image therefore never
+runs it.
+
+```text
+lookup the live sets ----> no running set, values that park it,
+      |                    no template change, or skipOnce at this
+      |                    chart version: no Job
+      v
+Job --mfdk-gate --rolling=<sets> --engines=<ops addresses>
+    [--witness=<ops address>] --voters=<live voter count>
+      |
+      +-- exit 0: Helm applies the upgrade
+      +-- exit 1 after 120 s, or 78: the upgrade fails, the Job stays
+```
+
+A set rolls when its live `mfdk.qvest-digital.com/template` differs from
+the rendered one. The live voter count is 3 at 2w and the live engine
+set's `spec.replicas` at n. The Job has `backoffLimit` 0,
+`activeDeadlineSeconds` 300 and the label
+`mfdk.qvest-digital.com/gate: <release>`;
+`helm.sh/hook-delete-policy: before-hook-creation` keeps a failed Job
+until the next attempt. It reads `/replicas` on each voter's ops port
+through the peer Service and refuses while
+
+- two answering voters other than a rolling one do not hear each other
+  directly;
+- a voter's configuration names fewer voters than the live count;
+- at 2w, the engines roll while the witness is absent, unready or still
+  measuring, or the witness rolls while an engine gives no answer.
+
+A voter that gives no answer is left out, so a Job that reaches none
+passes. Its arguments are `--name=value` tokens only, and a binary skips
+a name it does not know.
+
 
 The engine's environment:
 
@@ -204,11 +254,25 @@ The engine's environment:
 | `MFDK_REVISION` | the pod's `controller-revision-hash` |
 | `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
-| `MFDK_PEERS`, `MFDK_MARKER` | the peer Service and the bootstrap marker ConfigMap |
+| `MFDK_MARKER` | the bootstrap marker ConfigMap |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
 | `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
 | `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
 | `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
+
+At n and 2w the engines and the witness also get:
+
+| variable | value |
+|---|---|
+| `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | `0.0.0.0:9443`, `0.0.0.0:9444` |
+| `MFDK_STORE` | `/var/lib/mfdk/store` |
+| `MFDK_CLUSTER_ID` | `<namespace>/<release>-<component>` |
+| `MFDK_PEERS` | `<slot>=<log address>/<contact address>` per voter, comma separated: slots `0` to N-1, and `w` at 2w, each at `<pod>.<release>-<component>-peers.<namespace>.svc` |
+| `MFDK_TLS_CERT`, `MFDK_TLS_KEY` | the pod's leaf in `r-c-peer-tls`: `<pod>.crt`, `<pod>.key` |
+| `MFDK_TLS_CA` | `ca.crt` of `r-c-peer-ca` |
+
+Each render signs a P-256 leaf per voter with the kept CA, for the pod's
+name under the peer Service, valid for server and client authentication.
 
 At n and 2w the engines require one node each by hostname anti-affinity
 and one architecture by `kubernetes.io/arch` affinity, and spread over

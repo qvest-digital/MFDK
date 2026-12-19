@@ -1,6 +1,5 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "additionalProperties": false,
   "properties": {
     "affinity": {
       "type": "object"
@@ -204,6 +203,18 @@
             "singleton": true,
             "witness": true
           }
+        },
+        "rollGate": {
+          "additionalProperties": false,
+          "properties": {
+            "skipOnce": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "skipOnce"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -218,7 +229,8 @@
         "memory",
         "nmos",
         "outputs",
-        "profile"
+        "profile",
+        "rollGate"
       ],
       "type": "object"
     },
@@ -317,6 +329,7 @@
       ],
       "type": "object"
     },
+    "nmos": false,
     "nodeSelector": {
       "additionalProperties": {
         "type": "string"
@@ -375,6 +388,9 @@
       ],
       "type": "object"
     },
+    "runtimeClassName": {
+      "type": "string"
+    },
     "startup": {
       "additionalProperties": false,
       "properties": {
@@ -427,6 +443,7 @@
     "replicaCount",
     "resources",
     "rt",
+    "runtimeClassName",
     "startup",
     "tolerations",
     "witness"

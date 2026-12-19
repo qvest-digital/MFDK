@@ -36,7 +36,7 @@ spec:
   policyTypes: [Ingress]
   ingress:
     {{- if ne $mode "1" }}
-    - ports: [{port: peer}]
+    - ports: [{port: peer}, {port: contact}]
       from:
         - podSelector:
             matchLabels:
