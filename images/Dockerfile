@@ -314,19 +314,25 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
 # The builder. Each triple's sysroot holds that arch's domain runtime
 # under opt/mxl and the C libraries under opt/mfdk; /opt/mxl is the
 # native one, and QEMU_LD_PREFIX names the other arch's sysroot, which
-# qemu-user looks in before the root. Given no domain runtime for the
-# other arch, the builder holds no sysroot for it, and that arch's
+# qemu-user looks in before the root. A triple of TRIPLES whose domain
+# runtime holds no libmxl fails the build. With the host's triple alone,
+# the builder holds no sysroot for the other arch, and that arch's
 # linker refuses with why.
 FROM builder-tools AS builder
 
+ARG TRIPLES="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
 COPY --from=domain-runtime-x86_64 / /opt/mfdk/sysroot/x86_64-unknown-linux-gnu/opt/mxl/
 COPY --from=domain-runtime-aarch64 / /opt/mfdk/sysroot/aarch64-unknown-linux-gnu/opt/mxl/
 COPY --from=builder-c /out/ /opt/mfdk/
 RUN host=$(uname -m) \
  && case $host in x86_64) other=aarch64 ;; aarch64) other=x86_64 ;; esac \
+ && for t in $TRIPLES; do \
+      [ -e "/opt/mfdk/sysroot/$t/opt/mxl/lib/libmxl.so.1" ] \
+        || { echo "mfdk-builder: the domain runtime for $t holds no lib/libmxl.so.1" >&2; exit 1; }; \
+    done \
  && ln -s "/opt/mfdk/sysroot/$host-unknown-linux-gnu/opt/mxl" /opt/mxl \
  && ln -s /opt/mfdk/bin/mfdk /usr/local/bin/mfdk \
- && if [ -e "/opt/mfdk/sysroot/$other-unknown-linux-gnu/opt/mxl/lib/libmxl.so.1" ]; then \
+ && if [ "$TRIPLES" != "$host-unknown-linux-gnu" ]; then \
       ln -s "$other-unknown-linux-gnu" /opt/mfdk/sysroot/emulated; \
     else \
       rm -r "/opt/mfdk/sysroot/$other-unknown-linux-gnu" \

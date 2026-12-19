@@ -685,6 +685,21 @@ jobs:
             --cache-from type=gha,scope=builder-${{ runner.arch }} \
             --cache-to type=gha,mode=max,ignore-error=true,scope=builder-${{ runner.arch }}
 
+      # A builder of both arches is refused when the domain runtime of
+      # one holds no libmxl, rather than built for the other alone.
+      - name: Missing domain runtime
+        run: |
+          empty=$(mktemp -d)
+          case $(uname -m) in x86_64) other=aarch64 ;; aarch64) other=x86_64 ;; esac
+          if images/build.sh builder target/dr/${{ runner.arch }}/mxl \
+              --build-context "domain-runtime-$(uname -m)=target/dr/${{ runner.arch }}/mxl" \
+              --build-context "domain-runtime-$other=$empty" \
+              --cache-from type=gha,scope=builder-${{ runner.arch }} 2> "$RUNNER_TEMP/missing.err"; then
+            echo "built the builder without the $other domain runtime" >&2
+            exit 1
+          fi
+          grep -q "the domain runtime for $other-unknown-linux-gnu holds no lib/libmxl.so.1" "$RUNNER_TEMP/missing.err"
+
       # A result under emulation that differs from the native row is a
       # note, not a failure; the notes go to the job summary.
       - name: Test
