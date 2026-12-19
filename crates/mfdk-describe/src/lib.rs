@@ -28,6 +28,7 @@ pub mod declare;
 pub mod describe;
 pub mod descriptor;
 pub mod envelope;
+pub mod ext;
 pub mod family;
 pub mod jcs;
 pub mod key;

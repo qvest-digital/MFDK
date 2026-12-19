@@ -507,7 +507,7 @@ fn staged_grains_are_copied_in_at_commit_in_index_order() {
     let domain = Domain::open(&libmxl, &dir).unwrap();
     let d = def(0, rate(50, 1), video(64));
     let mut w = domain.grain_writer(&d).unwrap();
-    w.stage_depth(2);
+    w.stage_depth(2).unwrap();
     w.stage(I).fill(1);
     w.stage(I + 1).fill(2);
     w.commit_staged(I).unwrap();

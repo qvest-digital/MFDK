@@ -206,6 +206,8 @@ and not written. A line stdout refuses is counted in
 | `remedy.deleted`, `remedy.api` | info, warn | the leader's remedy at 2 + W |
 | `contact.thread_ended` | error | a contact exchange thread ended; the process aborts |
 | `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
+| `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
+| `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
 
 ### A function's log records
 

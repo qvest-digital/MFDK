@@ -32,6 +32,7 @@ pub mod arrivals;
 pub mod catch;
 pub mod class3;
 pub mod exit;
+pub mod ext;
 pub mod obs;
 pub mod reducer;
 pub mod replica;
@@ -697,6 +698,9 @@ where
         (rate, block, depth),
         (compute_us, block_max),
     )?;
+    // The extensions provision before any real-time set-up, so the memory
+    // lock holds what they allocate.
+    let mut extensions = ext::start(&start::extensions::<F>(), &ext::DEADLINES)?;
     let hard_rt = execution == "hard-rt";
     let capabilities = component["rt"]["mode"] == "capabilities";
     let memory_fs = memory_fs(env::var("MFDK_MEMORY_FS").ok().as_deref())?;
@@ -1273,6 +1277,7 @@ where
                     json!({"signal": signal}),
                 );
                 obs.set_lifecycle("draining");
+                extensions.drain("signal", T_DRAIN);
                 match &replica {
                     Some((r, _)) => {
                         let d = r.depart(|n| env::var(n).ok(), r.departure);
@@ -1478,6 +1483,7 @@ where
     if let Some((r, _)) = replica {
         r.stop();
     }
+    extensions.stop()?;
     Ok(ended)
 }
 

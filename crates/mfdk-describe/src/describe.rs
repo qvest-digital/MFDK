@@ -18,6 +18,7 @@
 
 use crate::codec::escape_pointer;
 use crate::declare::{Commands, Function, OutputName, Param, Parameters, Rational, Role, State};
+use crate::ext::Hooks;
 use crate::family::Families;
 use crate::vocab::{Change, Field, RESERVED_PARAMETER, Type};
 use serde_json::{Map, Value, json};
@@ -1889,10 +1890,11 @@ impl Device {
 /// A runtime extension registered by the function. It counts as changing
 /// content, and so enters the compatibility key, unless it declares
 /// otherwise.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Extension {
     name: String,
     content_affecting: bool,
+    hooks: Option<&'static dyn Hooks>,
 }
 
 impl Extension {
@@ -1900,6 +1902,7 @@ impl Extension {
         Extension {
             name: name.to_owned(),
             content_affecting: true,
+            hooks: None,
         }
     }
 
@@ -1909,7 +1912,45 @@ impl Extension {
         self.content_affecting = false;
         self
     }
+
+    /// The hooks the runtime calls; without them the extension only
+    /// declares.
+    pub fn hooks(mut self, hooks: &'static dyn Hooks) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn hooks_of(&self) -> Option<&'static dyn Hooks> {
+        self.hooks
+    }
 }
+
+impl fmt::Debug for Extension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Extension")
+            .field("name", &self.name)
+            .field("content_affecting", &self.content_affecting)
+            .field("hooks", &self.hooks.is_some())
+            .finish()
+    }
+}
+
+/// Two registrations are equal with the same hooks object.
+impl PartialEq for Extension {
+    fn eq(&self, other: &Self) -> bool {
+        let hooks = match (self.hooks, other.hooks) {
+            (Some(a), Some(b)) => std::ptr::addr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.name == other.name && self.content_affecting == other.content_affecting && hooks
+    }
+}
+
+impl Eq for Extension {}
 
 /// Where the function's static UI bundle comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2282,6 +2323,11 @@ impl Describe {
     pub fn extension(&mut self, extension: Extension) -> &mut Self {
         self.extensions.push(extension);
         self
+    }
+
+    /// The extensions registered, in registration order.
+    pub fn extensions(&self) -> &[Extension] {
+        &self.extensions
     }
 
     /// The clock guard g this function requires, in milliseconds.
