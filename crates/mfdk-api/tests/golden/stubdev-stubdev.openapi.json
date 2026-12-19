@@ -1,0 +1,770 @@
+{
+  "components": {
+    "schemas": {
+      "Problem": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "code",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "Record": {
+        "properties": {
+          "activation": {
+            "properties": {
+              "activation_time": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mode": {
+                "type": "string"
+              },
+              "requested_time": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "cancellable_until": {
+            "pattern": "^[0-9]+:[0-9]+$",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idem": {
+            "type": "string"
+          },
+          "late_by": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "restamps": {
+            "type": "integer"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "scheduled",
+              "applied",
+              "unchanged",
+              "failed",
+              "cancelled",
+              "expired",
+              "voided"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "status",
+          "activation"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "stubdev",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/commands": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "enum": [
+                "scheduled",
+                "applied",
+                "unchanged",
+                "failed",
+                "cancelled",
+                "expired",
+                "voided"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "key",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Record"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The records"
+          }
+        }
+      }
+    },
+    "/api/v1/commands/fault_every": {
+      "post": {
+        "description": "Make the device fault on every `every`-th tick; 0 for none.",
+        "operationId": "fault_every",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "schema": {
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Prefer",
+            "schema": {
+              "const": "respond-async"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "activation": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "mode": {
+                        "enum": [
+                          "activate_immediate",
+                          "activate_scheduled_absolute",
+                          "activate_scheduled_relative"
+                        ]
+                      },
+                      "requested_time": {
+                        "pattern": "^[0-9]+:[0-9]+$",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "mode"
+                    ],
+                    "type": "object"
+                  },
+                  "args": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "every": {
+                        "maximum": 4294967295,
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "every"
+                    ],
+                    "type": "object"
+                  },
+                  "expires": {
+                    "pattern": "^[0-9]+:[0-9]+$",
+                    "type": "string"
+                  },
+                  "late": {
+                    "enum": [
+                      "earliest",
+                      "reject"
+                    ]
+                  },
+                  "preempt": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "args"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
+              }
+            },
+            "description": "Applied or unchanged"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
+              }
+            },
+            "description": "Scheduled"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "malformed"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`malformed`"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "not_found"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`not_found`"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "command_unavailable"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`command_unavailable`"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "too_large"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`too_large`"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "schema",
+                        "too_soon",
+                        "too_far_ahead",
+                        "expired",
+                        "idempotency_mismatch",
+                        "idempotency_expired",
+                        "refused_at_apply"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`schema`, `too_soon`, `too_far_ahead`, `expired`, `idempotency_mismatch`, `idempotency_expired`, `refused_at_apply`"
+          },
+          "423": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "locked"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`locked`"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "schedule_full",
+                        "too_many_in_flight"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`schedule_full`, `too_many_in_flight`"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "not_applied"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`not_applied`"
+          }
+        },
+        "x-mfdk-digest": "sha256:32b97e812a375a5312e4119f968124496187621742a9d9e71b2babefb0c3fe73",
+        "x-mfdk-effect": "set",
+        "x-mfdk-keys": [
+          "/every"
+        ],
+        "x-mfdk-lock": "none",
+        "x-mfdk-quantise": {
+          "mode": "tick"
+        },
+        "x-mfdk-role": "operator",
+        "x-mfdk-timing": {
+          "late": "earliest",
+          "maxAheadMs": 300000,
+          "modes": [
+            "immediate",
+            "absolute",
+            "relative"
+          ]
+        }
+      }
+    },
+    "/api/v1/commands/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
+              }
+            },
+            "description": "The record"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "malformed"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`malformed`"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "not_found"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`not_found`"
+          }
+        }
+      }
+    },
+    "/api/v1/commands/{id}:cancel": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Record"
+                }
+              }
+            },
+            "description": "The record of the cancel"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "malformed"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`malformed`"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "not_found"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`not_found`"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "too_late"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`too_late`"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "too_many_in_flight"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`too_many_in_flight`"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "not_applied"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`not_applied`"
+          }
+        }
+      }
+    },
+    "/api/v1/describe": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The commands"
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "This document"
+          }
+        }
+      }
+    },
+    "/api/v1/replicas": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The set and its leader"
+          }
+        }
+      }
+    },
+    "/api/v1/state": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "min_cursor",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The state, and the cursor it reflects"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    }
+                  ],
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "malformed"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "description": "`malformed`"
+          }
+        }
+      }
+    },
+    "/api/v1/time": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The clock and the floor"
+          }
+        }
+      }
+    }
+  }
+}
