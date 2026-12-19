@@ -1358,6 +1358,7 @@ fn command(id: u8, key: Option<&str>, args: u8, replica: u64, tai: u64, ahead: u
         requested: Requested::Relative(ahead),
         late: Late::Earliest,
         expires: None,
+        preempt: false,
     };
     let envelope =
         Envelope::receive(request, CommandId([id; 16]), Receipt { replica, tai }).unwrap();
@@ -1390,7 +1391,7 @@ async fn a_resend_after_the_leader_stops_is_admitted_once_on_every_replica() {
     let ca = Ca::new();
     let dirs = [(); 3].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
-    let commands = || Shared::new(Commands::new(known.clone(), [0; 32]));
+    let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
     let mut v = voters_with(&ca, &dirs, commands).await;
     let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
     let enable = Entry {
@@ -1479,7 +1480,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
     let dirs = [(); 3].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
     let v = voters_with(&ca, &dirs, || {
-        Shared::new(Commands::new(known.clone(), [0; 32]))
+        Shared::new(Commands::new(known.clone(), [0; 32], Default::default()))
     })
     .await;
     let contacts = Contacts::start(&ca, &v, false).await;
@@ -1490,7 +1491,10 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
             .of(voter.id)
             .with(|c, now| c.set_processed(Some(now), None));
     }
-    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD));
+    let mut leader = Leader::new(
+        Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD),
+        Default::default(),
+    );
     let own: Vec<_> = known.clone().into_iter().collect();
     let peers: Vec<_> = [2, 3]
         .map(|p| v[0].endpoint.peer(p).unwrap().digests)
@@ -1506,6 +1510,7 @@ async fn the_leader_enables_stamps_and_refuses_on_a_full_schedule() {
             requested,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
         };
         let receipt = Receipt {
             replica: 1,
@@ -1606,7 +1611,7 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
     let ca = Ca::new();
     let dirs = [(); 5].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
-    let commands = || Shared::new(Commands::new(known.clone(), [0; 32]));
+    let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
     let mut v = voters_with(&ca, &dirs, commands).await;
     let mut contacts = Contacts::start(&ca, &v[..2], false).await;
     contacts.of(1).follow(&v[0].store);
@@ -1679,7 +1684,10 @@ async fn a_tail_restored_uncommitted_and_committed_after_a_tick_is_decided() {
     })
     .await;
 
-    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD));
+    let mut leader = Leader::new(
+        Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD),
+        Default::default(),
+    );
     let log = [(index, Entry::decode(&body).unwrap())];
     let decided = {
         let state = v[0].log.get();
@@ -1727,6 +1735,7 @@ async fn snapshotted(
         Shared::new(mfdk_replica::timeline::Commands::new(
             BTreeMap::new(),
             [1; 32],
+            Default::default(),
         ))
     };
     let v = voters_with(ca, dirs, state).await;
@@ -1783,6 +1792,7 @@ async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
     let other = Shared::new(mfdk_replica::timeline::Commands::new(
         BTreeMap::new(),
         [2; 32],
+        Default::default(),
     ));
     let other = Voter::start_with(
         &ca,
@@ -1805,6 +1815,7 @@ async fn a_joiner_takes_the_snapshot_of_its_own_booking_only() {
     let state = Shared::new(mfdk_replica::timeline::Commands::new(
         BTreeMap::new(),
         [1; 32],
+        Default::default(),
     ));
     let joiner = Voter::start_with(
         &ca,
@@ -1914,7 +1925,10 @@ async fn a_departing_leader_hands_over_by_silence_and_its_departure_commits() {
         .await
         .unwrap();
 
-    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD));
+    let mut leader = Leader::new(
+        Lead::new(&Harness, Rate::new(50, 1).unwrap(), LEAD),
+        Default::default(),
+    );
     let mut entries = Vec::new();
     until("the departure is granted", || {
         contacts.of(new).with(|c, now| {
@@ -2571,7 +2585,7 @@ mod two_plus_w {
 
         let ca = Ca::new();
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
-        let state = || Shared::new(Commands::new(BTreeMap::new(), [1; 32]));
+        let state = || Shared::new(Commands::new(BTreeMap::new(), [1; 32], Default::default()));
         let v = voters_with(&ca, &dirs, state).await;
         write(&v[0].raft, &v.iter().collect::<Vec<_>>(), &timing(ENGINES)).await;
         v[0].log.get().advance(1, |_| false, |_| STATE.repeat(64));
@@ -2659,7 +2673,7 @@ async fn fault_case(
     let dirs = [(); 3].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
     let v = voters_with(&ca, &dirs, || {
-        Shared::new(Commands::new(known.clone(), [0; 32]))
+        Shared::new(Commands::new(known.clone(), [0; 32], Default::default()))
     })
     .await;
     let contacts = Contacts::start(&ca, &v, false).await;
@@ -2748,7 +2762,10 @@ async fn fault_case(
     })
     .await;
 
-    let mut leader = Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS));
+    let mut leader = Leader::new(
+        Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30 * MS),
+        Default::default(),
+    );
     let log = [(index, Entry::decode(&body).unwrap())];
     let (decided, unattributed) = contacts
         .of(1)
@@ -2919,7 +2936,7 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     let ca = Ca::new();
     let dirs = [(); 5].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
-    let commands = || Shared::new(Commands::new(known.clone(), [0; 32]));
+    let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
     let mut v = voters_with(&ca, &dirs, commands).await;
     let addrs: Vec<_> = v.iter().map(|x| x.addr.clone()).collect();
     let contacts = Contacts::start(&ca, &v[..3], false).await;
@@ -2996,7 +3013,12 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
         })
     })
     .await;
-    let lead = || Leader::new(Lead::new(&Harness, Rate::new(50, 1).unwrap(), AHEAD));
+    let lead = || {
+        Leader::new(
+            Lead::new(&Harness, Rate::new(50, 1).unwrap(), AHEAD),
+            Default::default(),
+        )
+    };
     let (decided, _) = contacts
         .of(1)
         .with(|c, now| lead().faults(&Harness, c, &log, |_, _| false, 1, now));

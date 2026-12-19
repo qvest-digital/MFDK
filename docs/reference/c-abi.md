@@ -133,7 +133,8 @@ sequenceDiagram
 
 `mfdk_pull_withhold` leaves the tick to the clock thread, which
 withholds it; a tick that ran is committed. The ABI has no calls for
-command UI hints, devices or extensions in a declaration.
+command UI hints, devices or extensions in a declaration. A command it
+declares has the effect `set` and the grid `tick`.
 
 ## Compatibility
 

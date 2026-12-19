@@ -120,7 +120,7 @@
           "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:528785c3c48131ad03d0bd74662e7970fc67ae590aa5b6fcc9e9a7ed8c740d51"
+          "const": "sha256:32078c83a782709af436e69cacaa1f82128879f879e802a8b5e9ee361c6e79a3"
         },
         "devices": {
           "const": []

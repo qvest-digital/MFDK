@@ -577,8 +577,18 @@ mod tests {
         use crate::timeline::Commands;
         use crate::timeline::tests::{enabled, known};
 
-        let other = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [9; 32]);
-        let lacks = || Commands::new(BTreeMap::from([("cut".into(), [2; 32])]), [0; 32]);
+        let other = Commands::new(
+            BTreeMap::from([("cut".into(), [1; 32])]),
+            [9; 32],
+            Default::default(),
+        );
+        let lacks = || {
+            Commands::new(
+                BTreeMap::from([("cut".into(), [2; 32])]),
+                [0; 32],
+                Default::default(),
+            )
+        };
         let cases = [
             (known(), other.encode(), "another config hash"),
             (known(), b"short".to_vec(), "state does not decode"),

@@ -56,8 +56,18 @@ A  = P + build time of the slowest engine, on the grid
 
 - P only grows, across leaders too: a new leader whose E is behind
   stamps at the highest floor it knows.
-- A request for an instant before the earliest one gets the earliest,
-  with how late it is.
+- The leader refuses before ordering, by the command's declared timing:
+
+  | Request | Outcome |
+  | --- | --- |
+  | immediate | the earliest instant |
+  | an instant at or after the earliest | that instant, on the grid |
+  | an instant before the earliest, `late: earliest` | the earliest, with `late_by`, how late it is |
+  | an instant before the earliest, `late: reject` | refused `too_soon`, naming the earliest |
+  | an instant further past P than `timing.max_ahead_ms` | refused `too_far_ahead` |
+  | an apply point past the request's `expires` | refused `expired` |
+
+  A relative request reaches the leader as an absolute one.
 - The lead is whole ticks. It rises at once when the 0.01 % quantile of
   the slack replicas report falls below 2 ms, and falls by one tick a
   minute after ten minutes with room. It is capped at 50 ms or one tick
@@ -81,7 +91,8 @@ alike.
 | Digest not enabled | internal error, exit 70: the receiving replica refuses it first |
 | Dedup key seen, same payload | duplicate: answers with the first record |
 | Dedup key seen, other payload | rejected: `idempotency_mismatch` |
-| Pending commands past 256 KiB with their slots | rejected: `schedule_full` |
+| A lock holds a key it sets, and it is no preempt | rejected: `locked`, naming the command holding the lock and its apply point |
+| Pending commands past 256 KiB with their slots and locks | rejected: `schedule_full` |
 | Otherwise | admitted |
 
 - A dedup record is kept for 15 minutes of floor time, and the records
@@ -117,6 +128,69 @@ alike.
   more than 14 minutes after it. A client resend after the record
   retired is a new receipt and is admitted again.
 - A rejection is a fact of the log: every replica records the same one.
+
+## Cancel and locks
+
+A cancel is a command of the framework, `mfdk.cancel`, whose arguments
+are its target's id. The leader refuses one whose arguments are not an
+id (`malformed`), and stamps the others at the earliest instant, also
+when the pending set is full, since a cancel frees room. Admission
+claims the target in log order when it is still pending and applies
+after the cancel, and refuses the cancel `too_late` otherwise. The
+claimed target keeps its place in the pending set and its lock until
+an entry's E passes the cancel's slot; a decision on the cancel moves
+the claim, and a void drops it. E passing the cancel releases the
+target and its lock, so a command replacing the target before the
+target's time is admitted at once. A late cancel is decided only after
+E passed it, so admission keeps the target it released, with its bytes,
+until E passes the target too. A decision that restamps the cancel
+before the target claims it again; one that restamps it to or past the
+target, or voids it, voids the target `activation_late`, whether or not
+a command was admitted on its keys since: it does not apply, under that
+outcome rather than `cancelled`. No replica applies a target while its
+cancel is held unresolved, so every replica agrees that it never
+applied, or it resyncs: a replica that took the target before the
+cancel committed diverges.
+
+The cancel then waits in the timeline at its own apply point, like any
+command. When the timeline reaches it, it removes its target if the
+target applies after it, and the target's outcome is `cancelled`;
+otherwise the target applied first and the cancel is `too_late`. A
+cancel committed past its apply point is held unresolved and decided
+like any late command:
+
+```text
+cancel at C, target at A, C < A
+  held in time           --> at C: the target is removed, cancelled
+  late, some voter
+  applied it in time     --> stands: a replica that held it past C
+                             diverges, as for any command
+  late, none applied it  --> restamped to C' > C
+                             C' < A: the target is removed, cancelled
+                             C' >= A: the target applied, too_late
+```
+
+A command declared `lock: scheduled` and requested for an instant locks
+the keys it sets from its admission. Admission refuses every other
+command setting an overlapping key, two keys overlapping when one is
+the other or a prefix of it by whole segments, unless the command is a
+preempt.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Held: scheduled command admitted
+    Held --> Held: a restamp moves it, before the decision's own floor passes it
+    Held --> [*]: an entry whose floor P passes the apply point
+    Held --> Released: an entry whose E passes its cancel
+    Released --> Held: the cancel restamped to or past it, or voided
+    Released --> [*]: an entry whose E passes it
+    Held --> [*]: the command voided
+```
+
+From the release on, every new command applies after the locked one.
+A locked command that turns out late after its release is voided
+`activation_late` and never restamped: a command admitted since may set
+what it sets.
 
 ## Enabling commands
 

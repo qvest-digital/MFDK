@@ -19,7 +19,7 @@ use mfdk::{
     Profile, Rate, Rational, Role, StateClass,
 };
 use mfdk_describe::codec::Error;
-use mfdk_describe::declare::{self, ApplyMode, Command, Late, Lock, Timing};
+use mfdk_describe::declare::{self, ApplyMode, Command, Effect, Late, Lock, Quantise, Timing};
 use mfdk_describe::vocab::{Change, Field, IntKind, Type};
 use serde_json::{Map, Value, json};
 
@@ -1075,6 +1075,8 @@ pub unsafe extern "C" fn mfdk_d_command(
                 args: args.fields.iter().map(|f| f.field.clone()).collect(),
                 keys,
                 affects,
+                effect: Effect::Set,
+                quantise: Quantise::Tick,
                 timing,
                 lock,
                 role,

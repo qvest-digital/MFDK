@@ -520,7 +520,9 @@ mod tests {
         use openraft::storage::RaftStateMachine;
         use tokio::io::AsyncWriteExt;
 
-        let engine = crate::timeline::Commands::new(Default::default(), [1; 32]).encode();
+        let engine =
+            crate::timeline::Commands::new(Default::default(), [1; 32], Default::default())
+                .encode();
         let meta = SnapshotMeta {
             last_log_id: Some(at(5)),
             snapshot_id: "5".into(),

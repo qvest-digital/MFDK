@@ -1,6 +1,6 @@
 #[derive(mfdk::Commands)]
 pub enum Cmd {
-    #[mfdk(effect = ramp)]
+    #[mfdk(prepare = true)]
     SetGain { db: i32 },
 }
 

@@ -170,6 +170,7 @@ pub fn commands(floor: u64, term: u64, cmds: &[(Cmd, u64)]) -> Entry {
             requested: When::Immediate,
             late: Late::Earliest,
             expires: None,
+            preempt: false,
             received: Receipt { replica: 1, tai: 0 },
         };
         let stamp = Stamp {
@@ -194,7 +195,7 @@ pub fn entry(floor: u64, body: Body) -> Entry {
 
 /// An empty command timeline of this function.
 pub fn timeline() -> Commands {
-    Commands::new(known(), [0; 32])
+    Commands::new(known(), [0; 32], Default::default())
 }
 
 /// Applies `entry` at log index `index` to `c`.

@@ -674,7 +674,7 @@ mod tests {
         purged.purge(at(1)).await.unwrap();
         assert!(Replay::seed(&purged, known()).unwrap().is_none());
 
-        let mut other = Commands::new(BTreeMap::new(), [7; 32]);
+        let mut other = Commands::new(BTreeMap::new(), [7; 32], Default::default());
         other.advance(S, |_| false, |_| vec![]);
         let (_d4, foreign) = store(vec![], Some((&other, 1)));
         let err = Replay::seed(&foreign, known()).err().unwrap();

@@ -423,6 +423,8 @@ struct CommandAttrs {
     name: Option<LitStr>,
     keys: Option<Vec<LitStr>>,
     affects: Option<Vec<Expr>>,
+    effect: Option<Ident>,
+    quantise: Option<Ident>,
     modes: Option<Vec<Ident>>,
     max_ahead_ms: Option<u64>,
     late: Option<Ident>,
@@ -445,7 +447,9 @@ const MAX_AHEAD_MS: u64 = 24 * 60 * 60 * 1000;
 
 fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
     let mut out = CommandAttrs::default();
-    let keys = ["name", "keys", "affects", "timing", "lock", "role", "ui"];
+    let keys = [
+        "name", "keys", "affects", "effect", "quantise", "timing", "lock", "role", "ui",
+    ];
     attrs::each(&variant.attrs, &keys, |key, meta| {
         match key {
             "name" => {
@@ -540,6 +544,8 @@ fn command_attrs(variant: &syn::Variant) -> Result<CommandAttrs> {
                 }
                 Ok(())
             })?,
+            "effect" => out.effect = Some(attrs::one_of(meta, &["set", "step"])?),
+            "quantise" => out.quantise = Some(attrs::one_of(meta, &["tick"])?),
             "lock" => out.lock = Some(attrs::one_of(meta, &["none", "scheduled"])?),
             "role" => out.role = Some(attrs::one_of(meta, &["viewer", "operator", "admin"])?),
             "ui" => {
@@ -658,6 +664,8 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
             }
             None => quote!(::core::default::Default::default()),
         };
+        let effect = word(&a.effect, quote!(#k::declare::Effect));
+        let quantise = word(&a.quantise, quote!(#k::declare::Quantise));
         let lock = word(&a.lock, quote!(#k::declare::Lock));
         let role = word(&a.role, quote!(#k::declare::Role));
         let ui = match &a.ui {
@@ -692,6 +700,8 @@ pub fn commands(input: &DeriveInput) -> Result<TokenStream> {
                 args: ::std::vec![#(#args),*],
                 keys: ::std::vec![#(::std::string::String::from(#keys)),*],
                 affects: #affects,
+                effect: #effect,
+                quantise: #quantise,
                 timing: #timing,
                 lock: #lock,
                 role: #role,
