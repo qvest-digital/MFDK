@@ -583,6 +583,26 @@
       "profiles": ["witness"],
       "stability": "stable",
       "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_tls_cert_expiry_timestamp_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "When the certificate expires, in seconds since the Unix epoch",
+      "labels": {"cert": ["peer_ca", "peer_leaf"]},
+      "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_peer_leaf_reissue_failures_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Reissues of this voter's peer leaf that failed and kept the current one",
+      "labels": {},
+      "profiles": ["lockstep", "2w", "witness"],
+      "stability": "stable",
+      "since": "0.1.0"
     }
   ]
 }

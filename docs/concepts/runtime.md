@@ -496,15 +496,18 @@ environment:
 | `MFDK_STORE` | the store directory; a singleton's journal directory |
 | `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | the log's and the contact listener's addresses |
 | `MFDK_PEERS` | `<slot>=<log address>/<contact address>` of every voter, comma separated: an engine by its ordinal, the witness as `w`; the engine skips its own slot |
+| `MFDK_PEER_CA` | the directory of the instance CA, `ca.crt` and `ca.key` |
+| `MFDK_PEER_HOST` | its host name, which its leaf names |
 | `MFDK_API_LISTEN` | optional: the command API's address ([Command HTTP API](../reference/http-api.md)) |
 | `MFDK_AUTH_MODE` | optional: who may use the command API, with the variables [its mode](../reference/http-api.md#identity-and-roles) needs |
-| `MFDK_TLS_CERT`, `MFDK_TLS_KEY`, `MFDK_TLS_CA` | PEM files of its certificate, key and the instance CA |
 
 A peer is named by its slot, not its node id: the node id of the
 incarnation running a slot is the one its `Hello` names, so a slot that
 restarts on an empty store and draws a new incarnation keeps its entry.
 
-A variable unset or a value it cannot read refuses the start, exit 78.
+A variable unset or empty, or a value it cannot read, refuses the
+start, exit 78, so an engine never runs without the seat its peers
+check its leaf by.
 The chart renders every one of them for a lockstep or 2 + W instance,
 and `MFDK_AUTH_MODE` with its mode's variables only where `auth.mode`
 is set ([Chart](../reference/chart.md)); without it an engine starts

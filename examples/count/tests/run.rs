@@ -9,7 +9,6 @@ mod process;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mfdk_replica::entry::{Body, Entry};
@@ -233,27 +232,15 @@ async fn lead_in_slot_0<S: State + Send + Sync + 'static>(
     state: S,
     purge: bool,
 ) -> Raft {
-    let file = |n: &str| set.dir.join(n).display().to_string();
-    // ring builds with a C compiler alone, as the engines use it.
-    #[expect(
-        deprecated,
-        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
-    )]
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let tls = net::tls(
-        provider,
-        &file("cert.pem"),
-        &file("key.pem"),
-        &file("ca.pem"),
-    );
-    let (acceptor, connector) = tls.unwrap();
+    let (acceptor, connector) = set.tls("0");
     let (id, log, _) = &set.voters[0];
     let hello = Hello {
-        slot: String::new(),
+        slot: set.seats[0].slot.clone(),
         incarnation_seq: 0,
         node: *id,
         wire: WIRE,
         digests: vec![],
+        seat: Some(set.seats[0].clone()),
     };
     let (endpoint, _refusals) = Endpoint::new(hello, false);
     let store = Store::open(&set.dir.join("peer"), store_bound(1 << 20)).unwrap();

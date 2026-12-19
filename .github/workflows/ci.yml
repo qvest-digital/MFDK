@@ -509,7 +509,7 @@ jobs:
           sudo env -i "$(command -v chroot)" "$RUNNER_TEMP/root" /mfdk-witness > refused.log || code=$?
           cat refused.log
           test "$code" -eq 78
-          grep -F 'MFDK_TLS_CERT is not set' refused.log
+          grep -F 'MFDK_CLUSTER_ID is not set' refused.log
 
       - uses: actions/upload-artifact@v4
         with:

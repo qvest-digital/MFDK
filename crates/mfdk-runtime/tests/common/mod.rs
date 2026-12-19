@@ -20,6 +20,7 @@ use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::kube::{Marker, Memory};
 use mfdk_replica::observe::{Requirement, Timings};
+use mfdk_replica::pki;
 use mfdk_replica::report::UnitRecord;
 use mfdk_replica::store::{Identity, Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
@@ -124,6 +125,8 @@ pub struct Set {
     /// until the log gives one, and what a read of them gives a `Restart`
     /// it leads that finds no marker ([`Set::inputs`]).
     pub local: fn(u32) -> Timing,
+    /// The `MFDK_CLUSTER_ID` its engines start with.
+    pub cluster: &'static str,
 }
 
 impl Set {
@@ -160,6 +163,7 @@ impl Set {
             voters,
             marker: Memory::default(),
             raise: None,
+            cluster: CLUSTER,
             starting: TIMING,
             default_floor: Vec::new(),
             local: |_| TIMING,
@@ -237,14 +241,13 @@ impl Set {
         let peers = self.peers();
         let var = |name: &str| {
             Some(match name {
-                "MFDK_CLUSTER_ID" => CLUSTER.into(),
+                "MFDK_CLUSTER_ID" => self.cluster.into(),
                 "MFDK_STORE" => self.path(&k.to_string()).display().to_string(),
                 "MFDK_PEER_LISTEN" => more(name).unwrap_or_else(|| log.clone()),
                 "MFDK_CONTACT_LISTEN" => contact.clone(),
                 "MFDK_PEERS" => peers.clone(),
-                "MFDK_TLS_CERT" => self.path("cert.pem").display().to_string(),
-                "MFDK_TLS_KEY" => self.path("key.pem").display().to_string(),
-                "MFDK_TLS_CA" => self.path("ca.pem").display().to_string(),
+                "MFDK_PEER_CA" => self.path("peer-ca").display().to_string(),
+                "MFDK_PEER_HOST" => "127.0.0.1".into(),
                 "MFDK_API_LISTEN" => "127.0.0.1:0".into(),
                 _ => return more(name),
             })
@@ -302,18 +305,21 @@ impl Set {
         Replica::start_on(tai, setup, var, marker)
     }
 
-    pub fn tls(&self) -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
+    pub fn tls(&self, slot: &str) -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
         #[expect(
             deprecated,
             reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
         )]
         let provider = std::sync::Arc::new(ring::default_provider());
-        let file = |n: &str| self.path(n).display().to_string();
-        mfdk_replica::net::tls(
+        let ca = self.path("peer-ca");
+        let every = pki::Renew::default();
+        pki::tls(
             provider,
-            &file("cert.pem"),
-            &file("key.pem"),
-            &file("ca.pem"),
+            &ca,
+            (self.cluster, slot),
+            "127.0.0.1",
+            every,
+            Default::default(),
         )
         .unwrap()
     }
@@ -321,7 +327,7 @@ impl Set {
     /// Starts the witness on `runtime`.
     pub fn witness(&self, runtime: &tokio::runtime::Runtime) -> Witness {
         let (_, log, contact) = self.voters.last().unwrap();
-        let (acceptor, connector) = self.tls();
+        let (acceptor, connector) = self.tls(witness::SLOT);
         let peers = self.voters[..self.engines as usize]
             .iter()
             .enumerate()
@@ -349,7 +355,9 @@ impl Set {
     }
 }
 
-/// An instance CA and one leaf for every voter, as PEM files in `dir`.
+/// An instance CA as the chart keeps it, `peer-ca/ca.crt` and
+/// `peer-ca/ca.key` in `dir`, and a leaf of it for the API server, as PEM
+/// files `ca.pem`, `cert.pem` and `key.pem`.
 pub fn pki(dir: &Path) {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -364,6 +372,10 @@ pub fn pki(dir: &Path) {
     fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
     fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
     fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+    let kept = dir.join("peer-ca");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("ca.crt"), ca.pem()).unwrap();
+    fs::write(kept.join("ca.key"), ca.key().serialize_pem()).unwrap();
 }
 
 /// Waits up to [`STUCK`] for a leader that applied a configuration of
