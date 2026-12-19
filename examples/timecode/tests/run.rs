@@ -1074,4 +1074,3 @@ fn a_killed_engine_of_two_plus_witness_rejoins() {
         process::kill_each(&set, empty, false);
     }
 }
-

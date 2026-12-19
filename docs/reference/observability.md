@@ -165,6 +165,11 @@ stateDiagram-v2
     producing --> clock_unverified
     producing --> fence_held
     starting --> restart_wait: slot 0 on an empty store, marker present, ballot held or group epoch heard
+    restart_wait --> starting: added, still starting
+    restart_wait --> producing: added and ready
+    restart_wait --> fence_held: added but withdrawn
+    restart_wait --> clock_unverified: added with an unverified clock
+    restart_wait --> draining: signal
     producing --> draining: signal
     starting --> draining: signal
 ```
@@ -257,12 +262,12 @@ runtime leaves it as the environment gives it.
 | `replica.withdrawal` | info | the replica withdrew or resumed |
 | `replica.withhold_branch` | info | the branch of the withhold step that decided an output's tick differs from the one last logged for it, `committed` and `through` counting as one: `departed`, `named` (committed through on its silence), `diverged`, `shadow`, `unproven` (clock unverified or tick halted), `late` (past its commit bound), `committed`, `through` (on evidence), `evidence` (withheld on evidence), `expired` (no evidence by the hold end) or `mismatch` (key or version); `output` and `branch` |
 | `replica.joined` | info | a class-3 replica joined from a replayed state |
-| `replica.join_wait` | warn | what a class-3 join waits on before it tries again changed: no seed, or the kind of the attempt's failure; `cause` |
+| `replica.join_wait` | warn | a class-3 join has no seed or retries a failure. Logged once per change of `cause` (no seed or failure kind) |
 | `replica.replay_too_slow` | warn | a class-3 join's `replay_too_slow` flag changed; `too_slow` |
 | `replica.replay_fault` | warn | a fault a class-3 join's replay caught failed the attempt; `stage` (`reduce`, `derive` or `process`), `tick` |
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |
-| `replica.restart_wait` | warn | slot 0 waits for restart empty |
+| `replica.restart_wait` | warn | slot 0 waits for the set to add it or restart empty to form a new group |
 | `replica.marker_unread` | warn | an engine other than an initialising slot 0 could not read the bootstrap marker at its start, or a `Restart` it leads, or slot 0's first timing entry, did not form because the marker gives no starting timing or its create failed, with the reason; the marker is read again 2 s after each read, which ends at the 10 s request timeout where the API does not answer, so up to 12 s apart |
 | `replica.rejoin` | warn | the replica exits 75 to rejoin. The restart record counts `cause` under `fresh` (rule 5), `leave` (rule 6), `form` (rule 4) or `diverged` (a resync). Slot 0 at first start keeps its store and counts `group` (group epoch), `vote` (ballot) or `marker` (another start created the marker). The next start exports the counts as `mfdk_replica_rejoins_total{cause}` |
 | `replica.rebuilt` | warn | a diverged replica with no donor committing on its key took its own state as the set's: withdrawn from tick 0 and a naming candidate again |

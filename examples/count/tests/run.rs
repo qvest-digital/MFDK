@@ -399,4 +399,3 @@ fn a_killed_engine_joins_again_in_any_slot() {
         process::kill_each(&set, empty, true);
     }
 }
-
