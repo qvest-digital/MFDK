@@ -119,6 +119,14 @@ impl Kind {
         }
     }
 
+    /// The type a registration API name names.
+    pub fn parse(name: &str) -> Option<Kind> {
+        use Kind::*;
+        [Node, Device, Source, Flow, Sender, Receiver]
+            .into_iter()
+            .find(|k| k.name() == name)
+    }
+
     /// The path segment of its collection.
     pub fn plural(self) -> &'static str {
         match self {

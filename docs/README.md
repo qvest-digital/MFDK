@@ -78,6 +78,9 @@ The documentation of the MFDK is indexed here, one entry per document.
   its apply point, the departure gate with `T_gate` and the 2 + W
   bounds, the hand-over by silence, and the leader's remedy for a pod a
   revert left behind.
+- [NMOS IS-04](concepts/nmos.md): the resources of an instance and
+  their ids and versions, the Node API, and registration by the
+  registrar.
 - [The witness](concepts/witness.md): the third voter of a 2 + W set,
   its metadata-only snapshot, its store bound, log cap and purge rule,
   `log_stranded` and a fresh incarnation, its readiness, and the static

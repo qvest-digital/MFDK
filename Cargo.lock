@@ -1389,6 +1389,7 @@ dependencies = [
  "mfdk",
  "mfdk-describe",
  "mfdk-mxl",
+ "mfdk-nmos",
  "mfdk-obs",
  "mfdk-replica",
  "mfdk-rt",
