@@ -25,7 +25,8 @@ pub struct Options {
     dry_run: bool,
     prune: bool,
     from_ci: Option<PathBuf>,
-    base: String,
+    /// `--base`; else [`Function::base`] picks it.
+    base: Option<String>,
     manifest: PathBuf,
 }
 
@@ -36,7 +37,7 @@ impl Options {
             dry_run: false,
             prune: false,
             from_ci: None,
-            base: "origin/HEAD".into(),
+            base: None,
             manifest: "Cargo.toml".into(),
         };
         let mut args = args.iter();
@@ -55,7 +56,7 @@ impl Options {
                 "--dry-run" => options.dry_run = true,
                 "--prune" => options.prune = true,
                 "--from-ci" => options.from_ci = Some(value()?.into()),
-                "--base" => options.base = value()?,
+                "--base" => options.base = Some(value()?),
                 "--manifest-path" => options.manifest = value()?.into(),
                 other => return Err(format!("unknown argument {other}")),
             }
@@ -98,7 +99,13 @@ pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
         matrix,
         base,
         committed,
-    } = Golden::of(&function, &options.base)?;
+    } = {
+        let (base, notice) = function.base(options.base.as_deref())?;
+        if let Some(notice) = notice {
+            println!("{notice}");
+        }
+        Golden::of(&function, &base)?
+    };
     let host = Platform::host();
 
     if let Some(dir) = &options.from_ci {
@@ -426,6 +433,36 @@ impl Function {
         Ok(triples)
     }
 
+    /// The ref whose merge base with HEAD holds the merged rows: `given`,
+    /// else `origin/HEAD`, else, in a repository with no remote default
+    /// branch, the local `main`, with the line that says so.
+    pub(crate) fn base(&self, given: Option<&str>) -> Result<(String, Option<String>), Fail> {
+        if let Some(base) = given {
+            return Ok((base.to_owned(), None));
+        }
+        let has = |name: &str| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .args(["rev-parse", "--verify", "--quiet", name])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        if has("refs/remotes/origin/HEAD") {
+            Ok(("origin/HEAD".into(), None))
+        } else if has("refs/heads/main") {
+            let notice = "no origin/HEAD, so the merged rows are the local main's";
+            Ok(("main".into(), Some(notice.into())))
+        } else {
+            Err(Fail(
+                2,
+                "error no_baseline: no --base, and neither origin/HEAD nor a local main; \
+                 --base HEAD takes this branch's own commit"
+                    .into(),
+            ))
+        }
+    }
+
     /// Every row at the merge base of HEAD and `base`, which a shallow or
     /// unrelated history does not have: `no_baseline`.
     pub(crate) fn base_rows(&self, base: &str) -> Result<Table, Fail> {
@@ -606,12 +643,12 @@ mod tests {
         let o = parse(&[]).unwrap();
         assert!(o.all && !o.dry_run && !o.prune && o.from_ci.is_none());
         assert_eq!(
-            (o.base.as_str(), o.manifest.as_path()),
-            ("origin/HEAD", Path::new("Cargo.toml"))
+            (o.base.as_deref(), o.manifest.as_path()),
+            (None, Path::new("Cargo.toml"))
         );
         let o = parse(&["--arch", "host", "--dry-run", "--base", "origin/main"]).unwrap();
         assert!(!o.all && o.dry_run);
-        assert_eq!(o.base, "origin/main");
+        assert_eq!(o.base.as_deref(), Some("origin/main"));
     }
 
     #[test]

@@ -36,7 +36,7 @@ scaffold=$(mktemp -d)
     git config --global user.email builder@example.com
     mfdk new demo --arch all --mfdk-path "$OLDPWD"
     cd demo
-    mfdk check --base HEAD
+    mfdk check
 )
 rm -rf "$scaffold"
 cargo run -q --locked -p mfdk-cli -- bless --dry-run --arch all --base origin/main \
