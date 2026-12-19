@@ -248,7 +248,7 @@ impl Leader {
             });
         }
         self.build = contact.build_lead(now);
-        if contact.config_mismatch(now) {
+        if contact.config_mismatch(now) || contact.restart_unbuilt(now) {
             return turn;
         }
         let mut batch = Batch::new(e, floor);
@@ -1139,16 +1139,13 @@ mod tests {
         assert!(commands[0].1.apply_at >= floor && floor > NOW);
     }
 
-    // A command stamped while a `Restart` is pending applies at its start
-    // or later, after the reset there, not in the ticks before it that
-    // every engine knowing the entry withholds.
-    #[test]
-    fn a_command_stamped_while_a_restart_is_pending_applies_from_its_start() {
+    /// A contact that stored a `Restart` starting at `start`, and an
+    /// admission that enables `cut`.
+    fn restarted(start: u64) -> (Contact, Admission) {
         use openraft::{CommittedLeaderId, EntryPayload, LogId};
 
         use crate::store::Change;
 
-        let mut l = leader();
         let mut c = contact();
         let mut a = Admission::default();
         let enable = Entry {
@@ -1157,7 +1154,6 @@ mod tests {
             body: Body::EnableCommands(cut()),
         };
         a.admit(1, &enable, &Decls::new()).unwrap();
-        let start = NOW + 500 * MS;
         let restart = Entry {
             e_ns: NOW,
             floor_ns: NOW,
@@ -1179,13 +1175,76 @@ mod tests {
             payload: EntryPayload::Normal(restart.encode().unwrap()),
         };
         c.follow(Change::Stored(&stored), NOW);
-        l.receive(envelope(1, None, NOW, 0)).unwrap();
+        c.set_built(false, false);
+        (c, a)
+    }
+
+    fn commands(turn: &Turn) -> Vec<CommandId> {
+        turn.entries
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Commands(commands) => Some(commands.iter().map(|(e, _)| e.id)),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    // From a `Restart`'s append the leader stamps no command until an
+    // engine reports itself built: one stamped before, while the
+    // `Restart` is pending or after its start passed, could apply before
+    // the reset a `Restart` stamped again brings, which drops it after it
+    // was answered. A built report from before the start is the old
+    // group's. Once one is built since, it is stamped as usual, from the
+    // start on.
+    #[test]
+    fn a_command_waits_from_a_restarts_append_until_an_engine_is_built() {
+        for start in [NOW + 500 * MS, NOW - 500 * MS] {
+            let mut l = leader();
+            let (mut c, a) = restarted(start);
+            l.receive(envelope(1, None, NOW, 0)).unwrap();
+            let all = cut();
+            let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 3, NOW);
+            assert!(
+                commands(&turn).is_empty(),
+                "{start}: before an engine is built"
+            );
+            c.set_built(true, false);
+            if start > NOW {
+                let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 3, NOW);
+                assert!(
+                    commands(&turn).is_empty(),
+                    "{start}: built before its start"
+                );
+            }
+            let at = start.max(NOW);
+            let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 3, at);
+            let Some(Body::Commands(stamped)) = turn.entries.iter().map(|e| &e.body).next_back()
+            else {
+                panic!("{start}: held once an engine is built");
+            };
+            assert!(stamped[0].1.apply_at >= start, "{start}");
+        }
+    }
+
+    // A command held so waits in the queue as one in a leaderless window
+    // does: past the bound it is unqueued, and its receiving replica
+    // answers it not applied. Its resend with the same key, once an engine
+    // is built, is the one stamped.
+    #[test]
+    fn a_held_command_is_unqueued_and_its_resend_stamped_once() {
+        let mut l = leader();
+        let (mut c, a) = restarted(NOW + 500 * MS);
+        l.receive(envelope(1, Some("k"), NOW, 0)).unwrap();
         let all = cut();
         let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 3, NOW);
-        let Body::Commands(commands) = &turn.entries[0].body else {
-            panic!("{:?}", turn.entries);
-        };
-        assert!(commands[0].1.apply_at >= start, "before the start tick");
+        assert!(commands(&turn).is_empty());
+        assert_eq!(l.unqueue(NOW + 1), [CommandId([1; 16])], "unqueued");
+        c.set_built(true, false);
+        let start = NOW + 500 * MS;
+        l.receive(envelope(2, Some("k"), start + MS, 0)).unwrap();
+        let turn = l.turn(&Harness, &mut c, &a, &[&all], 1, 3, start + 2 * MS);
+        assert_eq!(commands(&turn), [CommandId([2; 16])], "stamped once");
     }
 
     // A command is stamped with the lead of the largest values in force at
