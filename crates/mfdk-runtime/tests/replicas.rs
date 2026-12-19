@@ -1661,7 +1661,16 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
         let (status, got) = http(api, "GET", &format!("/api/v1/commands/{id}"), "");
         assert_eq!((status, &got["id"]), (200, &record["id"]));
         assert!(got["revision"].is_u64(), "{got}");
-        let (status, there) = http(other, "GET", &format!("/api/v1/commands/{id}"), "");
+        // Another replica keeps the record once it applied the entry,
+        // which can be after the follower answered.
+        let (status, there) = loop {
+            let r = http(other, "GET", &format!("/api/v1/commands/{id}"), "");
+            if r.0 != 404 {
+                break r;
+            }
+            assert!(Instant::now() < deadline, "{r:?}");
+            committing(&mut fences, &mut tick);
+        };
         assert_eq!(
             (status, &there["status"]),
             (200, &json!("scheduled")),

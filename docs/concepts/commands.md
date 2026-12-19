@@ -70,9 +70,10 @@ engine retires keys at the same entry; a longer code is kept as
 long, 15 minutes behind the floor and within 384 KiB, and a replica
 that starts from a snapshot holds none from before it until a cancel
 takes the command out. The [command
-HTTP API](../reference/http-api.md) of any replica serves it, answers a
-resend under the same key with it, and follows a command to its fate
-until its apply point, moved by each restamp, lies 2 s behind.
+HTTP API](../reference/http-api.md) of any replica serves it once that
+replica applied the entry, answers a resend under the same key with it,
+and follows a command to its fate until its apply point, moved by each
+restamp, lies 2 s behind.
 
 ## Stamping
 
