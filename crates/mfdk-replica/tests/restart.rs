@@ -422,6 +422,10 @@ async fn a_minority_lost_restarts_nothing() {
     let first = set.formed().unwrap();
     let stopped = set.stopped.clone();
     set.stop(2, true).await;
+    set.until("the others list slot 2 as unheard", |s| {
+        (0..2).all(|k| s.voter(k).exchange.unheard() == ["2"])
+    })
+    .await;
     let voter = set.start(2).await;
     set.voters[2] = Some(voter);
     // The fresh voter heard every slot, then sent reports after it, so
@@ -446,6 +450,10 @@ async fn a_minority_lost_restarts_nothing() {
         assert_eq!(fresh.vote, None, "the fresh voter proposes nothing");
         let other = set.voter(1 - k).exchange.latest()[["0", "1"][k]].standing;
         assert_eq!(other.vote, None, "slot {k} in a live group never votes");
+        assert!(
+            set.voter(k).exchange.unheard().is_empty(),
+            "slot {k} heard all"
+        );
     }
     assert_eq!(set.stopped, stopped, "the rules stopped nobody");
     set.stop_all().await;

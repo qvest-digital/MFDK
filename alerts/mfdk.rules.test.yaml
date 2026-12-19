@@ -78,9 +78,13 @@ tests:
       - series: 'mfdk_log_records_dropped_total{namespace="a", release="q", thread_class="rt"}'
         values: '0x80'
       - series: 'mfdk_lifecycle_state{namespace="a", release="r", state="restart_wait"}'
-        values: '0 1x4 0x10'
+        values: '0 1x24 0x10'
       - series: 'mfdk_lifecycle_state{namespace="a", release="q", state="restart_wait"}'
-        values: '0x15'
+        values: '0x35'
+      - series: 'mfdk_replica_restarted_empty_timestamp_seconds{namespace="a", release="r", pod="r-0", cause="majority_lost"}'
+        values: '0x3 60x300'
+      - series: 'mfdk_replica_restarted_empty_timestamp_seconds{namespace="a", release="p", pod="p-0", cause="all_restarted"}'
+        values: '0x3 60x300'
       - series: 'mfdk_witness_late{namespace="a", release="r", pod="r-w-0"}'
         values: '0 1x2 0x20'
       - series: 'mfdk_witness_late{namespace="a", release="q", pod="q-w-0"}'
@@ -203,12 +207,19 @@ tests:
           - exp_labels: {severity: warning, namespace: a, release: p}
           - exp_labels: {severity: warning, namespace: a, release: r}
       - {eval_time: 17m, alertname: MfdkTelemetryDropped, exp_alerts: []}
-      - {eval_time: 0s, alertname: MfdkRestartWaiting, exp_alerts: []}
-      - eval_time: 15s
+      - {eval_time: 5m, alertname: MfdkRestartWaiting, exp_alerts: []}
+      - eval_time: 5m30s
         alertname: MfdkRestartWaiting
         exp_alerts:
           - exp_labels: {severity: critical, namespace: a, release: r}
-      - {eval_time: 2m, alertname: MfdkRestartWaiting, exp_alerts: []}
+      - {eval_time: 7m, alertname: MfdkRestartWaiting, exp_alerts: []}
+      - {eval_time: 45s, alertname: MfdkRestartedEmpty, exp_alerts: []}
+      - eval_time: 1m
+        alertname: MfdkRestartedEmpty
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: p}
+          - exp_labels: {severity: critical, namespace: a, release: r}
+      - {eval_time: 62m, alertname: MfdkRestartedEmpty, exp_alerts: []}
       - {eval_time: 0s, alertname: MfdkWitnessLate, exp_alerts: []}
       - eval_time: 30s
         alertname: MfdkWitnessLate
@@ -225,3 +236,27 @@ tests:
         alertname: MfdkWitnessLogNearCap
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
+  # A designed rejoin: the pod exits 75, its container restarts within
+  # seconds, and the fresh incarnation passes through restart_wait until
+  # it is added. None of it alerts.
+  - interval: 15s
+    input_series:
+      - series: 'up{namespace="a", release="j", function="f", pod="j-0"}'
+        values: '1x4 0x2 1x40'
+      - series: 'mfdk_build_info{namespace="a", release="j", pod="j-0"}'
+        values: '1x46'
+      - series: 'kube_pod_status_ready{namespace="a", pod="j-0", condition="true"}'
+        values: '1x4 0x8 1x34'
+      - series: 'kube_pod_container_status_last_terminated_exitcode{namespace="a", pod="j-0", container="c"}'
+        values: '_x4 75x42'
+      - series: 'mfdk_lifecycle_state{namespace="a", release="j", state="restart_wait"}'
+        values: '0x6 1x8 0x32'
+      - series: 'mfdk_replica_restarted_empty_timestamp_seconds{namespace="a", release="j", pod="j-0", cause="majority_lost"}'
+        values: '0x46'
+    alert_rule_test:
+      - {eval_time: 1m15s, alertname: MfdkDown, exp_alerts: []}
+      - {eval_time: 3m, alertname: MfdkDown, exp_alerts: []}
+      - {eval_time: 3m, alertname: MfdkNotReady, exp_alerts: []}
+      - {eval_time: 1m15s, alertname: MfdkForeignWriter, exp_alerts: []}
+      - {eval_time: 3m15s, alertname: MfdkRestartWaiting, exp_alerts: []}
+      - {eval_time: 3m15s, alertname: MfdkRestartedEmpty, exp_alerts: []}

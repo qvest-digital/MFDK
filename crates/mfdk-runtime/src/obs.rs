@@ -20,6 +20,7 @@ use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
 use mfdk_obs::{build_info, cgroup};
+use mfdk_replica::restart::Cause;
 use mfdk_rt::lane::{Fate, Reason, Report};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
@@ -100,6 +101,7 @@ struct Replica {
     committed_late: Counter,
     /// Per output.
     diverged: Vec<Gauge>,
+    restarted: Vec<(&'static str, Gauge)>,
     unhashed: Counter,
     /// Per output.
     no_majority: Vec<Counter>,
@@ -107,6 +109,8 @@ struct Replica {
     guard: Gauge,
     lateness: Vec<Histogram>,
 }
+
+const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
 
 /// The runtime's series and the function's.
 pub struct Obs {
@@ -212,6 +216,12 @@ impl Obs {
             diverged: (b.outputs.iter())
                 .map(|o| r.gauge("mfdk_replica_diverged", &[("output", o)]))
                 .collect(),
+            restarted: [Cause::MajorityLost, Cause::AllRestarted]
+                .map(|c| {
+                    let gauge = r.gauge(RESTARTED, &[("cause", c.as_str())]);
+                    (c.as_str(), gauge)
+                })
+                .into(),
             unhashed: r.counter("mfdk_replica_unhashed_ticks_total", &[]),
             no_majority: (b.outputs.iter())
                 .map(|o| r.counter("mfdk_replica_no_majority_hash_total", &[("output", o)]))
@@ -581,6 +591,12 @@ impl Obs {
         for g in &r.diverged {
             g.set(f64::from(u8::from(s.diverged)));
         }
+        // 0 until a restart empty formed the group.
+        for (cause, g) in &r.restarted {
+            if let Some((_, at)) = s.restarted.filter(|(c, _)| c == cause) {
+                g.set(at);
+            }
+        }
     }
 
     /// How late input `input` became readable, in ticks.
@@ -653,6 +669,9 @@ pub struct ReplicaSample {
     pub diverged: bool,
     /// The ticks the contact core committed after the lane withheld them.
     pub committed_late: u64,
+    /// Why the group restarted empty and when, in Unix seconds, if a
+    /// restart empty formed it.
+    pub restarted: Option<(&'static str, f64)>,
 }
 
 fn reason_name(r: Reason) -> &'static str {
@@ -966,6 +985,8 @@ mod tests {
     #[test]
     fn the_replica_series_follow_its_control_plane() {
         let o = obs("2w");
+        let cause = format!("{RESTARTED}{{cause=\"majority_lost\"}}");
+        assert_eq!(value(&o.registry.render(), &cause), 0.0, "0 before");
         o.replica(ReplicaSample {
             role: "leader",
             term: 4,
@@ -975,6 +996,7 @@ mod tests {
             guard_ns: 1_500_000,
             diverged: true,
             committed_late: 6,
+            restarted: Some(("majority_lost", 1_700_000_000.5)),
         });
         o.arrival(0, 0.25);
         o.reversals(2);
@@ -994,6 +1016,7 @@ mod tests {
         assert_eq!(v("mfdk_replica_departure_gate_timeouts_total"), 1.0);
         assert_eq!(v("mfdk_replica_committed_late_total"), 6.0);
         assert_eq!(v("mfdk_replica_diverged{output=\"out\"}"), 1.0);
+        assert_eq!(v(&cause), 1_700_000_000.5);
         o.unhashed();
         o.no_majority_hash(0);
         o.no_majority_hash(0);
@@ -1069,6 +1092,7 @@ mod tests {
                 guard_ns: 0,
                 diverged: false,
                 committed_late: 0,
+                restarted: None,
             });
             let clock = ClockStatus {
                 kernel_tai_offset_s: 37,

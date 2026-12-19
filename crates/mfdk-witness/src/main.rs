@@ -332,7 +332,12 @@ impl Series {
         );
         health.publish(
             "/replicas",
-            json!({"ready": health.ready(), "measuring": measured.is_none(), "voters": voters}),
+            json!({
+                "ready": health.ready(),
+                "measuring": measured.is_none(),
+                "voters": voters,
+                "unheard": w.exchange.unheard(),
+            }),
         );
         self.log_bytes.set(w.store.bytes() as f64);
         let (throttled, pressure) = mfdk_obs::cgroup::read(mfdk_obs::cgroup::ROOT);

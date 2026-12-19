@@ -241,8 +241,8 @@ slot, or none.
 witness. A fresh proposer forms in place: it takes the epoch and
 initialises its log with every slot. Every other act stops the voter
 on its emptied store with exit 75, apart from a full store's 70. It
-writes `rejoin: <cause>`, naming the rule, as the termination message,
-and the next start joins fresh:
+logs `replica.rejoin` with the rule and writes `rejoin: <cause>` as the
+termination message, and the next start joins fresh:
 
 ```
 rule 6, newer epoch          -> leave: empty the log, keep the record -> exit 75

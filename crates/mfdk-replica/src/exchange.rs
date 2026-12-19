@@ -376,6 +376,17 @@ impl Exchange {
         pairs.collect()
     }
 
+    /// The peers' slots with no report since their contact last broke:
+    /// those a fresh voter still waits to hear before it proposes.
+    pub fn unheard(&self) -> Vec<String> {
+        let latest = lock(&self.shared.latest);
+        let boxes = self.boxes.iter().zip(latest.iter());
+        boxes
+            .filter(|(_, l)| l.is_none())
+            .map(|(b, _)| b.name.clone())
+            .collect()
+    }
+
     /// The highest epoch heard from each node, since the last call, in a
     /// frame of another epoch this voter refused or in a refusal it was
     /// sent. A refused frame's sender is sent a refusal on this voter's

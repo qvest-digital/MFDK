@@ -1453,6 +1453,12 @@ where
                     guard_ns: c.timing(at).g,
                     diverged: c.diverged(),
                     committed_late: r.committed_late.load(Ordering::Relaxed),
+                    restarted: r.commands.get().observed().restarted.map(|(cause, at, _)| {
+                        // Unix seconds: the TAI instant less the kernel's
+                        // TAI offset in force.
+                        let offset = ClockStatus::read(&math).map_or(0, |c| c.kernel_tai_offset_s);
+                        (cause.as_str(), at as f64 / 1e9 - f64::from(offset))
+                    }),
                 });
                 verified = sample.verified;
                 obs.replica(sample);
@@ -1519,8 +1525,10 @@ where
                             .collect::<Vec<_>>()
                     });
                     let ready = obs.health.ready();
-                    obs.health
-                        .publish("/replicas", json!({ "ready": ready, "voters": set }));
+                    obs.health.publish(
+                        "/replicas",
+                        json!({ "ready": ready, "voters": set, "unheard": r.exchange.unheard() }),
+                    );
                 }
             }
         }

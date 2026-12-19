@@ -171,6 +171,11 @@ impl Rejoin {
                 let members: BTreeMap<_, _> = members.collect();
                 self.store.take_epoch(formed.epoch)?;
                 self.formed = Some((formed.cause, tai_now()));
+                mfdk_obs::log::log(
+                    mfdk_obs::log::events::REPLICA_RESTARTED_EMPTY,
+                    "restart empty: formed a new group from the booking",
+                    serde_json::json!({"epoch": formed.epoch, "cause": formed.cause.as_str()}),
+                );
                 self.restart.joined(formed.epoch);
                 self.joined = Some(formed.epoch);
                 self.keep()?;
@@ -182,21 +187,19 @@ impl Rejoin {
             Some(Act::Fresh) => {
                 let _ = raft.shutdown().await;
                 self.store.empty()?;
-                Err(Error::Restarted(
+                Err(rejoin(
                     "rule 5: its vote's floor lapsed, a fresh incarnation joins",
                 ))
             }
             Some(Act::Leave) => {
                 let _ = raft.shutdown().await;
                 self.store.leave()?;
-                Err(Error::Restarted(
-                    "rule 6: a newer group epoch, it leaves its group",
-                ))
+                Err(rejoin("rule 6: a newer group epoch, it leaves its group"))
             }
             Some(Act::Form(_)) => {
                 let _ = raft.shutdown().await;
                 self.store.leave()?;
-                Err(Error::Restarted(
+                Err(rejoin(
                     "rule 4: its proposal formed, it leaves the group it held",
                 ))
             }
@@ -280,6 +283,17 @@ impl Rejoin {
 /// and promotes learners, is not changed by it.
 fn leads(leader: bool, may_lead: bool, voters: usize, slots: usize) -> bool {
     leader && may_lead && 2 * voters > slots
+}
+
+/// A designed rejoin: logged with its rule before the voter exits 75 and
+/// starts again on its emptied store.
+fn rejoin(why: &'static str) -> Error {
+    mfdk_obs::log::log(
+        mfdk_obs::log::events::REPLICA_REJOIN,
+        &format!("rejoin: {why}"),
+        serde_json::json!({"cause": why}),
+    );
+    Error::Restarted(why)
 }
 
 #[cfg(test)]
