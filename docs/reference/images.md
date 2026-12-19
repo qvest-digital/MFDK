@@ -1,9 +1,9 @@
 # Images
 
 The MFDK builds three images per arch, linux/amd64 and linux/arm64, each
-natively on a host of that arch from `images/Dockerfile`. Both are
-`FROM scratch`: they hold no shell, package manager or CA bundle.
-The builder is not.
+natively on a host of that arch from `images/Dockerfile`. The runtime
+and the witness images are `FROM scratch`: they hold no shell, package
+manager or CA bundle. The builder is a Debian image.
 
 | image | content |
 |---|---|

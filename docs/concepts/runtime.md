@@ -65,8 +65,8 @@ Each check refuses the start with exit 78 and names its cause:
 | `io.json` | an entry that is not an MXL port, a port no port or family of its direction declares, a literal port or a family member booked other than once, an input family's members outside its cardinality |
 | `plan` | refuses the booking, its family members included |
 | the domain | not one domain, or its execution is not the entry point's |
-| `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1, as `mfdk check` refuses it |
-| `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by the integer check `mfdk check` runs, so nothing rounds |
+| `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1 |
+| `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by an integer check, so nothing rounds |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
 | the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
 

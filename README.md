@@ -11,6 +11,27 @@ and writes the flows, applies each command at a set tick, and runs the
 function as one process or as a set of replicas that write the same
 output.
 
+## Terms
+
+- **Flow, grain, sample:** an MXL flow is one stream; a video or data flow
+  is a series of grains, one per index, an audio flow a series of samples.
+- **Clock domain, tick:** the clock a function's ports run on, with a
+  rate, and one step of it; a 48 kHz audio input on a 50/1 domain reads
+  960 samples a tick.
+- **hard-rt, pull:** on a hard-rt domain the runtime owns the tick thread;
+  on a soft-rt pull domain the function's own loop asks for each tick.
+- **Booking:** one deployment of a function, with its values: parameters,
+  mode, and the flows its ports read and write.
+- **Descriptor:** the function's declaration as canonical JSON, which
+  its binary prints with `--mfdk-describe`.
+- **Engine, replica, witness:** an engine is one process of a booking
+  that computes the ticks; the replicas of a set are its engines and, at
+  2 + W, the witness, a third voter that stores the log and votes but
+  runs no function code.
+- **Golden rows:** what a function computes for one scenario, as a hash
+  per output and of the state after each command, recorded per target
+  triple: [Golden rows](docs/concepts/goldens.md).
+
 ## What it gives a function
 
 - **Declarations.** Parameters, commands and state are Rust types with
@@ -33,7 +54,8 @@ output.
   [Replication](docs/concepts/replication.md),
   [Commit and withhold](docs/concepts/commit-and-withhold.md).
 - **Commands over HTTP**, with an OpenAPI document built from the
-  descriptor: [Command HTTP API](docs/reference/http-api.md).
+  descriptor: [Command HTTP API](docs/reference/http-api.md). This
+  version builds no authenticator, so the API refuses every request 401.
 - **Tests of what it computes.** A harness runs the function offline.
   Golden rows pin its output per CPU architecture, and `mfdk bless` writes
   and checks them: [Golden rows](docs/concepts/goldens.md).
@@ -45,23 +67,6 @@ output.
 - **Deployment parts.** A Helm chart generated from the descriptor, and
   the runtime, witness and builder images:
   [Chart](docs/reference/chart.md), [Images](docs/reference/images.md).
-
-## Terms
-
-- **Flow, grain, sample:** an MXL flow is one stream; a video or data flow
-  is a series of grains, one per index, an audio flow a series of samples.
-- **Clock domain, tick:** the clock a function's ports run on, with a
-  rate, and one step of it; a 48 kHz audio input on a 50/1 domain reads
-  960 samples a tick.
-- **hard-rt, pull:** on a hard-rt domain the runtime owns the tick thread;
-  on a soft-rt pull domain the function's own loop asks for each tick.
-- **Booking:** one deployment of a function, with its values: parameters,
-  mode, and the flows its ports read and write.
-- **Engine, replica:** one process of a booking that computes the ticks;
-  the replicas of a set are its engines and, at 2 + W, the witness.
-- **Golden rows:** what a function computes for one scenario, as a hash
-  per output and of the state after each command, recorded per target
-  triple: [Golden rows](docs/concepts/goldens.md).
 
 ## How it fits together
 
@@ -96,7 +101,7 @@ flowchart TB
 MFDK has no release. Its API, C ABI and file formats still change, often
 in breaking ways, and no crate, image or chart is published. What works
 on `main` is what the pages above describe; CI builds and tests it on
-amd64 and arm64. The `mfdk` command line has one verb, `bless`.
+amd64 and arm64. The `mfdk` command line has two verbs, `bless` and `new`.
 
 ## Where to start
 

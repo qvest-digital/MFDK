@@ -47,8 +47,11 @@ it links to contain.
 
 ## Coverage
 
-Walk every page linked from `README.md` and from `docs/README.md`. A page
-you did not walk goes under "Not covered" in the report.
+Walk the guides first, running their commands; then read every other
+page linked from `README.md` and from `docs/README.md` in full. Send a
+command's long output to a file and read only its tail. End the report
+with a table of every page linked from those two, each marked walked,
+read or not covered; a page you did not finish is not covered.
 
 ## Report
 
@@ -62,4 +65,4 @@ Write `REPORT`, one entry per finding:
 - what the page should have said.
 
 End with the commands that worked as written, the results you reached,
-the pages not covered, and the count per severity.
+the coverage table, and the count per severity.

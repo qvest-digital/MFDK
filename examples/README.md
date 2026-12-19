@@ -31,7 +31,8 @@ cargo test --locked -p mfdk-example-gain
 
 Each test binary prints a line starting `test result: ok.` The tests that
 run the function's binary as a process need libmxl, so they count as
-ignored: for gain, `tests/run.rs` prints `1 passed; 0 failed; 3 ignored`.
+ignored: for gain, `tests/run.rs` prints `1 passed; 0 failed; 3 ignored`,
+and every example ignores its own number.
 Everything in this section runs on the host without libmxl, as CI's
 `rust` job runs `cargo test --workspace --locked` on a runner that has
 none.
@@ -41,6 +42,13 @@ A binary prints its descriptor, the declaration as canonical JSON:
 ```sh
 cargo run -q --locked -p mfdk-example-count -- --mfdk-describe
 ```
+
+Started without an argument, the binary runs as a function, which needs
+what its chart gives it: the environment and files
+[Start checks](../docs/concepts/runtime.md#start-checks) lists. Without
+them it exits 78 and names the first that is missing,
+`MFDK_DESCRIPTOR_DIGEST is not set`. The process tests start it with
+all of them.
 
 ## With libmxl
 
@@ -52,12 +60,14 @@ machine's arch, with Docker, buildx and [yq](https://github.com/mikefarah/yq) 4:
 domain-runtime/build.sh runtime target/domain-runtime
 ```
 
-It writes `target/domain-runtime/opt/mxl`. The first build fetches and
-compiles libmxl and its dependencies; later ones come from Docker's cache.
+It writes `target/domain-runtime/opt/mxl`, under 1 MB. The first build
+fetches libmxl's source and its vcpkg ports and compiles them, which
+takes minutes; later ones come from Docker's cache in seconds.
 Only the commands of this section need libmxl. Run them in the image of
 CI's `golden` job, read from `.github/workflows/ci.yml`, with the tree
-mounted at `/opt/mxl`; rustup in it installs the toolchain
-`rust-toolchain.toml` pins, and nothing is written to the checkout:
+mounted at `/opt/mxl`. rustup in it downloads the toolchain
+`rust-toolchain.toml` pins on every run, so it needs the network, and
+nothing is written to the checkout:
 
 ```sh
 image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
@@ -84,6 +94,8 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mx
     bless --dry-run --arch host --base origin/main --manifest-path examples/gain/Cargo.toml'
 ```
 
-It prints `1 rows computed, 0 differences` for gain.
+It prints `1 rows computed, 0 differences` for gain. `--base origin/main`
+compares with the rows on `main`, which a clone of the repository has as
+`origin/main`.
 [Golden rows](../docs/concepts/goldens.md) explains rows and blessing.
 CI runs both in its `golden` job.
