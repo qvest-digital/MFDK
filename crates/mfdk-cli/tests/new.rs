@@ -317,10 +317,8 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         c
     };
     // The commands the scaffold's CI runs, run here, and its workflow
-    // checked by actionlint, with actionlint's own checks. Only the
-    // builder holds the other triple's toolchain, so here that triple's
-    // build may be an error; every other result passes, or skips for a
-    // reason a fresh scaffold has.
+    // checked by actionlint, with actionlint's own checks. Every result
+    // passes, or skips for a reason a fresh scaffold has.
     let actionlint = std::env::var_os("ACTIONLINT").expect("ACTIONLINT names actionlint");
     ok(Command::new(actionlint).current_dir(&dir).args([
         "-shellcheck=",
@@ -341,14 +339,33 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         .unwrap()
         .triple;
     for r in report["results"].as_array().unwrap() {
-        let fine = match (r["status"].as_str(), r["reason"].as_str()) {
-            (Some("pass"), _) => true,
-            (Some("skip"), Some("ci" | "first_release" | "provisional" | "not_built")) => true,
-            (Some("error"), _) => r["step"] == "build" && r["id"].is_null() && r["triple"] == other,
-            _ => false,
-        };
+        let fine = matches!(
+            (r["status"].as_str(), r["reason"].as_str()),
+            (Some("pass"), _)
+                | (
+                    Some("skip"),
+                    Some("ci" | "first_release" | "provisional" | "not_built")
+                )
+        );
         assert!(fine, "{r:#}");
     }
+    // Off the builder the other arch's build skips with reason ci, so a
+    // first run where everything else passes exits 0.
+    let build = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["step"] == "build" && r["id"].is_null() && r["triple"] == other)
+        .unwrap();
+    assert!(
+        build["status"] == "pass" || build["reason"] == "ci",
+        "{build:#}"
+    );
+    assert_eq!(
+        (out.status.code(), &report["exit"]),
+        (Some(0), &serde_json::json!(0)),
+        "{report:#}"
+    );
 
     // The runner the bless built, booked as the chart books a singleton.
     let bin = target()
