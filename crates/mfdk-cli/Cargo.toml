@@ -16,4 +16,6 @@ mfdk-golden = { path = "../mfdk-golden" }
 serde_json = "1"
 
 [dev-dependencies]
+# The descriptor digest a booking hands the scaffold's binary.
+mfdk-describe = { path = "../mfdk-describe" }
 tempfile = "3"
