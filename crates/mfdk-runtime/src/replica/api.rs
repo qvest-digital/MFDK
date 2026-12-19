@@ -27,8 +27,8 @@ use mfdk_replica::admission::Admitted;
 use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::covers;
 use mfdk_replica::entry::{
-    CANCEL, CommandDigest, CommandId, Decl, Decls, Envelope, Late, Principal, Receipt, Request,
-    Requested, Stamp, When,
+    Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, Late, Principal, Receipt,
+    Request, Requested, Stamp, When,
 };
 use mfdk_replica::leader::{Forward, Leader, Refused};
 use mfdk_replica::net::{CommandCall, Endpoint, Network};
@@ -43,6 +43,12 @@ use super::Live;
 /// How long a request waits for the leader to stamp it, and then for its
 /// commit, before it is answered `not_applied`.
 pub const WAIT: Duration = Duration::from_secs(2);
+
+/// How long before [`WAIT`] runs out the leader drops a command it has
+/// not stamped. The leader's clock and the receiving replica's differ by
+/// up to 2g, and the stamp takes a forward back, so a command stamped
+/// later could commit after its receiving replica answered `not_applied`.
+pub const UNQUEUE_MARGIN: Duration = Duration::from_nanos(2 * super::G_NS + 50_000_000);
 
 /// The requests a replica follows to their admission at once.
 pub const RECORDS: usize = 4096;
@@ -129,6 +135,47 @@ impl Intake {
                 Err(r) => {
                     let _ = call.answer.send(Err(Forward::Refused(r)));
                 }
+            }
+        }
+    }
+
+    /// A turn of a replica that does not lead: what arrived and every
+    /// parked command are answered not leading, and `leader`, this
+    /// replica's from a term it led, stamps none of what it queued.
+    pub fn gate(&self, leader: Option<&mut Leader>) {
+        self.queue(None);
+        if let Some(leader) = leader {
+            leader.unqueue(u64::MAX);
+        }
+    }
+
+    /// Queues what arrived at `leader`, and drops each command received
+    /// more than [`WAIT`] less [`UNQUEUE_MARGIN`] before `now`, TAI ns,
+    /// answering it not leading: its receiving replica answers it
+    /// `not_applied`, so it must not commit.
+    pub fn take(&self, leader: &mut Leader, now: u64) {
+        self.queue(Some(leader));
+        let wait = (WAIT - UNQUEUE_MARGIN).as_nanos() as u64;
+        for id in leader.unqueue(now.saturating_sub(wait)) {
+            self.answer(id, Err(Forward::NotLeading));
+        }
+    }
+
+    /// Answers each command `entries` stamp, then writes the entries in
+    /// order while `write` returns true. No answer waits for a write: one
+    /// slower than a turn can still commit, and the receiving replica
+    /// learns that from its admission.
+    pub fn hand_out(&self, entries: Vec<Entry>, mut write: impl FnMut(Entry) -> bool) {
+        for entry in &entries {
+            if let Body::Commands(commands) = &entry.body {
+                for (envelope, stamp) in commands {
+                    self.answer(envelope.id, Ok(*stamp));
+                }
+            }
+        }
+        for entry in entries {
+            if !write(entry) {
+                return;
             }
         }
     }
@@ -397,31 +444,9 @@ impl Served {
         envelope: Envelope,
         deadline: tokio::time::Instant,
     ) -> Result<CommandId, Problem> {
-        match tokio::time::timeout_at(deadline, self.to_leader(envelope)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(Forward::Refused(r))) => return Err(refused(r)),
-            _ => return Err(not_applied("no leader stamped it")),
-        }
-        let mut version = self.version.subscribe();
-        loop {
-            if let Some(t) = lock(&self.tracked).0.get(&id).cloned() {
-                if let Some(p) = t.refused {
-                    return Err(p);
-                }
-                if let Some(of) = t.duplicate {
-                    return Ok(of);
-                }
-                if t.admitted {
-                    return Ok(id);
-                }
-            }
-            if !matches!(
-                tokio::time::timeout_at(deadline, version.changed()).await,
-                Ok(Ok(()))
-            ) {
-                return Err(not_applied("not committed in time"));
-            }
-        }
+        let tracked = || lock(&self.tracked).0.get(&id).cloned();
+        let version = self.version.subscribe();
+        admission(id, self.to_leader(envelope), tracked, version, deadline).await
     }
 
     /// The record of `id` once `done` holds of it, or once its apply
@@ -433,27 +458,75 @@ impl Served {
         done: impl Fn(&CommandRecord) -> bool,
     ) -> Option<(CommandRecord, bool)> {
         let start = (tokio::time::Instant::now(), (self.tai)());
-        let mut version = self.version.subscribe();
-        loop {
-            let r = self.known(id)?;
-            if done(&r) {
-                return Some((r, true));
-            }
-            let ahead = Duration::from_nanos(r.apply_at.saturating_sub(start.1));
-            let deadline = start.0 + ahead + WAIT;
-            if !matches!(
-                tokio::time::timeout_at(deadline, version.changed()).await,
-                Ok(Ok(()))
-            ) {
-                return Some((r, false));
-            }
-        }
+        let version = self.version.subscribe();
+        follow(|| self.known(id), done, version, start).await
     }
 
     /// The `too_late` problem of a cancel of `target`, with its record.
     fn too_late(&self, target: CommandId) -> Problem {
         let record = self.record(target).map(|r| r.json());
         Problem::new("too_late").with("record", json!(record))
+    }
+}
+
+/// Waits for `hand_off`, the leader's stamp of `id`, and then for its
+/// admission, which `tracked` reads at each change `version` signals,
+/// both by `deadline`. Returns the id whose record answers it.
+async fn admission(
+    id: CommandId,
+    hand_off: impl Future<Output = Result<Stamp, Forward>>,
+    tracked: impl Fn() -> Option<Tracked>,
+    mut version: watch::Receiver<u64>,
+    deadline: tokio::time::Instant,
+) -> Result<CommandId, Problem> {
+    match tokio::time::timeout_at(deadline, hand_off).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(Forward::Refused(r))) => return Err(refused(r)),
+        _ => return Err(not_applied("no leader stamped it")),
+    }
+    loop {
+        if let Some(t) = tracked() {
+            if let Some(p) = t.refused {
+                return Err(p);
+            }
+            if let Some(of) = t.duplicate {
+                return Ok(of);
+            }
+            if t.admitted {
+                return Ok(id);
+            }
+        }
+        if !matches!(
+            tokio::time::timeout_at(deadline, version.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return Err(not_applied("not committed in time"));
+        }
+    }
+}
+
+/// The record `known` reads once `done` holds of it, or once its apply
+/// point, moved by each restamp, lies a [`WAIT`] behind `start`, an
+/// instant and its TAI ns; read again at each change `version` signals.
+async fn follow(
+    known: impl Fn() -> Option<CommandRecord>,
+    done: impl Fn(&CommandRecord) -> bool,
+    mut version: watch::Receiver<u64>,
+    start: (tokio::time::Instant, u64),
+) -> Option<(CommandRecord, bool)> {
+    loop {
+        let r = known()?;
+        if done(&r) {
+            return Some((r, true));
+        }
+        let ahead = Duration::from_nanos(r.apply_at.saturating_sub(start.1));
+        let deadline = start.0 + ahead + WAIT;
+        if !matches!(
+            tokio::time::timeout_at(deadline, version.changed()).await,
+            Ok(Ok(()))
+        ) {
+            return Some((r, false));
+        }
     }
 }
 
@@ -577,5 +650,183 @@ impl Backend for Served {
             "learners": learners,
             "applied": m.last_applied.map(|l| l.index),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mfdk_replica::stamp::Lead;
+    use mfdk_replica::wire::{Hello, WIRE};
+    use mfdk_time::{Harness, Rate};
+    use tokio::time::Instant;
+
+    use super::*;
+
+    const S: u64 = 1_000_000_000;
+
+    fn intake() -> Intake {
+        let hello = Hello {
+            slot: String::new(),
+            incarnation_seq: 0,
+            node: 1,
+            wire: WIRE,
+            digests: vec![],
+        };
+        Intake::new(Endpoint::new(hello, false).0, Vec::new(), Decls::new())
+    }
+
+    fn leader() -> Leader {
+        let lead = Lead::new(&Harness, Rate::new(50, 1).unwrap(), 30_000_000);
+        Leader::new(lead, Decls::new())
+    }
+
+    fn envelope(id: u8, tai: u64) -> Envelope {
+        let request = Request {
+            key: None,
+            principal: Principal::default(),
+            name: "cut".into(),
+            digest: [1; 32],
+            args: vec![],
+            requested: Requested::Immediate,
+            late: Late::Earliest,
+            expires: None,
+            preempt: false,
+        };
+        Envelope::receive(request, CommandId([id; 16]), Receipt { replica: 2, tai }).unwrap()
+    }
+
+    type Answer = oneshot::Receiver<Result<Stamp, Forward>>;
+
+    /// The command `id` received at `tai`, arrived at `intake`.
+    fn arrive(intake: &Intake, id: u8, tai: u64) -> Answer {
+        let (answer, rx) = oneshot::channel();
+        let call = CommandCall {
+            envelope: envelope(id, tai),
+            answer,
+        };
+        intake.own.try_send(call).unwrap();
+        rx
+    }
+
+    fn stamp() -> Stamp {
+        Stamp {
+            apply_at: 5 * S,
+            floor: 4 * S,
+            lead: 0,
+            late_by: 0,
+            term: 1,
+        }
+    }
+
+    // A turn that does not lead answers what arrived and what is parked
+    // not leading, and its old leader stamps nothing it queued.
+    #[test]
+    fn a_gated_turn_answers_every_command_not_leading() {
+        let (intake, mut leader) = (intake(), leader());
+        let mut parked = arrive(&intake, 1, S);
+        intake.queue(Some(&mut leader));
+        let mut arrived = arrive(&intake, 2, S);
+        intake.gate(Some(&mut leader));
+        assert!(!leader.queued());
+        for rx in [&mut parked, &mut arrived] {
+            assert_eq!(rx.try_recv().unwrap(), Err(Forward::NotLeading));
+        }
+    }
+
+    // The leader drops a command its receiving replica is about to answer
+    // `not_applied`, a margin before 2 s from its receipt, so it never
+    // commits after that answer; one received later waits for its stamp.
+    #[test]
+    fn a_command_received_too_long_ago_is_never_stamped() {
+        let (intake, mut leader) = (intake(), leader());
+        let now = 10 * S;
+        // 2g and a forward's 50 ms short of the receiving replica's wait.
+        let edge = now - (WAIT.as_nanos() as u64 - 2 * super::super::G_NS - 50_000_000);
+        let mut stale = arrive(&intake, 1, edge - 1);
+        let mut kept = arrive(&intake, 2, edge);
+        intake.take(&mut leader, now);
+        assert_eq!(stale.try_recv().unwrap(), Err(Forward::NotLeading));
+        assert!(kept.try_recv().is_err(), "still parked");
+        assert_eq!(leader.unqueue(u64::MAX), [CommandId([2; 16])]);
+    }
+
+    // A stamp is answered before any entry is written, so a write that
+    // never returns holds back no answer.
+    #[test]
+    fn a_stamp_is_answered_before_its_entry_is_written() {
+        let (intake, mut leader) = (intake(), leader());
+        let mut rx = arrive(&intake, 1, S);
+        intake.queue(Some(&mut leader));
+        let entry = Entry {
+            e_ns: 4 * S,
+            floor_ns: 4 * S,
+            body: Body::Commands(vec![(envelope(1, S), stamp())]),
+        };
+        let mut writes = 0;
+        intake.hand_out(vec![entry.clone(), entry], |_| {
+            assert_eq!(rx.try_recv().unwrap(), Ok(stamp()));
+            writes += 1;
+            false
+        });
+        assert_eq!(writes, 1, "a write refused ends the turn");
+    }
+
+    // A hand-off no leader answers ends in `not_applied` 2 s after receipt.
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_off_never_answered_is_not_applied_after_2_s() {
+        let start = Instant::now();
+        let version = watch::channel(0).1;
+        let never = std::future::pending();
+        let got = admission(CommandId([1; 16]), never, || None, version, start + WAIT).await;
+        assert_eq!(got.unwrap_err().code(), "not_applied");
+        assert_eq!(start.elapsed(), WAIT);
+    }
+
+    // The stamp and the admission share one deadline from receipt: a stamp
+    // after 1 s leaves 1 s for the admission, not 2 s more.
+    #[tokio::test(start_paused = true)]
+    async fn a_stamp_and_its_admission_share_one_deadline() {
+        let start = Instant::now();
+        let (tx, version) = watch::channel(0);
+        let stamped = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(stamp())
+        };
+        let tracked = || Some(Tracked::default());
+        let id = CommandId([1; 16]);
+        let got = admission(id, stamped, tracked, version, start + WAIT).await;
+        assert_eq!(got.unwrap_err().code(), "not_applied");
+        assert_eq!(start.elapsed(), WAIT);
+        drop(tx);
+    }
+
+    // A restamp moves the deadline the answer waits for: the record is
+    // answered as it stands 2 s after its new apply point.
+    #[tokio::test(start_paused = true)]
+    async fn a_restamp_moves_the_deadline_of_a_followed_command() {
+        let start = Instant::now();
+        let record = Mutex::new(CommandRecord {
+            index: 3,
+            name: "cut".into(),
+            requested: When::Immediate,
+            key: None,
+            apply_at: 101 * S,
+            late_by: 0,
+            lead: 0,
+            restamps: 0,
+            fate: None,
+        });
+        let (tx, version) = watch::channel(0);
+        let restamp = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            lock(&record).apply_at = 104 * S;
+            tx.send_modify(|v| *v += 1);
+        };
+        let known = || Some(lock(&record).clone());
+        let followed = follow(known, |r| r.fate.is_some(), version, (start, 100 * S));
+        let ((r, done), ()) = tokio::join!(async { followed.await.unwrap() }, restamp);
+        assert!(!done);
+        assert_eq!(r.apply_at, 104 * S);
+        assert_eq!(start.elapsed(), Duration::from_secs(4) + WAIT);
     }
 }

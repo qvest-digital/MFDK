@@ -65,6 +65,10 @@ The headers a command request reads:
 | `Idempotency-Key` | a resend under the same key, with the same payload, answers with the first command's record; at most 256 bytes |
 | `Prefer: respond-async` | answer once the command is admitted, without waiting for the reducer |
 
+Without `Prefer: respond-async`, an immediate command is answered once
+it is final. One still not final 2 s after its apply point, moved by
+each restamp, is answered 202 with its record as it stands, `scheduled`.
+
 ```text
 request -> Idempotency-Key                400 malformed
         -> 64 unanswered on the connection?  429 too_many_in_flight

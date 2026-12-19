@@ -596,8 +596,10 @@ impl Replica {
     /// the hold cap counts, which gives each tick's instants; `splices` place each output's switch points;
     /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead;
     /// `followed` are the inputs an output takes its geometry from, whose
-    /// flows build the lane once `passes` takes them. It checks `stop` before each write, and a write waits at most
-    /// [`TURN`].
+    /// flows build the lane once `passes` takes them. It checks `stop`
+    /// before each write, and a write waits at most [`TURN`]. A command
+    /// arriving starts a turn that only queues and stamps; the rest runs
+    /// once a [`TURN`], so an arrival reads no log.
     pub fn lead<M: IndexMath>(
         &self,
         schedule: &Capped<M>,
@@ -608,8 +610,10 @@ impl Replica {
         let schedule = schedule.schedule();
         let math = schedule.math();
         let mut unattributed = None;
+        let mut full_at: Option<std::time::Instant> = None;
         while !stop.load(Ordering::Acquire) {
-            // A command arriving starts the turn.
+            // A command arriving starts a turn that only stamps; the rest
+            // runs once a TURN.
             self.intake.wait(&self.runtime, TURN);
             let m = self.raft.metrics().borrow().clone();
             let term = m.current_term;
@@ -624,17 +628,8 @@ impl Replica {
                 || !timing_known
                 || !own_term
             {
-                self.intake.queue(None);
-                // A leader of this term stamps none of what it queued once
-                // its receiving replicas answered it.
-                if let Some((_, l)) = self
-                    .leader
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_mut()
-                {
-                    l.unqueue(u64::MAX);
-                }
+                let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
+                self.intake.gate(leader.as_mut().map(|(_, l)| l));
                 continue;
             }
             let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
@@ -646,98 +641,98 @@ impl Replica {
             let Some((_, leader)) = leader.as_mut() else {
                 continue;
             };
-            self.intake.queue(Some(leader));
-            // A command its receiving replica answered `not_applied`.
-            let wait = api::WAIT.as_nanos() as u64;
-            for id in leader.unqueue(tai_now().saturating_sub(wait)) {
-                self.intake.answer(id, Err(Forward::NotLeading));
-            }
-            let mut entries: Vec<Entry> = self
-                .exchange
-                .with(|c, now| leader.name(math, c, splices, None, now))
-                .into_iter()
-                .collect();
-            // Each unit the baseline reports, once every engine did.
-            let (verdicts, alarms) = self.exchange.with(|c, now| match c.baseline(now) {
-                Some(baseline) => leader.verify(c, baseline, now),
-                None => Default::default(),
-            });
-            for (output, unit) in alarms {
-                if let Some(obs) = crate::obs::get() {
-                    obs.no_majority_hash(usize::from(output));
-                }
-                log::log(
-                    events::REPLICA_NO_MAJORITY_HASH,
-                    &format!("output {output} unit {unit}: no strict majority hash"),
-                    json!({"output": output, "unit": unit}),
-                );
-            }
-            entries.extend(verdicts);
-            entries.extend(
-                self.exchange
-                    .with(|c, now| leader.depart(math, c, term, now)),
-            );
-            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let own = |input, digest| crate::arrivals::own(&seen, input, digest);
-            let inputs = u16::try_from(seen.len()).unwrap_or(u16::MAX);
-            let tau = crate::tick_ns(tick_rate, 1);
-            entries.extend(self.exchange.with(|c, now| {
-                let commands = self.commands.get();
-                let inputs = (inputs, tau, followed, passes);
-                leader.inputs(math, c, commands.observed(), inputs, own, term, now)
-            }));
-            let (unresolved, faulted) = self.exchange.with(|c, now| {
-                (
-                    !c.unresolved_anywhere(now).is_empty(),
-                    !c.faults(now).is_empty(),
-                )
-            });
-            if unresolved || faulted {
-                // The whole retained log: an entry reported unresolved
-                // after this read, or a command a later decision
-                // restamped, may lie below the lowest index held now.
-                let mut store = self.store.clone();
-                let read = self.runtime.block_on(store.try_get_log_entries(..));
-                let log: Vec<(u64, Entry)> = read
-                    .unwrap_or_default()
+            self.intake.take(leader, tai_now());
+            let mut entries: Vec<Entry> = Vec::new();
+            if full_at.is_none_or(|at| at.elapsed() >= TURN) {
+                full_at = Some(std::time::Instant::now());
+                entries = self
+                    .exchange
+                    .with(|c, now| leader.name(math, c, splices, None, now))
                     .into_iter()
-                    .filter_map(|e| match e.payload {
-                        EntryPayload::Normal(body) => {
-                            Some((e.log_id.index, Entry::decode(&body).ok()?))
-                        }
-                        _ => None,
-                    })
                     .collect();
-                // The contact core before the commands, as the store's
-                // observer takes them.
-                entries.extend(self.exchange.with(|c, now| {
-                    let commands = self.commands.get();
-                    let keys = |e: &Envelope| self.keys.get(&e.name).cloned().unwrap_or_default();
-                    leader.decide(math, c, &commands, &log, keys, term, now)
-                }));
-                // A voter that reported neither by a tick's hold cap is
-                // waited for no longer.
-                let (verdicts, alarm) = self.exchange.with(|c, now| {
-                    let capped = |c: &Contact, a: u64| {
-                        hold_cap(schedule, |s| c.timing(s), a).is_some_and(|cap| now >= cap)
-                    };
-                    leader.faults(math, c, &log, capped, term, now)
+                // Each unit the baseline reports, once every engine did.
+                let (verdicts, alarms) = self.exchange.with(|c, now| match c.baseline(now) {
+                    Some(baseline) => leader.verify(c, baseline, now),
+                    None => Default::default(),
                 });
-                if let Some(at) = alarm
-                    && unattributed.replace(at) != Some(at)
-                {
-                    if let Some(o) = crate::obs::get() {
-                        o.unattributed();
+                for (output, unit) in alarms {
+                    if let Some(obs) = crate::obs::get() {
+                        obs.no_majority_hash(usize::from(output));
                     }
                     log::log(
-                        events::FAULT_UNATTRIBUTED,
-                        &format!(
-                            "alarm process_fault_unattributed: a majority halted at tick {at}"
-                        ),
-                        json!({"tick": at}),
+                        events::REPLICA_NO_MAJORITY_HASH,
+                        &format!("output {output} unit {unit}: no strict majority hash"),
+                        json!({"output": output, "unit": unit}),
                     );
                 }
                 entries.extend(verdicts);
+                entries.extend(
+                    self.exchange
+                        .with(|c, now| leader.depart(math, c, term, now)),
+                );
+                let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let own = |input, digest| crate::arrivals::own(&seen, input, digest);
+                let inputs = u16::try_from(seen.len()).unwrap_or(u16::MAX);
+                let tau = crate::tick_ns(tick_rate, 1);
+                entries.extend(self.exchange.with(|c, now| {
+                    let commands = self.commands.get();
+                    let inputs = (inputs, tau, followed, passes);
+                    leader.inputs(math, c, commands.observed(), inputs, own, term, now)
+                }));
+                let (unresolved, faulted) = self.exchange.with(|c, now| {
+                    (
+                        !c.unresolved_anywhere(now).is_empty(),
+                        !c.faults(now).is_empty(),
+                    )
+                });
+                if unresolved || faulted {
+                    // The whole retained log: an entry reported unresolved
+                    // after this read, or a command a later decision
+                    // restamped, may lie below the lowest index held now.
+                    let mut store = self.store.clone();
+                    let read = self.runtime.block_on(store.try_get_log_entries(..));
+                    let log: Vec<(u64, Entry)> = read
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|e| match e.payload {
+                            EntryPayload::Normal(body) => {
+                                Some((e.log_id.index, Entry::decode(&body).ok()?))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    // The contact core before the commands, as the store's
+                    // observer takes them.
+                    entries.extend(self.exchange.with(|c, now| {
+                        let commands = self.commands.get();
+                        let keys =
+                            |e: &Envelope| self.keys.get(&e.name).cloned().unwrap_or_default();
+                        leader.decide(math, c, &commands, &log, keys, term, now)
+                    }));
+                    // A voter that reported neither by a tick's hold cap is
+                    // waited for no longer.
+                    let (verdicts, alarm) = self.exchange.with(|c, now| {
+                        let capped = |c: &Contact, a: u64| {
+                            hold_cap(schedule, |s| c.timing(s), a).is_some_and(|cap| now >= cap)
+                        };
+                        leader.faults(math, c, &log, capped, term, now)
+                    });
+                    if let Some(at) = alarm
+                        && unattributed.replace(at) != Some(at)
+                    {
+                        if let Some(o) = crate::obs::get() {
+                            o.unattributed();
+                        }
+                        log::log(
+                            events::FAULT_UNATTRIBUTED,
+                            &format!(
+                                "alarm process_fault_unattributed: a majority halted at tick {at}"
+                            ),
+                            json!({"tick": at}),
+                        );
+                    }
+                    entries.extend(verdicts);
+                }
             }
             // The queued commands, and the digests every member announces
             // that are not enabled yet.
@@ -765,22 +760,13 @@ impl Replica {
                 self.intake.answer(*id, Err(Forward::Refused(*why)));
             }
             entries.extend(turn.into_iter().flat_map(|t| t.entries));
-            // Stamped, a command is answered before its entry is written:
-            // the receiving replica follows it to its admission, which says
-            // whether the entry committed. A write slower than a turn can
-            // still commit.
-            for entry in &entries {
-                if let Body::Commands(commands) = &entry.body {
-                    for (envelope, stamp) in commands {
-                        self.intake.answer(envelope.id, Ok(*stamp));
-                    }
-                }
-            }
-            for entry in entries {
+            self.intake.hand_out(entries, |entry| {
                 if stop.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
-                let Ok(bytes) = entry.encode() else { continue };
+                let Ok(bytes) = entry.encode() else {
+                    return true;
+                };
                 // Bounded, so a set that lost its quorum, as at a SIGTERM of
                 // every engine, does not hold the thread past `stop`.
                 let write =
@@ -789,7 +775,8 @@ impl Replica {
                 if let Ok(Ok(written)) = written {
                     leader.written(math, written.log_id.index, &entry, tai_now());
                 }
-            }
+                true
+            });
         }
     }
 
