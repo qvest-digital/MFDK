@@ -131,6 +131,11 @@ impl Set {
         }
     }
 
+    /// Voter `k`'s log address.
+    pub fn log(&self, k: usize) -> &str {
+        &self.voters[k].1
+    }
+
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }

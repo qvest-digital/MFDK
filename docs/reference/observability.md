@@ -37,17 +37,18 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
 | `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock; an engine only |
-| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
+| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only; its newest configuration, `configuration`: its voter sets, `halves`, one or the old and the new half of a joint one, its `learners`, and whether it committed, `committed`, which it reads once it applied the configuration's entry; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
 The chart's startup, readiness and liveness probes read `/startupz`,
 `/readyz` and `/livez`. The supervisor publishes the JSON pages every
 100 ms, the witness after each turn. A reader of `/status` ignores a
 field it does not know. An engine's page carries its build, RT set-up,
-clock, outputs and, in a set, its replica state; the witness's its role,
-indices, timing in force, log bytes against the cap, whether it is late
-or still measuring w, and per engine its snapshot index and whether it
-is in contact. `/delivering` and `/replicas` have no schema yet, and
+clock, outputs and, in a set, its replica state, with its newest
+configuration as `/replicas` carries it, `membership`; the witness's its
+role, indices, timing in force, log bytes against the cap, whether it is
+late or still measuring w, and per engine its snapshot index and whether
+it is in contact. `/delivering` and `/replicas` have no schema yet, and
 their fields may change.
 
 ## Health

@@ -11,7 +11,8 @@
 //!   ballot included: waits to be added
 //! leader, every 100 ms: the first timing entry, every peer a learner,
 //!                       promotions by membership::next of learners that
-//!                       report the set's config hash
+//!                       report the set's config hash, a committed joint
+//!                       configuration completed to its new half
 //! leader thread, every 100 ms, once an entry of the leader's term
 //!   committed: a baseline when the rank order or the key changes, a
 //!   decision for each entry an engine holds unresolved
@@ -106,7 +107,8 @@ const MS: u64 = 1_000_000;
 pub const W_NS: u64 = 8 * MS;
 /// The clock guard g a descriptor declares by default.
 pub const G_NS: u64 = 6 * MS;
-/// How often the leader takes its turn.
+/// How often the leader takes its turn, and the longest a turn waits on
+/// one write.
 const TURN: Duration = Duration::from_millis(100);
 /// The largest hold D, the writer jitter `J_w` and the default skew budget
 /// of a set's merged outputs, in ns.
@@ -551,6 +553,8 @@ impl Replica {
             built: built.clone(),
             restamps: 0,
             first_heard: BTreeMap::new(),
+            resume: 0,
+            writing: None,
         };
         runtime.spawn(async move {
             loop {
@@ -1115,6 +1119,12 @@ struct Form {
     /// For each peer slot, the incarnation this leader has yet to add and
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
+    /// The peer a turn dials first: the first one the last cut-off turn
+    /// did not reach.
+    resume: usize,
+    /// The `Timing` or `Restart` write in flight, until openraft answers
+    /// it.
+    writing: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Form {
@@ -1127,9 +1137,19 @@ impl Form {
     /// configuration lacks as a learner and promotes learners by
     /// [`membership::next`], each that reports the set's config hash.
     /// Voters whose scale-in `Departure` committed are removed two at a
-    /// time and never added back, though `MFDK_PEERS` names them
-    /// ([`next_voters`]).
+    /// time and never added back, though `MFDK_PEERS` names them. A
+    /// committed joint configuration, which a leader that lost leadership
+    /// leaves, it completes to its new half, adding no learner before
+    /// ([`next_voters`]). openraft answers a write only once it commits
+    /// or is truncated, which one entered after its quorum went silent may
+    /// never be, and the restart rules run at the start of every turn: the
+    /// adds and the change of a turn wait one [`TURN`] between them, from
+    /// the turn's start ([`within`]), as do the Hellos it dials; a step not
+    /// begun by then goes on at the next turn, which dials first the peers
+    /// this one did not reach. The `Timing` or `Restart` write runs on a
+    /// task of its own, one at a time, so no copy of it commits after it.
     async fn turn(&mut self) {
+        let deadline = tokio::time::Instant::now() + TURN;
         if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
             return;
         }
@@ -1167,24 +1187,30 @@ impl Form {
             !self.built.load(Ordering::Acquire)
                 && self.exchange.with(|c, now| c.donor(now).is_none())
         });
-        let restamps = match missed {
-            Some(_) => {
-                self.restamps += 1;
-                let lead = lead(&self.timing, self.restamps);
-                log::log(
-                    events::REPLICA_RESTAMPED,
-                    &format!(
-                        "restamped the restart: restamp {}, lead {} ms",
-                        self.restamps,
-                        lead / 1_000_000
-                    ),
-                    serde_json::json!({"restamps": self.restamps, "lead_ns": lead}),
-                );
-                self.restamps
-            }
-            None => 0,
-        };
         if !timing_known || missed.is_some() {
+            // One at a time: a copy entered while an earlier one is in the
+            // log unanswered would commit after it, and the engines reset
+            // at the start of the last `Restart` applied.
+            if self.writing.as_ref().is_some_and(|w| !w.is_finished()) {
+                return;
+            }
+            let restamps = match missed {
+                Some(_) => {
+                    self.restamps += 1;
+                    let lead = lead(&self.timing, self.restamps);
+                    log::log(
+                        events::REPLICA_RESTAMPED,
+                        &format!(
+                            "restamped the restart: restamp {}, lead {} ms",
+                            self.restamps,
+                            lead / 1_000_000
+                        ),
+                        serde_json::json!({"restamps": self.restamps, "lead_ns": lead}),
+                    );
+                    self.restamps
+                }
+                None => 0,
+            };
             // Off the reference grid: the leader's turn runs on the log's
             // runtime, which has no index math, and the entry carries the
             // values every engine holds from its start, so where it applies
@@ -1208,20 +1234,40 @@ impl Form {
                 },
             };
             if let Ok(bytes) = entry.encode() {
-                let _ = self.raft.client_write(bytes).await;
+                let raft = self.raft.clone();
+                self.writing = Some(tokio::spawn(async move {
+                    let _ = raft.client_write(bytes).await;
+                }));
             }
             return;
         }
         let membership = m.membership_config.membership().clone();
+        let configs = membership.get_joint_config();
         let nodes: BTreeSet<NodeId> = membership.nodes().map(|(id, _)| *id).collect();
         let scaled_in: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
         let added = |id: &NodeId| nodes.contains(id) || scaled_in.contains(id);
-        for p in &self.peers {
+        // A learner added to a joint configuration commits only on a
+        // majority of both halves, which its completion does not need.
+        let peers = match configs.as_slice() {
+            [_] => &self.peers[..],
+            _ => &[],
+        };
+        let first = self.resume;
+        for k in (0..peers.len()).map(|i| (first + i) % peers.len()) {
+            // A Hello that hangs ends the turn; the peers after it go
+            // first at the next, so one that never answers holds up no
+            // other.
+            if tokio::time::Instant::now() >= deadline {
+                self.resume = k;
+                break;
+            }
+            let p = &peers[k];
             if self.exchange.peer_of(&p.slot).is_some_and(|id| added(&id)) {
                 continue;
             }
             // Its node id and incarnation are what its Hello says.
-            let Ok(hello) = self.network.hello(&p.slot, &p.log).await else {
+            let Some(Ok(hello)) = within(deadline, self.network.hello(&p.slot, &p.log)).await
+            else {
                 continue;
             };
             if added(&hello.node) {
@@ -1242,7 +1288,7 @@ impl Form {
                 slot: hello.slot,
                 incarnation_seq: hello.incarnation_seq,
             };
-            let _ = self.raft.add_learner(hello.node, node, false).await;
+            let _ = within(deadline, self.raft.add_learner(hello.node, node, false)).await;
         }
         let last = m.last_log_index;
         let matched = |id: &NodeId| {
@@ -1261,27 +1307,46 @@ impl Form {
                 })
                 .collect()
         });
-        let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
-        let to = next_voters(&voters, &learners, &scaled_in, self.target, timing_known);
+        let committed = m.last_applied >= *m.membership_config.log_id();
+        let to = next_voters(
+            configs,
+            committed,
+            &learners,
+            &scaled_in,
+            self.target,
+            timing_known,
+        );
         if let Some(to) = to {
-            let _ = self.raft.change_membership(to, false).await;
+            let _ = within(deadline, self.raft.change_membership(to, false)).await;
         }
     }
 }
 
-/// The voters to change to from `voters` by [`membership::next`], towards
+/// The voters to change to from the newest configuration, `configs`: one
+/// voter set, or the old and the new half of a joint one, and whether it
+/// is `committed`. openraft leaves a change in its joint configuration
+/// when the leader that began it loses leadership before the second step
+/// commits, and every election, commit and clock check then needs a
+/// majority of both halves: a committed joint configuration changes to
+/// its new half. One voter set changes by [`membership::next`], towards
 /// the booking's `target`. `scaled_in` are the voters whose scale-in
 /// `Departure` committed: none of them is promoted again, and while some
 /// are still voters the target is the voters that stay, so they are
 /// removed. Once all are removed the booking's target holds again, and
 /// the other learners are promoted towards it.
 fn next_voters(
-    voters: &BTreeSet<NodeId>,
+    configs: &[BTreeSet<NodeId>],
+    committed: bool,
     learners: &[Learner],
     scaled_in: &[NodeId],
     target: usize,
     timing: bool,
 ) -> Option<BTreeSet<NodeId>> {
+    let voters = match configs {
+        [voters] => voters,
+        [_, new] if committed => return Some(new.clone()),
+        _ => return None,
+    };
     let learners: Vec<Learner> = learners
         .iter()
         .copied()
@@ -1297,6 +1362,20 @@ fn next_voters(
         false => target.min(voters.len() - leaving.len()),
     };
     membership::next(voters, &learners, &leaving, target, timing)
+}
+
+/// `step`, cut off at `deadline`, the end of the turn it runs in: the
+/// writes a turn waits on share one [`TURN`] between them. `None` once cut
+/// off, or past `deadline` without polling `step`: `timeout_at` polls it
+/// once even then, and openraft enters a change on its first poll.
+async fn within<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    step: F,
+) -> Option<F::Output> {
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::time::timeout_at(deadline, step).await.ok()
 }
 
 /// The fence of a replica's lane, on its tick thread: it hands each tick
@@ -1844,6 +1923,28 @@ mod tests {
     use mfdk_time::Harness;
     use serde_json::json;
 
+    // A turn waits at most one TURN for all its writes together: a second
+    // write that would end past it is cut off there.
+    #[tokio::test(start_paused = true)]
+    async fn the_writes_of_a_turn_share_one_turn() {
+        let step = || tokio::time::sleep(TURN * 6 / 10);
+        let start = tokio::time::Instant::now();
+        let deadline = start + TURN;
+        assert!(within(deadline, step()).await.is_some());
+        assert!(within(deadline, step()).await.is_none(), "past the turn");
+        assert_eq!(start.elapsed(), TURN);
+    }
+
+    // A step due once the turn ended is not begun: openraft enters a
+    // change on its first poll, and the turn that waits on it is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_due_past_its_turn_is_not_begun() {
+        let begun = std::cell::Cell::new(false);
+        let deadline = tokio::time::Instant::now();
+        assert!(within(deadline, async { begun.set(true) }).await.is_none());
+        assert!(!begun.get(), "begun past the turn");
+    }
+
     // A leader writes the `Restart` once the group formed. A reducer steps
     // the start tick up to `w + 2g` before it starts, within the arming
     // window: the stamp leaves the entry a lead cap less that guard to
@@ -2308,20 +2409,42 @@ mod tests {
             caught_up: true,
             same_config: true,
         };
-        let five = BTreeSet::from([1, 2, 3, 4, 5]);
-        let three = BTreeSet::from([1, 2, 3]);
-        assert_eq!(next_voters(&five, &[], &[], 5, true), None);
-        assert_eq!(next_voters(&five, &[], &[4], 5, true), None);
+        let five = [BTreeSet::from([1, 2, 3, 4, 5])];
+        let three = [BTreeSet::from([1, 2, 3])];
+        assert_eq!(next_voters(&five, true, &[], &[], 5, true), None);
+        assert_eq!(next_voters(&five, true, &[], &[4], 5, true), None);
         assert_eq!(
-            next_voters(&five, &[], &[4, 5], 5, true),
-            Some(three.clone())
+            next_voters(&five, true, &[], &[4, 5], 5, true),
+            Some(three[0].clone())
         );
         let removed = [learner(4), learner(5)];
-        assert_eq!(next_voters(&three, &removed, &[4, 5], 5, true), None);
+        assert_eq!(next_voters(&three, true, &removed, &[4, 5], 5, true), None);
         let grown = [learner(4), learner(5), learner(6), learner(7)];
         assert_eq!(
-            next_voters(&three, &grown, &[4, 5], 5, true),
+            next_voters(&three, true, &grown, &[4, 5], 5, true),
             Some(BTreeSet::from([1, 2, 3, 6, 7]))
+        );
+    }
+
+    // openraft leaves a change in its joint configuration when the leader
+    // that began it loses leadership before the second step commits. A
+    // slot swapped for a fresh incarnation leaves four voters, against a
+    // target of three, and nobody leaving: membership::next takes no step
+    // from their union, so the set stays joint, and one more voter of the
+    // old half lost leaves no majority there to elect, commit or verify a
+    // clock by. Committed, the joint configuration changes to its new
+    // half; while not, its own second step is still to come.
+    #[test]
+    fn a_committed_joint_configuration_changes_to_its_new_half() {
+        let (old, new) = (BTreeSet::from([1, 2, 3]), BTreeSet::from([1, 2, 4]));
+        let joint = [old.clone(), new.clone()];
+        assert_eq!(next_voters(&joint, true, &[], &[], 3, true), Some(new));
+        assert_eq!(next_voters(&joint, false, &[], &[], 3, true), None);
+        let five = BTreeSet::from([1, 2, 3, 4, 5]);
+        assert_eq!(
+            next_voters(&[five, old.clone()], true, &[], &[], 5, true),
+            Some(old),
+            "the new half, though the target is five"
         );
     }
 

@@ -83,7 +83,7 @@
         {"type": "null"},
         {
           "type": "object",
-          "required": ["role", "term", "commitIndex", "appliedIndex", "clockVerified", "guardNs", "diverged", "committedLate"],
+          "required": ["role", "term", "commitIndex", "appliedIndex", "clockVerified", "guardNs", "diverged", "committedLate", "membership"],
           "properties": {
             "role": {"enum": ["leader", "follower", "candidate", "learner", "shutdown"]},
             "term": {"type": "integer", "minimum": 0},
@@ -92,7 +92,16 @@
             "clockVerified": {"type": "boolean"},
             "guardNs": {"type": "integer", "minimum": 0},
             "diverged": {"type": "boolean"},
-            "committedLate": {"type": "integer", "minimum": 0}
+            "committedLate": {"type": "integer", "minimum": 0},
+            "membership": {
+              "type": "object",
+              "required": ["halves", "learners", "committed"],
+              "properties": {
+                "halves": {"type": "array", "maxItems": 2, "items": {"type": "array", "items": {"type": "string"}}},
+                "learners": {"type": "array", "items": {"type": "string"}},
+                "committed": {"type": "boolean"}
+              }
+            }
           }
         }
       ]
