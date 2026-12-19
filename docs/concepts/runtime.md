@@ -179,7 +179,11 @@ passed, and at once on a later start: a replica whose store held
 records at its start, or slot 0 that found the bootstrap marker. A
 replica is ready only in majority contact. From its first ready on, a
 process keeps `/readyz` through T_unready unhealthy, so it stays ready
-while the lane builds and starts.
+while the lane builds and starts. A replica first turns ready only
+once the voters it hears directly, itself included, are a majority of
+the booked voters: slot 0 leads and commits in the group of one it
+forms, and is not ready before its first promotion puts a second voter
+in contact.
 
 ## Replicas
 

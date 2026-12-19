@@ -379,6 +379,69 @@ fn a_two_plus_witness_set_runs() {
     set.run();
 }
 
+// Slot 0 forms a group of one, leads it and commits alone, in majority
+// contact of that configuration. Started without the other booked
+// voters, at N = 3 and at 2 + W, it stays unready while it commits: a
+// voter turns ready only in contact with a majority of the booked voters.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_lone_first_engine_stays_unready_while_it_commits() {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    for (name, engines, witness) in [("lone-n3", 3, false), ("lone-2w", 2, true)] {
+        let set = Set::new(name, engines, witness);
+        let mut child = set.engines[0]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = lines(&mut child);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ops = loop {
+            let l = lines.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let l = l.expect("no ops listener line");
+            if let Some(addr) = l.strip_prefix("mfdk: ops listener on ") {
+                break addr.to_owned();
+            }
+        };
+        let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
+        let member = member_flow_id(FLOW, 0);
+        let reader = loop {
+            if let Ok(r) = domain.reader(&member, Format::Data, Rate::new(50, 1).unwrap()) {
+                break r;
+            }
+            assert!(Instant::now() < deadline, "{name}: no member flow");
+            thread::sleep(Duration::from_millis(10));
+        };
+        // Fifty ticks committed: a second at 50 Hz past the first.
+        let committed = |k| reader.grain(k).is_ok();
+        let first = loop {
+            let head = reader.head().unwrap();
+            if committed(head) {
+                break head;
+            }
+            assert!(Instant::now() < deadline, "{name}: nothing committed");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(reader.head().unwrap() >= first + 50 && committed(first + 50)) {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: slot 0 stopped committing"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ops_code(&ops, "/readyz"), Some(503), "{name}");
+        let said: Vec<String> = lines.try_iter().collect();
+        assert!(
+            !said.iter().any(|l| l == "mfdk: ready"),
+            "{name}: {said:#?}"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
 // An engine whose store belongs to a booking of another config hash, the
 // booking edited in place, is refused with exit 78 and the store kept.
 #[test]

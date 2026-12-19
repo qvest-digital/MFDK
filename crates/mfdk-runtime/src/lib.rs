@@ -1019,12 +1019,12 @@ where
                     .collect();
                 obs.health
                     .publish("/delivering", json!({ "outputs": outputs }));
-                let contact = |(r, _): &(replica::Replica, _)| {
-                    r.exchange.with(|c, at| c.majority_contact(at))
-                };
-                let majority = r.is_none_or(contact);
+                let (majority, booked) = r.map_or((true, true), |(r, _)| {
+                    r.exchange
+                        .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
+                });
                 let held = held_ready(waits, Instant::now(), majority);
-                let ready = probe.observe(held, held, math.now());
+                let ready = probe.observe(held && booked, held, math.now());
                 obs.set_lifecycle("held");
                 if ready != obs.health.ready() {
                     obs.health.set_ready(ready);
@@ -1690,9 +1690,11 @@ where
                 kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
             });
             let is_ready = !unready && threads.fifo() && ready(&schedule, settled.newest, now);
-            let majority = (replica.as_ref())
-                .is_none_or(|(r, _)| r.exchange.with(|c, at| c.majority_contact(at)));
-            let probed = probed(&mut probe, is_ready, majority, now);
+            let (majority, booked) = (replica.as_ref()).map_or((true, true), |(r, _)| {
+                r.exchange
+                    .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
+            });
+            let probed = probed(&mut probe, is_ready, majority, booked, now);
             // Published before a change is logged: /readyz, unready while
             // draining, answers as the last readiness line says.
             obs.health.set_ready(probed);
@@ -2162,11 +2164,12 @@ fn schedules<M: IndexMath + Copy>(
     Ok((schedule, replica::Capped::new(schedule, inputs, block)?))
 }
 
-/// A process's `/readyz`: ready once it was ready, and from then on until
-/// it was unhealthy, not ready or, a replica, out of majority contact, for
+/// A process's `/readyz`: ready once it was ready and, a replica, in
+/// contact with a majority of the booked voters, and from then on until it
+/// was unhealthy, not ready or, a replica, out of majority contact, for
 /// T_unready.
-fn probed(probe: &mut Readiness, ready: bool, majority: bool, now: u64) -> bool {
-    probe.observe(ready, ready && majority, now)
+fn probed(probe: &mut Readiness, ready: bool, majority: bool, booked: bool, now: u64) -> bool {
+    probe.observe(ready && booked, ready && majority, now)
 }
 
 #[cfg(test)]
@@ -2180,7 +2183,8 @@ mod tests {
     use mfdk_time::Harness;
     use serde_json::json;
 
-    // A replica's /readyz is held through T_unready once established: a
+    // A replica's /readyz turns ready only in contact with a majority of
+    // the booked voters, and is held through T_unready once established: a
     // lost majority or a not ready turn shorter than that keeps it in the
     // Service, a longer one takes it out, and one healthy turn restarts
     // the count. A singleton's is its readiness as it stands.
@@ -2189,17 +2193,28 @@ mod tests {
         let t = mfdk_replica::witness::T_UNREADY_NS;
         let mut p = Readiness::default();
         assert!(
-            !probed(&mut p, false, true, 0),
+            !probed(&mut p, false, true, true, 0),
             "not ready before its first ready"
         );
-        assert!(!probed(&mut p, false, false, 1));
-        assert!(probed(&mut p, true, true, 2));
-        assert!(probed(&mut p, true, false, 3), "majority lost at 3");
-        assert!(probed(&mut p, false, false, 3 + t - 1));
-        assert!(!probed(&mut p, true, false, 3 + t), "T_unready unhealthy");
-        assert!(probed(&mut p, true, true, 4 + t), "healthy again");
-        assert!(probed(&mut p, false, true, 5 + t), "not ready at 5 + t");
-        assert!(!probed(&mut p, true, false, 5 + 2 * t));
+        assert!(!probed(&mut p, false, false, true, 1));
+        assert!(
+            !probed(&mut p, true, true, false, 2),
+            "a group of one, short of a majority of the booked voters"
+        );
+        assert!(probed(&mut p, true, true, true, 2));
+        assert!(probed(&mut p, true, true, false, 3), "established");
+        assert!(probed(&mut p, true, false, true, 3), "majority lost at 3");
+        assert!(probed(&mut p, false, false, true, 3 + t - 1));
+        assert!(
+            !probed(&mut p, true, false, true, 3 + t),
+            "T_unready unhealthy"
+        );
+        assert!(probed(&mut p, true, true, true, 4 + t), "healthy again");
+        assert!(
+            probed(&mut p, false, true, true, 5 + t),
+            "not ready at 5 + t"
+        );
+        assert!(!probed(&mut p, true, false, true, 5 + 2 * t));
     }
 
     fn singleton(compute: u64) -> Schedule<Harness> {
