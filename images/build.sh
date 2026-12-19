@@ -16,6 +16,14 @@ shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
 
+# The builder's mfdk names the commit it is built from, so it is built
+# from that commit's tree alone.
+rev=$(git -C "$repo" rev-parse HEAD)
+if [ "$target" = builder ] && [ -n "$(git -C "$repo" status --porcelain)" ]; then
+    echo "$0: the builder names commit $rev; build it from a clean tree" >&2
+    exit 1
+fi
+
 case $(docker info --format '{{.Architecture}}') in
     x86_64) arch=amd64 ;;
     aarch64) arch=arm64 ;;
@@ -39,4 +47,5 @@ docker buildx build "$repo" \
     --build-context domain-runtime="$runtime" \
     --build-context meta="$meta" \
     --build-arg DOMAIN_RUNTIME="$key" \
+    --build-arg MFDK_SOURCE_REV="$rev" \
     "$@"

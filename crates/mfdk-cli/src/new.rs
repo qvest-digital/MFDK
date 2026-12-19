@@ -42,8 +42,13 @@ const TEMPLATES: &[(&str, &str)] = &[
         ".github/workflows/ci.yml",
         include_str!("../templates/rust/.github/workflows/ci.yml"),
     ),
+    (
+        ".dockerignore",
+        include_str!("../templates/rust/.dockerignore"),
+    ),
     (".gitignore", include_str!("../templates/rust/.gitignore")),
     ("Cargo.toml", include_str!("../templates/rust/Cargo.toml")),
+    ("Dockerfile", include_str!("../templates/rust/Dockerfile")),
     (
         "compute/Cargo.toml",
         include_str!("../templates/rust/compute/Cargo.toml"),
@@ -232,15 +237,26 @@ fn new(options: &Options) -> Result<(), Fail> {
     // it: one `mfdk new` created goes, one that was there, empty, a
     // symlink to one included, is emptied and kept.
     scaffold(options, &dir, &pin).inspect_err(|_| {
+        // A removal that fails is said, so a rerun refused for what is
+        // left names why.
+        let removed = |path: &Path, r: std::io::Result<()>| {
+            if let Err(e) = r {
+                eprintln!("{}: not removed: {e}", path.display());
+            }
+        };
         if !existed {
-            let _ = fs::remove_dir_all(&dir);
+            removed(&dir, fs::remove_dir_all(&dir));
             return;
         }
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let _ = match entry.file_type() {
-                Ok(t) if t.is_dir() => fs::remove_dir_all(entry.path()),
-                _ => fs::remove_file(entry.path()),
-            };
+            let path = entry.path();
+            removed(
+                &path,
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => fs::remove_dir_all(&path),
+                    _ => fs::remove_file(&path),
+                },
+            );
         }
     })?;
     println!(

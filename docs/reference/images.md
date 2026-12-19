@@ -150,7 +150,11 @@ either arch. It holds:
 - per triple a sysroot, `/opt/mfdk/sysroot/<triple>`, with that arch's
   domain runtime under `opt/mxl` and the C libraries, headers,
   pkg-config and CMake files under `opt/mfdk`;
-- qemu-user, CMake, pkg-config, git, valgrind, kind, kubectl and Helm.
+- qemu-user, CMake, pkg-config, git, setcap, valgrind, kind, kubectl and
+  Helm;
+- `mfdk`, the CLI, built from the commit the image is built from, which
+  pins the functions `mfdk new` scaffolds at that commit; `images/build.sh`
+  builds the builder only from a clean tree.
 
 Its Debian packages come from the Debian snapshot archive at one date,
 and kind, kubectl and Helm are release binaries by version and sha256,
@@ -183,14 +187,21 @@ file outside the paths listed above.
 | `smoke-timecode` | the Rust timecode example |
 | `smoke-count` | the Rust hard-rt count example, permitting CAP_SYS_NICE and CAP_IPC_LOCK |
 | `smoke-c` | the C timecode generator on `libmfdk.so` |
+| `mfdk-demo` | a function `mfdk new` scaffolds, built by its own `Dockerfile`; the `builder` job builds and starts it |
 
 The `builder` CI job, which runs where the images, the domain runtime,
 the crates, the timecode example, the schemas, the BOM, the toolchain
 or CI changed, builds
 the builder on each arch and runs
-`images/builder_test.sh` in it: `mfdk bless --dry-run --arch all` on
+`images/builder_test.sh` in it: a check that its `mfdk` names the
+commit, `mfdk new --arch all` on the checkout, which blesses the
+scaffold's rows for both triples, `mfdk bless --dry-run --arch all` on
 the timecode example, whose other-arch rows run under qemu-user, and
 the C timecode generator built for both triples, whose descriptors
-must be the same bytes.
+must be the same bytes. It then scaffolds a function with the builder's
+`mfdk`, pinned by git at the commit, builds the scaffold's `Dockerfile`
+in that builder on the runtime image of the commit, and runs
+`images/smoke.sh` on it. It checks first that `images/build.sh` refuses
+the builder from a tree with a change.
 
 The images are built and checked, not published.

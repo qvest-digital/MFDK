@@ -122,9 +122,17 @@ fn a_binary_without_its_commit_needs_a_checkout() {
 /// A git checkout whose mfdk crate does not parse: `mfdk new` pins it,
 /// writes the scaffold, and fails at the first cargo step.
 fn broken_checkout(dir: &Path, config: &Path) -> PathBuf {
+    checkout(dir, config, &[("crates/mfdk/Cargo.toml", "not a manifest")])
+}
+
+/// A git checkout in `dir` of `files`, by path and text.
+fn checkout(dir: &Path, config: &Path, files: &[(&str, &str)]) -> PathBuf {
     let checkout = dir.join("checkout");
-    fs::create_dir_all(checkout.join("crates/mfdk")).unwrap();
-    fs::write(checkout.join("crates/mfdk/Cargo.toml"), "not a manifest").unwrap();
+    for (path, text) in files {
+        let path = checkout.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
     for args in [
         &["init", "-q"][..],
         &["add", "-A"],
@@ -198,6 +206,63 @@ fn a_failed_step_empties_a_directory_that_was_there_and_keeps_it() {
             .is_symlink()
     );
     assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+}
+
+// A removal the cleanup cannot make is said, with its path and error. A
+// checkout's mfdk crate stands in for the failing step: its build script
+// makes the directory holding the scaffold read-only, then fails, so the
+// scaffold cannot be removed from it. Root removes it anyway, so the test
+// runs only as another user.
+#[test]
+fn a_removal_the_cleanup_cannot_make_is_said() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    struct Writable(PathBuf);
+    impl Drop for Writable {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    if fs::metadata(tmp.path()).unwrap().uid() == 0 {
+        eprintln!("skipped: root removes entries from a read-only directory");
+        return;
+    }
+    let config = gitconfig(tmp.path(), true);
+    let build = r#"use std::os::unix::fs::PermissionsExt;
+fn main() {
+    let dir = std::env::var("MFDK_TEST_READ_ONLY").unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    panic!("a step that fails");
+}
+"#;
+    let manifest = "[package]\nname = \"mfdk\"\nversion = \"0.0.0\"\nedition = \"2024\"\n";
+    let checkout = checkout(
+        tmp.path(),
+        &config,
+        &[
+            ("crates/mfdk/Cargo.toml", manifest),
+            ("crates/mfdk/build.rs", build),
+            ("crates/mfdk/src/lib.rs", ""),
+        ],
+    );
+    let parent = tmp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let _writable = Writable(parent.clone());
+    let out = mfdk(&parent, &config)
+        .env("MFDK_TEST_READ_ONLY", &parent)
+        .args(["new", "demo", "--mfdk-path"])
+        .arg(&checkout)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    let said = format!("{}: not removed: ", parent.join("demo").display());
+    let line = stderr.lines().find(|l| l.starts_with(&said));
+    assert!(
+        line.is_some_and(|l| l.contains("Permission denied")),
+        "{stderr}"
+    );
 }
 
 fn ok(command: &mut Command) {
@@ -316,12 +381,17 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
             }
         }
     });
-    // Each line is a JSON log record; readiness is the one saying "ready".
+    // Each line is a JSON log record; readiness is the readiness event
+    // that says ready. A deadline ends the wait however much it says.
     let ready = |line: &str| {
-        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|r| r["msg"] == "ready")
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|r| r["event"] == "readiness" && r["ready"] == true)
     };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let mut said = Vec::new();
-    while let Ok(line) = rx.recv_timeout(Duration::from_secs(60)) {
+    while let Ok(line) =
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    {
         let done = ready(&line);
         said.push(line);
         if done {

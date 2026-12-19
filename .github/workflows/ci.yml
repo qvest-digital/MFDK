@@ -637,6 +637,18 @@ jobs:
       # Gives buildx in build.sh the cache service.
       - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
 
+      # The builder's mfdk names the commit, so a tree with a change is
+      # refused.
+      - name: Dirty tree
+        run: |
+          touch dirty
+          if images/build.sh builder target/dr 2> "$RUNNER_TEMP/dirty.err"; then
+            echo "built the builder from a tree with a change" >&2
+            exit 1
+          fi
+          grep -q 'build it from a clean tree' "$RUNNER_TEMP/dirty.err"
+          rm dirty
+
       - name: Build
         run: |
           for arch in X64 ARM64; do
@@ -657,6 +669,24 @@ jobs:
           docker run --rm --privileged -v "$PWD:/src" -w /src mfdk-builder:ci \
             images/builder_test.sh 2>&1 | tee "$RUNNER_TEMP/builder.log"
           grep '^note: ' "$RUNNER_TEMP/builder.log" >> "$GITHUB_STEP_SUMMARY" || true
+
+      # A function the builder's mfdk scaffolds at this commit, built by
+      # its own Dockerfile in this builder on this commit's runtime image,
+      # and started as the image smoke starts one.
+      - name: Scaffold image
+        run: |
+          set -eu
+          images/build.sh runtime target/dr/${{ runner.arch }}/mxl --load -t mfdk-runtime:ci \
+            --cache-from type=gha,scope=images-${{ runner.arch }}
+          w=$RUNNER_TEMP/scaffold
+          mkdir -p "$w"
+          docker run --rm -v "$w:/w" -w /w mfdk-builder:ci sh -euc '
+            git config --global user.name ci
+            git config --global user.email ci@example.com
+            mfdk new demo'
+          docker buildx build --builder default --load -t mfdk-demo:ci \
+            --build-arg BUILDER=mfdk-builder:ci --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
+          images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
 
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job

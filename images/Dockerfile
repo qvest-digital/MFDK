@@ -233,7 +233,7 @@ RUN case $(uname -m) in x86_64) other=arm64 ;; aarch64) other=amd64 ;; esac \
     done > /etc/apt/sources.list.d/snapshot.sources \
  && apt-get -o Acquire::Check-Valid-Until=false update \
  && apt-get install -y --no-install-recommends -t trixie-backports clang-21 lld-21 llvm-21 \
- && apt-get install -y --no-install-recommends cmake git pkg-config qemu-user-static \
+ && apt-get install -y --no-install-recommends cmake git libcap2-bin pkg-config qemu-user-static \
       valgrind "libc6-dev:$other" "libstdc++-14-dev:$other" \
  && rm -rf /var/lib/apt/lists/*
 
@@ -278,11 +278,19 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-unknown-linux-gnu-clang 
 
 
 # The C libraries per triple, under the prefix opt/mfdk of its sysroot,
-# and a CMake toolchain file per triple.
+# a CMake toolchain file per triple, and the mfdk CLI, which pins the
+# functions it scaffolds at MFDK_SOURCE_REV, the commit built.
 FROM builder-tools AS builder-c
 
+ARG MFDK_SOURCE_REV
 WORKDIR /src
 COPY . .
+RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mfdk-builder-target,target=/target \
+    test -n "$MFDK_SOURCE_REV" \
+ && MFDK_SOURCE_REV=$MFDK_SOURCE_REV CARGO_TARGET_DIR=/target \
+      cargo +1.100.1 build --release --locked -p mfdk-cli --bin mfdk \
+ && install -D -m 0755 /target/release/mfdk /out/bin/mfdk
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=mfdk-builder-target,target=/target \
     for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do \
@@ -311,5 +319,6 @@ COPY --from=domain-runtime-aarch64 / /opt/mfdk/sysroot/aarch64-unknown-linux-gnu
 COPY --from=builder-c /out/ /opt/mfdk/
 RUN case $(uname -m) in x86_64) other=aarch64 ;; aarch64) other=x86_64 ;; esac \
  && ln -s "/opt/mfdk/sysroot/$(uname -m)-unknown-linux-gnu/opt/mxl" /opt/mxl \
+ && ln -s /opt/mfdk/bin/mfdk /usr/local/bin/mfdk \
  && ln -s "$other-unknown-linux-gnu" /opt/mfdk/sysroot/emulated
 ENV QEMU_LD_PREFIX=/opt/mfdk/sysroot/emulated
