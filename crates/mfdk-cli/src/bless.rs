@@ -25,7 +25,8 @@ pub struct Options {
     dry_run: bool,
     prune: bool,
     from_ci: Option<PathBuf>,
-    base: String,
+    /// `--base`; else [`Function::base`] picks it.
+    base: Option<String>,
     manifest: PathBuf,
 }
 
@@ -36,7 +37,7 @@ impl Options {
             dry_run: false,
             prune: false,
             from_ci: None,
-            base: "origin/HEAD".into(),
+            base: None,
             manifest: "Cargo.toml".into(),
         };
         let mut args = args.iter();
@@ -55,7 +56,7 @@ impl Options {
                 "--dry-run" => options.dry_run = true,
                 "--prune" => options.prune = true,
                 "--from-ci" => options.from_ci = Some(value()?.into()),
-                "--base" => options.base = value()?,
+                "--base" => options.base = Some(value()?),
                 "--manifest-path" => options.manifest = value()?.into(),
                 other => return Err(format!("unknown argument {other}")),
             }
@@ -92,11 +93,19 @@ pub fn run(options: &Options) -> ExitCode {
 pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
     let function = Function::locate(&options.manifest)?;
     let golden = function.dir.join("tests/golden");
-    let scenarios = function.scenarios()?;
-    let triples = function.triples()?;
-    let matrix = Matrix::new(scenarios.iter().map(String::as_str), &triples);
-    let base = function.base_rows(&options.base)?;
-    let committed = read_rows(&golden)?;
+    let Golden {
+        scenarios,
+        triples,
+        matrix,
+        base,
+        committed,
+    } = {
+        let (base, notice) = function.base(options.base.as_deref())?;
+        if let Some(notice) = notice {
+            println!("{notice}");
+        }
+        Golden::of(&function, &base)?
+    };
     let host = Platform::host();
 
     if let Some(dir) = &options.from_ci {
@@ -122,31 +131,14 @@ pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
         ));
     }
 
-    let mut native = Vec::new();
-    let mut emulated = Vec::new();
-    let mut failed = false;
-    for triple in &triples {
-        let platform = Platform::of_triple(triple).expect("a declared platform's triple");
-        let emulate = platform != host;
-        if emulate && !options.all {
-            continue;
-        }
-        let runner = function.build_runner(triple)?;
-        for scenario in &scenarios {
-            match function.golden(&runner, platform, emulate, scenario)? {
-                Ok(mut row) if emulate => {
-                    row.emulated = true;
-                    emulated.push(row);
-                }
-                Ok(row) => native.push(row),
-                Err(message) => {
-                    eprintln!("MFDK-DET-002 fail: {scenario} on {triple}: {message}");
-                    failed = true;
-                }
-            }
-        }
+    let Computed {
+        native,
+        emulated,
+        unstable,
+    } = compute(&function, &scenarios, &triples, options.all)?;
+    for message in &unstable {
+        eprintln!("MFDK-DET-002 fail: {message}");
     }
-
     for key in check::notes(&emulated, &committed, &base) {
         println!(
             "note: {key}: the result under emulation differs from the native row, which stays"
@@ -162,15 +154,84 @@ pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
         }
         let checked = native.len() + emulated.len();
         println!("{checked} rows computed, {} differences", findings.len());
-        return Ok(u8::from(failed || !findings.is_empty()));
+        return Ok(u8::from(!unstable.is_empty() || !findings.is_empty()));
     }
-    if failed {
+    if !unstable.is_empty() {
         return Err(Fail(1, "no row written".into()));
     }
     let fresh: Vec<Row> = native.into_iter().chain(emulated).collect();
     let mut rows = committed.clone();
     let blessed = check::bless(&fresh, &mut rows, &base).map_err(|r| Fail(3, r.to_string()))?;
     finish(&golden, &committed, rows, blessed, options.prune, &matrix)
+}
+
+/// A function's golden scenarios and declared triples, the matrix they
+/// make, and its rows at the merge base with `base` and in the tree.
+pub(crate) struct Golden {
+    pub(crate) scenarios: Vec<String>,
+    pub(crate) triples: Vec<&'static str>,
+    pub(crate) matrix: Matrix,
+    pub(crate) base: Table,
+    pub(crate) committed: Table,
+}
+
+impl Golden {
+    pub(crate) fn of(function: &Function, base: &str) -> Result<Golden, Fail> {
+        let scenarios = function.scenarios()?;
+        let triples = function.triples()?;
+        let matrix = Matrix::new(scenarios.iter().map(String::as_str), &triples);
+        Ok(Golden {
+            base: function.base_rows(base)?,
+            committed: read_rows(&function.dir.join("tests/golden"))?,
+            scenarios,
+            triples,
+            matrix,
+        })
+    }
+}
+
+/// The rows golden mode computes now: the host's natively and, with
+/// `all`, every other triple's under emulation; and, per scenario whose
+/// run found content a replica would not reproduce, why.
+pub(crate) struct Computed {
+    pub(crate) native: Vec<Row>,
+    pub(crate) emulated: Vec<Row>,
+    pub(crate) unstable: Vec<String>,
+}
+
+pub(crate) fn compute(
+    function: &Function,
+    scenarios: &[String],
+    triples: &[&'static str],
+    all: bool,
+) -> Result<Computed, Fail> {
+    let host = Platform::host();
+    let mut computed = Computed {
+        native: Vec::new(),
+        emulated: Vec::new(),
+        unstable: Vec::new(),
+    };
+    for triple in triples {
+        let platform = Platform::of_triple(triple).expect("a declared platform's triple");
+        let emulate = platform != host;
+        if emulate && !all {
+            continue;
+        }
+        let runner = function.build_runner(triple)?;
+        for scenario in scenarios {
+            match function.golden(&runner, platform, emulate, scenario)? {
+                Ok(mut row) if emulate => {
+                    row.emulated = true;
+                    computed.emulated.push(row);
+                }
+                Ok(row) => computed.native.push(row),
+                Err(message) => computed
+                    .unstable
+                    .push(format!("{scenario} on {triple}: {message}")),
+            }
+        }
+    }
+    Ok(computed)
 }
 
 /// Prunes on request, writes each scenario's table that changed and lists
@@ -275,16 +336,18 @@ fn name(path: &Path, suffix: &str) -> String {
 }
 
 /// The function crate a bless works on.
-struct Function {
-    manifest: PathBuf,
-    dir: PathBuf,
-    package: String,
+pub(crate) struct Function {
+    pub(crate) manifest: PathBuf,
+    pub(crate) dir: PathBuf,
+    /// The workspace's root, where its `Cargo.lock` is.
+    pub(crate) root: PathBuf,
+    pub(crate) package: String,
     bin: String,
-    target: PathBuf,
+    pub(crate) target: PathBuf,
 }
 
 impl Function {
-    fn locate(manifest: &Path) -> Result<Function, Fail> {
+    pub(crate) fn locate(manifest: &Path) -> Result<Function, Fail> {
         let manifest = manifest.canonicalize()?;
         let out = run_ok(
             Command::new("cargo")
@@ -322,10 +385,13 @@ impl Function {
                 )
             })?
             .to_owned();
-        let target = metadata["target_directory"]
-            .as_str()
-            .ok_or_else(|| Fail(2, "cargo metadata names no target directory".into()))?
-            .into();
+        let path = |key: &str| {
+            metadata[key]
+                .as_str()
+                .map(PathBuf::from)
+                .ok_or_else(|| Fail(2, format!("cargo metadata names no {key}")))
+        };
+        let (target, root) = (path("target_directory")?, path("workspace_root")?);
         let dir = manifest
             .parent()
             .expect("a manifest's directory")
@@ -333,6 +399,7 @@ impl Function {
         Ok(Function {
             manifest,
             dir,
+            root,
             package: name,
             bin,
             target,
@@ -340,7 +407,7 @@ impl Function {
     }
 
     /// The scenario names in `tests/golden/`.
-    fn scenarios(&self) -> Result<Vec<String>, Fail> {
+    pub(crate) fn scenarios(&self) -> Result<Vec<String>, Fail> {
         Ok(files(&self.dir.join("tests/golden"), ".json")?
             .iter()
             .filter(|p| !p.to_string_lossy().ends_with(".rows.json"))
@@ -349,7 +416,7 @@ impl Function {
     }
 
     /// The triples of the platforms the descriptor declares.
-    fn triples(&self) -> Result<Vec<&'static str>, Fail> {
+    pub(crate) fn triples(&self) -> Result<Vec<&'static str>, Fail> {
         let path = self.dir.join("mfdk.descriptor.json");
         let descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
         let mut triples = Vec::new();
@@ -366,9 +433,39 @@ impl Function {
         Ok(triples)
     }
 
+    /// The ref whose merge base with HEAD holds the merged rows: `given`,
+    /// else `origin/HEAD`, else, in a repository with no remote default
+    /// branch, the local `main`, with the line that says so.
+    pub(crate) fn base(&self, given: Option<&str>) -> Result<(String, Option<String>), Fail> {
+        if let Some(base) = given {
+            return Ok((base.to_owned(), None));
+        }
+        let has = |name: &str| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .args(["rev-parse", "--verify", "--quiet", name])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        if has("refs/remotes/origin/HEAD") {
+            Ok(("origin/HEAD".into(), None))
+        } else if has("refs/heads/main") {
+            let notice = "no origin/HEAD, so the merged rows are the local main's";
+            Ok(("main".into(), Some(notice.into())))
+        } else {
+            Err(Fail(
+                2,
+                "error no_baseline: no --base, and neither origin/HEAD nor a local main; \
+                 --base HEAD takes this branch's own commit"
+                    .into(),
+            ))
+        }
+    }
+
     /// Every row at the merge base of HEAD and `base`, which a shallow or
     /// unrelated history does not have: `no_baseline`.
-    fn base_rows(&self, base: &str) -> Result<Table, Fail> {
+    pub(crate) fn base_rows(&self, base: &str) -> Result<Table, Fail> {
         let git = |args: &[&str]| run_ok(Command::new("git").arg("-C").arg(&self.dir).args(args));
         let merge_base = git(&["merge-base", "HEAD", base]).map_err(|Fail(_, e)| {
             Fail(
@@ -404,7 +501,7 @@ impl Function {
     /// Builds the golden runner for `triple`: the function's binary as
     /// its release build, with no flags of its own. A build that compiles
     /// the offline index math, which only tests may enable, is refused.
-    fn build_runner(&self, triple: &str) -> Result<PathBuf, Fail> {
+    pub(crate) fn build_runner(&self, triple: &str) -> Result<PathBuf, Fail> {
         for var in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
             if std::env::var_os(var).is_some() {
                 return Err(Fail(
@@ -546,12 +643,12 @@ mod tests {
         let o = parse(&[]).unwrap();
         assert!(o.all && !o.dry_run && !o.prune && o.from_ci.is_none());
         assert_eq!(
-            (o.base.as_str(), o.manifest.as_path()),
-            ("origin/HEAD", Path::new("Cargo.toml"))
+            (o.base.as_deref(), o.manifest.as_path()),
+            (None, Path::new("Cargo.toml"))
         );
         let o = parse(&["--arch", "host", "--dry-run", "--base", "origin/main"]).unwrap();
         assert!(!o.all && o.dry_run);
-        assert_eq!(o.base, "origin/main");
+        assert_eq!(o.base.as_deref(), Some("origin/main"));
     }
 
     #[test]

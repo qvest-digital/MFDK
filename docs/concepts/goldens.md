@@ -157,7 +157,8 @@ flowchart TD
 - writes new rows and replaces this branch's own rows, and removes this
   branch's rows of a computed scenario and triple at versions the build
   no longer computes. A native result that differs from a row held at
-  the merge base of `HEAD` and `--base` (default `origin/HEAD`) is
+  the merge base of `HEAD` and `--base` (default `origin/HEAD`, else
+  the local `main`, which a line says; with neither, `no_baseline`) is
   refused with exit 3: fix the code, or raise the compute or state
   version. An emulated result replaces only an emulated row of this
   branch; one that differs from a native or merged row is printed as a

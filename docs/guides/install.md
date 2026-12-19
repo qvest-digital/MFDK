@@ -37,9 +37,11 @@ arguments:
 mfdk
 ```
 
-It prints its usage, `usage: mfdk bless [--arch host|all] ...` and
-`mfdk new <name> ...`, and exits with status 2. `bless` records golden
-rows, [Golden rows](../concepts/goldens.md), and `new` writes a new
+It prints its usage, `usage: mfdk bless [--arch host|all] ...`,
+`mfdk check [--require <step>]... ...` and `mfdk new <name> ...`, and
+exits with status 2. `bless` records golden rows, [Golden
+rows](../concepts/goldens.md), `check` runs a function's checks in one
+run, [`mfdk check`](../reference/check.md), and `new` writes a new
 function's repository, [`mfdk new`](../reference/new.md).
 
 ## 3. Build the domain runtime
