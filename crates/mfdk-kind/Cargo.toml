@@ -1,0 +1,21 @@
+[package]
+name = "mfdk-kind"
+description = "The kind runner: a cluster per checkout, the function's chart installed with Helm, the handle read by its readiness expression"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mfdk-chart = { path = "../mfdk-chart" }
+# The member flow id each engine writes.
+mfdk-mxl = { path = "../mfdk-mxl" }
+serde_json = "1"
+# The scratch names' hash of the checkout path.
+sha2 = "0.10"
+
+[dev-dependencies]
+serde = "1"
+# The documents helm template prints.
+serde_yaml_ng = "0.10"
