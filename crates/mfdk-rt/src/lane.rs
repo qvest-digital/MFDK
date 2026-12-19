@@ -1930,7 +1930,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     }
 
     /// Opens the reader of each input whose flow exists, off RT, with its
-    /// readable history mapped and its held slot written ([`open`]), as
+    /// readable history mapped and its held slot written (`open`), as
     /// the opener opens a flow that appears later. The process runs it
     /// after the memory lock, which then holds none of the input flows'
     /// mappings: a lock would count an upstream's ring into this process's
@@ -2041,7 +2041,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// before the memory lock, so their first use on the tick thread takes
     /// no page fault: each input's constant, each output's scratch slots,
     /// fill grain and audio hold ring, and the slots of the ticks the
-    /// runtime withholds. [`open`] writes the held slot and silence of an
+    /// runtime withholds. `open` writes the held slot and silence of an
     /// input it opens, and maps its readable history.
     pub fn prefault(&mut self) {
         use crate::setup::prefault;

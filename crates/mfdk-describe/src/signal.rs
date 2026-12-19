@@ -208,8 +208,8 @@ pub fn restore<S: Snapshot + ?Sized>(state: &mut S, bytes: &[u8]) -> Result<(), 
 }
 
 /// How `#[mfdk::function]` finds out whether the function's type derives
-/// [`Snapshot`]: `(&Probe::<T>::new()).mfdk_probe()` resolves to [`Found`]
-/// for a type that does and to [`Missing`] for one that does not, since
+/// [`Snapshot`]: `(&Probe::<T>::new()).mfdk_probe()` resolves to [`Found`](probe::Found)
+/// for a type that does and to [`Missing`](probe::Missing) for one that does not, since
 /// the method on `Probe<T>` itself is tried before the one on its
 /// reference. The type is concrete where the macro expands.
 #[doc(hidden)]

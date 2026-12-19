@@ -2060,7 +2060,7 @@ impl Contact {
     /// withheld there completes `units`, a unit on every output, each
     /// computed whole in shadow and after its state was established
     /// ([`Contact::established`]). A unit is whole in shadow once it
-    /// started at or after [`Contact::withheld_end`]. Whether it left.
+    /// started at or after `Contact::withheld_end`. Whether it left.
     pub fn leave_shadow_unverified(
         &mut self,
         mut units: impl Iterator<Item = (u16, Option<Unit>)>,

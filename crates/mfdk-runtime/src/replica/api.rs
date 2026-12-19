@@ -404,7 +404,7 @@ impl Served {
     }
 
     /// Takes what admission and the reducer made of the commands since
-    /// the last call, every [`DRAIN`], forever.
+    /// the last call, every `DRAIN`, forever.
     pub async fn drain(&self) {
         loop {
             tokio::time::sleep(DRAIN).await;
