@@ -58,11 +58,16 @@ helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
   --set redundancy.enabled=true
 ```
 
-On the kind cluster here the install is refused as above. The chart
-renders, and the API server then has no `MxlFlowRedundancySet` kind, so
-the refused install can leave its release behind: `helm list` shows it,
-and `helm uninstall timecode` removes it. The [Deploy](deploy.md)
-guide's `helm install` then books the singleton again.
+`helm uninstall` prints `release "timecode" uninstalled`. On the kind
+cluster here the install then ends with:
+
+```text
+Error: INSTALLATION FAILED: unable to build kubernetes objects from release manifest: resource mapping not found for name: "default.timecode.timecode" namespace: "" from "": no matches for kind "MxlFlowRedundancySet" in version "mxl.qvest-digital.com/v1alpha1"
+ensure CRDs are installed first
+```
+
+It leaves no release, so the [Deploy](deploy.md) guide's `helm install`
+books the singleton again.
 Running lockstep N needs a cluster with mxl-k8s, and 2 + W also the
 witness image; the guides set up neither.
 
