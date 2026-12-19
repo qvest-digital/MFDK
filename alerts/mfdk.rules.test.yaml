@@ -236,6 +236,21 @@ tests:
         alertname: MfdkWitnessLogNearCap
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r}
+  # A followed input absent past the first start's wait holds release h
+  # for 5m; release s is held 2m, within the wait, and does not alert.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_start_held{namespace="a", release="h", pod="h-0", reason="inputs_pending"}'
+        values: '1x20 0x10'
+      - series: 'mfdk_replica_start_held{namespace="a", release="s", pod="s-0", reason="inputs_pending"}'
+        values: '1x8 0x30'
+    alert_rule_test:
+      - {eval_time: 2m45s, alertname: MfdkStartHeld, exp_alerts: []}
+      - eval_time: 3m15s
+        alertname: MfdkStartHeld
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: h, reason: inputs_pending}
+      - {eval_time: 6m, alertname: MfdkStartHeld, exp_alerts: []}
   # A designed rejoin: the pod exits 75, its container restarts within
   # seconds, and the fresh incarnation passes through restart_wait until
   # it is added. None of it alerts.

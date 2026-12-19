@@ -36,7 +36,7 @@
         "libmxlSha256": {"type": "string", "pattern": "^([0-9a-f]{64})?$"}
       }
     },
-    "lifecycle": {"enum": ["starting", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]},
+    "lifecycle": {"enum": ["starting", "held", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]},
     "ready": {"type": "boolean"},
     "rtSteps": {
       "type": "object",
@@ -75,6 +75,27 @@
           "name": {"type": "string"},
           "member": {"enum": ["committing", "withheld", "fenced", "stopped"]},
           "ticks": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "startHold": {
+      "type": "object",
+      "required": ["reason", "inputs"],
+      "properties": {
+        "reason": {"enum": ["inputs_pending"]},
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "cause"],
+            "properties": {
+              "name": {"type": "string"},
+              "cause": {"enum": ["absent", "refused", "unentered"]},
+              "reason": {"type": "string"}
+            },
+            "if": {"properties": {"cause": {"const": "refused"}}},
+            "then": {"required": ["reason"]}
+          }
         }
       }
     },

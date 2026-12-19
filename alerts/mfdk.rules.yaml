@@ -113,6 +113,12 @@ groups:
             mfdk_replica_restarted_empty_timestamp_seconds{cause="all_restarted"} > 0
           ) < 3600
         labels: {severity: warning}
+      # A followed input holds the lane unbuilt past the first start's
+      # 120 s wait: the process is ready, and its outputs write nothing.
+      - alert: MfdkStartHeld
+        expr: max by (namespace, release, reason) (mfdk_replica_start_held{reason="inputs_pending"}) == 1
+        for: 3m
+        labels: {severity: warning}
       - alert: MfdkWitnessLate
         expr: max by (namespace, release) (mfdk_witness_late) == 1
         for: 5s

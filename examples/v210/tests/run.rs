@@ -8,6 +8,7 @@
 mod process;
 
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -21,7 +22,7 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_time::{IndexMath, Mxl, Rate};
 use mxl_sys::{LIBMXL_PATH, Libmxl};
 use openraft::{EntryPayload, RaftLogReader};
-use process::{Restarting, Set};
+use process::{Engines, Restarting, Set, lines, ops_code, ops_get};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_mfdk-example-v210")
@@ -60,6 +61,25 @@ const SECOND: u64 = 25;
 /// one line from the grain [`Sources::diverge`] names on. Both flows
 /// exist once [`Sources::start`] returns: the output's geometry follows
 /// the input's flow, which an engine reads at start.
+/// The definition of source flow `id`.
+fn source(id: &str) -> FlowDef {
+    FlowDef {
+        id: id.into(),
+        label: id.into(),
+        group_hint: format!("source:{id}"),
+        lateness: None,
+        rate: rate(),
+        essence: Essence::Video {
+            media_type: "video/v210".into(),
+            width: WIDTH,
+            height: HEIGHT,
+            scan: Scan::Progressive,
+            colorspace: "BT709".into(),
+            transfer: "SDR".into(),
+        },
+    }
+}
+
 struct Sources {
     stop: Arc<AtomicBool>,
     from: Arc<AtomicU64>,
@@ -76,22 +96,7 @@ impl Sources {
             // SAFETY: the path holds the domain runtime's libmxl.
             let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
             let domain = Domain::open(&libmxl, &dir).unwrap();
-            let def = |id: &str| FlowDef {
-                id: id.into(),
-                label: id.into(),
-                group_hint: format!("source:{id}"),
-                lateness: None,
-                rate: rate(),
-                essence: Essence::Video {
-                    media_type: "video/v210".into(),
-                    width: WIDTH,
-                    height: HEIGHT,
-                    scan: Scan::Progressive,
-                    colorspace: "BT709".into(),
-                    transfer: "SDR".into(),
-                },
-            };
-            let mut writers = [SOURCE, OTHER].map(|id| domain.grain_writer(&def(id)).unwrap());
+            let mut writers = [SOURCE, OTHER].map(|id| domain.grain_writer(&source(id)).unwrap());
             created.send(()).unwrap();
             let mxl = Mxl::new(&libmxl);
             let mut next = mxl.index_at(rate(), mxl.now());
@@ -248,6 +253,154 @@ fn a_lockstep_set_of_three_on_one_picture_raises_no_verdict() {
     assert!(built.iter().all(|b| *b == built[0]), "{built:?}");
     for k in 0..3 {
         assert_eq!(verdicts(&set, k), [], "engine {k}");
+    }
+}
+
+// A followed input that is absent holds the lane: each engine has
+// started, live on its supervisor's heartbeat, and its /status names the
+// input pending, its /delivering each output pending and its start hold
+// series reads 1. Each turns ready only once the first start's wait has
+// passed. With one engine stopped the other two stay ready; a lone one
+// is not. Engines started again with their stores do not wait again;
+// once the input's flow runs the lane builds, the hold ends, and no
+// engine turns unready while its lane starts.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_pending_followed_input_holds_the_lane() {
+    let set = set("held", [SOURCE; 3]);
+    let spawned = Instant::now();
+    let mut engines = Engines(set.engines.iter().map(spawn).collect());
+    let mut ops: Vec<String> = engines
+        .0
+        .iter()
+        .map(|(_, lines)| listening(lines))
+        .collect();
+    for addr in &ops {
+        let absent = |s: &serde_json::Value| s["startHold"]["inputs"][0]["cause"] == "absent";
+        let status = page(addr, "/status", absent);
+        assert_eq!(
+            status["startHold"]["reason"], "inputs_pending",
+            "{status:#}"
+        );
+        assert_eq!(
+            status["startHold"]["inputs"][0]["name"], "src",
+            "{status:#}"
+        );
+        page(addr, "/status", |s| s["lifecycle"] == "held");
+        let delivering = page(addr, "/delivering", |d| d["outputs"][0]["pending"] == true);
+        assert_eq!(delivering["outputs"][0]["name"], PORT, "{delivering:#}");
+        let metrics = ops_get(addr, "/metrics");
+        assert!(metrics.contains(&format!("{START_HELD} 1\n")), "{metrics}");
+        assert_eq!(ops_code(addr, "/startupz"), Some(200));
+        assert_eq!(ops_code(addr, "/readyz"), Some(503));
+    }
+    // Not before the wait has passed.
+    thread::sleep((spawned + Duration::from_secs(110)).saturating_duration_since(Instant::now()));
+    for addr in &ops {
+        assert_eq!(ops_code(addr, "/readyz"), Some(503));
+    }
+    for (_, lines) in &engines.0 {
+        said_line(lines, "mfdk: ready");
+    }
+    assert!(spawned.elapsed() >= Duration::from_secs(120));
+    // Two of three hold a majority through T_unready and beyond.
+    let stop = |engines: &mut Engines, k: usize| {
+        engines.0[k].0.kill().unwrap();
+        engines.0[k].0.wait().unwrap();
+    };
+    stop(&mut engines, 1);
+    thread::sleep(Duration::from_secs(7));
+    for k in [0, 2] {
+        assert_eq!(ops_code(&ops[k], "/readyz"), Some(200), "engine {k}");
+    }
+    // Alone, an engine turns unready, and stays live.
+    stop(&mut engines, 2);
+    page_code(&ops[0], "/readyz", 503);
+    assert_eq!(ops_code(&ops[0], "/livez"), Some(200));
+    for k in [1, 2] {
+        engines.0[k] = spawn(&set.engines[k]);
+        ops[k] = listening(&engines.0[k].1);
+    }
+    for k in [1, 2] {
+        said_line(&engines.0[k].1, "mfdk: ready");
+    }
+    page_code(&ops[0], "/readyz", 200);
+    for (_, lines) in &engines.0 {
+        lines.try_iter().for_each(drop);
+    }
+    let _sources = Sources::start(&set.dir.join("mxl"));
+    for (_, lines) in &engines.0 {
+        said_line(
+            lines,
+            "mfdk: the lane builds on its followed inputs at tick ",
+        );
+    }
+    for (k, ((_, lines), addr)) in engines.0.iter().zip(&ops).enumerate() {
+        let status = page(addr, "/status", |s| s["lifecycle"] == "producing");
+        assert!(status.get("startHold").is_none(), "{status:#}");
+        let metrics = ops_get(addr, "/metrics");
+        assert!(metrics.contains(&format!("{START_HELD} 0\n")), "{metrics}");
+        let unready: Vec<String> = lines
+            .try_iter()
+            .filter(|l| l == "mfdk: not ready")
+            .collect();
+        assert!(unready.is_empty(), "engine {k}: {unready:?}");
+    }
+    engines.end();
+}
+
+/// An engine of `b`, its records read on a thread of their own.
+fn spawn(b: &process::Booking) -> (std::process::Child, mpsc::Receiver<String>) {
+    // Not `Set::spawn`, which waits for the member flows a held lane does
+    // not write.
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let lines = lines(&mut child);
+    (child, lines)
+}
+
+/// The address of the ops listener an engine's `lines` say it bound.
+fn listening(lines: &mpsc::Receiver<String>) -> String {
+    let listener = "mfdk: ops listener on ";
+    said_line(lines, listener)[listener.len()..].to_owned()
+}
+
+const START_HELD: &str = r#"mfdk_replica_start_held{reason="inputs_pending"}"#;
+
+/// The page at `path` once `ok` holds of it, read every 50 ms; panics
+/// after [`STUCK`].
+fn page(addr: &str, path: &str, ok: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let text = ops_get(addr, path);
+        let page = serde_json::from_str(&text).unwrap_or_default();
+        if ok(&page) {
+            return page;
+        }
+        assert!(Instant::now() < deadline, "{path}: {text}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until `path` at `addr` answers `code`; panics after [`STUCK`].
+fn page_code(addr: &str, path: &str, code: u16) {
+    let deadline = Instant::now() + STUCK;
+    while ops_code(addr, path) != Some(code) {
+        assert!(Instant::now() < deadline, "{path} never answered {code}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The first line of `lines` that starts with `prefix`; panics after
+/// [`STUCK`].
+fn said_line(lines: &mpsc::Receiver<String>, prefix: &str) -> String {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(l) if l.starts_with(prefix) => return l,
+            Ok(_) => {}
+            Err(e) => panic!("no {prefix:?}: {e}"),
+        }
     }
 }
 
