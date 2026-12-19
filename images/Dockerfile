@@ -16,7 +16,9 @@
 #                   base FLAVOUR_BASE names; SMOKE_BASE=flavour puts the
 #                   smoke targets on it
 #   builder         Rust and clang for both linux-gnu triples, a sysroot
-#                   per triple and qemu-user for the other arch
+#                   per triple and qemu-user for the other arch; with
+#                   TRIPLES the host's alone, the sysroot of the host
+#                   triple only
 
 # The base of the accelerator flavour, which the caller supplies by
 # digest, and the base of the smoke targets: runtime or flavour.
@@ -283,6 +285,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-unknown-linux-gnu-clang 
 FROM builder-tools AS builder-c
 
 ARG MFDK_SOURCE_REV
+ARG TRIPLES="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
@@ -293,7 +296,7 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
  && install -D -m 0755 /target/release/mfdk /out/bin/mfdk
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=mfdk-builder-target,target=/target \
-    for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do \
+    for t in $TRIPLES; do \
       CARGO_TARGET_DIR=/target cargo +1.100.1 build --release --locked --target "$t" \
         -p mfdk-c -p mfdk-libm -p mfdk-c-harness --lib; \
       crates/mfdk-c/install.sh "/target/$t/release" "/out/sysroot/$t/opt/mfdk"; \
@@ -311,14 +314,23 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
 # The builder. Each triple's sysroot holds that arch's domain runtime
 # under opt/mxl and the C libraries under opt/mfdk; /opt/mxl is the
 # native one, and QEMU_LD_PREFIX names the other arch's sysroot, which
-# qemu-user looks in before the root.
+# qemu-user looks in before the root. Given no domain runtime for the
+# other arch, the builder holds no sysroot for it, and that arch's
+# linker refuses with why.
 FROM builder-tools AS builder
 
 COPY --from=domain-runtime-x86_64 / /opt/mfdk/sysroot/x86_64-unknown-linux-gnu/opt/mxl/
 COPY --from=domain-runtime-aarch64 / /opt/mfdk/sysroot/aarch64-unknown-linux-gnu/opt/mxl/
 COPY --from=builder-c /out/ /opt/mfdk/
-RUN case $(uname -m) in x86_64) other=aarch64 ;; aarch64) other=x86_64 ;; esac \
- && ln -s "/opt/mfdk/sysroot/$(uname -m)-unknown-linux-gnu/opt/mxl" /opt/mxl \
+RUN host=$(uname -m) \
+ && case $host in x86_64) other=aarch64 ;; aarch64) other=x86_64 ;; esac \
+ && ln -s "/opt/mfdk/sysroot/$host-unknown-linux-gnu/opt/mxl" /opt/mxl \
  && ln -s /opt/mfdk/bin/mfdk /usr/local/bin/mfdk \
- && ln -s "$other-unknown-linux-gnu" /opt/mfdk/sysroot/emulated
+ && if [ -e "/opt/mfdk/sysroot/$other-unknown-linux-gnu/opt/mxl/lib/libmxl.so.1" ]; then \
+      ln -s "$other-unknown-linux-gnu" /opt/mfdk/sysroot/emulated; \
+    else \
+      rm -r "/opt/mfdk/sysroot/$other-unknown-linux-gnu" \
+   && printf '#!/bin/sh\necho "mfdk-builder: this builder holds the %s domain runtime only; a build for %s needs the builder of images/build.sh builder" >&2\nexit 1\n' \
+        "$host" "$other" > "/usr/local/bin/$other-unknown-linux-gnu-clang"; \
+    fi
 ENV QEMU_LD_PREFIX=/opt/mfdk/sysroot/emulated

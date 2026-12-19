@@ -254,16 +254,26 @@ fn a_runner_built_with_the_offline_index_math_is_refused() {
     );
 }
 
+// Emulation without a sysroot is refused before anything compiles,
+// whether QEMU_LD_PREFIX is unset or names no directory, as in a
+// builder for one arch.
 #[test]
 fn emulation_without_a_sysroot_is_an_error() {
     let tmp = repository();
     let dir = tmp.path();
-    let out = Command::new(env!("CARGO_BIN_EXE_mfdk"))
-        .env_remove("QEMU_LD_PREFIX")
-        .args(["bless", "--dry-run", "--base", "main", "--manifest-path"])
-        .arg(dir.join("Cargo.toml"))
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("QEMU_LD_PREFIX"));
+    for prefix in [None, Some(dir.join("no-sysroot"))] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_mfdk"));
+        match &prefix {
+            Some(p) => c.env("QEMU_LD_PREFIX", p),
+            None => c.env_remove("QEMU_LD_PREFIX"),
+        };
+        let out = c
+            .args(["bless", "--dry-run", "--base", "main", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{prefix:?}: {stderr}");
+        assert!(stderr.contains("QEMU_LD_PREFIX"), "{prefix:?}: {stderr}");
+    }
 }

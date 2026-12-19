@@ -120,12 +120,12 @@ pub(crate) fn bless(options: &Options) -> Result<u8, Fail> {
     }
     if options.all
         && triples.iter().any(|t| *t != host.triple)
-        && std::env::var_os("QEMU_LD_PREFIX").is_none()
+        && std::env::var_os("QEMU_LD_PREFIX").is_none_or(|p| !Path::new(&p).is_dir())
     {
         return Err(Fail(
             2,
             "--arch all runs the other arch's binary under emulation, which needs \
-             QEMU_LD_PREFIX naming a sysroot of that arch with its glibc and libstdc++ \
+             QEMU_LD_PREFIX naming the directory of a sysroot of that arch with its glibc and libstdc++ \
              and the domain runtime's libmxl under opt/mxl/lib; or run --arch host"
                 .into(),
         ));
