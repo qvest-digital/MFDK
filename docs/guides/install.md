@@ -133,6 +133,7 @@ flow](../concepts/goldens.md#the-bless-flow). `cargo test --locked` in
 
 ## Next
 
-[Examples](../../examples/README.md) lists the example functions and
+[Your first function](first-function.md) changes `demo` and blesses its
+rows. [Examples](../../examples/README.md) lists the example functions and
 the commands that build and test them. [Build an image](build.md) packs
 one into a container image.
