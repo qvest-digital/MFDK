@@ -180,6 +180,31 @@ fn three_lockstep_engines_form_a_set() {
     }
 }
 
+// Once formed() returns, the leader's newest configuration has one half
+// and is applied, so a majority's logs hold it and any two engines elect
+// without slot 0. Slot 0 grows the set through a joint configuration
+// whose old half is slot 0 alone: two engines whose newest one is that
+// never elect once slot 0 stops.
+#[test]
+fn a_formed_set_holds_one_half_on_a_majority() {
+    let set = Set::of("unbounded", 3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let m = replicas[leader(&replicas)].raft.metrics().borrow().clone();
+    let halves = m.membership_config.membership().get_joint_config();
+    assert_eq!(halves.len(), 1, "a joint configuration: {halves:?}");
+    let at = *m.membership_config.log_id();
+    assert!(at <= m.last_applied, "{at:?} not applied");
+    let holding = replicas
+        .iter()
+        .filter(|r| log(r).iter().any(|e| Some(e.log_id) == at))
+        .count();
+    assert!(2 * holding > replicas.len(), "{holding} of 3 hold {at:?}");
+    for r in replicas {
+        r.stop();
+    }
+}
+
 // A learner that reports another config hash, a replica of another
 // booking, is never promoted: the leader stays the one voter while both
 // learners are in its configuration, the one of its own hash caught up.
