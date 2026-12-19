@@ -35,9 +35,11 @@ output.
   outputs are equal bit for bit and hashed per unit, L2 outputs compute
   alike but not bit for bit and are not hashed:
   [Unit hashes](docs/concepts/verification.md#unit-hashes).
-- **class-3:** a component that carries content from tick to tick in its
-  signal state, which a joining replica takes from a donor and replays
-  from: [A class-3 join](docs/concepts/joins.md#a-class-3-join).
+- **class-1, class-3:** a `stateless` component, which a joining
+  replica starts on from a snapshot, and an `unbounded` one, which
+  carries content from tick to tick in its signal state that a joiner
+  takes from a donor:
+  [Join classes](docs/concepts/joins.md#join-classes).
 
 ## What it gives a function
 

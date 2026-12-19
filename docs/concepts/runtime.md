@@ -82,11 +82,14 @@ defaults are where the chart and the image put them:
 
 The domain's rate and block come from the descriptor, a parameter taken
 at the booking's value. A singleton's schedule has the margin below,
-hold 0, window 0 and J 0. C is the declared `computeUs`, which holds at the
-largest block, scaled to the booked block B and rounded up: `C(B) =
-computeUs x B / B_max`, with `B_max` the top of the block parameter's
-range, or the literal block. The bound and the withhold of each tick,
-and the W the output flows publish, follow from it. Each output writes
+and its hold D, contact window w and J are 0. C is the declared
+`computeUs`, which holds at the largest block, scaled to the booked
+block B and rounded up: `C(B) = computeUs x B / B_max`, with `B_max`
+the top of the block parameter's range, or the literal block. The
+bound and the withhold of each tick, and the write lateness W the
+output flows publish
+([Flows of the process](mxl-io.md#flows-of-the-process)), follow from
+it. Each output writes
 the flow id `io.json` gives its port, its geometry resolved from the
 booking's config, labelled `<function> <port>` with the group hint
 `<function>:<port>`. The first tick is due at least 50 ms after the
