@@ -41,6 +41,13 @@ jobs:
       - name: Lint probes
         run: python3 .github/scripts/lint_probes.py
 
+      # An intra-doc link that does not resolve, or that public docs aim at
+      # a private item, fails here instead of rendering as plain text.
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --workspace --locked
+
       # An RT priority limit of 49, a nice limit of 40 and no memlock limit
       # let the RT set-up tests take SCHED_FIFO, nice -20 and lock memory;
       # without them they see only the refusals, which they also run with

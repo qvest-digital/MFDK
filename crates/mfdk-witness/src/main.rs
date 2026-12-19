@@ -39,8 +39,8 @@
 //! `MFDK_OPS_LISTEN`, `0.0.0.0:9090` when unset ([`mfdk_obs`]).
 
 use std::process::ExitCode;
+use std::ptr;
 use std::sync::Arc;
-use std::{mem, ptr};
 
 use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{events, log};
@@ -96,7 +96,10 @@ fn peers(list: &str) -> Result<Vec<Peer>, String> {
 fn tls() -> Result<(TlsAcceptor, TlsConnector), String> {
     // ring builds with a C compiler alone, musl's included; its provider
     // has no post-quantum key exchange.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
     let provider = Arc::new(ring::default_provider());
     let (cert, key, ca) = (
         var("MFDK_TLS_CERT")?,
@@ -123,23 +126,6 @@ fn params() -> Result<Params, String> {
         timing: START,
         draw: mfdk_replica::fresh,
     })
-}
-
-/// Blocks SIGTERM, SIGINT and SIGHUP on the calling thread, before any
-/// other thread exists, so every thread inherits the mask and only
-/// [`signal`] takes them.
-fn block_signals() -> libc::sigset_t {
-    // SAFETY: `set` is initialised by sigemptyset before any other call
-    // reads it; pthread_sigmask copies it.
-    unsafe {
-        let mut set = mem::zeroed::<libc::sigset_t>();
-        libc::sigemptyset(&mut set);
-        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, s);
-        }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
-        set
-    }
 }
 
 /// Whether a signal of `set` arrived within [`TURN`].
@@ -368,7 +354,7 @@ fn main() -> ExitCode {
         ("namespace", &env("MFDK_NAMESPACE")),
         ("pod", &env("MFDK_POD_NAME")),
     ]);
-    let signals = block_signals();
+    let signals = mfdk_replica::depart::block_signals();
     let params = match params() {
         Ok(p) => p,
         Err(e) => return refuse(78, &e),
@@ -411,7 +397,10 @@ fn main() -> ExitCode {
     health.drain();
     series.sample(&w, &health, "draining");
     log(events::SIGNAL, "signal, departing", Value::Null);
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
     let provider = Arc::new(ring::default_provider());
     let api = |e: &dyn std::fmt::Display| {
         let msg = format!("departure: the API: {e}");

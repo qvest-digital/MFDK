@@ -177,7 +177,10 @@ fn guard<M: IndexMath + Copy>(
 /// its verdict is in, withholds each tick nobody handed over by its last
 /// instant, and reports what became of every tick handed over.
 #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a struct for them would have this one use"
+)]
 fn commit<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
     margin: &AtomicU64,

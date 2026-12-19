@@ -232,7 +232,7 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
         #[automatically_derived]
         impl #k::declare::Parameters for #name {}
 
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "a function need not use the Param const of every parameter")]
         impl #name {
             #(#consts)*
         }
@@ -887,9 +887,9 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             const NAME: &'static str = #name;
             const COMPUTE_VERSION: u32 = #version;
 
-            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrow, reason = "the probe's autoref picks Found or Missing")]
             fn mfdk_snapshot() -> bool {
-                #[allow(unused_imports)]
+                #[allow(unused_imports, reason = "the probe uses one of the two traits")]
                 use #k::signal::probe::{Found as _, Missing as _};
                 (&#k::signal::probe::Probe::<#ident>::new())
                     .mfdk_probe()
@@ -942,9 +942,9 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
                 #ident::mfdk_process(self, t, p)
             }
 
-            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrow, reason = "the probe's autoref picks Found or Missing")]
             fn mfdk_signal(&mut self) -> ::core::option::Option<&mut dyn #k::signal::Snapshot> {
-                #[allow(unused_imports)]
+                #[allow(unused_imports, reason = "the probe uses one of the two traits")]
                 use #k::signal::probe::{Found as _, Missing as _};
                 (&#k::signal::probe::Probe::<#ident>::new())
                     .mfdk_probe()

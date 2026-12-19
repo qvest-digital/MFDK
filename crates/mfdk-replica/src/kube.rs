@@ -589,7 +589,10 @@ mod tests {
     }
 
     fn provider() -> Arc<CryptoProvider> {
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
     }
 
