@@ -10,15 +10,21 @@ publish = false
 [dependencies]
 base64 = "0.23"
 http-body-util = "0.1.5"
-hyper = { version = "1.13", features = ["http1", "http2", "server"] }
+hyper = { version = "1.13", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1.22", features = ["http1", "http2", "server-auto", "tokio"] }
 jsonschema = { version = "0.66", default-features = false }
 mfdk-describe = { path = "../mfdk-describe" }
+mfdk-obs = { path = "../mfdk-obs" }
 mfdk-replica = { path = "../mfdk-replica" }
 ring = "0.17"
 serde_json = "1"
-tokio = { version = "1", features = ["net", "rt"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
+# ring builds with a C compiler alone.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The issuer is reached from an image that carries no CA bundle.
+webpki-roots = "1"
 
 [dev-dependencies]
+rcgen = "0.14"
 hyper = { version = "1.13", features = ["client", "http1", "http2"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

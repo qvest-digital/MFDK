@@ -218,6 +218,7 @@ and not written. A line stdout refuses is counted in
 | `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
 | `audit` | info | a request to the command API, its principal and outcome; `kind` is `audit` and no rate limit applies |
+| `auth.issuer_failed` | warn | the issuer's keys could not be fetched; the keys held keep verifying |
 
 ### A function's log records
 
