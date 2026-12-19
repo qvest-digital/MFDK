@@ -307,3 +307,30 @@ fn a_cursor_reads_back_as_written_and_only_so() {
         assert_eq!(Cursor::parse(bad), None, "{bad}");
     }
 }
+
+// An audit record names who sent a write and what became of it, a
+// refusal before any identity included.
+#[test]
+fn an_audit_record_names_the_sender_and_the_outcome() {
+    let p = Principal {
+        iss: "https://issuer.test".into(),
+        sub: "u1".into(),
+        client_id: "mfdk".into(),
+        roles: vec!["operator".into()],
+        ..Principal::default()
+    };
+    let scheduled = json!({"id": "ab", "status": "scheduled"});
+    let r = audit_record("set", Some(&p), 202, &scheduled);
+    assert_eq!(
+        r,
+        json!({"target": "set", "id": "ab", "status": 202, "outcome": "scheduled",
+               "issuer": "https://issuer.test", "subject": "u1", "client": "mfdk",
+               "roles": ["operator"]})
+    );
+    let refused = json!({"code": "unauthenticated", "status": 401});
+    let r = audit_record("ab:cancel", None, 401, &refused);
+    assert_eq!(
+        (&r["outcome"], &r["subject"]),
+        (&json!("unauthenticated"), &Value::Null)
+    );
+}

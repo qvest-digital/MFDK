@@ -27,6 +27,7 @@ pub mod oidc;
 pub mod openapi;
 pub mod problem;
 pub mod signin;
+pub mod token;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -450,7 +451,7 @@ impl Api {
     }
 
     /// `GET /commands/{id}`, `POST /commands/{id}:cancel` or `POST
-    /// /commands/{name}`.
+    /// /commands/{name}`; each POST leaves an audit record.
     async fn command<B: Backend>(
         &self,
         backend: &B,
@@ -460,6 +461,30 @@ impl Api {
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
         let principal = self.authenticate.principal(&method, req.headers()).await;
+        let sender = principal.clone();
+        let response = self
+            .answer(backend, in_flight, req, target, principal)
+            .await;
+        if method == Method::POST {
+            let body = response.body().clone().collect().await;
+            let body = body.map(|b| b.to_bytes()).unwrap_or_default();
+            let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let status = response.status().as_u16();
+            let record = audit_record(target, sender.as_ref(), status, &body);
+            mfdk_obs::log::audit("command", record);
+        }
+        response
+    }
+
+    async fn answer<B: Backend>(
+        &self,
+        backend: &B,
+        in_flight: &AtomicUsize,
+        req: HttpRequest<Incoming>,
+        target: &str,
+        principal: Option<Principal>,
+    ) -> Response<Full<Bytes>> {
+        let method = req.method().clone();
         let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
             None => None,
             Some(Ok(k)) if !k.is_empty() && k.len() <= MAX_KEY => Some(k.to_owned()),
@@ -551,6 +576,27 @@ const VIEWER_ROLE: &str = "viewer";
 
 /// The role a request that preempts a lock needs beside the command's.
 const PREEMPT_ROLE: &str = "preempt";
+
+/// The audit record of a POST to `target` by `principal`, answered
+/// `status` with `body`: a record's status or a problem's code is its
+/// outcome.
+pub fn audit_record(
+    target: &str,
+    principal: Option<&Principal>,
+    status: u16,
+    body: &Value,
+) -> Value {
+    json!({
+        "target": target,
+        "id": body["id"],
+        "status": status,
+        "outcome": body["status"].as_str().or(body["code"].as_str()),
+        "issuer": principal.map(|p| &p.iss),
+        "subject": principal.map(|p| &p.sub),
+        "client": principal.map(|p| &p.client_id),
+        "roles": principal.map(|p| &p.roles),
+    })
+}
 
 /// What an [`Authenticator`] answers with, later.
 pub type Answer<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
