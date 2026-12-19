@@ -1935,6 +1935,8 @@ pub struct Extension {
     name: String,
     content_affecting: bool,
     hooks: Option<&'static dyn Hooks>,
+    version: Option<String>,
+    package: Option<String>,
 }
 
 impl Extension {
@@ -1943,7 +1945,36 @@ impl Extension {
             name: name.to_owned(),
             content_affecting: true,
             hooks: None,
+            version: None,
+            package: None,
         }
+    }
+
+    /// The Cargo package the extension is, by `env!("CARGO_PKG_NAME")` and
+    /// `env!("CARGO_PKG_VERSION")` in its own crate. The lock pins that
+    /// version and the checksum `Cargo.lock` records for it.
+    pub fn package(mut self, name: &str, version: &str) -> Self {
+        self.package = Some(name.to_owned());
+        self.version = Some(version.to_owned());
+        self
+    }
+
+    /// The extension's version, which changes whenever the content it
+    /// computes changes; the lock pins it. A content-affecting extension
+    /// without one is refused at start.
+    pub fn version(mut self, version: &str) -> Self {
+        self.version = Some(version.to_owned());
+        self
+    }
+
+    /// The version the extension declares.
+    pub fn version_of(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// The Cargo package the extension declares.
+    pub fn package_of(&self) -> Option<&str> {
+        self.package.as_deref()
     }
 
     /// The extension changes no content, so it stays out of the
@@ -1975,6 +2006,8 @@ impl fmt::Debug for Extension {
             .field("name", &self.name)
             .field("content_affecting", &self.content_affecting)
             .field("hooks", &self.hooks.is_some())
+            .field("version", &self.version)
+            .field("package", &self.package)
             .finish()
     }
 }
@@ -1986,7 +2019,11 @@ impl PartialEq for Extension {
             (Some(a), Some(b)) => std::ptr::addr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        self.name == other.name && self.content_affecting == other.content_affecting && hooks
+        self.name == other.name
+            && self.content_affecting == other.content_affecting
+            && self.version == other.version
+            && self.package == other.package
+            && hooks
     }
 }
 
@@ -2641,6 +2678,10 @@ impl Describe {
         let mut extensions = Vec::new();
         for (i, e) in self.extensions.iter().enumerate() {
             name(&format!("/extensions/{i}/name"), &e.name)?;
+            if e.version.as_deref() == Some("") {
+                let at = format!("/extensions/{i}/version");
+                return Err(DescribeError::new(at, "the version is empty"));
+            }
             extensions.push(json!({"name": e.name, "contentAffecting": e.content_affecting}));
         }
         once(
@@ -3360,7 +3401,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 34] = [
+        let cases: [(Declare, &str); 35] = [
             (
                 |d| {
                     d.roles(&[]);
@@ -3565,6 +3606,12 @@ mod tests {
                         .extension(Extension::new("x"));
                 },
                 "/extensions/1",
+            ),
+            (
+                |d| {
+                    d.extension(Extension::new("x").version(""));
+                },
+                "/extensions/0/version",
             ),
             (
                 |d| {

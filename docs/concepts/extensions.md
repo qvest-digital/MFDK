@@ -50,7 +50,8 @@ leaves that extension unstopped, the others stop, and the process exits
 | `stop` | 5 s |
 
 The drains share one budget, `T_drain`, 20 s; each gets what is left of
-it. A drain that runs past it is logged, and the stops go on.
+it. A drain that runs past it is logged and goes on while the stops run;
+the drains not yet called are skipped.
 `configure` receives its section as JSON text: `{}`, until a
 configuration source fills it.
 
@@ -68,10 +69,16 @@ configuration source fills it.
 
 ## Content
 
-An extension that changes content enters the compatibility key by name.
-The lock pins no extension version yet, so a content-affecting extension
-refuses the start with exit 78. `not_content_affecting()` declares one
-that does not.
+An extension that changes content enters the compatibility key by name
+and by its pin in the lock: the version it declares and, for a Cargo
+package, the checksum or git commit `Cargo.lock` records. `package(env!("CARGO_PKG_NAME"),
+env!("CARGO_PKG_VERSION"))` in the extension's own crate declares both;
+`version(v)` declares a version alone. The version must change whenever
+the content the extension computes changes, since replicas of equal
+pins run as peers. A path package has no checksum or commit, so a change
+to its code under the same version keeps the key. A content-affecting extension that declares no
+version refuses the start with exit 78. `not_content_affecting()`
+declares one that changes no content.
 
 ## Devices
 

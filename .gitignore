@@ -11,5 +11,8 @@
 # Locally built knowledge graph
 graphify-out/
 
+# Python bytecode of the CI scripts
+__pycache__/
+
 # The library chart packaged beside a fixture chart for helm template.
 /chart/fixtures/*/charts/

@@ -13,13 +13,14 @@
 use crate::codec::escape_pointer;
 use crate::declare::{AsValue, Commands, Rational, State, Vocabulary};
 use crate::describe::Kind;
-use crate::describe::{self, Component, Describe, DescribeError, Rate, StateClass};
+use crate::describe::{self, Component, Describe, DescribeError, Extension, Rate, StateClass};
 use crate::jcs;
-use crate::key;
+use crate::key::{self, ExtensionPin};
 use crate::signal::{CORE_COPY_BYTES_PER_S, CORE_MAX_BYTES};
 use crate::vocab::{Docs, Refs, Type, VocabError};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -696,9 +697,13 @@ pub fn provisional(descriptor: &Value) -> Vec<String> {
 }
 
 /// The lock of the descriptor whose bytes are `descriptor`: their digest,
-/// each command's digest, and the key components the descriptor fixes.
-/// Bytes that are no JSON have no lock.
-pub fn lock(descriptor: &[u8]) -> Result<Value, serde_json::Error> {
+/// each command's digest, the key components the descriptor fixes and,
+/// when there are any, the extension `pins`. Bytes that are no JSON have
+/// no lock.
+pub fn lock(
+    descriptor: &[u8],
+    pins: &BTreeMap<String, ExtensionPin>,
+) -> Result<Value, serde_json::Error> {
     let parsed: Value = serde_json::from_slice(descriptor)?;
     let commands: Map<String, Value> = parsed["components"][0]["commands"]
         .as_object()
@@ -708,12 +713,23 @@ pub fn lock(descriptor: &[u8]) -> Result<Value, serde_json::Error> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(json!({
+    let mut lock = json!({
         "format": LOCK_FORMAT,
         "descriptor": sha256(descriptor),
         "commands": commands,
         "key": key::key_components(&parsed),
-    }))
+    });
+    if !pins.is_empty() {
+        let pins: Map<String, Value> = pins
+            .iter()
+            .map(|(name, p)| {
+                let pin = json!({"version": p.version, "digest": p.digest});
+                (name.clone(), pin)
+            })
+            .collect();
+        lock["extensions"] = pins.into();
+    }
+    Ok(lock)
 }
 
 /// A lock that is not the lock of the descriptor it ships with.
@@ -728,15 +744,92 @@ impl std::fmt::Display for LockMismatch {
 
 impl std::error::Error for LockMismatch {}
 
-/// Compares a lock's bytes with the lock of the descriptor's bytes.
-pub fn check_lock(lock_bytes: &[u8], descriptor: &[u8]) -> Result<(), LockMismatch> {
-    let lock = lock(descriptor).map_err(|_| LockMismatch)?;
+/// Compares a lock's bytes with the lock of the descriptor's bytes and the
+/// extension pins the lock holds, and returns those pins.
+pub fn check_lock(
+    lock_bytes: &[u8],
+    descriptor: &[u8],
+) -> Result<BTreeMap<String, ExtensionPin>, LockMismatch> {
+    let shipped: Value = serde_json::from_slice(lock_bytes).map_err(|_| LockMismatch)?;
+    let mut pins = BTreeMap::new();
+    for (name, pin) in shipped["extensions"].as_object().into_iter().flatten() {
+        let version = pin["version"].as_str().filter(|v| !v.is_empty());
+        let version = version.ok_or(LockMismatch)?;
+        let digest = pin["digest"].as_str().map(str::to_owned);
+        let pin = ExtensionPin {
+            version: version.to_owned(),
+            digest,
+        };
+        pins.insert(name.clone(), pin);
+    }
+    let lock = lock(descriptor, &pins).map_err(|_| LockMismatch)?;
     let expected = jcs::to_vec(&lock).expect("a lock holds no number");
     if lock_bytes == expected {
-        Ok(())
+        Ok(pins)
     } else {
         Err(LockMismatch)
     }
+}
+
+/// The pin of each extension of `extensions` that declares a version: the
+/// version and, for a Cargo package, the digest the `Cargo.lock` in `dir`
+/// or the nearest directory above it records.
+pub fn pins(
+    extensions: &[Extension],
+    dir: &Path,
+) -> Result<BTreeMap<String, ExtensionPin>, String> {
+    let mut pins = BTreeMap::new();
+    let mut cargo_lock = None;
+    for e in extensions {
+        let Some(version) = e.version_of() else {
+            continue;
+        };
+        let digest = match e.package_of() {
+            None => None,
+            Some(package) => {
+                if cargo_lock.is_none() {
+                    let path = dir
+                        .ancestors()
+                        .map(|d| d.join("Cargo.lock"))
+                        .find(|p| p.is_file())
+                        .ok_or_else(|| format!("no Cargo.lock in or above {}", dir.display()))?;
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    cargo_lock = Some(text);
+                }
+                let text = cargo_lock.as_deref().unwrap_or_default();
+                locked_digest(text, package, version)
+                    .ok_or_else(|| format!("Cargo.lock has no package {package} {version}"))?
+            }
+        };
+        let pin = ExtensionPin {
+            version: version.to_owned(),
+            digest,
+        };
+        pins.insert(e.name().to_owned(), pin);
+    }
+    Ok(pins)
+}
+
+/// The digest `Cargo.lock`'s text records for `package` at `version`: the
+/// checksum of a registry package, `sha256:<hex>`, the commit of a git
+/// package, `git:<commit>`, `None` for a path package, and no answer when
+/// the package is not in it.
+fn locked_digest(cargo_lock: &str, package: &str, version: &str) -> Option<Option<String>> {
+    cargo_lock.split("[[package]]").skip(1).find_map(|entry| {
+        let field = |key: &str| {
+            entry.lines().find_map(|l| {
+                let value = l.strip_prefix(key)?.trim().strip_prefix("= \"")?;
+                value.strip_suffix('"')
+            })
+        };
+        (field("name ") == Some(package) && field("version ") == Some(version)).then(|| {
+            let commit = field("source ")
+                .and_then(|s| s.strip_prefix("git+")?.rsplit_once('#'))
+                .map(|(_, commit)| format!("git:{commit}"));
+            field("checksum ").map(|c| format!("sha256:{c}")).or(commit)
+        })
+    })
 }
 
 /// The entries that differ between two descriptors, one line each: `+` an
@@ -785,7 +878,10 @@ pub fn check<F: Component>(dir: &Path, bless: bool) -> Result<(), String> {
         ));
     }
     let bytes = jcs::to_vec(&first).map_err(|e| e.to_string())?;
-    let lock = lock(&bytes).expect("the descriptor's own bytes");
+    let mut d = Describe::default();
+    F::describe(&mut d);
+    let pins = pins(d.extensions(), dir)?;
+    let lock = lock(&bytes, &pins).expect("the descriptor's own bytes");
     let lock = jcs::to_vec(&lock).expect("a lock holds no number");
     let (descriptor_path, lock_path) = (dir.join(DESCRIPTOR_FILE), dir.join(LOCK_FILE));
     if bless {
@@ -823,6 +919,80 @@ pub fn assert_current<F: Component>(dir: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pin(version: &str, digest: Option<&str>) -> ExtensionPin {
+        ExtensionPin {
+            version: version.into(),
+            digest: digest.map(str::to_owned),
+        }
+    }
+
+    // The lock carries the pins, and the check hands back exactly the
+    // pins of a lock whose other members match the descriptor; a lock
+    // without pins has no extensions member, as before.
+    #[test]
+    fn a_lock_round_trips_its_extension_pins() {
+        let bytes = br#"{"function":{"computeVersion":1},"extensions":[{"name":"dsp"}]}"#;
+        let pins = BTreeMap::from([
+            ("dsp".to_owned(), pin("1.2.0", Some("sha256:ab"))),
+            ("probe".to_owned(), pin("3", None)),
+        ]);
+        let locked = jcs::to_vec(&lock(bytes, &pins).unwrap()).unwrap();
+        assert_eq!(check_lock(&locked, bytes), Ok(pins));
+        let bare = lock(bytes, &BTreeMap::new()).unwrap();
+        assert!(bare.get("extensions").is_none());
+        let bare = jcs::to_vec(&bare).unwrap();
+        assert_eq!(check_lock(&bare, bytes), Ok(BTreeMap::new()));
+        let other = br#"{"function":{"computeVersion":2},"extensions":[{"name":"dsp"}]}"#;
+        assert_eq!(check_lock(&locked, other), Err(LockMismatch));
+        let empty = BTreeMap::from([("dsp".to_owned(), pin("", None))]);
+        let empty = jcs::to_vec(&lock(bytes, &empty).unwrap()).unwrap();
+        assert_eq!(check_lock(&empty, bytes), Err(LockMismatch));
+    }
+
+    // A pin takes the declared version and, for a Cargo package, the
+    // digest Cargo.lock records: a registry package's checksum, a git
+    // package's commit, so two commits at one version pin apart, and for a
+    // path package none. An extension without a version has no pin, and a
+    // package Cargo.lock does not hold is an error.
+    #[test]
+    fn pins_come_from_the_declaration_and_cargo_lock() {
+        let dir = std::env::temp_dir().join(format!("mfdk-pins-{}", std::process::id()));
+        let crate_dir = dir.join("function");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let cargo_lock = "version = 4\n\n\
+            [[package]]\nname = \"dsp\"\nversion = \"1.2.0\"\n\
+            source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+            checksum = \"ab12\"\n\n\
+            [[package]]\nname = \"probe\"\nversion = \"0.1.0\"\n\n\
+            [[package]]\nname = \"tap\"\nversion = \"0.2.0\"\n\
+            source = \"git+https://example.com/tap?rev=c0ffee#c0ffee11\"\n";
+        std::fs::write(dir.join("Cargo.lock"), cargo_lock).unwrap();
+        let extensions = [
+            Extension::new("dsp").package("dsp", "1.2.0"),
+            Extension::new("probe").package("probe", "0.1.0"),
+            Extension::new("tap").package("tap", "0.2.0"),
+            Extension::new("c").version("3"),
+            Extension::new("bare"),
+        ];
+        let want = BTreeMap::from([
+            ("dsp".to_owned(), pin("1.2.0", Some("sha256:ab12"))),
+            ("probe".to_owned(), pin("0.1.0", None)),
+            ("tap".to_owned(), pin("0.2.0", Some("git:c0ffee11"))),
+            ("c".to_owned(), pin("3", None)),
+        ]);
+        assert_eq!(pins(&extensions, &crate_dir), Ok(want));
+        let moved = cargo_lock.replace("#c0ffee11", "#c0ffee22");
+        std::fs::write(dir.join("Cargo.lock"), moved).unwrap();
+        let tap = pins(&extensions[2..3], &crate_dir).unwrap();
+        assert_eq!(tap["tap"], pin("0.2.0", Some("git:c0ffee22")));
+        let missing = [Extension::new("dsp").package("dsp", "2.0.0")];
+        assert_eq!(
+            pins(&missing, &crate_dir),
+            Err("Cargo.lock has no package dsp 2.0.0".into())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn admission_holds_each_bound_at_its_edge() {
