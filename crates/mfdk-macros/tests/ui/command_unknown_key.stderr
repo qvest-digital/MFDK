@@ -1,4 +1,4 @@
-error: unknown key; expected one of `name`, `keys`, `affects`, `effect`, `timing`, `lock`, `role`, `ui`
+error: unknown key; expected one of `name`, `keys`, `affects`, `effect`, `quantise`, `timing`, `lock`, `role`, `ui`
  --> tests/ui/command_unknown_key.rs:3:12
   |
 3 |     #[mfdk(prepare = true)]

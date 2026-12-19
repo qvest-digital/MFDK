@@ -132,10 +132,29 @@ alike.
 ## Cancel and locks
 
 A cancel is a command of the framework, `mfdk.cancel`, whose arguments
-are its target's id. The leader stamps it at the earliest instant, and
-admission decides it in log order: it removes its target when the
-target is still pending and applies after it, and is refused
-`too_late` otherwise. The target's outcome is then `cancelled`.
+are its target's id. The leader refuses one whose arguments are not an
+id (`malformed`), and stamps the others at the earliest instant, also
+when the pending set is full, since a cancel frees room. Admission
+claims the target in log order when it is still pending and applies
+after the cancel, and refuses the cancel `too_late` otherwise.
+
+The cancel then waits in the timeline at its own apply point, like any
+command. When the timeline reaches it, it removes its target if the
+target applies after it, and the target's outcome is `cancelled`;
+otherwise the target applied first and the cancel is `too_late`. A
+cancel committed past its apply point is held unresolved and decided
+like any late command:
+
+```text
+cancel at C, target at A, C < A
+  held in time           --> at C: the target is removed, cancelled
+  late, some voter
+  applied it in time     --> stands: a replica that held it past C
+                             diverges, as for any command
+  late, none applied it  --> restamped to C' > C
+                             C' < A: the target is removed, cancelled
+                             C' >= A: the target applied, too_late
+```
 
 A command declared `lock: scheduled` and requested for an instant locks
 the keys it sets from its admission. Admission refuses every other
@@ -146,7 +165,7 @@ preempt.
 ```mermaid
 stateDiagram-v2
     [*] --> Held: scheduled command admitted
-    Held --> Held: a restamp moves it to the new apply point
+    Held --> Held: a restamp moves it, before the decision's own floor passes it
     Held --> [*]: an entry whose floor P passes the apply point
     Held --> [*]: the command voided or cancelled
 ```

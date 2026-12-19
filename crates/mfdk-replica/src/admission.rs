@@ -314,6 +314,10 @@ impl Admission {
         for (position, (envelope, stamp)) in commands.iter().enumerate() {
             let slot = (stamp.apply_at, index, position as u32);
             let seen = self.seen(envelope);
+            if envelope.name == CANCEL && envelope.cancels().is_none() {
+                out.push((envelope.id, Admitted::Refused("malformed")));
+                continue;
+            }
             if let Some(target) = envelope.cancels() {
                 let outcome = match seen {
                     Some(seen) => seen,

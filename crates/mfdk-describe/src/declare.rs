@@ -245,6 +245,7 @@ pub struct Command {
     /// The outputs the command affects; `None` for every output.
     pub affects: Option<Vec<String>>,
     pub effect: Effect,
+    pub quantise: Quantise,
     pub timing: Timing,
     pub lock: Lock,
     pub role: Role,
@@ -291,6 +292,15 @@ pub enum Late {
     #[default]
     Earliest,
     Reject,
+}
+
+/// The grid a command's apply point is quantised to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Quantise {
+    /// The start of a tick of the reference essence, the first at or
+    /// after the instant asked for.
+    #[default]
+    Tick,
 }
 
 /// What a command does to the values under its keys.
@@ -358,7 +368,7 @@ impl Command {
     }
 
     /// The command's entry in the vocabulary form: `args`, `keys`,
-    /// `effect`, `timing`, `lock` and `role` with their defaults written, `affects`
+    /// `effect`, `quantise`, `timing`, `lock` and `role` with their defaults written, `affects`
     /// when declared, and with [`Docs::Include`] `ui` and `description`.
     /// Keys, outputs and modes are written in order, each once, so an
     /// entry does not depend on the order they were declared in.
@@ -377,6 +387,8 @@ impl Command {
             Effect::Step => "step",
         };
         entry.insert("effect".to_owned(), effect.into());
+        let Quantise::Tick = self.quantise;
+        entry.insert("quantise".to_owned(), json!({"mode": "tick"}));
         let mut modes = self.timing.modes.clone();
         modes.sort();
         modes.dedup();
@@ -978,6 +990,7 @@ mod tests {
             keys: vec!["/program".into(), "/preview".into(), "/program".into()],
             affects: Some(vec!["pgm".into(), "aux".into()]),
             effect: Effect::default(),
+            quantise: Quantise::default(),
             timing: Timing {
                 modes: vec![ApplyMode::Relative, ApplyMode::Immediate],
                 ..Timing::default()
@@ -997,6 +1010,7 @@ mod tests {
                 "keys": ["/preview", "/program"],
                 "affects": ["aux", "pgm"],
                 "effect": "set",
+                "quantise": {"mode": "tick"},
                 "timing": {"modes": ["immediate", "relative"], "maxAheadMs": 300000, "late": "earliest"},
                 "lock": "none",
                 "role": "operator",

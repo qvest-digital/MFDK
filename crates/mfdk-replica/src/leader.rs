@@ -46,6 +46,8 @@ pub enum Refused {
     ScheduleFull,
     /// Larger than an envelope may be, so no entry holds it.
     TooLarge,
+    /// A cancel whose arguments are not a command id.
+    Malformed,
     /// Asked for an instant below the earliest the set can make, under
     /// `late: reject`; the earliest is given.
     TooSoon { earliest: u64 },
@@ -64,6 +66,7 @@ impl Refused {
             Refused::NotEnabled => "command_unavailable",
             Refused::ScheduleFull => "schedule_full",
             Refused::TooLarge => "too_large",
+            Refused::Malformed => "malformed",
             Refused::TooSoon { .. } => "too_soon",
             Refused::TooFarAhead => "too_far_ahead",
             Refused::Expired => "expired",
@@ -122,10 +125,14 @@ pub struct Leader {
 }
 
 impl Leader {
-    pub fn new(lead: Lead) -> Leader {
+    /// The write path of a leader stamping with `lead`, and stamping and
+    /// deciding commands under `decls`: how far ahead each may lie,
+    /// whether it sets or steps, and whether it locks. A command without a
+    /// declaration is a `set` 300 s ahead at most.
+    pub fn new(lead: Lead, decls: Decls) -> Leader {
         Leader {
             lead,
-            decls: Decls::new(),
+            decls,
             queue: VecDeque::new(),
             term: 0,
             build: 0,
@@ -136,13 +143,6 @@ impl Leader {
             granted: Vec::new(),
             liveness: None,
         }
-    }
-
-    /// Stamps and decides commands under `decls` from now on: how far
-    /// ahead each may lie, whether it sets or steps, and whether it locks.
-    /// A command without a declaration is a `set` 300 s ahead at most.
-    pub fn declare(&mut self, decls: Decls) {
-        self.decls = decls;
     }
 
     fn decl(&self, name: &str) -> Decl {
@@ -162,6 +162,9 @@ impl Leader {
     pub fn receive(&mut self, envelope: Envelope) -> Result<(), Refused> {
         if crate::entry::size(&envelope) > crate::entry::MAX_ENVELOPE {
             return Err(Refused::TooLarge);
+        }
+        if envelope.name == CANCEL && envelope.cancels().is_none() {
+            return Err(Refused::Malformed);
         }
         self.queue.push_back(envelope);
         Ok(())
@@ -240,7 +243,8 @@ impl Leader {
             } else {
                 (stamp.apply_at, index, position)
             };
-            if !admission.has_room(e, &slot, &envelope) {
+            // A cancel takes no room: it frees its target's.
+            if envelope.name != CANCEL && !admission.has_room(e, &slot, &envelope) {
                 turn.refused.push((envelope.id, Refused::ScheduleFull));
                 continue;
             }
@@ -370,9 +374,7 @@ impl Leader {
                     late: envelope.late,
                     restamps: commands.restamps(slot),
                     applied: false,
-                    released: self.decl(&envelope.name).lock
-                        && scheduled
-                        && !commands.admission().holds_lock(slot),
+                    released: self.decl(&envelope.name).lock && scheduled && slot.0 < floor,
                     keys: &own,
                 };
                 verdicts[position] = verdict(&c, later.iter().map(|k| &k[..]), restamp_at);
@@ -770,8 +772,12 @@ mod tests {
     }
 
     fn leader() -> Leader {
+        declared(Decls::new())
+    }
+
+    fn declared(decls: Decls) -> Leader {
         let rate = Rate::new(50, 1).unwrap();
-        Leader::new(Lead::new(&Harness, rate, 30 * MS))
+        Leader::new(Lead::new(&Harness, rate, 30 * MS), decls)
     }
 
     fn contact() -> Contact {
@@ -988,7 +994,10 @@ mod tests {
             c.follow(Change::Committed(&entry), now);
         };
         let rate = Rate::new(50, 1).unwrap();
-        let mut l = Leader::new(Lead::new(&Harness, rate, 4 * S + 4 * MS));
+        let mut l = Leader::new(
+            Lead::new(&Harness, rate, 4 * S + 4 * MS),
+            Default::default(),
+        );
         let video = Splice {
             output: 0,
             rate,
@@ -1060,12 +1069,11 @@ mod tests {
     // bound; past its expiry. A cancel is stamped under no digest.
     #[test]
     fn a_turn_stamps_each_mode_under_the_commands_timing() {
-        let mut l = leader();
         let day = Decl {
             max_ahead: 86_400 * S,
             ..Decl::default()
         };
-        l.declare(Decls::from([("far".to_string(), day)]));
+        let mut l = declared(Decls::from([("far".to_string(), day)]));
         let mut c = contact();
         let mut a = Admission::default();
         let all = vec![("cut".to_string(), [1; 32]), ("far".to_string(), [1; 32])];
@@ -1144,6 +1152,171 @@ mod tests {
         assert_eq!(turn.entries.len(), 2);
     }
 
+    // A cancel whose arguments are not a command id never reaches the log.
+    // A full set still takes a cancel, which frees room, while it refuses
+    // a command `schedule_full`.
+    #[test]
+    fn a_full_set_takes_a_cancel_and_a_malformed_one_is_refused() {
+        let mut l = leader();
+        let mut c = contact();
+        let mut a = Admission::default();
+        let enable = Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: Body::EnableCommands(cut()),
+        };
+        a.admit(1, &enable, &Decls::new()).unwrap();
+        let mut index = 2;
+        let far = NOW + 3600 * S;
+        let small = envelope(101, None, NOW, 0);
+        while a.has_room(NOW, &(far, index, 0), &small) {
+            let big = envelope(9, None, NOW, 60_000);
+            let args = if a.has_room(NOW, &(far, index, 0), &big) {
+                60_000
+            } else {
+                0
+            };
+            let mut batch = Batch::new(0, 0);
+            let stamp = crate::entry::Stamp {
+                apply_at: far,
+                floor: 0,
+                lead: 0,
+                late_by: 0,
+                term: 1,
+            };
+            batch
+                .push(envelope(index as u8, None, NOW, args), stamp)
+                .unwrap();
+            a.admit(index, &batch.finish(), &Decls::new()).unwrap();
+            index += 1;
+        }
+        let cancel = |args| {
+            let mut e = envelope(100, None, NOW, 0);
+            (e.name, e.digest, e.args) = (CANCEL.into(), [0; 32], args);
+            e
+        };
+        assert_eq!(l.receive(cancel(vec![2; 3])), Err(Refused::Malformed));
+        l.receive(envelope(101, None, NOW, 0)).unwrap();
+        l.receive(cancel(vec![2; 16])).unwrap();
+        let turn = l.turn(&Harness, &mut c, &a, &[&cut()], 1, index, NOW);
+        let refused = (CommandId([101; 16]), Refused::ScheduleFull);
+        assert_eq!(turn.refused, [refused]);
+        let stamped = turn.entries.iter().flat_map(|e| match &e.body {
+            Body::Commands(commands) => commands.iter().map(|(e, _)| e.id).collect(),
+            _ => Vec::new(),
+        });
+        assert_eq!(stamped.collect::<Vec<_>>(), [CommandId([100; 16])]);
+    }
+
+    // The leader decides a late command by its declaration. One that
+    // locks and was scheduled is voided `activation_late` once the
+    // decision's floor passed it, which released its lock. One that a
+    // later `set` on its key reverts is voided `superseded`, while a later
+    // `step` leaves it to be restamped. A late cancel is restamped like
+    // any command.
+    #[test]
+    fn a_late_command_is_decided_by_its_declaration() {
+        use openraft::{CommittedLeaderId, EntryPayload, LogId};
+
+        use crate::entry::Void;
+        use crate::state::State;
+        use crate::store::Change;
+
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let verdicts = |later_sets: bool| {
+            let keyed = |key: &str, lock, set| Decl {
+                keys: vec![key.into()],
+                set,
+                lock,
+                ..Decl::default()
+            };
+            let decls = Decls::from([
+                ("lk".to_string(), keyed("/l", true, true)),
+                ("cut".to_string(), keyed("/k", false, true)),
+                ("later".to_string(), keyed("/k", false, later_sets)),
+            ]);
+            let names = ["lk", "cut", "later", "free"];
+            let digests: Vec<_> = names.iter().map(|n| (n.to_string(), [1; 32])).collect();
+            let mut commands =
+                Commands::new(digests.iter().cloned().collect(), [0; 32], decls.clone());
+            let mut l = declared(decls);
+            let mut c = contact();
+            let at = NOW + 20 * MS;
+            let stamped = |envelopes: Vec<Envelope>, apply_at| {
+                let mut batch = Batch::new(NOW, NOW);
+                for e in envelopes {
+                    let stamp = crate::entry::Stamp {
+                        apply_at,
+                        floor: NOW,
+                        lead: 0,
+                        late_by: 0,
+                        term: 1,
+                    };
+                    batch.push(e, stamp).unwrap();
+                }
+                batch.finish()
+            };
+            let named = |id, name: &str| {
+                let mut e = envelope(id, None, NOW, 0);
+                e.name = name.into();
+                e
+            };
+            let mut locked = named(1, "lk");
+            locked.requested = When::Absolute(at);
+            let mut cancel = named(3, CANCEL);
+            (cancel.digest, cancel.args) = ([0; 32], vec![5; 16]);
+            let log = [
+                (
+                    1,
+                    Entry {
+                        e_ns: NOW,
+                        floor_ns: NOW,
+                        body: Body::EnableCommands(digests),
+                    },
+                ),
+                (2, stamped(vec![named(5, "free")], at + 100 * MS)),
+                (3, stamped(vec![locked, named(2, "cut"), cancel], at)),
+                (4, stamped(vec![named(4, "later")], at + MS)),
+            ];
+            for (index, entry) in &log {
+                commands
+                    .apply(id(*index), Some(&entry.encode().unwrap()))
+                    .unwrap();
+            }
+            let raft = openraft::Entry::<crate::TypeConfig> {
+                log_id: id(3),
+                payload: EntryPayload::Normal(log[2].1.encode().unwrap()),
+            };
+            c.follow(Change::Committed(&raft), at);
+            c.set_processed(Some(at + 10 * MS), None);
+            let keys = |e: &Envelope| match e.name.as_str() {
+                "lk" => vec!["/l".to_string()],
+                CANCEL => vec![],
+                _ => vec!["/k".to_string()],
+            };
+            let decided = l.decide(&Harness, &mut c, &commands, &log, keys, 1, NOW);
+            let [decision] = &decided[..] else {
+                panic!("{decided:?}");
+            };
+            assert!(at < decision.floor_ns, "the floor passed the lock");
+            let Body::Decide { index: 3, verdicts } = &decision.body else {
+                panic!("{decision:?}");
+            };
+            let restamped = |v: &Verdict| matches!(v, Verdict::Restamp { .. });
+            let kinds: Vec<_> = verdicts
+                .iter()
+                .map(|v| if restamped(v) { None } else { Some(*v) })
+                .collect();
+            kinds
+        };
+        let void = |why| Some(Verdict::Void(why));
+        assert_eq!(
+            verdicts(true),
+            [void(Void::ActivationLate), void(Void::Superseded), None]
+        );
+        assert_eq!(verdicts(false), [void(Void::ActivationLate), None, None]);
+    }
+
     // An entry this voter holds unresolved and nobody applied is decided
     // once every engine processed past its apply point, not before: its
     // command is restamped with the extra lead, the decision moves it in
@@ -1162,7 +1335,7 @@ mod tests {
         };
         let mut l = leader();
         let mut c = contact();
-        let mut commands = Commands::new(cut().into_iter().collect(), [0; 32]);
+        let mut commands = Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
         let enable = Entry {
             e_ns: 0,
             floor_ns: 0,
@@ -1203,7 +1376,7 @@ mod tests {
             commands: Some((slot, slot)),
         }));
         assert!(decide(&mut c, &commands).is_empty(), "a fault falls on it");
-        let mut taken = Commands::new(cut().into_iter().collect(), [0; 32]);
+        let mut taken = Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
         for (index, entry) in [(1, &enable), (2, &command)] {
             taken
                 .apply(id(index), Some(&entry.encode().unwrap()))
@@ -1260,7 +1433,7 @@ mod tests {
                 void: Some((crate::decide::Stage::Process, a_v)),
             },
         };
-        let mut commands = Commands::new(cut().into_iter().collect(), [0; 32]);
+        let mut commands = Commands::new(cut().into_iter().collect(), [0; 32], Default::default());
         commands.apply(id, Some(&void.encode().unwrap())).unwrap();
         let raft = openraft::Entry::<crate::TypeConfig> {
             log_id: id,
@@ -1383,7 +1556,7 @@ mod tests {
             };
             batch.push(envelope(1, None, e, 0), stamp).unwrap();
             let log = [(2, batch.finish())];
-            let mut l = Leader::new(Lead::new(&Harness, rate, 30 * MS));
+            let mut l = Leader::new(Lead::new(&Harness, rate, 30 * MS), Default::default());
             let (entries, _) = l.faults(&Harness, &mut c, &log, |_, _| true, 1, e);
             assert_eq!(entries.len(), 1, "estimate at index {i}");
         }

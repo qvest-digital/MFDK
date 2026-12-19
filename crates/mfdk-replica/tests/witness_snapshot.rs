@@ -68,7 +68,7 @@ const MS: u64 = 1_000_000;
 #[tokio::test]
 async fn an_engine_snapshot_far_past_the_witness_memory_installs_in_a_small_heap() {
     const STATE: u64 = 256 << 20;
-    let mut c = Commands::new(BTreeMap::new(), [1; 32]);
+    let mut c = Commands::new(BTreeMap::new(), [1; 32], Default::default());
     let timing = Timing {
         w: 30 * MS,
         g: 9 * MS,

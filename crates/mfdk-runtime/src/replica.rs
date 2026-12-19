@@ -366,6 +366,7 @@ impl Replica {
         let commands = Live(Arc::new(Mutex::new(Commands::new(
             known.clone(),
             s.replica.config_hash,
+            Default::default(),
         ))));
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
         let network = Network::new(connector.clone(), endpoint.clone());
@@ -510,7 +511,10 @@ impl Replica {
             }
             let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
             if leader.as_ref().is_none_or(|(t, _)| *t != term) {
-                *leader = Some((term, Leader::new(Lead::new(math, tick_rate, lead_min))));
+                *leader = Some((
+                    term,
+                    Leader::new(Lead::new(math, tick_rate, lead_min), Default::default()),
+                ));
             }
             let Some((_, leader)) = leader.as_mut() else {
                 continue;
@@ -751,7 +755,7 @@ impl Replica {
 
     /// Seeds a replay of this replica's log ([`Replay::seed`]).
     pub fn seed(&self) -> Result<Option<Replay>, mfdk_replica::Error> {
-        let empty = Commands::new(self.known.clone(), self.config_hash);
+        let empty = Commands::new(self.known.clone(), self.config_hash, Default::default());
         Replay::seed(&self.store, empty)
     }
 

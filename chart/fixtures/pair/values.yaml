@@ -20,7 +20,7 @@ mfdk:
   component:
     name: "pair"
     replicas: 3
-  descriptorDigest: "sha256:5fcbfca42011487b22244ee6c524cbae25fc2ae02178b3d8d93384a1a819ed0d"
+  descriptorDigest: "sha256:b751d7488c3b5bc026bd813ce2ce44e3f205eaff116305808d4aaf718b908b27"
   devices: []
   function: "pair"
   hardRtDomains: 0

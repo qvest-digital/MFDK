@@ -58,7 +58,7 @@ fn engines_that_join_by_replay_commit_the_same_count() {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_joiner_on_a_snapshot_of_another_config_is_refused() {
     let set = Set::new("hash", 3, false);
-    let other = Commands::new(BTreeMap::new(), [9; 32]).encode();
+    let other = Commands::new(BTreeMap::new(), [9; 32], Default::default()).encode();
     snapshot(&set, &other);
     refused(&set.engines[1].run(), "another config hash");
 }
@@ -106,7 +106,7 @@ fn a_joiner_on_a_command_digest_it_lacks_is_refused() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_running_joiner_sent_a_snapshot_of_another_config_exits_78() {
-    let other = Commands::new(BTreeMap::new(), [9; 32]);
+    let other = Commands::new(BTreeMap::new(), [9; 32], Default::default());
     refused_on_receipt("sent-snapshot", other, None);
 }
 

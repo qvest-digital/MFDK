@@ -972,7 +972,7 @@ mod tests {
             rate,
             ticks: 1,
         };
-        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS));
+        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS), Default::default());
         let now = 50 * MS;
         for t in (TICK.due..=now).step_by(PERIOD as usize) {
             for c in &mut cs {
@@ -1073,7 +1073,7 @@ mod tests {
             .collect();
         assert_eq!(committing, [false, false, true]);
         let rate = Rate::new(50, 1).unwrap();
-        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS));
+        let mut leader = Leader::new(Lead::new(&Harness, rate, 30 * MS), Default::default());
         let (verdicts, _) = leader.verify(&cs[0], 3, done);
         for (index, v) in (3..).zip(&verdicts) {
             let raft = openraft::Entry {
@@ -1274,7 +1274,11 @@ mod tests {
                 count: 1,
             }],
         };
-        let mut commands = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [0; 32]);
+        let mut commands = Commands::new(
+            BTreeMap::from([("cut".into(), [1; 32])]),
+            [0; 32],
+            Default::default(),
+        );
         let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
         let enable = Body::EnableCommands(vec![("cut".into(), [1; 32])]);
         commands.apply(id(1), Some(&body(enable))).unwrap();

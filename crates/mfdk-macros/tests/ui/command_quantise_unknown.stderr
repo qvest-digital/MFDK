@@ -1,0 +1,5 @@
+error: expected one of `tick`
+ --> tests/ui/command_quantise_unknown.rs:3:23
+  |
+3 |     #[mfdk(quantise = exact)]
+  |                       ^^^^^

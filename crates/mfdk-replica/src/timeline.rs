@@ -56,14 +56,14 @@ use openraft::LogId;
 
 use crate::admission::{Admission, Admitted, entry_lacking};
 use crate::decide::Stage;
-use crate::entry::{Body, CommandDigest, CommandId, Decls, Entry, Envelope, Verdict};
+use crate::entry::{Body, CANCEL, CommandDigest, CommandId, Decls, Entry, Envelope, Verdict};
 use crate::report::Fault;
 use crate::state::State;
 use crate::store::Store;
 use crate::{Error, NodeId};
 
 /// The encoding of a [`Commands`] snapshot this build reads and writes.
-pub const SNAPSHOT_FORMAT: u16 = 2;
+pub const SNAPSHOT_FORMAT: u16 = 3;
 
 /// Where a command applies: apply point, log index, position in entry.
 pub type Slot = (u64, u64, u32);
@@ -144,7 +144,13 @@ struct Flight {
     expired: Vec<(Slot, Envelope)>,
     /// The fault Voids whose apply point the take reached, by log index.
     voids: Vec<u64>,
+    /// The cancels the take reached, each with its target when that
+    /// applies after it; the reducer runs neither.
+    cancels: Vec<Cancel>,
 }
+
+/// A cancel at its slot, and its target, when it removes one.
+type Cancel = ((Slot, Envelope), Option<(Slot, Envelope)>);
 
 /// The state from before the commands of the tick at `through`.
 struct Kept {
@@ -415,11 +421,17 @@ pub fn guard(store: &Store, known: BTreeMap<String, CommandDigest>) -> Result<()
 
 impl Commands {
     /// An empty command log for a build that knows the commands `known`,
-    /// of a booking whose config hash is `config_hash`.
-    pub fn new(known: BTreeMap<String, CommandDigest>, config_hash: [u8; 32]) -> Commands {
+    /// of a booking whose config hash is `config_hash`, admitting them
+    /// under `decls`, their keys and locks. Every build that enables one
+    /// digest declares it alike.
+    pub fn new(
+        known: BTreeMap<String, CommandDigest>,
+        config_hash: [u8; 32],
+        decls: Decls,
+    ) -> Commands {
         Commands {
             known,
-            decls: Decls::new(),
+            decls,
             config_hash,
             admission: Admission::default(),
             pending: BTreeMap::new(),
@@ -442,12 +454,6 @@ impl Commands {
             resets: 0,
             applied: 0,
         }
-    }
-
-    /// Admits commands under `decls`, their keys and locks, from now on.
-    /// Every build that enables one digest declares it alike.
-    pub fn declare(&mut self, decls: Decls) {
-        self.decls = decls;
     }
 
     /// The observations and clock verdicts committed so far.
@@ -508,11 +514,36 @@ impl Commands {
                 due.push((slot, envelope));
             }
         }
+        // A cancel removes its target if that applies after it, else it is
+        // too late.
+        let mut cancels = Vec::new();
+        let mut i = 0;
+        while i < due.len() {
+            if due[i].1.name != CANCEL {
+                i += 1;
+                continue;
+            }
+            let cancel = due.remove(i);
+            let target = cancel
+                .1
+                .cancels()
+                .expect("admission refuses a malformed cancel");
+            let target = match due[i..].iter().position(|(_, e)| e.id == target) {
+                Some(j) => Some(due.remove(i + j)),
+                None => {
+                    let mut later = self.pending.iter().filter(|(s, _)| **s > cancel.0);
+                    let slot = later.find(|(_, e)| e.id == target).map(|(s, _)| *s);
+                    slot.and_then(|s| self.pending.remove_entry(&s))
+                }
+            };
+            cancels.push((cancel, target));
+        }
         self.flight = Some(Flight {
             through,
             due: due.clone(),
             expired,
             voids,
+            cancels,
         });
         due
     }
@@ -530,6 +561,7 @@ impl Commands {
             mut due,
             expired,
             voids,
+            cancels,
         } = self.flight.take()?;
         for index in voids {
             if self.voids.remove(&index).is_some() {
@@ -555,6 +587,20 @@ impl Commands {
             self.pending.extend(due.drain(k..));
             slot
         });
+        // A cancel past the faulted command stays, with its target.
+        for ((slot, cancel), target) in cancels {
+            if faulted.is_some_and(|f| slot > f) {
+                self.pending.insert(slot, cancel);
+                self.pending.extend(target);
+            } else if let Some((at, t)) = target {
+                self.restamps.remove(&(at.1, at.2));
+                self.outcomes
+                    .push((at.1, t.id, Admitted::Refused("cancelled")));
+            } else {
+                self.outcomes
+                    .push((slot.1, cancel.id, Admitted::Refused("too_late")));
+            }
+        }
         let before = match state {
             Some(state) => std::mem::replace(&mut self.product, state),
             None if due.is_empty() => Vec::new(),
@@ -1079,37 +1125,31 @@ impl State for Commands {
             return Err(Error::UnknownDigest { command });
         }
         let index = log_id.index;
+        // A decision moves what it restamps, its lock included, before its
+        // own floor and E release and drop what lies below them.
+        if let Body::Decide {
+            index: of,
+            verdicts,
+        } = &entry.body
+        {
+            self.decide(index, *of, verdicts);
+        }
         let outcomes = self.admission.admit(index, &entry, &self.decls)?;
         match entry.body {
             Body::Commands(commands) => {
                 for (position, ((envelope, stamp), (id, admitted))) in
                     commands.into_iter().zip(outcomes).enumerate()
                 {
-                    match admitted {
-                        Admitted::Yes => {
-                            let slot = (stamp.apply_at, index, position as u32);
-                            self.pending.insert(slot, envelope);
-                        }
-                        // Admission found the target pending, so every
-                        // replica that had not taken it out removes it; one
-                        // that had applied it ahead of the cancel.
-                        Admitted::Cancels(target) => match self.pending.remove(&target) {
-                            Some(t) => {
-                                self.restamps.remove(&(target.1, target.2));
-                                let cancelled = Admitted::Refused("cancelled");
-                                self.outcomes.push((target.1, t.id, cancelled));
-                            }
-                            None => self.diverged = true,
-                        },
-                        _ => {}
+                    // A cancel waits at its own apply point, in timeline
+                    // order, and is decided like any command when late.
+                    if let Admitted::Yes | Admitted::Cancels(_) = admitted {
+                        let slot = (stamp.apply_at, index, position as u32);
+                        self.pending.insert(slot, envelope);
                     }
                     self.outcomes.push((index, id, admitted));
                 }
             }
-            Body::Decide {
-                index: of,
-                verdicts,
-            } => self.decide(index, of, &verdicts),
+            Body::Decide { .. } => {}
             Body::FaultVerdict { slot, void } => self.fault_verdict(index, slot, void),
             body => self.observed.apply(&body),
         }
@@ -1124,6 +1164,9 @@ impl State for Commands {
             Some(f) => {
                 let mut all = self.pending.clone();
                 all.extend(f.due.iter().chain(&f.expired).cloned());
+                for (cancel, target) in &f.cancels {
+                    all.extend(std::iter::once(cancel).chain(target).cloned());
+                }
                 taken = all;
                 &taken
             }
@@ -1239,7 +1282,11 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn known() -> Commands {
-        Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [0; 32])
+        known_under(Decls::new())
+    }
+
+    fn known_under(decls: Decls) -> Commands {
+        Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [0; 32], decls)
     }
 
     pub(crate) fn enabled() -> Commands {
@@ -1365,20 +1412,24 @@ pub(crate) mod tests {
         );
     }
 
-    // A cancel admitted ahead of its target removes it from the timeline,
-    // with the outcome `cancelled`; a replica that already took the
-    // target out applied it, and diverges.
+    // A cancel waits at its own apply point and removes its target there
+    // when the target applies after it, with the outcome `cancelled`. A
+    // cancel committed late, after every replica applied its target as a
+    // leader change can make it, is held unresolved; the leader restamps
+    // it past the target, where it is too late, and no replica diverges.
+    // A cancel whose arguments are not a command id is refused at
+    // admission, and the log goes on.
     #[test]
-    fn a_cancel_removes_its_target_from_the_timeline() {
-        let cancel = |id: u8, target: u8, at| {
+    fn a_cancel_removes_its_target_in_timeline_order() {
+        let cancel = |id: u8, args: Vec<u8>, at| {
             let (mut e, s) = command(id, None, at);
-            e.name = crate::entry::CANCEL.into();
+            e.name = CANCEL.into();
             e.digest = [0; 32];
-            e.args = vec![target; 16];
+            e.args = args;
             (e, s)
         };
         let target = body(Body::Commands(vec![command(1, None, 5 * S)]));
-        let cancels = body(Body::Commands(vec![cancel(2, 1, 3 * S)]));
+        let cancels = body(Body::Commands(vec![cancel(2, vec![1; 16], 3 * S)]));
         let mut c = enabled();
         c.apply(at(2), Some(&target)).unwrap();
         c.apply(at(3), Some(&cancels)).unwrap();
@@ -1387,16 +1438,89 @@ pub(crate) mod tests {
             c.take_outcomes(),
             [
                 (2, CommandId([1; 16]), Admitted::Yes),
-                (2, CommandId([1; 16]), Admitted::Refused("cancelled")),
                 (3, CommandId([2; 16]), Admitted::Cancels((5 * S, 2, 0))),
+                (2, CommandId([1; 16]), Admitted::Refused("cancelled")),
             ]
         );
         assert!(!c.diverged());
+
         let mut c = enabled();
         c.apply(at(2), Some(&target)).unwrap();
         assert_eq!(c.advance(5 * S, |_| false, |_| vec![]).len(), 1);
         c.apply(at(3), Some(&cancels)).unwrap();
-        assert!(c.diverged());
+        let late = |i: u64| i == 3;
+        assert!(c.advance(6 * S, late, |_| vec![]).is_empty());
+        assert_eq!(c.pending_of(3).count(), 1, "held for the decision");
+        let restamp = Verdict::Restamp {
+            apply_ns: 7 * S,
+            count: 1,
+        };
+        let verdicts = vec![restamp];
+        c.apply(at(4), Some(&body(Body::Decide { index: 3, verdicts })))
+            .unwrap();
+        assert!(c.advance(u64::MAX, |_| false, |_| vec![]).is_empty());
+        let outcomes = c.take_outcomes();
+        let too_late = (4, CommandId([2; 16]), Admitted::Refused("too_late"));
+        assert_eq!(outcomes.last(), Some(&too_late));
+        assert!(!c.diverged());
+
+        let malformed = body(Body::Commands(vec![cancel(3, vec![1; 3], 3 * S)]));
+        let mut c = enabled();
+        c.apply(at(2), Some(&malformed)).unwrap();
+        let refused = (2, CommandId([3; 16]), Admitted::Refused("malformed"));
+        assert_eq!(c.take_outcomes(), [refused]);
+        assert_eq!(c.advance(u64::MAX, |_| false, |_| vec![]).len(), 0);
+    }
+
+    // A decision restamping a scheduled command that locks moves the
+    // lock and the pending record with it, although its own P and E lie
+    // past the old apply point: a later command on the key is refused
+    // `locked`, and the command can still be cancelled.
+    #[test]
+    fn a_restamp_moves_the_lock_through_the_decide_entry() {
+        let lock = crate::entry::Decl {
+            keys: vec!["/k".into()],
+            lock: true,
+            ..Default::default()
+        };
+        let mut c = known_under(Decls::from([("cut".into(), lock)]));
+        let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
+        c.apply(at(1), Some(&enable)).unwrap();
+        let (mut held, stamp) = command(1, None, 5 * S);
+        held.requested = When::Absolute(5 * S);
+        c.apply(at(2), Some(&body(Body::Commands(vec![(held, stamp)]))))
+            .unwrap();
+        assert!(c.admission().holds_lock(&(5 * S, 2, 0)));
+        let restamp = Verdict::Restamp {
+            apply_ns: 9 * S,
+            count: 1,
+        };
+        let decide = Entry {
+            e_ns: 6 * S,
+            floor_ns: 6 * S,
+            body: Body::Decide {
+                index: 2,
+                verdicts: vec![restamp],
+            },
+        };
+        c.apply(at(3), Some(&decide.encode().unwrap())).unwrap();
+        let moved = (9 * S, 3, 0);
+        assert!(c.admission().holds_lock(&moved));
+        assert_eq!(c.admission().pending_slot(CommandId([1; 16])), Some(moved));
+        let (mut late, stamp) = command(2, None, 8 * S);
+        late.requested = When::Absolute(8 * S);
+        let entry = Entry {
+            e_ns: 6 * S,
+            floor_ns: 6 * S,
+            body: Body::Commands(vec![(late, stamp)]),
+        };
+        c.apply(at(4), Some(&entry.encode().unwrap())).unwrap();
+        let locked = Admitted::Locked {
+            by: CommandId([1; 16]),
+            at: 9 * S,
+        };
+        let outcomes = c.take_outcomes();
+        assert_eq!(outcomes.last(), Some(&(4, CommandId([2; 16]), locked)));
     }
 
     #[test]
@@ -2244,7 +2368,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_snapshot_enabling_a_digest_the_build_lacks_is_refused() {
-        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]), [0; 32]);
+        let mut other = Commands::new(
+            BTreeMap::from([("cut".into(), [2; 32])]),
+            [0; 32],
+            Default::default(),
+        );
         let err = other.decode(&enabled().encode()).unwrap_err();
         assert_eq!(err.exit_code(), 78);
     }
@@ -2255,7 +2383,11 @@ pub(crate) mod tests {
     #[test]
     fn a_snapshot_of_another_config_hash_or_format_is_refused() {
         let snapshot = enabled().encode();
-        let mut other = Commands::new(BTreeMap::from([("cut".into(), [1; 32])]), [9; 32]);
+        let mut other = Commands::new(
+            BTreeMap::from([("cut".into(), [1; 32])]),
+            [9; 32],
+            Default::default(),
+        );
         let err = other.decode(&snapshot).unwrap_err();
         assert!(
             matches!(err, Error::ConfigHash { of: "snapshot" }),
@@ -2407,7 +2539,11 @@ pub(crate) mod tests {
 
     #[test]
     fn an_entry_needing_a_digest_the_build_lacks_stops_the_log_at_apply() {
-        let mut other = Commands::new(BTreeMap::from([("cut".into(), [2; 32])]), [0; 32]);
+        let mut other = Commands::new(
+            BTreeMap::from([("cut".into(), [2; 32])]),
+            [0; 32],
+            Default::default(),
+        );
         let enable = body(Body::EnableCommands(vec![("cut".into(), [1; 32])]));
         let err = other.apply(at(1), Some(&enable)).unwrap_err();
         assert_eq!(err.exit_code(), 78);

@@ -10,6 +10,8 @@
 //! command afterwards. A client that asked to wait for the output
 //! gets its answer only once the output flow consumers read holds the tick
 //! with the apply point.
+//! A cancel moves the same way and is answered once the timeline reaches
+//! it: cancelled, or `too_late` when its target applied first.
 //!
 //! ```text
 //! admitted --held in time--> final --answer--> (revised by a decision)
@@ -60,6 +62,8 @@ struct Waiting {
     fixed: bool,
     /// The apply point last answered.
     answered: Option<u64>,
+    /// A cancel: answered once it takes effect, not at its apply point.
+    cancel: bool,
 }
 
 /// The commands this replica received and has not answered for good.
@@ -74,19 +78,31 @@ impl Answers {
     /// if admitted.
     pub fn admitted(&mut self, id: CommandId, outcome: Admitted, slot: Slot, wait: Wait) {
         match outcome {
-            Admitted::Yes => {
+            Admitted::Yes | Admitted::Cancels(_) => {
                 let w = Waiting {
                     wait,
                     slot,
                     fixed: false,
                     answered: None,
+                    cancel: matches!(outcome, Admitted::Cancels(_)),
                 };
                 self.waiting.insert(id, w);
             }
             Admitted::Duplicate(of) => self.out.push((id, Answer::Duplicate(of))),
             Admitted::Refused(code) => self.out.push((id, Answer::Refused(code))),
             Admitted::Locked { by, at } => self.out.push((id, Answer::Locked { by, at })),
-            Admitted::Cancels(_) => self.out.push((id, Answer::Cancelled)),
+        }
+    }
+
+    /// The cancel `id` took effect at its apply point: it `removed` its
+    /// target, or the target applied first and it is too late.
+    pub fn cancel_took(&mut self, id: CommandId, removed: bool) {
+        if self.waiting.remove(&id).is_some() {
+            let answer = match removed {
+                true => Answer::Cancelled,
+                false => Answer::Refused("too_late"),
+            };
+            self.out.push((id, answer));
         }
     }
 
@@ -178,7 +194,8 @@ impl Answers {
 
     fn answer(&mut self, observed: Option<u64>) {
         for (id, w) in &mut self.waiting {
-            let due = w.fixed
+            let due = !w.cancel
+                && w.fixed
                 && w.answered != Some(w.slot.0)
                 && (w.wait == Wait::Scheduled || observed.is_some_and(|t| w.slot.0 <= t));
             if !due {
@@ -312,10 +329,12 @@ mod tests {
         assert_eq!(a.take(), [(ID, Answer::Scheduled(A))]);
     }
 
-    // A lock refusal names the command holding it; a cancel answers at
-    // once, and its target's answer is revised to `cancelled`.
+    // A lock refusal is answered at once and names the command holding
+    // it. A cancel is answered once it takes effect, not at its apply
+    // point, and its target's answer is revised to `cancelled`; one that
+    // came too late says so.
     #[test]
-    fn locks_and_cancels_are_answered_at_once_and_revise_their_target() {
+    fn a_cancel_is_answered_when_it_takes_effect_and_revises_its_target() {
         let mut a = answers(Wait::Scheduled);
         a.held_in_time(5);
         assert_eq!(a.take(), [(ID, Answer::Scheduled(A))]);
@@ -328,18 +347,24 @@ mod tests {
             (A, 6, 1),
             Wait::Scheduled,
         );
+        a.held_in_time(6);
+        let locked = (holder, Answer::Locked { by: holder, at: A });
+        assert_eq!(a.take(), [locked], "the cancel waits for its effect");
+        a.cancel_took(cancel, true);
         a.cancelled(ID);
         let revised = Answer::Revised(Box::new(Answer::Refused("cancelled")));
-        assert_eq!(
-            a.take(),
-            [
-                (holder, Answer::Locked { by: holder, at: A }),
-                (cancel, Answer::Cancelled),
-                (ID, revised),
-            ]
-        );
+        assert_eq!(a.take(), [(cancel, Answer::Cancelled), (ID, revised)]);
         a.held_in_time(5);
         assert!(a.take().is_empty(), "no longer waiting");
+        let late = CommandId([4; 16]);
+        a.admitted(
+            late,
+            Admitted::Cancels((A, 5, 0)),
+            (A, 7, 0),
+            Wait::Scheduled,
+        );
+        a.cancel_took(late, false);
+        assert_eq!(a.take(), [(late, Answer::Refused("too_late"))]);
     }
 
     #[test]
