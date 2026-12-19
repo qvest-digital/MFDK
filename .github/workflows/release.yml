@@ -1,0 +1,375 @@
+name: release
+
+# A tag vX.Y.Z, which release-please creates, publishes mfdk-runtime,
+# mfdk-witness and mfdk-builder at X.Y.Z, each one OCI index over
+# linux/amd64 and linux/arm64, and the library chart mfdk-chart at X.Y.Z.
+# A pull request that changes what they are built from, and the release
+# pull request, run the same jobs as a dry run: each job pushes to a
+# registry of its own that ends with it, so nothing is published.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/release-please-manifest.json
+      - images/**
+      - domain-runtime/**
+      - chart/mfdk-chart/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Where the images and the chart are published, and the repository the
+  # library chart's witness pods pull from.
+  IMAGES: ghcr.io/qvest-digital
+  CHARTS: oci://ghcr.io/qvest-digital/charts
+
+jobs:
+  # The version, the tree's workspace version, and whether this run
+  # publishes: only at a tag, and only the tag of that version.
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      push: ${{ steps.v.outputs.push }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - id: v
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          push=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            # A tag of another version would publish this tree under it.
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME, but the workspace version is $version"
+              exit 1
+            fi
+            push=true
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+          echo "push=$push" | tee -a "$GITHUB_OUTPUT"
+
+  # libmxl for each arch, natively, from the cache the ci workflow fills.
+  domain-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      # Gives buildx in build.sh the cache service.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+
+      - name: Build
+        run: |
+          domain-runtime/build.sh runtime target/domain-runtime \
+            --cache-from type=gha,scope=domain-runtime-${{ runner.arch }}
+          tar -C target/domain-runtime/opt -cf "$RUNNER_TEMP/domain-runtime.tar" mxl
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: domain-runtime-tar-${{ runner.arch }}
+          path: ${{ runner.temp }}/domain-runtime.tar
+          if-no-files-found: error
+
+  # The runtime and witness images of each arch, built natively and pushed
+  # by digest, then started from the pushed digests: the timecode example
+  # and the C timecode generator on the pushed runtime, and the witness,
+  # through the image smoke.
+  images:
+    needs: [version, domain-runtime]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    # The dry run's registry. A tag run leaves it idle.
+    services:
+      registry:
+        image: registry:3@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+        ports: ["5000:5000"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The host network lets buildkit reach the dry run's registry.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          version: v0.39.1
+          driver-opts: |
+            image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+            network=host
+
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: domain-runtime-tar-${{ runner.arch }}
+          path: target/dr
+
+      - name: Registry
+        env:
+          PUSH: ${{ needs.version.outputs.push }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$PUSH" = true ]; then
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            echo "REGISTRY=$IMAGES" >> "$GITHUB_ENV"
+          else
+            echo "REGISTRY=localhost:5000" >> "$GITHUB_ENV"
+          fi
+
+      - name: Push by digest
+        run: |
+          set -eu
+          tar -C target/dr -xf target/dr/domain-runtime.tar
+          mkdir -p "$RUNNER_TEMP/digests"
+          for image in runtime witness; do
+            images/build.sh "$image" target/dr/mxl \
+              --output "type=image,name=$REGISTRY/mfdk-$image,push-by-digest=true,name-canonical=true,push=true" \
+              --metadata-file "$RUNNER_TEMP/$image.json" \
+              --cache-from type=gha,scope=images-${{ runner.arch }}
+            jq -er '."containerimage.digest"' "$RUNNER_TEMP/$image.json" \
+              | tee "$RUNNER_TEMP/digests/mfdk-$image-${{ runner.arch }}"
+          done
+
+      - name: Smoke
+        run: |
+          set -eu
+          runtime=$REGISTRY/mfdk-runtime@$(cat "$RUNNER_TEMP/digests/mfdk-runtime-${{ runner.arch }}")
+          witness=$REGISTRY/mfdk-witness@$(cat "$RUNNER_TEMP/digests/mfdk-witness-${{ runner.arch }}")
+          for target in smoke-timecode smoke-c; do
+            images/build.sh "$target" target/dr/mxl --load -t "mfdk-$target:release" \
+              --build-arg SMOKE_BASE="$runtime" \
+              --cache-from type=gha,scope=images-${{ runner.arch }}
+          done
+          images/smoke.sh "$runtime" "$witness" mfdk-smoke-timecode:release mfdk-smoke-c:release
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-images-${{ runner.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
+  # The builder of each arch, natively, holding both arches' domain
+  # runtimes, pushed by digest; the pushed image's mfdk names this commit
+  # and its other arch's sysroot is there.
+  builder:
+    needs: [version, domain-runtime]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    services:
+      registry:
+        image: registry:3@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+        ports: ["5000:5000"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          version: v0.39.1
+          driver-opts: |
+            image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+            network=host
+
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: domain-runtime-tar-*
+          path: target/dr
+
+      - name: Registry
+        env:
+          PUSH: ${{ needs.version.outputs.push }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$PUSH" = true ]; then
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            echo "REGISTRY=$IMAGES" >> "$GITHUB_ENV"
+          else
+            echo "REGISTRY=localhost:5000" >> "$GITHUB_ENV"
+          fi
+
+      - name: Push by digest
+        run: |
+          set -eu
+          for arch in X64 ARM64; do
+            mkdir -p "target/dr/$arch"
+            tar -C "target/dr/$arch" -xf "target/dr/domain-runtime-tar-$arch/domain-runtime.tar"
+          done
+          mkdir -p "$RUNNER_TEMP/digests"
+          images/build.sh builder target/dr/${{ runner.arch }}/mxl \
+            --build-context domain-runtime-x86_64=target/dr/X64/mxl \
+            --build-context domain-runtime-aarch64=target/dr/ARM64/mxl \
+            --output "type=image,name=$REGISTRY/mfdk-builder,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$RUNNER_TEMP/builder.json" \
+            --cache-from type=gha,scope=builder-${{ runner.arch }}
+          jq -er '."containerimage.digest"' "$RUNNER_TEMP/builder.json" \
+            | tee "$RUNNER_TEMP/digests/mfdk-builder-${{ runner.arch }}"
+
+      - name: Smoke
+        run: |
+          set -eu
+          builder=$REGISTRY/mfdk-builder@$(cat "$RUNNER_TEMP/digests/mfdk-builder-${{ runner.arch }}")
+          docker run --rm "$builder" sh -euc '
+            grep -qa "$1" "$(command -v mfdk)"
+            test -e /opt/mfdk/sysroot/emulated/opt/mxl/lib/libmxl.so.1' \
+            builder "$(git rev-parse HEAD)"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-builder-${{ runner.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+
+  # One index per image over both arches' digests, created only when every
+  # cell pushed and passed its smoke; a dry run names the digests the
+  # index would hold.
+  publish:
+    needs: [version, images, builder]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: Index
+        env:
+          PUSH: ${{ needs.version.outputs.push }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$PUSH" = true ]; then
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fi
+          for image in mfdk-runtime mfdk-witness mfdk-builder; do
+            refs=
+            for arch in X64 ARM64; do
+              refs="$refs $IMAGES/$image@$(cat "$RUNNER_TEMP/digests/$image-$arch")"
+            done
+            if [ "$PUSH" != true ]; then
+              echo "dry run: $IMAGES/$image:$VERSION over$refs"
+              continue
+            fi
+            # shellcheck disable=SC2086
+            docker buildx imagetools create -t "$IMAGES/$image:$VERSION" $refs
+            platforms=$(docker buildx imagetools inspect --raw "$IMAGES/$image:$VERSION" |
+              jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(" ")')
+            if [ "$platforms" != "amd64 arm64" ]; then
+              echo "::error::$IMAGES/$image:$VERSION holds $platforms"
+              exit 1
+            fi
+            digest=$(docker buildx imagetools inspect "$IMAGES/$image:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+            echo "\`$IMAGES/$image:$VERSION\` \`$digest\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+  # The library chart at the version, whose witness pods run the witness
+  # image just published, pushed and pulled back; a dry run pushes it to a
+  # registry of its own.
+  chart:
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    services:
+      registry:
+        image: registry:3@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+        ports: ["5000:5000"]
+    env:
+      HELM_VERSION: v4.2.2
+      HELM_SHA256: 9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6
+      PUSH: ${{ needs.version.outputs.push }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Helm
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          echo "$HELM_SHA256  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP/bin" --strip-components 1 linux-amd64/helm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Package
+        run: helm package chart/mfdk-chart --version "$VERSION" -d "$RUNNER_TEMP/chart"
+
+      # A function chart generated by this release carries the version as
+      # its chart contract, which the fixtures pin as "0.0.0"; at 2 + W its
+      # witness pods run the witness image of that version.
+      - name: Witness reference
+        run: |
+          set -eu
+          work=$RUNNER_TEMP/timecode
+          cp -r chart/fixtures/timecode "$work"
+          sed -i "s/\"0\.0\.0\"/\"$VERSION\"/" "$work/Chart.yaml" "$work/values.yaml" "$work/values.schema.json"
+          mkdir -p "$work/charts"
+          cp "$RUNNER_TEMP/chart/mfdk-chart-$VERSION.tgz" "$work/charts/"
+          got=$(helm template r "$work" -n ns1 \
+              -f chart/tests/modes/cluster.yaml -f chart/tests/modes/timecode/2w.yaml |
+            sed -n 's/^ *image: *//p' | tr -d '"' | grep mfdk-witness | sort -u)
+          if [ "$got" != "$IMAGES/mfdk-witness:$VERSION" ]; then
+            echo "::error::the chart's witness image is \"$got\", the release pushes $IMAGES/mfdk-witness:$VERSION"
+            exit 1
+          fi
+          echo "witness: $got"
+
+      - name: Push and pull back
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$PUSH" = true ]; then
+            echo "$TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            charts=$CHARTS flags=
+          else
+            charts=oci://localhost:5000/charts flags=--plain-http
+          fi
+          pkg=$RUNNER_TEMP/chart/mfdk-chart-$VERSION.tgz
+          # shellcheck disable=SC2086
+          helm push "$pkg" "$charts" $flags
+          mkdir "$RUNNER_TEMP/pulled"
+          # shellcheck disable=SC2086
+          helm pull "$charts/mfdk-chart" --version "$VERSION" -d "$RUNNER_TEMP/pulled" $flags
+          cmp "$pkg" "$RUNNER_TEMP/pulled/mfdk-chart-$VERSION.tgz"
+          echo "\`$charts/mfdk-chart:$VERSION\`" | tee -a "$GITHUB_STEP_SUMMARY"
