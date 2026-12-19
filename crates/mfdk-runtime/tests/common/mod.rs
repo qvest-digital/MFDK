@@ -175,6 +175,11 @@ impl Set {
         }
     }
 
+    /// Voter `k`'s log address.
+    pub fn log(&self, k: usize) -> &str {
+        &self.voters[k].1
+    }
+
     pub fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
@@ -207,16 +212,18 @@ impl Set {
         config_hash: [u8; 32],
         tai: fn() -> u64,
     ) -> Result<Replica, mfdk_runtime::exit::Exit> {
-        self.engine_with(k, config_hash, tai, self.marker.clone())
+        self.engine_with(k, config_hash, tai, self.marker.clone(), |_| None)
     }
 
-    /// As [`Set::engine_on`], reading `marker` as its bootstrap marker.
+    /// As [`Set::engine_on`], reading `marker` as its bootstrap marker and
+    /// the variables `more` gives, such as an API's from [`api`].
     pub fn engine_with(
         &self,
         k: u32,
         config_hash: [u8; 32],
         tai: fn() -> u64,
         marker: impl Marker + Send + Sync + 'static,
+        more: impl Fn(&str) -> Option<String>,
     ) -> Result<Replica, mfdk_runtime::exit::Exit> {
         let replica = start::Replica {
             witness: self.witness,
@@ -239,7 +246,7 @@ impl Set {
                 "MFDK_TLS_KEY" => self.path("key.pem").display().to_string(),
                 "MFDK_TLS_CA" => self.path("ca.pem").display().to_string(),
                 "MFDK_API_LISTEN" => "127.0.0.1:0".into(),
-                _ => return None,
+                _ => return more(name),
             })
         };
         let descriptor = descriptor(self.class);

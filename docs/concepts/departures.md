@@ -58,10 +58,12 @@ voter in `Contact::leaving`, which the leader passes to
 removed, for as long as the voter holding the list runs, so no leader
 adds it back as a learner though `MFDK_PEERS` still names it. Once an
 unknown `Departure` committed, the leader reads `spec.replicas` as the
-classifier does, again each turn while the API does not answer, and puts
-the voter there too when its slot is at or above it: otherwise a
-scale-in the API missed at SIGTERM would stay outstanding and hold every
-later gated `Departure`.
+classifier does, again while the API does not answer, and puts the
+voter there too when its slot is at or above it: otherwise a scale-in
+the API missed at SIGTERM would stay outstanding and hold every later
+gated `Departure`. One read is in flight at a time, across turns, and a
+turn takes its answer once it came, so a slow API holds up no
+membership change.
 
 ## The gate
 

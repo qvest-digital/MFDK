@@ -112,7 +112,8 @@ const MS: u64 = 1_000_000;
 pub const W_NS: u64 = 8 * MS;
 /// The clock guard g a descriptor declares by default.
 pub const G_NS: u64 = 6 * MS;
-/// How often the leader takes its turn.
+/// How often the leader takes its turn, and the longest a turn waits on
+/// one write.
 const TURN: Duration = Duration::from_millis(100);
 /// The largest hold D, the writer jitter `J_w` and the default skew budget
 /// of a set's merged outputs, in ns.
@@ -770,10 +771,13 @@ impl Replica {
             kube: {
                 #[allow(deprecated)]
                 let provider = Arc::new(ring::default_provider());
-                Kube::from_env(&var, provider).ok().flatten()
+                Kube::from_env(&var, provider).ok().flatten().map(Arc::new)
             },
+            reading: None,
             classified: BTreeSet::new(),
             told: String::new(),
+            resume: 0,
+            writing: None,
         };
         runtime.spawn(async move {
             loop {
@@ -1354,6 +1358,9 @@ pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// The voters and slot ordinals an API read was for, and its answer.
+type Classified = (Vec<(NodeId, u32)>, std::io::Result<depart::Api>);
+
 /// The replica's turn, and the leader's: what forms the set.
 struct Form<M> {
     raft: Raft,
@@ -1399,11 +1406,20 @@ struct Form<M> {
     raise_capped: Arc<AtomicBool>,
     /// The API, inside a cluster: it classifies a committed `unknown`
     /// `Departure` ([`Form::classify`]).
-    kube: Option<Kube>,
+    kube: Option<Arc<Kube>>,
+    /// The API read [`Form::classify`] keeps in flight across turns, with
+    /// the voters and slot ordinals it reads for.
+    reading: Option<tokio::task::JoinHandle<Classified>>,
     /// The voters [`Form::classify`] read the API for.
     classified: BTreeSet<NodeId>,
     /// The API error [`Form::classify`] logged last.
     told: String,
+    /// The peer a turn dials first: the first one the last cut-off turn
+    /// did not reach.
+    resume: usize,
+    /// The `Timing` or `Restart` write in flight, until openraft answers
+    /// it.
+    writing: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl<M: Marker + Send + Sync> Form<M> {
@@ -1419,8 +1435,16 @@ impl<M: Marker + Send + Sync> Form<M> {
     /// time and never added back, though `MFDK_PEERS` names them. A
     /// committed joint configuration, which a leader that lost leadership
     /// leaves, it completes to its new half, adding no learner before
-    /// ([`next_voters`]).
+    /// ([`next_voters`]). openraft answers a write only once it commits
+    /// or is truncated, which one entered after its quorum went silent may
+    /// never be, and the restart rules run at the start of every turn: the
+    /// adds and the change of a turn wait one [`TURN`] between them, from
+    /// the turn's start ([`within`]), as do the Hellos it dials; a step not
+    /// begun by then goes on at the next turn, which dials first the peers
+    /// this one did not reach. The `Timing` or `Restart` write runs on a
+    /// task of its own, one at a time, so no copy of it commits after it.
     async fn turn(&mut self) {
+        let deadline = tokio::time::Instant::now() + TURN;
         if self.rejoined.lock().is_ok_and(|e| e.is_some()) {
             return;
         }
@@ -1470,24 +1494,30 @@ impl<M: Marker + Send + Sync> Form<M> {
             !self.built.load(Ordering::Acquire)
                 && self.exchange.with(|c, now| c.donor(now).is_none())
         });
-        let restamps = match missed {
-            Some(_) => {
-                self.restamps += 1;
-                let lead = lead(&self.timing, self.restamps);
-                log::log(
-                    events::REPLICA_RESTAMPED,
-                    &format!(
-                        "restamped the restart: restamp {}, lead {} ms",
-                        self.restamps,
-                        lead / 1_000_000
-                    ),
-                    serde_json::json!({"restamps": self.restamps, "lead_ns": lead}),
-                );
-                self.restamps
-            }
-            None => 0,
-        };
         if !timing_known || missed.is_some() {
+            // One at a time: a copy entered while an earlier one is in the
+            // log unanswered would commit after it, and the engines reset
+            // at the start of the last `Restart` applied.
+            if self.writing.as_ref().is_some_and(|w| !w.is_finished()) {
+                return;
+            }
+            let restamps = match missed {
+                Some(_) => {
+                    self.restamps += 1;
+                    let lead = lead(&self.timing, self.restamps);
+                    log::log(
+                        events::REPLICA_RESTAMPED,
+                        &format!(
+                            "restamped the restart: restamp {}, lead {} ms",
+                            self.restamps,
+                            lead / 1_000_000
+                        ),
+                        serde_json::json!({"restamps": self.restamps, "lead_ns": lead}),
+                    );
+                    self.restamps
+                }
+                None => 0,
+            };
             // Off the reference grid: the leader's turn runs on the log's
             // runtime, which has no index math, and the entry carries the
             // values every engine holds from its start, so where it applies
@@ -1535,11 +1565,14 @@ impl<M: Marker + Send + Sync> Form<M> {
                 },
             };
             if let Ok(bytes) = entry.encode() {
-                let _ = self.raft.client_write(bytes).await;
+                let raft = self.raft.clone();
+                self.writing = Some(tokio::spawn(async move {
+                    let _ = raft.client_write(bytes).await;
+                }));
             }
             return;
         }
-        self.raise().await;
+        self.raise(deadline).await;
         let membership = m.membership_config.membership().clone();
         self.classify(|v| membership.get_node(&v)).await;
         let configs = membership.get_joint_config();
@@ -1552,12 +1585,22 @@ impl<M: Marker + Send + Sync> Form<M> {
             [_] => &self.peers[..],
             _ => &[],
         };
-        for p in peers {
+        let first = self.resume;
+        for k in (0..peers.len()).map(|i| (first + i) % peers.len()) {
+            // A Hello that hangs ends the turn; the peers after it go
+            // first at the next, so one that never answers holds up no
+            // other.
+            if tokio::time::Instant::now() >= deadline {
+                self.resume = k;
+                break;
+            }
+            let p = &peers[k];
             if self.exchange.peer_of(&p.slot).is_some_and(|id| added(&id)) {
                 continue;
             }
             // Its node id and incarnation are what its Hello says.
-            let Ok(hello) = self.network.hello(&p.slot, &p.log).await else {
+            let Some(Ok(hello)) = within(deadline, self.network.hello(&p.slot, &p.log)).await
+            else {
                 continue;
             };
             if added(&hello.node) {
@@ -1578,7 +1621,7 @@ impl<M: Marker + Send + Sync> Form<M> {
                 slot: hello.slot,
                 incarnation_seq: hello.incarnation_seq,
             };
-            let _ = self.raft.add_learner(hello.node, node, false).await;
+            let _ = within(deadline, self.raft.add_learner(hello.node, node, false)).await;
         }
         let last = m.last_log_index;
         let matched = |id: &NodeId| {
@@ -1607,7 +1650,7 @@ impl<M: Marker + Send + Sync> Form<M> {
             timing_known,
         );
         if let Some(to) = to {
-            let _ = self.raft.change_membership(to, false).await;
+            let _ = within(deadline, self.raft.change_membership(to, false)).await;
         }
     }
 }
@@ -1683,8 +1726,9 @@ impl<M: Marker + Send + Sync> Form<M> {
     /// input flows' floors raise to, up to the allowance: the latest
     /// timing entered is the one raised from, so a raise not yet in force
     /// is not entered again. The set's start checks are not run again
-    /// here; the allowance bounds the write lateness.
-    async fn raise(&mut self) {
+    /// here; the allowance bounds the write lateness. The write shares the
+    /// turn's [`TURN`], cut off at `deadline`.
+    async fn raise(&mut self, deadline: tokio::time::Instant) {
         let now = tai_now();
         let (latest, floors, starting) = {
             let commands = self.commands.get();
@@ -1719,7 +1763,7 @@ impl<M: Marker + Send + Sync> Form<M> {
             },
         };
         if let Ok(bytes) = entry.encode() {
-            let _ = self.raft.client_write(bytes).await;
+            let _ = within(deadline, self.raft.client_write(bytes)).await;
         }
     }
 
@@ -1739,42 +1783,52 @@ impl<M: Marker + Send + Sync> Form<M> {
 
     /// Reads the StatefulSet's `spec.replicas` once for the voters whose
     /// `unknown` `Departure` committed ([`Contact::unclassified`]), as the
-    /// classifier does, again each turn while the API does not answer, and
-    /// scales in each whose slot, `member` names, is at or above it
-    /// ([`Contact::scale_in`]); it is then removed as for a scale-in.
+    /// classifier does, again while the API does not answer, and scales in
+    /// each whose slot, `member` names, is at or above it
+    /// ([`Contact::scale_in`]); it is then removed as for a scale-in. The
+    /// read stays in flight across turns, one at a time, and a turn takes
+    /// its answer once it came: a turn waits on no API, so a slow one holds
+    /// up no membership change.
     async fn classify<'a>(&mut self, member: impl Fn(NodeId) -> Option<&'a Member>) {
-        let Some(kube) = &self.kube else {
+        let Some(kube) = self.kube.clone() else {
             return;
         };
+        if let Some(read) = self.reading.take_if(|r| r.is_finished()) {
+            match read.await {
+                Ok((voters, Ok(api))) => {
+                    for (voter, ordinal) in voters {
+                        self.classified.insert(voter);
+                        if ordinal >= api.replicas {
+                            self.exchange.with(|c, _| c.scale_in(voter));
+                        }
+                    }
+                    self.told.clear();
+                }
+                Ok((_, Err(e))) => {
+                    let e = e.to_string();
+                    if e != self.told {
+                        log::log(
+                            events::DEPARTURE_API,
+                            &format!("departure: the API: {e}"),
+                            Value::Null,
+                        );
+                    }
+                    self.told = e;
+                }
+                Err(_) => {}
+            }
+        }
+        if self.reading.is_some() {
+            return;
+        }
         let unclassified: Vec<(NodeId, u32)> = (self.exchange.with(|c, _| c.unclassified()))
             .into_iter()
             .filter(|v| !self.classified.contains(v))
             .filter_map(|v| Some((v, member(v)?.slot.parse().ok()?)))
             .collect();
-        if unclassified.is_empty() {
-            return;
-        }
-        match kube.statefulset().await {
-            Ok(api) => {
-                for (voter, ordinal) in unclassified {
-                    self.classified.insert(voter);
-                    if ordinal >= api.replicas {
-                        self.exchange.with(|c, _| c.scale_in(voter));
-                    }
-                }
-                self.told.clear();
-            }
-            Err(e) => {
-                let e = e.to_string();
-                if e != self.told {
-                    log::log(
-                        events::DEPARTURE_API,
-                        &format!("departure: the API: {e}"),
-                        Value::Null,
-                    );
-                }
-                self.told = e;
-            }
+        if !unclassified.is_empty() {
+            let read = async move { (unclassified, kube.statefulset().await) };
+            self.reading = Some(tokio::spawn(read));
         }
     }
 }
@@ -1819,6 +1873,20 @@ fn next_voters(
         false => target.min(voters.len() - leaving.len()),
     };
     membership::next(voters, &learners, &leaving, target, timing)
+}
+
+/// `step`, cut off at `deadline`, the end of the turn it runs in: the
+/// writes a turn waits on share one [`TURN`] between them. `None` once cut
+/// off, or past `deadline` without polling `step`: `timeout_at` polls it
+/// once even then, and openraft enters a change on its first poll.
+async fn within<F: std::future::Future>(
+    deadline: tokio::time::Instant,
+    step: F,
+) -> Option<F::Output> {
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::time::timeout_at(deadline, step).await.ok()
 }
 
 /// The fence of a replica's lane, on its tick thread: it hands each tick
@@ -2515,6 +2583,28 @@ mod tests {
         let floor = |def| input_floor(&mic, def, (r50, 960), G_NS);
         assert_eq!(floor(Some(&audio)), tagged(54_200_000));
         assert_eq!(floor(None), Floor::default());
+    }
+
+    // A turn waits at most one TURN for all its writes together: a second
+    // write that would end past it is cut off there.
+    #[tokio::test(start_paused = true)]
+    async fn the_writes_of_a_turn_share_one_turn() {
+        let step = || tokio::time::sleep(TURN * 6 / 10);
+        let start = tokio::time::Instant::now();
+        let deadline = start + TURN;
+        assert!(within(deadline, step()).await.is_some());
+        assert!(within(deadline, step()).await.is_none(), "past the turn");
+        assert_eq!(start.elapsed(), TURN);
+    }
+
+    // A step due once the turn ended is not begun: openraft enters a
+    // change on its first poll, and the turn that waits on it is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_due_past_its_turn_is_not_begun() {
+        let begun = std::cell::Cell::new(false);
+        let deadline = tokio::time::Instant::now();
+        assert!(within(deadline, async { begun.set(true) }).await.is_none());
+        assert!(!begun.get(), "begun past the turn");
     }
 
     // A leader writes the `Restart` once the group formed. A reducer steps
