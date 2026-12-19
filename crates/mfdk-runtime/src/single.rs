@@ -96,9 +96,16 @@ fn bind(dir: &std::path::Path, hash: &[u8; 32]) -> Result<(), Exit> {
         Ok(found) if found == hash => Ok(()),
         Ok(_) => Err(exit(mfdk_replica::Error::ConfigHash { of: "journal" })),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Synced on both sides of the rename, so a crash leaves no
+            // empty config beside a kept journal.
             let tmp = dir.join("config.tmp");
-            std::fs::write(&tmp, hash).map_err(io)?;
-            std::fs::rename(&tmp, &file).map_err(io)
+            let mut out = std::fs::File::create(&tmp).map_err(io)?;
+            std::io::Write::write_all(&mut out, hash).map_err(io)?;
+            out.sync_all().map_err(io)?;
+            std::fs::rename(&tmp, &file).map_err(io)?;
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(io)
         }
         Err(e) => Err(io(e)),
     }
