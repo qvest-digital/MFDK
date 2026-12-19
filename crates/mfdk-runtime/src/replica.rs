@@ -190,6 +190,10 @@ pub fn guard(descriptor: &Value) -> u64 {
 pub struct Live(Arc<Mutex<Commands>>);
 
 impl Live {
+    pub(crate) fn new(commands: Commands) -> Live {
+        Live(Arc::new(Mutex::new(commands)))
+    }
+
     pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -361,7 +365,7 @@ async fn read_again(marker: Arc<impl Marker>, marked: Marked) {
 }
 
 /// The exit of a replica error: its own code and message.
-fn exit(e: Error) -> Exit {
+pub(crate) fn exit(e: Error) -> Exit {
     Exit::new(e.exit_code(), e.to_string())
 }
 
@@ -615,7 +619,7 @@ impl Replica {
         let decls = api::decls(component);
         let mut commands = Commands::new(known.clone(), s.replica.config_hash, decls.clone());
         commands.follow(s.followed.clone());
-        let commands = Live(Arc::new(Mutex::new(commands)));
+        let commands = Live::new(commands);
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
         let network = Network::new(connector.clone(), endpoint.clone());
         let core_network = network.clone();
@@ -685,16 +689,21 @@ impl Replica {
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
+            let route = api::Group {
+                me: id,
+                raft: raft.clone(),
+                own: intake.own(),
+                forward: Network::new(connector.clone(), endpoint.clone()),
+                store: store.clone(),
+                exchange: exchange.clone(),
+            };
             let served = api::Served::new(
-                id,
-                raft.clone(),
+                route,
                 commands.clone(),
-                intake.own(),
-                Network::new(connector.clone(), endpoint.clone()),
                 (&component["state"]["type"], &types),
                 (intake.decls.clone(), intake.known.clone()),
                 tai,
-                (s.fixed.clone(), store.clone(), exchange.clone()),
+                s.fixed.clone(),
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;

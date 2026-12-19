@@ -61,7 +61,7 @@
 //! the record names for a fatal signal in `process`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -595,6 +595,63 @@ where
         );
         crate::inputs::log_refusals(refusals);
         while !reducer.push(k, start, tai_now()) {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
+}
+
+/// A singleton's tick loop from tick `first` until `stop`: once tick `k`
+/// is within [`W_ARM_NS`] of its start by `clock`, the log of one takes
+/// what `seen` holds of the inputs and the commands that arrived, the
+/// state is reduced through `k` and its params and input changes pushed.
+/// The lane's margin in force is `margin`.
+pub fn run_single<F, M>(
+    mut reducer: Reducer<'_, F>,
+    mut log: crate::single::Single,
+    seen: &Mutex<Vec<crate::arrivals::Seen>>,
+    (schedule, first, margin): (&Schedule<M>, u64, &AtomicU64),
+    clock: impl Fn() -> u64,
+    stop: &AtomicBool,
+) -> Result<(), Exit>
+where
+    F: EntryPoints,
+    F::State: Clone + PartialEq,
+    M: IndexMath,
+{
+    for k in first.. {
+        let Some(start) = schedule.times(k).map(|t| t.start) else {
+            return Ok(());
+        };
+        let at = start.saturating_sub(W_ARM_NS);
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match at.checked_sub(clock()) {
+                Some(wait) if wait > 0 => std::thread::sleep(POLL.min(Duration::from_nanos(wait))),
+                _ => break,
+            }
+        }
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        log.observe(&seen, clock(), start)?;
+        log.turn(schedule.math(), start, clock())?;
+        reducer.step(log.commands.timeline(), k, start, |_| false)?;
+        let own: Vec<Option<String>> = seen.iter().map(|s| s.def.clone()).collect();
+        let config = reducer.reduction.config;
+        let fit = crate::inputs::Fit::new(schedule, margin.load(Ordering::Acquire));
+        let refusals = reducer.inputs.at(
+            &log.observed(),
+            (k, start),
+            &own,
+            |spec, def| F::accept(&spec.name, def, config),
+            fit,
+        );
+        crate::inputs::log_refusals(refusals);
+        while !reducer.push(k, start, clock()) {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }

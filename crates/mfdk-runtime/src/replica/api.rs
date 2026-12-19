@@ -251,24 +251,157 @@ pub struct Fixed {
     pub outputs: Vec<String>,
 }
 
-/// The backend the API of this replica serves from.
-pub struct Served {
+/// Where a replica's commands go to be stamped, and what it says of the
+/// log they enter.
+pub trait Route: Send + Sync + 'static {
+    /// This replica's id.
+    fn me(&self) -> NodeId;
+    /// Hands `envelope` to the leader and waits for its stamp.
+    fn to_leader(&self, envelope: Envelope) -> impl Future<Output = Result<Stamp, Forward>> + Send;
+    /// The group epoch that names the view's history.
+    fn epoch(&self) -> u64;
+    /// The `replicas` answer of the API.
+    fn replicas(&self) -> Value;
+    /// The fields of a stream's `status` but `halted`.
+    fn status(&self) -> Value;
+}
+
+/// The route of a replica in a set: its raft group.
+pub struct Group {
     pub me: NodeId,
     pub raft: Raft,
-    pub commands: Live,
     pub own: mpsc::Sender<CommandCall>,
     pub forward: Network,
+    /// The store, whose group epoch names the view's history.
+    pub store: Store,
+    /// The contact core, which says whether the replica hears a majority
+    /// and whether it departs.
+    pub exchange: Arc<Exchange>,
+}
+
+impl Route for Group {
+    fn me(&self) -> NodeId {
+        self.me
+    }
+
+    /// Hands `envelope` to the leader as this replica knows it.
+    async fn to_leader(&self, envelope: Envelope) -> Result<Stamp, Forward> {
+        let m = self.raft.metrics().borrow().clone();
+        let Some(leader) = m.current_leader else {
+            return Err(Forward::NotLeading);
+        };
+        if leader == self.me {
+            let (answer, rx) = oneshot::channel();
+            let call = CommandCall { envelope, answer };
+            self.own.send(call).await.map_err(|_| Forward::NotLeading)?;
+            return rx.await.unwrap_or(Err(Forward::NotLeading));
+        }
+        let membership = m.membership_config.membership();
+        let addr = membership
+            .get_node(&leader)
+            .ok_or(Forward::NotLeading)?
+            .addr
+            .clone();
+        let sent = self.forward.command(leader, &addr, envelope).await;
+        sent.unwrap_or(Err(Forward::NotLeading))
+    }
+
+    fn epoch(&self) -> u64 {
+        self.store.group_epoch().unwrap_or(0)
+    }
+
+    fn replicas(&self) -> Value {
+        let m = self.raft.metrics().borrow().clone();
+        let membership = m.membership_config.membership();
+        let voters: Vec<NodeId> = membership.voter_ids().collect();
+        let learners: Vec<NodeId> = membership.learner_ids().collect();
+        json!({
+            "replica": self.me,
+            "leader": m.current_leader,
+            "term": m.current_term,
+            "voters": voters,
+            "learners": learners,
+            "applied": m.last_applied.map(|l| l.index),
+        })
+    }
+
+    fn status(&self) -> Value {
+        let known = self.raft.metrics().borrow().current_leader;
+        let (heard, leaving) = self
+            .exchange
+            .with(|c, now| (c.majority_contact(now), c.departs()));
+        let mut status = json!({
+            "replica": self.me,
+            "contact": if heard { "ok" } else { "lost" },
+            "leader": known == Some(self.me),
+            "commands": "available",
+            "leaving": leaving,
+        });
+        if known.is_none() {
+            status["commands"] = json!("unavailable");
+            status["reason"] = json!("no_leader");
+        }
+        status
+    }
+}
+
+/// The route of a singleton: its own leader, in a log of one.
+pub struct Alone {
+    pub me: NodeId,
+    pub own: mpsc::Sender<CommandCall>,
+    /// The index of the journal's last entry.
+    pub applied: std::sync::Arc<AtomicU64>,
+}
+
+impl Route for Alone {
+    fn me(&self) -> NodeId {
+        self.me
+    }
+
+    async fn to_leader(&self, envelope: Envelope) -> Result<Stamp, Forward> {
+        let (answer, rx) = oneshot::channel();
+        let call = CommandCall { envelope, answer };
+        self.own.send(call).await.map_err(|_| Forward::NotLeading)?;
+        rx.await.unwrap_or(Err(Forward::NotLeading))
+    }
+
+    fn epoch(&self) -> u64 {
+        0
+    }
+
+    fn replicas(&self) -> Value {
+        json!({
+            "replica": self.me,
+            "leader": self.me,
+            "term": 1,
+            "voters": [self.me],
+            "learners": [],
+            "applied": self.applied.load(Ordering::Relaxed),
+        })
+    }
+
+    // A singleton is its own majority and leader, and never departs.
+    fn status(&self) -> Value {
+        json!({
+            "replica": self.me,
+            "contact": "ok",
+            "leader": true,
+            "commands": "available",
+            "leaving": false,
+        })
+    }
+}
+
+/// The backend the API of this replica serves from.
+pub struct Served<R> {
+    pub route: R,
+    pub commands: Live,
     pub state: Type,
     pub decls: Decls,
     /// This build's command digests.
     known: Vec<(String, CommandDigest)>,
     pub tai: fn() -> u64,
     pub fixed: Fixed,
-    /// The store, whose group epoch names the view's history.
-    pub store: Store,
-    /// The contact core, which says whether this replica hears a
-    /// majority and whether it departs.
-    exchange: Arc<Exchange>,
     /// The view's changes since the last reset in this history, and the
     /// state at the last of them.
     ring: Mutex<Option<Held>>,
@@ -361,34 +494,26 @@ fn to_record(id: CommandId, r: &CommandRecord) -> Record {
     }
 }
 
-impl Served {
-    /// The backend of the replica `me`, whose state is of the type the
+impl<R: Route> Served<R> {
+    /// The backend of the replica `route` names, whose state is of the type the
     /// vocabulary form `state` names among `types`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        me: NodeId,
-        raft: Raft,
+        route: R,
         commands: Live,
-        own: mpsc::Sender<CommandCall>,
-        forward: Network,
         (state, types): (&Value, &serde_json::Map<String, Value>),
         (decls, known): (Decls, Vec<(String, CommandDigest)>),
         tai: fn() -> u64,
-        (fixed, store, exchange): (Fixed, Store, Arc<Exchange>),
-    ) -> Result<Served, String> {
+        fixed: Fixed,
+    ) -> Result<Served<R>, String> {
         Ok(Served {
-            me,
-            raft,
+            route,
             commands,
-            own,
-            forward,
             state: from_vocabulary(state, types)?,
             decls,
             known,
             tai,
             fixed,
-            store,
-            exchange,
             ring: Mutex::default(),
             steps: watch::channel(0).0,
             admitted: watch::channel(0).0,
@@ -447,9 +572,9 @@ impl Served {
     /// As [`Served::catch_up`], answering what `read` takes from the
     /// timeline under the lock the changes are taken under, so the ring
     /// holds every change that reading reflects.
-    fn catch_up_reading<R>(&self, read: impl FnOnce(&Commands) -> R) -> Result<R, Problem> {
+    fn catch_up_reading<T>(&self, read: impl FnOnce(&Commands) -> T) -> Result<T, Problem> {
         let mut held = lock(&self.ring);
-        let epoch = self.store.group_epoch().unwrap_or(0);
+        let epoch = self.route.epoch();
         let named = held.as_ref().filter(|h| h.epoch == epoch);
         let named = named.map_or(0, |h| h.ring.head().0.at);
         let (changes, resets, fresh, as_of, read) = {
@@ -585,28 +710,6 @@ impl Served {
         self.commands.get().record_of(id)
     }
 
-    /// Hands `envelope` to the leader as this replica knows it.
-    async fn to_leader(&self, envelope: Envelope) -> Result<Stamp, Forward> {
-        let m = self.raft.metrics().borrow().clone();
-        let Some(leader) = m.current_leader else {
-            return Err(Forward::NotLeading);
-        };
-        if leader == self.me {
-            let (answer, rx) = oneshot::channel();
-            let call = CommandCall { envelope, answer };
-            self.own.send(call).await.map_err(|_| Forward::NotLeading)?;
-            return rx.await.unwrap_or(Err(Forward::NotLeading));
-        }
-        let membership = m.membership_config.membership();
-        let addr = membership
-            .get_node(&leader)
-            .ok_or(Forward::NotLeading)?
-            .addr
-            .clone();
-        let sent = self.forward.command(leader, &addr, envelope).await;
-        sent.unwrap_or(Err(Forward::NotLeading))
-    }
-
     /// Takes `request` to the leader and follows it to its admission,
     /// within [`WAIT`] of its receipt. Returns the id whose record answers
     /// it: its own, or, for a resend, the first copy's.
@@ -624,7 +727,7 @@ impl Served {
             .map_err(|_| not_applied("no random id"))?;
         let id = CommandId(id);
         let receipt = Receipt {
-            replica: self.me,
+            replica: self.route.me(),
             tai: (self.tai)(),
         };
         let envelope =
@@ -651,7 +754,14 @@ impl Served {
     ) -> Result<CommandId, Problem> {
         let tracked = || lock(&self.tracked).0.get(&id).cloned();
         let version = self.version.subscribe();
-        admission(id, self.to_leader(envelope), tracked, version, deadline).await
+        admission(
+            id,
+            self.route.to_leader(envelope),
+            tracked,
+            version,
+            deadline,
+        )
+        .await
     }
 
     /// The record of `id` once `done` holds of it, or once its apply
@@ -735,7 +845,7 @@ async fn follow(
     }
 }
 
-impl Backend for Served {
+impl<R: Route> Backend for Served<R> {
     async fn submit(&self, request: Request, respond_async: bool) -> Result<Record, Problem> {
         let immediate = request.requested == Requested::Immediate;
         let id = self.admit(request, true).await?;
@@ -810,7 +920,7 @@ impl Backend for Served {
 
     async fn state(&self, min_cursor: Option<Cursor>) -> Result<Value, Problem> {
         let mut version = self.version.subscribe();
-        let epoch = self.store.group_epoch().unwrap_or(0);
+        let epoch = self.route.epoch();
         // A cursor of another history is reached at once.
         let target = min_cursor.filter(|c| c.epoch == epoch).map_or(0, |c| c.at);
         let reached = async {
@@ -844,30 +954,16 @@ impl Backend for Served {
     }
 
     fn welcome(&self) -> Value {
-        json!({"replica": self.me, "tai": format_time((self.tai)())})
+        json!({"replica": self.route.me(), "tai": format_time((self.tai)())})
     }
 
     fn status(&self) -> Value {
-        let known = self.raft.metrics().borrow().current_leader;
         let halted = {
             let c = self.commands.get();
             c.halts(c.product().0)
         };
-        let (heard, leaving) = self
-            .exchange
-            .with(|c, now| (c.majority_contact(now), c.departs()));
-        let mut status = json!({
-            "replica": self.me,
-            "contact": if heard { "ok" } else { "lost" },
-            "leader": known == Some(self.me),
-            "halted": halted,
-            "commands": "available",
-            "leaving": leaving,
-        });
-        if known.is_none() {
-            status["commands"] = json!("unavailable");
-            status["reason"] = json!("no_leader");
-        }
+        let mut status = self.route.status();
+        status["halted"] = json!(halted);
         status
     }
 
@@ -917,18 +1013,7 @@ impl Backend for Served {
     }
 
     fn replicas(&self) -> Value {
-        let m = self.raft.metrics().borrow().clone();
-        let membership = m.membership_config.membership();
-        let voters: Vec<NodeId> = membership.voter_ids().collect();
-        let learners: Vec<NodeId> = membership.learner_ids().collect();
-        json!({
-            "replica": self.me,
-            "leader": m.current_leader,
-            "term": m.current_term,
-            "voters": voters,
-            "learners": learners,
-            "applied": m.last_applied.map(|l| l.index),
-        })
+        self.route.replicas()
     }
 }
 

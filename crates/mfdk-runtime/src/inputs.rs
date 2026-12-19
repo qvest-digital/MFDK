@@ -13,29 +13,21 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread;
-use std::time::Duration;
 
 use mfdk_describe::describe::{FlowDef, Refuse};
 use mfdk_describe::tick::InputState;
 use mfdk_mxl::flow::{Essence, lateness};
 use mfdk_obs::log::{self, events};
-use mfdk_replica::entry::Body;
-use mfdk_replica::observe::{Liveness, Observed, RESYNC_NS};
+use mfdk_replica::observe::{Observed, RESYNC_NS};
 use mfdk_rt::accept::{Judged, Refusal, judge};
 use mfdk_rt::lane::InputSpec;
-use mfdk_rt::params::{Change, Feeder, Flow, W_ARM_NS};
+use mfdk_rt::params::{Change, Flow};
 use mfdk_rt::schedule::Schedule;
 use mfdk_time::IndexMath;
 use serde_json::json;
 
-use crate::arrivals::{Seen, own, records, span_ns};
+use crate::arrivals::{Seen, span_ns};
 use crate::exit::Exit;
-
-/// How often the singleton's input loop looks at the clock.
-const POLL: Duration = Duration::from_millis(5);
 
 /// What a reader of an input needs of its flow's readable history
 /// besides the input's own terms: the margin M in force, the declared
@@ -316,134 +308,13 @@ pub fn pending(
     followed.iter().filter(|i| !entered(i)).map(why).collect()
 }
 
-/// A singleton's log of one: it appends what it observes of its own
-/// inputs, applies it with [`Observed::apply`] as a replica applies what
-/// its set committed, and judges it as a replica does. An entry applies
-/// once appended, with no quorum to wait for.
-pub struct LogOfOne {
-    observed: Observed,
-    liveness: Liveness,
-    changes: InputChanges,
-}
-
-impl LogOfOne {
-    /// Inputs `specs`, in the lane's order, on ticks of `tau` ns.
-    pub fn new(specs: Vec<InputSpec>, tau: u64) -> Self {
-        LogOfOne {
-            observed: Observed::default(),
-            liveness: Liveness::new(tau),
-            changes: InputChanges::new(specs),
-        }
-    }
-
-    /// [`InputChanges::follow`].
-    pub fn follow(&mut self, followed: Vec<Vec<Essence>>) {
-        self.changes.follow(followed);
-    }
-
-    /// The observations applied so far.
-    pub fn observed(&self) -> &Observed {
-        &self.observed
-    }
-
-    /// Appends and applies the observations of `seen`, taken at `now`, to
-    /// apply at `start`: `InputLiveness` once an input's readability held
-    /// against its state for the hold, `InputFlow` and `InputHistory` as a
-    /// set of one engine enters them.
-    pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) {
-        let mut entries: Vec<Body> = (0..)
-            .zip(seen)
-            .filter_map(|(input, s)| {
-                let live = self.observed.live_at(input, start);
-                let live = self.liveness.observe(input, live, Some(s.readable), now)?;
-                Some(Body::InputLiveness {
-                    input,
-                    live,
-                    apply_ns: start,
-                })
-            })
-            .collect();
-        let records: Vec<_> = records(seen).into_iter().map(|r| (0, r)).collect();
-        let own = |input, digest| own(seen, input, digest);
-        entries.extend(self.observed.input_entries(&records, 1, own, start));
-        for entry in &entries {
-            self.observed.apply(entry);
-        }
-    }
-
-    /// [`LogOfOne::observe`] at tick `k`, which starts at `start`. Queues
-    /// the input changes the observations make ([`InputChanges::at`]) and
-    /// returns the new refusals.
-    pub fn append(
-        &mut self,
-        seen: &[Seen],
-        now: u64,
-        (k, start): (u64, u64),
-        accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
-        fit: Fit,
-    ) -> Vec<(usize, Refusal)> {
-        self.observe(seen, now, start);
-        let own: Vec<Option<String>> = seen.iter().map(|s| s.def.clone()).collect();
-        self.changes
-            .at(&self.observed, (k, start), &own, accept, fit)
-    }
-}
-
-/// A singleton's input loop, from tick `first` until `stop`: once tick
-/// k is within [`W_ARM_NS`] of its start by `clock`, appends what `seen`
-/// holds to `log`, pushes the input changes it queued and covers k. The
-/// lane's margin in force is `margin`.
-pub fn run<P, M: IndexMath>(
-    mut log: LogOfOne,
-    mut feeder: Feeder<P>,
-    seen: &Mutex<Vec<Seen>>,
-    (schedule, first, margin): (&Schedule<M>, u64, &AtomicU64),
-    accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
-    clock: impl Fn() -> u64,
-    stop: &AtomicBool,
-) {
-    for k in first.. {
-        let Some(start) = schedule.times(k).map(|t| t.start) else {
-            return;
-        };
-        let at = start.saturating_sub(W_ARM_NS);
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            match at.checked_sub(clock()) {
-                Some(wait) if wait > 0 => thread::sleep(POLL.min(Duration::from_nanos(wait))),
-                _ => break,
-            }
-        }
-        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let fit = Fit::new(schedule, margin.load(Ordering::Acquire));
-        log_refusals(log.append(&seen, clock(), (k, start), &accept, fit));
-        while let Some(change) = log.changes.next() {
-            // Only a full ring refuses it: k is not covered yet.
-            if feeder.change(change.clone()).is_err() {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                thread::sleep(POLL);
-                continue;
-            }
-            log.changes.pushed();
-        }
-        feeder.cover(k + 1);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use mfdk_describe::describe::Fill;
     use mfdk_mxl::flow::{Format, digest};
-    use std::sync::atomic::AtomicU64;
-    use std::time::Instant;
 
-    use mfdk_rt::params::{Slot, Take, Taker, feed};
-    use mfdk_rt::schedule::{Profile, Timing};
-    use mfdk_time::{Harness, Rate};
+    use mfdk_replica::entry::Body;
+    use mfdk_time::Rate;
 
     use super::*;
 
@@ -520,15 +391,6 @@ mod tests {
     }
 
     const MS: u64 = 1_000_000;
-
-    /// Stops the input loop when dropped, so a failed assertion ends it.
-    struct Stop<'a>(&'a AtomicBool);
-
-    impl Drop for Stop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
 
     fn takes(_: &InputSpec, _: &FlowDef) -> Result<(), Refuse> {
         Ok(())
@@ -737,49 +599,6 @@ mod tests {
         assert_eq!(build_at(&observed, &[0], |_, _, _| true), None);
     }
 
-    // A singleton applies what it observes of its inputs as it appends
-    // it: the flow it reads at once, judged on its own definition, and the
-    // input down once it was seen unreadable for the hold, up again once
-    // seen readable for the hold, each from the tick it applies at.
-    #[test]
-    fn a_singleton_applies_its_own_observations_as_it_appends_them() {
-        let d = def(48);
-        let mut log = LogOfOne::new(vec![spec("in")], 20 * MS);
-        let seen = |readable| {
-            [Seen {
-                def: Some(d.clone()),
-                history_ns: 180 * MS,
-                readable,
-            }]
-        };
-        let mut append = |readable, now, k| {
-            let refusals = log.append(
-                &seen(readable),
-                now,
-                (k, k * 20 * MS),
-                takes,
-                Fit::default(),
-            );
-            assert_eq!(refusals, []);
-            changes(&mut log.changes)
-        };
-        let judged = judge(&spec("in"), digest(&d), Some(&d), None, &[], |_| Ok(()));
-        let change = |from, state, flow| Change {
-            from,
-            input: 0,
-            state,
-            flow,
-        };
-        let live = InputState::Live;
-        assert_eq!(append(false, 0, 1), [change(1, live, Some(judged.flow))]);
-        assert_eq!(append(false, 59 * MS, 2), []);
-        let filled = InputState::Filled(Fill::Black);
-        assert_eq!(append(false, 60 * MS, 3), [change(3, filled, None)]);
-        assert_eq!(append(true, 80 * MS, 4), []);
-        assert_eq!(append(true, 139 * MS, 5), []);
-        assert_eq!(append(true, 140 * MS, 6), [change(6, live, None)]);
-    }
-
     /// A definition carrying the upstream's write lateness and earliest
     /// commit `e` ns.
     fn tagged(e: i64) -> String {
@@ -889,74 +708,5 @@ mod tests {
         assert_eq!(at(5, 400, 10 * MS), [change(5, live, None)]);
         assert_eq!(at(6, 400, 20 * MS), [change(6, InputState::Absent, None)]);
         assert_eq!(at(7, 500, 20 * MS), [change(7, live, None)]);
-    }
-
-    // A singleton's input loop covers each tick once its clock is within
-    // the arming window of the tick's start, and none before; a change it
-    // pushes is in force from the tick it was appended for. The deadline
-    // only ends a stuck test.
-    #[test]
-    fn a_singletons_input_loop_covers_each_tick_within_the_arming_window() {
-        let timing = Timing {
-            margin: 0,
-            hold: 0,
-            window: 0,
-            compute: 0,
-            jitter: 0,
-        };
-        let rate = Rate::new(50, 1).unwrap();
-        let schedule = Schedule::new(Harness, rate, 1, 1, false, Profile::Singleton, timing);
-        let schedule = schedule.unwrap();
-        let (mut feeder, mut taker) = feed::<u32>();
-        let slot = Slot {
-            from: 0,
-            params: Some(Box::new(7)),
-        };
-        assert!(feeder.push(slot, 0, 0).is_ok());
-        let unreadable = Seen {
-            readable: false,
-            ..Seen::default()
-        };
-        let seen = Mutex::new(vec![unreadable]);
-        let (clock, stop) = (AtomicU64::new(0), AtomicBool::new(false));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let covered = |taker: &mut Taker<u32>, k| loop {
-            if taker.take(k) == Take::Params(&7) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "tick {k} was not covered");
-            thread::sleep(Duration::from_millis(1));
-        };
-        thread::scope(|s| {
-            let _stop = Stop(&stop);
-            let (seen, schedule, clock, stop) = (&seen, &schedule, &clock, &stop);
-            let log = LogOfOne::new(vec![spec("in")], 20 * MS);
-            let now = move || clock.load(Ordering::Acquire);
-            s.spawn(move || {
-                run(
-                    log,
-                    feeder,
-                    seen,
-                    (schedule, 0, &AtomicU64::new(0)),
-                    takes,
-                    now,
-                    stop,
-                )
-            });
-            // Tick 50 starts 1 s in, tick 51 20 ms after.
-            covered(&mut taker, 50);
-            assert_eq!(taker.take(51), Take::Uncovered);
-            clock.store(60 * MS, Ordering::Release);
-            covered(&mut taker, 53);
-        });
-        assert_eq!(taker.take(54), Take::Uncovered);
-        assert_eq!(taker.change(50), None);
-        let down = Change {
-            from: 51,
-            input: 0,
-            state: InputState::Filled(Fill::Black),
-            flow: None,
-        };
-        assert_eq!(taker.change(51), Some(down));
     }
 }

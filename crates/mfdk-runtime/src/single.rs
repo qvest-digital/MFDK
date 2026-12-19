@@ -1,0 +1,299 @@
+//! A singleton's control plane: its own leader in a log of one.
+//!
+//! Commands take the replicated path with no quorum. The leader of
+//! [`mfdk_replica::leader`] stamps each against a contact core of one voter,
+//! its processed end the start of the tick being run. Every entry, a
+//! command's or an observation of an input, is appended to the
+//! [`Journal`] and `fdatasync`ed before it is applied to the timeline
+//! and before its command is answered. A restart replays the journal into
+//! the timeline, from its snapshot when it has one.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mfdk_replica::admission::to_enable;
+use mfdk_replica::contact::{Contact, Timing};
+use mfdk_replica::entry::{Body, CommandDigest, CommandId, Decls, Entry, Stamp};
+use mfdk_replica::exchange::tai_now;
+use mfdk_replica::journal::Journal;
+use mfdk_replica::leader::{Forward, Leader};
+use mfdk_replica::net::CommandCall;
+use mfdk_replica::observe::{Liveness, Observed};
+use mfdk_replica::report::Role;
+use mfdk_replica::stamp::Lead;
+use mfdk_replica::state::State;
+use mfdk_replica::timeline::Commands;
+use mfdk_time::{IndexMath, Rate};
+use openraft::{CommittedLeaderId, LogId};
+use serde_json::Value;
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::arrivals::{Seen, own, records};
+use crate::exit::Exit;
+use crate::replica::api::{self, Alone, Fixed};
+use crate::replica::{Live, digest, exit};
+
+/// What a singleton's log starts from.
+pub struct Start<'a> {
+    pub descriptor: &'a Value,
+    /// The timing the contact core holds, and the tick rate and least lead
+    /// the stamp starts from.
+    pub timing: Timing,
+    pub tick_rate: Rate,
+    pub tau: u64,
+    /// The inputs an output takes its geometry from.
+    pub followed: Vec<u16>,
+    pub authenticate: mfdk_api::Authenticate,
+    /// What the API's view holds beside the state.
+    pub fixed: Fixed,
+}
+
+pub struct Single {
+    pub commands: Live,
+    journal: Journal,
+    liveness: Liveness,
+    leader: Option<Leader>,
+    contact: Contact,
+    calls: mpsc::Receiver<CommandCall>,
+    own: mpsc::Sender<CommandCall>,
+    parked: BTreeMap<CommandId, oneshot::Sender<Result<Stamp, Forward>>>,
+    known: Vec<(String, CommandDigest)>,
+    decls: Decls,
+    applied: Arc<AtomicU64>,
+    me: u64,
+    lead: (Rate, u64),
+    /// Serves the command API; none without `MFDK_API_LISTEN`.
+    runtime: Option<Runtime>,
+    /// Where the command API listens, with `MFDK_API_LISTEN` set.
+    pub api: Option<std::net::SocketAddr>,
+}
+
+fn at(index: u64) -> LogId<u64> {
+    LogId::new(CommittedLeaderId::new(1, 0), index)
+}
+
+impl Single {
+    /// Opens the journal in `MFDK_STORE` and replays it into the
+    /// timeline, then serves the command API when `MFDK_API_LISTEN` is
+    /// set.
+    pub fn start(start: Start<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Single, Exit> {
+        let dir =
+            PathBuf::from(var("MFDK_STORE").ok_or_else(|| Exit::refused("MFDK_STORE is not set"))?);
+        let component = &start.descriptor["components"][0];
+        let known: BTreeMap<String, CommandDigest> = component["commands"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, c)| Some((name.clone(), digest(c["digest"].as_str()?)?)))
+            .collect();
+        let decls = api::decls(component);
+        let mut commands = Commands::new(known.clone(), [0; 32], decls.clone());
+        commands.follow(start.followed.clone());
+        let (journal, found) = Journal::open(&dir)
+            .map_err(|e| Exit::error(format!("journal {}: {e}", dir.display())))?;
+        if let Some((index, state)) = &found.snapshot {
+            commands.install(state, Some(at(*index))).map_err(exit)?;
+        }
+        for (index, body) in &found.entries {
+            commands.apply(at(*index), Some(body)).map_err(exit)?;
+        }
+        let me = mfdk_replica::draw();
+        let (own, calls) = mpsc::channel(1024);
+        let mut single = Single {
+            commands: Live::new(commands),
+            applied: Arc::new(AtomicU64::new(journal.last())),
+            journal,
+            liveness: Liveness::new(start.tau),
+            leader: None,
+            contact: Contact::new(me, Role::Engine, start.timing),
+            calls,
+            own,
+            parked: BTreeMap::new(),
+            known: known.into_iter().collect(),
+            decls,
+            me,
+            lead: (start.tick_rate, start.timing.lead_min()),
+            runtime: None,
+            api: None,
+        };
+        if let Some(addr) = var("MFDK_API_LISTEN") {
+            single.serve(&addr, &start, &var)?;
+        }
+        Ok(single)
+    }
+
+    fn serve(
+        &mut self,
+        addr: &str,
+        start: &Start<'_>,
+        var: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(), Exit> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("single-api")
+            .enable_all()
+            .build()
+            .map_err(|e| Exit::error(format!("api runtime: {e}")))?;
+        let listener = std::net::TcpListener::bind(addr)
+            .and_then(|l| l.set_nonblocking(true).map(|()| l))
+            .map_err(|e| Exit::refused(format!("MFDK_API_LISTEN {addr}: {e}")))?;
+        let _entered = runtime.enter();
+        let listener = tokio::net::TcpListener::from_std(listener)
+            .map_err(|e| Exit::refused(format!("MFDK_API_LISTEN {addr}: {e}")))?;
+        self.api = listener.local_addr().ok();
+        let descriptor = start.descriptor;
+        let component = &descriptor["components"][0];
+        let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
+        let name = component["name"].as_str().unwrap_or_default();
+        let api = mfdk_api::Api::new(descriptor, name, &digest, start.authenticate.clone())
+            .map_err(Exit::refused)?;
+        let types = descriptor["types"].as_object().cloned().unwrap_or_default();
+        let served = api::Served::new(
+            self.route(),
+            self.commands.clone(),
+            (&component["state"]["type"], &types),
+            (self.decls.clone(), self.known.clone()),
+            tai_now,
+            start.fixed.clone(),
+        )
+        .map(Arc::new)
+        .map_err(Exit::refused)?;
+        let drained = served.clone();
+        runtime.spawn(async move { drained.drain().await });
+        runtime.spawn(mfdk_api::serve(listener, Arc::new(api), served));
+        self.runtime = Some(runtime);
+        Ok(())
+    }
+
+    /// The route the command API reaches this log by.
+    pub fn route(&self) -> Alone {
+        Alone {
+            me: self.me,
+            own: self.own.clone(),
+            applied: self.applied.clone(),
+        }
+    }
+
+    /// The observations applied so far.
+    pub fn observed(&self) -> Observed {
+        self.commands.get().observed().clone()
+    }
+
+    /// Appends `entry`, applies it, and compacts the journal when it is
+    /// due. The entry is on disk before it applies.
+    fn write(&mut self, entry: &Entry) -> Result<u64, Exit> {
+        let bytes = entry
+            .encode()
+            .map_err(|_| Exit::error("an entry is too large"))?;
+        let index = (self.journal.append(&bytes))
+            .map_err(|e| Exit::error(format!("journal append: {e}")))?;
+        let mut commands = self.commands.get();
+        commands.apply(at(index), Some(&bytes)).map_err(exit)?;
+        self.applied.store(index, Ordering::Relaxed);
+        if self.journal.due() {
+            (self.journal.compact(&commands.encode()))
+                .map_err(|e| Exit::error(format!("journal compact: {e}")))?;
+        }
+        Ok(index)
+    }
+
+    /// Appends and applies the observations of `seen`, taken at `now`, to
+    /// apply at `start`: `InputLiveness` once an input's readability held
+    /// against its state for the hold, `InputFlow` and `InputHistory` as a
+    /// set of one engine enters them.
+    pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) -> Result<(), Exit> {
+        let bodies: Vec<Body> = {
+            let commands = self.commands.get();
+            let observed = commands.observed();
+            let mut bodies: Vec<Body> = (0..)
+                .zip(seen)
+                .filter_map(|(input, s)| {
+                    let live = observed.live_at(input, start);
+                    let live = self.liveness.observe(input, live, Some(s.readable), now)?;
+                    Some(Body::InputLiveness {
+                        input,
+                        live,
+                        apply_ns: start,
+                    })
+                })
+                .collect();
+            let records: Vec<_> = records(seen).into_iter().map(|r| (0, r)).collect();
+            let own = |input, digest| own(seen, input, digest);
+            bodies.extend(observed.input_entries(&records, 1, own, start));
+            bodies
+        };
+        for body in bodies {
+            let entry = Entry {
+                e_ns: start,
+                floor_ns: 0,
+                body,
+            };
+            self.write(&entry)?;
+        }
+        Ok(())
+    }
+
+    /// One turn of the leader at `now`, the tick starting at `start` being
+    /// the one the state is reduced through: stamps what arrived, writes
+    /// the entries and answers each command with its stamp.
+    pub fn turn<M: IndexMath>(&mut self, math: &M, start: u64, now: u64) -> Result<(), Exit> {
+        self.contact.set_processed(Some(start), None);
+        let mut leader = self.leader.take().unwrap_or_else(|| {
+            Leader::new(
+                Lead::new(math, self.lead.0, self.lead.1),
+                self.decls.clone(),
+            )
+        });
+        while let Ok(call) = self.calls.try_recv() {
+            let id = call.envelope.id;
+            match leader.receive(call.envelope) {
+                Ok(()) => {
+                    self.parked.insert(id, call.answer);
+                }
+                Err(r) => {
+                    let _ = call.answer.send(Err(Forward::Refused(r)));
+                }
+            }
+        }
+        let announced = [self.known.as_slice()];
+        let enable = to_enable(
+            self.commands.get().admission().enabled(),
+            announced.iter().copied(),
+        );
+        let turn = (leader.queued() || !enable.is_empty()).then(|| {
+            let commands = self.commands.get();
+            let next = self.journal.last() + 1;
+            let admission = commands.admission();
+            leader.turn(math, &mut self.contact, admission, &announced, 1, next, now)
+        });
+        let mut written = Ok(());
+        for (id, why) in turn.iter().flat_map(|t| &t.refused) {
+            self.answer(*id, Err(Forward::Refused(*why)));
+        }
+        for entry in turn.into_iter().flat_map(|t| t.entries) {
+            match self.write(&entry) {
+                Ok(index) => leader.written(math, index, &entry, now),
+                Err(e) => {
+                    written = Err(e);
+                    break;
+                }
+            }
+            if let Body::Commands(commands) = &entry.body {
+                for (envelope, stamp) in commands {
+                    self.answer(envelope.id, Ok(*stamp));
+                }
+            }
+        }
+        self.leader = Some(leader);
+        written
+    }
+
+    fn answer(&mut self, id: CommandId, answer: Result<Stamp, Forward>) {
+        if let Some(tx) = self.parked.remove(&id) {
+            let _ = tx.send(answer);
+        }
+    }
+}

@@ -39,6 +39,7 @@ pub mod obs;
 pub mod reducer;
 pub mod replica;
 pub mod selfcheck;
+pub mod single;
 pub mod start;
 pub mod verifier;
 
@@ -52,7 +53,7 @@ use std::{env, fs, mem, ptr, thread};
 use mfdk_describe::declare::Rational;
 use mfdk_describe::describe::{Fill, Port};
 use mfdk_describe::descriptor::{compute_at, within_half_tick};
-use mfdk_describe::reduce::{EntryPoints, Fault, derive};
+use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Unresolved, geometry, lateness, media};
@@ -75,7 +76,7 @@ use mfdk_rt::lane::{
     Error as LaneError, Fate, Fence, InputSpec, Lane, OpenerEnd, OutputSpec, POLL_NS, Report,
     Reports, Stop, continuous_rate,
 };
-use mfdk_rt::params::{PENDING, Slot, Taker, W_ARM_NS, feed};
+use mfdk_rt::params::{PENDING, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::ring::ring;
 use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
@@ -114,18 +115,6 @@ const ARRIVALS: &str = "arrivals";
 /// The pull thread's handle on the lane, with the clock libmxl gives.
 pub type Pull<'a, 'd, 'l, F> =
     Puller<'a, 'd, 'l, <F as mfdk_describe::describe::Component>::Params, Mxl<'l>, Mxl<'l>>;
-
-/// The params `F` derives from its default state, or the exit naming how
-/// `derive` failed there.
-fn derived_default<F: EntryPoints>(config: &F::Config) -> Result<F::Params, Exit>
-where
-    F::State: Default,
-{
-    derive::<F>(&F::State::default(), config).map_err(|e| match e {
-        Fault::Panicked => Exit::error("derive panicked on the default state"),
-        Fault::Build(e) => Exit::error(format!("derive: {e}")),
-    })
-}
 
 /// Runs `F`'s hard-rt domain: a tick thread calls its `process` for every
 /// tick. Golden mode is the facade's.
@@ -1165,7 +1154,36 @@ where
         .collect();
     let single_seen = std::sync::Mutex::default();
     let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
-    let mut log_of_one = inputs::LogOfOne::new(watched.clone(), tau);
+    // A singleton's log of one: its journal, replayed here, and the command
+    // API served from it.
+    let mut single = match &replica {
+        Some(_) => None,
+        None => {
+            let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
+                .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
+            // No peer to wait for: no window, no clock skew, no hold.
+            let timing = mfdk_replica::contact::Timing {
+                w: 0,
+                g: 0,
+                d: 0,
+                ..timing
+            };
+            let start = single::Start {
+                descriptor: &booking.descriptor,
+                timing,
+                tick_rate,
+                tau,
+                followed: followed.clone(),
+                authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
+                fixed: fixed(&booking),
+            };
+            let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
+            obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
+            Some(single::Single::start(start, |n| env::var(n).ok())?)
+        }
+    };
+    // A singleton's journal that failed in the build loop, its exit.
+    let mut journal_failed: Option<Exit> = None;
     // A lane whose outputs follow inputs builds where the entry applies
     // that applies the last of their flows to pass, alike on every
     // replica. Until then a replica runs its leader and the arrival
@@ -1226,36 +1244,21 @@ where
     // An established replica's probe stays ready through T_unready
     // unhealthy, from the hold on.
     let mut probe = Readiness::default();
-    // What a replica's state is reduced at, and a joiner's replay copy of
-    // the state, constructed before any start tick is chosen as the live
+    // What the state is reduced at, and a joiner's replay copy of the
+    // state, constructed before any start tick is chosen as the live
     // reducer's is.
-    let at = match &replica {
-        Some(_) => {
-            let max_bytes = component["state"]["maxBytes"]
-                .as_u64()
-                .and_then(|b| usize::try_from(b).ok())
-                .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
-            let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
-            Some((max_bytes, domain, rate, block))
-        }
-        None => None,
+    let at = {
+        let max_bytes = component["state"]["maxBytes"]
+            .as_u64()
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
+        let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
+        (max_bytes, domain, rate, block)
     };
     let replay = joining
         .as_ref()
-        .zip(at)
-        .map(|(_, at)| Reduction::new(&booking.config, at, &math));
-    let (
-        mut built_lane,
-        built,
-        first,
-        single,
-        mut reducer,
-        verified,
-        mut decider,
-        catch,
-        halted,
-        steps,
-    ) = loop {
+        .map(|_| Reduction::new(&booking.config, at, &math));
+    let (mut built_lane, built, first, mut reducer, verified, mut decider, catch, halted, steps) = loop {
         let built = if followed.is_empty() {
             None
         } else {
@@ -1302,8 +1305,13 @@ where
                         None => {
                             let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             let now = math.now();
-                            log_of_one.observe(&seen, now, now);
-                            inputs::build_at(log_of_one.observed(), &followed, passes).map(owned)
+                            let log = single.as_mut().expect("a singleton has its log");
+                            if let Err(e) = log.observe(&seen, now, now) {
+                                journal_failed = Some(e);
+                                break Err(libc::SIGTERM);
+                            }
+                            let observed = log.observed();
+                            inputs::build_at(&observed, &followed, passes).map(owned)
                         }
                     };
                     let recorded = built.is_some();
@@ -1348,7 +1356,9 @@ where
                         |o: &Observed| inputs::pending(o, input_specs, &seen, refusal, &mut told);
                     let pending = match r {
                         Some((r, _)) => pending(r.commands.get().observed()),
-                        None => pending(log_of_one.observed()),
+                        None => {
+                            pending(&single.as_ref().expect("a singleton has its log").observed())
+                        }
                     };
                     obs.hold_start(Some(match &failed {
                         _ if !recorded => obs::Hold::InputsPending(pending),
@@ -1385,6 +1395,10 @@ where
             });
             match built {
                 Ok(built) => Some(built),
+                Err(_) if journal_failed.is_some() => {
+                    extensions.stop()?;
+                    return Ok(journal_failed.take().expect("checked"));
+                }
                 Err(signal) => {
                     log(
                         events::SIGNAL,
@@ -1405,7 +1419,7 @@ where
                 .as_ref()
                 .and_then(|record| kept_start(&defs, record, start))
         {
-            let (lane, _, _, single, reducer, verified, decider, catch, halted, steps) = bundle;
+            let (lane, _, _, reducer, verified, decider, catch, halted, steps) = bundle;
             let fresh = schedule
                 .first_tick(math.now(), LEAD_NS)
                 .ok_or_else(|| Exit::error("no tick on the timeline"))?;
@@ -1416,7 +1430,7 @@ where
                 json!({"tick": i, "first": first}),
             );
             break (
-                lane, built, first, single, reducer, verified, decider, catch, halted, steps,
+                lane, built, first, reducer, verified, decider, catch, halted, steps,
             );
         }
         // A followed output's geometry is that of its input's flow where the
@@ -1472,26 +1486,22 @@ where
         // The commands each tick applies, from a replica's reducer to the
         // fault record its tick thread enters each call in.
         let (told, applied) = ring(PENDING);
-        // A replica's reducer pushes the params of each tick from the live
-        // state; a singleton, which keeps no commands in this version, runs
-        // every tick with the params of the default state, and its log of one
-        // ([`inputs::LogOfOne`]) pushes its input changes.
-        // Constructed before the start tick is chosen, a state that takes
-        // long to construct delays the start rather than making the ticks
-        // then due late: a replica's reducer, Ok, or a singleton's feeder and
-        // the params of its default state.
-        let state = match (&replica, at) {
-            (Some((r, _)), Some(at)) => {
-                let commands = r.commands.get();
-                Ok(Reducer::<F>::new(
-                    &commands,
-                    &booking.config,
-                    at,
-                    &math,
-                    (feeder, told),
-                )?)
-            }
-            _ => Err((feeder, derived_default::<F>(&booking.config)?)),
+        // The reducer pushes the params of each tick from the live state of
+        // the timeline: a replica's, which its set's log applies to, or a
+        // singleton's, which its journal does. Constructed before the start
+        // tick is chosen, a state that takes long to construct delays the
+        // start rather than making the ticks then due late.
+        let reducer = {
+            let commands = match (&replica, &single) {
+                (Some((r, _)), _) => r.commands.get(),
+                (None, Some(s)) => s.commands.get(),
+                (None, None) => return Err(Exit::error("no log of one")),
+            };
+            let mut reducer =
+                Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
+            reducer.inputs = inputs::InputChanges::new(watched.clone());
+            reducer.inputs.follow(essences);
+            reducer
         };
         let now = math.now();
         let fresh = schedule
@@ -1513,34 +1523,6 @@ where
                 first
             }
             None => fresh,
-        };
-        let mut single = None;
-        let reducer = match state {
-            Ok(mut reducer) => {
-                reducer.inputs = inputs::InputChanges::new(watched.clone());
-                reducer.inputs.follow(essences);
-                Some(reducer)
-            }
-            Err((mut feeder, params)) => {
-                let start = schedule.times(first).map_or(now, |t| t.start);
-                let slot = Slot {
-                    from: first,
-                    params: Some(Box::new(params)),
-                };
-                if feeder.push(slot, start, now).is_err() {
-                    return Err(Exit::error("the first params were not armed"));
-                }
-                // The ticks within the arming window now are covered at once:
-                // nothing is observed of the inputs yet. The input loop covers
-                // each later one.
-                let armed = (first..)
-                    .find(|&k| schedule.times(k).is_none_or(|t| t.start > now + W_ARM_NS))
-                    .unwrap_or(first);
-                feeder.cover(armed);
-                log_of_one.follow(essences);
-                single = Some((feeder, armed));
-                None
-            }
         };
         // What the verifier reads back of each member flow, the lane's order.
         let verified: Vec<verifier::Output> = outputs
@@ -1588,7 +1570,6 @@ where
                     lane,
                     built.clone(),
                     first,
-                    single,
                     reducer,
                     verified,
                     decider,
@@ -1652,10 +1633,7 @@ where
     // A kept lane starts at the record's start tick.
     built_lane.0.start_at(first);
     let start = built_lane.0.start();
-    let single = single.map(|(feeder, armed)| (log_of_one, feeder, armed));
-    if let Some(reducer) = &mut reducer {
-        reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
-    }
+    reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
     let replay_schedule = schedule;
     let (lane, mut reports, opener_end) = built_lane;
     let mut lane = lane.with_members(booking.members.clone());
@@ -1754,8 +1732,12 @@ where
                 return e;
             }
         }
-        if let (Some((r, _)), Some(reducer)) = (&replica, reducer) {
+        {
             let (stop, threads, ticks) = (&stop, &threads, schedule);
+            let alone = single.take();
+            let replica = replica.as_ref().map(|(r, _)| r);
+            let seen = seen_store;
+            let margin = &*margin_in_force;
             let spawned = control.spawn(s, "reducer", move || {
                 let t = Thread {
                     denormal: true,
@@ -1766,8 +1748,17 @@ where
                     stop.store(true, Ordering::Release);
                     return;
                 }
-                if let Err(refused) = reducer::run(reducer, r, &ticks, first, stop) {
+                let ran = match (replica, alone) {
+                    (Some(r), _) => reducer::run(reducer, r, &ticks, first, stop),
+                    (None, Some(log)) => {
+                        let ticks = (&ticks, first, margin);
+                        reducer::run_single(reducer, log, seen, ticks, || math.now(), stop)
+                    }
+                    (None, None) => Ok(()),
+                };
+                if let Err(refused) = ran {
                     let _ = threads.refused.set(refused);
+                    stop.store(true, Ordering::Release);
                 }
             });
             if let Err(e) = spawned {
@@ -1855,19 +1846,6 @@ where
                     seen_store,
                     stop,
                 )
-            });
-            if let Err(e) = spawned {
-                return e;
-            }
-        }
-        if let Some((log_of_one, feeder, armed)) = single {
-            let (stop, seen, config) = (&stop, seen_store, &booking.config);
-            let margin = &*margin_in_force;
-            let spawned = control.spawn(s, "inputs", move || {
-                let accept = |spec: &InputSpec, def: &_| F::accept(&spec.name, def, config);
-                let clock = || math.now();
-                let ticks = (&schedule, armed, margin);
-                inputs::run(log_of_one, feeder, seen, ticks, accept, clock, stop);
             });
             if let Err(e) = spawned {
                 return e;
