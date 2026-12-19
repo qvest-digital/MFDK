@@ -801,7 +801,7 @@ where
             let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
                 .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
             // No authenticator is built yet, so the command API refuses
-            // every write.
+            // every request.
             let setup = replica::Setup {
                 replica: r,
                 descriptor: &booking.descriptor,

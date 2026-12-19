@@ -28,11 +28,11 @@ use mfdk_replica::contact::Contact;
 use mfdk_replica::decide::covers;
 use mfdk_replica::entry::{
     CANCEL, CommandDigest, CommandId, Decl, Decls, Envelope, Late, Principal, Receipt, Request,
-    Requested, Stamp,
+    Requested, Stamp, When,
 };
 use mfdk_replica::leader::{Forward, Leader, Refused};
 use mfdk_replica::net::{CommandCall, Endpoint, Network};
-use mfdk_replica::timeline::Settled;
+use mfdk_replica::timeline::{CommandRecord, Fate};
 use mfdk_replica::{NodeId, Raft};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -44,7 +44,7 @@ use super::Live;
 /// commit, before it is answered `not_applied`.
 pub const WAIT: Duration = Duration::from_secs(2);
 
-/// The records a replica keeps.
+/// The requests a replica follows to their admission at once.
 pub const RECORDS: usize = 4096;
 
 /// How often the backend takes what admission and the reducer made of
@@ -75,6 +75,8 @@ pub fn decls(component: &Value) -> Decls {
 /// API and forwarded by others, and the answers waiting for a stamp.
 pub struct Intake {
     calls: Mutex<mpsc::Receiver<CommandCall>>,
+    /// A call [`Intake::wait`] took off the channel.
+    arrived: Mutex<Vec<CommandCall>>,
     own: mpsc::Sender<CommandCall>,
     parked: Mutex<BTreeMap<CommandId, oneshot::Sender<Result<Stamp, Forward>>>>,
     known: Vec<(String, CommandDigest)>,
@@ -90,6 +92,7 @@ impl Intake {
         endpoint.take_commands(own.clone());
         Intake {
             calls: Mutex::new(calls),
+            arrived: Mutex::default(),
             own,
             parked: Mutex::default(),
             known,
@@ -106,7 +109,7 @@ impl Intake {
     /// Queues the commands that arrived since the last turn at `leader`,
     /// or, with none, answers them and every parked one: not leading.
     pub fn queue(&self, leader: Option<&mut Leader>) {
-        let mut calls = Vec::new();
+        let mut calls = std::mem::take(&mut *lock(&self.arrived));
         while let Ok(call) = lock(&self.calls).try_recv() {
             calls.push(call);
         }
@@ -127,6 +130,15 @@ impl Intake {
                     let _ = call.answer.send(Err(Forward::Refused(r)));
                 }
             }
+        }
+    }
+
+    /// Waits on `runtime` until a command arrives, at most `turn`.
+    pub fn wait(&self, runtime: &tokio::runtime::Runtime, turn: Duration) {
+        let mut calls = lock(&self.calls);
+        let arrived = runtime.block_on(async { tokio::time::timeout(turn, calls.recv()).await });
+        if let Ok(Some(call)) = arrived {
+            lock(&self.arrived).push(call);
         }
     }
 
@@ -169,14 +181,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What the backend knows of a command this replica received.
-#[derive(Clone)]
+/// What admission made of a command this replica received, while its
+/// request waits.
+#[derive(Clone, Default)]
 struct Tracked {
-    record: Record,
     admitted: bool,
     refused: Option<Problem>,
     duplicate: Option<CommandId>,
-    done: bool,
 }
 
 /// The backend the API of this replica serves from.
@@ -203,6 +214,44 @@ fn refused(r: Refused) -> Problem {
 
 fn not_applied(detail: &str) -> Problem {
     Problem::new("not_applied").detail(detail)
+}
+
+/// The status a refusal after admission leaves a command in.
+fn status_of(code: &str) -> Status {
+    match code {
+        "expired" => Status::Expired,
+        "cancelled" => Status::Cancelled,
+        "command_late" | "superseded" | "activation_late" => Status::Voided,
+        c if c.ends_with("_fault") => Status::Voided,
+        _ => Status::Failed,
+    }
+}
+
+/// The API's record of the command `id` from what the log and timeline
+/// of this replica say of it.
+fn to_record(id: CommandId, r: &CommandRecord) -> Record {
+    let (status, reason) = match r.fate {
+        None => (Status::Scheduled, None),
+        Some(Fate::Applied) => (Status::Applied, None),
+        Some(Fate::Unchanged) => (Status::Unchanged, None),
+        Some(Fate::Refused(code)) => (status_of(code), Some(code.to_owned())),
+    };
+    Record {
+        id,
+        name: r.name.clone(),
+        status,
+        requested: match r.requested {
+            When::Immediate => Requested::Immediate,
+            When::Absolute(at) => Requested::Absolute(at),
+        },
+        apply_at: Some(r.apply_at),
+        late_by: r.late_by,
+        restamps: r.restamps.min(u8::MAX.into()) as u8,
+        reason,
+        idem: r.key.clone(),
+        revision: Some(r.index),
+        cancellable_until: Some(r.apply_at.saturating_sub(r.lead)),
+    }
 }
 
 impl Served {
@@ -234,7 +283,7 @@ impl Served {
     }
 
     /// Takes what admission and the reducer made of the commands since
-    /// the last call into the records, every [`DRAIN`], forever.
+    /// the last call, every [`DRAIN`], forever.
     pub async fn drain(&self) {
         loop {
             tokio::time::sleep(DRAIN).await;
@@ -248,83 +297,27 @@ impl Served {
             (c.take_outcomes(), c.take_settled())
         };
         let mut tracked = lock(&self.tracked);
-        let mut changed = false;
-        for (index, id, admitted) in outcomes {
-            let Some(t) = tracked.0.get_mut(&id) else {
+        for (_, id, admitted) in &outcomes {
+            let Some(t) = tracked.0.get_mut(id) else {
                 continue;
             };
-            changed = true;
-            match admitted {
-                Admitted::Yes => (t.admitted, t.record.revision) = (true, Some(index)),
-                Admitted::Cancels(_) => t.admitted = true,
-                // Also a target this replica did not receive, which a cancel
-                // it sent watches.
-                Admitted::Refused("cancelled") => {
-                    t.record.status = Status::Cancelled;
-                    t.record.reason = Some("cancelled".into());
-                    t.done = true;
-                }
+            match *admitted {
+                Admitted::Yes | Admitted::Cancels(_) => t.admitted = true,
                 Admitted::Duplicate(of) => t.duplicate = Some(of),
                 Admitted::Locked { by, at } => t.refused = Some(Problem::locked(by, at)),
                 Admitted::Refused(code) if !t.admitted => t.refused = Some(Problem::new(code)),
-                Admitted::Refused(code) => {
-                    t.record.status = match code {
-                        "expired" => Status::Expired,
-                        "cancelled" => Status::Cancelled,
-                        "command_late" | "superseded" | "activation_late" => Status::Voided,
-                        c if c.ends_with("_fault") => Status::Voided,
-                        _ => Status::Failed,
-                    };
-                    t.record.reason = Some(code.to_owned());
-                    t.done = true;
-                }
-            }
-        }
-        for (id, settled) in settled {
-            let Some(t) = tracked.0.get_mut(&id) else {
-                continue;
-            };
-            changed = true;
-            match settled {
-                Settled::Applied => (t.record.status, t.done) = (Status::Applied, true),
-                Settled::Unchanged => (t.record.status, t.done) = (Status::Unchanged, true),
-                Settled::Restamped(at) => {
-                    let moved = at.saturating_sub(t.record.apply_at.unwrap_or(at));
-                    t.record.cancellable_until = t.record.cancellable_until.map(|c| c + moved);
-                    t.record.apply_at = Some(at);
-                    t.record.restamps += 1;
-                }
+                Admitted::Refused(_) => {}
             }
         }
         drop(tracked);
-        if changed {
+        if !outcomes.is_empty() || !settled.is_empty() {
             self.version.send_modify(|v| *v += 1);
         }
     }
 
-    fn track(&self, id: CommandId, name: &str, requested: Requested, idem: Option<String>) {
-        let record = Record {
-            id,
-            name: name.to_owned(),
-            status: Status::Scheduled,
-            requested,
-            apply_at: None,
-            late_by: 0,
-            restamps: 0,
-            reason: None,
-            idem,
-            revision: None,
-            cancellable_until: None,
-        };
-        let t = Tracked {
-            record,
-            admitted: false,
-            refused: None,
-            duplicate: None,
-            done: false,
-        };
+    fn track(&self, id: CommandId) {
         let mut tracked = lock(&self.tracked);
-        tracked.0.insert(id, t);
+        tracked.0.insert(id, Tracked::default());
         tracked.1.push_back(id);
         while tracked.1.len() > RECORDS {
             let old = tracked.1.pop_front().expect("past the bound");
@@ -338,31 +331,9 @@ impl Served {
         tracked.1.retain(|i| *i != id);
     }
 
-    fn update(&self, id: CommandId, f: impl FnOnce(&mut Tracked)) {
-        if let Some(t) = lock(&self.tracked).0.get_mut(&id) {
-            f(t);
-        }
-    }
-
-    /// The command `id` once `until` holds of it, within `wait`.
-    async fn wait(
-        &self,
-        id: CommandId,
-        until: impl Fn(&Tracked) -> bool,
-        wait: Duration,
-    ) -> Option<Tracked> {
-        let mut version = self.version.subscribe();
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            let t = lock(&self.tracked).0.get(&id).cloned()?;
-            if until(&t) {
-                return Some(t);
-            }
-            match tokio::time::timeout_at(deadline, version.changed()).await {
-                Ok(Ok(())) => {}
-                _ => return None,
-            }
-        }
+    /// What this replica's log and timeline say of the command `id`.
+    fn known(&self, id: CommandId) -> Option<CommandRecord> {
+        self.commands.get().record_of(id).cloned()
     }
 
     /// Hands `envelope` to the leader as this replica knows it.
@@ -387,8 +358,11 @@ impl Served {
         sent.unwrap_or(Err(Forward::NotLeading))
     }
 
-    /// Takes `request` to the leader and follows it to its admission.
-    async fn admit(&self, request: Request, gate: bool) -> Result<Tracked, Problem> {
+    /// Takes `request` to the leader and follows it to its admission,
+    /// within [`WAIT`] of its receipt. Returns the id whose record answers
+    /// it: its own, or, for a resend, the first copy's.
+    async fn admit(&self, request: Request, gate: bool) -> Result<CommandId, Problem> {
+        let deadline = tokio::time::Instant::now() + WAIT;
         let mut id = [0; 16];
         #[allow(deprecated)]
         let provider = ring::default_provider();
@@ -397,8 +371,6 @@ impl Served {
             .fill(&mut id)
             .map_err(|_| not_applied("no random id"))?;
         let id = CommandId(id);
-        let requested = request.requested;
-        let idem = request.key.clone();
         let receipt = Receipt {
             replica: self.me,
             tai: (self.tai)(),
@@ -413,38 +385,99 @@ impl Served {
         if gate && !enabled {
             return Err(Problem::new("command_unavailable"));
         }
-        self.track(id, &envelope.name, requested, idem);
-        let stamp = match tokio::time::timeout(WAIT, self.to_leader(envelope)).await {
-            Ok(Ok(stamp)) => stamp,
-            Ok(Err(Forward::Refused(r))) => {
-                self.forget(id);
-                return Err(refused(r));
-            }
-            _ => {
-                self.forget(id);
-                return Err(not_applied("no leader stamped it"));
-            }
-        };
-        self.update(id, |t| {
-            t.record.apply_at = Some(stamp.apply_at);
-            t.record.late_by = stamp.late_by;
-            t.record.cancellable_until = Some(stamp.apply_at.saturating_sub(stamp.lead));
-        });
-        let answered = |t: &Tracked| t.admitted || t.refused.is_some() || t.duplicate.is_some();
-        let Some(t) = self.wait(id, answered, WAIT).await else {
-            return Err(not_applied("not committed in time"));
-        };
-        if let Some(p) = t.refused.clone() {
-            self.forget(id);
-            return Err(p);
+        self.track(id);
+        let answer = self.admitted(id, envelope, deadline).await;
+        self.forget(id);
+        answer
+    }
+
+    async fn admitted(
+        &self,
+        id: CommandId,
+        envelope: Envelope,
+        deadline: tokio::time::Instant,
+    ) -> Result<CommandId, Problem> {
+        match tokio::time::timeout_at(deadline, self.to_leader(envelope)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(Forward::Refused(r))) => return Err(refused(r)),
+            _ => return Err(not_applied("no leader stamped it")),
         }
-        Ok(t)
+        let mut version = self.version.subscribe();
+        loop {
+            if let Some(t) = lock(&self.tracked).0.get(&id).cloned() {
+                if let Some(p) = t.refused {
+                    return Err(p);
+                }
+                if let Some(of) = t.duplicate {
+                    return Ok(of);
+                }
+                if t.admitted {
+                    return Ok(id);
+                }
+            }
+            if !matches!(
+                tokio::time::timeout_at(deadline, version.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return Err(not_applied("not committed in time"));
+            }
+        }
+    }
+
+    /// The record of `id` once `done` holds of it, or once its apply
+    /// point, moved by each restamp, lies a [`WAIT`] behind; `None` when
+    /// this replica keeps no record of it.
+    async fn follow(
+        &self,
+        id: CommandId,
+        done: impl Fn(&CommandRecord) -> bool,
+    ) -> Option<(CommandRecord, bool)> {
+        let start = (tokio::time::Instant::now(), (self.tai)());
+        let mut version = self.version.subscribe();
+        loop {
+            let r = self.known(id)?;
+            if done(&r) {
+                return Some((r, true));
+            }
+            let ahead = Duration::from_nanos(r.apply_at.saturating_sub(start.1));
+            let deadline = start.0 + ahead + WAIT;
+            if !matches!(
+                tokio::time::timeout_at(deadline, version.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return Some((r, false));
+            }
+        }
+    }
+
+    /// The `too_late` problem of a cancel of `target`, with its record.
+    fn too_late(&self, target: CommandId) -> Problem {
+        let record = self.record(target).map(|r| r.json());
+        Problem::new("too_late").with("record", json!(record))
+    }
+}
+
+impl Backend for Served {
+    async fn submit(&self, request: Request, respond_async: bool) -> Result<Record, Problem> {
+        let immediate = request.requested == Requested::Immediate;
+        let id = self.admit(request, true).await?;
+        let Some(record) = self.record(id) else {
+            // A resend whose first copy this replica holds no record of.
+            let detail = "the record of its first copy is not kept here";
+            let first = json!(mfdk_api::id_string(id));
+            return Err(Problem::new("not_found").detail(detail).with("id", first));
+        };
+        if respond_async || !immediate {
+            return Ok(record);
+        }
+        let followed = self.follow(id, |r| r.fate.is_some()).await;
+        Ok(followed.map_or(record, |(r, _)| to_record(id, &r)))
     }
 
     /// Takes a cancel of `target` to the log and waits for it to take
     /// effect at its apply point: the target's record, cancelled, or
     /// `too_late` when the target applied first.
-    async fn cancelled(
+    async fn cancel(
         &self,
         target: CommandId,
         principal: Principal,
@@ -461,110 +494,41 @@ impl Served {
             expires: None,
             preempt: false,
         };
-        let t = self.admit(request, false).await?;
-        let cancel = t.duplicate.unwrap_or(t.record.id);
-        let ahead = t.record.apply_at.unwrap_or(0).saturating_sub((self.tai)());
-        let deadline = tokio::time::Instant::now() + Duration::from_nanos(ahead) + WAIT;
-        let mut version = self.version.subscribe();
-        let answer = loop {
-            {
-                let tracked = lock(&self.tracked);
-                let of = |id| tracked.0.get(&id);
-                if let Some(t) = of(target).filter(|t| t.record.status == Status::Cancelled) {
-                    break Ok(t.record.clone());
-                }
-                if of(cancel).is_some_and(|c| c.done) {
-                    let record = of(target).map(|t| t.record.json());
-                    break Err(Problem::new("too_late").with("record", json!(record)));
-                }
-            }
-            if tokio::time::timeout_at(deadline, version.changed())
-                .await
-                .is_err()
-            {
-                break Err(not_applied("the cancel did not take effect in time"));
-            }
+        let cancel = match self.admit(request, false).await {
+            Ok(cancel) => cancel,
+            Err(p) if p.code() == "too_late" => return Err(self.too_late(target)),
+            Err(p) => return Err(p),
         };
-        self.forget(t.record.id);
-        answer
-    }
-
-    /// The record of `id`, or one naming only it.
-    fn record_or(&self, id: CommandId, name: &str) -> Record {
-        self.record(id).unwrap_or(Record {
-            id,
-            name: name.to_owned(),
-            status: Status::Scheduled,
-            requested: Requested::Immediate,
-            apply_at: None,
-            late_by: 0,
-            restamps: 0,
-            reason: None,
-            idem: None,
-            revision: None,
-            cancellable_until: None,
-        })
-    }
-}
-
-impl Backend for Served {
-    async fn submit(&self, request: Request, respond_async: bool) -> Result<Record, Problem> {
-        let name = request.name.clone();
-        let immediate = request.requested == Requested::Immediate;
-        let t = self.admit(request, true).await?;
-        let id = t.record.id;
-        if let Some(of) = t.duplicate {
-            self.forget(id);
-            return Ok(self.record_or(of, &name));
+        let cancelled = |r: &CommandRecord| r.fate == Some(Fate::Refused("cancelled"));
+        let took = |r: &CommandRecord| {
+            r.fate.is_some() || self.known(target).is_some_and(|t| cancelled(&t))
+        };
+        match self.follow(cancel, took).await {
+            None => Err(not_applied("the cancel's record is not kept here")),
+            Some((_, false)) => Err(not_applied("the cancel did not take effect in time")),
+            Some(_) => match self.known(target).filter(|t| cancelled(t)) {
+                Some(t) => Ok(to_record(target, &t)),
+                None => Err(self.too_late(target)),
+            },
         }
-        if respond_async || !immediate {
-            return Ok(t.record);
-        }
-        let apply_at = t.record.apply_at.unwrap_or(0);
-        let ahead = Duration::from_nanos(apply_at.saturating_sub((self.tai)()));
-        let done = self.wait(id, |t| t.done, ahead + WAIT).await;
-        Ok(done.map_or(t.record, |t| t.record))
-    }
-
-    async fn cancel(
-        &self,
-        target: CommandId,
-        principal: Principal,
-        key: Option<String>,
-    ) -> Result<Record, Problem> {
-        // A target this replica did not receive is watched for the outcome
-        // `cancelled`; records leave it out.
-        let watched = !lock(&self.tracked).0.contains_key(&target);
-        if watched {
-            self.track(target, "", Requested::Immediate, None);
-        }
-        let answer = self.cancelled(target, principal, key).await;
-        if watched {
-            self.forget(target);
-        }
-        answer
     }
 
     fn record(&self, id: CommandId) -> Option<Record> {
-        let tracked = lock(&self.tracked);
-        let t = tracked.0.get(&id)?;
-        (t.admitted && t.record.name != CANCEL).then(|| t.record.clone())
+        let r = self.known(id)?;
+        (r.name != CANCEL).then(|| to_record(id, &r))
     }
 
     fn records(&self, status: Option<&str>, key: Option<&str>) -> Vec<Record> {
-        let tracked = lock(&self.tracked);
         let sets = |name: &str, key: &str| {
             let keys = self.decls.get(name).map_or(&[][..], |d| &d.keys[..]);
             keys.iter().any(|k| covers(k, key) || covers(key, k))
         };
-        tracked
-            .1
-            .iter()
-            .filter_map(|id| tracked.0.get(id))
-            .filter(|t| t.admitted && t.record.name != CANCEL)
-            .filter(|t| status.is_none_or(|s| t.record.status.name() == s))
-            .filter(|t| key.is_none_or(|k| sets(&t.record.name, k)))
-            .map(|t| t.record.clone())
+        let c = self.commands.get();
+        c.records()
+            .filter(|(_, r)| r.name != CANCEL)
+            .map(|(id, r)| to_record(id, r))
+            .filter(|r| status.is_none_or(|s| r.status.name() == s))
+            .filter(|r| key.is_none_or(|k| sets(&r.name, k)))
             .collect()
     }
 
@@ -585,14 +549,14 @@ impl Backend for Served {
             return Err(not_applied("the log is not applied up to min_cursor"));
         }
         let cursor = applied(&self.raft);
-        let (through, state) = {
+        // Copied under the lock the reducer takes each tick, decoded
+        // outside it.
+        let (through, bytes) = {
             let c = self.commands.get();
             let (through, bytes) = c.product();
-            (
-                through,
-                (!bytes.is_empty()).then(|| codec::decode(&self.state, bytes)),
-            )
+            (through, bytes.to_vec())
         };
+        let state = (!bytes.is_empty()).then(|| codec::decode(&self.state, &bytes));
         let state = state.transpose().map_err(|e| not_applied(&e.to_string()))?;
         Ok(json!({"cursor": cursor, "through": format_time(through), "state": state}))
     }

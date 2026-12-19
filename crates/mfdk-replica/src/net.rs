@@ -41,8 +41,8 @@ use crate::entry::{Envelope, Stamp};
 use crate::join::{CORE_MAX, Core, CoreRefused, CoreRequest};
 use crate::leader::Forward;
 use crate::wire::{
-    Answer, Call, Hello, NO_EPOCH, Request, Response, SNAPSHOT_CHUNK, Wire, decode, negotiate,
-    read_epoch_frame, read_frame, write_epoch_frame, write_frame,
+    Answer, COMMAND_WIRE, Call, Hello, NO_EPOCH, Request, Response, SNAPSHOT_CHUNK, Wire, decode,
+    negotiate, read_epoch_frame, read_frame, write_epoch_frame, write_frame,
 };
 
 use crate::{Error, Member, NodeId, Raft, TypeConfig};
@@ -620,6 +620,15 @@ impl Network {
         addr: &str,
         envelope: Envelope,
     ) -> io::Result<Result<Stamp, Forward>> {
+        let wire = |h: Hello| negotiate(self.endpoint.hello.wire, h.wire).ok();
+        if self
+            .endpoint
+            .peer(target)
+            .and_then(wire)
+            .is_none_or(|v| v < COMMAND_WIRE)
+        {
+            return Ok(Err(Forward::NotLeading));
+        }
         let link = lock(&self.links).entry(target).or_default().clone();
         let (tls, endpoint, addr) = (self.tls.clone(), self.endpoint.clone(), addr.to_string());
         let dial = || async move { dial(&tls, &endpoint, target, &addr).await };
@@ -1584,11 +1593,18 @@ mod tests {
     }
 
     // The receiving replica sends the command on the control connection
-    // and takes the answer to it.
+    // and takes the answer to it. A leader whose build predates the call
+    // gets none: it would drop the connection at it.
     #[tokio::test]
     async fn a_command_is_forwarded_on_the_control_connection() {
         let (link, mut far, _) = open_link();
         let network = Network::new(tls(), Endpoint::new(hello(1, WIRE), false).0);
+        let old = Wire { min: 1, max: 1 };
+        network.endpoint.meet(hello(3, old)).unwrap();
+        let answer = network.command(3, "127.0.0.1:1", forwarded(5)).await;
+        assert_eq!(answer.unwrap(), Err(Forward::NotLeading));
+        assert!(lock(&network.links).is_empty(), "nothing dialled");
+        network.endpoint.meet(hello(2, WIRE)).unwrap();
         lock(&network.links).insert(2, link);
         let stamp = crate::timeline::tests::command(5, None, 9).1;
         let leader = tokio::spawn(async move {

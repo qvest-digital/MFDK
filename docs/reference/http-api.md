@@ -7,10 +7,10 @@ and answers with the command's record.
 
 A replica serves it at `MFDK_API_LISTEN` when that is set. Its backend
 takes a command to the leader and follows it to its answer, as
-[Commands in the log](../concepts/commands.md) describes. A record is
-kept only by the replica that received the command, so another replica
-answers 404 for its id: the log holds no records. The runtime builds no
-authenticator yet, so a replica refuses every write 401.
+[Commands in the log](../concepts/commands.md) describes. Every
+replica keeps the records, so any one answers for any command. The
+runtime builds no
+authenticator yet, so a replica refuses every request 401.
 
 ## Routes
 

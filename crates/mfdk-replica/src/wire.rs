@@ -38,7 +38,11 @@ pub const SNAPSHOT_CHUNK: usize = 1 << 20;
 
 /// The wire versions this build speaks. A build speaks its own version and
 /// the one before it, so a roll may cross one version and no more.
-pub const WIRE: Wire = Wire { min: 1, max: 1 };
+pub const WIRE: Wire = Wire { min: 1, max: 2 };
+
+/// The first wire version with [`Call::Command`]: a build before it drops
+/// the connection at the call.
+pub const COMMAND_WIRE: u16 = 2;
 
 /// An inclusive range of wire versions.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

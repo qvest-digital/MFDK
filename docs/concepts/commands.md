@@ -44,22 +44,30 @@ The receiving replica turns the request into an envelope
 
 The replica hands the envelope to the leader: to its own leader's
 queue, or over the wire to the leader it knows, on the control
-connection. The leader queues it, and its next turn, every 100 ms,
-stamps or refuses it; the answer goes back to the receiving replica.
-A replica that does not lead, or stops leading before its turn, answers
-that it took nothing, and the receiving replica answers `not_applied`
-after 2 s without a stamp or without the commit.
+connection, when that leader speaks wire version 2 or later. The
+leader's next turn, started by the command's arrival and at most 100 ms
+away, stamps or refuses it, and the answer goes back to the receiving
+replica before the entry is written. A replica that does not lead
+answers that it took nothing. A leader that stops leading drops what
+it queued, and so does one whose turn comes 2 s after a command's
+receipt. The receiving replica answers `not_applied` once 2 s from
+receipt passed without a stamp and its own admission of the entry.
 
 ```text
 receiving replica                leader
   envelope, digest enabled?  -->   queue -> turn: stamp or refuse
-  stamp or refusal           <--   answered once the entry is written
+  stamp or refusal           <--   answered, then the entry is written
   the entry commits; this replica's admission answers it
 ```
 
-The receiving replica keeps a record of each command it received, for
-the last 4096, and serves them through the [command HTTP
-API](../reference/http-api.md).
+Every replica records each command admission took from its own log and
+timeline: its stamp, restamps and what became of it. A record is kept as
+long as admission keeps idempotency keys, 15 minutes behind the floor
+and within 384 KiB; a replica that starts from a snapshot holds none
+from before it. The [command
+HTTP API](../reference/http-api.md) of any replica serves it, answers a
+resend under the same key with it, and follows a command to its fate
+until its apply point, moved by each restamp, lies 2 s behind.
 
 ## Stamping
 

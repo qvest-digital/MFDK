@@ -220,7 +220,7 @@ pub struct Setup<'a> {
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,
     /// Who sends a request to the command API; with `MFDK_API_LISTEN`
-    /// set, the API takes writes only from whom it establishes.
+    /// set, the API takes requests only from whom it establishes.
     pub authenticate: mfdk_api::Authenticate,
 }
 
@@ -496,6 +496,9 @@ impl Replica {
             let drained = served.clone();
             runtime.spawn(async move { drained.drain().await });
             runtime.spawn(mfdk_api::serve(listener, Arc::new(api), served));
+        } else {
+            // Nothing takes them: the records alone are kept.
+            commands.get().keep_outcomes(false);
         }
         let installed = commands.clone();
         exchange.follow_restoring(&store, move || installed.get().observed().clone());
@@ -606,7 +609,8 @@ impl Replica {
         let math = schedule.math();
         let mut unattributed = None;
         while !stop.load(Ordering::Acquire) {
-            std::thread::sleep(TURN);
+            // A command arriving starts the turn.
+            self.intake.wait(&self.runtime, TURN);
             let m = self.raft.metrics().borrow().clone();
             let term = m.current_term;
             let timing_known = !self.commands.get().observed().timing.is_empty();
@@ -621,6 +625,16 @@ impl Replica {
                 || !own_term
             {
                 self.intake.queue(None);
+                // A leader of this term stamps none of what it queued once
+                // its receiving replicas answered it.
+                if let Some((_, l)) = self
+                    .leader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    l.unqueue(u64::MAX);
+                }
                 continue;
             }
             let mut leader = self.leader.lock().unwrap_or_else(|e| e.into_inner());
@@ -633,6 +647,11 @@ impl Replica {
                 continue;
             };
             self.intake.queue(Some(leader));
+            // A command its receiving replica answered `not_applied`.
+            let wait = api::WAIT.as_nanos() as u64;
+            for id in leader.unqueue(tai_now().saturating_sub(wait)) {
+                self.intake.answer(id, Err(Forward::NotLeading));
+            }
             let mut entries: Vec<Entry> = self
                 .exchange
                 .with(|c, now| leader.name(math, c, splices, None, now))
@@ -746,6 +765,17 @@ impl Replica {
                 self.intake.answer(*id, Err(Forward::Refused(*why)));
             }
             entries.extend(turn.into_iter().flat_map(|t| t.entries));
+            // Stamped, a command is answered before its entry is written:
+            // the receiving replica follows it to its admission, which says
+            // whether the entry committed. A write slower than a turn can
+            // still commit.
+            for entry in &entries {
+                if let Body::Commands(commands) = &entry.body {
+                    for (envelope, stamp) in commands {
+                        self.intake.answer(envelope.id, Ok(*stamp));
+                    }
+                }
+            }
             for entry in entries {
                 if stop.load(Ordering::Acquire) {
                     return;
@@ -756,15 +786,6 @@ impl Replica {
                 let write =
                     async { tokio::time::timeout(TURN, self.raft.client_write(bytes)).await };
                 let written = self.runtime.block_on(write);
-                if let Body::Commands(commands) = &entry.body {
-                    for (envelope, stamp) in commands {
-                        let answer = match &written {
-                            Ok(Ok(_)) => Ok(*stamp),
-                            _ => Err(Forward::NotLeading),
-                        };
-                        self.intake.answer(envelope.id, answer);
-                    }
-                }
                 if let Ok(Ok(written)) = written {
                     leader.written(math, written.log_id.index, &entry, tai_now());
                 }

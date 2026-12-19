@@ -168,6 +168,16 @@ impl Leader {
         !self.queue.is_empty()
     }
 
+    /// Drops the queued commands received before `before`, TAI ns, whose
+    /// receiving replicas answered them already, and returns their ids.
+    pub fn unqueue(&mut self, before: u64) -> Vec<CommandId> {
+        let (stale, kept) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|e| e.received.tai < before);
+        self.queue = kept;
+        stale.into_iter().map(|e: Envelope| e.id).collect()
+    }
+
     fn decl(&self, name: &str) -> Decl {
         self.decls.get(name).cloned().unwrap_or_default()
     }
@@ -1207,6 +1217,19 @@ mod tests {
         let refused = [(CommandId([1; 16]), Refused::IdempotencyExpired)];
         assert_eq!(turn.refused, refused);
         assert_eq!(turn.entries.len(), 2);
+    }
+
+    // A command its receiving replica gave up on leaves the queue before a
+    // turn could stamp it.
+    #[test]
+    fn a_command_received_too_long_ago_is_unqueued() {
+        let mut leader = leader();
+        leader.receive(envelope(1, None, 5, 0)).unwrap();
+        leader.receive(envelope(2, None, 10, 0)).unwrap();
+        assert_eq!(leader.unqueue(10), [CommandId([1; 16])]);
+        assert!(leader.queued());
+        assert_eq!(leader.unqueue(u64::MAX), [CommandId([2; 16])]);
+        assert!(!leader.queued());
     }
 
     // A cancel whose arguments are not a command id never reaches the log.
