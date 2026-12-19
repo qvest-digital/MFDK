@@ -15,6 +15,11 @@ so everything is built from source.
 
 The [deploy guide](deploy.md) also needs kind, kubectl and Helm.
 
+The guides take about 15 GB of free disk, most of it the builder image
+of step 5, 5.4 GB, and the build trees under `target/`. They need the
+network for rustup, crates, libmxl's source, CI's golden image, the
+MFDK's own repository on GitHub and kind's node image.
+
 ## 1. Get the source
 
 ```sh
@@ -42,7 +47,11 @@ It prints its usage, `usage: mfdk bless [--arch host|all] ...`,
 exits with status 2. `bless` records golden rows, [Golden
 rows](../concepts/goldens.md), `check` runs a function's checks in one
 run, [`mfdk check`](../reference/check.md), and `new` writes a new
-function's repository, [`mfdk new`](../reference/new.md).
+function's repository, [`mfdk new`](../reference/new.md). `bless` and
+`new` load libmxl, as does the golden step of `check`, so the later
+steps run `bless` and `new` in a container. This `mfdk` runs them on a
+machine with the domain runtime at `/opt/mxl`, step 4's last
+paragraph, and its `new` takes the checkout with `--mfdk-path`.
 
 ## 3. Build the domain runtime
 
@@ -92,7 +101,7 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mx
 ```
 
 It builds inside the container, so nothing it writes stays behind, and it
-ends with `test result: ok. 4 passed; 0 failed; 0 ignored`. Without
+ends with `test result: ok. 5 passed; 0 failed; 0 ignored`. Without
 libmxl at that path the tests panic with `DlOpen { desc:
 "/opt/mxl/lib/libmxl.so.1: cannot open ..." }`. A machine with the tree
 copied to `/opt/mxl`, which needs root, runs the same `cargo` command
@@ -136,7 +145,10 @@ this machine's arch only; the builder for one arch holds that arch's
 sysroot alone, so `--arch all` needs the builder of both, which CI
 builds: [The bless flow](../concepts/goldens.md#the-bless-flow).
 `cargo test --locked` in `../functions/demo` runs on this machine
-without libmxl. [`mfdk new`](../reference/new.md) lists what it writes.
+without libmxl; its first `cargo` command fetches the MFDK from GitHub
+at the pinned commit. `mfdk new` leaves the build it blessed with in
+`demo/target`, about 2 GB, which git ignores and `rm -rf demo/target`
+removes. [`mfdk new`](../reference/new.md) lists what it writes.
 
 ## Next
 

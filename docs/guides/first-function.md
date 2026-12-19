@@ -23,13 +23,19 @@ flowchart LR
 
 `src/lib.rs` declares the function: one data output `count` on the
 [hard-rt](../../README.md#terms) domain `tick`, at 50 grains per second,
-and the command
-`set_offset`. `compute/src/lib.rs` holds what each tick computes: the
-ticks processed plus the offset. `mfdk.descriptor.json` and
-`mfdk.lock.json` are what the declarations produce, and
+and the command `set_offset`. `compute/src/lib.rs` holds what each tick
+computes: the ticks processed plus the offset. `mfdk.descriptor.json`
+and `mfdk.lock.json` are what the declarations produce, and
 `tests/golden/count.json` is a scenario whose result
-`tests/golden/count.rows.json` holds.
-[`mfdk new`](../reference/new.md#the-scaffold) lists every file.
+`tests/golden/count.rows.json` holds; it sends `set_offset` with offset
+7 at index 40. [`mfdk new`](../reference/new.md#the-scaffold) lists
+every file.
+
+The scenario is the only place `set_offset` takes effect in this
+version. A singleton takes no commands yet:
+[The live reducer](../concepts/reducer.md#not-done-yet). A lockstep
+booking needs mxl-k8s, and a 2 + W booking also the unpublished witness
+image, neither of which the guides set up.
 
 ## 1. Test on the host
 
@@ -50,7 +56,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-None of them needs libmxl.
+None of them needs libmxl. Before them cargo prints two `error:` blocks,
+for `crates/mfdk-cli/templates/rust/Cargo.toml` and its
+`compute/Cargo.toml` in its copy of the MFDK: the templates `mfdk new`
+fills in, which cargo reads while it looks for the `mfdk` package. The
+build goes on past them, and they come back on each `cargo` command in
+the scaffold.
 
 ## 2. Change the computation
 
@@ -175,4 +186,5 @@ machine's arch; [Builder](../reference/images.md#builder) says what the
 other arch's needs.
 
 Deploying a function from outside this repository is not on main yet:
-no command renders its chart.
+no command renders its chart. [Deploy](deploy.md) installs the timecode
+example's chart on kind instead.

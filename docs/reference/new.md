@@ -44,7 +44,9 @@ names the one to run in. The same holds for the runtime image the
 the machine's arch.
 
 The builder image carries `mfdk`, built from the commit the image is
-built from, so `mfdk new` run there pins that commit.
+built from, so `mfdk new` run there pins that commit. Cargo fetches the
+MFDK from GitHub at that commit wherever the scaffold builds, so the
+commit is one GitHub holds.
 
 The identity is git's configuration where `mfdk new` runs; the new
 repository has no configuration of its own, so its commit takes the
