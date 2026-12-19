@@ -78,6 +78,7 @@ where
         self.0
             .setup()
             .and_then(|setup| self.0.run(&setup, range, Mode::Keep, &mfdk_time::Harness))
+            .map(|(run, _)| run)
             .unwrap_or_else(|e| panic!("the harness cannot run: {e}"))
     }
 }

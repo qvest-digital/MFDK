@@ -43,6 +43,24 @@ impl<F: Entry> Signal<F> {
     }
 }
 
+impl<F> Signal<F> {
+    /// The signal with its state in a box allocated while the old one
+    /// still holds it, so the state lies at another address whatever the
+    /// allocator hands out. A state that did not move panics with both
+    /// addresses.
+    #[doc(hidden)]
+    pub fn moved(self) -> Self {
+        let from: *const F = &*self.state;
+        let state = Box::write(Box::new_uninit(), *self.state);
+        let to: *const F = &*state;
+        assert!(
+            size_of::<F>() == 0 || from != to,
+            "the state did not move: {from:p} and {to:p}"
+        );
+        Signal { state, ..self }
+    }
+}
+
 impl<F: Default> Signal<F> {
     /// A class-3 replica's state, which runs each tick as
     /// [`Class3Step`] does.
@@ -204,6 +222,26 @@ pub fn run_fifo(priority: i32) -> Class {
 mod tests {
     use super::*;
     use crate::{donor, handoff};
+
+    // Golden mode's perturbation runs the state at another address on
+    // every tick, with its content unchanged.
+    #[test]
+    fn a_moved_signal_holds_its_state_elsewhere() {
+        let mut signal = Signal::<u64>::default();
+        *signal.state = 7;
+        let from: *const u64 = &*signal.state;
+        let signal = signal.moved();
+        assert_ne!(from, &*signal.state as *const u64);
+        assert_eq!(*signal.state, 7);
+    }
+
+    // A zero-sized state has no address of its own, so it moves without
+    // the check that it lies elsewhere.
+    #[test]
+    fn a_moved_signal_of_a_zero_sized_state_does_not_panic() {
+        let signal = Signal::<()>::default();
+        let _ = signal.moved();
+    }
 
     fn class3(built: bool) -> (Class3<Vec<u8>>, donor::Donor, handoff::Giver<Vec<u8>>) {
         let (donor, copier) = donor::donor(64);
