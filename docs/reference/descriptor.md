@@ -244,6 +244,9 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 - metrics that export more series than the series budget, 500 unless
   `series_budget` declares it: a counter or gauge exports one, a
   histogram 19;
+- a function name the runtime's own series or log events take: `mfdk`,
+  `mxl` or `otlp`, alone or before a hyphen, or a subsystem of the event
+  catalogue such as `replica` or `exit`;
 - a log event field named twice, or named `ts`, `level`, `event`,
   `msg`, `kind`, `function`, `namespace`, `pod` or `index`, the keys
   every record carries;

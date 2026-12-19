@@ -1928,6 +1928,51 @@ pub const SERIES_BUDGET: u32 = 500;
 /// its count.
 pub const HISTOGRAM_SERIES: u32 = 19;
 
+/// Function names the runtime's own series and log events take: a
+/// function's series are `<function>_<name>` and its events
+/// `<function>.<name>`. The metric namespaces, also with a hyphen after
+/// them, and every subsystem of the runtime's event catalogue.
+pub const RESERVED_FUNCTION_NAMES: [&str; 21] = [
+    "mfdk",
+    "mxl",
+    "otlp",
+    "ops",
+    "rt",
+    "readiness",
+    "signal",
+    "exit",
+    "input",
+    "output",
+    "tick",
+    "clock",
+    "verifier",
+    "arrivals",
+    "replica",
+    "fault",
+    "departure",
+    "remedy",
+    "contact",
+    "function",
+    "build_info",
+];
+
+/// Refuses a function name that [`RESERVED_FUNCTION_NAMES`] holds, or
+/// that starts with a metric namespace and a hyphen, whose series would
+/// then join the runtime's.
+pub fn function_name(name: &str) -> Result<(), DescribeError> {
+    let namespace = RESERVED_FUNCTION_NAMES[..3].iter().any(|n| {
+        name.strip_prefix(n)
+            .is_some_and(|rest| rest.starts_with('-'))
+    });
+    if RESERVED_FUNCTION_NAMES.contains(&name) || namespace {
+        return Err(DescribeError::new(
+            "/function/name",
+            format!("{name}: the runtime's own series or log events take this name"),
+        ));
+    }
+    Ok(())
+}
+
 /// The keys every log record carries, which a field cannot be named.
 pub const RESERVED_LOG_FIELDS: [&str; 9] = [
     "ts",
@@ -2580,6 +2625,31 @@ impl Describe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A function named after a metric namespace or a subsystem of the
+    // event catalogue would export into the runtime's series or share an
+    // event id with it.
+    #[test]
+    fn a_function_name_the_runtime_takes_is_refused() {
+        for name in [
+            "mfdk",
+            "mfdk-sync",
+            "mxl-gen",
+            "otlp",
+            "replica",
+            "exit",
+            "rt",
+        ] {
+            assert_eq!(
+                function_name(name).unwrap_err().at,
+                "/function/name",
+                "{name}"
+            );
+        }
+        for name in ["tcgen", "frame-sync", "mfdkx", "replicas", "exit-gate"] {
+            assert!(function_name(name).is_ok(), "{name}");
+        }
+    }
 
     fn no_params() -> Type {
         Type::Struct { fields: Vec::new() }

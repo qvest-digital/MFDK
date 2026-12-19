@@ -1118,6 +1118,7 @@ name = "mfdk-obs"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "mfdk-describe",
  "mfdk-rt",
  "serde",
  "serde_json",
