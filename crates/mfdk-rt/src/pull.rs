@@ -40,8 +40,9 @@
 //!   next_tick() -> k+1            verdict for k: claim, commit, release
 //! ```
 //!
-//! Once an output found another writer, by either thread, the next tick
-//! is refused with [`Stop::Foreign`].
+//! Once the step finds another writer on an output, the next tick is
+//! refused with [`Stop::Foreign`]; once the clock thread finds one, the
+//! tick after the step's next commit is.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
