@@ -12,7 +12,8 @@ mfdk check --merge <report.json> <report.json>...
 
 ```mermaid
 flowchart LR
-  env[environment] --> build[build]
+  skills -- off the pin --> refused["exit 3"]
+  skills -- current --> env[environment] --> build[build]
   build -- host triple built --> unit[unit] --> golden[golden] --> keys[keys]
   build -- not built --> skipped["unit, golden, keys: skip build"]
   keys --> nb["rt, budget: skip not_built"] --> dec[decisions] --> kind["kind: skip not_built"]
@@ -23,6 +24,7 @@ flowchart LR
 
 | step | what it runs | ids |
 |---|---|---|
+| skills | the project skills and `.mfdk-skills.json` are the ones this `mfdk` ships, else the check refuses and runs no other step ([skills](skills.md)) | MFDK-SKL-001 |
 | environment | `Cargo.lock` holds each content pin of the BOM at its version and checksum and no other version of it, and an `mfdk` package; one pinned by git is at the commit this `mfdk` was built from | MFDK-PIN-001 |
 | build | `cargo build --release --locked --target <triple>` of the binary for every declared platform; `cargo clippy --workspace --all-targets --locked -- -D warnings`, which takes the compute crate's `clippy.toml`; per triple, the float math of the binary's graph with `mfdk`'s own dependencies pruned, at the features the build unifies; every `describe` of `impl Component` in the sources | MFDK-LNT-001, -003, -004 ([deny lists](../concepts/rt-setup.md)) |
 | unit | `cargo test --workspace --locked` on the host, `mfdk_descriptor_is_current` included; a run of zero tests fails | |
@@ -34,9 +36,9 @@ flowchart LR
 | kind | not run: `skip` with reason `not_built`. No kind suite | |
 
 `--base` is the ref whose merge base with HEAD holds the merged rows,
-as for `mfdk bless`: by default `origin/HEAD`, else, in a repository
-with no remote default branch, such as a fresh scaffold, the local
-`main`, which a `review` finding says. With neither, the golden step is
+as for `mfdk bless`: by default `origin/HEAD`; else `origin/main`, for
+a remote that names no default branch; else the local `main`, as in a
+fresh scaffold with no remote. A `review` finding names a fallback. With neither, the golden step is
 an error, `no_baseline`, naming `--base HEAD`. The descriptor, the lock
 and the golden rows are read from the checkout; `mfdk bless` writes them.
 
@@ -90,6 +92,7 @@ instead of the result lines with `--format json`.
 | 0 | every result passed or skipped, and every `--require` step has a result and skipped only for an exempt reason |
 | 1 | a result failed, or a `--require` step has no result or skipped for another reason |
 | 2 | a result is `error`, or the manifest names no package; this outranks 1 |
+| 3 | refused: the skills are not this `mfdk`'s; `mfdk skills sync` writes them |
 
 The exempt skip reasons are `ci`, `no_previous`, `emulation` and
 `mfdk_ci`. So `--require decisions` fails while a provisional mark
@@ -105,5 +108,5 @@ with the highest exit code of the reports otherwise.
 
 ## What it does not check
 
-Besides the steps reported `not_built`: the project skills, and the
-host's RT grants and `/dev/shm`.
+Besides the steps reported `not_built`: the host's RT grants and
+`/dev/shm`.

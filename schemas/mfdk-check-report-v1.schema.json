@@ -6,7 +6,7 @@
   "required": ["format", "function", "host", "required", "exit", "results", "findings"],
   "additionalProperties": false,
   "$defs": {
-    "step": {"enum": ["environment", "build", "unit", "golden", "keys", "rt", "budget", "decisions", "kind"]},
+    "step": {"enum": ["skills", "environment", "build", "unit", "golden", "keys", "rt", "budget", "decisions", "kind"]},
     "result": {
       "type": "object",
       "required": ["step", "id", "triple", "status", "reason", "expected", "observed", "evidence"],
