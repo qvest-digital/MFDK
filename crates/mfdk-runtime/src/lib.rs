@@ -1448,11 +1448,18 @@ where
                                         "diverged": own.diverged,
                                     })
                                 });
-                                json!({"id": id.to_string(), "self": id == r.id, "heard": heard})
+                                json!({
+                                    "id": id.to_string(),
+                                    "self": id == r.id,
+                                    "direct": c.in_contact(id, at),
+                                    "heard": heard,
+                                })
                             })
                             .collect::<Vec<_>>()
                     });
-                    obs.health.publish("/replicas", json!({ "voters": set }));
+                    let ready = obs.health.ready();
+                    obs.health
+                        .publish("/replicas", json!({ "ready": ready, "voters": set }));
                 }
             }
         }

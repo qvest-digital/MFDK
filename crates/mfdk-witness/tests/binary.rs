@@ -106,6 +106,7 @@ fn a_witness_without_its_engines_answers_alive_and_unready() {
     assert_eq!(status["witness"]["measuring"], true);
     let replicas: Value = serde_json::from_str(&get(&addr, "/replicas").1).unwrap();
     assert_eq!(replicas["measuring"], true, "{replicas}");
+    assert_eq!(replicas["ready"], false, "{replicas}");
     child.kill().unwrap();
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

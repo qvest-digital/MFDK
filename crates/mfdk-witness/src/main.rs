@@ -272,7 +272,12 @@ impl Series {
                             "diverged": own.diverged,
                         })
                     });
-                    json!({"id": id.to_string(), "self": id == w.id, "heard": heard})
+                    json!({
+                        "id": id.to_string(),
+                        "self": id == w.id,
+                        "direct": c.in_contact(id, now),
+                        "heard": heard,
+                    })
                 })
                 .collect();
             let commit = c.last_committed().map_or(0, |l| l.index);
@@ -314,7 +319,7 @@ impl Series {
         );
         health.publish(
             "/replicas",
-            json!({"measuring": measured.is_none(), "voters": voters}),
+            json!({"ready": health.ready(), "measuring": measured.is_none(), "voters": voters}),
         );
         self.log_bytes.set(w.store.bytes() as f64);
         let (throttled, pressure) = mfdk_obs::cgroup::read(mfdk_obs::cgroup::ROOT);
