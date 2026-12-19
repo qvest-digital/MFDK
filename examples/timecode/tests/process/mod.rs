@@ -517,22 +517,37 @@ impl Engines {
 }
 
 /// Whether an engine that exited with `code` after saying `said` ended past
-/// its catch-up budget, the one exit [`Restarting`] starts again.
-fn past_budget(code: Option<i32>, said: &str) -> bool {
+/// its catch-up budget or, where a test lets the restart rules act
+/// (`rejoins`), for them, to start again and join: the exits
+/// [`Restarting`] starts again.
+fn past_budget(code: Option<i32>, said: &str, rejoins: bool) -> bool {
     let last = said.lines().last().unwrap_or_default();
-    code == Some(1)
-        && last.starts_with("mfdk: exit 1: tick ")
-        && last.contains("beyond the catch-up budget")
+    let budget =
+        last.starts_with("mfdk: exit 1: tick ") && last.contains("beyond the catch-up budget");
+    let rejoin = last.starts_with("mfdk: exit 75: rejoin: rule ");
+    code == Some(1) && budget || rejoins && code == Some(75) && rejoin
+}
+
+// A set that loses no majority restarts nothing: an exit for the restart
+// rules fails every test but one that lets them act.
+#[test]
+fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
+    let rejoin = "mfdk: exit 75: rejoin: rule 5: its vote's floor lapsed\n";
+    assert!(!past_budget(Some(75), rejoin, false));
+    assert!(past_budget(Some(75), rejoin, true));
+    let budget = "mfdk: exit 1: tick 9 beyond the catch-up budget\n";
+    assert!(past_budget(Some(1), budget, false));
 }
 
 /// The most times [`Restarting`] starts an engine again, over all of them.
 const RESTARTS: usize = 20;
 
 /// A set's engines run as a StatefulSet runs its pods: one that exits past
-/// its catch-up budget is started again with its ordinal, arguments and
-/// store, up to [`RESTARTS`] times in all. A stall of the host can end a
-/// hard-rt engine that way; the StatefulSet answers it with a restart. Any
-/// other exit fails the test.
+/// its catch-up budget, or for the restart rules where the test lets them
+/// act ([`Restarting::rejoins`]), is started again with its ordinal,
+/// arguments and store, up to [`RESTARTS`] times in all. A stall
+/// of the host can end a hard-rt engine that way; the StatefulSet answers
+/// it with a restart. Any other exit fails the test.
 pub struct Restarting<'s> {
     set: &'s Set,
     pub engines: Engines,
@@ -540,6 +555,8 @@ pub struct Restarting<'s> {
     pub exits: Vec<(usize, Option<i32>)>,
     /// What each engine logged, over all its starts.
     pub said: Vec<String>,
+    /// Whether an exit for the restart rules is started again.
+    rejoins: bool,
 }
 
 impl<'s> Restarting<'s> {
@@ -551,7 +568,15 @@ impl<'s> Restarting<'s> {
             engines: set.spawn(),
             exits: Vec::new(),
             said: vec![String::new(); set.engines.len()],
+            rejoins: false,
         }
+    }
+
+    /// Starts an engine that exits for the restart rules again too, for a
+    /// set that loses its majority.
+    pub fn rejoins(mut self) -> Restarting<'s> {
+        self.rejoins = true;
+        self
     }
 
     /// Takes what each engine said, and starts again each that exited.
@@ -570,15 +595,23 @@ impl<'s> Restarting<'s> {
             };
             self.exits.push((k, status.code()));
             assert!(
-                past_budget(status.code(), &self.said[k]),
+                past_budget(status.code(), &self.said[k], self.rejoins),
                 "engine {k} exited {status}; it said:\n{}",
                 self.said[k]
             );
+            // The others' view explains a set that does not form.
+            let last = |said: &str| {
+                let lines: Vec<&str> = said.lines().collect();
+                lines[lines.len().saturating_sub(80)..].join("\n")
+            };
             assert!(
                 self.exits.len() <= RESTARTS,
-                "engines exited {:?}; engine {k} said:\n{}",
+                "engines exited {:?}; the last lines each engine said:\n{}",
                 self.exits,
-                self.said[k]
+                (self.said.iter().enumerate())
+                    .map(|(j, said)| format!("== engine {j}\n{}", last(said)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
             let mut again = self.set.engines[k]
                 .command()
@@ -603,7 +636,7 @@ impl<'s> Restarting<'s> {
                 // The engine exited, so its stdout is at its end.
                 said.iter().for_each(|l| self.said[k] += &(l + "\n"));
                 assert!(
-                    past_budget(code, &self.said[k]),
+                    past_budget(code, &self.said[k], self.rejoins),
                     "engine {k} ended {code:?}; it said:\n{}",
                     self.said[k]
                 );
@@ -615,7 +648,7 @@ impl<'s> Restarting<'s> {
     /// then every engine committed ten ticks alike, failing on a tick two
     /// engines committed differently, or after 180 s, a stuck test's
     /// deadline, or on an exit [`Restarting::tend`] does not restart.
-    pub fn join_and_commit_alike(&mut self, joiners: &[usize]) {
+    pub fn join_and_commit_alike(&mut self, joiners: &[usize], from: u64) {
         // SAFETY: the path holds the domain runtime's libmxl.
         let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
         let domain = Domain::open(&libmxl, &self.set.dir.join("mxl")).unwrap();
@@ -657,7 +690,7 @@ impl<'s> Restarting<'s> {
                         .collect();
                     let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
                     assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
-                    if joined && grains.iter().all(Option::is_some) {
+                    if joined && k >= from && grains.iter().all(Option::is_some) {
                         alike.insert(k);
                     }
                 }

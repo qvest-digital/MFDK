@@ -174,11 +174,14 @@ and `digests` from a later build's `Hello`.
 ## Restart empty
 
 A group is one Raft log and its voters, numbered by its epoch. A
-replica is in a group while it holds a group epoch and fresh while it
-holds none. A group that keeps a quorum never restarts: a voter that
-loses its store rejoins it as a new incarnation. When a majority of a
-group's voters lose their stores at once, the set restarts empty from
-its booking under a new epoch. `mfdk_replica::restart` holds the rules,
+replica is in a group while it holds a group epoch and an entry, and
+fresh for the restart rules otherwise: one that took an epoch from a
+RequestVote whose proposer then died, and holds no entry, is fresh to
+the rules and their reports while its frames still carry that epoch.
+A group that keeps a quorum never restarts: a voter that loses its
+store rejoins it as a new incarnation. When a majority of a group's
+voters lose their stores at once, the set restarts empty from its
+booking under a new epoch. `mfdk_replica::restart` holds the rules,
 fed each slot's latest report received since the slot's contact last
 broke:
 
@@ -277,7 +280,11 @@ the leader's unit hash compare marks it diverged.
 
 An engine leader that holds its quorum, with a committed configuration
 of one half, replaces a slot's incarnation in it with a later one that
-slot reports: it adds the new one as a learner, then changes the voters.
+slot reports: once a majority of every set of its configuration was
+heard after the leader first heard the new incarnation, on its own
+clock, it adds the new one as a learner, then changes the voters. A
+majority not heard since may have been lost with the slot's store, and
+the add would draw a fresh engine into a group with no quorum.
 A witness leader replaces none, since it knows no engine's log address
 to dial the new one at. A replica counts as leading only while it holds
 its quorum, since openraft does not step down a leader that lost it, and

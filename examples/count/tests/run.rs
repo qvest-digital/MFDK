@@ -7,9 +7,10 @@
 mod process;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::net::{self, Endpoint, Network};
@@ -19,6 +20,8 @@ use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::timeline::Commands;
 use mfdk_replica::wire::{Hello, WIRE};
 use mfdk_replica::{Error, Member, NodeId, Raft, TypeConfig, config};
+use mfdk_time::{IndexMath, Mxl, Rate};
+use mxl_sys::{LIBMXL_PATH, Libmxl};
 use openraft::error::{InstallSnapshotError, RPCError, RaftError};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -37,20 +40,85 @@ const DIR: &str = env!("CARGO_MANIFEST_DIR");
 const FLOW: &str = "3176ecd1-9525-4b24-86e6-9c4552f7d42b";
 const PORT: &str = "count";
 const NAME: &str = "count";
+const RESTARTED: &str = "mfdk_replica_restarted_empty_timestamp_seconds";
 
 // Slot 0 starts the set; the other two start without the count, take a
 // core from a donor, replay the ticks since and are handed the replayed
 // count at a tick boundary. From there every engine commits the same
 // grains, and each ends clean on a SIGTERM. An engine that exits past
-// its catch-up budget is started again, as its StatefulSet would: a
-// stall of the host may end a hard-rt engine that way, and a restarted
-// engine joins as the others did. Any other exit fails the test.
+// its catch-up budget, or for the restart rules, is started again, as
+// its StatefulSet would: a stall of the host may end a hard-rt engine
+// that way, and a restarted engine joins as the others did. Any other
+// exit fails the test.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn engines_that_join_by_replay_commit_the_same_count() {
     let set = Set::new("join", 3, false);
     let mut run = Restarting::new(&set);
-    run.join_and_commit_alike(&[1, 2]);
+    run.join_and_commit_alike(&[1, 2], 0);
+    run.end();
+}
+
+// Two of three engines lose their stores at once: killed, they start
+// again on fresh stores, and with the third, which kept the old group,
+// form a new group by restart empty. Its `Restart` names a start tick
+// every engine knows before it prepares that tick, so each resets its
+// count there, and from then on all three commit the same grains.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_set_that_lost_its_majority_restarts_empty_and_commits_alike() {
+    let set = Set::new("empty", 3, false);
+    let mut run = Restarting::new(&set).rejoins();
+    run.join_and_commit_alike(&[1, 2], 0);
+    for k in [1, 2] {
+        let (child, _) = &mut run.engines.0[k];
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let store = set.dir.join(k.to_string());
+        let _ = (fs::remove_dir_all(&store), fs::remove_file(&store));
+        assert!(!store.exists());
+        let mut again = set.engines[k]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = lines(&mut again);
+        run.engines.0[k] = (again, said);
+        run.said[k].clear();
+    }
+    // An engine restarted since says the address it listens on now last;
+    // one between a restart and its listener answers nothing yet.
+    let restarted = |said: &str| {
+        use std::io::{Read, Write};
+        let mut at = said
+            .lines()
+            .filter_map(|l| l.strip_prefix("mfdk: ops listener on "));
+        let mut s = std::net::TcpStream::connect(at.next_back()?).ok()?;
+        s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").ok()?;
+        let mut page = String::new();
+        s.read_to_string(&mut page).ok()?;
+        let at = page.lines().find_map(|l| {
+            l.strip_prefix(RESTARTED)?
+                .strip_prefix("{cause=\"majority_lost\"} ")
+        })?;
+        Some(at.parse::<f64>().unwrap() > 0.0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !run.said.iter().all(|s| restarted(s) == Some(true)) {
+        assert!(
+            Instant::now() < deadline,
+            "every engine restarted empty, exits {:?}, said: {:#?}",
+            run.exits,
+            run.said
+        );
+        run.tend();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let mxl = Mxl::new(&libmxl);
+    let from = mxl.first_index_from(Rate::new(50, 1).unwrap(), mxl.now());
+    run.join_and_commit_alike(&[], from);
     run.end();
 }
 
