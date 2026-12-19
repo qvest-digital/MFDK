@@ -228,6 +228,8 @@ where
         if !a.log.halts() {
             let mode = fpenv::is_set();
             let (ins, outs) = a.history.views();
+            // A replayed tick has no records: its metric writes and log
+            // records are dropped, and not counted.
             let mut tick = Tick::new(range, times.start, ins, outs);
             let params = a.log.params();
             // A panic leaves the state as it leaves the tick thread's, which

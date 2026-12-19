@@ -138,7 +138,8 @@ unless `describe` declares one; a counter or gauge is one series, a
 histogram 19. A write to a name the function did not declare, a write
 of another kind, and a log record of an undeclared event are dropped
 and counted in `mfdk_function_records_dropped_total`; the first is
-logged as `function.records_dropped`.
+logged as `function.records_dropped`. A tick a class-3 replica replays
+while it joins drops its writes and records without counting them.
 
 ## Logs
 

@@ -40,7 +40,7 @@ fn describe_prints_the_descriptor_without_an_environment() {
     assert!(
         out.status.success(),
         "{}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out.stdout)
     );
     let committed = fs::read(Path::new(DIR).join("mfdk.descriptor.json")).unwrap();
     assert_eq!(out.stdout, committed);
