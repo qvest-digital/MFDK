@@ -805,7 +805,9 @@ fn live_and_replayed(
             break;
         }
         if t(next) > through() {
-            let early = copy.advance(t(next), through(), |_| false, || 0).unwrap();
+            let early = copy
+                .advance(t(next), through(), |_| false, || 0, None)
+                .unwrap();
             assert!(!early, "tick {next} taken before the live reducer's");
         }
         let reduced = run(&mut reducer, &mut rx, &live, k..k + 1, |_| false);
@@ -820,7 +822,10 @@ fn live_and_replayed(
             // only ends a stuck test.
             let applied = || live.lock().unwrap().applied();
             let deadline = Instant::now() + STUCK;
-            while !copy.advance(t(j), through(), |_| false, applied).unwrap() {
+            while !copy
+                .advance(t(j), through(), |_| false, applied, None)
+                .unwrap()
+            {
                 assert!(Instant::now() < deadline, "tick {j} not taken");
                 copy.catch_up(&r.store, applied()).unwrap();
             }
@@ -1332,4 +1337,77 @@ fn a_crash_in_reduce_on_a_replicas_reducer_thread_is_recorded() {
     assert_eq!(recorded.cause, mfdk_rt::fault::Cause::Signal(libc::SIGABRT));
     let call = recorded.call.expect("in a call");
     assert_eq!((call.stage, call.count), (mfdk_rt::fault::Stage::Reduce, 1));
+}
+
+/// Set in the child process of
+/// [`a_crash_in_reduce_on_a_replay_copy_is_recorded`].
+const COPY_CHILD: &str = "MFDK_REPLAY_COPY_CHILD";
+
+// A joiner's replay thread enters each `reduce` and `derive` call of its
+// copy of the commands on its slot, as the reducer thread does: a
+// command whose `reduce` aborts the process is recorded in `reduce`, at
+// the tick the copy took it and with the one command the call applied.
+#[test]
+fn a_crash_in_reduce_on_a_replay_copy_is_recorded() {
+    let name = "a_crash_in_reduce_on_a_replay_copy_is_recorded";
+    if std::env::var_os(COPY_CHILD).is_some() {
+        // No core file: the child dies on purpose.
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `none` is a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) }, 0);
+        // A stuck child dies of SIGALRM instead of hanging the case.
+        // SAFETY: alarm only schedules the signal.
+        unsafe { libc::alarm(180) };
+        let (_set, replicas, leader, term) = set();
+        let runtime = current_thread();
+        // `at` 5 aborts the process in reduce.
+        let cmds = [(Cmd::Set { to: 5 }, t(2)), (Cmd::Park { at: 5 }, t(4))];
+        let mut last = 0;
+        for e in [enable(), commands(0, term, &cmds)] {
+            last = write(&runtime, &replicas[leader], &e);
+        }
+        // The handler writes the record installed last, the last
+        // engine's, so the copy enters its calls there.
+        let mut armed = replicas.last().unwrap().record.arm().unwrap();
+        let at = (1 << 20, Domain::new("tick"), rate(), 1);
+        let mut reduction = Reduction::<Counter>::new(&CONFIG, at, &Harness);
+        let r = &replicas[leader];
+        let seed = r
+            .seed()
+            .unwrap()
+            .expect("a store that purged nothing seeds");
+        let mut copy = Reducing::new(seed, &mut reduction).unwrap();
+        copy.catch_up(&r.store, last).unwrap();
+        for k in 0..8 {
+            let taken = copy.advance(t(k), u64::MAX, |_| false, || last, Some(&mut armed));
+            assert!(taken.unwrap(), "tick {k} taken");
+        }
+        panic!("park 5 did not abort the process");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(COPY_CHILD, "1")
+        .env("TMPDIR", dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{stderr}");
+    // Engine 2, the last of the three `set` starts.
+    let record = (std::fs::read_dir(dir.path()).unwrap())
+        .map(|e| e.unwrap().path().join("2").join("fault"))
+        .find(|f| f.exists())
+        .expect("the last engine's store");
+    let recorded = mfdk_rt::fault::Record::open(&record).unwrap().1;
+    let recorded = recorded.expect("the crash is recorded");
+    let call = recorded.call.as_ref().expect("in a call");
+    let stage = (call.stage, call.tick, call.count);
+    assert_eq!(stage, (mfdk_rt::fault::Stage::Reduce, t(4), 1));
+    // The Set, applied at tick 2: a restart on the state that applied it
+    // halts there.
+    assert!(call.last.is_some());
+    assert_eq!(recorded.halts(call.last), Some(t(4)));
 }

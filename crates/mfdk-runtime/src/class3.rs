@@ -24,6 +24,7 @@ use mfdk_replica::observe::read_window;
 use mfdk_replica::store::Store;
 use mfdk_rt::clock::Clock;
 use mfdk_rt::donor::Donor;
+use mfdk_rt::fault::{self, Armed, Id};
 use mfdk_rt::halt::Halts;
 use mfdk_rt::handoff::{Giver, Offer};
 use mfdk_rt::lane::{ReplayLane, Replayed};
@@ -119,6 +120,10 @@ pub struct Reducing<'a, 'r, F: Component> {
     start: u64,
     /// The copy's [`Replay::resets`] the state was loaded at.
     resets: u64,
+    /// The command applied last before the tick advanced to last, and
+    /// those that tick applied.
+    last: Option<Id>,
+    ids: Vec<Id>,
 }
 
 impl<'a, 'r, F> Reducing<'a, 'r, F>
@@ -137,6 +142,8 @@ where
             derived: false,
             halts: false,
             start: 0,
+            last: None,
+            ids: Vec::new(),
         };
         reducing.load()?;
         Ok(reducing)
@@ -175,7 +182,8 @@ where
     /// the tick cannot be taken yet. As on the live reducer, the state is
     /// loaded again once the copy's product was replaced, a halted tick
     /// gets no params, the next one not halted derives them again, and a
-    /// fault in `derive` halts the tick it derives. Fails on a replaced
+    /// fault in `derive` halts the tick it derives. Each `reduce` and
+    /// `derive` call is entered on `armed`, if given. Fails on a replaced
     /// product that does not decode.
     pub fn advance(
         &mut self,
@@ -183,27 +191,34 @@ where
         live: u64,
         unresolved: impl Fn(u64) -> bool,
         committed: impl FnOnce() -> u64,
+        mut armed: Option<&mut Armed<'_>>,
     ) -> Result<bool, Error> {
         if self.replay.resets() != self.resets {
             self.load()?;
         }
+        let last = self.replay.last().map(|id| id.0);
         let (reduction, mut changed) = (&mut *self.reduction, false);
+        let entered = armed.as_deref_mut().map(|a| (a, start, last));
         let taken = self
             .replay
             .advance(start, live, unresolved, committed, |due| {
-                let reduced = reduction.reduce(due, None);
+                let reduced = reduction.reduce(due, entered);
                 changed = reduced.state.is_some();
                 reduced
             });
         let Some(applied) = taken else {
             return Ok(false);
         };
+        self.last = last;
+        self.ids.clear();
+        self.ids.extend(applied.iter().map(|(_, e)| e.id.0));
         // The tick thread's own test, over the same commands state.
         let halts = |replay: &Replay| Halts::new(replay.halt_intervals()).halts(start);
         if changed || halts(&self.replay) {
             self.derived = false;
         }
         if !self.derived && !halts(&self.replay) {
+            let _call = armed.map(|a| a.enter(fault::Stage::Derive, start, last, &self.ids));
             match self.reduction.derive() {
                 Ok(params) => (self.params, self.derived) = (Some(params), true),
                 Err(_) => {
@@ -236,7 +251,12 @@ where
     type Params = F::Params;
     type Failed = Failed;
 
-    fn advance(&mut self, _: u64, start: u64) -> Result<bool, Failed> {
+    fn advance(
+        &mut self,
+        _: u64,
+        start: u64,
+        armed: Option<&mut Armed<'_>>,
+    ) -> Result<bool, Failed> {
         let r = self.replica;
         let unresolved = r.exchange.with(|c, now| c.unresolved_anywhere(now));
         // A replay takes no tick the live reducer has not reduced through,
@@ -245,7 +265,7 @@ where
         let (live, applied) = r.horizon();
         self.commands.catch_up(&r.store, applied)?;
         let unresolved = |index| unresolved.contains(&index);
-        let advanced = self.commands.advance(start, live, unresolved, || applied);
+        let advanced = (self.commands).advance(start, live, unresolved, || applied, armed);
         advanced.map_err(Failed::Exit)
     }
 
@@ -253,6 +273,10 @@ where
         // A tick whose `derive` faulted halts, and is not processed.
         let params = self.commands.params();
         params.expect("the params of a tick not halted")
+    }
+
+    fn applied(&self) -> (Option<Id>, &[Id]) {
+        (self.commands.last, &self.commands.ids)
     }
 
     fn halts(&self) -> bool {
@@ -318,6 +342,8 @@ where
 {
     let m = j.replica.margin_now();
     let mut attempts = Attempts::new(history(&mut j.lane.history(j.domain), j.schedule, m));
+    let record = j.replica.record.arm();
+    let mut armed = record.map_err(|e| Exit::error(format!("fault record: {e}")))?;
     let mut wait = Duration::ZERO;
     let mut too_slow = false;
     loop {
@@ -327,7 +353,7 @@ where
         wait = POLL;
         let requested = clock.now();
         let kept = Cell::new(false);
-        let failed = match attempt(j, requested, &kept, clock, stop) {
+        let failed = match attempt(j, requested, &kept, &mut armed, clock, stop) {
             Ok(Attempted::Handed(at)) => {
                 j.replica.exchange.with(|c, _| c.took_state());
                 log::log(
@@ -429,6 +455,7 @@ fn attempt<F>(
     j: &mut Joiner<'_, '_, '_, F>,
     requested: u64,
     kept: &Cell<bool>,
+    armed: &mut Armed<'static>,
     clock: &impl Clock,
     stop: &AtomicBool,
 ) -> Result<Attempted, Failed>
@@ -465,6 +492,7 @@ where
         },
         history: replayed,
         started,
+        armed: Some(armed),
     };
     let offer = Offer {
         at: core.k0 + 1,

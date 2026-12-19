@@ -593,6 +593,12 @@ impl Replay {
         self.commands.resets()
     }
 
+    /// The id of the last command the copy's state applied
+    /// ([`Commands::last`]).
+    pub fn last(&self) -> Option<CommandId> {
+        self.commands.last()
+    }
+
     /// The last entry applied to the copy.
     pub fn applied(&self) -> u64 {
         self.applied

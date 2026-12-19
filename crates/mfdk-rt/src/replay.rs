@@ -35,6 +35,10 @@
 //!
 //! A panic in `process` is caught and ends the attempt as a fault at
 //! that tick; the replay's signal state is dropped with it.
+//!
+//! Given the thread's slot of the fault record, each `reduce`, `derive`
+//! and `process` call is entered on it, as on the reducer and the tick
+//! thread, so a fatal signal in one is recorded with the call.
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -47,6 +51,7 @@ use mfdk_mxl::read::{Failure, input_range, settle};
 use mfdk_time::IndexMath;
 
 use crate::clock::Clock;
+use crate::fault::{Armed, Id, Stage};
 use crate::fpenv;
 use crate::handoff::{Answer, Giver, Offer};
 use crate::lane::{InputSpec, POLL_NS, SetFlow};
@@ -65,9 +70,19 @@ pub trait Log {
     /// Takes the commands of tick `k`, which starts at TAI `start`, and
     /// derives its params: `Ok(false)` while the copy cannot take the tick
     /// yet. Asked again until it answers true, then never again for `k`.
-    fn advance(&mut self, k: u64, start: u64) -> Result<bool, Self::Failed>;
+    /// Each `reduce` and `derive` call is entered on `armed`, if given.
+    fn advance(
+        &mut self,
+        k: u64,
+        start: u64,
+        armed: Option<&mut Armed<'_>>,
+    ) -> Result<bool, Self::Failed>;
     /// The params of the tick the copy advanced to last.
     fn params(&self) -> &Self::Params;
+    /// The command applied last before the tick the copy advanced to last,
+    /// and those that tick applied: what its `process` call is entered
+    /// with.
+    fn applied(&self) -> (Option<Id>, &[Id]);
     /// Whether the commands halt the tick the copy advanced to last: the
     /// tick thread does not process such a tick, so the replay does not
     /// either.
@@ -126,6 +141,9 @@ pub struct Attempt<'a, M, L, H> {
     /// since, so the caller takes the lag it judges by from the same clock
     /// read.
     pub started: u64,
+    /// The replay thread's slot of the fault record, which each `reduce`,
+    /// `derive` and `process` call is entered on.
+    pub armed: Option<&'a mut Armed<'static>>,
 }
 
 /// How an attempt ended.
@@ -212,7 +230,7 @@ where
                 continue;
             }
             if !advanced {
-                match a.log.advance(k, times.start) {
+                match a.log.advance(k, times.start, a.armed.as_deref_mut()) {
                     Ok(true) => {
                         advanced = true;
                         a.take_changes(k, &mut reads);
@@ -239,11 +257,15 @@ where
             // records are dropped, and not counted.
             let mut tick = Tick::new(range, times.start, ins, outs).with_members(&members);
             let params = a.log.params();
+            let (last, ids) = a.log.applied();
+            let call = (a.armed.as_deref_mut())
+                .map(|armed| armed.enter(Stage::Process, times.start, last, ids));
             // A panic leaves the state as it leaves the tick thread's, which
             // goes on with it once its commands no longer halt.
             let ran = catch_unwind(AssertUnwindSafe(|| {
                 process(&mut *state, &mut tick, params);
             }));
+            drop(call);
             a.log.ran(ran.is_err());
             if !(mode && fpenv::is_set()) {
                 return End::Fpenv { tick: k };
@@ -465,6 +487,9 @@ mod tests {
         slow: Option<u64>,
         judged: RefCell<Vec<(u64, u64, u64)>>,
         params: u64,
+        /// What the copy says each tick's `process` call is entered with.
+        last: Option<Id>,
+        ids: Vec<Id>,
         /// Input changes, in the order pushed.
         changes: Vec<Change>,
     }
@@ -473,7 +498,7 @@ mod tests {
         type Params = u64;
         type Failed = u64;
 
-        fn advance(&mut self, k: u64, _: u64) -> Result<bool, u64> {
+        fn advance(&mut self, k: u64, _: u64, _: Option<&mut Armed<'_>>) -> Result<bool, u64> {
             self.advanced.push(k);
             if self.fails == Some(k) {
                 return Err(k);
@@ -488,6 +513,10 @@ mod tests {
 
         fn params(&self) -> &u64 {
             &self.params
+        }
+
+        fn applied(&self) -> (Option<Id>, &[Id]) {
+            (self.last, &self.ids)
         }
 
         fn halts(&self) -> bool {
@@ -660,6 +689,7 @@ mod tests {
             log,
             history,
             started: 0,
+            armed: None,
         };
         let (mut giver, _taker) = slot();
         let mut ran = Vec::new();
@@ -840,6 +870,7 @@ mod tests {
             log: Script::default(),
             history: ring(0, 100),
             started: 0,
+            armed: None,
         };
         let (mut giver, mut taker) = slot();
         let mut live = Box::new(0u64);
@@ -880,6 +911,7 @@ mod tests {
             log: Script::default(),
             history: ring(0, 100),
             started: 0,
+            armed: None,
         };
         let (mut giver, mut taker) = slot();
         let mut live = Box::new(0u64);
@@ -921,6 +953,7 @@ mod tests {
             log: Script::default(),
             history: ring(0, 100),
             started: 0,
+            armed: None,
         };
         let core = Offer {
             at: 11,
@@ -959,6 +992,7 @@ mod tests {
             log,
             history: ring(0, 100),
             started: clock.now() - 2 * MS,
+            armed: None,
         };
         let (mut giver, _taker) = slot();
         let core = Offer {
@@ -997,6 +1031,7 @@ mod tests {
             log: fails(20),
             history: ring(0, 100),
             started: 0,
+            armed: None,
         };
         let stop = AtomicBool::new(false);
         let (mut giver, _taker) = slot();
@@ -1036,6 +1071,7 @@ mod tests {
             },
             history: ring(0, 100),
             started: 0,
+            armed: None,
         };
         let (mut giver, _taker) = slot();
         let core = Offer {
@@ -1087,6 +1123,7 @@ mod tests {
                     log: Script::default(),
                     history,
                     started: 0,
+                    armed: None,
                 };
                 let core = Offer {
                     at: 11,
@@ -1165,6 +1202,7 @@ mod tests {
             log,
             history: ring(9, 100),
             started: 0,
+            armed: None,
         };
         let clock = clocked(due(100), true);
         let (mut giver, _taker) = slot();
@@ -1277,5 +1315,98 @@ mod tests {
         assert!(!aged(Failure::Stale { found: 4 }, 5));
         assert!(!aged(Failure::TooEarly, 5));
         assert!(!aged(Failure::Late, 5));
+    }
+
+    /// Set in the child runs of the crash test: the directory of its fault
+    /// record, and the tick its restart halts at.
+    const CHILD: &str = "MFDK_REPLAY_CHILD";
+    const HALT: &str = "MFDK_REPLAY_HALT";
+    /// The command the copy applied last before tick 13, and the one 13
+    /// applies.
+    const LAST: Id = [1; 16];
+    const APPLIES: Id = [2; 16];
+
+    /// Replays ticks 11 to 14 with the thread's slot of the record in the
+    /// child's directory; `process` aborts at tick 13 unless the copy halts
+    /// there.
+    fn crash(dir: &str) {
+        let (record, _) = crate::fault::Record::open(&std::path::Path::new(dir).join("fault"))
+            .expect("the record opens");
+        let record: &'static crate::fault::Record = Box::leak(Box::new(record));
+        crate::fault::install(record).expect("the handler installs");
+        let mut armed = record.arm().expect("a slot");
+        fpenv::set();
+        let s = schedule();
+        let inputs = [input(0)];
+        let halt = std::env::var(HALT).ok().map(|k| k.parse().unwrap());
+        let log = Script {
+            last: Some(LAST),
+            ids: vec![APPLIES],
+            halts: halt.into_iter().collect(),
+            ..fails(15)
+        };
+        let mut a = Attempt {
+            schedule: &s,
+            inputs: &inputs,
+            log,
+            history: ring(0, 100),
+            started: 0,
+            armed: Some(&mut armed),
+        };
+        let (mut giver, _taker) = slot();
+        let core = Offer {
+            at: 11,
+            state: Box::new(()),
+        };
+        let at = s.times(13).unwrap().start;
+        let process = |_: &mut (), t: &mut Tick<'_>, _: &u64| {
+            if t.time() == at {
+                std::process::abort();
+            }
+            Outcome::Write
+        };
+        let clock = clocked(due(100), true);
+        let stop = AtomicBool::new(false);
+        let end = run(&mut a, core, process, |_| {}, &mut giver, &clock, &stop);
+        assert_eq!(end, End::Failed(15));
+    }
+
+    // The replay thread enters each `process` call in the fault record, so
+    // a fatal signal in one is recorded with its tick and the commands the
+    // copy applied before and in it. A restart halts the replica's
+    // commands there, as the record says ([`crate::fault::Recorded::halts`]),
+    // so the replay skips that call instead of dying of it again.
+    #[test]
+    fn a_crash_in_a_replayed_process_is_recorded_and_the_restart_halts_it() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Ok(dir) = std::env::var(CHILD) {
+            return crash(&dir);
+        }
+        let name =
+            "replay::tests::a_crash_in_a_replayed_process_is_recorded_and_the_restart_halts_it";
+        let dir = tempfile::tempdir().unwrap();
+        let child = |halt: Option<u64>| {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", name, "--nocapture"])
+                .env(CHILD, dir.path());
+            if let Some(k) = halt {
+                c.env(HALT, k.to_string());
+            }
+            c.output().unwrap()
+        };
+        let out = child(None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{stderr}");
+        let (_, recorded) = crate::fault::Record::open(&dir.path().join("fault")).unwrap();
+        let recorded = recorded.expect("the crash is recorded");
+        let call = recorded.call.as_ref().expect("the record names the call");
+        let at = schedule().times(13).unwrap().start;
+        assert_eq!((call.stage, call.tick), (Stage::Process, at));
+        assert_eq!((call.last, &call.applied[..]), (Some(LAST), &[APPLIES][..]));
+        let halts = recorded.halts(Some(LAST)).expect("the restart halts there");
+        let k = (11..15).find(|&k| schedule().times(k).unwrap().start == halts);
+        let out = child(k);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "the restart runs on: {stderr}");
     }
 }
