@@ -212,6 +212,9 @@ and not written. A line stdout refuses is counted in
 | `c_abi.refused` | error | a C ABI call refused the declaration, or a domain the call does not run; `call` and `reason` |
 | `extension_hook.drain_failed` | error | an extension's drain did not start, panicked or ran past the drain budget; `extension` and `reason` |
 | `extension_hook.stop_failed` | error | an extension's stop panicked or ran past its deadline; `extension` and `reason` |
+| `nmos.unregistered` | warn | NMOS is on and no registry is configured: the Node API is served, nothing is registered |
+| `nmos.registered` | info | the registrar registered resources anew; `registry` |
+| `nmos.registry_failed` | warn | a registry did not answer or refused a resource; `registry` |
 
 ### A function's log records
 

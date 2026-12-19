@@ -384,6 +384,13 @@ pub enum Body {
         formed_ns: u64,
         cause: crate::restart::Cause,
     },
+    /// The engine at `ordinal`, whose pod address is `pod_ip`, registers
+    /// the instance in NMOS from this entry on: its leader, committed
+    /// before it registers.
+    Registrar { ordinal: u32, pod_ip: String },
+    /// What the registrar registered: each resource's type, id and
+    /// version, which a successor continues from.
+    Registered(Vec<(String, String, String)>),
 }
 
 /// What becomes of a command an engine voter held unresolved.
@@ -436,7 +443,10 @@ impl Body {
                 })
                 .min(),
             Body::Baseline { apply_ns, .. } => Some(*apply_ns),
-            Body::UnitVerdict { .. } | Body::ClockVerdict { .. } => None,
+            Body::UnitVerdict { .. }
+            | Body::ClockVerdict { .. }
+            | Body::Registrar { .. }
+            | Body::Registered(_) => None,
             Body::FaultVerdict { void, .. } => void.map(|(_, apply_ns)| apply_ns),
             Body::Departure(d) => Some(d.apply_ns),
             Body::Restart { start_ns, .. } => Some(*start_ns),

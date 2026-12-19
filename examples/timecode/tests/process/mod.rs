@@ -60,6 +60,11 @@ impl Booking {
                 ("MFDK_MXL_DOMAIN", dir.join("mxl").display().to_string()),
                 // Engines of a set run side by side.
                 ("MFDK_OPS_LISTEN", "127.0.0.1:0".into()),
+                ("MFDK_NMOS_LISTEN", free()),
+                ("MFDK_NMOS_SEED", "example-cluster".into()),
+                ("MFDK_NMOS_CLAIM", name.into()),
+                ("MFDK_NAMESPACE", "ns".into()),
+                ("MFDK_POD_IP", "127.0.0.1".into()),
             ],
             dir,
         };
@@ -256,6 +261,10 @@ impl Set {
             .collect();
         let peers = list.join(",");
         let file = |n: &str| dir.join(n).display().to_string();
+        // One Node API port, each engine on a loopback address of its own,
+        // so that the documents name the registrar alike on every engine.
+        let nmos = free();
+        let nmos = nmos.rsplit(':').next().unwrap();
         let engines = (0..engines as usize)
             .map(|k| {
                 let mut b = Booking::new(&format!("{name}-{k}"));
@@ -276,6 +285,9 @@ impl Set {
                 b.set("MFDK_TLS_CERT", &file("cert.pem"));
                 b.set("MFDK_TLS_KEY", &file("key.pem"));
                 b.set("MFDK_TLS_CA", &file("ca.pem"));
+                b.set("MFDK_NMOS_CLAIM", name);
+                b.set("MFDK_POD_IP", &format!("127.0.0.{}", k + 1));
+                b.set("MFDK_NMOS_LISTEN", &format!("127.0.0.{}:{nmos}", k + 1));
                 b
             })
             .collect();
@@ -322,16 +334,15 @@ impl Set {
     }
 
     /// Has every engine read the set's StatefulSet from an API server on
-    /// `runtime`, which answers with `update` as its update revision; each
-    /// engine's pod runs revision `<name>-1`.
-    pub fn api(&mut self, runtime: &tokio::runtime::Runtime, update: &str) {
+    /// `runtime`, which answers with `replicas` and with `update` as its
+    /// update revision; each engine's pod runs revision `<name>-1`.
+    pub fn api(&mut self, runtime: &tokio::runtime::Runtime, replicas: usize, update: &str) {
         let sa = self.dir.join("sa");
         fs::create_dir_all(&sa).unwrap();
         fs::copy(self.dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
         fs::write(sa.join("token"), "token").unwrap();
         let answer = format!(
-            r#"{{"spec":{{"replicas":{}}},"status":{{"updateRevision":"{update}"}},"metadata":{{}}}}"#,
-            self.engines.len()
+            r#"{{"spec":{{"replicas":{replicas}}},"status":{{"updateRevision":"{update}"}},"metadata":{{}}}}"#
         );
         let port = api(&self.dir, runtime, answer);
         for b in &mut self.engines {

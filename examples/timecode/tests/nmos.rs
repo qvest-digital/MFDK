@@ -1,0 +1,568 @@
+//! The generator in NMOS IS-04: a singleton's registration, and a set's
+//! documents and Node while engines leave it. Each case runs against a
+//! registry in the test and against the registry at
+//! `MFDK_TEST_NMOS_REGISTRY`, `host:port`. The registry in the test
+//! expires a Node after [`EXPIRY`] and records the longest interval
+//! between its heartbeats, which every case holds under [`GAP`]. The other
+//! keeps its own expiry, 12 s by default, and is checked for presence.
+
+mod process;
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::net::TcpStream;
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+fn bin() -> String {
+    std::env::var("MFDK_TIMECODE_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_mfdk-example-timecode").to_owned())
+}
+const DIR: &str = env!("CARGO_MANIFEST_DIR");
+const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
+const PORT: &str = "timecode";
+const NAME: &str = "tc";
+
+use process::{Booking, Engines, Set, lines, wait, wait_for};
+
+/// The status and body of a GET of `path` at `addr`, `None` when
+/// nothing answers.
+fn get(addr: &str, path: &str) -> Option<(u16, String)> {
+    let mut s = TcpStream::connect(addr).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    s.write_all(request.as_bytes()).ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    let (head, body) = out.split_once("\r\n\r\n")?;
+    Some((head.get(9..12)?.parse().ok()?, body.to_owned()))
+}
+
+/// The registry in the test's registration expiry, which decides only
+/// whether a Node is held.
+const EXPIRY: Duration = Duration::from_secs(30);
+
+/// The longest interval a case allows between a Node's heartbeats: under
+/// the 12 s expiry a registry has by default, with a margin.
+const GAP: Duration = Duration::from_secs(10);
+
+/// What the registry in the test saw.
+#[derive(Default)]
+struct Seen {
+    /// Per Node, its last POST or heartbeat and the longest interval
+    /// between two of them.
+    beats: BTreeMap<String, (Instant, Duration)>,
+    /// Requests to the Registration API.
+    requests: usize,
+}
+
+/// The registry a case runs against.
+struct Reg {
+    addr: String,
+    /// What it saw, for the registry in the test only.
+    seen: Option<Arc<Mutex<Seen>>>,
+    /// The engines started again after a stall.
+    restarts: Cell<u32>,
+}
+
+impl Reg {
+    fn requests(&self) -> Option<usize> {
+        Some(self.seen.as_ref()?.lock().unwrap().requests)
+    }
+
+    /// The Node `id` went no longer than [`GAP`] without a heartbeat.
+    fn steady(&self, id: &str) {
+        let Some(seen) = &self.seen else { return };
+        let (_, longest) = seen.lock().unwrap().beats[id];
+        assert!(
+            longest < GAP,
+            "the Node went {longest:?} without a heartbeat"
+        );
+    }
+}
+
+/// Starts a registry in the test. It takes the Registration API's POSTs,
+/// heartbeats and DELETEs and answers a GET of a resource on the Query
+/// API; a Node without a heartbeat for [`EXPIRY`] is gone.
+fn fake() -> Reg {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let held: Arc<Mutex<BTreeMap<String, (Value, Instant)>>> = Arc::default();
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let saw = Arc::clone(&seen);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let held = Arc::clone(&held);
+            let seen = Arc::clone(&saw);
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head, body) = loop {
+                    let Ok(n) = s.read(&mut chunk) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().to_owned())
+                        })
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                let mut words = head.split(' ');
+                let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                let id = path.rsplit('/').next().unwrap_or("").to_owned();
+                let mut held = held.lock().unwrap();
+                let mut seen = seen.lock().unwrap();
+                if path.starts_with("/x-nmos/registration/") {
+                    seen.requests += 1;
+                }
+                let mut beat = |id: &str| {
+                    let now = Instant::now();
+                    let (last, longest) = seen
+                        .beats
+                        .entry(id.to_owned())
+                        .or_insert((now, Duration::ZERO));
+                    *longest = (*longest).max(now - *last);
+                    *last = now;
+                };
+                held.retain(|_, (doc, beat)| doc["type"] != "node" || beat.elapsed() < EXPIRY);
+                let (code, answer) = match (method, path.strip_prefix("/x-nmos/")) {
+                    ("POST", Some("registration/v1.3/resource")) => {
+                        let posted: Value = serde_json::from_str(&body).unwrap();
+                        let id = posted["data"]["id"].as_str().unwrap().to_owned();
+                        let code = if held.contains_key(&id) { 200 } else { 201 };
+                        if posted["type"] == "node" {
+                            beat(&id);
+                        }
+                        held.insert(id, (posted.clone(), Instant::now()));
+                        (code, posted["data"].to_string())
+                    }
+                    ("POST", Some(p)) if p.starts_with("registration/v1.3/health/nodes/") => {
+                        match held.get_mut(&id) {
+                            Some((_, at)) => {
+                                *at = Instant::now();
+                                beat(&id);
+                                (200, "{}".to_owned())
+                            }
+                            None => (404, "{}".to_owned()),
+                        }
+                    }
+                    ("DELETE", Some(p)) if p.starts_with("registration/v1.3/resource/") => {
+                        match held.remove(&id) {
+                            Some(_) => (204, String::new()),
+                            None => (404, "{}".to_owned()),
+                        }
+                    }
+                    ("GET", Some(p)) if p.starts_with("query/v1.3/") => match held.get(&id) {
+                        Some((doc, _)) => (200, doc["data"].to_string()),
+                        None => (404, "{}".to_owned()),
+                    },
+                    _ => (404, "{}".to_owned()),
+                };
+                drop((held, seen));
+                let reply = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            });
+        }
+    });
+    Reg {
+        addr,
+        seen: Some(seen),
+        restarts: Cell::new(0),
+    }
+}
+
+fn registry() -> Reg {
+    Reg {
+        addr: std::env::var("MFDK_TEST_NMOS_REGISTRY")
+            .expect("MFDK_TEST_NMOS_REGISTRY names the registry"),
+        seen: None,
+        restarts: Cell::new(0),
+    }
+}
+
+/// The registry's document of the Node `id`, `None` while it holds none.
+fn registered(reg: &Reg, id: &str) -> Option<Value> {
+    let (code, body) = get(&reg.addr, &format!("/x-nmos/query/v1.3/nodes/{id}"))?;
+    (code == 200).then(|| serde_json::from_str(&body).unwrap())
+}
+
+/// The Node API's documents at `addr`, in one string.
+fn documents(addr: &str) -> String {
+    let paths = [
+        "self",
+        "devices/",
+        "sources/",
+        "flows/",
+        "senders/",
+        "receivers/",
+    ];
+    let get = |p: &str| get(addr, &format!("/x-nmos/node/v1.3/{p}")).map(|(_, b)| b);
+    paths.iter().map(|p| get(p).unwrap_or_default()).collect()
+}
+
+fn self_id(addr: &str) -> String {
+    let (_, body) = get(addr, "/x-nmos/node/v1.3/self").unwrap();
+    let node: Value = serde_json::from_str(&body).unwrap();
+    node["id"].as_str().unwrap().to_owned()
+}
+
+/// Polls `ok` a second apart, at most `polls` times, until it holds.
+fn within(polls: u32, what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..polls {
+        if ok() {
+            return;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    panic!("{what}: not within {polls} polls");
+}
+
+fn sigterm(child: &Child) {
+    // SAFETY: kill reads its two integer arguments.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+}
+
+fn env<'b>(b: &'b Booking, name: &str) -> &'b str {
+    &b.env.iter().find(|(n, _)| *n == name).unwrap().1
+}
+
+/// The ordinal of the engine the registered Node names.
+fn registrar(reg: &Reg, id: &str) -> Option<usize> {
+    let node = registered(reg, id)?;
+    let host = node["api"]["endpoints"][0]["host"].as_str()?;
+    let last: usize = host.strip_prefix("127.0.0.")?.parse().ok()?;
+    Some(last - 1)
+}
+
+// The registry holds the Node past its expiry, so the singleton
+// heartbeats, and holds the documents its Node API serves.
+fn a_singleton_registers_and_heartbeats(reg: &Reg, name: &str) {
+    let mut b = Booking::new(name);
+    b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let lines = lines(&mut child);
+    wait_for(&lines, "mfdk: ready");
+    let api = env(&b, "MFDK_NMOS_LISTEN");
+    let id = self_id(api);
+    within(30, "the Node registered", || registered(reg, &id).is_some());
+    let (_, senders) = get(api, "/x-nmos/node/v1.3/senders/").unwrap();
+    let senders: Value = serde_json::from_str(&senders).unwrap();
+    assert_eq!(senders[0]["transport"], "urn:x-nmos:transport:mxl");
+    let sender = senders[0]["id"].as_str().unwrap();
+    let path = format!("/x-nmos/query/v1.3/senders/{sender}");
+    let (code, held) = get(&reg.addr, &path).unwrap();
+    assert_eq!(code, 200);
+    let held: Value = serde_json::from_str(&held).unwrap();
+    assert_eq!(held["flow_id"], senders[0]["flow_id"]);
+    for poll in 0..40 {
+        assert!(
+            registered(reg, &id).is_some(),
+            "the Node gone at poll {poll}"
+        );
+        thread::sleep(Duration::from_secs(1));
+    }
+    reg.steady(&id);
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(25)), Some(0));
+}
+
+/// Waits, polling the registry a second apart, until engine `k` says it is
+/// ready; the Node is registered at every poll.
+fn ready_while_registered(
+    reg: &Reg,
+    id: &str,
+    set: &Set,
+    engines: &mut Engines,
+    k: usize,
+    polls: u32,
+) {
+    let mut said = Vec::new();
+    for poll in 0..polls {
+        // Exited before the lines are read: they hold its last.
+        let exited = engines.0[k].0.try_wait().unwrap();
+        said.extend(engines.0[k].1.try_iter());
+        if let Some(status) = exited {
+            said.extend(engines.0[k].1.iter());
+            restart(reg, set, engines, k, status, &std::mem::take(&mut said));
+        } else if said.iter().any(|l| l == "mfdk: ready") {
+            return;
+        }
+        present(reg, id, set, engines, Some(k), poll);
+        thread::sleep(Duration::from_secs(1));
+    }
+    panic!(
+        "engine {k} not ready within {polls} polls\n{}",
+        report(engines, k, &said)
+    );
+}
+
+/// What each engine said since it was last read, `said` for engine `k`,
+/// and what its ops listener serves.
+fn report(engines: &Engines, k: usize, said: &[String]) -> String {
+    let mut out = String::new();
+    for (j, (_, lines)) in engines.0.iter().enumerate() {
+        let mut heard: Vec<String> = lines.try_iter().collect();
+        if j == k {
+            heard.splice(0..0, said.iter().cloned());
+        }
+        out += &format!("engine {j} said {heard:#?}\n");
+        let ops = heard
+            .iter()
+            .find_map(|l| l.strip_prefix("mfdk: ops listener on "));
+        for path in ["/status", "/replicas", "/delivering"] {
+            if let Some(addr) = ops {
+                let body = get(addr, path).map(|(_, b)| b);
+                out += &format!("engine {j} {path}: {body:?}\n");
+            }
+        }
+    }
+    out
+}
+
+/// Each engine but `skip` that exited is started again; then the Node is
+/// registered.
+fn present(reg: &Reg, id: &str, set: &Set, engines: &mut Engines, skip: Option<usize>, poll: u32) {
+    for k in 0..engines.0.len() {
+        if Some(k) == skip {
+            continue;
+        }
+        let Some(status) = engines.0[k].0.try_wait().unwrap() else {
+            continue;
+        };
+        let said: Vec<String> = engines.0[k].1.iter().collect();
+        restart(reg, set, engines, k, status, &said);
+    }
+    assert!(
+        registered(reg, id).is_some(),
+        "the Node gone at poll {poll}"
+    );
+}
+
+/// Starts engine `k` again, as a StatefulSet does, after it exited past
+/// its catch-up budget, as a stalled host makes it. That happens once
+/// per case at most; any other exit fails the case.
+fn restart(
+    reg: &Reg,
+    set: &Set,
+    engines: &mut Engines,
+    k: usize,
+    status: ExitStatus,
+    said: &[String],
+) {
+    let last = said.last().map_or("", String::as_str);
+    let stalled = status.code() == Some(1) && last.contains("beyond the catch-up budget");
+    assert!(stalled, "engine {k} exited {status}: {said:#?}");
+    reg.restarts.set(reg.restarts.get() + 1);
+    assert_eq!(reg.restarts.get(), 1, "engine {k} stalled again: {last}");
+    eprintln!("engine {k} started again: {last}");
+    let mut again = set.engines[k]
+        .command()
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = lines(&mut again);
+    engines.0[k] = (again, said);
+}
+
+// Every engine serves the same documents, naming the registrar. The Node
+// stays registered while the registrar is killed and while every engine
+// rolls in turn; a stop of the whole set deletes it.
+fn a_set_keeps_its_node_through_a_kill_and_a_roll_and_deletes_it_on_a_stop(reg: &Reg, name: &str) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut set = Set::new(name, 3, false);
+    for b in &mut set.engines {
+        b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
+    }
+    // The pods run revision tc-1 of tc-2: a SIGTERM is a roll.
+    set.api(&runtime, 3, "tc-2");
+    let (mut engines, _) = set.start();
+    let apis: Vec<String> = set
+        .engines
+        .iter()
+        .map(|b| env(b, "MFDK_NMOS_LISTEN").to_owned())
+        .collect();
+    within(30, "the same documents on every engine", || {
+        let first = documents(&apis[0]);
+        apis[1..].iter().all(|a| documents(a) == first)
+    });
+    let id = self_id(&apis[0]);
+    within(30, "the Node registered", || registered(reg, &id).is_some());
+    let first = registrar(reg, &id).unwrap();
+
+    // The registrar killed: a successor continues the registration.
+    let (child, _) = &mut engines.0[first];
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mut moved = None;
+    for poll in 0..30 {
+        present(reg, &id, &set, &mut engines, Some(first), poll);
+        moved = registrar(reg, &id).filter(|&k| k != first);
+        if moved.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    assert!(moved.is_some(), "the registrar stayed engine {first}");
+    let mut child = set.engines[first]
+        .command()
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let said = lines(&mut child);
+    engines.0[first] = (child, said);
+    ready_while_registered(reg, &id, &set, &mut engines, first, 300);
+
+    // A roll, one engine at a time.
+    for k in 0..3 {
+        sigterm(&engines.0[k].0);
+        for poll in 0.. {
+            present(reg, &id, &set, &mut engines, Some(k), poll);
+            if engines.0[k].0.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(poll < 300, "engine {k} did not depart");
+            thread::sleep(Duration::from_secs(1));
+        }
+        let mut child = set.engines[k]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = lines(&mut child);
+        engines.0[k] = (child, said);
+        ready_while_registered(reg, &id, &set, &mut engines, k, 300);
+    }
+    reg.steady(&id);
+    drop(engines);
+    drop(set);
+
+    // A stop of the whole set: the API reads zero replicas.
+    let mut stopped = Set::new(name, 3, false);
+    for b in &mut stopped.engines {
+        b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
+    }
+    stopped.api(&runtime, 0, "tc-1");
+    let (mut engines, _) = stopped.start();
+    within(30, "the Node registered", || registered(reg, &id).is_some());
+    for (child, _) in &engines.0 {
+        sigterm(child);
+    }
+    for (child, _) in &mut engines.0 {
+        assert_eq!(wait(child, Duration::from_secs(300)), Some(0));
+    }
+    within(10, "the Node deleted", || registered(reg, &id).is_none());
+}
+
+// While the witness leads, no engine registers. It hands leadership to a
+// caught-up engine by silence, and that engine continues the registration
+// within the registry's expiry.
+fn a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(reg: &Reg, name: &str) {
+    use openraft::ServerState;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut set = Set::new(name, 2, true);
+    for b in &mut set.engines {
+        b.set("MFDK_NMOS_REGISTRY", &format!("http://{}", reg.addr));
+    }
+    let witness = set.witness(&runtime);
+    let (mut engines, _) = set.start();
+    let id = self_id(env(&set.engines[0], "MFDK_NMOS_LISTEN"));
+    within(30, "the Node registered", || registered(reg, &id).is_some());
+    let leads = || witness.raft.metrics().borrow().state == ServerState::Leader;
+    // An election the witness calls fails while an engine holds an entry
+    // it lacks; it calls one again until it leads.
+    let mut led = false;
+    for _ in 0..10 {
+        runtime.block_on(witness.raft.trigger().elect()).unwrap();
+        for _ in 0..100 {
+            led |= leads();
+            thread::sleep(Duration::from_millis(10));
+        }
+        if led {
+            break;
+        }
+    }
+    assert!(led, "the witness never led");
+    // A step the engine began while it led may end.
+    thread::sleep(Duration::from_secs(1));
+    let quiet = reg.requests();
+    let mut back = false;
+    for poll in 0..30 {
+        // Counted before leadership is read, so while the witness led.
+        let requests = reg.requests();
+        if leads() {
+            assert_eq!(requests, quiet, "a registration while the witness leads");
+        } else if registrar(reg, &id).is_some() {
+            back = true;
+            break;
+        }
+        present(reg, &id, &set, &mut engines, None, poll);
+        thread::sleep(Duration::from_secs(1));
+    }
+    assert!(back, "the witness kept leading");
+    // The engine keeps it registered past the registry's expiry.
+    for poll in 0..40 {
+        present(reg, &id, &set, &mut engines, None, poll);
+        thread::sleep(Duration::from_secs(1));
+    }
+    reg.steady(&id);
+}
+
+#[test]
+#[ignore = "needs the domain runtime"]
+fn a_singleton_registers_and_heartbeats_with_a_fake_registry() {
+    a_singleton_registers_and_heartbeats(&fake(), "nmos-1-fake");
+}
+
+#[test]
+#[ignore = "needs the domain runtime and an NMOS registry"]
+fn a_singleton_registers_and_heartbeats_with_a_registry() {
+    a_singleton_registers_and_heartbeats(&registry(), "nmos-1");
+}
+
+#[test]
+#[ignore = "needs the domain runtime"]
+fn a_set_keeps_its_node_through_a_kill_and_a_roll_with_a_fake_registry() {
+    a_set_keeps_its_node_through_a_kill_and_a_roll_and_deletes_it_on_a_stop(&fake(), "nmos-n-fake");
+}
+
+#[test]
+#[ignore = "needs the domain runtime and an NMOS registry"]
+fn a_set_keeps_its_node_through_a_kill_and_a_roll_with_a_registry() {
+    a_set_keeps_its_node_through_a_kill_and_a_roll_and_deletes_it_on_a_stop(&registry(), "nmos-n");
+}
+
+#[test]
+#[ignore = "needs the domain runtime"]
+fn a_two_plus_witness_set_keeps_its_node_with_a_fake_registry() {
+    a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(&fake(), "nmos-2w-fake");
+}
+
+#[test]
+#[ignore = "needs the domain runtime and an NMOS registry"]
+fn a_two_plus_witness_set_keeps_its_node_with_a_registry() {
+    a_two_plus_witness_set_keeps_its_node_while_the_witness_leads(&registry(), "nmos-2w");
+}

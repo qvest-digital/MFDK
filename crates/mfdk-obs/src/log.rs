@@ -106,6 +106,9 @@ pub mod events {
     pub const C_ABI_REFUSED: Event = event("c_abi.refused", Error);
     pub const EXTENSION_HOOK_DRAIN_FAILED: Event = event("extension_hook.drain_failed", Error);
     pub const EXTENSION_HOOK_STOP_FAILED: Event = event("extension_hook.stop_failed", Error);
+    pub const NMOS_UNREGISTERED: Event = event("nmos.unregistered", Warn);
+    pub const NMOS_REGISTERED: Event = event("nmos.registered", Info);
+    pub const NMOS_REGISTRY_FAILED: Event = event("nmos.registry_failed", Warn);
 
     /// Every event, in the order the documentation lists them.
     pub const ALL: &[Event] = &[
@@ -155,6 +158,9 @@ pub mod events {
         C_ABI_REFUSED,
         EXTENSION_HOOK_DRAIN_FAILED,
         EXTENSION_HOOK_STOP_FAILED,
+        NMOS_UNREGISTERED,
+        NMOS_REGISTERED,
+        NMOS_REGISTRY_FAILED,
     ];
 }
 

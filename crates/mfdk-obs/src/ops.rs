@@ -64,6 +64,20 @@ pub fn bind(listen: Option<&str>) -> std::io::Result<TcpListener> {
 /// until the process ends. A failed accept, such as one out of file
 /// descriptors, is logged and retried after [`BACKOFF`].
 pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<SocketAddr> {
+    run(listener, routes, "")
+}
+
+/// Serves as [`serve`] does, each response allowing a browser page of any
+/// origin to read it (CORS), as the NMOS APIs require.
+pub fn serve_any_origin(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<SocketAddr> {
+    run(listener, routes, "Access-Control-Allow-Origin: *\r\n")
+}
+
+fn run(
+    listener: TcpListener,
+    routes: Arc<Routes>,
+    headers: &'static str,
+) -> std::io::Result<SocketAddr> {
     let addr = listener.local_addr()?;
     let open = Arc::new(AtomicUsize::new(0));
     thread::Builder::new().name("ops".into()).spawn(move || {
@@ -85,7 +99,7 @@ pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<Sock
             let spawned = thread::Builder::new()
                 .name("ops-conn".into())
                 .spawn(move || {
-                    let _ = answer(stream, &*routes);
+                    let _ = answer(stream, &*routes, headers);
                     held.fetch_sub(1, Ordering::AcqRel);
                 });
             if spawned.is_err() {
@@ -97,7 +111,7 @@ pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<Sock
     Ok(addr)
 }
 
-fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, routes: &Routes, headers: &str) -> std::io::Result<()> {
     // One deadline for the whole exchange, not one per read or write.
     let deadline = Instant::now() + TIMEOUT;
     let mut head = Vec::new();
@@ -122,7 +136,7 @@ fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
         ""
     };
     let mut out = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}{headers}Connection: close\r\n\r\n",
         response.status,
         reason(response.status),
         response.content_type,
@@ -196,6 +210,18 @@ mod tests {
         assert!(head.ends_with("Connection: close\r\n\r\n"), "{head}");
         assert!(get(addr, "GET /nothing HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
         assert!(get(addr, "POST /metrics HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+    }
+
+    // A browser reads an NMOS API from a page of another origin; the ops
+    // port allows no other origin.
+    #[test]
+    fn only_a_server_for_any_origin_allows_one() {
+        let routes: Arc<Routes> = Arc::new(|_| Some(Response::text(200, "x")));
+        let cors = "Access-Control-Allow-Origin: *\r\n";
+        let open = serve_any_origin(bind(Some("127.0.0.1:0")).unwrap(), routes.clone()).unwrap();
+        assert!(get(open, "GET / HTTP/1.1\r\n\r\n").contains(cors));
+        let ops = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
+        assert!(!get(ops, "GET / HTTP/1.1\r\n\r\n").contains(cors));
     }
 
     // A client that sends no request holds its connection only to the

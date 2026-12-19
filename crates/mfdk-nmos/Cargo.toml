@@ -1,0 +1,16 @@
+[package]
+name = "mfdk-nmos"
+description = "NMOS IS-04 resources, the Node API and registration of a function instance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mfdk-mxl = { path = "../mfdk-mxl" }
+mfdk-obs = { path = "../mfdk-obs" }
+serde_json = "1"
+
+[dev-dependencies]
+mfdk-time = { path = "../mfdk-time" }
