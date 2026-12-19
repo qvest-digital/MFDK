@@ -49,6 +49,7 @@ async fn the_witness_contact_thread_detects_a_clock_step() {
         node: 1,
         wire: WIRE,
         digests: vec![],
+        seat: None,
     };
     let (endpoint, _) = Endpoint::new(hello, false);
     let (acceptor, connector) = ca.tls();

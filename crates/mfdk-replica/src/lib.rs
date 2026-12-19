@@ -26,6 +26,7 @@ pub mod leader;
 pub mod membership;
 pub mod net;
 pub mod observe;
+pub mod pki;
 pub mod quorum;
 pub mod rejoin;
 pub mod report;
