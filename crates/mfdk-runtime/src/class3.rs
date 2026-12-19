@@ -10,12 +10,18 @@ use std::thread;
 use std::time::Duration;
 
 use mfdk_describe::describe::Component;
+use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::signal::{Snapshot, restore};
 use mfdk_describe::tick::{Entry, Tick};
 use mfdk_mxl::domain::Domain;
+use mfdk_replica::Error;
+use mfdk_replica::admission::Admitted;
+use mfdk_replica::decide::Stage;
+use mfdk_replica::entry::CommandId;
 use mfdk_replica::join::{Attempts, Budget, Core, CoreRefused, Failed, Pace, Replay, Retry};
 use mfdk_replica::net::CoreCall;
 use mfdk_replica::observe::read_window;
+use mfdk_replica::store::Store;
 use mfdk_rt::clock::Clock;
 use mfdk_rt::donor::Donor;
 use mfdk_rt::halt::Halts;
@@ -29,6 +35,7 @@ use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::exit::{self, Exit};
+use crate::reducer::Reduction;
 use crate::replica::Replica;
 
 /// How often the donor looks for a request, and for the tick thread's
@@ -94,63 +101,167 @@ pub fn donate(
     }
 }
 
-/// The replay's copy of the command log ([`Log`]) over a [`Replay`] of
-/// the replica's store. It applies no command: every tick's params are
-/// derived from the default state, and its product state stays the
-/// seed's. A replay across a command the live reducer applies therefore
-/// runs other params than the set.
-struct Copy<'a, P> {
-    replica: &'a Replica,
+/// The replay's copy of the commands: those it takes for each tick reduce
+/// its own state, and its params are derived from that state, as the live
+/// reducer does.
+pub struct Reducing<'a, 'r, F: Component> {
     replay: Replay,
-    params: &'a P,
-    budget: Budget,
-    /// Set once the budget judged the replay to keep it.
-    kept: &'a Cell<bool>,
+    /// The copy's state, loaded from the seed's product.
+    reduction: &'a mut Reduction<'r, F>,
+    /// The params of the tick advanced to last, if `derive` gave any.
+    params: Option<F::Params>,
+    /// The params were derived from the state as it is, on a tick not
+    /// halted.
+    derived: bool,
     /// Whether the commands halt the tick advanced to last.
     halts: bool,
     /// The boundary of the tick advanced to last.
     start: u64,
+    /// The copy's [`Replay::resets`] the state was loaded at.
+    resets: u64,
 }
 
-/// The bound a replay takes no tick past ([`Replay::advance`]'s `live`):
-/// every tick, not yet the live reducer's horizon.
-fn reduced_through() -> u64 {
-    u64::MAX
+impl<'a, 'r, F> Reducing<'a, 'r, F>
+where
+    F: EntryPoints,
+    F::State: Clone + PartialEq,
+{
+    /// The copy of `replay`'s commands, its state loaded into `reduction`
+    /// from the product `replay` was seeded with.
+    pub fn new(replay: Replay, reduction: &'a mut Reduction<'r, F>) -> Result<Self, Error> {
+        let mut reducing = Reducing {
+            resets: replay.resets(),
+            replay,
+            reduction,
+            params: None,
+            derived: false,
+            halts: false,
+            start: 0,
+        };
+        reducing.load()?;
+        Ok(reducing)
+    }
+
+    /// Loads the state from the copy's product, as the live reducer does
+    /// whenever its timeline replaced it.
+    fn load(&mut self) -> Result<(), Error> {
+        let loaded = self.reduction.load(self.replay.product().1);
+        loaded.map_err(|e| Error::StateUndecodable(e.to_string()))?;
+        (self.resets, self.derived) = (self.replay.resets(), false);
+        Ok(())
+    }
+
+    /// Applies the entries `store` holds through index `through`
+    /// ([`Replay::catch_up`]).
+    pub fn catch_up(&mut self, store: &Store, through: u64) -> Result<(), Failed> {
+        self.replay.catch_up(store, through)
+    }
+
+    /// What became of each command in the copy since the last call, in
+    /// the order it was recorded ([`Replay::take_outcomes`]).
+    pub fn take_outcomes(&mut self) -> Vec<(u64, CommandId, Admitted)> {
+        self.replay.take_outcomes()
+    }
+
+    /// The params of the tick advanced to last; `None` when the commands
+    /// halt it.
+    pub fn params(&self) -> Option<&F::Params> {
+        self.params.as_ref().filter(|_| !self.halts)
+    }
+
+    /// Takes the commands of the tick starting at `start`, as
+    /// [`Replay::advance`] does with `live`, `unresolved` and `committed`,
+    /// reduces the state with them and derives the params: false while
+    /// the tick cannot be taken yet. As on the live reducer, the state is
+    /// loaded again once the copy's product was replaced, a halted tick
+    /// gets no params, the next one not halted derives them again, and a
+    /// fault in `derive` halts the tick it derives. Fails on a replaced
+    /// product that does not decode.
+    pub fn advance(
+        &mut self,
+        start: u64,
+        live: u64,
+        unresolved: impl Fn(u64) -> bool,
+        committed: impl FnOnce() -> u64,
+    ) -> Result<bool, Error> {
+        if self.replay.resets() != self.resets {
+            self.load()?;
+        }
+        let (reduction, mut changed) = (&mut *self.reduction, false);
+        let taken = self
+            .replay
+            .advance(start, live, unresolved, committed, |due| {
+                let reduced = reduction.reduce(due);
+                changed = reduced.state.is_some();
+                reduced
+            });
+        let Some(applied) = taken else {
+            return Ok(false);
+        };
+        // The tick thread's own test, over the same commands state.
+        let halts = |replay: &Replay| Halts::new(replay.halt_intervals()).halts(start);
+        if changed || halts(&self.replay) {
+            self.derived = false;
+        }
+        if !self.derived && !halts(&self.replay) {
+            match self.reduction.derive() {
+                Ok(params) => (self.params, self.derived) = (Some(params), true),
+                Err(_) => {
+                    let command = applied.first().map(|(_, e)| e.id);
+                    self.replay.halt(Stage::Derive, start, command);
+                }
+            }
+        }
+        self.halts = halts(&self.replay);
+        self.start = start;
+        Ok(true)
+    }
 }
 
-impl<P> Log for Copy<'_, P> {
-    type Params = P;
+/// The replay's copy of the command log ([`Log`]) over a [`Replay`] of
+/// the replica's store.
+struct Copy<'a, 'r, F: Component> {
+    replica: &'a Replica,
+    commands: Reducing<'a, 'r, F>,
+    budget: Budget,
+    /// Set once the budget judged the replay to keep it.
+    kept: &'a Cell<bool>,
+}
+
+impl<F> Log for Copy<'_, '_, F>
+where
+    F: EntryPoints,
+    F::State: Clone + PartialEq,
+{
+    type Params = F::Params;
     type Failed = Failed;
 
     fn advance(&mut self, _: u64, start: u64) -> Result<bool, Failed> {
         let r = self.replica;
-        self.replay.catch_up(&r.store, r.applied())?;
         let unresolved = r.exchange.with(|c, now| c.unresolved_anywhere(now));
-        let product = self.replay.product().1.to_vec();
-        let taken = self.replay.advance(
-            start,
-            reduced_through(),
-            |index| unresolved.contains(&index),
-            || r.applied(),
-            |_| product,
-        );
-        // The tick thread's own test, over the same commands state.
-        let halts = Halts::new(self.replay.halt_intervals());
-        self.halts = taken.is_some() && halts.halts(start);
-        self.start = start;
-        Ok(taken.is_some())
+        // A replay takes no tick the live reducer has not reduced through,
+        // and none before it holds every entry the live reducer took
+        // commands from.
+        let (live, applied) = r.horizon();
+        self.commands.catch_up(&r.store, applied)?;
+        let unresolved = |index| unresolved.contains(&index);
+        let advanced = self.commands.advance(start, live, unresolved, || applied);
+        advanced.map_err(Failed::Exit)
     }
 
-    fn params(&self) -> &P {
-        self.params
+    fn params(&self) -> &F::Params {
+        // A tick whose `derive` faulted halts, and is not processed.
+        let params = self.commands.params();
+        params.expect("the params of a tick not halted")
     }
 
     fn halts(&self) -> bool {
-        self.halts
+        self.commands.halts
     }
 
     fn ran(&mut self, faulted: bool) {
-        self.replay.ran(self.start, faulted);
+        let c = &mut self.commands;
+        c.replay.ran(c.start, faulted);
     }
 
     fn change(&mut self, _: u64) -> Option<Change> {
@@ -174,8 +285,8 @@ pub struct Joiner<'a, 'd, 'l, F: Component> {
     /// A libmxl instance of the replay's own on the lane's domain.
     pub domain: &'a Domain<'l>,
     pub giver: Giver<F>,
-    /// Every tick's params.
-    pub params: F::Params,
+    /// What reduces the copy's state, loaded anew on each attempt.
+    pub reduction: Reduction<'a, F>,
     /// The declared largest signal state.
     pub max: usize,
 }
@@ -201,7 +312,8 @@ pub fn join<F>(
     stop: &AtomicBool,
 ) -> Result<(), Exit>
 where
-    F: Entry + Default,
+    F: Entry + EntryPoints + Default,
+    F::State: Clone + PartialEq,
 {
     let mut attempts = Attempts::new(history(&mut j.lane.history(j.domain), j.schedule));
     let mut wait = Duration::ZERO;
@@ -318,12 +430,16 @@ fn attempt<F>(
     stop: &AtomicBool,
 ) -> Result<Attempted, Failed>
 where
-    F: Entry + Default,
+    F: Entry + EntryPoints + Default,
+    F::State: Clone + PartialEq,
 {
     let Some(replay) = j.replica.seed().map_err(Failed::Exit)? else {
         return Ok(Attempted::Unseeded);
     };
-    let core = j.replica.core(replay.request(), j.max, stop)?;
+    // A seed whose state does not decode fails before a donor copies.
+    let request = replay.request();
+    let commands = Reducing::new(replay, &mut j.reduction).map_err(Failed::Exit)?;
+    let core = j.replica.core(request, j.max, stop)?;
     core.check(F::COMPUTE_VERSION)?;
     let state = install(&core.bytes, F::mfdk_signal)?;
     let started = clock.now();
@@ -339,12 +455,9 @@ where
         inputs: &inputs,
         log: Copy {
             replica: j.replica,
-            replay,
-            params: &j.params,
+            commands,
             budget,
             kept,
-            halts: false,
-            start: 0,
         },
         history: replayed,
         started,

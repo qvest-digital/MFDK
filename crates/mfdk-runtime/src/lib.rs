@@ -76,7 +76,7 @@ use serde_json::{Value, json};
 
 use crate::catch::Catch;
 use crate::exit::{CLEAN, Exit, FOREIGN_WRITER, UNREACHABLE};
-use crate::reducer::Reducer;
+use crate::reducer::{Reducer, Reduction};
 use crate::start::Booked;
 use crate::verifier::{Hashed, Verifier};
 
@@ -869,14 +869,19 @@ where
     // A replica's reducer pushes the params of each tick from the live
     // state; a singleton, which has no log in this version, runs every
     // tick with the params of the default state.
-    let reducer = match &replica {
-        Some((r, _)) => {
+    let at = match &replica {
+        Some(_) => {
             let max_bytes = component["state"]["maxBytes"]
                 .as_u64()
                 .and_then(|b| usize::try_from(b).ok())
                 .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
             let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
-            let at = (max_bytes, domain, rate, block);
+            Some((max_bytes, domain, rate, block))
+        }
+        None => None,
+    };
+    let reducer = match (&replica, at) {
+        (Some((r, _)), Some(at)) => {
             let commands = r.commands.get();
             Some(Reducer::<F>::new(
                 &commands,
@@ -886,7 +891,7 @@ where
                 (feeder, told),
             )?)
         }
-        None => {
+        _ => {
             let mut feeder = feeder;
             let params = derived_default::<F>(&booking.config)?;
             let start = schedule.times(first).map_or(now, |t| t.start);
@@ -979,14 +984,14 @@ where
         ),
         None => None,
     };
-    let mut joiner = match (joining, &replay_domain, &replica) {
-        (Some((giver, max)), Some(domain), Some((r, _))) => Some(class3::Joiner {
+    let mut joiner = match (joining, &replay_domain, &replica, at) {
+        (Some((giver, max)), Some(domain), Some((r, _)), Some(at)) => Some(class3::Joiner {
             replica: r,
             schedule: &replay_schedule,
             lane: lane.replay(),
             domain,
             giver,
-            params: derived_default::<F>(&booking.config)?,
+            reduction: Reduction::new(&booking.config, at, &math),
             max,
         }),
         _ => None,
