@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 3
+#define MFDK_ABI_MINOR 4
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -587,7 +587,9 @@ mfdk_status mfdk_d_device(mfdk_describer* d, const mfdk_device_desc* device);
  * configure, provision, contribute and start, each phase for every
  * extension in registration order, then the ticks; drain on a SIGTERM,
  * the extensions in turn within one budget; stop in reverse registration
- * order, after the drain or its budget ends. A start that fails stops the
+ * order, after the drain or its budget ends. Once the budget has ended, a
+ * drain not yet called is skipped, and one still running goes on while
+ * the stops run. A start that fails stops the
  * extensions it provisioned. Each call may run on a different thread, so
  * state a device API keeps per thread does not carry from one hook to the
  * next. A hook and any thread it starts keep SIGTERM, SIGINT and SIGHUP
@@ -614,6 +616,11 @@ typedef struct mfdk_ext_v1 {
     mfdk_status (*start)(void* user, mfdk_buf* reason);
     void (*drain)(void* user, const char* reason, uint64_t budget_ns);
     void (*stop)(void* user);
+    /* Minor 4: the extension's version, which must change whenever the
+     * content it computes changes. The lock pins it and the compatibility
+     * key carries it; NULL declares none, and a content-affecting
+     * extension without one is refused at start, exit 78. */
+    const char* version;
 } mfdk_ext_v1;
 
 /* [describe] Registers ext, which outlives the process. MFDK_ERR_ABI for

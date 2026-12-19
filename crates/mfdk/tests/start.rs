@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mfdk::__private::mfdk_describe::descriptor::{lock, sha256};
+use mfdk::__private::mfdk_describe::descriptor::{lock, pins, sha256};
 use mfdk::__private::mfdk_describe::jcs;
+use mfdk::__private::mfdk_describe::key::ExtensionPin;
 use mfdk::{
-    Audio, Caps, Component, Data, Describe, Domain, Function, Identity, In, InFamily, InputFlows,
-    Mode, Out, OutFamily, Plan, Profile, Rate, Refuse, StateClass,
+    Audio, Caps, Component, Data, Describe, Domain, Extension, Function, Identity, In, InFamily,
+    InputFlows, Mode, Out, OutFamily, Plan, Profile, Rate, Refuse, StateClass,
 };
 use mfdk_runtime::exit::{Exit, REFUSED};
 use mfdk_runtime::start::{Booked, Booking, CONTRACT, MXL_DOMAIN, check, descriptor_bytes};
@@ -87,6 +88,9 @@ macro_rules! component {
 }
 
 component!(Singleton, |_: &mut Describe| {});
+component!(Pinned, |d: &mut Describe| {
+    d.extension(Extension::new("dsp").version("1.0.0"));
+});
 component!(Lockstep, |d: &mut Describe| {
     d.profile(Profile::lockstep());
 });
@@ -130,7 +134,9 @@ struct Pod {
 impl Pod {
     fn of<F: Component>() -> Pod {
         let (_, bytes) = descriptor_bytes::<F>().unwrap();
-        let lock = jcs::to_vec(&lock(&bytes).unwrap()).unwrap();
+        let extensions = mfdk_runtime::start::extensions::<F>();
+        let pins = pins(&extensions, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let lock = jcs::to_vec(&lock(&bytes, &pins).unwrap()).unwrap();
         let mut pod = Pod {
             env: BTreeMap::from([
                 ("MFDK_DESCRIPTOR_DIGEST", sha256(&bytes)),
@@ -173,6 +179,47 @@ fn port(direction: &str, name: &str) -> Value {
 }
 
 /// The start was refused with exit 78, for a cause naming `why`.
+// A content-affecting extension the lock pins at the version the binary
+// links starts, and the booking carries its pin; a lock that pins it at
+// another version, or not at all, or pins one the binary links no
+// version of, is refused before anything runs.
+#[test]
+fn a_lock_pins_the_extension_version_the_binary_links() {
+    let mut pod = Pod::of::<Pinned>();
+    let booking = pod.check::<Pinned>().unwrap();
+    assert_eq!(booking.pins["dsp"].version, "1.0.0");
+    let (_, bytes) = descriptor_bytes::<Pinned>().unwrap();
+    let at = |version: &str| {
+        let pin = ExtensionPin {
+            version: version.into(),
+            digest: None,
+        };
+        let pins = BTreeMap::from([("dsp".to_owned(), pin)]);
+        jcs::to_vec(&lock(&bytes, &pins).unwrap()).unwrap()
+    };
+    for stale in [
+        at("0.9.0"),
+        jcs::to_vec(&lock(&bytes, &BTreeMap::new()).unwrap()).unwrap(),
+    ] {
+        pod.files.insert(PathBuf::from("/lock.json"), stale);
+        refused(
+            pod.check::<Pinned>(),
+            "extension dsp is not pinned at 1.0.0, the version this binary links",
+        );
+    }
+    let pin = ExtensionPin {
+        version: "1.0.0".into(),
+        digest: None,
+    };
+    let extra = BTreeMap::from([("dsp".to_owned(), pin.clone()), ("other".to_owned(), pin)]);
+    let extra = jcs::to_vec(&lock(&bytes, &extra).unwrap()).unwrap();
+    pod.files.insert(PathBuf::from("/lock.json"), extra);
+    refused(
+        pod.check::<Pinned>(),
+        "pins extension other, which this binary links no version of",
+    );
+}
+
 fn refused<F: Component>(checked: Result<Booking<F>, Exit>, why: &str) {
     let e = checked.err().expect("the start is refused");
     assert_eq!(e.code, REFUSED, "{}", e.message);

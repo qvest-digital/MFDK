@@ -54,8 +54,12 @@ resource, the count, the memory and a backend,
 
 `mfdk_d_extension` registers an `mfdk_ext_v1`, a static table of the
 extension's name, `MFDK_EXT_CONTENT_AFFECTING` or not, the ABI it was
-built at and its hooks, any of which may be NULL. Another ABI major or a
-newer minor is `MFDK_ERR_ABI`. The runtime calls the hooks as it calls a
+built at, its hooks, any of which may be NULL, and, from minor 4, its
+`version`. Another ABI major or a newer minor is `MFDK_ERR_ABI`. The
+lock pins the version and the compatibility key carries it, so it must
+change whenever the content the extension computes changes; a
+content-affecting extension with a NULL version refuses the start with
+exit 78. The runtime calls the hooks as it calls a
 Rust extension's ([Extensions and devices](../concepts/extensions.md)):
 
 | hook | answers |

@@ -10,6 +10,24 @@
     "format": {"const": "mfdk-lock/v1"},
     "descriptor": {"$ref": "#/$defs/digest"},
     "commands": {"type": "object", "additionalProperties": {"$ref": "#/$defs/digest"}},
+    "extensions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["version", "digest"],
+        "additionalProperties": false,
+        "properties": {
+          "version": {"type": "string", "minLength": 1},
+          "digest": {
+            "oneOf": [
+              {"$ref": "#/$defs/digest"},
+              {"type": "string", "pattern": "^git:[0-9a-f]{7,64}$"},
+              {"type": "null"}
+            ]
+          }
+        }
+      }
+    },
     "key": {
       "type": "object",
       "required": [

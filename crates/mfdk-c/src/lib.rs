@@ -1191,10 +1191,64 @@ mod tests {
         static fx_dev_allocs: i32;
         static fx_dev_releases: i32;
         static fx_dev_bad_ext: mfdk_status;
+        static fx_pin: mfdk_function;
+        static mut fx_pin_version: *const c_char;
+        static mut fx_pin_neutral: i32;
+        static mut fx_pin_old: i32;
     }
 
     /// The declaration is the process's: one test holds it at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    // A content-affecting C extension is pinned by the version it declares:
+    // the lock records it, the key carries it, so a new version moves the
+    // key, and one that declares no version is refused at start. A minor-3
+    // table ends before the version, so whatever follows it in memory is
+    // not read: content-neutral it starts unpinned, content-affecting it is
+    // refused.
+    #[test]
+    fn a_c_extension_is_pinned_by_its_version() {
+        use mfdk_describe::descriptor::{check_lock, lock, pins};
+        let key_at = |version: Option<&'static CStr>, neutral: bool, old: bool| {
+            // SAFETY: the fixture's describe reads them while the test, one
+            // at a time, declares the table.
+            unsafe {
+                (&raw mut fx_pin_version).write(version.map_or(std::ptr::null(), CStr::as_ptr));
+                (&raw mut fx_pin_neutral).write(neutral.into());
+                (&raw mut fx_pin_old).write(old.into());
+            };
+            // SAFETY: the fixture's table is a static the C code initialises.
+            declared(unsafe { fx_pin }, || {
+                let bytes = descriptor_bytes().unwrap();
+                let extensions = ::mfdk_runtime::start::extensions::<CFn>();
+                let pins = pins(&extensions, std::path::Path::new(".")).unwrap();
+                let locked = jcs::to_vec(&lock(&bytes, &pins).unwrap()).unwrap();
+                assert_eq!(check_lock(&locked, &bytes).unwrap(), pins);
+                let descriptor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let key =
+                    ::mfdk_runtime::start::identity(&descriptor, &serde_json::json!({}), &pins);
+                key.map(|(key, _)| (key, pins))
+            })
+        };
+        let (first, pins) = key_at(Some(c"1.0.0"), false, false).unwrap();
+        assert_eq!(pins["pinned"].version, "1.0.0");
+        assert_eq!(pins["pinned"].digest, None);
+        let (next, _) = key_at(Some(c"1.0.1"), false, false).unwrap();
+        assert_ne!(next, first);
+        let (_, pins) = key_at(Some(c"1.0.0"), true, true).unwrap();
+        assert!(pins.is_empty(), "{pins:?}");
+        for old in [false, true] {
+            let Err(e) = key_at(old.then_some(c"1.0.0"), false, old) else {
+                panic!("an unversioned content-affecting extension started");
+            };
+            assert_eq!(e.code, 78);
+            assert!(
+                e.message.contains("pinned declares no version"),
+                "{}",
+                e.message
+            );
+        }
+    }
 
     /// Runs `f` with `table` declared.
     fn declared<R>(table: mfdk_function, f: impl FnOnce() -> R) -> R {

@@ -126,6 +126,7 @@ flowchart LR
   types["Config, Command, State<br/>(derives)"] --> desc
   describe["Component::describe<br/>(Describe builder)"] --> desc
   desc["descriptor<br/>(RFC 8785 bytes)"] -- "sha256" --> lock["lock"]
+  ext["extension versions,<br/>Cargo.lock checksums"] -- "pins" --> lock
   desc --> dfile["mfdk.descriptor.json"]
   lock --> lfile["mfdk.lock.json"]
 ```
@@ -414,12 +415,13 @@ content-affecting extensions and the device backends from a descriptor.
 of the core and the binary, which the caller passes as `key::Core`; its
 CPU baseline is the one the binary is built at, the descriptor's raised
 `cpuBaseline` for that arch where one is declared, and of the
-extensions it links the key takes the version and artifact digest of the
-content-affecting ones only. An extension is content-affecting unless
-`describe` registers it with `Extension::not_content_affecting`, so
-replicas that differ only in another extension peer. A content-affecting
-extension of the descriptor that `Core::extensions` does not pin is
-refused with `key::UnpinnedExtension`, naming it.
+extensions it links the key takes the pins, version and artifact
+digest, of the content-affecting ones only. An extension is
+content-affecting unless `describe` registers it with
+`Extension::not_content_affecting`, so replicas that differ only in
+another extension peer. A content-affecting extension of the descriptor
+that `Core::extensions` does not pin is refused with
+`key::UnpinnedExtension`, naming it.
 
 `key::config_hash` covers the booking's `breaking` values, the mode its
 mode keys select, and the member names of each input and output family.
@@ -444,10 +446,26 @@ provisional: a profile, a geometry or a `breaking` parameter default.
 ### Lock and the descriptor test
 
 `mfdk.lock.json` holds `format` (`mfdk-lock/v1`), `descriptor` (the
-digest of the descriptor's bytes), `commands` (each command's digest)
-and `key` (the key components), and no host-dependent field. It is a
-function of the descriptor alone, and bytes that are no JSON have none. `check_lock` compares a lock with the
-lock of the descriptor beside it.
+digest of the descriptor's bytes), `commands` (each command's digest),
+`key` (the key components) and, when an extension declares a version,
+`extensions`: each such extension's pin, its `version` and the
+`digest` `Cargo.lock` records, a registry package's checksum
+(`sha256:<hex>`) or a git package's commit (`git:<commit>`), `null` for
+a path package or a C extension. It holds no host-dependent field, and
+bytes that are no JSON have no lock. `check_lock` compares a lock with
+the lock of the descriptor beside it and the pins it holds, and returns
+those pins. At start the runtime also refuses a lock that does not pin
+an extension at the version the binary links, or pins one it links no
+version of. The digest is what `Cargo.lock` held when the lock was
+written; start does not check it.
+
+```text
+Extension::package(name, version)  -> pin: version, Cargo.lock checksum
+                                       or git commit
+Extension::version(v), mfdk_ext_v1  -> pin: version, digest null
+no version                          -> no pin: a content-affecting
+                                       extension is refused, exit 78
+```
 
 `#[mfdk::function]` emits the test `mfdk_descriptor_is_current`. It runs
 `describe` twice and refuses a declaration that differs between the two
