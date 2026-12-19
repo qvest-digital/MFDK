@@ -1912,9 +1912,6 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         }
     }
 
-    /// Watches the clock for steps at each wake of the lane's scheduler and
-    /// counts them in `steps`, where the fence hands over none: a
-    /// singleton's. A replica's fence gives its own ([`Fence::clock`]).
     /// Hands `process` `records` for its metric writes and log records,
     /// which [`Tick::metric`](mfdk_describe::tick::Tick::metric) and
     /// [`Tick::log`](mfdk_describe::tick::Tick::log) reach on the tick
@@ -1929,6 +1926,9 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         self.margin.clone()
     }
 
+    /// Watches the clock for steps at each wake of the lane's scheduler and
+    /// counts them in `steps`, where the fence hands over none: a
+    /// singleton's. A replica's fence gives its own ([`Fence::clock`]).
     pub fn watch(&mut self, steps: Arc<ClockSteps>) {
         if self.watch.is_none() {
             self.watch = Some(Watch::new(self.schedule.tick_ns(), steps));

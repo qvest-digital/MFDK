@@ -1921,6 +1921,26 @@ pub enum UiBundle {
 /// The most integer fields a log event carries.
 pub const MAX_LOG_EVENT_FIELDS: usize = 5;
 
+/// The series a function's metrics export unless it declares a budget.
+pub const SERIES_BUDGET: u32 = 500;
+
+/// The series a histogram metric exports: 16 buckets, `+Inf`, its sum and
+/// its count.
+pub const HISTOGRAM_SERIES: u32 = 19;
+
+/// The keys every log record carries, which a field cannot be named.
+pub const RESERVED_LOG_FIELDS: [&str; 9] = [
+    "ts",
+    "level",
+    "event",
+    "msg",
+    "kind",
+    "function",
+    "namespace",
+    "pod",
+    "index",
+];
+
 /// A fixed-size scalar a telemetry value is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scalar {
@@ -2021,6 +2041,7 @@ pub struct Describe {
     roles: Option<Vec<Role>>,
     secrets: Vec<(String, Vec<String>)>,
     metrics: Vec<(String, MetricKind)>,
+    series_budget: Option<u32>,
     log_events: Vec<(String, Vec<String>)>,
     targets: Option<(u32, u32)>,
     ui: Option<(UiBundle, Option<String>)>,
@@ -2153,6 +2174,14 @@ impl Describe {
 
     pub fn metric(&mut self, name: &str, kind: MetricKind) -> &mut Self {
         self.metrics.push((name.to_owned(), kind));
+        self
+    }
+
+    /// The most series the function's metrics export, [`SERIES_BUDGET`]
+    /// unless declared: a counter or a gauge one, a histogram
+    /// [`HISTOGRAM_SERIES`].
+    pub fn series_budget(&mut self, series: u32) -> &mut Self {
+        self.series_budget = Some(series);
         self
     }
 
@@ -2394,15 +2423,15 @@ impl Describe {
         }
         once("/secrets", self.secrets.iter().map(|(n, _)| n.as_str()))?;
         put("secrets", secrets.into());
+        // Exported as `<function>_<name>`, which Prometheus must accept.
+        let metric_name = |n: &str| {
+            n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && n.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        };
         let mut metrics = Vec::new();
         for (i, (metric, kind)) in self.metrics.iter().enumerate() {
             name(&format!("/metrics/{i}/name"), metric)?;
-            // Exported as `<function>_<name>`, which Prometheus must accept.
-            let metric_name = |n: &str| {
-                n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-                    && n.chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            };
             if !metric_name(metric) {
                 return Err(DescribeError::new(
                     format!("/metrics/{i}/name"),
@@ -2417,11 +2446,33 @@ impl Describe {
             metrics.push(json!({"name": metric, "kind": kind}));
         }
         once("/metrics", self.metrics.iter().map(|(n, _)| n.as_str()))?;
+        let series: u32 = (self.metrics.iter())
+            .map(|(_, k)| match k {
+                MetricKind::Histogram => HISTOGRAM_SERIES,
+                _ => 1,
+            })
+            .sum();
+        let budget = self.series_budget.unwrap_or(SERIES_BUDGET);
+        if series > budget {
+            return Err(DescribeError::new(
+                "/metrics",
+                format!("the metrics export {series} series, over the budget of {budget}"),
+            ));
+        }
+        if let Some(budget) = self.series_budget {
+            put("seriesBudget", budget.into());
+        }
         put("metrics", metrics.into());
         let mut events = Vec::new();
         for (i, (event, fields)) in self.log_events.iter().enumerate() {
             let at = format!("/logEvents/{i}");
             name(&format!("{at}/name"), event)?;
+            if !metric_name(event) {
+                return Err(DescribeError::new(
+                    format!("{at}/name"),
+                    "an event name is lower-case letters, digits and underscores",
+                ));
+            }
             if fields.len() > MAX_LOG_EVENT_FIELDS {
                 return Err(DescribeError::new(
                     format!("{at}/fields"),
@@ -2430,7 +2481,14 @@ impl Describe {
             }
             for (f, field) in fields.iter().enumerate() {
                 name(&format!("{at}/fields/{f}"), field)?;
+                if RESERVED_LOG_FIELDS.contains(&field.as_str()) {
+                    return Err(DescribeError::new(
+                        format!("{at}/fields/{f}"),
+                        "every log record carries this key",
+                    ));
+                }
             }
+            once(&format!("{at}/fields"), fields.iter().map(String::as_str))?;
             events.push(json!({"name": event, "fields": fields}));
         }
         once(
@@ -3055,6 +3113,7 @@ mod tests {
             .roles(&[Role::Operator, Role::Admin])
             .secret("license", &["key"])
             .metric("frames_total", MetricKind::Counter)
+            .series_budget(40)
             .log_event("jam", &["frames"])
             .targets(40, 200)
             .ui(UiBundle::Dir("/srv/ui".into()), Some("default-src 'self'"))
@@ -3091,6 +3150,7 @@ mod tests {
             keys["metrics"],
             json!([{"name": "frames_total", "kind": "counter"}])
         );
+        assert_eq!(keys["seriesBudget"], 40);
         assert_eq!(
             keys["logEvents"],
             json!([{"name": "jam", "fields": ["frames"]}])
@@ -3143,7 +3203,7 @@ mod tests {
     #[test]
     fn function_keys_refuse_what_the_schema_refuses() {
         type Declare = fn(&mut Describe);
-        let cases: [(Declare, &str); 29] = [
+        let cases: [(Declare, &str); 34] = [
             (
                 |d| {
                     d.roles(&[]);
@@ -3277,6 +3337,38 @@ mod tests {
                     d.log_event("wide", &["a", "b", "c", "d", "e", "f"]);
                 },
                 "/logEvents/0/fields",
+            ),
+            (
+                |d| {
+                    d.log_event("e", &["index"]);
+                },
+                "/logEvents/0/fields/0",
+            ),
+            (
+                |d| {
+                    d.log_event("e", &["a", "a"]);
+                },
+                "/logEvents/0/fields/1",
+            ),
+            (
+                |d| {
+                    d.log_event("Wrapped", &[]);
+                },
+                "/logEvents/0/name",
+            ),
+            (
+                |d| {
+                    d.metric("h", MetricKind::Histogram).series_budget(18);
+                },
+                "/metrics",
+            ),
+            (
+                |d| {
+                    for i in 0..27 {
+                        d.metric(&format!("h{i}"), MetricKind::Histogram);
+                    }
+                },
+                "/metrics",
             ),
             (
                 |d| {

@@ -19,5 +19,7 @@ mxl-sys = { path = "../../crates/mxl-sys" }
 openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
 # A set's instance CA and voter certificates, and its witness.
 rcgen = "0.14"
+# The engines' JSON log.
+serde_json = "1"
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

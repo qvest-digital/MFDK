@@ -75,7 +75,7 @@
       "unit": "",
       "help": "1 for the outcome of each RT set-up step, the worst over the threads that ran it",
       "labels": {
-        "step": ["stack", "limits", "dumpable", "numa", "cpus", "isolation", "swap", "domain", "mlock", "denormal", "slack", "pin", "stack lock", "fifo", "signals"],
+        "step": ["stack", "limits", "dumpable", "numa", "cpus", "isolation", "swap", "domain", "mlock", "denormal", "slack", "pin", "stack_lock", "fifo", "signals"],
         "outcome": ["ok", "degraded", "off"]
       },
       "profiles": ["singleton", "lockstep", "2w"],
@@ -301,7 +301,7 @@
       "type": "gauge",
       "unit": "",
       "help": "1 while the replica's state diverged from the set's",
-      "labels": {},
+      "labels": {"output": "output"},
       "profiles": ["lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
@@ -343,6 +343,36 @@
       "help": "Steps of the clock the scheduler detected",
       "labels": {},
       "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_function_records_dropped_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Metric writes and log records of the function that name nothing it declared, or a metric of another kind",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_unhashed_ticks_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Committed ticks the verifier's queue had no room for, so not hashed",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_no_majority_hash_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Units the leader found without a strict majority hash",
+      "labels": {"output": "output"},
+      "profiles": ["lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
     },

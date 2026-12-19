@@ -150,7 +150,8 @@ fn a_domain_it_cannot_open_ends_the_process_with_75() {
 // ends with exit 73, since nothing in it can stop the other one.
 // A producing singleton serves its metrics on the ops listener it logged:
 // the series the schema gives a singleton and no others, its ticks
-// counted and its build named down to the libmxl hash.
+// counted and its build named down to the libmxl hash and the domain
+// runtime key.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_producing_singleton_serves_its_metrics() {
@@ -221,6 +222,9 @@ fn a_producing_singleton_serves_its_metrics() {
         sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
         "{info}"
     );
+    let key = fs::read_to_string("/opt/mxl/share/mfdk/domain-runtime-key").unwrap();
+    let key = format!("domain_runtime=\"{}\"", key.trim());
+    assert!(info.contains(&key), "{info}");
     // SAFETY: kill reads its two integer arguments.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));

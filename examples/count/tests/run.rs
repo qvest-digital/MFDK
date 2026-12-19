@@ -128,7 +128,7 @@ fn refused_on_receipt<S: State + Send + Sync + 'static>(
     let set = Set::new(name, 3, false);
     let mut joiner = set.engines[1]
         .command()
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let said = lines(&mut joiner);
@@ -142,7 +142,7 @@ fn refused_on_receipt<S: State + Send + Sync + 'static>(
         runtime.block_on(leader.client_write(entry)).unwrap();
     }
     assert_eq!(wait(&mut joiner, Duration::from_secs(60)), Some(78));
-    // The joiner exited, so its stderr is at its end.
+    // The joiner exited, so its stdout is at its end.
     let said: Vec<String> = said.iter().collect();
     let line = "mfdk: exit 78: the log stopped on a refused write, exit 78";
     assert!(said.iter().any(|l| l == line), "{said:#?}");

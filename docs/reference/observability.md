@@ -19,10 +19,12 @@ on a ring of 1024 that the supervisor drains every 10 ms.
 
 The listener binds `MFDK_OPS_LISTEN`, `0.0.0.0:9090` when unset, the
 chart's `ops` port. It answers HTTP/1.1 `GET` and `HEAD`, one request a
-connection, at most 16 connections at once, each with 2 s to send its
-request; another method is answered 405, another path 404. An address it
+connection, at most 16 connections at once, each with 2 s in all to
+send its request; another method is answered 405, another path 404. An address it
 cannot bind refuses the start, exit 78. The bound address is logged as
-`ops.listening`.
+`ops.listening`. A failed accept, such as one out of file descriptors,
+is logged as `ops.accept_failed` and retried after 100 ms. A 405 names
+the allowed methods in `Allow`.
 
 | path | answer |
 |---|---|
@@ -43,14 +45,15 @@ such as `output`, takes the booking's port names.
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total` |
-| replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence, `mfdk_input_lateness_ratio` |
+| replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
-| telemetry | log records suppressed or dropped, lane reports dropped |
+| telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped |
 
 `mfdk_build_info` carries the MFDK version, the function, its compute
 version, the compatibility key, and of the libmxl the process mapped, as
 `/proc/self/maps` names it, its sha256 and the key of the domain runtime
-it came from (`share/mfdk/domain-runtime-key` beside its `lib`).
+it came from (`share/mfdk/domain-runtime-key` beside its `lib`). One
+that cannot be read is empty and logged as `build_info.incomplete`.
 
 `mfdk_lifecycle_state` is 1 for one state at a time:
 
@@ -63,6 +66,8 @@ stateDiagram-v2
     clock_unverified --> producing
     fence_held --> producing
     producing --> starting: not ready
+    producing --> clock_unverified
+    producing --> fence_held
     starting --> restart_wait: slot 0 on an emptied store
     producing --> draining: signal
     starting --> draining: signal
@@ -81,10 +86,16 @@ const FRAMES: Metric<Counter> = Metric::new("frames_total");
 // process:  t.metric(FRAMES).inc();
 ```
 
-Its series is `<function>_<name>`, with no labels. A name is lower-case
-letters, digits and underscores. A histogram's buckets are the powers of
-4 from 1 to 4^15. A write to a name the function did not declare, or of
-another kind, is dropped.
+Its series is `<function>_<name>`, with no labels, each hyphen of the
+function's name an underscore: `frame-sync` declaring `frames_total`
+exports `frame_sync_frames_total`. A name is lower-case letters, digits
+and underscores. A histogram's buckets are the powers of 4 from 1 to
+4^15. The function's metrics export at most its series budget, 500
+unless `describe` declares one; a counter or gauge is one series, a
+histogram 19. A write to a name the function did not declare, a write
+of another kind, and a log record of an undeclared event are dropped
+and counted in `mfdk_function_records_dropped_total`; the first is
+logged as `function.records_dropped`.
 
 ## Logs
 
@@ -120,6 +131,9 @@ and not written. A line stdout refuses is counted in
 | `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back |
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
 | `rt.records_dropped` | warn | the tick thread's ring was full |
+| `function.records_dropped` | warn | once, the first metric write or log record of the function that names nothing it declared |
+| `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |
+| `build_info.incomplete` | warn | the libmxl hash or the domain runtime key could not be read |
 | `replica.withdrawal` | info | the replica withdrew or resumed |
 | `replica.joined` | info | a class-3 replica joined from a replayed state |
 | `replica.replay_too_slow` | warn | a class-3 join's `replay_too_slow` flag changed; `too_slow` |

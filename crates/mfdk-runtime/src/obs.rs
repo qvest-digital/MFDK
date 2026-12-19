@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -95,7 +95,11 @@ struct Replica {
     unattributed: Gauge,
     gate_timeouts: Counter,
     committed_late: Counter,
-    diverged: Gauge,
+    /// Per output.
+    diverged: Vec<Gauge>,
+    unhashed: Counter,
+    /// Per output.
+    no_majority: Vec<Counter>,
     verified: Gauge,
     guard: Gauge,
     lateness: Vec<Histogram>,
@@ -125,6 +129,9 @@ pub struct Obs {
     records: Mutex<Option<Consumer<Record>>>,
     records_dropped: Arc<AtomicU64>,
     told_dropped: AtomicU64,
+    /// The function's writes and records that named nothing it declared.
+    function_dropped: Arc<AtomicU64>,
+    told_function: AtomicBool,
 }
 
 impl Obs {
@@ -193,7 +200,13 @@ impl Obs {
             unattributed: r.gauge("mfdk_replica_process_fault_unattributed", &[]),
             gate_timeouts: r.counter("mfdk_replica_departure_gate_timeouts_total", &[]),
             committed_late: r.counter("mfdk_replica_committed_late_total", &[]),
-            diverged: r.gauge("mfdk_replica_diverged", &[]),
+            diverged: (b.outputs.iter())
+                .map(|o| r.gauge("mfdk_replica_diverged", &[("output", o)]))
+                .collect(),
+            unhashed: r.counter("mfdk_replica_unhashed_ticks_total", &[]),
+            no_majority: (b.outputs.iter())
+                .map(|o| r.counter("mfdk_replica_no_majority_hash_total", &[("output", o)]))
+                .collect(),
             verified: r.gauge("mfdk_clock_verified", &[]),
             guard: r.gauge("mfdk_clock_guard_seconds", &[]),
             lateness: b
@@ -227,6 +240,13 @@ impl Obs {
             "mfdk_log_records_dropped_total",
             &[("thread_class", "control")],
             logger.dropped(),
+            1.0,
+        );
+        let function_dropped = Arc::new(AtomicU64::new(0));
+        r.counter_on(
+            "mfdk_function_records_dropped_total",
+            &[],
+            function_dropped.clone(),
             1.0,
         );
         let records_dropped = Arc::new(AtomicU64::new(0));
@@ -273,6 +293,8 @@ impl Obs {
             records: Mutex::default(),
             records_dropped,
             told_dropped: AtomicU64::new(0),
+            function_dropped,
+            told_function: AtomicBool::new(false),
             registry: r,
         }
     }
@@ -280,30 +302,30 @@ impl Obs {
     /// The function's records for its lane: its declared metrics, as
     /// `<function>_<name>`, and the ring its log records go to, which
     /// [`Obs::sample`] drains.
-    pub fn records(&self, descriptor: &Value) -> Box<dyn Records + Send> {
-        let metrics = descriptor["metrics"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| {
-                let name = m["name"].as_str()?;
-                let kind = match m["kind"].as_str()? {
-                    "counter" => Kind::Counter,
-                    "gauge" => Kind::Gauge,
-                    _ => Kind::Histogram,
-                };
-                let series = self.registry.function(&self.function, name, kind)?;
-                Some((name.to_owned(), series))
-            })
-            .collect();
+    pub fn records(&self, descriptor: &Value) -> Result<Box<dyn Records + Send>, String> {
+        let mut metrics = Vec::new();
+        for m in descriptor["metrics"].as_array().into_iter().flatten() {
+            let name = m["name"].as_str().unwrap_or_default();
+            let kind = match m["kind"].as_str() {
+                Some("counter") => Kind::Counter,
+                Some("gauge") => Kind::Gauge,
+                _ => Kind::Histogram,
+            };
+            let series = self
+                .registry
+                .function(&self.function, name, kind)
+                .ok_or_else(|| format!("metric {name}: its series does not register"))?;
+            metrics.push((name.to_owned(), series));
+        }
         let (producer, consumer) = ring(RECORDS);
         *self.records.lock().unwrap_or_else(|e| e.into_inner()) = Some(consumer);
-        Box::new(RtRecords {
+        Ok(Box::new(RtRecords {
             metrics,
             events: self.events.iter().map(|(n, _)| n.clone()).collect(),
             ring: RefCell::new(producer),
             dropped: self.records_dropped.clone(),
-        })
+            unknown: self.function_dropped.clone(),
+        }))
     }
 
     pub fn set_lifecycle(&self, state: &str) {
@@ -389,7 +411,7 @@ impl Obs {
             if rank(outcome) > rank(held) {
                 *held = outcome;
             }
-            if let Some(series) = self.setup_series.get(*step) {
+            if let Some(series) = self.setup_series.get(&step.replace(' ', "_")) {
                 series.set(held);
             }
             steps.insert((*step).to_owned(), format!("{outcome}: {detail}").into());
@@ -433,6 +455,16 @@ impl Obs {
                 log::logger().record(&self.function, &self.events, &record);
             }
         }
+        if self.function_dropped.load(Ordering::Relaxed) > 0
+            && !self.told_function.swap(true, Ordering::Relaxed)
+        {
+            log::log(
+                events::FUNCTION_RECORDS_DROPPED,
+                "a metric write or log record of the function names nothing it declared; \
+                 mfdk_function_records_dropped_total counts each",
+                Value::Null,
+            );
+        }
         let dropped = self.records_dropped.load(Ordering::Relaxed);
         if dropped > self.told_dropped.swap(dropped, Ordering::Relaxed) {
             log::log(
@@ -453,7 +485,9 @@ impl Obs {
         r.committed_late.raise(s.committed_late);
         r.verified.set(f64::from(u8::from(s.verified)));
         r.guard.set(s.guard_ns as f64 / 1e9);
-        r.diverged.set(f64::from(u8::from(s.diverged)));
+        for g in &r.diverged {
+            g.set(f64::from(u8::from(s.diverged)));
+        }
     }
 
     /// How late input `input` became readable, in ticks.
@@ -475,6 +509,24 @@ impl Obs {
     pub fn unattributed(&self) {
         if let Some(r) = &self.replica {
             r.unattributed.set(1.0);
+        }
+    }
+
+    /// A committed tick the verifier's queue had no room for.
+    pub fn unhashed(&self) {
+        if let Some(r) = &self.replica {
+            r.unhashed.inc();
+        }
+    }
+
+    /// The leader found a unit of `output` without a strict majority hash.
+    pub fn no_majority_hash(&self, output: usize) {
+        if let Some(c) = self
+            .replica
+            .as_ref()
+            .and_then(|r| r.no_majority.get(output))
+        {
+            c.inc();
         }
     }
 
@@ -531,35 +583,52 @@ struct RtRecords {
     events: Vec<String>,
     ring: RefCell<Producer<Record>>,
     dropped: Arc<AtomicU64>,
+    /// Writes and records naming nothing the function declared.
+    unknown: Arc<AtomicU64>,
 }
 
 impl RtRecords {
     fn metric(&self, name: &str) -> Option<&Function> {
-        self.metrics.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+        let found = self.metrics.iter().find(|(n, _)| n == name).map(|(_, m)| m);
+        if found.is_none() {
+            self.unknown.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    fn other_kind(&self) {
+        self.unknown.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl Records for RtRecords {
     fn add(&self, metric: &str, n: u64) {
-        if let Some(Function::Counter(c)) = self.metric(metric) {
-            c.add(n);
+        match self.metric(metric) {
+            Some(Function::Counter(c)) => c.add(n),
+            Some(_) => self.other_kind(),
+            None => {}
         }
     }
 
     fn set(&self, metric: &str, v: f64) {
-        if let Some(Function::Gauge(g)) = self.metric(metric) {
-            g.set(v);
+        match self.metric(metric) {
+            Some(Function::Gauge(g)) => g.set(v),
+            Some(_) => self.other_kind(),
+            None => {}
         }
     }
 
     fn observe(&self, metric: &str, v: u64) {
-        if let Some(Function::Histogram(h)) = self.metric(metric) {
-            h.observe(v as f64);
+        match self.metric(metric) {
+            Some(Function::Histogram(h)) => h.observe(v as f64),
+            Some(_) => self.other_kind(),
+            None => {}
         }
     }
 
     fn log(&self, event: &str, index: u64, fields: &[u64]) {
         let Some(at) = self.events.iter().position(|e| e == event) else {
+            self.unknown.fetch_add(1, Ordering::Relaxed);
             return;
         };
         let mut r = Record {
@@ -584,7 +653,15 @@ impl Records for RtRecords {
 /// and starts the ops listener on `MFDK_OPS_LISTEN`, else the chart's
 /// ops port. A listener it cannot bind refuses the start.
 pub fn start(b: &Booking<'_>, listen: Option<&str>) -> Result<&'static Obs, String> {
-    let obs = OBS.get_or_init(|| Obs::new(b, build_info::libmxl()));
+    let libmxl = build_info::libmxl();
+    if libmxl.0.is_empty() || libmxl.1.is_empty() {
+        log::log(
+            events::BUILD_INFO_INCOMPLETE,
+            "the libmxl hash or the domain runtime key is unknown",
+            json!({"libmxl_sha256": libmxl.0, "domain_runtime": libmxl.1}),
+        );
+    }
+    let obs = OBS.get_or_init(|| Obs::new(b, libmxl));
     let listener = mfdk_obs::ops::bind(listen).map_err(|e| {
         format!(
             "the ops listener {}: {e}",
@@ -616,7 +693,7 @@ mod tests {
 
     fn descriptor() -> Value {
         json!({
-            "function": {"name": "tcgen", "computeVersion": 3},
+            "function": {"name": "tc-gen", "computeVersion": 3},
             "metrics": [{"name": "frames_total", "kind": "counter"}],
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
         })
@@ -703,7 +780,7 @@ mod tests {
             .find(|l| l.starts_with("mfdk_build_info{"))
             .unwrap();
         for label in [
-            "function=\"tcgen\"",
+            "function=\"tc-gen\"",
             "compute_version=\"3\"",
             "compat_key=\"ab\"",
             "domain_runtime=\"dr-1\"",
@@ -830,24 +907,64 @@ mod tests {
         assert_eq!(v("mfdk_replica_process_fault_unattributed"), 1.0);
         assert_eq!(v("mfdk_replica_departure_gate_timeouts_total"), 1.0);
         assert_eq!(v("mfdk_replica_committed_late_total"), 6.0);
-        assert_eq!(v("mfdk_replica_diverged"), 1.0);
+        assert_eq!(v("mfdk_replica_diverged{output=\"out\"}"), 1.0);
+        o.unhashed();
+        o.no_majority_hash(0);
+        o.no_majority_hash(0);
+        let text = o.registry.render();
+        let v = |s: &str| value(&text, s);
+        assert_eq!(v("mfdk_replica_unhashed_ticks_total"), 1.0);
+        assert_eq!(
+            v("mfdk_replica_no_majority_hash_total{output=\"out\"}"),
+            2.0
+        );
         let lateness = "mfdk_input_lateness_ratio_bucket{input=\"in\",le=";
         assert_eq!(v(&format!("{lateness}\"0.2\"}}")), 0.0);
         assert_eq!(v(&format!("{lateness}\"0.3\"}}")), 1.0);
     }
 
-    // The function's writes reach `<function>_<name>`; its log records
-    // reach the ring with their declared event's index and their fields,
-    // and a name it did not declare is dropped.
+    // Every set-up step mfdk-rt reports is a value of mfdk_rt_setup's step
+    // set, its spaces underscores, so that none is skipped.
+    #[test]
+    fn every_setup_step_is_in_the_schema() {
+        let source = include_str!("../../mfdk-rt/src/setup.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        let steps = metrics::closed(metrics::spec("mfdk_rt_setup"), "step");
+        let mut named = Vec::new();
+        for (at, _) in source.match_indices("push(") {
+            let Some(rest) = source[at + 5..].trim_start().strip_prefix('"') else {
+                continue;
+            };
+            let step = rest.split('"').next().unwrap();
+            // A step's name, not a reason pushed beside one.
+            if !step.chars().all(|c| c.is_ascii_lowercase() || c == ' ') {
+                continue;
+            }
+            let step = step.replace(' ', "_");
+            assert!(steps.contains(&step), "{step} is not in {steps:?}");
+            named.push(step);
+        }
+        named.sort();
+        named.dedup();
+        assert_eq!(named.len(), steps.len(), "{named:?}");
+    }
+
+    // The function's writes reach `<function>_<name>`, the hyphen of
+    // `tc-gen` an underscore; its log records reach the ring with their
+    // declared event's index and their fields. A name it did not declare,
+    // or a write of another kind, is dropped and counted.
     #[test]
     fn the_functions_records_reach_its_series_and_the_ring() {
         let o = obs("singleton");
-        let r = o.records(&descriptor());
+        let r = o.records(&descriptor()).unwrap();
         r.add("frames_total", 2);
         r.add("undeclared", 1);
+        r.set("frames_total", 7.0);
         r.log("wrapped", 25, &[1, 2, 3, 4, 5, 6]);
         r.log("undeclared", 25, &[]);
-        assert_eq!(value(&o.registry.render(), "tcgen_frames_total"), 2.0);
+        let text = o.registry.render();
+        assert_eq!(value(&text, "tc_gen_frames_total"), 2.0);
+        assert_eq!(value(&text, "mfdk_function_records_dropped_total"), 3.0);
         let mut ring = o.records.lock().unwrap();
         let record = ring.as_mut().unwrap().pop().unwrap();
         assert_eq!(

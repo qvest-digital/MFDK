@@ -162,7 +162,8 @@ compute version), `parameters` (the author's fields), `types` (the named
 struct types the state and parameters use), `components` (one), and the
 function-level keys: `nmos`, `auth`, `image`, `platforms`, `secrets`,
 `metrics`, `logEvents`, `telemetry` and `extensions`, and when declared
-`cpuBaseline`, `targets`, `ui`, `clock` and `referenceEssence`. A struct
+`cpuBaseline`, `targets`, `ui`, `clock`, `referenceEssence` and
+`seriesBudget`. A struct
 type that derives `State` is written once in `types` and referenced as
 `{"ref": "<name>"}`; one name for two different types is refused.
 Command arguments are written inline.
@@ -238,8 +239,14 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 - an empty string where the descriptor writes a name, no role, no
   platform, a secret without keys, a command without keys, or a device
   count or memory of zero;
-- a metric name other than lower-case letters, digits and underscores,
-  not starting with a digit;
+- a metric or log event name other than lower-case letters, digits and
+  underscores, not starting with a digit;
+- metrics that export more series than the series budget, 500 unless
+  `series_budget` declares it: a counter or gauge exports one, a
+  histogram 19;
+- a log event field named twice, or named `ts`, `level`, `event`,
+  `msg`, `kind`, `function`, `namespace`, `pod` or `index`, the keys
+  every record carries;
 - an NMOS sender or receiver while IS-04 is off, a log event of more
   than five fields, a telemetry array of no items or rate outside 1 to
   60, or a reference essence that names no output;

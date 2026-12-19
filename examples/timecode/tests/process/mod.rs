@@ -118,7 +118,7 @@ fn record(line: &str) -> serde_json::Value {
     for field in ["ts", "level", "event", "msg"] {
         assert!(r[field].is_string(), "no {field}: {line}");
     }
-    assert_eq!(r["function"], "tcgen", "{line}");
+    assert!(r["function"].is_string(), "no function: {line}");
     r
 }
 

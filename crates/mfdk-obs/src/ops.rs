@@ -8,7 +8,11 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::log::{self, events};
 
 /// The listener's address unless `MFDK_OPS_LISTEN` names one: the chart's
 /// `ops` port.
@@ -19,6 +23,8 @@ pub const CONNECTIONS: usize = 16;
 pub const TIMEOUT: Duration = Duration::from_secs(2);
 /// The longest request head read.
 const HEAD: usize = 8192;
+/// How long the listener waits after a failed accept.
+pub const BACKOFF: Duration = Duration::from_millis(100);
 
 /// An answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,12 +61,22 @@ pub fn bind(listen: Option<&str>) -> std::io::Result<TcpListener> {
 }
 
 /// Serves `routes` on `listener` from a thread of its own, named `ops`,
-/// until the process ends.
+/// until the process ends. A failed accept, such as one out of file
+/// descriptors, is logged and retried after [`BACKOFF`].
 pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<SocketAddr> {
     let addr = listener.local_addr()?;
     let open = Arc::new(AtomicUsize::new(0));
     thread::Builder::new().name("ops".into()).spawn(move || {
-        for stream in listener.incoming().map_while(Result::ok) {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(e) => {
+                    let msg = format!("ops listener: accept: {e}");
+                    log::log(events::OPS_ACCEPT_FAILED, &msg, Value::Null);
+                    thread::sleep(BACKOFF);
+                    continue;
+                }
+            };
             if open.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
                 open.fetch_sub(1, Ordering::AcqRel);
                 continue;
@@ -82,11 +98,17 @@ pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<Sock
 }
 
 fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
+    // One deadline for the whole request, not one per read.
+    let deadline = Instant::now() + TIMEOUT;
     let mut head = Vec::new();
     let mut buf = [0; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        stream.set_read_timeout(Some(left))?;
         let n = stream.read(&mut buf)?;
         if n == 0 || head.len() + n > HEAD {
             return Ok(());
@@ -95,9 +117,14 @@ fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
     }
     let response = respond(&head, routes);
     let head_only = head.starts_with(b"HEAD ");
+    let allow = if response.status == 405 {
+        "Allow: GET, HEAD\r\n"
+    } else {
+        ""
+    };
     write!(
         stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n",
         response.status,
         reason(response.status),
         response.content_type,

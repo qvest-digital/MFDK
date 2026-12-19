@@ -16,3 +16,5 @@ sha2 = "0.10"
 [dev-dependencies]
 # The counting allocator of the no-allocation gate.
 mfdk-rt = { path = "../mfdk-rt" }
+# The file descriptor limit of the accept test.
+libc = "0.2.191"

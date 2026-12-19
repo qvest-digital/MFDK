@@ -249,10 +249,11 @@ impl Registry {
         OneOf(gauges)
     }
 
-    /// A series the function declares, as `<function>_<name>`; outside the
-    /// schema, with no labels.
+    /// A series the function declares, as `<function>_<name>` with each
+    /// hyphen of the function's name an underscore; outside the schema,
+    /// with no labels. `None` for a name Prometheus refuses or one taken.
     pub fn function(&self, function: &str, name: &str, kind: Kind) -> Option<Function> {
-        let full = format!("{function}_{name}");
+        let full = format!("{}_{name}", function.replace('-', "_"));
         let cell = match kind {
             Kind::Counter => Cell::Counter(Counter::default(), 1.0),
             Kind::Gauge => Cell::Gauge(Gauge::default()),
@@ -281,8 +282,8 @@ impl Registry {
         assert_eq!(spec.kind, kind, "{name} is a {}", spec.kind.name());
         let mut names: Vec<&str> = labels.iter().map(|(n, _)| *n).collect();
         names.sort_unstable();
-        // serde_json's map keeps its keys sorted.
-        let declared: Vec<&str> = spec.labels.keys().map(String::as_str).collect();
+        let mut declared: Vec<&str> = spec.labels.keys().map(String::as_str).collect();
+        declared.sort_unstable();
         assert_eq!(names, declared, "{name}'s labels");
         for (label, value) in labels {
             match &spec.labels[*label] {
@@ -465,6 +466,23 @@ fn escape(s: &str, quote: bool) -> String {
 mod tests {
     use super::*;
 
+    // A function's name is a DNS label, but Prometheus refuses a hyphen
+    // in a series name: the hyphen becomes an underscore.
+    #[test]
+    fn a_hyphenated_function_exports_its_series() {
+        let r = Registry::new();
+        let Some(Function::Counter(c)) = r.function("frame-sync", "frames_total", Kind::Counter)
+        else {
+            panic!("frame-sync_frames_total did not register");
+        };
+        c.inc();
+        assert!(
+            r.render().contains("\nframe_sync_frames_total 1\n"),
+            "{}",
+            r.render()
+        );
+    }
+
     #[global_allocator]
     static ALLOC: mfdk_rt::gate::Counting = mfdk_rt::gate::Counting;
 
@@ -621,7 +639,7 @@ mod tests {
         h.observe(5.0);
         assert!(r.function("tc", "load", Kind::Counter).is_none(), "twice");
         assert!(
-            r.function("t-c", "x", Kind::Counter).is_none(),
+            r.function("tc", "X.y", Kind::Counter).is_none(),
             "not a name"
         );
         let text = r.render();

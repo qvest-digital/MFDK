@@ -515,6 +515,9 @@ impl Replica {
                 None => Default::default(),
             });
             for (output, unit) in alarms {
+                if let Some(obs) = crate::obs::get() {
+                    obs.no_majority_hash(usize::from(output));
+                }
                 log::log(
                     events::REPLICA_NO_MAJORITY_HASH,
                     &format!("output {output} unit {unit}: no strict majority hash"),

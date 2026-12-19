@@ -347,6 +347,9 @@ impl Unhashed {
     fn queue(&mut self, committed: &SyncSender<u64>, tick: u64) {
         if let Err(TrySendError::Full(_)) = committed.try_send(tick) {
             self.count += 1;
+            if let Some(obs) = obs::get() {
+                obs.unhashed();
+            }
         }
     }
 
@@ -701,21 +704,6 @@ where
         fifo_lost: AtomicBool::new(false),
         refused: OnceLock::new(),
     };
-    // Built before RT set-up, so that the memory lock holds what it
-    // allocates.
-    let mut signal = Signal::<F>::default();
-    let (report, cpus) = setup::process(&Process {
-        capabilities,
-        priority,
-        hard_rt: usize::from(hard_rt),
-        domain: &booking.domain,
-        memory_fs: &memory_fs,
-    });
-    // Before the build, which creates the member flows.
-    if let Some(refused) = strict(threads.strict, &report) {
-        return Err(refused);
-    }
-
     // SAFETY: the path holds the domain runtime's libmxl, whose
     // initialisers need nothing from the caller.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.map_err(|e| Exit::error(e.to_string()))?;
@@ -733,7 +721,22 @@ where
         env::var("MFDK_OPS_LISTEN").ok().as_deref(),
     )
     .map_err(Exit::refused)?;
+    // Built before RT set-up, so that the memory lock holds what it
+    // allocates.
+    let mut signal = Signal::<F>::default();
+    let (report, cpus) = setup::process(&Process {
+        capabilities,
+        priority,
+        hard_rt: usize::from(hard_rt),
+        domain: &booking.domain,
+        memory_fs: &memory_fs,
+    });
     obs.setup(&report);
+    // Before the build, which creates the member flows.
+    if let Some(refused) = strict(threads.strict, &report) {
+        return Err(refused);
+    }
+
     let domain = Domain::open(&libmxl, &booking.domain)
         .map_err(|e| Exit::new(UNREACHABLE, format!("MXL domain: {e}")))?;
     domain
@@ -957,7 +960,7 @@ where
     // after the lock, so it holds none of their flows' mappings, and each
     // input's readable history is mapped as it opens.
     lane.watch(steps.clone());
-    lane.records(obs.records(&booking.descriptor));
+    lane.records(obs.records(&booking.descriptor).map_err(Exit::refused)?);
     let margin_in_force = lane.margin_in_force();
     lane.prefault();
     let mut locked = setup::Report::default();

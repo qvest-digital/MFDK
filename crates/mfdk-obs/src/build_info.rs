@@ -13,7 +13,8 @@ pub fn mapped(maps: &str, prefix: &str) -> Option<PathBuf> {
     maps.lines()
         .filter_map(|line| {
             // address perms offset dev inode pathname; the pathname may
-            // hold spaces, and a deleted file ends in " (deleted)".
+            // hold spaces. A deleted file's ends in " (deleted)", a path
+            // that names no file, so its hash is unknown.
             let mut fields = line.splitn(6, ' ');
             let path = fields.nth(5)?.trim_start();
             path.starts_with('/').then_some(path)

@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! {"ts":"2026-01-02T03:04:05.000000006Z","level":"info","event":"ready",
-//!  "msg":"ready","kind":"event","function":"tc","replica":"0",...fields}
+//!  "msg":"ready","kind":"event","function":"tc","namespace":"ns",
+//!  "pod":"tc-0",...fields}
 //! ```
 //!
 //! Every record names an event of the catalogue, [`events`], or a
@@ -75,6 +76,9 @@ pub mod events {
     pub const VERIFIER_UNOPENED: Event = event("verifier.unopened", Warn);
     pub const ARRIVALS_FAILED: Event = event("arrivals.failed", Warn);
     pub const RT_RECORDS_DROPPED: Event = event("rt.records_dropped", Warn);
+    pub const FUNCTION_RECORDS_DROPPED: Event = event("function.records_dropped", Warn);
+    pub const OPS_ACCEPT_FAILED: Event = event("ops.accept_failed", Warn);
+    pub const BUILD_INFO_INCOMPLETE: Event = event("build_info.incomplete", Warn);
     pub const REPLICA_WITHDRAWAL: Event = event("replica.withdrawal", Info);
     pub const REPLICA_JOINED: Event = event("replica.joined", Info);
     pub const REPLICA_REPLAY_TOO_SLOW: Event = event("replica.replay_too_slow", Warn);
@@ -111,6 +115,9 @@ pub mod events {
         VERIFIER_UNOPENED,
         ARRIVALS_FAILED,
         RT_RECORDS_DROPPED,
+        FUNCTION_RECORDS_DROPPED,
+        OPS_ACCEPT_FAILED,
+        BUILD_INFO_INCOMPLETE,
         REPLICA_WITHDRAWAL,
         REPLICA_JOINED,
         REPLICA_REPLAY_TOO_SLOW,

@@ -108,7 +108,7 @@ fn the_functions_records_take_no_allocation() {
         outputs: vec!["out"],
     };
     let obs = Obs::new(&b, Default::default());
-    let records = obs.records(&d);
+    let records = obs.records(&d).unwrap();
     let ((), n) = rt(|| {
         for k in 0..2 * mfdk_runtime::obs::RECORDS as u64 {
             records.add("n_total", 1);
