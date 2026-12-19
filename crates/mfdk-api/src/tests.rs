@@ -331,8 +331,8 @@ fn audit(target: &str) -> Audit {
 fn an_audit_record_is_written_once_answered_or_abandoned() {
     let scheduled = json!({"id": "ab", "status": "scheduled"});
     audit("set").answered(202, &scheduled);
-    let forbidden = json!({"code": "forbidden", "status": 403});
-    audit("ab:cancel").answered(403, &forbidden);
+    let locked = json!({"code": "locked", "status": 423});
+    audit("ab:cancel").answered(423, &locked);
     drop(audit("gone"));
     let written = std::mem::take(&mut *AUDITED.lock().unwrap());
     assert_eq!(
@@ -341,7 +341,7 @@ fn an_audit_record_is_written_once_answered_or_abandoned() {
                "issuer": "https://issuer.test", "subject": "u1", "client": "mfdk",
                "roles": ["operator"]})
     );
-    assert_eq!(written[1]["outcome"], "forbidden");
+    assert_eq!(written[1]["outcome"], "locked");
     assert_eq!(
         (&written[2]["target"], &written[2]["outcome"]),
         (&json!("gone"), &json!("abandoned"))
@@ -349,13 +349,52 @@ fn an_audit_record_is_written_once_answered_or_abandoned() {
     assert_eq!(written.len(), 3);
 }
 
-// Only a submission with an identity is audited; one without is refused
-// before any backend and leaves a rate-limited access line instead.
+// A submission or a cancel is audited only once its role and preempt
+// checks passed. One refused 401 or 403 leaves an `auth.refused` line
+// instead, under the event rate limit, so a client cannot flood the
+// audit log.
 #[test]
-fn only_a_submission_with_an_identity_is_audited() {
-    let p = Principal::default();
-    assert!(audit_of(&Method::POST, None, "set").is_none());
-    assert!(audit_of(&Method::GET, Some(&p), "ab").is_none());
-    let mut audited = audit_of(&Method::POST, Some(&p), "set").unwrap();
-    audited.write = |_| {};
+fn only_a_request_past_its_role_checks_is_audited() {
+    static BEGUN: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+    let mut api = api();
+    api.audit = |r| BEGUN.lock().unwrap().push(r);
+    let body = br#"{"args": {"tc_frames": 1}}"#;
+    let preempt = br#"{"args": {"tc_frames": 1}, "preempt": true}"#;
+    assert!(api.submission("jam", body, None, None).is_err());
+    assert!(
+        api.submission("jam", body, None, with(&["viewer"]))
+            .is_err()
+    );
+    assert!(api.submission("jam", preempt, None, operator()).is_err());
+    assert!(api.cancelling("ab:cancel", with(&["viewer"])).is_err());
+    assert!(BEGUN.lock().unwrap().is_empty());
+    let (_, audit) = api.submission("jam", body, None, operator()).unwrap();
+    audit.answered(202, &json!({"status": "scheduled"}));
+    drop(api.cancelling("ab:cancel", operator()).unwrap());
+    let begun: Vec<_> = BEGUN
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r["target"].clone(), r["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        begun,
+        [
+            (json!("jam"), json!("scheduled")),
+            (json!("ab:cancel"), json!("abandoned"))
+        ]
+    );
+    let viewer = Principal {
+        sub: "u2".into(),
+        roles: vec!["viewer".into()],
+        ..Principal::default()
+    };
+    let unknown = json!({"method": "POST", "target": "jam", "status": 401});
+    assert_eq!(refusal(&Method::POST, "jam", None, 401), Some(unknown));
+    let line = refusal(&Method::POST, "jam", Some(&viewer), 403).unwrap();
+    assert_eq!(
+        (&line["subject"], &line["roles"]),
+        (&json!("u2"), &json!(["viewer"]))
+    );
+    assert_eq!(refusal(&Method::POST, "jam", Some(&viewer), 422), None);
 }

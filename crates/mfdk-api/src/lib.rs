@@ -257,6 +257,8 @@ pub struct Api {
     describe: Value,
     commands: BTreeMap<String, Declared>,
     authenticate: Authenticate,
+    /// Where audit records go.
+    audit: fn(Value),
 }
 
 fn digest(s: &str) -> Option<CommandDigest> {
@@ -318,6 +320,7 @@ impl Api {
             describe,
             commands,
             authenticate,
+            audit: |r| mfdk_obs::log::audit("command", r),
         })
     }
 
@@ -453,7 +456,8 @@ impl Api {
     }
 
     /// `GET /commands/{id}`, `POST /commands/{id}:cancel` or `POST
-    /// /commands/{name}`; each POST leaves an audit record.
+    /// /commands/{name}`; each POST past its role checks leaves an audit
+    /// record, one refused 401 or 403 an `auth.refused` line.
     async fn command<B: Backend>(
         &self,
         backend: &B,
@@ -463,17 +467,54 @@ impl Api {
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
         let principal = self.authenticate.principal(&method, req.headers()).await;
-        let audit = audit_of(&method, principal.as_ref(), target);
+        let who = principal.clone();
+        let mut audit = None;
         let response = self
-            .answer(backend, in_flight, req, target, principal)
+            .answer(backend, in_flight, req, target, principal, &mut audit)
             .await;
+        let status = response.status().as_u16();
         if let Some(audit) = audit {
             let body = response.body().clone().collect().await;
             let body = body.map(|b| b.to_bytes()).unwrap_or_default();
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            audit.answered(response.status().as_u16(), &body);
+            audit.answered(status, &body);
+        } else if let Some(line) = refusal(&method, target, who.as_ref(), status) {
+            mfdk_obs::log::log(
+                mfdk_obs::log::events::AUTH_REFUSED,
+                "a command request refused for its identity or role",
+                line,
+            );
         }
         response
+    }
+
+    /// The submission of `name` with `body`, as [`Api::request`] checks
+    /// it, and its audit record, begun once its role and preempt checks
+    /// passed.
+    fn submission(
+        &self,
+        name: &str,
+        body: &[u8],
+        key: Option<String>,
+        principal: Option<Principal>,
+    ) -> Result<(Request, Audit), Problem> {
+        let request = self.request(name, body, key, principal)?;
+        let mut audit = Audit::begin(name, &request.principal);
+        audit.write = self.audit;
+        Ok((request, audit))
+    }
+
+    /// The sender of a cancel of `target`, once it holds the role a cancel
+    /// needs, and the cancel's audit record.
+    fn cancelling(
+        &self,
+        target: &str,
+        principal: Option<Principal>,
+    ) -> Result<(Principal, Audit), Problem> {
+        let principal = authorised(principal, CANCEL_ROLE)?;
+        let mut audit = Audit::begin(target, &principal);
+        audit.write = self.audit;
+        Ok((principal, audit))
     }
 
     async fn answer<B: Backend>(
@@ -483,6 +524,7 @@ impl Api {
         req: HttpRequest<Incoming>,
         target: &str,
         principal: Option<Principal>,
+        audit: &mut Option<Audit>,
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
         let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
@@ -499,8 +541,11 @@ impl Api {
             let Some(id) = parse_id(id) else {
                 return problem(&Problem::new("malformed").detail("no command id"));
             };
-            let principal = match authorised(principal, CANCEL_ROLE) {
-                Ok(p) => p,
+            let principal = match self.cancelling(target, principal) {
+                Ok((principal, begun)) => {
+                    *audit = Some(begun);
+                    principal
+                }
                 Err(p) => return problem(&p),
             };
             let Some(_slot) = Slot::take(in_flight) else {
@@ -535,8 +580,11 @@ impl Api {
             }
             Err(e) => return problem(&Problem::new("malformed").detail(e.to_string())),
         };
-        let request = match self.request(target, &body, key, principal) {
-            Ok(request) => request,
+        let request = match self.submission(target, &body, key, principal) {
+            Ok((request, begun)) => {
+                *audit = Some(begun);
+                request
+            }
             Err(p) => return problem(&p),
         };
         let record = match backend.submit(request, respond_async).await {
@@ -577,23 +625,26 @@ const VIEWER_ROLE: &str = "viewer";
 /// The role a request that preempts a lock needs beside the command's.
 const PREEMPT_ROLE: &str = "preempt";
 
-/// The audit of a request with `method` for `target` from `principal`:
-/// each command submission with an identity has one. A request without
-/// one reaches no backend, so it is an access line under the event rate
-/// limit instead, which a client cannot flood.
-fn audit_of(method: &Method, principal: Option<&Principal>, target: &str) -> Option<Audit> {
-    match (method, principal) {
-        (&Method::POST, Some(p)) => Some(Audit::begin(target, p)),
-        (_, None) => {
-            mfdk_obs::log::log(
-                mfdk_obs::log::events::AUTH_REFUSED,
-                "a command request without a valid identity",
-                json!({"method": method.as_str(), "target": target}),
-            );
-            None
-        }
-        _ => None,
+/// The `auth.refused` line of a command request answered `status`: a
+/// request refused 401 or 403 for its identity or role leaves one, under
+/// the event rate limit, and no audit record, so a client cannot flood
+/// the audit log.
+fn refusal(
+    method: &Method,
+    target: &str,
+    principal: Option<&Principal>,
+    status: u16,
+) -> Option<Value> {
+    if !matches!(status, 401 | 403) {
+        return None;
     }
+    let mut line = json!({"method": method.as_str(), "target": target, "status": status});
+    if let Some(p) = principal {
+        line["issuer"] = json!(p.iss);
+        line["subject"] = json!(p.sub);
+        line["roles"] = json!(p.roles);
+    }
+    Some(line)
 }
 
 /// The audit record of one command submission, written once: with its
