@@ -19,12 +19,22 @@ It writes no row.
   never changes under its name; a changed generator gets a new name.
   `index-stamp@1` fills a data grain with the tick's index as
   little-endian `u64`s, and gives an event input one event holding the
-  index. A function that ignores its input or skips a tick changes its
-  hashes.
+  index. On an audio input, sample `n` of channel `c` holds
+  `(n * (c + 1) mod 65536) / 65536 - 0.5` as a 32-bit float; on a v210
+  input, every 10-bit value of line `l` in the grain at index `k` is
+  `(k + l) mod 1024`. A function that ignores its input or skips a tick
+  changes its hashes.
 - The content code runs on threads under the tick threads' denormal
   mode, read back on each thread before its first call and after every
   call to `reduce`, `derive` and `process`.
-- Data and event ports run; audio and video ports are refused.
+- Data, event, audio and `video/v210` ports run. An audio input gets
+  the channel count of its caps, planned at the scenario's parameters
+  with no family members, else declared; a video input gets a
+  progressive frame at its caps' frame size. An output takes the
+  geometry its declaration gives at the parameters, or the frame of the
+  input it follows. A tick of audio is the domain's block of samples on
+  each channel, one channel after the other, all of it hashed; a video
+  output's whole grain is hashed.
 - Index math is the offline copy of libmxl's two conversions,
   `mfdk_time::Harness`. The module exists only with the `mfdk` feature
   `harness`, which a test's dev-dependency turns on:
