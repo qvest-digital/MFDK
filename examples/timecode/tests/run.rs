@@ -5,7 +5,7 @@
 
 mod process;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -114,7 +114,7 @@ fn flow_dir(b: &Booking, id: &str) -> PathBuf {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_sigterm_removes_the_flow_and_exits_clean() {
     let b = Booking::new("term");
-    let mut child = b.command().stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);
     wait_for(&lines, "mfdk: ready");
     assert!(flow_dir(&b, FLOW).is_dir());
@@ -133,21 +133,103 @@ fn a_domain_it_cannot_open_ends_the_process_with_75() {
     let mut b = Booking::new("unreachable");
     let missing = b.dir.join("missing");
     b.set("MFDK_MXL_DOMAIN", &missing.display().to_string());
-    let mut child = b.command().stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let code = wait(&mut child, Duration::from_secs(5));
-    let mut stderr = String::new();
+    let mut stdout = String::new();
     child
-        .stderr
+        .stdout
         .take()
         .unwrap()
-        .read_to_string(&mut stderr)
+        .read_to_string(&mut stdout)
         .unwrap();
-    assert_eq!(code, Some(75), "{stderr}");
-    assert!(stderr.contains("MXL domain"), "{stderr}");
+    assert_eq!(code, Some(75), "{stdout}");
+    assert!(stdout.contains("MXL domain"), "{stdout}");
 }
 
 // Another producer committing to the flow is a foreign writer: the process
 // ends with exit 73, since nothing in it can stop the other one.
+// A producing singleton serves its metrics on the ops listener it logged:
+// the series the schema gives a singleton and no others, its ticks
+// counted and its build named down to the libmxl hash and the domain
+// runtime key.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_producing_singleton_serves_its_metrics() {
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    let b = Booking::new("metrics");
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let lines = lines(&mut child);
+    let said = wait_for(&lines, "mfdk: ready");
+    let addr = said
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap_or_else(|| panic!("no ops listener in:\n{said}"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        let text = out.split_once("\r\n\r\n").unwrap().1.to_owned();
+        let producing = text.contains("mfdk_lifecycle_state{state=\"producing\"} 1\n");
+        if producing || Instant::now() > deadline {
+            break text;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let schema = mfdk_obs::metrics::schema();
+    let exported: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("# TYPE ")?.split(' ').next())
+        .collect();
+    let given = |all: bool| -> BTreeSet<&str> {
+        schema
+            .series
+            .iter()
+            .filter(|s| s.profiles.iter().any(|p| p == "singleton"))
+            // The function reads no input, so it has no input's series.
+            .filter(|s| all || !s.labels.contains_key("input"))
+            .map(|s| s.name.as_str())
+            .collect()
+    };
+    assert!(given(false).is_subset(&exported), "{text}");
+    assert!(exported.is_subset(&given(true)), "{text}");
+    assert!(
+        text.contains("mfdk_lifecycle_state{state=\"producing\"} 1\n"),
+        "{text}"
+    );
+    let ticks: f64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk_tick_total{output=\"timecode\"} "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(ticks > 0.0, "{text}");
+    let info = text
+        .lines()
+        .find(|l| l.starts_with("mfdk_build_info{"))
+        .unwrap();
+    assert!(info.contains("function=\"tcgen\""), "{info}");
+    let sha = info
+        .split("libmxl_sha256=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .unwrap();
+    assert!(
+        sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{info}"
+    );
+    let key = fs::read_to_string("/opt/mxl/share/mfdk/domain-runtime-key").unwrap();
+    let key = format!("domain_runtime=\"{}\"", key.trim());
+    assert!(info.contains(&key), "{info}");
+    // SAFETY: kill reads its two integer arguments.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
+}
+
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn another_producer_of_the_flow_ends_the_process_with_73() {
@@ -156,7 +238,7 @@ fn another_producer_of_the_flow_ends_the_process_with_73() {
         "parameters.json",
         r#"{"grain_rate":{"numerator":50,"denominator":1}}"#,
     );
-    let mut child = b.command().stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);
     wait_for(&lines, "mfdk: ready");
     // SAFETY: the path holds the domain runtime's libmxl.

@@ -106,11 +106,12 @@
         "required": ["name", "kind"],
         "additionalProperties": false,
         "properties": {
-          "name": {"$ref": "#/$defs/name"},
+          "name": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
           "kind": {"enum": ["counter", "gauge", "histogram"]}
         }
       }
     },
+    "seriesBudget": {"type": "integer", "minimum": 0},
     "logEvents": {
       "type": "array",
       "items": {
@@ -118,8 +119,18 @@
         "required": ["name", "fields"],
         "additionalProperties": false,
         "properties": {
-          "name": {"$ref": "#/$defs/name"},
-          "fields": {"type": "array", "maxItems": 5, "items": {"$ref": "#/$defs/name"}}
+          "name": {"type": "string", "pattern": "^[a-z_][a-z0-9_]*$"},
+          "fields": {
+            "type": "array",
+            "maxItems": 5,
+            "uniqueItems": true,
+            "items": {
+              "allOf": [
+                {"$ref": "#/$defs/name"},
+                {"not": {"enum": ["ts", "level", "event", "msg", "kind", "function", "namespace", "pod", "index"]}}
+              ]
+            }
+          }
         }
       }
     },

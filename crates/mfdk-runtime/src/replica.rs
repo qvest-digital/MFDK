@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mfdk_obs::log::{self, events};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::contact::{Contact, Tick, Timing};
 use mfdk_replica::decide::Stage;
@@ -75,7 +76,7 @@ use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
 use openraft::{BasicNode, EntryPayload, LogId, RaftLogReader, ServerState};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_rustls::rustls::crypto::ring;
@@ -299,7 +300,11 @@ impl Replica {
             let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
                 format!("in {:?} at tick {}", c.stage, c.tick)
             });
-            eprintln!("mfdk: fault record: {:?} {call}", r.cause);
+            log::log(
+                events::FAULT_RECORD,
+                &format!("fault record: {:?} {call}", r.cause),
+                Value::Null,
+            );
         }
         let record: &'static Record = Box::leak(Box::new(record));
         fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
@@ -514,7 +519,14 @@ impl Replica {
                 None => Default::default(),
             });
             for (output, unit) in alarms {
-                eprintln!("mfdk: output {output} unit {unit}: no strict majority hash");
+                if let Some(obs) = crate::obs::get() {
+                    obs.no_majority_hash(usize::from(output));
+                }
+                log::log(
+                    events::REPLICA_NO_MAJORITY_HASH,
+                    &format!("output {output} unit {unit}: no strict majority hash"),
+                    json!({"output": output, "unit": unit}),
+                );
             }
             entries.extend(verdicts);
             entries.extend(
@@ -561,8 +573,15 @@ impl Replica {
                 if let Some(at) = alarm
                     && unattributed.replace(at) != Some(at)
                 {
-                    eprintln!(
-                        "mfdk: alarm process_fault_unattributed: a majority halted at tick {at}"
+                    if let Some(o) = crate::obs::get() {
+                        o.unattributed();
+                    }
+                    log::log(
+                        events::FAULT_UNATTRIBUTED,
+                        &format!(
+                            "alarm process_fault_unattributed: a majority halted at tick {at}"
+                        ),
+                        json!({"tick": at}),
                     );
                 }
                 entries.extend(verdicts);
@@ -586,18 +605,30 @@ impl Replica {
     /// Starts this engine's departure at SIGTERM ([`depart::begin`]): the
     /// API of the pod `var` describes is read within the classification
     /// budget. Outside a cluster, or on an API error, which goes to
-    /// stderr, the departure classifies from contact.
+    /// log, the departure classifies from contact.
     pub fn depart(&self, var: impl Fn(&str) -> Option<String>, set: Set) -> Drain {
         #[allow(deprecated)]
         let provider = Arc::new(ring::default_provider());
         let kube = Kube::from_env(var, provider)
-            .inspect_err(|e| eprintln!("mfdk: departure: the API: {e}"))
+            .inspect_err(|e| {
+                log::log(
+                    events::DEPARTURE_API,
+                    &format!("departure: the API: {e}"),
+                    Value::Null,
+                )
+            })
             .ok()
             .flatten();
         let api = async {
             let read = kube.as_ref()?.statefulset().await;
-            read.inspect_err(|e| eprintln!("mfdk: departure: the API: {e}"))
-                .ok()
+            read.inspect_err(|e| {
+                log::log(
+                    events::DEPARTURE_API,
+                    &format!("departure: the API: {e}"),
+                    Value::Null,
+                )
+            })
+            .ok()
         };
         self.runtime
             .block_on(depart::begin(&self.exchange, api, set))
@@ -625,7 +656,13 @@ impl Replica {
         let kube = match Kube::from_env(var, provider) {
             Ok(Some(kube)) => kube,
             Ok(None) => return,
-            Err(e) => return eprintln!("mfdk: remedy: the API: {e}"),
+            Err(e) => {
+                return log::log(
+                    events::REMEDY_API,
+                    &format!("remedy: the API: {e}"),
+                    Value::Null,
+                );
+            }
         };
         let t_del = u64::try_from(t_del.as_nanos()).unwrap_or(u64::MAX);
         let mut remedy = Remedy::new(vec![set, witness], t_del);
@@ -642,12 +679,20 @@ impl Replica {
                 let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let (deleted, failed) = remedy.turn(&kube, now).await;
                 for pod in deleted {
-                    eprintln!("mfdk: remedy: deleted pod {pod}, left behind by a revert");
+                    log::log(
+                        events::REMEDY_DELETED,
+                        &format!("remedy: deleted pod {pod}, left behind by a revert"),
+                        json!({"pod": pod}),
+                    );
                 }
                 let failed: Vec<String> = failed.iter().map(|e| e.to_string()).collect();
                 let failed = failed.join("; ");
                 if failed != told && !failed.is_empty() {
-                    eprintln!("mfdk: remedy: the API: {failed}");
+                    log::log(
+                        events::REMEDY_API,
+                        &format!("remedy: the API: {failed}"),
+                        Value::Null,
+                    );
                 }
                 told = failed;
             }
@@ -1162,9 +1207,16 @@ impl Decider {
             self.view.publish(Halts::new(c.halt_intervals()), taken);
             if c.reversals() > self.reversals {
                 self.reversals = c.reversals();
-                eprintln!(
-                    "mfdk: {} commands voided for a fault after their ticks were on air",
-                    self.reversals
+                if let Some(o) = crate::obs::get() {
+                    o.reversals(self.reversals);
+                }
+                log::log(
+                    events::FAULT_REVERSAL,
+                    &format!(
+                        "{} commands voided for a fault after their ticks were on air",
+                        self.reversals
+                    ),
+                    json!({"voided": self.reversals}),
                 );
             }
         }
@@ -1194,7 +1246,11 @@ impl Decider {
         {
             self.recorded = None;
             if let Err(e) = self.record.clear() {
-                eprintln!("mfdk: fault record not cleared: {e}");
+                log::log(
+                    events::FAULT_RECORD_NOT_CLEARED,
+                    &format!("fault record not cleared: {e}"),
+                    Value::Null,
+                );
             }
         }
         self.exchange.with(|c, _| c.set_fault(fault));

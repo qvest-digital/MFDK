@@ -1,0 +1,199 @@
+//! The ops listener: plain HTTP/1.1 GET and HEAD, one request a
+//! connection, each on a thread of its own up to [`CONNECTIONS`] at once.
+//! It serves what [`serve`]'s routes answer, reading atomics and
+//! snapshots only, never waiting on a lock a replica holds.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::log::{self, events};
+
+/// The listener's address unless `MFDK_OPS_LISTEN` names one: the chart's
+/// `ops` port.
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:9090";
+/// The connections served at once; another is closed unanswered.
+pub const CONNECTIONS: usize = 16;
+/// How long a connection may take to send its request or read the answer.
+pub const TIMEOUT: Duration = Duration::from_secs(2);
+/// The longest request head read.
+const HEAD: usize = 8192;
+/// How long the listener waits after a failed accept.
+pub const BACKOFF: Duration = Duration::from_millis(100);
+
+/// An answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn text(status: u16, body: impl Into<String>) -> Response {
+        Response {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: body.into().into_bytes(),
+        }
+    }
+
+    pub fn json(status: u16, body: &serde_json::Value) -> Response {
+        Response {
+            status,
+            content_type: "application/json",
+            body: body.to_string().into_bytes(),
+        }
+    }
+}
+
+/// The answer to a GET of a path, `None` for a path it does not serve.
+pub type Routes = dyn Fn(&str) -> Option<Response> + Send + Sync;
+
+/// Binds `listen`, or [`DEFAULT_LISTEN`] when it is `None`.
+pub fn bind(listen: Option<&str>) -> std::io::Result<TcpListener> {
+    TcpListener::bind(listen.unwrap_or(DEFAULT_LISTEN))
+}
+
+/// Serves `routes` on `listener` from a thread of its own, named `ops`,
+/// until the process ends. A failed accept, such as one out of file
+/// descriptors, is logged and retried after [`BACKOFF`].
+pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<SocketAddr> {
+    let addr = listener.local_addr()?;
+    let open = Arc::new(AtomicUsize::new(0));
+    thread::Builder::new().name("ops".into()).spawn(move || {
+        for stream in listener.incoming() {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(e) => {
+                    let msg = format!("ops listener: accept: {e}");
+                    log::log(events::OPS_ACCEPT_FAILED, &msg, Value::Null);
+                    thread::sleep(BACKOFF);
+                    continue;
+                }
+            };
+            if open.fetch_add(1, Ordering::AcqRel) >= CONNECTIONS {
+                open.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
+            let (held, routes) = (open.clone(), routes.clone());
+            let spawned = thread::Builder::new()
+                .name("ops-conn".into())
+                .spawn(move || {
+                    let _ = answer(stream, &*routes);
+                    held.fetch_sub(1, Ordering::AcqRel);
+                });
+            if spawned.is_err() {
+                // The closure, and with it the count, did not run.
+                open.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    })?;
+    Ok(addr)
+}
+
+fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    // One deadline for the whole request, not one per read.
+    let deadline = Instant::now() + TIMEOUT;
+    let mut head = Vec::new();
+    let mut buf = [0; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        stream.set_read_timeout(Some(left))?;
+        let n = stream.read(&mut buf)?;
+        if n == 0 || head.len() + n > HEAD {
+            return Ok(());
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    let response = respond(&head, routes);
+    let head_only = head.starts_with(b"HEAD ");
+    let allow = if response.status == 405 {
+        "Allow: GET, HEAD\r\n"
+    } else {
+        ""
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n",
+        response.status,
+        reason(response.status),
+        response.content_type,
+        response.body.len()
+    )?;
+    if !head_only {
+        stream.write_all(&response.body)?;
+    }
+    stream.flush()
+}
+
+/// The answer to the request whose head is `head`.
+fn respond(head: &[u8], routes: &Routes) -> Response {
+    let line = head.split(|&b| b == b'\r').next().unwrap_or_default();
+    let line = String::from_utf8_lossy(line);
+    let mut parts = line.split(' ');
+    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    if method != "GET" && method != "HEAD" {
+        return Response::text(405, "only GET and HEAD\n");
+    }
+    let path = target.split('?').next().unwrap_or("");
+    routes(path).unwrap_or_else(|| Response::text(404, "not found\n"))
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(addr: SocketAddr, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn it_answers_its_routes_and_refuses_the_rest() {
+        let routes: Arc<Routes> =
+            Arc::new(|path| (path == "/metrics").then(|| Response::text(200, "up 1\n")));
+        let addr = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
+        let ok = get(addr, "GET /metrics?x=1 HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+        assert!(ok.contains("Content-Length: 5\r\n"), "{ok}");
+        assert!(ok.ends_with("\r\n\r\nup 1\n"), "{ok}");
+        let head = get(addr, "HEAD /metrics HTTP/1.1\r\n\r\n");
+        assert!(head.ends_with("Connection: close\r\n\r\n"), "{head}");
+        assert!(get(addr, "GET /nothing HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+        assert!(get(addr, "POST /metrics HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+    }
+
+    // A client that sends no request holds its connection only to the
+    // timeout, and never the listener: others are answered meanwhile.
+    #[test]
+    fn a_silent_client_does_not_hold_the_others_up() {
+        let routes: Arc<Routes> = Arc::new(|_| Some(Response::text(200, "")));
+        let addr = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
+        let _silent = TcpStream::connect(addr).unwrap();
+        assert!(get(addr, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200"));
+    }
+}

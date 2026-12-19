@@ -63,9 +63,10 @@
 //! assert_eq!(&outs.get_mut(DST)[..], b"in");
 //! ```
 
+use std::marker::PhantomData;
 use std::ops::Range;
 
-use crate::describe::{Audio, Data, Event, Fill, In, Out, PortRef, Video};
+use crate::describe::{Audio, Data, Event, Fill, In, MetricKind, Out, PortRef, Video};
 use crate::envelope::{Envelope, EnvelopeWriter};
 
 /// How the read of one input settled for the tick.
@@ -177,12 +178,140 @@ impl Grains for Data {}
 pub trait GrainPort: PortRef {}
 impl<K: Grains> GrainPort for Out<K> where Out<K>: PortRef {}
 
+/// Where a tick's metric writes and log records go: the host's, which
+/// takes each without allocating, locking or formatting. A name the
+/// function did not declare is dropped.
+pub trait Records {
+    fn add(&self, metric: &str, n: u64);
+    fn set(&self, metric: &str, v: f64);
+    fn observe(&self, metric: &str, v: u64);
+    /// A record of log event `event` at the tick whose first index is
+    /// `index`, with up to five integer fields.
+    fn log(&self, event: &str, index: u64, fields: &[u64]);
+}
+
+/// The records of a host that keeps none.
+struct NoRecords;
+
+impl Records for NoRecords {
+    fn add(&self, _: &str, _: u64) {}
+    fn set(&self, _: &str, _: f64) {}
+    fn observe(&self, _: &str, _: u64) {}
+    fn log(&self, _: &str, _: u64, _: &[u64]) {}
+}
+
+/// A count that only rises.
+pub enum Counter {}
+/// A value that goes up and down.
+pub enum Gauge {}
+/// A distribution of integer values.
+pub enum Histogram {}
+
+/// A metric kind's type.
+pub trait Kind {
+    const KIND: MetricKind;
+}
+
+impl Kind for Counter {
+    const KIND: MetricKind = MetricKind::Counter;
+}
+impl Kind for Gauge {
+    const KIND: MetricKind = MetricKind::Gauge;
+}
+impl Kind for Histogram {
+    const KIND: MetricKind = MetricKind::Histogram;
+}
+
+/// A metric the function declares in `describe` and writes from
+/// `process`, typed by its kind.
+///
+/// ```
+/// use mfdk_describe::tick::{Counter, Metric};
+///
+/// const FRAMES: Metric<Counter> = Metric::new("frames_total");
+/// assert_eq!((FRAMES.name(), FRAMES.kind()), ("frames_total", mfdk_describe::describe::MetricKind::Counter));
+/// ```
+pub struct Metric<K> {
+    name: &'static str,
+    kind: PhantomData<K>,
+}
+
+impl<K> Clone for Metric<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<K> Copy for Metric<K> {}
+
+impl<K: Kind> Metric<K> {
+    pub const fn new(name: &'static str) -> Self {
+        Metric {
+            name,
+            kind: PhantomData,
+        }
+    }
+
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// What `Describe::metric` declares it as.
+    pub const fn kind(&self) -> MetricKind {
+        K::KIND
+    }
+}
+
+/// A log event the function declares in `describe` and records from
+/// `process`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogEvent(&'static str);
+
+impl LogEvent {
+    pub const fn new(name: &'static str) -> Self {
+        LogEvent(name)
+    }
+
+    pub const fn name(&self) -> &'static str {
+        self.0
+    }
+}
+
+/// A write to one metric within a tick.
+pub struct Write<'t, K> {
+    records: &'t dyn Records,
+    name: &'static str,
+    kind: PhantomData<K>,
+}
+
+impl Write<'_, Counter> {
+    pub fn inc(&self) {
+        self.add(1);
+    }
+
+    pub fn add(&self, n: u64) {
+        self.records.add(self.name, n);
+    }
+}
+
+impl Write<'_, Gauge> {
+    pub fn set(&self, v: f64) {
+        self.records.set(self.name, v);
+    }
+}
+
+impl Write<'_, Histogram> {
+    pub fn observe(&self, v: u64) {
+        self.records.observe(self.name, v);
+    }
+}
+
 /// One tick of a clock domain.
 pub struct Tick<'a> {
     range: Range<u64>,
     time: u64,
     inputs: &'a dyn Inputs,
     outputs: &'a mut dyn Outputs,
+    records: &'a dyn Records,
 }
 
 impl<'a> Tick<'a> {
@@ -199,7 +328,45 @@ impl<'a> Tick<'a> {
             time,
             inputs,
             outputs,
+            records: &NoRecords,
         }
+    }
+
+    /// The tick with its metric writes and log records going to
+    /// `records`; without, they are dropped.
+    pub fn with_records(self, records: &'a dyn Records) -> Self {
+        Tick { records, ..self }
+    }
+
+    /// A write to the declared metric `m`.
+    ///
+    /// ```
+    /// use mfdk_describe::tick::{Counter, Histogram, LogEvent, Metric, Tick};
+    ///
+    /// const FRAMES: Metric<Counter> = Metric::new("frames_total");
+    /// const LOAD: Metric<Histogram> = Metric::new("load_us");
+    /// const WRAPPED: LogEvent = LogEvent::new("wrapped");
+    ///
+    /// fn process(t: &mut Tick<'_>) {
+    ///     t.metric(FRAMES).inc();
+    ///     t.metric(LOAD).observe(120);
+    ///     t.log(WRAPPED, &[1]);
+    /// }
+    /// ```
+    pub fn metric<K>(&self, m: Metric<K>) -> Write<'_, K> {
+        Write {
+            records: self.records,
+            name: m.name,
+            kind: PhantomData,
+        }
+    }
+
+    /// A record of the declared log event `e` with up to five integer
+    /// fields, named in the declaration's order; those past five are
+    /// dropped. The host formats it off the tick's thread, with the tick's
+    /// index.
+    pub fn log(&self, e: LogEvent, fields: &[u64]) {
+        self.records.log(e.0, self.range.start, fields);
     }
 
     /// The first index of the tick's range.
@@ -494,5 +661,57 @@ mod tests {
         assert_eq!(&outs.2.0, b"12345678");
         let cues: Vec<&[u8]> = Envelope::read(&outs.3).unwrap().events().collect();
         assert_eq!(cues, [b"go"]);
+    }
+
+    // The tick hands the function's writes and records to its host's
+    // records, by the declared names, and a tick built without any drops
+    // them.
+    #[test]
+    fn metric_writes_and_log_records_reach_the_host() {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct Kept(RefCell<Vec<String>>);
+        impl Records for Kept {
+            fn add(&self, m: &str, n: u64) {
+                self.0.borrow_mut().push(format!("add {m} {n}"));
+            }
+            fn set(&self, m: &str, v: f64) {
+                self.0.borrow_mut().push(format!("set {m} {v}"));
+            }
+            fn observe(&self, m: &str, v: u64) {
+                self.0.borrow_mut().push(format!("observe {m} {v}"));
+            }
+            fn log(&self, e: &str, i: u64, f: &[u64]) {
+                self.0.borrow_mut().push(format!("log {e} {i} {f:?}"));
+            }
+        }
+        const N: Metric<Counter> = Metric::new("n_total");
+        const LEVEL: Metric<Gauge> = Metric::new("level");
+        const SPREAD: Metric<Histogram> = Metric::new("spread");
+        const WRAP: LogEvent = LogEvent::new("wrap");
+        let kept = Kept::default();
+        let mut outs = One::default();
+        let ins = two();
+        let t = Tick::new(3..4, 0, &ins, &mut outs).with_records(&kept);
+        t.metric(N).inc();
+        t.metric(N).add(2);
+        t.metric(LEVEL).set(0.5);
+        t.metric(SPREAD).observe(9);
+        t.log(WRAP, &[5, 1]);
+        assert_eq!(
+            *kept.0.borrow(),
+            [
+                "add n_total 1",
+                "add n_total 2",
+                "set level 0.5",
+                "observe spread 9",
+                "log wrap 3 [5, 1]"
+            ]
+        );
+        assert_eq!(SPREAD.kind(), MetricKind::Histogram);
+        let mut outs = One::default();
+        let t = Tick::new(3..4, 0, &ins, &mut outs);
+        t.metric(N).inc();
+        t.log(WRAP, &[]);
     }
 }

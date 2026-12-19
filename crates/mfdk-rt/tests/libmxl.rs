@@ -2595,8 +2595,9 @@ fn audio_flow(rate: Rate) -> FlowDef {
 // An audio input on a 50/1 domain whose flow is absent at start opens at
 // the flow's own 48 kHz once it appears, and reads 960 samples a tick.
 // The margin it needs there, 12 ms, is raised above the lane's 10 ms
-// before its first read. Read at the domain's rate, the flow would be
-// refused and the input filled on every tick.
+// before its first read, and held in the margin in force. Read at the
+// domain's rate, the flow would be refused and the input filled on every
+// tick.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn an_absent_audio_input_opens_at_its_flows_rate() {
@@ -2621,6 +2622,7 @@ fn an_absent_audio_input_opens_at_its_flows_rate() {
         None,
     )
     .unwrap();
+    let margin = lane.margin_in_force();
     // The flow appears after the build, with nine ticks written ahead,
     // within the half of its ring a reader reaches.
     let mut w = upstream
@@ -2669,6 +2671,9 @@ fn an_absent_audio_input_opens_at_its_flows_rate() {
             Report::Reopen { input: 0 }
         ]
     );
+    // Held where the supervisor reads it each turn, with or without the
+    // report, which a full ring drops.
+    assert_eq!(margin.load(Ordering::Acquire), 12 * MS);
     assert_eq!(reports.refused(), None);
 }
 

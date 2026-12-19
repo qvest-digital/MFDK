@@ -13,6 +13,7 @@ heapless = { version = "0.7", features = ["serde"] }
 # CLOCK_TAI, the contact thread's CPU time and its absolute sleep.
 libc = "0.2"
 # libmxl's index math, which places every apply point on the grid.
+mfdk-obs = { path = "../mfdk-obs" }
 mfdk-time = { path = "../mfdk-time" }
 # Pinned exactly: the library checks in tests/library_checks.rs prove the
 # behaviours the log relies on for this version only.

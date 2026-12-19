@@ -1,0 +1,412 @@
+{
+  "format": "mfdk-metrics/v1",
+  "labelSources": {
+    "info": "any value; only in info series",
+    "input": "an input port name of the descriptor",
+    "output": "an output port name of the descriptor",
+    "slot": "a replica slot: its ordinal"
+  },
+  "series": [
+    {
+      "name": "mfdk_build_info",
+      "type": "gauge",
+      "unit": "",
+      "help": "1, labelled with the MFDK version, the function, the compatibility key and the libmxl the process mapped",
+      "labels": {
+        "mfdk_version": "info",
+        "function": "info",
+        "compute_version": "info",
+        "compat_key": "info",
+        "domain_runtime": "info",
+        "libmxl_sha256": "info"
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_instance_info",
+      "type": "gauge",
+      "unit": "",
+      "help": "1, labelled with the profile and the replica slot",
+      "labels": {
+        "profile": ["singleton", "lockstep", "2w"],
+        "replica": "slot"
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_lifecycle_state",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 for the state the process is in, 0 for every other",
+      "labels": {
+        "state": ["starting", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_process_cpu_throttled_seconds_total",
+      "type": "counter",
+      "unit": "seconds",
+      "help": "Time the container's cgroup was throttled by its CPU limit",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_process_cpu_pressure_ratio",
+      "type": "gauge",
+      "unit": "ratio",
+      "help": "Share of the last 10 s in which a task of the container's cgroup waited for a CPU",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_rt_setup",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 for the outcome of each RT set-up step, the worst over the threads that ran it",
+      "labels": {
+        "step": ["stack", "limits", "dumpable", "numa", "cpus", "isolation", "swap", "domain", "mlock", "denormal", "slack", "pin", "stack_lock", "fifo", "signals"],
+        "outcome": ["ok", "degraded", "off"]
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_rt_heartbeat_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Turns of the supervisor and ticks the tick thread settled",
+      "labels": {
+        "thread": ["tick", "supervisor"]
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_rt_unlocked_buffers_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Held slots and silences of inputs opened after the memory lock whose own lock was refused",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_rt_leaked_buffers_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Readers and grain slots the tick thread could not hand back to the opener, never freed",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_tick_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Ticks settled",
+      "labels": {"output": "output"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_tick_deadline_misses_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Ticks computed past their bound, committed or withheld",
+      "labels": {"output": "output"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_tick_overrun_withheld_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Ticks computed past their bound and written with the fill or INVALID",
+      "labels": {"output": "output"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_input_reopens_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Times the input read a flow the opener opened again",
+      "labels": {"input": "input"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_input_lateness_ratio",
+      "type": "histogram",
+      "unit": "ratio",
+      "help": "How late each index of the input became readable, in ticks",
+      "labels": {"input": "input"},
+      "buckets": [0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 4],
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_output_ticks_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Ticks of the output by what became of them",
+      "labels": {
+        "output": "output",
+        "outcome": ["committed", "late", "invalid", "filled", "withheld"]
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_output_member_state",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 for the state of the output's member flow at its newest settled tick",
+      "labels": {
+        "output": "output",
+        "state": ["committing", "withheld", "fenced", "stopped"]
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_output_write_failures_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Writes of the output libmxl refused",
+      "labels": {"output": "output"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_role",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 for the voter's role in the log",
+      "labels": {
+        "role": ["leader", "follower", "candidate", "learner", "shutdown"]
+      },
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_term",
+      "type": "gauge",
+      "unit": "",
+      "help": "The log's current term",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_commit_index",
+      "type": "gauge",
+      "unit": "",
+      "help": "The newest log index this voter knows committed",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_applied_index",
+      "type": "gauge",
+      "unit": "",
+      "help": "The newest log index this voter applied",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_withheld_ticks_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Ticks of the output written INVALID or as zeros, by the reason they were withheld",
+      "labels": {
+        "output": "output",
+        "reason": ["late", "degraded", "suspect", "preparation", "halted", "fence", "fault", "fpenv", "clock"]
+      },
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_void_reversal_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Commands voided for a fault after a tick computed from them was on air",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_process_fault_unattributed",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 once this voter, as leader, found a majority halted at one tick with no command to void",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_committed_late_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Ticks the contact core committed after the lane withheld them",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_departure_gate_timeouts_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Departures whose wait at the departure gate ran out",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_diverged",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the replica's state diverged from the set's",
+      "labels": {"output": "output"},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_clock_kernel_tai_offset_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "TAI - UTC as the kernel holds it",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_clock_verified",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the voter's clock is verified against its peers",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_clock_guard_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The clock guard g in force",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_clock_steps_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Steps of the clock the scheduler detected",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_function_records_dropped_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Metric writes and log records of the function that name nothing it declared, or a metric of another kind",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_unhashed_ticks_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Committed ticks the verifier's queue had no room for, so not hashed",
+      "labels": {},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_no_majority_hash_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Units the leader found without a strict majority hash",
+      "labels": {"output": "output"},
+      "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_log_records_dropped_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Log records lost: RT records the ring had no room for, and lines stdout refused",
+      "labels": {
+        "thread_class": ["rt", "control"]
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_log_records_suppressed_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Log records over their event's rate limit",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_telemetry_dropped_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Reports of the tick thread lost because their ring was full",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    }
+  ]
+}

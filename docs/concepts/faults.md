@@ -296,8 +296,8 @@ on by slot.
 
 Every replica opens the record at `fault` in its store directory,
 `MFDK_STORE`, and installs the handler at start; a fault the record
-holds then is written to stderr as one line, `mfdk: fault record:`, with
-its cause and call. The tick thread of a hard-rt domain arms a slot and
+holds then is logged as the `fault.record` event, with its cause and
+call. The tick thread of a hard-rt domain arms a slot and
 enters each `process` call with the tick's start, the command applied
 last before the tick and the first 64 the tick applies, so a fatal
 signal in it is recorded with them. A panic in `process` does not end
@@ -346,9 +346,10 @@ turn (`Leader::faults`). A tick's hold cap is the instant
 K for the tick and the contact timing in force at its start, on the
 leader's clock (`withhold::hold_cap`). A command applies in the first
 tick that starts at or after its apply point. A majority halted at a
-tick that applied no command is logged as the alarm
-`process_fault_unattributed`, and a growing count of
-`Commands::reversals` as a line on stderr.
+tick that applied no command is logged as `fault.unattributed` and
+sets `mfdk_replica_process_fault_unattributed` to 1, and a growing
+count of `Commands::reversals` is logged as `fault.reversal` and
+exported as `mfdk_replica_void_reversal_total`.
 
 ## The leader's verdict
 

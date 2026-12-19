@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mfdk_describe::describe::{ENVELOPE_HEADER_BYTES, Fill};
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
 use mfdk_describe::tick::{
-    InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source,
+    InputState, Inputs, Outcome, Outputs, Read, Records, Samples, SamplesMut, Source,
 };
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
 use mfdk_mxl::flow::{
@@ -1574,6 +1574,8 @@ pub struct Lane<'d, 'l, P, M> {
     pub(crate) margin: Arc<AtomicU64>,
     /// Held slots and silences whose lock was refused.
     unlocked: Arc<AtomicU64>,
+    /// Where `process` writes its metrics and log records.
+    pub(crate) records: Option<Box<dyn Records + Send>>,
 }
 
 /// The pull host's clock thread's end of an audio lane's commits: the
@@ -1816,6 +1818,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 .map(|c| Watch::new(tick_ns, c)),
             fence,
             foreign: None,
+            records: None,
             reports,
             dropped: dropped.clone(),
             links: Links {
@@ -1907,6 +1910,20 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 margin: need,
             });
         }
+    }
+
+    /// Hands `process` `records` for its metric writes and log records,
+    /// which [`Tick::metric`](mfdk_describe::tick::Tick::metric) and
+    /// [`Tick::log`](mfdk_describe::tick::Tick::log) reach on the tick
+    /// thread.
+    pub fn records(&mut self, records: Box<dyn Records + Send>) {
+        self.records = Some(records);
+    }
+
+    /// The margin in force, which every raise moves, read off RT without
+    /// the [`Report::Margin`] a full ring drops.
+    pub fn margin_in_force(&self) -> Arc<AtomicU64> {
+        self.margin.clone()
     }
 
     /// Watches the clock for steps at each wake of the lane's scheduler and

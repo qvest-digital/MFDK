@@ -12,6 +12,7 @@ publish = false
 libc = "0.2.191"
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-mxl = { path = "../mfdk-mxl" }
+mfdk-obs = { path = "../mfdk-obs" }
 mfdk-replica = { path = "../mfdk-replica" }
 mfdk-rt = { path = "../mfdk-rt" }
 mfdk-time = { path = "../mfdk-time" }

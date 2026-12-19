@@ -92,9 +92,9 @@ or when the flow appears or is created again, so a 48 kHz input on a
 50/1 domain reads 960 samples a tick. A rate at which a tick can hold no
 sample is refused. The opener sizes the input's silence for the rate,
 and the silence of an input that never opened a flow has no samples. An
-open the opener refuses is logged once per input and cause, as
-`mfdk: input <port>: its flow is not opened: <field> is <found>,
-expected <expected>`, and the input stays filled. A constant fill, of
+open the opener refuses is logged once per input and cause, as the
+`input.unopened` event `input <port>: its flow is not opened: <field>
+is <found>, expected <expected>`, and the input stays filled. A constant fill, of
 an input or an output, is the content `Component::constant` gives the
 port at start, one grain of its flow. The lane checks that an input's
 constant is not empty; it does not check it against the input's flow.
@@ -109,7 +109,7 @@ counts an audio input at the rate of its flow there then, and one whose
 flow is absent not at all. Each open of an audio input computes the
 input's floor at its flow's rate off the tick thread, and the lane
 raises M to it, never lowers it, from the tick after the open on,
-logged as `mfdk: input <port>: margin <us> us at its flow's rate`. The
+logged as the `input.margin` event. The
 outputs' W stays at the M of the start. The singleton does not measure
 its inputs' arrival or raise M from it, so an input that arrives later
 than M is filled on every tick. An output that follows an input's geometry is refused.
@@ -169,7 +169,8 @@ core may still hold it or have committed an output of it. The replica
 withdraws from that tick on, as for any tick it withholds, so the set
 sees the disagreement. A drop with an output committed is counted with
 the late answers: an answer that comes after the lane withheld its
-tick is counted when it commits, and the count goes to stderr, since
+tick is counted when it commits, in `replica.committed_late` and
+`mfdk_replica_committed_late_total`, since
 the contact core then holds that tick committed while its member flows
 hold INVALID. An audio output switches keys only at a tick that starts
 on a 1024-sample page boundary, and its ticks complete no unit, since
@@ -189,7 +190,8 @@ Slot 0 starts the set only on an empty store that never held the set's
 records. A store emptied in place, as a full one is before the exit 70,
 keeps a record that it held them, so slot 0 restarted on it does not
 start a second set of its own. It waits, in no configuration, for
-restart empty, which this version does not run, says so on stderr, and
+restart empty, which this version does not run, logs
+`replica.restart_wait`, and
 withholds every tick. A slot 0 pod on a new volume has no such record
 and starts the set again. A record that cannot be read ends the start
 with exit 1. A store left with records but no incarnation, by an exit
@@ -282,11 +284,12 @@ passed its last instant, past which the lane writes its fill, and under
 `rt.require: fifo` only while every thread that asked for SCHED_FIFO
 runs it. A tick counts as written once it was computed or filled and
 every output's write of it succeeded; a replica's withheld tick does
-not. The process writes `mfdk: ready` and `mfdk: not ready` to stderr
-as it changes. A singleton is not ready from a SIGTERM on, a replica
-from its departure's first `Wait`, `Write` or `Leave`. It also writes a
-line for the first failed write of a run of them and for ticks a
-singleton beyond its catch-up budget did not compute.
+not. The process logs the `readiness` event, `ready` or `not ready`, as it
+changes. A singleton is not ready from a SIGTERM on, a replica
+from its departure's first `Wait`, `Write` or `Leave`. It also logs
+`output.write_failed` for the first failed write of a run of them and
+`tick.gap` for ticks a singleton beyond its catch-up budget did not
+compute.
 
 ## SIGTERM
 
@@ -302,8 +305,10 @@ termination message naming the step; its flows stay until a later start
 collects them.
 
 A replica departs first ([Departures](departures.md#in-the-runtime)):
-it writes `mfdk: departing: <class>` and `mfdk: departure: <step>` as
-the step changes, `departure_gate_timeout` once the gate's wait ran out,
+it logs `departure.class`, `departing: <class>`, and `departure.step`,
+`departure: <step>`, as the step changes, counts
+`mfdk_replica_departure_gate_timeouts_total` once the gate's wait ran
+out,
 and stops the lane at `Leave`. Its release then has 10 s instead of
 `T_drain`, ending 1 s before the grace counted from the signal at the
 latest, and a `Leave` a deadline cut short exits 0 with a termination
@@ -320,6 +325,7 @@ message naming the step.
 | 75 | the MXL domain cannot be opened at start |
 | 78 | a start check refused the booking, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
 
-The message of every exit but a clean one goes to stderr and to
-`/dev/termination-log`, which Kubernetes shows as the container's last
-termination reason.
+The message of every exit but a clean one is logged as `exit.failed`
+and written to `/dev/termination-log`, which Kubernetes shows as the
+container's last termination reason. The log, the metrics and the ops
+listener are in [Observability](../reference/observability.md).

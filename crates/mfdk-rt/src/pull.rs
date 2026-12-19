@@ -440,6 +440,9 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             place,
         };
         let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
+        if let Some(records) = lane.records.as_deref() {
+            t = t.with_records(records);
+        }
         let mode = fpenv::is_set();
         let result = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)));
         if !(mode && fpenv::is_set()) && lane.schedule.profile() == Profile::Replicated {

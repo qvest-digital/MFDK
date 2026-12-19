@@ -1045,6 +1045,7 @@ dependencies = [
  "mxl-sys",
  "openraft",
  "rcgen",
+ "serde_json",
  "tokio",
  "tokio-rustls",
 ]
@@ -1056,12 +1057,14 @@ dependencies = [
  "libc",
  "mfdk",
  "mfdk-mxl",
+ "mfdk-obs",
  "mfdk-replica",
  "mfdk-rt",
  "mfdk-time",
  "mxl-sys",
  "openraft",
  "rcgen",
+ "serde_json",
  "tokio",
  "tokio-rustls",
 ]
@@ -1111,12 +1114,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-obs"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "mfdk-rt",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "mfdk-replica"
 version = "0.0.0"
 dependencies = [
  "heapless",
  "libc",
  "mfdk",
+ "mfdk-obs",
  "mfdk-rt",
  "mfdk-time",
  "openraft",
@@ -1153,6 +1168,7 @@ dependencies = [
  "mfdk",
  "mfdk-describe",
  "mfdk-mxl",
+ "mfdk-obs",
  "mfdk-replica",
  "mfdk-rt",
  "mfdk-time",

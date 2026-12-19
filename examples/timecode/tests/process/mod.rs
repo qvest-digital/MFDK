@@ -58,6 +58,8 @@ impl Booking {
                 ("MFDK_LOCK", format!("{DIR}/mfdk.lock.json")),
                 ("MFDK_CONFIG", dir.join("config").display().to_string()),
                 ("MFDK_MXL_DOMAIN", dir.join("mxl").display().to_string()),
+                // Engines of a set run side by side.
+                ("MFDK_OPS_LISTEN", "127.0.0.1:0".into()),
             ],
             dir,
         };
@@ -97,20 +99,38 @@ impl Drop for Booking {
     }
 }
 
-/// The process ended with exit 78 and said why on stderr.
+/// The process ended with exit 78 and said why in its `exit.failed`
+/// record.
 pub fn refused(out: &Output, why: &str) {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(78), "{stderr}");
-    assert!(stderr.contains(why), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(78), "{stdout}");
+    let exit = stdout
+        .lines()
+        .map(record)
+        .find(|r| r["event"] == "exit.failed");
+    let msg = exit.as_ref().and_then(|r| r["msg"].as_str());
+    assert!(msg.is_some_and(|m| m.contains(why)), "{stdout}");
 }
 
-/// The lines `child` writes to stderr, read on a thread of their own.
+/// A log line: one JSON object with the fields every record carries.
+fn record(line: &str) -> serde_json::Value {
+    let r: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+    for field in ["ts", "level", "event", "msg"] {
+        assert!(r[field].is_string(), "no {field}: {line}");
+    }
+    assert!(r["function"].is_string(), "no function: {line}");
+    r
+}
+
+/// The messages of the records `child` logs, each as `mfdk: <msg>`, read
+/// on a thread of their own.
 pub fn lines(child: &mut Child) -> Receiver<String> {
-    let stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let msg = format!("mfdk: {}", record(&line)["msg"].as_str().unwrap());
+            if tx.send(msg).is_err() {
                 break;
             }
         }
@@ -301,7 +321,7 @@ impl Set {
             self.engines
                 .iter()
                 .map(|b| {
-                    let mut child = b.command().stderr(Stdio::piped()).spawn().unwrap();
+                    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
                     let lines = lines(&mut child);
                     (child, lines)
                 })
@@ -453,7 +473,7 @@ pub struct Restarting<'s> {
     pub engines: Engines,
     /// Each exit seen: the engine's ordinal and its code.
     pub exits: Vec<(usize, Option<i32>)>,
-    /// What each engine said on stderr, over all its starts.
+    /// What each engine logged, over all its starts.
     pub said: Vec<String>,
 }
 
@@ -473,7 +493,7 @@ impl<'s> Restarting<'s> {
     pub fn tend(&mut self) {
         for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
             let status = child.try_wait().unwrap();
-            // An exited engine's stderr is at its end, so this returns.
+            // An exited engine's stdout is at its end, so this returns.
             let ended = |l: &Receiver<String>| status.is_some().then(|| l.iter().collect());
             let lines_now: Vec<String> = ended(said).unwrap_or_else(|| said.try_iter().collect());
             for l in lines_now {
@@ -497,7 +517,7 @@ impl<'s> Restarting<'s> {
             );
             let mut again = self.set.engines[k]
                 .command()
-                .stderr(Stdio::piped())
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
             *said = lines(&mut again);
@@ -515,7 +535,7 @@ impl<'s> Restarting<'s> {
         for (k, (child, said)) in self.engines.0.iter_mut().enumerate() {
             let code = wait(child, Duration::from_secs(25));
             if code != Some(0) {
-                // The engine exited, so its stderr is at its end.
+                // The engine exited, so its stdout is at its end.
                 said.iter().for_each(|l| self.said[k] += &(l + "\n"));
                 assert!(
                     past_budget(code, &self.said[k]),

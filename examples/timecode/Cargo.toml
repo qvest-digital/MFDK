@@ -12,6 +12,7 @@ mfdk = { path = "../../crates/mfdk" }
 [dev-dependencies]
 libc = "0.2.191"
 mfdk-mxl = { path = "../../crates/mfdk-mxl" }
+mfdk-obs = { path = "../../crates/mfdk-obs" }
 mfdk-replica = { path = "../../crates/mfdk-replica" }
 mfdk-rt = { path = "../../crates/mfdk-rt" }
 mfdk-time = { path = "../../crates/mfdk-time", features = ["harness"] }
@@ -21,5 +22,6 @@ openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
 # A set's instance CA and voter certificates, its witness and the API
 # server its engines read.
 rcgen = "0.14"
+serde_json = "1"
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
