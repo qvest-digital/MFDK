@@ -398,6 +398,7 @@ where
     let mut too_slow = false;
     // The boundary of the tick the last attempt's copy faulted in.
     let mut faulted = None;
+    let mut waits = None;
     loop {
         if !pause(wait, stop) || j.giver.closed() {
             return Ok(());
@@ -416,7 +417,13 @@ where
                 return Ok(());
             }
             Ok(Attempted::Stopped) => return Ok(()),
-            Ok(Attempted::Unseeded) => continue,
+            Ok(Attempted::Unseeded) => {
+                wait_on(&mut waits, Waits::Seed, || {
+                    "the store holds no snapshot to replay from and not the log from its start"
+                        .into()
+                });
+                continue;
+            }
             Ok(Attempted::Timeline) => return Err(Exit::error("no replayed tick on the timeline")),
             Err(failed) => failed,
         };
@@ -452,6 +459,10 @@ where
                 json!({"too_slow": too_slow}),
             );
         }
+        if !matches!(retry, Retry::Never) {
+            let cause = Waits::Failed(std::mem::discriminant(&failed));
+            wait_on(&mut waits, cause, || format!("{failed:?}"));
+        }
         match retry {
             Retry::Saved => {}
             Retry::After(after) => wait = after,
@@ -465,6 +476,31 @@ where
             }
         }
     }
+}
+
+/// What a join attempt waits on before it tries again.
+#[derive(PartialEq)]
+enum Waits {
+    /// A seed: [`Attempted::Unseeded`].
+    Seed,
+    /// The end of a failure of this kind.
+    Failed(std::mem::Discriminant<Failed>),
+}
+
+/// Logs what the join waits on once each time it changes, so a join that
+/// does not end says why; true when it logged.
+fn wait_on(last: &mut Option<Waits>, now: Waits, why: impl FnOnce() -> String) -> bool {
+    let changed = last.as_ref() != Some(&now);
+    if changed {
+        let why = why();
+        log::log(
+            events::REPLICA_JOIN_WAIT,
+            &format!("join waits: {why}"),
+            json!({"cause": why}),
+        );
+        *last = Some(now);
+    }
+    changed
 }
 
 /// How a join that retries no more ends: the process exits with the code
@@ -876,6 +912,25 @@ mod tests {
         let exit = given_up(Failed::Exit(admission)).unwrap_err();
         assert_eq!(exit.code, 70);
         assert!(given_up(Failed::Refused).is_ok());
+    }
+
+    // A join that keeps failing alike logs its cause once, and again each
+    // time the cause changes.
+    #[test]
+    fn a_join_logs_what_it_waits_on_once_per_change() {
+        let mut last = None;
+        let kind = |f: &Failed| Waits::Failed(std::mem::discriminant(f));
+        assert!(wait_on(&mut last, Waits::Seed, String::new));
+        assert!(!wait_on(&mut last, Waits::Seed, String::new));
+        assert!(wait_on(&mut last, kind(&Failed::NoCore), String::new));
+        assert!(!wait_on(&mut last, kind(&Failed::NoCore), String::new));
+        let fpenv = |tick| kind(&Failed::Fpenv { tick });
+        assert!(wait_on(&mut last, fpenv(3), String::new));
+        assert!(
+            !wait_on(&mut last, fpenv(4), String::new),
+            "the kind, not its fields"
+        );
+        assert!(wait_on(&mut last, Waits::Seed, String::new));
     }
 }
 
