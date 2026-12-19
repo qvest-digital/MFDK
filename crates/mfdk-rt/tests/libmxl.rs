@@ -3083,15 +3083,24 @@ fn a_stopped_input_repeats_and_a_recreated_one_is_reopened() {
         "{fates:?}"
     );
     // Ticks past the input's last grain repeat all of it, flagged by the
-    // step, and the last ticks read the recreated input.
+    // step. The opener reopens the input once its head stalled for the
+    // stall time: 2 s, 100 ticks at 50/1, from first + 10, so near
+    // first + 110. Ticks well past that read the new flow, so a reopen
+    // that stalls after its first grains fails. Which
+    // tick ends the run depends on when the threads run: one that reads
+    // late finds its grain, and the last good one, gone from the ring, and
+    // a repeat holds nothing since the reopen.
     let held = !(first + 9) as u8 & 0x7f | 0x80;
     assert!(
         seen.iter()
             .any(|&(tick, byte)| tick > first + 10 && byte == held),
         "{seen:?}"
     );
-    let &(last, byte) = seen.last().unwrap();
-    assert_eq!(byte, last as u8 & 0x7f, "tick {last}");
+    assert!(
+        seen.iter()
+            .any(|&(tick, byte)| tick >= first + 150 && byte == tick as u8 & 0x7f),
+        "{seen:?}"
+    );
 }
 
 // The function's thread pulls, runs and commits every tick, in order.
