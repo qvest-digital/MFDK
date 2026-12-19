@@ -818,7 +818,7 @@ where
                 descriptor: &booking.descriptor,
                 timing,
                 followed: followed.clone(),
-                authenticate: |_| None,
+                authenticate: std::sync::Arc::new(|_: &mfdk_api::HeaderMap| None),
                 fixed: fixed(&booking),
             };
             let r = replica::Replica::start(setup, |n| env::var(n).ok())?;

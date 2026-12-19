@@ -17,7 +17,9 @@
 //! ```
 //!
 //! [`Backend`] takes a checked request to the log and answers with its
-//! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener.
+//! record; [`serve`] answers HTTP/1.1 and HTTP/2 on a listener. An
+//! [`Authenticator`] says who sent each request and answers the GETs
+//! under `/auth/`.
 
 pub mod activation;
 pub mod openapi;
@@ -26,12 +28,13 @@ pub mod problem;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::{Method, Request as HttpRequest, Response, header};
+use hyper::{Method, Request as HttpRequest, Response, Uri, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use mfdk_describe::codec;
@@ -42,6 +45,7 @@ use mfdk_replica::entry::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+pub use hyper::header::HeaderMap;
 pub use problem::Problem;
 
 /// The most commands one connection may have unanswered.
@@ -384,6 +388,12 @@ impl Api {
     ) -> Response<Full<Bytes>> {
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or_default().to_owned();
+        if path.starts_with("/auth/")
+            && req.method() == Method::GET
+            && let Some(answer) = self.authenticate.sign_in(req.uri(), req.headers())
+        {
+            return answer.await;
+        }
         let Some(rest) = path.strip_prefix("/api/v1/") else {
             return problem(&Problem::new("not_found"));
         };
@@ -393,8 +403,11 @@ impl Api {
             false => not_allowed("GET"),
         };
         let is_get = method == Method::GET;
-        if is_get && let Err(p) = authorised((self.authenticate)(req.headers()), VIEWER_ROLE) {
-            return problem(&p);
+        if is_get {
+            let principal = self.authenticate.principal(&method, req.headers()).await;
+            if let Err(p) = authorised(principal, VIEWER_ROLE) {
+                return problem(&p);
+            }
         }
         match rest {
             "openapi.json" => get(is_get, self.openapi.clone()),
@@ -443,7 +456,7 @@ impl Api {
         target: &str,
     ) -> Response<Full<Bytes>> {
         let method = req.method().clone();
-        let principal = (self.authenticate)(req.headers());
+        let principal = self.authenticate.principal(&method, req.headers()).await;
         let key = match req.headers().get("idempotency-key").map(|k| k.to_str()) {
             None => None,
             Some(Ok(k)) if !k.is_empty() && k.len() <= MAX_KEY => Some(k.to_owned()),
@@ -536,9 +549,47 @@ const VIEWER_ROLE: &str = "viewer";
 /// The role a request that preempts a lock needs beside the command's.
 const PREEMPT_ROLE: &str = "preempt";
 
-/// Says who sent a request, from its headers, once it is authenticated;
-/// `None` for a request whose identity is not established.
-pub type Authenticate = fn(&header::HeaderMap) -> Option<Principal>;
+/// What an [`Authenticator`] answers with, later.
+pub type Answer<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Says who sent a request and serves sign-in.
+pub trait Authenticator: Send + Sync + 'static {
+    /// The sender of a request with `method` and `headers`, once its
+    /// identity is established; `None` otherwise.
+    fn principal<'a>(
+        &'a self,
+        method: &'a Method,
+        headers: &'a header::HeaderMap,
+    ) -> Answer<'a, Option<Principal>>;
+
+    /// The answer to a GET of `uri` under `/auth/`, or `None` where no
+    /// sign-in is served.
+    fn sign_in<'a>(
+        &'a self,
+        uri: &'a Uri,
+        headers: &'a header::HeaderMap,
+    ) -> Option<Answer<'a, Response<Full<Bytes>>>> {
+        let _ = (uri, headers);
+        None
+    }
+}
+
+/// A function of the headers alone, which serves no sign-in.
+impl<F> Authenticator for F
+where
+    F: Fn(&header::HeaderMap) -> Option<Principal> + Send + Sync + 'static,
+{
+    fn principal<'a>(
+        &'a self,
+        _: &'a Method,
+        headers: &'a header::HeaderMap,
+    ) -> Answer<'a, Option<Principal>> {
+        Box::pin(std::future::ready(self(headers)))
+    }
+}
+
+/// The [`Authenticator`] of an [`Api`].
+pub type Authenticate = Arc<dyn Authenticator>;
 
 /// Whether `principal` holds `role`, or a role that holds it.
 fn holds(principal: &Principal, role: &str) -> bool {

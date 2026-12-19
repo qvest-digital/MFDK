@@ -4,7 +4,13 @@ const DESCRIPTOR: &str = include_str!("../../../examples/timecode/mfdk.descripto
 
 fn api() -> Api {
     let descriptor: Value = serde_json::from_str(DESCRIPTOR).unwrap();
-    Api::new(&descriptor, "tcgen", "sha256:00", |_| None).unwrap()
+    Api::new(
+        &descriptor,
+        "tcgen",
+        "sha256:00",
+        std::sync::Arc::new(|_: &hyper::HeaderMap| None),
+    )
+    .unwrap()
 }
 
 /// A principal holding `roles`.
@@ -249,7 +255,13 @@ fn a_request_is_held_to_the_declared_timing() {
     let timing = &mut descriptor["components"][0]["commands"]["jam"]["timing"];
     timing["modes"] = json!(["absolute"]);
     timing["late"] = json!("reject");
-    let api = Api::new(&descriptor, "tcgen", "sha256:00", |_| None).unwrap();
+    let api = Api::new(
+        &descriptor,
+        "tcgen",
+        "sha256:00",
+        std::sync::Arc::new(|_: &hyper::HeaderMap| None),
+    )
+    .unwrap();
     let request = |body: &str| api.request("jam", body.as_bytes(), None, operator());
     let code = |body: &str| request(body).unwrap_err().code;
     assert_eq!(code(r#"{"args": {"tc_frames": 1}}"#), "schema");

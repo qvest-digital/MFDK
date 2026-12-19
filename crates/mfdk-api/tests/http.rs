@@ -118,7 +118,7 @@ async fn start(fake: Fake) -> (String, Arc<Fake>) {
             ..Principal::default()
         })
     };
-    start_as(fake, operator).await
+    start_as(fake, Arc::new(operator)).await
 }
 
 async fn start_as(fake: Fake, authenticate: mfdk_api::Authenticate) -> (String, Arc<Fake>) {
@@ -421,7 +421,7 @@ async fn the_65th_unanswered_command_on_a_connection_is_refused() {
 // refused 401 before they reach the backend; a read needs `viewer`.
 #[tokio::test]
 async fn a_write_without_an_identity_is_refused() {
-    let (addr, _) = start_as(Fake::default(), |_| None).await;
+    let (addr, _) = start_as(Fake::default(), Arc::new(|_: &hyper::HeaderMap| None)).await;
     let body = r#"{"args": {"tc_frames": 1}}"#;
     let r = call(&addr, "POST", "/api/v1/commands/jam", &[], body).await;
     assert_eq!(
@@ -441,7 +441,7 @@ async fn a_write_without_an_identity_is_refused() {
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
     }
     let nobody = |_: &hyper::HeaderMap| Some(Principal::default());
-    let (addr, _) = start_as(Fake::default(), nobody).await;
+    let (addr, _) = start_as(Fake::default(), Arc::new(nobody)).await;
     let r = call(&addr, "GET", one, &[], "").await;
     assert_eq!(
         (r.status, &r.body["code"]),
