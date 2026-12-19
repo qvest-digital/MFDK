@@ -6,15 +6,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use mfdk_api::{Api, Backend, Cursor, IN_FLIGHT, Problem, Record, Status, serve};
-use mfdk_replica::entry::{CommandId, Principal, Request, Requested};
+use mfdk_api::{Api, Backend, Cursor, Delta, IN_FLIGHT, Problem, Record, Status, serve};
+use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Request, Requested};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio_tungstenite::tungstenite::Message;
 
 const DESCRIPTOR: &str = include_str!("../../../examples/timecode/mfdk.descriptor.json");
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -28,6 +30,10 @@ struct Fake {
     arrived: AtomicUsize,
     seen: Mutex<Vec<(Request, bool)>>,
     cursor: Mutex<Option<Option<Cursor>>>,
+    /// The view's changes after [`CURSOR`], which [`Backend::since`]
+    /// answers from, and the count of their pushes.
+    deltas: Mutex<Vec<Delta>>,
+    steps: tokio::sync::watch::Sender<u64>,
     cancel_keys: Mutex<Vec<Option<String>>>,
 }
 
@@ -97,7 +103,31 @@ impl Backend for Fake {
 
     async fn state(&self, min_cursor: Option<Cursor>) -> Result<Value, Problem> {
         *self.cursor.lock().unwrap() = Some(min_cursor);
+        if min_cursor.is_some_and(|c| c.at == u64::MAX) {
+            return Err(Problem::new("not_applied"));
+        }
         Ok(json!({"cursor": CURSOR, "view": {}}))
+    }
+
+    fn since(&self, cursor: &Cursor) -> Option<Vec<Delta>> {
+        let deltas = self.deltas.lock().unwrap().clone();
+        if *cursor == Cursor::parse(CURSOR).unwrap() {
+            return Some(deltas);
+        }
+        let i = deltas.iter().position(|d| d.cursor == *cursor)?;
+        Some(deltas[i + 1..].to_vec())
+    }
+
+    fn steps(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.steps.subscribe()
+    }
+
+    fn welcome(&self) -> Value {
+        json!({"replica": 1, "tai": "1:0"})
+    }
+
+    fn status(&self) -> Value {
+        json!({"replica": 1, "leader": true, "halted": false})
     }
 
     fn time(&self) -> Value {
@@ -465,4 +495,203 @@ async fn every_answer_names_sign_in_off() {
     let (addr, _) = start(Fake::default()).await;
     let r = call(&addr, "GET", "/api/v1/state", &[], "").await;
     assert!(r.headers.get(mfdk_api::AUTH_HEADER).is_none());
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+/// A stream on a connection of its own, before its `hello`.
+async fn upgraded(addr: &str) -> Ws {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (ws, _) = tokio_tungstenite::client_async(format!("ws://{addr}/api/v1/ws"), tcp)
+        .await
+        .unwrap();
+    ws
+}
+
+/// A stream on a connection of its own, past its `hello`.
+async fn stream(addr: &str, hello: Value) -> Ws {
+    let mut ws = upgraded(addr).await;
+    ws.send(Message::text(hello.to_string())).await.unwrap();
+    ws
+}
+
+/// The next message but a ping, which it answers, or the close code as
+/// `{"close": code}`.
+async fn next(ws: &mut Ws) -> Value {
+    loop {
+        let message = received(ws).await;
+        if message["type"] != "ping" {
+            return message;
+        }
+        let pong = json!({"type": "pong", "t": message["t"]});
+        ws.send(Message::text(pong.to_string())).await.unwrap();
+    }
+}
+
+/// The next message, or the close code as `{"close": code}`.
+async fn received(ws: &mut Ws) -> Value {
+    loop {
+        let message = tokio::time::timeout(DEADLINE, ws.next()).await.unwrap();
+        match message {
+            Some(Ok(Message::Text(t))) => return serde_json::from_str(&t).unwrap(),
+            Some(Ok(Message::Close(frame))) => {
+                let code = frame.map(|f| u16::from(f.code));
+                return json!({"close": code});
+            }
+            Some(Ok(_)) => {}
+            other => panic!("the stream ended: {other:?}"),
+        }
+    }
+}
+
+fn delta(at: u64, ops: Value) -> Delta {
+    Delta {
+        cursor: Cursor {
+            epoch: 7,
+            at,
+            hash: at,
+        },
+        ops: serde_json::from_value(ops).unwrap(),
+        entries: vec![CommandId([1; 16])],
+    }
+}
+
+// A stream opens with its welcome and status and a snapshot of the view,
+// then sends each change of the view as a delta under its cursor; a
+// change that leaves the view as it was sends nothing. A ping is
+// answered by a pong.
+#[tokio::test]
+async fn a_stream_sends_a_snapshot_then_each_change() {
+    let (addr, fake) = start(Fake::default()).await;
+    let mut ws = stream(&addr, json!({"type": "hello", "v": 1})).await;
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "welcome", "v": 1, "replica": 1, "tai": "1:0"})
+    );
+    assert_eq!(next(&mut ws).await["type"], "status");
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "snapshot", "cursor": CURSOR, "view": {}})
+    );
+    let op = json!([{"op": "replace", "path": "/state/v", "value": 2}]);
+    *fake.deltas.lock().unwrap() = vec![delta(101, json!([])), delta(102, op.clone())];
+    fake.steps.send_modify(|s| *s += 1);
+    let d = next(&mut ws).await;
+    assert_eq!(d["type"], "delta");
+    assert_eq!(d["cursor"], delta(102, json!([])).cursor.to_string());
+    assert_eq!((&d["applyAt"], &d["ops"]), (&json!("0:102"), &op));
+    assert_eq!(
+        d["entries"],
+        json!([mfdk_api::id_string(CommandId([1; 16]))])
+    );
+    ws.send(Message::text(r#"{"type": "ping", "t": 5}"#))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut ws).await, json!({"type": "pong", "t": 5}));
+}
+
+// A hello naming a cursor the replica holds is answered by `resume` and
+// the changes after it; any other cursor takes a snapshot, and one the
+// replica's view does not reach is `behind`, closed 4002. A stream of the
+// view topic alone gets no status.
+#[tokio::test]
+async fn a_stream_resumes_from_a_cursor_the_replica_holds() {
+    let (addr, fake) = start(Fake::default()).await;
+    let op = json!([{"op": "add", "path": "/state/w", "value": 1}]);
+    *fake.deltas.lock().unwrap() = vec![delta(101, op.clone())];
+    let hello =
+        |resume: String| json!({"type": "hello", "v": 1, "topics": ["view"], "resume": resume});
+    let mut ws = stream(&addr, hello(CURSOR.into())).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "resume", "from": CURSOR})
+    );
+    assert_eq!(next(&mut ws).await["ops"], op);
+    let other = Cursor {
+        at: 5,
+        ..Cursor::parse(CURSOR).unwrap()
+    };
+    let mut ws = stream(&addr, hello(other.to_string())).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    assert_eq!(next(&mut ws).await["type"], "snapshot");
+    let ahead = Cursor {
+        at: u64::MAX,
+        ..other
+    };
+    let mut ws = stream(&addr, hello(ahead.to_string())).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    assert_eq!(next(&mut ws).await, json!({"type": "behind"}));
+    assert_eq!(next(&mut ws).await, json!({"close": 4002}));
+}
+
+// A hello of another version, or naming a topic not offered, closes
+// 4004; an upgrade without the viewer role completes and closes 4003 at
+// once, which a browser can read where a refused handshake is only 1006,
+// and a request that is no upgrade is malformed.
+#[tokio::test]
+async fn a_stream_refused_closes_with_its_code() {
+    let (addr, _) = start(Fake::default()).await;
+    for hello in [
+        json!({"type": "hello", "v": 2}),
+        json!({"type": "hello", "v": 1, "topics": ["telemetry:level"]}),
+    ] {
+        let mut ws = stream(&addr, hello).await;
+        assert_eq!(next(&mut ws).await, json!({"close": 4004}));
+    }
+    let r = call(&addr, "GET", "/api/v1/ws", &[], "").await;
+    assert_eq!(
+        (r.status, &r.body["code"]),
+        (StatusCode::BAD_REQUEST, &json!("malformed"))
+    );
+    let nobody = |_: &hyper::HeaderMap| None;
+    let (addr, _) = start_as(Fake::default(), Arc::new(nobody)).await;
+    let mut ws = upgraded(&addr).await;
+    assert_eq!(received(&mut ws).await, json!({"close": 4003}));
+}
+
+// A stream holds nothing for a client that does not take part: one that
+// sends no hello within the send bound closes 4004, one that leaves the
+// replica's ping unanswered until the next 4002, and a message longer
+// than any a client sends 1009.
+#[tokio::test]
+async fn a_stream_closes_on_a_client_that_does_not_take_part() {
+    let (addr, _) = start(Fake::default()).await;
+    let silent = json!({"type": "hello", "v": 1, "topics": []});
+    let idle = async {
+        let mut ws = upgraded(&addr).await;
+        assert_eq!(received(&mut ws).await, json!({"close": 4004}));
+    };
+    let deaf = async {
+        let mut ws = stream(&addr, silent.clone()).await;
+        assert_eq!(received(&mut ws).await["type"], "welcome");
+        assert_eq!(received(&mut ws).await, json!({"type": "ping", "t": 1}));
+        assert_eq!(received(&mut ws).await, json!({"close": 4002}));
+    };
+    let answering = async {
+        let mut ws = stream(&addr, silent.clone()).await;
+        assert_eq!(received(&mut ws).await["type"], "welcome");
+        for t in 1..=2 {
+            assert_eq!(received(&mut ws).await, json!({"type": "ping", "t": t}));
+            let pong = json!({"type": "pong", "t": t}).to_string();
+            ws.send(Message::text(pong)).await.unwrap();
+        }
+    };
+    // A hello padded to the envelope's size, and to one byte more.
+    let padded = |extra| {
+        let mut hello = json!({"type": "hello", "v": 1, "topics": [], "pad": ""});
+        let pad = MAX_ENVELOPE - hello.to_string().len() + extra;
+        hello["pad"] = json!("x".repeat(pad));
+        assert_eq!(hello.to_string().len(), MAX_ENVELOPE + extra);
+        hello
+    };
+    let largest = async {
+        let mut ws = stream(&addr, padded(0)).await;
+        assert_eq!(received(&mut ws).await["type"], "welcome");
+    };
+    let oversize = async {
+        let mut ws = stream(&addr, padded(1)).await;
+        assert_eq!(received(&mut ws).await, json!({"close": 1009}));
+    };
+    tokio::join!(idle, deaf, answering, largest, oversize);
 }

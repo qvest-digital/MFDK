@@ -65,7 +65,8 @@ a part works; reference pages list what it holds.
 - [Observability](reference/observability.md): probes, status pages,
   metrics, the JSON log, dashboards and alert rules.
 - [Command HTTP API](reference/http-api.md): the routes, the checks
-  before the log, the problem registry and the OpenAPI document.
+  before the log, the problem registry, the OpenAPI document and the
+  view stream.
 
 ## Internals
 

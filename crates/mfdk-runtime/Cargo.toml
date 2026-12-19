@@ -39,3 +39,6 @@ rcgen = "0.14"
 tempfile = "3"
 # The API server a remedy test reads, and a paused clock.
 tokio = { version = "1", features = ["io-util", "macros", "test-util"] }
+# A client of the view stream.
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
