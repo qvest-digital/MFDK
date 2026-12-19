@@ -1117,12 +1117,14 @@ dependencies = [
 name = "mfdk-api"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "http-body-util",
  "hyper",
  "hyper-util",
  "jsonschema",
  "mfdk-describe",
  "mfdk-replica",
+ "ring",
  "serde_json",
  "tokio",
 ]

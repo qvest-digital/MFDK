@@ -8,12 +8,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64 = "0.23"
 http-body-util = "0.1.5"
 hyper = { version = "1.13", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.22", features = ["http1", "http2", "server-auto", "tokio"] }
 jsonschema = { version = "0.66", default-features = false }
 mfdk-describe = { path = "../mfdk-describe" }
 mfdk-replica = { path = "../mfdk-replica" }
+ring = "0.17"
 serde_json = "1"
 tokio = { version = "1", features = ["net", "rt"] }
 

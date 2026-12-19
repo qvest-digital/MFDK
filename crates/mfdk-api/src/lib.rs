@@ -22,6 +22,7 @@
 //! under `/auth/`.
 
 pub mod activation;
+pub mod oidc;
 pub mod openapi;
 pub mod problem;
 
