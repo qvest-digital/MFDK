@@ -401,11 +401,12 @@ typedef struct mfdk_runtime_config {
  * domain; the reason is logged as c_abi.refused. */
 mfdk_status mfdk_runtime_create(const mfdk_runtime_config* config, mfdk_runtime** out);
 /* [main] Runs the function until a SIGTERM, or golden mode with
- * --mfdk-golden, or prints the descriptor with --mfdk-describe, reading
- * the process's arguments. Writes the code the process exits with.
- * Runs a hard-rt domain only: MFDK_ERR_STATE for another, logged as
- * c_abi.refused with the call that runs it, unless in golden mode or
- * printing the descriptor. */
+ * --mfdk-golden, or prints the descriptor with --mfdk-describe, or runs
+ * the image self-check with --mfdk-selfcheck, reading the process's
+ * arguments. Writes the code the process exits with. Runs a hard-rt
+ * domain only: MFDK_ERR_STATE for another, logged as c_abi.refused with
+ * the call that runs it, unless in golden mode, printing the descriptor
+ * or running the self-check. */
 mfdk_status mfdk_runtime_run(mfdk_runtime* rt, int32_t* exit_code);
 /* The soft-rt pull host. body is the function's loop: it takes each tick
  * with mfdk_pull_next, runs process with mfdk_pull_run and commits with

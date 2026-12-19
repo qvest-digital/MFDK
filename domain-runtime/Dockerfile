@@ -90,7 +90,9 @@ RUN licences=/out/opt/mxl/share/licenses \
 
 ARG LIBMXL_COMMIT
 COPY key.sh /usr/local/bin/domain-runtime-key
-RUN mkdir -p /out/opt/mxl/share/mfdk \
+# Stripped of its symbol table first, so the key names the shipped bytes.
+RUN find /out/opt/mxl/lib -maxdepth 1 -type f -name 'libmxl.so*' -exec strip --strip-unneeded {} + \
+ && mkdir -p /out/opt/mxl/share/mfdk \
  && domain-runtime-key "$LIBMXL_COMMIT" /out/opt/mxl/lib > /out/opt/mxl/share/mfdk/domain-runtime-key
 
 

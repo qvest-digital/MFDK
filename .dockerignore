@@ -1,0 +1,7 @@
+# images/Dockerfile builds from the repository; build output and the
+# state of checkouts and agents stay out of its context.
+.git
+.claude
+.omc
+target
+graphify-out

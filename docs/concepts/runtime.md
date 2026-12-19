@@ -11,6 +11,7 @@ outputs and families as a singleton, or as an engine of a lockstep or
 ```text
 main thread                         other threads
   --mfdk-describe: print, exit 0
+  --mfdk-selfcheck: the image checks, exit 0 or 78
   block SIGTERM, SIGINT, SIGHUP
   start checks             exit 78
   extensions: configure ... start      exit 75 or 78
@@ -43,6 +44,10 @@ main thread                         other threads
 `<binary> --mfdk-describe` prints the descriptor the binary links, in
 its canonical bytes, and exits 0. It reads no environment and loads no
 libmxl.
+
+`<binary> --mfdk-selfcheck` runs the checks of the image smoke in the
+binary's image and exits 0, or 78 naming the step that failed:
+[Images](../reference/images.md#self-check).
 
 ## Start checks
 

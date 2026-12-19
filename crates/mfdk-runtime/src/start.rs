@@ -141,36 +141,7 @@ pub fn check<F: Component>(
     let path = |name: &str, default: &str| PathBuf::from(var(name).unwrap_or(default.into()));
     let file = |p: &Path| read(p).map_err(|e| Exit::refused(format!("{}: {e}", p.display())));
     let lock = path("MFDK_LOCK", LOCK);
-    let pins = check_lock(&file(&lock)?, &bytes).map_err(|_| {
-        Exit::refused(format!(
-            "{} is not the lock of this binary's descriptor",
-            lock.display()
-        ))
-    })?;
-    let linked = extensions::<F>();
-    for e in &linked {
-        let (Some(version), pin) = (e.version_of(), pins.get(e.name())) else {
-            continue;
-        };
-        if pin.map(|p| p.version.as_str()) != Some(version) {
-            return Err(Exit::refused(format!(
-                "{}: extension {} is not pinned at {version}, the version this binary links",
-                lock.display(),
-                e.name()
-            )));
-        }
-    }
-    let versioned = |name: &String| {
-        linked
-            .iter()
-            .any(|e| e.name() == name && e.version_of().is_some())
-    };
-    if let Some(name) = pins.keys().find(|name| !versioned(name)) {
-        return Err(Exit::refused(format!(
-            "{}: pins extension {name}, which this binary links no version of",
-            lock.display()
-        )));
-    }
+    let pins = locked::<F>(&lock, &file(&lock)?, &bytes)?;
     let component = &descriptor["components"][0];
     let mode_var = need("MFDK_MODE")?;
     let config_dir = path("MFDK_CONFIG", CONFIG_DIR);
@@ -233,6 +204,48 @@ pub fn check<F: Component>(
         replica,
         pins,
     })
+}
+
+/// The extension pins of `lock`, the bytes of the lock at `path`. Refuses,
+/// exit 78, a lock that is not the lock of the descriptor whose bytes are
+/// `bytes`, that does not pin an extension at the version the binary
+/// links, or that pins one it links no version of.
+pub fn locked<F: Component>(
+    path: &Path,
+    lock: &[u8],
+    bytes: &[u8],
+) -> Result<BTreeMap<String, ExtensionPin>, Exit> {
+    let pins = check_lock(lock, bytes).map_err(|_| {
+        Exit::refused(format!(
+            "{} is not the lock of this binary's descriptor",
+            path.display()
+        ))
+    })?;
+    let linked = extensions::<F>();
+    for e in &linked {
+        let (Some(version), pin) = (e.version_of(), pins.get(e.name())) else {
+            continue;
+        };
+        if pin.map(|p| p.version.as_str()) != Some(version) {
+            return Err(Exit::refused(format!(
+                "{}: extension {} is not pinned at {version}, the version this binary links",
+                path.display(),
+                e.name()
+            )));
+        }
+    }
+    let versioned = |name: &String| {
+        linked
+            .iter()
+            .any(|e| e.name() == name && e.version_of().is_some())
+    };
+    if let Some(name) = pins.keys().find(|name| !versioned(name)) {
+        return Err(Exit::refused(format!(
+            "{}: pins extension {name}, which this binary links no version of",
+            path.display()
+        )));
+    }
+    Ok(pins)
 }
 
 /// The replica of a redundant booking: the engine count `MFDK_ENGINES`

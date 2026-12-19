@@ -25,7 +25,9 @@
 //! leaves once it committed; it writes nothing, so it waits for no A.
 //!
 //! `mfdk-witness --mfdk-gate ...` runs the roll gate instead
-//! ([`mfdk_obs::gate`]).
+//! ([`mfdk_obs::gate`]). `mfdk-witness --mfdk-selfcheck` resolves a name
+//! and serves `/livez` once, then exits 0, or 78 naming the failed step
+//! ([`mfdk_obs::selfcheck`]).
 //!
 //! Exit codes: 0 once departed, with a termination message naming a step
 //! a deadline cut short; 78 for a configuration, store or wire version it
@@ -42,6 +44,7 @@ use std::{mem, ptr};
 use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{events, log};
 use mfdk_obs::metrics::{Counter, Gauge, OneOf, Registry};
+use mfdk_obs::selfcheck;
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Kube;
@@ -339,6 +342,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some(mfdk_obs::gate::GATE) {
         return mfdk_obs::gate::main(&args[2..]).into();
+    }
+    if args.get(1).map(String::as_str) == Some(selfcheck::FLAG) {
+        let routes = Arc::new(Health::default()).routes(Arc::new(Registry::new()));
+        return match selfcheck::resolver().and_then(|()| selfcheck::livez(routes)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((step, why)) => refuse(78, &format!("{step}: {why}")),
+        };
     }
     let env = |n| std::env::var(n).unwrap_or_default();
     mfdk_obs::log::context(&[

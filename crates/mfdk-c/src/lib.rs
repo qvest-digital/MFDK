@@ -303,13 +303,13 @@ fn domains(bytes: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether the process runs golden mode, prints the descriptor or runs
-/// the roll gate, which both entry points do for a function of any
-/// execution class.
+/// Whether the process runs golden mode, prints the descriptor, runs the
+/// roll gate or its self-check, which both entry points do for a function
+/// of any execution class.
 fn offline() -> bool {
     matches!(
         std::env::args().nth(1).as_deref(),
-        Some("--mfdk-golden" | "--mfdk-describe" | "--mfdk-gate")
+        Some("--mfdk-golden" | "--mfdk-describe" | "--mfdk-gate" | "--mfdk-selfcheck")
     )
 }
 
