@@ -45,14 +45,20 @@ A fault that kills the process on a thread that holds a slot of the
 record is recorded before the process exits, in a file a container
 restart keeps (`mfdk_rt::fault::Record`). Every thread that runs the
 function's code records its crashes: it arms a slot once and enters each
-call on it. The start thread enters the first `derive` of the loaded
-state. The reducer thread enters each `reduce` and subsequent `derive`
-of a replica or singleton. A hard-rt tick thread enters each `process`.
+call on it. No other thread holds a slot.
 
 The first `derive` runs before the start tick is chosen. Its record
 names the loaded state's boundary and last command, with no commands
 applied by the call. A restart with any fault on file skips this call
 so the reducer can halt on the record before deriving again.
+
+| Thread | Of | Calls entered |
+|---|---|---|
+| start thread | a replica or a singleton | first `derive` of the loaded state |
+| reducer thread | a replica or a singleton | `reduce`, `derive` |
+| tick thread | a hard-rt domain | `process` |
+| pull thread | a soft-rt pull domain | `process` |
+| replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process` |
 
 The caller takes these steps:
 
