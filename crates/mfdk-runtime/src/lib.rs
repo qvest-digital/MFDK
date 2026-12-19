@@ -1621,7 +1621,12 @@ where
             // answers as its last readiness line says.
             obs.health.set_ready(probed);
             report_ready(is_ready);
-            if !matches!(obs.lifecycle(), Some("draining" | "restart_wait")) {
+            // Slot 0 waits in restart_wait until the set adds it.
+            let added = replica
+                .as_ref()
+                .is_some_and(|(r, _)| r.exchange.with(|c, _| c.member(r.id)));
+            let waiting = obs.lifecycle() == Some("restart_wait") && !added;
+            if obs.lifecycle() != Some("draining") && !waiting {
                 obs.set_lifecycle(match () {
                     _ if is_ready => "producing",
                     _ if was_withdrawn => "fence_held",

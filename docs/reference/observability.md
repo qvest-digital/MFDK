@@ -120,6 +120,7 @@ stateDiagram-v2
     producing --> clock_unverified
     producing --> fence_held
     starting --> restart_wait: slot 0 on an empty store, marker present or a ballot held
+    restart_wait --> starting: the set adds it
     producing --> draining: signal
     starting --> draining: signal
 ```
