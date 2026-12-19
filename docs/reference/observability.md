@@ -70,7 +70,7 @@ each change of what it answers:
 ```mermaid
 stateDiagram-v2
     [*] --> not_ready
-    not_ready --> ready: ready
+    not_ready --> ready: ready, a replica with a majority of the booked voters
     ready --> unhealthy: not ready, or a replica out of majority contact
     unhealthy --> ready: healthy again
     unhealthy --> out: unhealthy for T_unready, 5 s

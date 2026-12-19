@@ -256,6 +256,8 @@ pub struct Contact {
     /// The seq and send time of each report sent, by seq modulo the length.
     sent: Box<[(u64, u64); SENT]>,
     peers: Vec<Peer>,
+    /// How many voters the booking holds, this one included.
+    booked: usize,
     /// In (apply point, log index) order.
     known: Vec<Known>,
     committed: Option<LogId<NodeId>>,
@@ -372,6 +374,7 @@ impl Contact {
             stepped_seq: 0,
             sent: Box::new([(0, 0); SENT]),
             peers: Vec::with_capacity(crate::report::HEARD),
+            booked: 1,
             known: Vec::with_capacity(KNOWN),
             committed: None,
             floor: None,
@@ -712,6 +715,12 @@ impl Contact {
 
     pub fn set_ready(&mut self, ready: bool) {
         self.own.ready = ready;
+    }
+
+    /// How many voters the booking holds, this one included: engines and
+    /// the witness.
+    pub fn set_booked(&mut self, voters: usize) {
+        self.booked = voters;
     }
 
     /// This engine's compatibility key, the versions it is built under and
@@ -2055,6 +2064,15 @@ impl Contact {
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
     }
 
+    /// Whether the voters this one heard directly within w of `now`, itself
+    /// included, are a majority of the booked voters. A voter turns ready
+    /// only then: a group's first configuration holds slot 0 alone, in
+    /// majority contact of itself.
+    pub fn booked_majority(&self, now: u64) -> bool {
+        let heard = (self.peers.iter()).filter(|p| p.id != self.me && self.in_contact(p.id, now));
+        2 * (1 + heard.count()) > self.booked
+    }
+
     /// Whether this voter heard `voter` directly within w of `now`; itself
     /// always.
     pub fn in_contact(&self, voter: NodeId, now: u64) -> bool {
@@ -3331,6 +3349,33 @@ mod tests {
         cs[1].depart(Some(Class::Resync), true);
         assert!(!cs[1].rebuild(40 * MS), "it leaves");
         assert!(cs[2].rebuild(40 * MS));
+    }
+
+    // A voter turns ready only in contact with a majority of the booked
+    // voters. Slot 0 in a group of one is in majority contact of that
+    // configuration and short of the booking's, at three voters (N = 3 or
+    // 2 + W) and at five; a second voter heard makes two of three, and
+    // five need three.
+    #[test]
+    fn a_lone_first_voter_is_short_of_a_booked_majority() {
+        for booked in [3, 5] {
+            for heard in 1..=booked {
+                let mut cs = mesh(booked);
+                cs.iter_mut().for_each(|c| c.set_booked(booked as usize));
+                if heard == 1 {
+                    cs[0].set_config(config(&[&[1]]), &[]);
+                }
+                rounds(&mut cs[..heard as usize], 0, 20 * MS, &[]);
+                if heard == 1 {
+                    assert!(cs[0].majority_contact(20 * MS));
+                }
+                assert_eq!(
+                    cs[0].booked_majority(20 * MS),
+                    2 * heard > booked,
+                    "{heard} of {booked} heard"
+                );
+            }
+        }
     }
 
     // A core comes from a built engine of the joiner's key and config

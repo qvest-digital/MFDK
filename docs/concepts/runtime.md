@@ -210,8 +210,11 @@ records at its start, or slot 0 that found the bootstrap marker. A
 singleton has no store, so it waits on every start. A replica is ready
 only in majority contact. From its first ready on, a process keeps
 `/readyz` through T_unready ([The witness](witness.md#readiness))
-unhealthy, so it stays ready
-while the lane builds and starts.
+unhealthy, so it stays ready while the lane builds and starts. A replica
+first turns ready only once the voters it hears directly, itself
+included, are a majority of the booked voters: slot 0 leads and commits
+in the group of one it forms, and is not ready before its first
+promotion puts a second voter in contact.
 
 Once the build is recorded the start stays held, for `lane_building`,
 until every output has written its first tick: `startHold` names the
