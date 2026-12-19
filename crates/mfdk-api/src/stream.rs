@@ -27,12 +27,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request as HttpRequest, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use mfdk_replica::entry::MAX_ENVELOPE;
+use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Via};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
@@ -43,11 +44,12 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::activation::format_time;
 use crate::{
-    Admission, Api, Backend, Cursor, Pending, Problem, Status, VIEWER_ROLE, authorised, id_string,
-    problem,
+    Admission, Api, Audit, Backend, Cursor, IN_FLIGHT, MAX_KEY, Pending, Problem, Record, Status,
+    VIEWER_ROLE, authorised, id_string, parse_id, problem,
 };
 use mfdk_describe::codec;
-use mfdk_replica::entry::CommandId;
+use std::future::Future;
+use std::pin::Pin;
 
 /// The stream protocol's version.
 pub const VERSION: u64 = 1;
@@ -110,10 +112,10 @@ pub(crate) fn upgrade<B: Backend>(
             .max_frame_size(Some(MAX_ENVELOPE));
         let io = TokioIo::new(upgraded);
         let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
-        let principal = api.authenticate.principal(&method, &headers).await;
-        let end = match authorised(principal, VIEWER_ROLE) {
-            Ok(_) => run(&mut ws, &api, &*backend).await,
-            Err(_) => End::Close(4003),
+        let who = (method, headers);
+        let end = match sender(&api, &who).await {
+            Ok(_) => run(&mut ws, &api, &*backend, &who).await,
+            Err(end) => end,
         };
         if let End::Close(code) = end {
             let frame = CloseFrame {
@@ -173,11 +175,12 @@ async fn run<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     api: &Api,
     backend: &B,
+    who: &Who,
 ) -> End {
     if leaving(&backend.status()) {
         return End::Close(4005);
     }
-    match serve(ws, api, backend).await {
+    match serve(ws, api, backend, who).await {
         Ok(never) => match never {},
         Err(end) => end,
     }
@@ -187,6 +190,7 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     api: &Api,
     backend: &B,
+    who: &Who,
 ) -> Result<std::convert::Infallible, End> {
     let hello = tokio::time::timeout(SEND, receive(ws))
         .await
@@ -235,6 +239,7 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING, PING);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut pinged, mut unanswered) = (0u64, false);
+    let mut calls = FuturesUnordered::new();
     loop {
         // A message the client sent is read before a ping falls due.
         tokio::select! {
@@ -245,8 +250,22 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
                     Some("ping") => send(ws, json!({"type": "pong", "t": message["t"]})).await?,
                     Some("pong") if message["t"] == pinged => unanswered = false,
                     Some("pong") => {}
+                    Some("command" | "cancel") if calls.len() >= IN_FLIGHT => {
+                        let p = Problem::new("too_many_in_flight");
+                        send(ws, json!({"type": "problem", "id": message["id"], "problem": p.body()})).await?;
+                    }
+                    Some("command" | "cancel") => match call(api, backend, &message, &sender(api, who).await?) {
+                        Ok(call) => calls.push(call),
+                        Err(p) => {
+                            send(ws, json!({"type": "problem", "id": message["id"], "problem": p.body()})).await?;
+                        }
+                    },
                     _ => return Err(End::Close(4004)),
                 }
+            }
+            Some((key, answer, audit)) = calls.next(), if !calls.is_empty() => {
+                let snapshot = follow(ws, backend, api, &mut sent).await?;
+                answered(ws, &sent, snapshot, key, answer, audit).await?;
             }
             changed = steps.changed(), if view => {
                 changed.map_err(|_| End::Close(1001))?;
@@ -257,6 +276,7 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
                 follow(ws, backend, api, &mut sent).await?;
             }
             _ = poll.tick() => {
+                sender(api, who).await?;
                 if view || sent.pending.is_some() {
                     follow(ws, backend, api, &mut sent).await?;
                 }
@@ -301,12 +321,12 @@ async fn follow<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     backend: &B,
     api: &Api,
     sent: &mut Sent,
-) -> Result<(), End> {
+) -> Result<bool, End> {
     let admission = backend.admission(sent.pending.is_some());
     if let Some(from) = sent.at {
         match backend.since(&from) {
             Some(deltas) => sent.at = Some(deltas_after(ws, from, deltas).await?),
-            None => return snapshot(ws, backend, api, sent).await,
+            None => return snapshot(ws, backend, api, sent).await.map(|()| true),
         }
         for (name, &on) in &admission.enabled {
             if sent.enabled.get(name) != Some(&on) {
@@ -318,7 +338,7 @@ async fn follow<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
         sent.enabled = admission.enabled;
     }
     let Some(held) = sent.pending.as_mut() else {
-        return Ok(());
+        return Ok(false);
     };
     let log = admission.log;
     let now: BTreeMap<CommandId, u64> = admission
@@ -377,7 +397,85 @@ async fn follow<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             .extend(change.as_object().cloned().expect("an object"));
         send(ws, event).await?;
     }
-    Ok(())
+    Ok(false)
+}
+
+/// What a client's `command` or `cancel` was answered with: its client
+/// key, the backend's answer, and the audit record to complete.
+type Answer = (Value, Result<Record, Problem>, Audit);
+
+/// The backend call a client's `command` or `cancel` asks for, sent by
+/// `principal` under the client key `id`, once the API checked it as it
+/// checks the REST request.
+fn call<'a, B: Backend>(
+    api: &Api,
+    backend: &'a B,
+    message: &Value,
+    principal: &Principal,
+) -> Result<Pin<Box<dyn Future<Output = Answer> + Send + 'a>>, Problem> {
+    let malformed = |what: &str| Problem::new("malformed").detail(what.to_owned());
+    let key = message["id"]
+        .as_str()
+        .filter(|k| !k.is_empty() && k.len() <= MAX_KEY);
+    let key = key.ok_or_else(|| malformed("id"))?.to_owned();
+    if message["type"] == "cancel" {
+        let target = message["target"].as_str().and_then(parse_id);
+        let target = target.ok_or_else(|| malformed("target"))?;
+        let name = format!("{}:cancel", id_string(target));
+        let (mut by, audit) = api.cancelling(&name, Some(principal.clone()))?;
+        by.via = Via::Ws;
+        let answer = backend.cancel(target, by, Some(key.clone()));
+        return Ok(Box::pin(async move { (json!(key), answer.await, audit) }));
+    }
+    let name = message["name"].as_str().ok_or_else(|| malformed("name"))?;
+    let mut body = message.clone();
+    for field in ["type", "id", "name"] {
+        body.as_object_mut().map(|b| b.remove(field));
+    }
+    let body = serde_json::to_vec(&body).map_err(|e| malformed(&e.to_string()))?;
+    let (mut request, audit) =
+        api.submission(name, &body, Some(key.clone()), Some(principal.clone()))?;
+    request.principal.via = Via::Ws;
+    let answer = backend.submit(request, false);
+    Ok(Box::pin(async move { (json!(key), answer.await, audit) }))
+}
+
+/// Sends the `ack` or `problem` of a client's call, and completes its
+/// audit record with the status REST would have answered. An ack of a
+/// command the `snapshot` just sent already holds is not sent.
+async fn answered<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    sent: &Sent,
+    snapshot: bool,
+    key: Value,
+    answer: Result<Record, Problem>,
+    audit: Audit,
+) -> Result<(), End> {
+    let record = match answer {
+        Ok(record) => record,
+        Err(p) => {
+            let message = json!({"type": "problem", "id": key, "problem": p.body()});
+            audit.answered(p.status(), &p.body());
+            return send(ws, message).await;
+        }
+    };
+    let status = match record.status {
+        Status::Scheduled => 202,
+        Status::Failed => Problem::new("refused_at_apply").status(),
+        Status::Expired => Problem::new("expired").status(),
+        _ => 200,
+    };
+    audit.answered(status, &record.json());
+    let done = matches!(record.status, Status::Applied | Status::Unchanged);
+    let at = sent.at.filter(|_| done);
+    if snapshot && at.zip(record.apply_at).is_some_and(|(at, a)| a <= at.at) {
+        return Ok(());
+    }
+    let mut ack = json!({"type": "ack", "id": key, "record": record.json()});
+    if let Some(at) = at {
+        ack["cursor"] = json!(at.to_string());
+    }
+    send(ws, ack).await
 }
 
 /// A pending command as a `snapshot`, `resume` or `pending` event
@@ -393,6 +491,19 @@ fn item(api: &Api, p: &Pending) -> Value {
         "key": p.keys,
         "record": p.record.json(),
     })
+}
+
+/// The method and headers of a stream's upgrade, which say who sends it.
+type Who = (Method, header::HeaderMap);
+
+/// The sender of a stream as its credentials say now, or the close 4003
+/// once they no longer carry the viewer role: missing, expired or
+/// signed out.
+async fn sender(api: &Api, (method, headers): &Who) -> Result<Principal, End> {
+    let principal = api.authenticate.principal(method, headers).await;
+    let mut principal = authorised(principal, VIEWER_ROLE).map_err(|_| End::Close(4003))?;
+    principal.via = Via::Ws;
+    Ok(principal)
 }
 
 /// Whether a replica's `status` says it leaves.

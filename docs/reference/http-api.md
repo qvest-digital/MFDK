@@ -110,6 +110,11 @@ client                               replica
                                   <-  commands {log, name, enabled}          an enable
                                   <-  pending {log, add | change | remove}   topic pending
                                   <-  command {cursor, id, status, record}   topic pending
+  command {id, name, args,        ->
+           activation?, late?}
+  cancel {id, target}             ->
+                                  <-  ack {id, record, cursor?}              each answered
+                                      | problem {id, problem}
   ping {t}                        ->
                                   <-  pong {t}
                                   <-  ping {t}                           every 5 s
@@ -158,6 +163,24 @@ client                               replica
   `refused`, after the `delta` of its change and at its cursor; one
   cancelled, expired or voided leaves with `remove` `{id, reason}`.
   Each `pending` event carries `log` as `commands` does.
+- Pending events are the replica's own reads of its admission, taken as
+  it admits commands, as its view steps and every second. A command
+  admitted and gone between two reads may never be sent, and `log` is
+  the index admission had taken at the read: it never goes down on one
+  stream, and another replica may name a later one for the same event.
+  After a reconnect or a move to another replica, the `snapshot` or
+  `resume` holds the pending commands as they are.
+- A `command` holds a command request's body, as `POST
+  /api/v1/commands/{name}` takes it, with the command's `name` and as
+  `id` the client key it is sent under, as `Idempotency-Key` names it
+  over REST. A `cancel` names the command it cancels by `target`. Each
+  is checked as its REST request is, the role it needs included, and
+  answered with `ack` and the record, or with
+  `problem` and the problem. The `ack` of a command that applied comes
+  after the `delta` of its change and carries the view's `cursor`; that
+  of a scheduled one comes after its `pending` `add`. A stream holds at
+  most 64 calls unanswered, and the next is answered
+  `too_many_in_flight`.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
   pings more often sees a lost link in its own time. A client message
@@ -168,13 +191,16 @@ client                               replica
 | 1001 | the replica stopped or departs |
 | 1009 | a client message longer than 64 KiB |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
-| 4003 | the request lacks the `viewer` role |
-| 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping` or `pong` |
+| 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked |
+| 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command` or `cancel` |
 | 4005 | the replica could not read its view, or departs |
 
 A request to `/api/v1/ws` that is no WebSocket upgrade is `malformed`.
 An upgrade without the `viewer` role completes and closes 4003 at once,
-since a browser sees a refused handshake only as 1006.
+since a browser sees a refused handshake only as 1006. The replica
+checks the upgrade's credentials again at each `command` and `cancel`
+and every second, and closes 4003 once they no longer carry the
+`viewer` role, so a stream keeps no access past its token or session.
 
 ## A command request
 
