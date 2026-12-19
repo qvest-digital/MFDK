@@ -48,10 +48,20 @@ Helm refuses it, `a mode change needs a fresh booking`. A lockstep or
 output flow, a custom resource of
 [mxl-k8s](https://github.com/qvest-digital/mxl-k8s), so it installs only
 on a cluster that runs mxl-k8s; on the kind cluster here Helm refuses it
-with `no matches for kind "MxlFlowRedundancySet"`. A fresh booking is
-`helm uninstall timecode` and then `helm install` with the mode's keys.
-Running lockstep N therefore needs a cluster with mxl-k8s, and 2 + W
-also the witness image; the guides set up neither.
+with `no matches for kind "MxlFlowRedundancySet"`. The fresh booking
+a mode change needs removes the release and installs it again with the
+mode's keys:
+
+```sh
+helm uninstall timecode
+helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+  --set redundancy.enabled=true
+```
+
+On the kind cluster here the install is refused as above, and the
+[Deploy](deploy.md) guide's `helm install` books the singleton again.
+Running lockstep N needs a cluster with mxl-k8s, and 2 + W also the
+witness image; the guides set up neither.
 
 `mfdk.component.replicas` sets N, an odd count within the range the
 descriptor declares, 3 to 7 for timecode. The schema refuses an even one:

@@ -205,8 +205,9 @@ completes while the lane waits, once the first start's 120 s have
 passed, and at once on a later start: a replica whose store held
 records at its start, or slot 0 that found the bootstrap marker. A
 singleton has no store, so it waits on every start. A replica is ready
-only in majority contact. From its first ready on, a
-process keeps `/readyz` through T_unready unhealthy, so it stays ready
+only in majority contact. From its first ready on, a process keeps
+`/readyz` through T_unready ([The witness](witness.md#readiness))
+unhealthy, so it stays ready
 while the lane builds and starts.
 
 Once the build is recorded the start stays held, for `lane_building`,
