@@ -779,7 +779,7 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           set -eu
-          paths='^(images/|domain-runtime/|crates/|alerts/|dashboards/|examples/timecode/|schemas/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|chart/|\.github/workflows/(ci|function-release)\.yml$)'
+          paths='^(images/|domain-runtime/|crates/|alerts/|dashboards/|examples/timecode/|schemas/|skills/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|chart/|\.github/workflows/(ci|function-release)\.yml$)'
           release_paths='^(\.github/workflows/release\.yml|\.github/release-please-manifest\.json|images/|domain-runtime/|chart/mfdk-chart/)'
           builder=true release=true
           # A release PR always runs it, so no release is cut on an

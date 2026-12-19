@@ -12,7 +12,8 @@ mfdk check --merge <report.json> <report.json>...
 
 ```mermaid
 flowchart LR
-  env[environment] --> build[build]
+  skills -- off the pin --> refused["exit 3"]
+  skills -- current --> env[environment] --> build[build]
   build -- host triple built --> unit[unit] --> golden[golden] --> keys[keys]
   build -- not built --> skipped["unit, golden, keys: skip build"]
   keys --> nb["rt, budget: skip not_built"] --> dec[decisions] --> kind["kind: skip not_built"]
@@ -23,6 +24,7 @@ flowchart LR
 
 | step | what it runs | ids |
 |---|---|---|
+| skills | the project skills and `.mfdk-skills.json` are the ones this `mfdk` ships, else the check refuses and runs no other step ([skills](skills.md)) | MFDK-SKL-001 |
 | environment | `Cargo.lock` holds each content pin of the BOM at its version and checksum and no other version of it, and an `mfdk` package; one pinned by git is at the commit this `mfdk` was built from | MFDK-PIN-001 |
 | build | `cargo build --release --locked --target <triple>` of the binary for every declared platform; `cargo clippy --workspace --all-targets --locked -- -D warnings`, which takes the compute crate's `clippy.toml`; per triple, the float math of the binary's graph with `mfdk`'s own dependencies pruned, at the features the build unifies; every `describe` of `impl Component` in the sources | MFDK-LNT-001, -003, -004 ([deny lists](../concepts/rt-setup.md)) |
 | unit | `cargo test --workspace --locked` on the host, `mfdk_descriptor_is_current` included; a run of zero tests fails | |
@@ -39,11 +41,11 @@ the pull request's title or a commit subject since the last `v*` tag
 carries the `!` release-please bumps the major version for.
 Editing the pull request title reruns the check.
 
-`--base` is the ref whose merge base with HEAD holds the merged rows,
-as for `mfdk bless`: by default `origin/HEAD`, else, in a repository
-with no remote default branch, such as a fresh scaffold, the local
-`main`, which a `review` finding says. With neither, the golden step is
-an error, `no_baseline`, naming `--base HEAD`. The check reads the
+The golden step reads merged rows at the merge base of HEAD and
+`--base`. Without `--base`, it tries `origin/HEAD`, then `origin/main`,
+then local `main`, as `mfdk bless` does. A `review` finding names the
+fallback. If none exists, the step reports `no_baseline` and suggests
+`--base HEAD`. The check reads the
 descriptor, lock and golden rows from the checkout.
 
 In the scaffold, run `MFDK_BLESS=1 cargo test --locked` to update the
@@ -102,6 +104,7 @@ instead of the result lines with `--format json`.
 | 0 | every result passed or skipped, and every `--require` step has a result and skipped only for an exempt reason |
 | 1 | a result failed, or a `--require` step has no result or skipped for another reason |
 | 2 | a result is `error`, or the manifest names no package; this outranks 1 |
+| 3 | refused: the skills are not this `mfdk`'s; `mfdk skills sync` writes them |
 
 The exempt skip reasons are `ci`, `no_previous`, `emulation` and
 `mfdk_ci`; of those, this `mfdk`'s steps report only `ci`. So
@@ -118,5 +121,5 @@ with the highest exit code of the reports otherwise.
 
 ## What it does not check
 
-The command also leaves the repository's [documentation skills](../../.agents/skills/),
-the host's RT grants and `/dev/shm` unchecked.
+The command also leaves skills in `.agents/skills/` that this `mfdk`
+does not ship, the host's RT grants and `/dev/shm` unchecked.

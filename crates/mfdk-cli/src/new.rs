@@ -302,6 +302,8 @@ fn scaffold(options: &Options, dir: &Path, pin: &Pin) -> Result<(), Fail> {
             .args(["--lib", "--", "mfdk_descriptor_is_current"]),
     )?;
 
+    crate::skills::sync(&crate::skills::Place::project(dir))?;
+
     let git = |args: &[&str]| run_ok(Command::new("git").arg("-C").arg(dir).args(args));
     git(&["init", "-q", "-b", "main"])?;
     git(&["add", "-A"])?;
@@ -371,31 +373,38 @@ mod tests {
         );
     }
 
-    // The scaffold's CI checks the format of its own workspace: `cargo fmt
-    // --all` also takes local path dependencies, so it would flag or
-    // rewrite the MFDK checkout of a path pin.
-    #[test]
-    fn the_ci_format_check_leaves_a_path_pinned_mfdk_checkout_alone() {
-        let tmp = tempfile::tempdir().unwrap();
-        let krate = tmp.path().join("mfdk/crates/mfdk");
+    /// The scaffold `demo` rendered in `tmp`, pinning a stub `mfdk` crate
+    /// whose `lib.rs` is `lib` by path.
+    fn path_pinned_scaffold(tmp: &Path, lib: &str) -> PathBuf {
+        let krate = tmp.join("mfdk/crates/mfdk");
         fs::create_dir_all(krate.join("src")).unwrap();
         fs::write(
             krate.join("Cargo.toml"),
             "[package]\nname = \"mfdk\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
         )
         .unwrap();
-        fs::write(krate.join("src/lib.rs"), "pub   fn unformatted( ) {}\n").unwrap();
+        fs::write(krate.join("src/lib.rs"), lib).unwrap();
         let pin = Pin {
             dependency: format!("path = {:?}", krate.to_string_lossy()),
             rev: "0".repeat(40),
             version: "0.0.0".into(),
         };
-        let dir = tmp.path().join("demo");
+        let dir = tmp.join("demo");
         for (path, text) in render("demo", &pin) {
             let path = dir.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
+        dir
+    }
+
+    // The scaffold's CI checks the format of its own workspace: `cargo fmt
+    // --all` also takes local path dependencies, so it would flag or
+    // rewrite the MFDK checkout of a path pin.
+    #[test]
+    fn the_ci_format_check_leaves_a_path_pinned_mfdk_checkout_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = path_pinned_scaffold(tmp.path(), "pub   fn unformatted( ) {}\n");
         let ci = fs::read_to_string(dir.join(".github/workflows/ci.yml")).unwrap();
         let fmt = ci
             .lines()
@@ -414,6 +423,39 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    // A plain `cargo test` or `cargo build` in the scaffold takes the
+    // compute crate, not only the function crate.
+    #[test]
+    fn the_scaffolds_default_members_are_every_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = path_pinned_scaffold(tmp.path(), "");
+        let out = run_ok(
+            Command::new("cargo")
+                .args([
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--no-deps",
+                    "--offline",
+                ])
+                .current_dir(&dir),
+        )
+        .unwrap_or_else(|Fail(_, e)| panic!("{e}"));
+        let metadata: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let ids = |key: &str| {
+            let mut ids: Vec<String> = metadata[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap().to_owned())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids("workspace_default_members"), ids("workspace_members"));
+        assert_eq!(ids("workspace_members").len(), 2);
     }
 
     #[test]

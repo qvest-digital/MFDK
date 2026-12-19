@@ -44,6 +44,7 @@ const TAIL: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    Skills,
     Environment,
     Build,
     Unit,
@@ -56,7 +57,8 @@ pub enum Step {
 }
 
 impl Step {
-    const ALL: [Step; 9] = [
+    const ALL: [Step; 10] = [
+        Step::Skills,
         Step::Environment,
         Step::Build,
         Step::Unit,
@@ -70,6 +72,7 @@ impl Step {
 
     fn name(self) -> &'static str {
         match self {
+            Step::Skills => "skills",
             Step::Environment => "environment",
             Step::Build => "build",
             Step::Unit => "unit",
@@ -245,7 +248,13 @@ impl Report {
             of.peek().is_none()
                 || of.any(|o| o.status == Status::Skip && !EXEMPT.contains(&o.reason.as_str()))
         };
-        if any(Status::Error) {
+        let refused = self
+            .outcomes
+            .iter()
+            .any(|o| o.step == Step::Skills && o.status == Status::Fail);
+        if refused {
+            3
+        } else if any(Status::Error) {
             2
         } else if any(Status::Fail) || self.required.iter().any(unmet) {
             1
@@ -326,6 +335,9 @@ fn check(function: &Function, options: &Options) -> Report {
         ..Report::default()
     };
     let host = Platform::host().triple;
+    if !skills(function, &mut report) {
+        return report;
+    }
     environment(function, &mut report);
     let triples = match function.triples() {
         Ok(triples) => triples,
@@ -996,6 +1008,29 @@ fn keys(function: &Function, native: Option<&[Row]>, breaking: bool, report: &mu
 
 // --- decisions ---
 
+/// The project skills against the ones this mfdk ships: off them, the
+/// check refuses before any other step, naming `mfdk skills sync`.
+fn skills(function: &Function, report: &mut Report) -> bool {
+    let (step, id) = (Step::Skills, Some("MFDK-SKL-001"));
+    let outcome = match crate::skills::stale(&crate::skills::Place::project(&function.dir)) {
+        Ok(off) if off.is_empty() => Outcome::new(step, id, Status::Pass, ""),
+        Ok(off) => {
+            let list: Vec<String> = off.iter().map(|p| p.display().to_string()).collect();
+            Outcome::new(
+                step,
+                id,
+                Status::Fail,
+                "the skills are not this mfdk's; run mfdk skills sync",
+            )
+            .saw("the skills this mfdk ships", &list.join("\n"))
+        }
+        Err(Fail(_, message)) => Outcome::new(step, id, Status::Error, &message),
+    };
+    let current = outcome.status == Status::Pass;
+    report.push(outcome);
+    current
+}
+
 fn decisions(function: &Function, report: &mut Report) {
     let step = Step::Decisions;
     let id = Some("MFDK-DEC-001");
@@ -1131,7 +1166,7 @@ mod tests {
         assert_eq!(o.merge, [PathBuf::from("a.json"), PathBuf::from("b.json")]);
         assert_eq!(
             parse(&["--require", "lint"]).unwrap_err(),
-            "--require takes one of environment, build, unit, golden, keys, rt, budget, \
+            "--require takes one of skills, environment, build, unit, golden, keys, rt, budget, \
              decisions, kind, not lint"
         );
         assert_eq!(parse(&["--require", "kind"]).unwrap().require, [Step::Kind]);
@@ -1151,7 +1186,10 @@ mod tests {
         let error = outcome(Step::Golden, Status::Error, "x");
         assert_eq!(report(&[], std::slice::from_ref(&pass)).exit(), 0);
         assert_eq!(report(&[], &[pass.clone(), fail.clone()]).exit(), 1);
-        assert_eq!(report(&[], &[fail, error]).exit(), 2);
+        assert_eq!(report(&[], &[fail, error.clone()]).exit(), 2);
+        // Skills off this mfdk's refuse the check.
+        let off = outcome(Step::Skills, Status::Fail, "x");
+        assert_eq!(report(&[], &[off, error]).exit(), 3);
 
         let ci = outcome(Step::Unit, Status::Skip, "ci");
         let provisional = outcome(Step::Decisions, Status::Skip, "provisional");
@@ -1359,6 +1397,14 @@ dependencies = [
         let o = build_outcome(t, false, false, unreachable);
         assert_eq!(o.status, Status::Error);
         assert_eq!(build_outcome(t, true, true, || Ok(())).status, Status::Pass);
+    }
+
+    // The host builder's linker for the other arch prints the line
+    // build_outcome tells it by.
+    #[test]
+    fn the_host_builders_refusal_is_the_line_the_check_matches() {
+        let dockerfile = include_str!("../../../images/Dockerfile");
+        assert!(dockerfile.contains(HOST_BUILDER), "{HOST_BUILDER:?}");
     }
 
     #[test]

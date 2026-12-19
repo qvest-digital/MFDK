@@ -209,6 +209,8 @@ jobs:
 ==> Cargo.toml <==
 [workspace]
 members = ["compute"]
+# Plain cargo build and cargo test take the compute crate too.
+default-members = [".", "compute"]
 
 [workspace.package]
 version = "0.0.0"

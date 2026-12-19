@@ -14,6 +14,7 @@ name, git identity, empty ./<name>   checked first; nothing is written on a refu
 templates -> ./<name>/               the same bytes for the same name and pin
 Cargo.lock                           the MFDK's own, settled by cargo
 MFDK_BLESS=1 cargo test              the descriptor and the lock
+mfdk skills sync                     the project skills, their link and manifest
 git init, commit                     the base the golden rows bless against
 mfdk bless --base HEAD               the rows, amended into that one commit
 ```
@@ -108,7 +109,7 @@ the variable, which both cells and the `ci` job then run in.
 
 | path | what |
 |---|---|
-| `Cargo.toml` | the function crate and the workspace with `compute` |
+| `Cargo.toml` | the function crate and the workspace with `compute`, both default members, so a plain `cargo test` takes both |
 | `src/lib.rs`, `src/main.rs` | a counter: one data output on a hard-rt domain at 50 grains per second, each grain the ticks processed plus an `offset` a command sets; the hard-rt host |
 | `compute/` | the deterministic code the function crate calls, its dependencies the allowlist, `libm` pinned with software floats, and the MFDK's MFDK-LNT-001 list as its `clippy.toml` |
 | `mfdk.descriptor.json`, `mfdk.lock.json` | blessed |
@@ -119,6 +120,7 @@ the variable, which both cells and the `ci` job then run in.
 | `.github/workflows/release.yml` | on a `v*` tag, the [function release](release.md) of the MFDK at the pin: the images, their index and the OCI chart; the variables `MFDK_BUILDER` and `MFDK_RUNTIME` override the default image tags for other commits. The `notes` job appends the change class to the release notes |
 | `.github/release-please-*.json`, `renovate.json` | release-please, tags `v<version>`, and Renovate |
 | `rust-toolchain.toml` | the MFDK's toolchain |
+| `.agents/skills/`, `.claude/skills`, `.mfdk-skills.json` | the project [skills](skills.md) of the `mfdk` that ran |
 
 The profile offers the singleton, lockstep N and 2 + W by the instance's
 `redundancy` keys, with the singleton as default and N = 3, and is
