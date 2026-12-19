@@ -11,6 +11,9 @@
 //! [`run_pull`] for a soft-rt pull domain; both run golden mode when the
 //! first argument is `--mfdk-golden`.
 //!
+//! [`secret`] gives a key of a secret declared with
+//! [`Describe::secret`], as the runtime last read it.
+//!
 //! `mfdk::test::Harness`, with the `harness` feature that only tests turn
 //! on, runs a function offline for its tests; [`golden`] is the golden
 //! mode of a function's binary.
@@ -38,6 +41,7 @@ pub use mfdk_macros::{Commands, Parameters, Snapshot, State, function};
 pub use mfdk_rt::host::Signal;
 pub use mfdk_rt::lane::Stop;
 pub use mfdk_runtime::Pull;
+pub use mfdk_runtime::secrets::{Secret, secret};
 
 pub mod golden;
 mod offline;

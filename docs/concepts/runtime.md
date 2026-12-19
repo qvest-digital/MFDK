@@ -66,6 +66,7 @@ Each check refuses the start with exit 78 and names its cause:
 | `MFDK_MODE` | unset, or not the mode `parameters.json` selects: `1` a singleton, `n` lockstep, `2w` 2 + W |
 | `MFDK_ENGINES` | n: not an odd count within the descriptor's `replicas`; 2w: not 2 |
 | `MFDK_POD_NAME` | n and 2w: not `<MFDK_STATEFULSET>-<slot>` with the slot below `MFDK_ENGINES`, so the instance gives it no member flows |
+| `MFDK_SECRETS` | unset while the function declares a secret |
 | `parameters.json` | not JSON, or its values, the mode keys left out, do not decode to the function's parameters |
 | `io.json` | an entry that is not an MXL port, a port no port or family of its direction declares, a literal port or a family member configured other than once, an input family's members outside its cardinality |
 | `plan` | refuses the instance, its family members included |
@@ -525,6 +526,7 @@ and answers every command API request 401.
 | `contact-io` | SCHED_OTHER: n and 2w, the reports over TLS |
 | `fence` | SCHED_OTHER: n and 2w, the fence's decisions, every 500 us |
 | `leader` | SCHED_OTHER: n and 2w, the leader's namings and decisions, every 100 ms |
+| `secrets` | SCHED_OTHER: with a declared secret, its reload every 10 s |
 
 The `fence` and `leader` threads each run until the stop. The main
 thread watches both: one that ends before it, as a panic ends it, stops
@@ -559,6 +561,21 @@ or hugetlbfs, and on the file system types `MFDK_MEMORY_FS` lists, in
 decimal and comma separated, as `statfs` gives them in `f_type`. The
 chart renders it from the value `mxl.memoryFsTypes`; a value that is not
 such a list exits 78.
+
+## Secrets
+
+A secret the function declares with `Describe::secret` is read from
+files, key `k` of secret `s` from `MFDK_SECRETS/s/k`, which the start
+refuses unset when the function declares one. The runtime reads every
+key at the start, before the function's code runs, and every 10 s
+after. A secret one of whose keys cannot be read keeps the values it
+holds, and the failure counts in `mfdk_secret_reload_failures_total`.
+
+`mfdk::secret(name, key)` and `mfdk_secret` give a key as last read;
+both lock and copy, so they are not for `process`. The value is a
+`Secret`, which has no `Debug`, `Display` or `Serialize`, is zeroed when
+dropped and compares in constant time. `/status` gives, per secret,
+`loadedAt`: when the values in use were read, never a value.
 
 ## Readiness
 

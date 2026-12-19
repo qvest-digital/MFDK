@@ -28,6 +28,8 @@ use mfdk_rt::setup;
 use mfdk_time::ClockStatus;
 use serde_json::{Value, json};
 
+use crate::secrets::Secrets;
+
 /// The records of the tick thread its ring holds before it drops one.
 pub const RECORDS: usize = 1024;
 /// How often the cgroup files are read.
@@ -287,6 +289,7 @@ pub struct Obs {
     /// The function's writes and records that named nothing it declared.
     function_dropped: Arc<AtomicU64>,
     told_function: AtomicBool,
+    pub secrets: Secrets,
 }
 
 impl Obs {
@@ -543,6 +546,7 @@ impl Obs {
             told_dropped: AtomicU64::new(0),
             function_dropped,
             told_function: AtomicBool::new(false),
+            secrets: Secrets::new(b.descriptor, &r),
             health: Arc::default(),
             registry: r,
         }
@@ -651,6 +655,7 @@ impl Obs {
         if let Some(r) = &self.replica {
             m.insert("auth".into(), json!({"mode": r.auth_mode.get()}));
         }
+        m.insert("secrets".into(), self.secrets.status());
         m
     }
 
@@ -1213,6 +1218,7 @@ mod tests {
             "function": {"name": "tc-gen", "computeVersion": 3},
             "metrics": [{"name": "frames_total", "kind": "counter"}],
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
+            "secrets": [{"name": "license", "keys": ["key"]}],
         })
     }
 
