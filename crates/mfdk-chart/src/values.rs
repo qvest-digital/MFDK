@@ -389,7 +389,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         },
         "networkPolicy": {"enabled": false, "apiFrom": [], "opsFrom": []},
         "monitoring": {"serviceMonitor": {"enabled": false, "labels": {}}},
-        "auth": {"mode": ""},
+        "auth": {"mode": "", "token": false},
         "oidc": {
             "issuer": "",
             "clientId": "",
@@ -456,7 +456,10 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         "monitoring": closed(object(json!({
             "serviceMonitor": closed(object(json!({"enabled": {"type": "boolean"}, "labels": string_map}))),
         }))),
-        "auth": closed(object(json!({"mode": {"enum": ["", "oidc", "token", "off"]}}))),
+        "auth": closed(object(json!({
+            "mode": {"enum": ["", "oidc", "token", "off"]},
+            "token": {"type": "boolean"},
+        }))),
         "oidc": closed(object(json!({
             "issuer": {"type": "string"},
             "clientId": {"type": "string"},

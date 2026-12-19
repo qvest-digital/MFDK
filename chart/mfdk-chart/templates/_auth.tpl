@@ -8,6 +8,12 @@
 {{- and (eq .Values.auth.mode "oidc") .Values.ingress.httproute.enabled -}}
 {{- end -}}
 
+{{/* "true" when the instance token is the operator: always in the token
+mode, in the oidc mode with auth.token. */}}
+{{- define "mfdk.apiToken" -}}
+{{- or (eq .Values.auth.mode "token") (and (eq .Values.auth.mode "oidc") .Values.auth.token) -}}
+{{- end -}}
+
 {{- define "mfdk.authEnv" -}}
 {{- $mode := .Values.auth.mode -}}
 {{- $o := .Values.oidc -}}
@@ -15,7 +21,7 @@
 - name: MFDK_AUTH_MODE
   value: {{ $mode | quote }}
 {{- end }}
-{{- if has $mode (list "token" "oidc") }}
+{{- if eq (include "mfdk.apiToken" .) "true" }}
 - name: MFDK_API_TOKEN
   valueFrom: {secretKeyRef: {name: {{ include "mfdk.apiTokenName" . }}, key: token}}
 - name: MFDK_API_TOKEN_PREVIOUS
@@ -117,7 +123,7 @@ data:
 {{ include "mfdk.keptSecret" (dict "root" . "name" (include "mfdk.sessionKeyName" .) "key" "k1") }}
 {{- end }}
 {{- end }}
-{{- if has $mode (list "token" "oidc") }}
+{{- if eq (include "mfdk.apiToken" .) "true" }}
 {{ include "mfdk.keptSecret" (dict "root" . "name" (include "mfdk.apiTokenName" .) "key" "token") }}
 {{- end }}
 {{- end -}}

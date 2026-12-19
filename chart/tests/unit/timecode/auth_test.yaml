@@ -72,8 +72,18 @@ tests:
         documentSelector: *engine
       - exists: {path: data.token}
         documentSelector: {path: metadata.name, value: r-tcgen-api}
-  - it: keeps the instance token beside the issuer in the oidc mode
+  - it: makes no instance token in the oidc mode by default
     set: *oidc
+    asserts:
+      - notExists: {path: 'spec.template.spec.containers[0].env[?(@.name == "MFDK_API_TOKEN")]'}
+        documentSelector: *engine
+      - containsDocument: {kind: Secret, apiVersion: v1, name: r-tcgen-api}
+        not: true
+  - it: keeps the instance token beside the issuer with auth.token
+    set:
+      auth: {mode: oidc, token: true}
+      oidc: {issuer: https://issuer.test, clientId: fn}
+      ingress: {httproute: {enabled: false}}
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env

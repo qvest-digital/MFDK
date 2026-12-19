@@ -14,10 +14,14 @@
             "token",
             "off"
           ]
+        },
+        "token": {
+          "type": "boolean"
         }
       },
       "required": [
-        "mode"
+        "mode",
+        "token"
       ],
       "type": "object"
     },

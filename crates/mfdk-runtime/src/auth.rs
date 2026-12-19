@@ -189,6 +189,8 @@ mod tests {
             ("MFDK_API_TOKEN", "t1"),
             ("MFDK_API_TOKEN_PREVIOUS", "t0"),
         ];
+        let issuer_only = authenticator(env(&oidc[..3])).unwrap();
+        assert_eq!(roles(&issuer_only, Some("Bearer t1")), None);
         let oidc = authenticator(env(&oidc)).unwrap();
         for t in ["Bearer t1", "Bearer t0"] {
             assert_eq!(roles(&oidc, Some(t)), Some(vec!["operator".to_owned()]));

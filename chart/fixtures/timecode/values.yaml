@@ -2,6 +2,7 @@
 affinity: {}
 auth:
   mode: ""
+  token: false
 config:
   drop_frame: false
   grain_rate:
