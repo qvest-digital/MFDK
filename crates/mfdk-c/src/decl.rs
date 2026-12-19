@@ -1153,6 +1153,10 @@ pub unsafe extern "C" fn mfdk_d_extension(
         if table.flags & MFDK_EXT_CONTENT_AFFECTING == 0 {
             e = e.not_content_affecting();
         }
+        // SAFETY: a NUL-terminated string or NULL.
+        if let Some(version) = unsafe { opt_text(table.version, "the extension version")? } {
+            e = e.version(version);
+        }
         b.describe.extension(e);
         Ok(())
     })

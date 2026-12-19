@@ -52,7 +52,7 @@ Each check refuses the start with exit 78 and names its cause:
 |---|---|
 | `MFDK_DESCRIPTOR_DIGEST` | unset, or not the digest of the linked descriptor, or the linked descriptor does not build |
 | `MFDK_CHART_CONTRACT` | unset, or not this binary's MFDK version |
-| the lock | not the lock of the linked descriptor |
+| the lock | not the lock of the linked descriptor, or an extension pin not at the version the binary links |
 | `MFDK_MODE` | unset, or not the mode `parameters.json` selects: `1` a singleton, `n` lockstep, `2w` 2 + W |
 | `MFDK_ENGINES` | n: not an odd count within the descriptor's `replicas`; 2w: not 2 |
 | `MFDK_POD_NAME` | n and 2w: not `<MFDK_STATEFULSET>-<slot>` with the slot below `MFDK_ENGINES`, so the booking gives it no member flows |
@@ -63,7 +63,7 @@ Each check refuses the start with exit 78 and names its cause:
 | `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1, as `mfdk check` refuses it |
 | `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by the integer check `mfdk check` runs, so nothing rounds |
 | the block | an audio output's block is longer than half its flow's ring, the most libmxl writes at once, so every write of it would fail |
-| the compatibility key | n and 2w: the descriptor declares a content-affecting extension, which this version pins none of |
+| the compatibility key | n and 2w: the descriptor declares a content-affecting extension the lock does not pin |
 
 The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,
 the MXL domain from `MFDK_MXL_DOMAIN` and the lock from `MFDK_LOCK`. The

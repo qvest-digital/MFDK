@@ -138,8 +138,12 @@ fn content_affecting(descriptor: &Value) -> impl Iterator<Item = &Value> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionPin {
     pub version: String,
-    /// The artifact digest `Cargo.lock` records.
-    pub digest: String,
+    /// What `Cargo.lock` recorded for the package when the lock was
+    /// written: a registry package's checksum, `sha256:<hex>`, or a git
+    /// package's commit, `git:<commit>`. A path package and a C extension
+    /// have none, and their version alone pins them. Start checks the
+    /// version against the binary, not the digest.
+    pub digest: Option<String>,
 }
 
 /// A content-affecting extension of the descriptor that
@@ -151,7 +155,7 @@ impl std::fmt::Display for UnpinnedExtension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the content-affecting extension {} has no version and digest in the core's extensions",
+            "the content-affecting extension {} declares no version, so the lock pins none",
             self.0
         )
     }
@@ -426,7 +430,7 @@ mod tests {
     fn pin(version: &str, digest: &str) -> ExtensionPin {
         ExtensionPin {
             version: version.into(),
-            digest: digest.into(),
+            digest: Some(digest.into()),
         }
     }
 

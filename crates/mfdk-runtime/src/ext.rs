@@ -45,6 +45,8 @@ pub struct Started {
     stop: Duration,
     /// One message for each extension drained, and when the budget ends.
     draining: Option<(Receiver<()>, Instant)>,
+    /// The thread the drains run on.
+    drainer: Option<thread::JoinHandle<()>>,
 }
 
 /// Runs `call` on a thread of its own, waiting at most `deadline`.
@@ -99,6 +101,7 @@ pub fn start(extensions: &[Extension], deadlines: &Deadlines) -> Result<Started,
         running: Vec::with_capacity(hooked.len()),
         stop: deadlines.stop,
         draining: None,
+        drainer: None,
     };
     for (name, h) in hooked {
         within(&name, "provision", deadlines.provision, move || {
@@ -149,7 +152,8 @@ pub fn start(extensions: &[Extension], deadlines: &Deadlines) -> Result<Started,
 impl Started {
     /// Drains the extensions in registration order, one at a time, on a
     /// thread beside the hand-over. Each gets what is left of `budget`, and
-    /// `stop` waits for them until it ends.
+    /// `stop` waits for them until it ends. Once it has ended, the drains
+    /// not yet called are skipped; one still running goes on.
     pub fn drain(&mut self, reason: &str, budget: Duration) {
         if self.running.is_empty() {
             return;
@@ -162,12 +166,19 @@ impl Started {
             .name("mfdk-ext-drain".into())
             .spawn(move || {
                 for h in hooks {
-                    h.drain(&reason, until.saturating_duration_since(Instant::now()));
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    h.drain(&reason, left);
                     let _ = done.send(());
                 }
             });
         match spawned {
-            Ok(_) => self.draining = Some((drained, until)),
+            Ok(drainer) => {
+                self.draining = Some((drained, until));
+                self.drainer = Some(drainer);
+            }
             Err(e) => {
                 let why = format!("did not start: {e}");
                 for (name, _) in &self.running {
@@ -227,7 +238,11 @@ mod tests {
         Absent(&'static str, bool),
         Stage,
         SlowDrain,
+        HoldDrain,
     }
+
+    /// Lets a `HoldDrain` drain return.
+    static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     struct Rec {
         tag: &'static str,
@@ -283,6 +298,9 @@ mod tests {
             self.note("drain");
             if self.act == Act::SlowDrain {
                 thread::sleep(Duration::from_millis(100));
+            }
+            while self.act == Act::HoldDrain && !RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
             }
             self.log
                 .lock()
@@ -448,6 +466,33 @@ mod tests {
         started.stop().unwrap();
         let log = LOG.lock().unwrap().clone();
         assert_eq!(log[log.len() - 3..], ["a:drain", "b:stop", "a:stop"]);
+    }
+
+    // Once the budget has ended, the drains not yet called are skipped:
+    // b's drain is never called, even after a's returns.
+    #[test]
+    fn no_drain_is_called_after_the_budget_ends() {
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static A: Rec = Rec {
+            tag: "a",
+            log: &LOG,
+            act: Act::HoldDrain,
+        };
+        static B: Rec = Rec {
+            tag: "b",
+            log: &LOG,
+            act: Act::Ok,
+        };
+        let mut started = start(&[ext("a", &A), ext("b", &B)], &SHORT).unwrap();
+        started.drain("signal", Duration::from_millis(200));
+        started.stop().unwrap();
+        RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+        started.drainer.take().unwrap().join().unwrap();
+        let log = LOG.lock().unwrap().clone();
+        assert_eq!(
+            log[log.len() - 4..],
+            ["a:drain", "b:stop", "a:stop", "a:drained"]
+        );
     }
 
     // A stop past its deadline is the error stop returns, after every

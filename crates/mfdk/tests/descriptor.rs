@@ -835,7 +835,7 @@ fn a_lock_matches_only_its_descriptor() {
     let mut other = bytes.clone();
     other.push(b' ');
     assert!(check_lock(&lock, &other).is_err());
-    assert!(descriptor::lock(b"{").is_err());
+    assert!(descriptor::lock(b"{", &Default::default()).is_err());
     assert!(check_lock(&lock, b"{").is_err());
     assert_eq!(
         descriptor::sha256(b""),
@@ -1149,7 +1149,7 @@ fn the_lock_holds_each_command_digest_and_the_key_components() {
     let digest = &d["components"][0]["commands"]["nudge"]["digest"];
     assert!(digest.as_str().unwrap().starts_with("sha256:"), "{digest}");
     let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&d).unwrap();
-    let lock = descriptor::lock(&bytes).unwrap();
+    let lock = descriptor::lock(&bytes, &Default::default()).unwrap();
     assert_eq!(lock["commands"], json!({"nudge": digest}));
     assert_eq!(lock["key"]["computeVersion"], 1);
     assert_eq!(lock["key"]["depths"], json!({"tick": 1}));
@@ -1391,7 +1391,7 @@ fn the_schemas_accept_every_descriptor_and_lock_the_builder_writes() {
         let errors: Vec<_> = descriptors.iter_errors(&d).map(|e| e.to_string()).collect();
         assert!(errors.is_empty(), "{errors:#?}\n{d}");
         let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&d).unwrap();
-        assert!(locks.is_valid(&descriptor::lock(&bytes).unwrap()));
+        assert!(locks.is_valid(&descriptor::lock(&bytes, &Default::default()).unwrap()));
     }
     let full = descriptor::descriptor::<Full>().unwrap();
     let component = &full["components"][0];
@@ -1506,8 +1506,27 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
     let lock = schema("mfdk-lock-v1.schema.json");
     assert!(!lock.is_valid(&json!({"format": "mfdk-lock/v1", "descriptor": "sha256:00"})));
     let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&full).unwrap();
-    let mut valid = descriptor::lock(&bytes).unwrap();
+    let mut valid = descriptor::lock(&bytes, &Default::default()).unwrap();
     assert!(lock.is_valid(&valid));
+    // The extension pins: a registry package's checksum, or none.
+    let pin = |digest: Option<String>| mfdk::__private::mfdk_describe::key::ExtensionPin {
+        version: "1.0.0".into(),
+        digest,
+    };
+    let pins = std::collections::BTreeMap::from([
+        (
+            "dsp".to_owned(),
+            pin(Some(format!("sha256:{}", "ab".repeat(32)))),
+        ),
+        ("probe".to_owned(), pin(None)),
+        ("tap".to_owned(), pin(Some("git:c0ffee11".into()))),
+    ]);
+    let pinned = descriptor::lock(&bytes, &pins).unwrap();
+    assert!(lock.is_valid(&pinned), "{pinned}");
+    let unversioned = json!({"version": "", "digest": null});
+    let mut bad = pinned.clone();
+    bad["extensions"]["probe"] = unversioned;
+    assert!(!lock.is_valid(&bad));
     valid["commands"]["nudge"] = json!("sha256:00");
     assert!(!lock.is_valid(&valid));
 }

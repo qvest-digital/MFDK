@@ -17,6 +17,7 @@
 //!                         and gives caps to the inputs that take them so
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use mfdk_describe::codec;
@@ -26,7 +27,8 @@ use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
 use mfdk_describe::family::{Members, resolve};
 use mfdk_describe::jcs;
 use mfdk_describe::key::{
-    CONTENT_VERSION, Core, NMOS_PROJECTION_VERSION, compatibility_key, config_hash, mode,
+    CONTENT_VERSION, Core, ExtensionPin, NMOS_PROJECTION_VERSION, compatibility_key, config_hash,
+    mode,
 };
 use mfdk_replica::report::Versions;
 use serde_json::Value;
@@ -64,6 +66,8 @@ pub struct Booking<F: Component> {
     pub domain: PathBuf,
     /// The replica of a lockstep or 2 + W booking; `None` for a singleton.
     pub replica: Option<Replica>,
+    /// The extension pins of the lock, by extension.
+    pub pins: BTreeMap<String, ExtensionPin>,
 }
 
 /// A redundant booking's replica: its place in the set and what binds its
@@ -135,9 +139,33 @@ pub fn check<F: Component>(
     let path = |name: &str, default: &str| PathBuf::from(var(name).unwrap_or(default.into()));
     let file = |p: &Path| read(p).map_err(|e| Exit::refused(format!("{}: {e}", p.display())));
     let lock = path("MFDK_LOCK", LOCK);
-    if check_lock(&file(&lock)?, &bytes).is_err() {
-        return Err(Exit::refused(format!(
+    let pins = check_lock(&file(&lock)?, &bytes).map_err(|_| {
+        Exit::refused(format!(
             "{} is not the lock of this binary's descriptor",
+            lock.display()
+        ))
+    })?;
+    let linked = extensions::<F>();
+    for e in &linked {
+        let (Some(version), pin) = (e.version_of(), pins.get(e.name())) else {
+            continue;
+        };
+        if pin.map(|p| p.version.as_str()) != Some(version) {
+            return Err(Exit::refused(format!(
+                "{}: extension {} is not pinned at {version}, the version this binary links",
+                lock.display(),
+                e.name()
+            )));
+        }
+    }
+    let versioned = |name: &String| {
+        linked
+            .iter()
+            .any(|e| e.name() == name && e.version_of().is_some())
+    };
+    if let Some(name) = pins.keys().find(|name| !versioned(name)) {
+        return Err(Exit::refused(format!(
+            "{}: pins extension {name}, which this binary links no version of",
             lock.display()
         )));
     }
@@ -185,7 +213,7 @@ pub fn check<F: Component>(
             &descriptor,
             selected == "2w",
             &config_hash(&descriptor, &values, &redundancy, &families),
-            identity(&descriptor, &values)?,
+            identity(&descriptor, &values, &pins)?,
         )?),
     };
     let plan = F::plan(&config, &InputFlows::new(families))
@@ -200,6 +228,7 @@ pub fn check<F: Component>(
         plan,
         domain: path("MFDK_MXL_DOMAIN", MXL_DOMAIN),
         replica,
+        pins,
     })
 }
 
@@ -264,9 +293,13 @@ fn replica(
 /// booking's `values`, and its versions: the core's, the function's
 /// compute version and the state's derivation version. The CPU baseline
 /// is the descriptor's raised one for the binary's arch, else the arch's.
-/// A content-affecting extension is refused, exit 78: this version pins
-/// none.
-pub fn identity(descriptor: &Value, values: &Value) -> Result<([u8; 32], Versions), Exit> {
+/// `pins` are the lock's extension pins; a content-affecting extension
+/// the lock does not pin is refused, exit 78.
+pub fn identity(
+    descriptor: &Value,
+    values: &Value,
+    pins: &BTreeMap<String, ExtensionPin>,
+) -> Result<([u8; 32], Versions), Exit> {
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
     } else {
@@ -281,7 +314,7 @@ pub fn identity(descriptor: &Value, values: &Value) -> Result<([u8; 32], Version
             .as_str()
             .unwrap_or(mfdk_rt::preflight::BASELINE)
             .into(),
-        extensions: Default::default(),
+        extensions: pins.clone(),
     };
     let key = compatibility_key(descriptor, values, &core)
         .map_err(|e| Exit::refused(format!("compatibility key: {e}")))?;
@@ -376,9 +409,10 @@ mod tests {
 
     // An engine computes under the key of its descriptor, its booking's key
     // values and this core, and reports the versions it is built under. A
-    // key value moves the key, a roll value keeps it, and a descriptor
-    // linking a content-affecting extension, which this version pins
-    // none of, is refused.
+    // key value moves the key and a roll value keeps it. A content-affecting
+    // extension enters the key by its pin, so another version or another
+    // commit at one version moves it, and one the lock does not pin is
+    // refused. A content-neutral extension's pin leaves the key alone.
     #[test]
     fn an_engine_computes_under_its_compatibility_key() {
         let descriptor = json!({
@@ -389,7 +423,8 @@ mod tests {
             },
             "components": [{"state": {"version": 3, "maxBytes": 64}}],
         });
-        let (key, versions) = identity(&descriptor, &json!({})).unwrap();
+        let none = BTreeMap::new();
+        let (key, versions) = identity(&descriptor, &json!({}), &none).unwrap();
         assert_eq!(
             versions,
             Versions {
@@ -399,13 +434,38 @@ mod tests {
             }
         );
         assert_ne!(key, [0; 32]);
-        let rolled = identity(&descriptor, &json!({"label": "studio"})).unwrap();
+        let rolled = identity(&descriptor, &json!({"label": "studio"}), &none).unwrap();
         assert_eq!(rolled.0, key);
-        let keyed = identity(&descriptor, &json!({"gain": 1})).unwrap();
+        let keyed = identity(&descriptor, &json!({"gain": 1}), &none).unwrap();
         assert_ne!(keyed.0, key);
         let mut extended = descriptor.clone();
         extended["extensions"] = json!([{"name": "dsp"}]);
-        let e = identity(&extended, &json!({})).unwrap_err();
+        let e = identity(&extended, &json!({}), &none).unwrap_err();
         assert_eq!(e.code, crate::exit::REFUSED);
+        let pin = |version: &str, digest: Option<&str>| ExtensionPin {
+            version: version.into(),
+            digest: digest.map(str::to_owned),
+        };
+        let pinned = |version: &str, digest: Option<&str>| {
+            let pins = BTreeMap::from([("dsp".to_owned(), pin(version, digest))]);
+            identity(&extended, &json!({}), &pins).unwrap().0
+        };
+        assert_ne!(pinned("1.0.0", None), key);
+        assert_ne!(pinned("1.0.1", None), pinned("1.0.0", None));
+        assert_ne!(
+            pinned("1.0.0", Some("git:c0ffee11")),
+            pinned("1.0.0", Some("git:c0ffee22"))
+        );
+        let mut probed = extended.clone();
+        probed["extensions"] =
+            json!([{"name": "dsp"}, {"name": "probe", "contentAffecting": false}]);
+        let with_probe = |probe: &str| {
+            let pins = BTreeMap::from([
+                ("dsp".to_owned(), pin("1.0.0", None)),
+                ("probe".to_owned(), pin(probe, None)),
+            ]);
+            identity(&probed, &json!({}), &pins).unwrap().0
+        };
+        assert_eq!(with_probe("1"), with_probe("2"));
     }
 }

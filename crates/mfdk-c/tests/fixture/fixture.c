@@ -345,3 +345,38 @@ const mfdk_function fx_dev = {
     .derive = derive,
     .process = dv_process,
 };
+
+/* fx_pin: an extension at the version fx_pin_version names, or none for
+ * NULL; content-neutral when fx_pin_neutral is set, and when fx_pin_old is
+ * set a minor-3 table, whose struct_size ends before the version. */
+const char* fx_pin_version;
+int fx_pin_neutral;
+int fx_pin_old;
+static mfdk_ext_v1 PINNED;
+
+static mfdk_status pin_describe(void* user, mfdk_describer* d) {
+    (void)user;
+    mfdk_d_function(d, "fx_pin", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .compute_us = 1000});
+    mfdk_d_output(d,
+                  &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                      .kind = MFDK_KIND_DATA, .name = "out", .domain = "d",
+                                      .format = "video/smpte291"},
+                  &DV_OUT);
+    PINNED = (mfdk_ext_v1){
+        .struct_size = fx_pin_old ? offsetof(mfdk_ext_v1, version) : sizeof(mfdk_ext_v1),
+        .name = "pinned", .flags = fx_pin_neutral ? 0 : MFDK_EXT_CONTENT_AFFECTING,
+        .abi_major = MFDK_ABI_MAJOR, .abi_minor = fx_pin_old ? 3 : MFDK_ABI_MINOR,
+        .version = fx_pin_version};
+    mfdk_d_extension(d, &PINNED);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+const mfdk_function fx_pin = {
+    .struct_size = sizeof(mfdk_function),
+    .describe = pin_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = dv_process,
+};

@@ -671,7 +671,7 @@ where
     let booking = start::check::<F>(|n| env::var(n).ok(), |p| fs::read(p))?;
     let key = match &booking.replica {
         Some(r) => r.key,
-        None => start::identity(&booking.descriptor, &booking.values)?.0,
+        None => start::identity(&booking.descriptor, &booking.values, &booking.pins)?.0,
     };
     let profile = match &booking.replica {
         None => "singleton",
