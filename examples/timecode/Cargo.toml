@@ -10,6 +10,8 @@ publish = false
 mfdk = { path = "../../crates/mfdk" }
 
 [dev-dependencies]
+# The /status page against its schema.
+jsonschema = { version = "0.66", default-features = false }
 libc = "0.2.191"
 mfdk-mxl = { path = "../../crates/mfdk-mxl" }
 mfdk-obs = { path = "../../crates/mfdk-obs" }

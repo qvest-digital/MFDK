@@ -214,6 +214,7 @@ pub fn descriptor<F: Component>() -> Result<Value, DescribeError> {
     }
     describe::sizes_are_breaking(&component, &params)?;
     describe::sweep::<F>(&d, &params)?;
+    describe::function_name(F::NAME)?;
     let mut descriptor = d.function_keys()?;
     if let Some(reference) = descriptor.get("referenceEssence")
         && !component["outputs"]

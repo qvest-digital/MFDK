@@ -26,7 +26,7 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Set, lines, refused, wait, wait_for};
+use process::{Booking, Set, lines, ops_code, refused, wait, wait_for};
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
 // one, with no environment at all.
@@ -40,7 +40,7 @@ fn describe_prints_the_descriptor_without_an_environment() {
     assert!(
         out.status.success(),
         "{}",
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out.stdout)
     );
     let committed = fs::read(Path::new(DIR).join("mfdk.descriptor.json")).unwrap();
     assert_eq!(out.stdout, committed);
@@ -109,20 +109,40 @@ fn flow_dir(b: &Booking, id: &str) -> PathBuf {
 }
 
 // The process writes its flow and turns ready; a SIGTERM turns it unready,
-// removes the flow and ends it with exit 0, well within T_drain.
+// /readyz while it still answers, removes the flow and ends it with exit
+// 0, well within T_drain.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_sigterm_removes_the_flow_and_exits_clean() {
     let b = Booking::new("term");
     let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);
-    wait_for(&lines, "mfdk: ready");
+    let said = wait_for(&lines, "mfdk: ready");
     assert!(flow_dir(&b, FLOW).is_dir());
+    let ops = said
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap()
+        .to_owned();
+    assert_eq!(ops_code(&ops, "/readyz"), Some(200));
+    // /readyz, read without pause until nothing answers there.
+    let probe = thread::spawn(move || {
+        let mut codes = Vec::new();
+        while let Some(code) = ops_code(&ops, "/readyz") {
+            if codes.last() != Some(&code) {
+                codes.push(code);
+            }
+        }
+        codes
+    });
     // SAFETY: kill reads its two integer arguments.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     wait_for(&lines, "mfdk: not ready");
     assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
     assert!(!flow_dir(&b, FLOW).exists());
+    // Unready from the signal on, while it still answers.
+    let codes = probe.join().unwrap();
+    assert_eq!(codes.last(), Some(&503), "{codes:?}");
 }
 
 // An MXL domain the process cannot open at start is a dependency it cannot
@@ -148,10 +168,10 @@ fn a_domain_it_cannot_open_ends_the_process_with_75() {
 
 // Another producer committing to the flow is a foreign writer: the process
 // ends with exit 73, since nothing in it can stop the other one.
-// A producing singleton serves its metrics on the ops listener it logged:
-// the series the schema gives a singleton and no others, its ticks
-// counted and its build named down to the libmxl hash and the domain
-// runtime key.
+// A producing singleton answers its probes on the ops listener it logged,
+// and serves its metrics: the series the schema gives a singleton and no
+// others, its ticks counted and its build named down to the libmxl hash
+// and the domain runtime key; its /status follows its published schema.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_producing_singleton_serves_its_metrics() {
@@ -166,20 +186,29 @@ fn a_producing_singleton_serves_its_metrics() {
         .lines()
         .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
         .unwrap_or_else(|| panic!("no ops listener in:\n{said}"));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let text = loop {
+    let get = |path: &str| {
         let mut s = TcpStream::connect(addr).unwrap();
-        s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+            .unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
-        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
-        let text = out.split_once("\r\n\r\n").unwrap().1.to_owned();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        (head[9..12].parse::<u16>().unwrap(), body.to_owned())
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        let (code, text) = get("/metrics");
+        assert_eq!(code, 200, "{text}");
         let producing = text.contains("mfdk_lifecycle_state{state=\"producing\"} 1\n");
         if producing || Instant::now() > deadline {
             break text;
         }
         thread::sleep(Duration::from_millis(50));
     };
+    // Producing, so started, alive and ready.
+    for path in ["/startupz", "/livez", "/healthz", "/readyz"] {
+        assert_eq!(get(path).0, 200, "{path}");
+    }
     let schema = mfdk_obs::metrics::schema();
     let exported: BTreeSet<&str> = text
         .lines()
@@ -212,7 +241,8 @@ fn a_producing_singleton_serves_its_metrics() {
         .lines()
         .find(|l| l.starts_with("mfdk_build_info{"))
         .unwrap();
-    assert!(info.contains("function=\"tcgen\""), "{info}");
+    // The scrape target's label carries the function.
+    assert!(!info.contains("function="), "{info}");
     let sha = info
         .split("libmxl_sha256=\"")
         .nth(1)
@@ -225,6 +255,25 @@ fn a_producing_singleton_serves_its_metrics() {
     let key = fs::read_to_string("/opt/mxl/share/mfdk/domain-runtime-key").unwrap();
     let key = format!("domain_runtime=\"{}\"", key.trim());
     assert!(info.contains(&key), "{info}");
+    let path = Path::new(DIR).join("../../schemas/mfdk-status-v1.schema.json");
+    let schema: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let schema = jsonschema::draft202012::new(&schema).unwrap();
+    // Published every 100 ms, so it may still name the state before.
+    let status = loop {
+        let (code, body) = get("/status");
+        assert_eq!(code, 200, "{body}");
+        let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if status["lifecycle"] == "producing" || Instant::now() > deadline {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
+    assert!(errors.is_empty(), "{errors:#?}\n{status:#}");
+    assert_eq!(status["lifecycle"], "producing", "{status:#}");
+    assert_eq!(status["build"]["libmxlSha256"], sha, "{status:#}");
+    let (_, delivering) = get("/delivering");
+    assert!(delivering.contains(r#""atClock":true"#), "{delivering}");
     // SAFETY: kill reads its two integer arguments.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
     assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
@@ -344,6 +393,41 @@ fn an_engine_outside_the_set_the_profile_allows_is_refused() {
     refused(&b.run(), "MFDK_ENGINES 3: 2 + W runs 2 engines");
 }
 
+// A replica that loses its majority stays ready through T_unready, so a
+// short partition takes no engine out of the Service, and then answers
+// unready while it still runs.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_replica_without_its_majority_turns_unready_after_t_unready() {
+    let set = Set::new("majority", 3, false);
+    let (mut children, said) = set.start();
+    let ops = said[2]
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap();
+    assert_eq!(ops_code(ops, "/readyz"), Some(200));
+    for (child, _) in &mut children.0[..2] {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    let lost = Instant::now();
+    let unready = loop {
+        if ops_code(ops, "/readyz") == Some(503) {
+            break lost.elapsed();
+        }
+        assert!(
+            lost.elapsed() < Duration::from_secs(60),
+            "engine 2 stayed ready"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    let hold = Duration::from_nanos(mfdk_replica::witness::T_UNREADY_NS);
+    assert!(
+        unready >= hold - Duration::from_secs(1),
+        "unready after {unready:?}"
+    );
+}
+
 // A roll SIGTERMs one engine of three. The API says its pod does not run
 // the update revision, so it departs through the gate: it turns unready,
 // its Departure commits, it writes until A and leaves with exit 0, its
@@ -357,7 +441,7 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut set = Set::new("roll", 3, false);
     set.api(&runtime, "tc-2");
-    let (mut children, _) = set.start();
+    let (mut children, said) = set.start();
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
@@ -384,13 +468,21 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
     };
     let k = 2;
     let (child, lines) = &mut children.0[k];
+    let ops = said[k]
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap();
+    assert_eq!(ops_code(ops, "/readyz"), Some(200));
     // Only a hang reaches it: a departure ends within its grace, 150 s.
     let hang = Duration::from_secs(300);
     let sent = Instant::now();
     // SAFETY: kill reads its two integer arguments.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    // The departing engine answers unready before it stops answering.
+    let mut unready = false;
     let status = loop {
         read(&mut grains);
+        unready = unready || ops_code(ops, "/readyz") == Some(503);
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
@@ -412,6 +504,7 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(status.code(), Some(0));
+    assert!(unready, "engine {k} never answered /readyz 503");
     let said: Vec<String> = lines.iter().collect();
     let departing = said
         .iter()

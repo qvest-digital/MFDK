@@ -1,0 +1,92 @@
+# Alert rules over the series of schemas/metrics-schema.json. Each
+# aggregates by namespace and release, the labels the chart's
+# ServiceMonitor gives every series, and carries a severity;
+# docs/reference/observability.md says what each means.
+groups:
+  - name: mfdk
+    rules:
+      - alert: MfdkDown
+        expr: min by (namespace, release) (up{function!=""}) == 0
+        for: 2m
+        labels: {severity: critical}
+      # kube-state-metrics: a pod of the release that is not Ready. The
+      # scrape reaches a pod that is not ready too.
+      - alert: MfdkNotReady
+        expr: |
+          max by (namespace, release) (
+            mfdk_build_info
+            and on (namespace, pod)
+            (kube_pod_status_ready{condition="true"} == 0)
+          )
+        for: 5m
+        labels: {severity: warning}
+      # kube-state-metrics: a container of the release last exited 73, a
+      # second writer of its member flow.
+      - alert: MfdkForeignWriter
+        expr: |
+          max by (namespace, release) (
+            mfdk_build_info
+            and on (namespace, pod)
+            (kube_pod_container_status_last_terminated_exitcode == 73)
+          )
+        keep_firing_for: 15m
+        labels: {severity: critical}
+      - alert: MfdkDeadlineMisses
+        expr: |
+          sum by (namespace, release) (rate(mfdk_tick_deadline_misses_total[5m]))
+            / sum by (namespace, release) (rate(mfdk_tick_total[5m])) > 0.001
+        for: 5m
+        labels: {severity: warning}
+      - alert: MfdkOutputWithholding
+        expr: max by (namespace, release) (mfdk_output_member_state{state="withheld"}) == 1
+        for: 1m
+        labels: {severity: warning}
+      - alert: MfdkReplicaDiverged
+        expr: max by (namespace, release) (max_over_time(mfdk_replica_diverged[5m])) == 1
+        labels: {severity: critical}
+      - alert: MfdkRollStuck
+        # A StatefulSet of the release that kube-state-metrics shows with
+        # pods short of its update revision.
+        expr: |
+          max by (namespace, release) (
+            label_replace(mfdk_build_info, "statefulset", "$1", "pod", "(.+)-[0-9]+")
+            and on (namespace, statefulset)
+            (kube_statefulset_status_update_revision
+              unless on (namespace, statefulset, revision)
+              kube_statefulset_status_current_revision)
+          )
+        for: 15m
+        labels: {severity: warning}
+      - alert: MfdkProcessFaultUnattributed
+        expr: max by (namespace, release) (mfdk_replica_process_fault_unattributed) == 1
+        labels: {severity: critical}
+      - alert: MfdkClockUnverified
+        expr: min by (namespace, release) (mfdk_clock_verified) == 0
+        for: 1m
+        labels: {severity: warning}
+      - alert: MfdkCpuThrottled
+        expr: sum by (namespace, release) (rate(mfdk_process_cpu_throttled_seconds_total[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+      - alert: MfdkRtDegraded
+        expr: max by (namespace, release) (mfdk_rt_setup{outcome="degraded"}) == 1
+        labels: {severity: warning}
+      - alert: MfdkTelemetryDropped
+        expr: |
+          sum by (namespace, release) (
+            increase({__name__=~"mfdk_log_records_dropped_total|mfdk_telemetry_dropped_total"}[5m])
+          ) > 0
+        for: 5m
+        labels: {severity: warning}
+      - alert: MfdkRestartWaiting
+        expr: max by (namespace, release) (mfdk_lifecycle_state{state="restart_wait"}) == 1
+        labels: {severity: critical}
+      - alert: MfdkWitnessLate
+        expr: max by (namespace, release) (mfdk_witness_late) == 1
+        for: 5s
+        keep_firing_for: 1m
+        labels: {severity: warning}
+      - alert: MfdkWitnessLogNearCap
+        expr: max by (namespace, release) (mfdk_witness_log_bytes / mfdk_witness_log_cap_bytes) > 0.8
+        for: 10m
+        labels: {severity: warning}

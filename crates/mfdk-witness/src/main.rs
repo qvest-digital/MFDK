@@ -27,15 +27,24 @@
 //! Exit codes: 0 once departed, with a termination message naming a step
 //! a deadline cut short; 78 for a configuration, store or wire version it
 //! refuses, 70 for `store_full` and `log_stranded`, 1 for anything else.
+//!
+//! It logs JSON lines on stdout and serves `/livez`, `/healthz`,
+//! `/startupz`, `/readyz`, `/metrics`, `/status` and `/replicas` on
+//! `MFDK_OPS_LISTEN`, `0.0.0.0:9090` when unset ([`mfdk_obs`]).
 
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::{mem, ptr};
 
+use mfdk_obs::health::{Beat, Health};
+use mfdk_obs::log::{events, log};
+use mfdk_obs::metrics::{Counter, Gauge, OneOf, Registry};
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Kube;
-use mfdk_replica::witness::{Params, Peer, TURN, Witness};
+use mfdk_replica::witness::{LOG_CAP, Params, Peer, TURN, Witness};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -132,19 +141,218 @@ fn signal(set: &libc::sigset_t) -> bool {
 }
 
 fn exit(e: mfdk_replica::Error) -> ExitCode {
-    eprintln!("mfdk-witness: {e}");
-    ExitCode::from(e.exit_code())
+    refuse(e.exit_code(), &e.to_string())
+}
+
+/// Logs the exit with `code` and `message`, writes the termination log,
+/// and gives the code to end `main` with.
+fn refuse(code: u8, message: &str) -> ExitCode {
+    let event = if code == 0 {
+        events::EXIT
+    } else {
+        events::EXIT_FAILED
+    };
+    let msg = format!("exit {code}: {message}");
+    log(event, &msg, json!({"code": code, "reason": message}));
+    let _ = std::fs::write(TERMINATION_LOG, message);
+    ExitCode::from(code)
+}
+
+/// The witness's series.
+struct Series {
+    beat: Counter,
+    lifecycle: OneOf,
+    role: OneOf,
+    term: Gauge,
+    commit: Gauge,
+    applied: Gauge,
+    verified: Gauge,
+    guard: Gauge,
+    log_bytes: Gauge,
+    late: Gauge,
+    throttled: Arc<AtomicU64>,
+    pressure: Gauge,
+}
+
+impl Series {
+    fn new(r: &Registry) -> Series {
+        let none = "";
+        r.gauge(
+            "mfdk_build_info",
+            &[
+                ("mfdk_version", mfdk_obs::VERSION),
+                ("compute_version", none),
+                ("compat_key", none),
+                ("domain_runtime", none),
+                ("libmxl_sha256", none),
+            ],
+        )
+        .set(1.0);
+        r.gauge(
+            "mfdk_instance_info",
+            &[("profile", "witness"), ("replica", "w")],
+        )
+        .set(1.0);
+        r.gauge("mfdk_witness_log_cap_bytes", &[])
+            .set(LOG_CAP as f64);
+        let logger = mfdk_obs::log::logger();
+        r.counter_on(
+            "mfdk_log_records_suppressed_total",
+            &[],
+            logger.suppressed(),
+            1.0,
+        );
+        let control = [("thread_class", "control")];
+        r.counter_on(
+            "mfdk_log_records_dropped_total",
+            &control,
+            logger.dropped(),
+            1.0,
+        );
+        let throttled = Arc::new(AtomicU64::new(0));
+        let cpu = "mfdk_process_cpu_throttled_seconds_total";
+        r.counter_on(cpu, &[], throttled.clone(), 1e-6);
+        Series {
+            beat: r.counter("mfdk_rt_heartbeat_total", &[("thread", "supervisor")]),
+            lifecycle: r.one_of("mfdk_lifecycle_state", &[], "state"),
+            role: r.one_of("mfdk_replica_role", &[], "role"),
+            term: r.gauge("mfdk_replica_term", &[]),
+            commit: r.gauge("mfdk_replica_commit_index", &[]),
+            applied: r.gauge("mfdk_replica_applied_index", &[]),
+            verified: r.gauge("mfdk_clock_verified", &[]),
+            guard: r.gauge("mfdk_clock_guard_seconds", &[]),
+            log_bytes: r.gauge("mfdk_witness_log_bytes", &[]),
+            late: r.gauge("mfdk_witness_late", &[]),
+            throttled,
+            pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
+        }
+    }
+
+    /// The witness's state after a turn, as its series and as the
+    /// `/status` and `/replicas` pages of `health`.
+    fn sample(&self, w: &Witness, health: &Health, lifecycle: &'static str) {
+        use openraft::ServerState;
+        self.beat.inc();
+        self.lifecycle.set(lifecycle);
+        let m = w.raft.metrics().borrow().clone();
+        let role = match m.state {
+            ServerState::Leader => "leader",
+            ServerState::Follower => "follower",
+            ServerState::Candidate => "candidate",
+            ServerState::Learner => "learner",
+            ServerState::Shutdown => "shutdown",
+        };
+        self.role.set(role);
+        self.term.set(m.current_term as f64);
+        let applied = m.last_applied.map_or(0, |l| l.index);
+        self.applied.set(applied as f64);
+        let ids: Vec<_> = m.membership_config.membership().voter_ids().collect();
+        let (commit, verified, t, measured, engines, voters) = w.exchange.with(|c, now| {
+            let engines: Vec<Value> = ids
+                .iter()
+                .filter(|&&id| id != w.id)
+                .map(|&id| {
+                    json!({
+                        "id": id.to_string(),
+                        "snapshotIndex": c.snapshot_index(id),
+                        "inContact": c.in_contact(id, now),
+                    })
+                })
+                .collect();
+            let voters: Vec<Value> = ids
+                .iter()
+                .map(|&id| {
+                    let heard = c.heard(id).map(|(sent, own)| {
+                        json!({
+                            "agoNs": now.saturating_sub(sent),
+                            "role": format!("{:?}", own.role).to_lowercase(),
+                            "ready": own.ready,
+                            "withdrawn": own.withdrawn.is_some(),
+                            "clockVerified": own.clock_verified,
+                            "diverged": own.diverged,
+                        })
+                    });
+                    json!({"id": id.to_string(), "self": id == w.id, "heard": heard})
+                })
+                .collect();
+            let commit = c.last_committed().map_or(0, |l| l.index);
+            let verified = c.clock_verified(now);
+            (
+                commit,
+                verified,
+                c.timing(now),
+                c.measured_w(now),
+                engines,
+                voters,
+            )
+        });
+        let late = measured.is_some_and(|m| m > t.w);
+        self.commit.set(commit as f64);
+        self.verified.set(f64::from(u8::from(verified)));
+        self.guard.set(t.g as f64 / 1e9);
+        self.late.set(f64::from(u8::from(late)));
+        health.publish(
+            "/status",
+            json!({
+                "build": {"mfdkVersion": mfdk_obs::VERSION, "profile": "witness"},
+                "lifecycle": lifecycle,
+                "ready": health.ready(),
+                "witness": {
+                    "role": role,
+                    "term": m.current_term,
+                    "commitIndex": commit,
+                    "appliedIndex": applied,
+                    "clockVerified": verified,
+                    "timing": {"wNs": t.w, "gNs": t.g, "dNs": t.d, "mNs": t.m, "capNs": t.cap},
+                    "logBytes": w.store.bytes(),
+                    "logCapBytes": LOG_CAP,
+                    "late": late,
+                    "measuring": measured.is_none(),
+                    "engines": engines,
+                },
+            }),
+        );
+        health.publish(
+            "/replicas",
+            json!({"measuring": measured.is_none(), "voters": voters}),
+        );
+        self.log_bytes.set(w.store.bytes() as f64);
+        let (throttled, pressure) = mfdk_obs::cgroup::read(mfdk_obs::cgroup::ROOT);
+        if let Some(t) = throttled {
+            self.throttled.fetch_max(t, Ordering::Relaxed);
+        }
+        if let Some(p) = pressure {
+            self.pressure.set(p);
+        }
+    }
 }
 
 fn main() -> ExitCode {
+    let env = |n| std::env::var(n).unwrap_or_default();
+    mfdk_obs::log::context(&[
+        ("role", "witness"),
+        ("namespace", &env("MFDK_NAMESPACE")),
+        ("pod", &env("MFDK_POD_NAME")),
+    ]);
     let signals = block_signals();
     let params = match params() {
         Ok(p) => p,
-        Err(e) => {
-            eprintln!("mfdk-witness: {e}");
-            return ExitCode::from(78);
-        }
+        Err(e) => return refuse(78, &e),
     };
+    let registry = Arc::new(Registry::new());
+    let series = Series::new(&registry);
+    let health = Arc::new(Health::default());
+    let listen = std::env::var("MFDK_OPS_LISTEN").ok();
+    let served = mfdk_obs::ops::bind(listen.as_deref())
+        .and_then(|l| mfdk_obs::ops::serve(l, health.clone().routes(registry.clone())));
+    match served {
+        Ok(addr) => log(
+            events::OPS_LISTENING,
+            &format!("ops listener on {addr}"),
+            json!({"address": addr.to_string()}),
+        ),
+        Err(e) => return refuse(78, &format!("the ops listener: {e}")),
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -153,18 +361,28 @@ fn main() -> ExitCode {
         Ok(w) => w,
         Err(e) => return exit(e),
     };
+    health.start(0);
     loop {
-        if let Err(e) = runtime.block_on(w.turn(tai_now())) {
-            return exit(e);
-        }
+        let ready = match runtime.block_on(w.turn(tai_now())) {
+            Ok(ready) => ready,
+            Err(e) => return exit(e),
+        };
+        health.set_ready(ready);
+        series.sample(&w, &health, if ready { "producing" } else { "starting" });
+        health.beat(Beat::Supervisor);
         if signal(&signals) {
             break;
         }
     }
-    eprintln!("mfdk-witness: signal, departing");
+    health.drain();
+    series.sample(&w, &health, "draining");
+    log(events::SIGNAL, "signal, departing", Value::Null);
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
-    let api = |e: &dyn std::fmt::Display| eprintln!("mfdk-witness: departure: the API: {e}");
+    let api = |e: &dyn std::fmt::Display| {
+        let msg = format!("departure: the API: {e}");
+        log(events::DEPARTURE_API, &msg, Value::Null);
+    };
     let kube = Kube::from_env(|n| std::env::var(n).ok(), provider)
         .inspect_err(|e| api(e))
         .ok()
@@ -182,12 +400,29 @@ fn main() -> ExitCode {
     };
     runtime.block_on(w.stop());
     match left {
-        None => eprintln!("mfdk-witness: departed"),
-        Some(left) => {
-            let message = left.message();
-            eprintln!("mfdk-witness: exit 0: {message}");
-            let _ = std::fs::write(TERMINATION_LOG, message);
+        None => {
+            log(events::DEPARTURE_STEP, "departed", Value::Null);
+            ExitCode::SUCCESS
+        }
+        Some(left) => refuse(0, &left.message()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The witness exports every series the schema gives the `witness`
+    // profile, and no other.
+    #[test]
+    fn the_witness_exports_the_series_the_schema_gives_it() {
+        let r = Registry::new();
+        let _series = Series::new(&r);
+        let text = r.render();
+        for spec in &mfdk_obs::metrics::schema().series {
+            let exported = text.contains(&format!("# TYPE {} ", spec.name));
+            let given = spec.profiles.iter().any(|p| p == "witness");
+            assert_eq!(exported, given, "{}", spec.name);
         }
     }
-    ExitCode::SUCCESS
 }

@@ -1486,6 +1486,23 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
         }
         assert!(!descriptors.is_valid(&d), "{pointer}");
     }
+    // A descriptor written by hand meets the function names describe
+    // reserves, and only those.
+    use mfdk::__private::mfdk_describe::describe::RESERVED_FUNCTION_NAMES;
+    let named = |name: &str| {
+        let mut d = full.clone();
+        d["function"]["name"] = json!(name);
+        descriptors.is_valid(&d)
+    };
+    for name in RESERVED_FUNCTION_NAMES {
+        assert!(!named(name), "{name}");
+    }
+    for name in ["mfdk-sync", "mxl-gen", "otlp-x"] {
+        assert!(!named(name), "{name}");
+    }
+    for name in ["tcgen", "frame-sync", "mfdkx", "replicas", "exit-gate"] {
+        assert!(named(name), "{name}");
+    }
     let lock = schema("mfdk-lock-v1.schema.json");
     assert!(!lock.is_valid(&json!({"format": "mfdk-lock/v1", "descriptor": "sha256:00"})));
     let bytes = mfdk::__private::mfdk_describe::jcs::to_vec(&full).unwrap();

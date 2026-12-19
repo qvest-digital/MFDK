@@ -16,12 +16,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mfdk_describe::tick::Records;
+use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
 use mfdk_obs::{build_info, cgroup};
 use mfdk_rt::lane::{Fate, Reason, Report};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::setup;
+use mfdk_time::ClockStatus;
 use serde_json::{Value, json};
 
 /// The records of the tick thread its ring holds before it drops one.
@@ -50,6 +52,7 @@ pub struct Booking<'a> {
 }
 
 struct Output {
+    name: String,
     ticks: Counter,
     misses: Counter,
     overrun: Counter,
@@ -108,6 +111,7 @@ struct Replica {
 /// The runtime's series and the function's.
 pub struct Obs {
     pub registry: Arc<Registry>,
+    pub health: Arc<Health>,
     lifecycle: OneOf,
     tick_beat: Counter,
     supervisor_beat: Counter,
@@ -119,7 +123,12 @@ pub struct Obs {
     unlocked: Counter,
     leaked: Counter,
     kernel_tai: Gauge,
-    setup: Mutex<BTreeMap<String, &'static str>>,
+    /// Each set-up step's worst outcome and its detail then.
+    setup: Mutex<BTreeMap<String, (&'static str, String)>>,
+    /// The build and the booking, as `/status` names them.
+    build: Value,
+    /// The replica's state at the last turn, as `/status` names it.
+    replica_status: Mutex<Value>,
     setup_series: BTreeMap<String, OneOf>,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
@@ -148,7 +157,6 @@ impl Obs {
             "mfdk_build_info",
             &[
                 ("mfdk_version", mfdk_obs::VERSION),
-                ("function", &function),
                 ("compute_version", &compute),
                 ("compat_key", &b.key),
                 ("domain_runtime", &libmxl.1),
@@ -174,6 +182,7 @@ impl Obs {
                 let member = r.one_of("mfdk_output_member_state", &l, "state");
                 member.set("committing");
                 Output {
+                    name: (*o).to_owned(),
                     ticks: r.counter("mfdk_tick_total", &l),
                     misses: r.counter("mfdk_tick_deadline_misses_total", &l),
                     overrun: r.counter("mfdk_tick_overrun_withheld_total", &l),
@@ -288,6 +297,17 @@ impl Obs {
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             read_cgroup: Mutex::default(),
+            build: json!({
+                "mfdkVersion": mfdk_obs::VERSION,
+                "function": function,
+                "computeVersion": b.descriptor["function"]["computeVersion"],
+                "compatKey": b.key,
+                "profile": b.profile,
+                "slot": b.slot,
+                "domainRuntime": libmxl.1,
+                "libmxlSha256": libmxl.0,
+            }),
+            replica_status: Mutex::new(Value::Null),
             function,
             events,
             records: Mutex::default(),
@@ -295,6 +315,7 @@ impl Obs {
             told_dropped: AtomicU64::new(0),
             function_dropped,
             told_function: AtomicBool::new(false),
+            health: Arc::default(),
             registry: r,
         }
     }
@@ -328,6 +349,59 @@ impl Obs {
         }))
     }
 
+    /// Publishes `/status`, as `schemas/mfdk-status-v1.schema.json` gives
+    /// it: the series and samples, with the probe's readiness `ready`,
+    /// the clock, its steps and the `rt` keys `(strict, require fifo)`.
+    pub fn publish_status(
+        &self,
+        ready: bool,
+        clock: Option<ClockStatus>,
+        steps: u64,
+        rt: (bool, bool),
+    ) {
+        let mut status = self.status();
+        status.insert("ready".into(), ready.into());
+        status.insert(
+            "clock".into(),
+            json!({
+                "kernelTaiOffsetS": clock.map(|c| c.kernel_tai_offset_s),
+                "clockOffsetS": clock.map(|c| c.clock_offset_s),
+                "steps": steps,
+            }),
+        );
+        status.insert("rt".into(), json!({"strict": rt.0, "requireFifo": rt.1}));
+        self.health.publish("/status", status.into());
+    }
+
+    fn status(&self) -> serde_json::Map<String, Value> {
+        let steps: serde_json::Map<String, Value> = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(step, (outcome, detail))| {
+                (step.clone(), json!({"outcome": outcome, "detail": detail}))
+            })
+            .collect();
+        let outputs: Vec<Value> = self
+            .outputs
+            .iter()
+            .map(|o| json!({"name": o.name, "member": o.member.get(), "ticks": o.ticks.get()}))
+            .collect();
+        let replica = self
+            .replica_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut m = serde_json::Map::new();
+        m.insert("build".into(), self.build.clone());
+        m.insert("lifecycle".into(), self.lifecycle().into());
+        m.insert("rtSteps".into(), steps.into());
+        m.insert("outputs".into(), outputs.into());
+        m.insert("replica".into(), replica);
+        m
+    }
+
     pub fn set_lifecycle(&self, state: &str) {
         self.lifecycle.set(state);
     }
@@ -341,6 +415,7 @@ impl Obs {
         match *report {
             Report::Tick { fate, .. } => {
                 self.tick_beat.inc();
+                self.health.beat(Beat::Tick);
                 let (outcome, member) = match fate {
                     Fate::Committed => ("committed", "committing"),
                     Fate::Late => ("late", "committing"),
@@ -407,12 +482,16 @@ impl Obs {
             };
             degraded |= outcome == "degraded";
             let rank = |o: &str| ["off", "ok", "degraded"].iter().position(|r| *r == o);
-            let held = worst.entry((*step).to_owned()).or_insert(outcome);
-            if rank(outcome) > rank(held) {
-                *held = outcome;
+            // The schema's value, as `/status` names it too.
+            let step_value = step.replace(' ', "_");
+            let held = worst
+                .entry(step_value.clone())
+                .or_insert((outcome, detail.clone()));
+            if rank(outcome) > rank(held.0) {
+                *held = (outcome, detail.clone());
             }
-            if let Some(series) = self.setup_series.get(&step.replace(' ', "_")) {
-                series.set(held);
+            if let Some(series) = self.setup_series.get(&step_value) {
+                series.set(held.0);
             }
             steps.insert((*step).to_owned(), format!("{outcome}: {detail}").into());
         }
@@ -430,6 +509,7 @@ impl Obs {
     /// records.
     pub fn sample(&self, s: Sample) {
         self.supervisor_beat.inc();
+        self.health.beat(Beat::Supervisor);
         self.steps.raise(s.steps);
         self.telemetry_dropped.raise(s.dropped);
         self.unlocked.raise(s.unlocked);
@@ -478,6 +558,19 @@ impl Obs {
     /// The replica's state at a turn.
     pub fn replica(&self, s: ReplicaSample) {
         let Some(r) = &self.replica else { return };
+        *self
+            .replica_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = json!({
+            "role": s.role,
+            "term": s.term,
+            "commitIndex": s.commit,
+            "appliedIndex": s.applied,
+            "clockVerified": s.verified,
+            "guardNs": s.guard_ns,
+            "diverged": s.diverged,
+            "committedLate": s.committed_late,
+        });
         r.role.set(s.role);
         r.term.set(s.term as f64);
         r.commit.set(s.commit as f64);
@@ -668,15 +761,7 @@ pub fn start(b: &Booking<'_>, listen: Option<&str>) -> Result<&'static Obs, Stri
             listen.unwrap_or(mfdk_obs::ops::DEFAULT_LISTEN)
         )
     })?;
-    let registry = obs.registry.clone();
-    let routes: Arc<mfdk_obs::ops::Routes> = Arc::new(move |path| match path {
-        "/metrics" => Some(mfdk_obs::ops::Response {
-            status: 200,
-            content_type: "text/plain; version=0.0.4; charset=utf-8",
-            body: registry.render().into_bytes(),
-        }),
-        _ => None,
-    });
+    let routes = obs.health.clone().routes(obs.registry.clone());
     let addr =
         mfdk_obs::ops::serve(listener, routes).map_err(|e| format!("the ops listener: {e}"))?;
     log::log(
@@ -779,8 +864,9 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("mfdk_build_info{"))
             .unwrap();
+        // The scrape target's label carries the function.
+        assert!(!line.contains("function="), "{line}");
         for label in [
-            "function=\"tc-gen\"",
             "compute_version=\"3\"",
             "compat_key=\"ab\"",
             "domain_runtime=\"dr-1\"",
@@ -947,6 +1033,58 @@ mod tests {
         named.sort();
         named.dedup();
         assert_eq!(named.len(), steps.len(), "{named:?}");
+    }
+
+    // `/status` holds what its published schema gives, for a singleton
+    // and for a replica, through its set-up and replica samples.
+    #[test]
+    fn the_status_page_follows_its_schema() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/mfdk-status-v1.schema.json"
+        );
+        let schema: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let schema = jsonschema::draft202012::new(&schema).unwrap();
+        for profile in ["singleton", "2w"] {
+            let d = descriptor();
+            let key = "ab".repeat(32);
+            let b = Booking {
+                descriptor: &d,
+                profile,
+                slot: 0,
+                key: key.clone(),
+                inputs: vec!["in"],
+                outputs: vec!["out"],
+            };
+            let o = Obs::new(&b, Default::default());
+            o.setup(&setup::Report {
+                steps: vec![("fifo", setup::Step::Degraded("EPERM".into()))],
+            });
+            o.replica(ReplicaSample {
+                role: "follower",
+                term: 1,
+                commit: 2,
+                applied: 2,
+                verified: false,
+                guard_ns: 0,
+                diverged: false,
+                committed_late: 0,
+            });
+            let clock = ClockStatus {
+                kernel_tai_offset_s: 37,
+                clock_offset_s: 37,
+            };
+            o.publish_status(true, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
+            assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
+            assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
+            assert_eq!(status["replica"].is_null(), profile == "singleton");
+            let mut lost = status.clone();
+            lost["replica"] = Value::Null;
+            assert_eq!(schema.is_valid(&lost), profile == "singleton");
+        }
     }
 
     // The function's writes reach `<function>_<name>`, the hyphen of

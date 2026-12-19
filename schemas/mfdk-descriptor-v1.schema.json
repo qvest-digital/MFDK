@@ -15,7 +15,10 @@
       "required": ["name", "computeVersion"],
       "additionalProperties": false,
       "properties": {
-        "name": {"$ref": "#/$defs/name"},
+        "name": {
+          "$ref": "#/$defs/name",
+          "not": {"pattern": "^((mfdk|mxl|otlp)(-.*)?|ops|rt|readiness|signal|exit|input|output|tick|clock|verifier|arrivals|replica|fault|departure|remedy|contact|function)$"}
+        },
         "computeVersion": {"$ref": "#/$defs/count"}
       }
     },

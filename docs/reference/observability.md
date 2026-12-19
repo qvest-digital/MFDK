@@ -1,8 +1,10 @@
 # Observability
 
-An engine exports its metrics on the ops listener and writes its log as
-JSON lines on stdout. The `mfdk-obs` crate holds the metric registry, the
-logger and the listener; the runtime feeds them.
+An engine and the witness export their metrics and answer their probes on
+the ops listener, and write their log as JSON lines on stdout. The
+`mfdk-obs` crate holds the metric registry, the logger, the health flags
+and the listener; the runtime and the witness feed them. Dashboards and
+alert rules over the series ship as files.
 
 ```text
 tick thread --- Report ring ---> supervisor -- counts, gauges --> registry --> GET /metrics
@@ -20,21 +22,69 @@ on a ring of 1024 that the supervisor drains every 10 ms.
 The listener binds `MFDK_OPS_LISTEN`, `0.0.0.0:9090` when unset, the
 chart's `ops` port. It answers HTTP/1.1 `GET` and `HEAD`, one request a
 connection, at most 16 connections at once, each with 2 s in all to
-send its request; another method is answered 405, another path 404. An address it
-cannot bind refuses the start, exit 78. The bound address is logged as
-`ops.listening`. A failed accept, such as one out of file descriptors,
-is logged as `ops.accept_failed` and retried after 100 ms. A 405 names
-the allowed methods in `Allow`.
+send its request and read the answer; another method is answered 405,
+another path 404. A 405 names the allowed methods in `Allow`. An
+address it cannot bind refuses the start, exit 78. The bound address is
+logged as `ops.listening`. A failed accept, such as one out of file
+descriptors, is logged as `ops.accept_failed` and retried after 100 ms.
+The probes share the 16 connections with every other client, so the
+chart's `networkPolicy.opsFrom` names who else may reach the port.
 
 | path | answer |
 |---|---|
+| `/livez`, `/healthz` | 200 while the process's heartbeats advance, else 503 |
+| `/startupz` | 200 once the supervisor runs, else 503 |
+| `/readyz` | 200 while the process is ready and not draining, else 503 |
+| `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
+| `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock; an engine only |
+| `/replicas` | JSON: per voter of the set, what this replica last heard from it; a replica only. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
+
+The chart's startup, readiness and liveness probes read `/startupz`,
+`/readyz` and `/livez`. The supervisor publishes the JSON pages every
+100 ms, the witness after each turn. A reader of `/status` ignores a
+field it does not know. An engine's page carries its build, RT set-up,
+clock, outputs and, in a set, its replica state; the witness's its role,
+indices, timing in force, log bytes against the cap, whether it is late
+or still measuring w, and per engine its snapshot index and whether it
+is in contact. `/delivering` and `/replicas` have no schema yet, and
+their fields may change.
+
+## Health
+
+Two heartbeats keep a process alive: the tick thread's, which each lane
+report advances, and the supervisor's, which each of its turns advances.
+`/livez` answers 503 once the tick heartbeat stood still for longer than
+8 ticks or 1 s, whichever is longer, or the supervisor's for longer than
+5 s. The witness has no tick thread; its turns advance the supervisor's
+heartbeat. Before the supervisor starts, and once the process drains,
+`/livez` checks nothing.
+
+A singleton's `/readyz` is its readiness as the supervisor reads it each
+turn, the one the `readiness` event logs. A replica's is held once
+established:
+
+```mermaid
+stateDiagram-v2
+    [*] --> not_ready
+    not_ready --> ready: ready
+    ready --> unhealthy: not ready, or out of majority contact
+    unhealthy --> ready: healthy again
+    unhealthy --> out: unhealthy for T_unready, 5 s
+    out --> ready: healthy again
+```
+
+`ready` and `unhealthy` answer 200, `not_ready` and `out` 503. The
+witness's readiness is the same rule over its own turns. `/readyz`
+answers 503 without the hold once the process drains: a singleton from a
+signal on, a replica from its departure's first `Wait`, `Write` or
+`Leave`, the witness from a signal on.
 
 ## Metrics
 
 `schemas/metrics-schema.json` is the contract: each series' name, type,
-unit, labels and the profiles that export it, `singleton`, `lockstep`
-or `2w`. The registry reads it at build time and refuses a
+unit, labels and the profiles that export it, `singleton`, `lockstep`,
+`2w` or `witness`. The registry reads it at build time and refuses a
 series it does not list, a label it does not give the series, or a value
 outside a label's closed set. A label whose schema entry is a source,
 such as `output`, takes the booking's port names.
@@ -48,8 +98,9 @@ such as `output`, takes the booking's port names.
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
 | telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped |
+| witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock and telemetry |
 
-`mfdk_build_info` carries the MFDK version, the function, its compute
+`mfdk_build_info` carries the MFDK version, the function's compute
 version, the compatibility key, and of the libmxl the process mapped, as
 `/proc/self/maps` names it, its sha256 and the key of the domain runtime
 it came from (`share/mfdk/domain-runtime-key` beside its `lib`). One
@@ -73,6 +124,9 @@ stateDiagram-v2
     starting --> draining: signal
 ```
 
+The witness's is `starting` until it is ready, then `producing`, and
+`draining` from the signal on.
+
 ### A function's metrics
 
 A function declares a metric in `describe` and writes it from `process`
@@ -95,7 +149,8 @@ unless `describe` declares one; a counter or gauge is one series, a
 histogram 19. A write to a name the function did not declare, a write
 of another kind, and a log record of an undeclared event are dropped
 and counted in `mfdk_function_records_dropped_total`; the first is
-logged as `function.records_dropped`.
+logged as `function.records_dropped`. A tick a class-3 replica replays
+while it joins drops its writes and records without counting them.
 
 ## Logs
 
@@ -110,7 +165,8 @@ Each record is one JSON object on a line of stdout:
 | `kind` | `event` |
 | `function`, `namespace`, `pod` | the process's context, from the function and `MFDK_NAMESPACE` and `MFDK_POD_NAME` |
 
-and the event's own fields, which never replace the fields above. Each
+and the event's own fields, which never replace the fields above. The
+witness's context is `role` `witness`, `namespace` and `pod`. Each
 event id is limited to bursts of 10 records, refilled at one a second;
 a record over the limit is counted in `mfdk_log_records_suppressed_total`
 and not written. A line stdout refuses is counted in
@@ -168,3 +224,37 @@ with `index`, the tick's first index, and the fields. A record the ring
 has no room for is counted in
 `mfdk_log_records_dropped_total{thread_class="rt"}` and logged as
 `rt.records_dropped`.
+
+## Dashboards and alerts
+
+The chart's ServiceMonitor gives every series the target labels
+`function`, `release` and `component`, `engine` or `witness`. No series
+of the schema has a label of these names or of one Prometheus sets
+itself, so the scrape renames none.
+
+| file | content |
+|---|---|
+| `dashboards/mfdk-function.json` | a Grafana dashboard of one release: lifecycle, ticks, deadline misses, member state, withheld ticks, replica role and indices, input lateness, clock, CPU, dropped records, the witness's log |
+| `alerts/mfdk.rules.yaml` | Prometheus alert rules, each by `namespace` and `release` with a `severity` |
+| `alerts/mfdk.rules.test.yaml` | `promtool test rules` cases: each alert fires on its fault and on that release only, not before its `for` runs out, and not once the fault clears |
+
+| alert | severity | fires when |
+|---|---|---|
+| `MfdkDown` | critical | a scrape target of the release is down for 2 min |
+| `MfdkNotReady` | warning | a pod of the release is not Ready for 5 min; reads kube-state-metrics |
+| `MfdkForeignWriter` | critical | a container of the release last exited 73, a second writer of its member flow, kept for 15 min; reads kube-state-metrics |
+| `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
+| `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
+| `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |
+| `MfdkRollStuck` | warning | a StatefulSet of the release has pods short of its update revision for 15 min; reads kube-state-metrics |
+| `MfdkProcessFaultUnattributed` | critical | the unattributed-fault alarm is raised |
+| `MfdkClockUnverified` | warning | a replica's clock is unverified for 1 min |
+| `MfdkCpuThrottled` | warning | the cgroup throttles a process for 5 min |
+| `MfdkRtDegraded` | warning | an RT set-up step degraded |
+| `MfdkTelemetryDropped` | warning | log records or lane reports were dropped in each 5 min window for 5 min |
+| `MfdkRestartWaiting` | critical | slot 0 waits for a restart empty; at once, since this version never leaves the wait |
+| `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
+| `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
+
+A test checks that the rules and the dashboard name only series of the
+schema; CI runs `promtool check rules` and `promtool test rules`.

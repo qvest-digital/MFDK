@@ -88,7 +88,7 @@ spec:
       relabelings:
         - {targetLabel: function, replacement: {{ $.Values.mfdk.function }}}
         - {targetLabel: release, replacement: {{ $.Release.Name }}}
-        - {targetLabel: role, replacement: {{ ternary "engine" "witness" (eq $role "client") }}}
+        - {targetLabel: component, replacement: {{ ternary "engine" "witness" (eq $role "client") }}}
 {{- end }}
 {{- end }}
 {{- end -}}

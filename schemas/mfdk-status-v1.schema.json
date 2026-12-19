@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/qvest-digital/MFDK/schemas/mfdk-status-v1.schema.json",
+  "title": "mfdk-status/v1",
+  "description": "A reader ignores a field it does not know.",
+  "type": "object",
+  "required": ["build", "lifecycle", "ready"],
+  "allOf": [
+    {
+      "if": {"properties": {"build": {"properties": {"profile": {"const": "witness"}}}}},
+      "then": {"required": ["witness"]},
+      "else": {
+        "required": ["rtSteps", "rt", "clock", "outputs", "replica"],
+        "properties": {
+          "build": {"required": ["function", "computeVersion", "compatKey", "slot", "domainRuntime", "libmxlSha256"]}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"build": {"properties": {"profile": {"enum": ["lockstep", "2w"]}}}}},
+      "then": {"properties": {"replica": {"type": "object"}}}
+    }
+  ],
+  "properties": {
+    "build": {
+      "type": "object",
+      "required": ["mfdkVersion", "profile"],
+      "properties": {
+        "mfdkVersion": {"type": "string"},
+        "function": {"type": "string"},
+        "computeVersion": {"type": "integer", "minimum": 0},
+        "compatKey": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "profile": {"enum": ["singleton", "lockstep", "2w", "witness"]},
+        "slot": {"type": "integer", "minimum": 0},
+        "domainRuntime": {"type": "string"},
+        "libmxlSha256": {"type": "string", "pattern": "^([0-9a-f]{64})?$"}
+      }
+    },
+    "lifecycle": {"enum": ["starting", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]},
+    "ready": {"type": "boolean"},
+    "rtSteps": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["outcome", "detail"],
+        "properties": {
+          "outcome": {"enum": ["ok", "degraded", "off"]},
+          "detail": {"type": "string"}
+        }
+      }
+    },
+    "rt": {
+      "type": "object",
+      "required": ["strict", "requireFifo"],
+      "properties": {
+        "strict": {"type": "boolean"},
+        "requireFifo": {"type": "boolean"}
+      }
+    },
+    "clock": {
+      "type": "object",
+      "required": ["kernelTaiOffsetS", "clockOffsetS", "steps"],
+      "properties": {
+        "kernelTaiOffsetS": {"type": ["integer", "null"]},
+        "clockOffsetS": {"type": ["integer", "null"]},
+        "steps": {"type": "integer", "minimum": 0}
+      }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "member", "ticks"],
+        "properties": {
+          "name": {"type": "string"},
+          "member": {"enum": ["committing", "withheld", "fenced", "stopped"]},
+          "ticks": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "replica": {
+      "oneOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["role", "term", "commitIndex", "appliedIndex", "clockVerified", "guardNs", "diverged", "committedLate"],
+          "properties": {
+            "role": {"enum": ["leader", "follower", "candidate", "learner", "shutdown"]},
+            "term": {"type": "integer", "minimum": 0},
+            "commitIndex": {"type": "integer", "minimum": 0},
+            "appliedIndex": {"type": "integer", "minimum": 0},
+            "clockVerified": {"type": "boolean"},
+            "guardNs": {"type": "integer", "minimum": 0},
+            "diverged": {"type": "boolean"},
+            "committedLate": {"type": "integer", "minimum": 0}
+          }
+        }
+      ]
+    },
+    "witness": {
+      "type": "object",
+      "required": ["role", "term", "commitIndex", "appliedIndex", "clockVerified", "timing", "logBytes", "logCapBytes", "late", "measuring", "engines"],
+      "properties": {
+        "role": {"enum": ["leader", "follower", "candidate", "learner", "shutdown"]},
+        "term": {"type": "integer", "minimum": 0},
+        "commitIndex": {"type": "integer", "minimum": 0},
+        "appliedIndex": {"type": "integer", "minimum": 0},
+        "clockVerified": {"type": "boolean"},
+        "timing": {
+          "type": "object",
+          "required": ["wNs", "gNs", "dNs", "mNs", "capNs"],
+          "properties": {
+            "wNs": {"type": "integer", "minimum": 0},
+            "gNs": {"type": "integer", "minimum": 0},
+            "dNs": {"type": "integer", "minimum": 0},
+            "mNs": {"type": "integer", "minimum": 0},
+            "capNs": {"type": "integer", "minimum": 0}
+          }
+        },
+        "logBytes": {"type": "integer", "minimum": 0},
+        "logCapBytes": {"type": "integer", "minimum": 0},
+        "late": {"type": "boolean"},
+        "measuring": {"type": "boolean"},
+        "engines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "snapshotIndex", "inContact"],
+            "properties": {
+              "id": {"type": "string"},
+              "snapshotIndex": {"type": ["integer", "null"]},
+              "inContact": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

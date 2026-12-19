@@ -1037,6 +1037,7 @@ dependencies = [
 name = "mfdk-example-count"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
  "mfdk",
  "mfdk-mxl",
@@ -1054,6 +1055,7 @@ dependencies = [
 name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
  "mfdk",
  "mfdk-mxl",
@@ -1118,6 +1120,7 @@ name = "mfdk-obs"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "mfdk-describe",
  "mfdk-rt",
  "serde",
  "serde_json",
@@ -1164,6 +1167,7 @@ dependencies = [
 name = "mfdk-runtime"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
  "mfdk",
  "mfdk-describe",
@@ -1203,8 +1207,13 @@ dependencies = [
 name = "mfdk-witness"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
+ "mfdk-obs",
  "mfdk-replica",
+ "openraft",
+ "rcgen",
+ "serde_json",
  "tokio",
  "tokio-rustls",
 ]

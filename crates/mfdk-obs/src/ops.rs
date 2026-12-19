@@ -98,8 +98,7 @@ pub fn serve(listener: TcpListener, routes: Arc<Routes>) -> std::io::Result<Sock
 }
 
 fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    // One deadline for the whole request, not one per read.
+    // One deadline for the whole exchange, not one per read or write.
     let deadline = Instant::now() + TIMEOUT;
     let mut head = Vec::new();
     let mut buf = [0; 1024];
@@ -122,18 +121,30 @@ fn answer(mut stream: TcpStream, routes: &Routes) -> std::io::Result<()> {
     } else {
         ""
     };
-    write!(
-        stream,
+    let mut out = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n",
         response.status,
         reason(response.status),
         response.content_type,
         response.body.len()
-    )?;
+    )
+    .into_bytes();
     if !head_only {
-        stream.write_all(&response.body)?;
+        out.extend_from_slice(&response.body);
     }
-    stream.flush()
+    let mut sent = 0;
+    while sent < out.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        stream.set_write_timeout(Some(left))?;
+        match stream.write(&out[sent..])? {
+            0 => return Ok(()),
+            n => sent += n,
+        }
+    }
+    Ok(())
 }
 
 /// The answer to the request whose head is `head`.
@@ -195,5 +206,51 @@ mod tests {
         let addr = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
         let _silent = TcpStream::connect(addr).unwrap();
         assert!(get(addr, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 200"));
+    }
+
+    // A client that reads a little at a time holds its connection only to
+    // the timeout, however long the body would take it.
+    #[test]
+    fn a_slow_reader_is_cut_off_at_the_timeout() {
+        let routes: Arc<Routes> = Arc::new(|_| Some(Response::text(200, "x".repeat(16 << 20))));
+        let addr = serve(bind(Some("127.0.0.1:0")).unwrap(), routes).unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        // A small receive buffer, so little is in flight once the server
+        // stops writing.
+        let size: libc::c_int = 4096;
+        // SAFETY: the fd is the open socket `s` owns, and `size` is a live
+        // c_int whose size is passed with it.
+        let set = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&s),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const size).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+        s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let start = Instant::now();
+        let mut buf = [0; 1 << 16];
+        let mut poked = false;
+        let closed = loop {
+            if start.elapsed() > 3 * TIMEOUT {
+                break false;
+            }
+            if !poked && start.elapsed() > TIMEOUT + TIMEOUT / 2 {
+                // A socket its server closed answers data with a reset,
+                // ahead of what it still had queued; an open one does not.
+                s.write_all(b"x").unwrap();
+                poked = true;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break true,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+                _ => thread::sleep(Duration::from_millis(200)),
+            }
+        };
+        assert!(closed, "still written to after {:?}", start.elapsed());
     }
 }
