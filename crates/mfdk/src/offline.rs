@@ -30,13 +30,14 @@ use std::time::Duration;
 
 use mfdk_describe::codec;
 use mfdk_describe::declare::{AsValue, Commands, Vocabulary};
-use mfdk_describe::describe::{Component, DATA_GRAIN_BYTES, Domain};
+use mfdk_describe::describe::{Component, DATA_GRAIN_BYTES, Domain, InputFlows, Plan};
 use mfdk_describe::descriptor::descriptor;
 use mfdk_describe::envelope::{Envelope, EnvelopeWriter};
 use mfdk_describe::reduce::{ApplyCtx, Effect, EntryPoints, Fault, apply};
 use mfdk_describe::tick::{
     Entry, InputState, Inputs, Outcome, Outputs, Read, Samples, SamplesMut, Source, Tick,
 };
+use mfdk_mxl::flow::{Essence, FlowDef, Scan, Unresolved, black_planes, geometry};
 use mfdk_rt::fpenv;
 use mfdk_rt::host::Signal;
 use mfdk_time::{IndexMath, Rate};
@@ -60,7 +61,10 @@ const ALIGN: usize = 16;
 pub enum Synth {
     /// `index-stamp@1`: a data input's grain holds the tick's index as
     /// little-endian `u64`s, repeated over the grain; an event input's
-    /// grain holds one event, the index's eight bytes.
+    /// grain holds one event, the index's eight bytes. An audio input's
+    /// sample `n` of channel `c` holds `(n * (c + 1) mod 65536) / 65536 -
+    /// 0.5` as a 32-bit float; every 10-bit value on line `l` of a v210
+    /// input's grain at index `k` is `(k + l) mod 1024`.
     IndexStamp,
 }
 
@@ -76,19 +80,104 @@ impl Synth {
         (name == Synth::IndexStamp.name()).then_some(Synth::IndexStamp)
     }
 
-    fn fill(self, index: u64, events: bool, grain: &mut [u8]) {
+    fn fill(self, index: u64, layout: Layout, grain: &mut [u8]) {
         grain.fill(0);
         let stamp = index.to_le_bytes();
-        if events {
-            EnvelopeWriter::start(grain, 1, 8)
-                .push(&stamp)
-                .expect("an eight-byte event fits a data grain");
-        } else {
-            for chunk in grain.chunks_mut(8) {
-                chunk.copy_from_slice(&stamp[..chunk.len()]);
+        match layout {
+            Layout::Events => {
+                EnvelopeWriter::start(grain, 1, 8)
+                    .push(&stamp)
+                    .expect("an eight-byte event fits a data grain");
+            }
+            Layout::Data => {
+                for chunk in grain.chunks_mut(8) {
+                    chunk.copy_from_slice(&stamp[..chunk.len()]);
+                }
+            }
+            Layout::Audio { samples, .. } => {
+                for (c, channel) in grain.chunks_mut(samples * 4).enumerate() {
+                    for (n, sample) in (index..).zip(channel.chunks_mut(4)) {
+                        let step = n.wrapping_mul(c as u64 + 1) % 65536;
+                        let value = step as f32 / 65536.0 - 0.5;
+                        sample.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            Layout::Video { stride, .. } => {
+                for (l, line) in (index..).zip(grain.chunks_mut(stride)) {
+                    let v = (l % 1024) as u32;
+                    let word = (v | v << 10 | v << 20).to_le_bytes();
+                    for chunk in line.chunks_mut(4) {
+                        chunk.copy_from_slice(&word);
+                    }
+                }
             }
         }
     }
+}
+
+/// How the harness lays out a port's grain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// A data grain.
+    Data,
+    /// A data grain that holds an event envelope.
+    Events,
+    /// One tick's `samples` of each channel, as 32-bit floats, one channel
+    /// after the other.
+    Audio { channels: usize, samples: usize },
+    /// A v210 grain of `bytes`, `stride` bytes a line.
+    Video { stride: usize, bytes: usize },
+}
+
+impl Layout {
+    fn bytes(self) -> usize {
+        match self {
+            Layout::Data | Layout::Events => DATA_GRAIN_BYTES as usize,
+            Layout::Audio { channels, samples } => channels * samples * 4,
+            Layout::Video { bytes, .. } => bytes,
+        }
+    }
+
+    /// The layout of an audio or video output, or of a video input, whose
+    /// flow's essence is `essence`.
+    fn of(essence: Essence, rate: Rate, block: u64) -> Option<Layout> {
+        match essence {
+            Essence::Audio { channels } => Some(Layout::Audio {
+                channels: channels as usize,
+                samples: block as usize,
+            }),
+            Essence::Video {
+                ref media_type,
+                height,
+                scan,
+                ..
+            } if media_type == "video/v210" => {
+                let (bytes, _) = black_planes(&flow(essence.clone(), rate))?;
+                let lines = if scan == Scan::Progressive {
+                    height
+                } else {
+                    height / 2
+                };
+                let stride = bytes / lines.max(1) as usize;
+                Some(Layout::Video { stride, bytes })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The definition of a flow of `essence` at `rate`.
+fn flow(essence: Essence, rate: Rate) -> String {
+    let def = FlowDef {
+        id: String::new(),
+        label: String::new(),
+        group_hint: String::new(),
+        lateness: None,
+        rate,
+        essence,
+    };
+    def.to_json()
 }
 
 /// Why a function or a range cannot run offline.
@@ -98,7 +187,8 @@ pub enum Error {
     Describe(String),
     /// A component with other than one clock domain.
     Domains(usize),
-    /// A port of a kind the harness does not run: audio and video.
+    /// A port of a kind or format the harness does not run: video other
+    /// than `video/v210`, or a video input without a frame cap.
     Unsupported { port: String, kind: String },
     /// A synth for a port the function does not declare as an input.
     UnknownInput(String),
@@ -260,7 +350,7 @@ where
             signal: Signal::default(),
             state_hash,
         };
-        let mut outs = Slots::new(&setup.outputs, 0);
+        let mut outs = Slots::new(&setup.outputs, 0, None);
         let mut run = Run {
             outcomes: BTreeMap::new(),
             grains: BTreeMap::new(),
@@ -287,7 +377,7 @@ where
                     digests
                 }
                 Mode::Keep | Mode::Hash => {
-                    let ins = Synthed::new(&setup.inputs, k, 0);
+                    let ins = Synthed::new(&setup.inputs, k, 0, None);
                     let outcome =
                         live.tick(self, setup, math, k..end, &due, false, &ins, &mut outs)?;
                     if mode == Mode::Keep {
@@ -366,8 +456,11 @@ where
                 };
                 // ALIGN to PAGE - ALIGN bytes, never a plain run's 0.
                 let off = ALIGN * (1 + (n % (PAGE / ALIGN - 1) as u64) as usize);
-                let ins = Synthed::new(&setup.inputs, range.start, off);
-                let mut outs = Slots::new(&setup.outputs, off);
+                // An input ring and an output ring wrap at points of their
+                // own: the cuts differ on every tick of three samples or
+                // more.
+                let ins = Synthed::new(&setup.inputs, range.start, off, Some(n));
+                let mut outs = Slots::new(&setup.outputs, off, Some(n + 1));
                 let k = range.start;
                 let outcome = live.tick(self, setup, math, range, due, true, &ins, &mut outs)?;
                 drop(shift);
@@ -514,15 +607,17 @@ pub(crate) struct Setup {
 
 struct OutPort {
     name: String,
+    layout: Layout,
     /// An event output's capacity and longest event.
     events: Option<(u16, u16)>,
-    /// The bytes of the grain the hash covers: `maxBytes`.
+    /// The bytes of the grain the hash covers: a data output's
+    /// `maxBytes`, an audio or video output's whole grain.
     hashed: usize,
 }
 
 struct InPort {
     name: String,
-    events: bool,
+    layout: Layout,
     synth: Option<Synth>,
 }
 
@@ -567,41 +662,119 @@ impl Setup {
             .ok_or_else(|| Error::Describe("the state has no maxBytes".into()))?;
         let stateless = component["state"]["class"] == "stateless";
 
-        let kind = |port: &Value| -> Result<(String, bool), Error> {
-            let name = port["name"].as_str().unwrap_or_default().to_owned();
-            match port["kind"].as_str() {
-                Some("data") => Ok((name, false)),
-                Some("event") => Ok((name, true)),
-                kind => Err(Error::Unsupported {
-                    port: name,
-                    kind: kind.unwrap_or_default().to_owned(),
-                }),
-            }
+        // Only an audio or video input's layout reads planned caps.
+        let media = component["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|port| matches!(port["kind"].as_str(), Some("audio" | "video")));
+        let planned = match media {
+            true => F::plan(config, &InputFlows::default()).map_err(|e| {
+                Error::Describe(format!(
+                    "plan refuses the scenario's parameters: {}",
+                    e.reason
+                ))
+            })?,
+            false => Plan::default(),
         };
-        let mut outputs = Vec::new();
-        for port in component["outputs"].as_array().into_iter().flatten() {
-            let (name, events) = kind(port)?;
-            let events = events.then(|| {
-                let n = |k: &str| port[k].as_u64().and_then(|v| u16::try_from(v).ok());
-                (n("capacity").unwrap_or(0), n("maxEventBytes").unwrap_or(0))
-            });
-            let hashed = port["maxBytes"]
-                .as_u64()
-                .map_or(DATA_GRAIN_BYTES as usize, |b| b as usize);
-            outputs.push(OutPort {
-                name,
-                events,
-                hashed,
-            });
-        }
+        let unsupported = |port: &str, kind: &str| Error::Unsupported {
+            port: port.to_owned(),
+            kind: kind.to_owned(),
+        };
+        // An input's synthesised flow: a video input's at its frame cap,
+        // which an output that follows it takes its geometry from.
         let mut inputs = Vec::new();
+        let mut followed = BTreeMap::new();
         for port in component["inputs"].as_array().into_iter().flatten() {
-            let (name, events) = kind(port)?;
+            let name = port["name"].as_str().unwrap_or_default().to_owned();
+            let caps = planned.entry(&name).unwrap_or_else(|| port["caps"].clone());
+            let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+            let layout = match port["kind"].as_str() {
+                Some("data") => Layout::Data,
+                Some("event") => Layout::Events,
+                Some("audio") => Layout::Audio {
+                    channels: count(&caps["channels"]).ok_or_else(|| {
+                        Error::Describe(format!("input {name}: its caps hold no channel count"))
+                    })? as usize,
+                    samples: block as usize,
+                },
+                Some("video") => {
+                    let v210 = caps["formats"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|f| f == "video/v210");
+                    let frame = (
+                        count(&caps["frame"]["width"]),
+                        count(&caps["frame"]["height"]),
+                    );
+                    let (true, (Some(width), Some(height))) = (v210, frame) else {
+                        return Err(unsupported(&name, "video without a v210 frame cap"));
+                    };
+                    let essence = Essence::Video {
+                        media_type: "video/v210".into(),
+                        width,
+                        height,
+                        scan: Scan::Progressive,
+                        colorspace: "BT709".into(),
+                        transfer: "SDR".into(),
+                    };
+                    let layout = Layout::of(essence.clone(), rate, block)
+                        .ok_or_else(|| unsupported(&name, "video"))?;
+                    followed.insert(name.clone(), (flow(essence, rate), (width, height)));
+                    layout
+                }
+                kind => return Err(unsupported(&name, kind.unwrap_or_default())),
+            };
             let synth = synths.get(&name).copied();
             inputs.push(InPort {
                 name,
-                events,
+                layout,
                 synth,
+            });
+        }
+        let mut outputs = Vec::new();
+        for port in component["outputs"].as_array().into_iter().flatten() {
+            let name = port["name"].as_str().unwrap_or_default().to_owned();
+            let n = |k: &str| port[k].as_u64().and_then(|v| u16::try_from(v).ok());
+            let (layout, events) = match port["kind"].as_str() {
+                Some("data") => (Layout::Data, None),
+                Some("event") => (
+                    Layout::Events,
+                    Some((n("capacity").unwrap_or(0), n("maxEventBytes").unwrap_or(0))),
+                ),
+                Some(kind @ ("audio" | "video")) => {
+                    let format = port["format"].as_str().unwrap_or_default();
+                    let follows = port["geometry"]["follow"].as_str();
+                    let input = follows
+                        .and_then(|i| followed.get(i))
+                        .map(|(def, cap): &(String, _)| (def.as_str(), *cap));
+                    let essence =
+                        geometry(&port["geometry"], format, &values, input).map_err(|e| {
+                            Error::Describe(match e {
+                                Unresolved::Config { field } => {
+                                    format!("output {name}: geometry: no valid {field}")
+                                }
+                                Unresolved::Follow(m) => format!("output {name}: geometry: {m}"),
+                            })
+                        })?;
+                    let layout = Layout::of(essence, rate, block)
+                        .ok_or_else(|| unsupported(&name, &format!("{kind} {format}")))?;
+                    (layout, None)
+                }
+                kind => return Err(unsupported(&name, kind.unwrap_or_default())),
+            };
+            let hashed = match layout {
+                Layout::Data | Layout::Events => port["maxBytes"]
+                    .as_u64()
+                    .map_or(DATA_GRAIN_BYTES as usize, |b| b as usize),
+                _ => layout.bytes(),
+            };
+            outputs.push(OutPort {
+                name,
+                layout,
+                events,
+                hashed,
             });
         }
         if let Some(unknown) = synths
@@ -625,71 +798,134 @@ impl Setup {
     }
 }
 
-/// A zeroed grain `off` bytes past a [`PAGE`] boundary, so its address
-/// modulo `PAGE` is `off` whatever block the allocator hands out.
+/// A zeroed grain laid out as `layout`, `off` bytes past a [`PAGE`]
+/// boundary, so its address modulo `PAGE` is `off` whatever block the
+/// allocator hands out.
 struct Grain {
     block: Vec<u8>,
     start: usize,
+    layout: Layout,
+    /// The bytes of each audio channel lent as its first fragment, the
+    /// rest as its second, as a ring that wraps lends them.
+    split: usize,
 }
 
 impl Grain {
-    /// `off` is below `PAGE`.
-    fn new(off: usize) -> Grain {
-        let block = vec![0; 2 * PAGE + DATA_GRAIN_BYTES as usize];
+    /// `off` is below `PAGE`. With a `cut`, an audio grain of more than
+    /// one sample lends each channel in two fragments, the first of
+    /// `1 + cut % (samples - 1)` samples, so never empty, as a live read
+    /// never lends an empty first one; without, it lends each whole.
+    fn new(off: usize, layout: Layout, cut: Option<u64>) -> Grain {
+        let block = vec![0; 2 * PAGE + layout.bytes()];
         let start = (PAGE - block.as_ptr() as usize % PAGE) % PAGE + off;
-        Grain { block, start }
+        let split = match (layout, cut) {
+            (Layout::Audio { samples, .. }, Some(cut)) if samples > 1 => {
+                4 * (1 + (cut % (samples as u64 - 1)) as usize)
+            }
+            (Layout::Audio { samples, .. }, _) => 4 * samples,
+            _ => 0,
+        };
+        Grain {
+            block,
+            start,
+            layout,
+            split,
+        }
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.block[self.start..][..DATA_GRAIN_BYTES as usize]
+        &self.block[self.start..][..self.layout.bytes()]
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.block[self.start..][..DATA_GRAIN_BYTES as usize]
+        &mut self.block[self.start..][..self.layout.bytes()]
+    }
+
+    /// An audio grain's channel count and bytes a channel; none for
+    /// another.
+    fn channels(&self) -> (usize, usize) {
+        match self.layout {
+            Layout::Audio { channels, samples } => (channels, samples * 4),
+            _ => (0, 0),
+        }
+    }
+}
+
+impl Samples for Grain {
+    fn channels(&self) -> usize {
+        Grain::channels(self).0
+    }
+
+    fn channel(&self, channel: usize) -> [&[u8]; 2] {
+        let (channels, bytes) = Grain::channels(self);
+        assert!(channel < channels, "channel {channel} of {channels}");
+        let (a, b) = self.bytes()[channel * bytes..][..bytes].split_at(self.split);
+        [a, b]
+    }
+}
+
+impl SamplesMut for Grain {
+    fn channels(&self) -> usize {
+        Grain::channels(self).0
+    }
+
+    fn channel(&mut self, channel: usize) -> [&mut [u8]; 2] {
+        let (channels, bytes) = Grain::channels(self);
+        assert!(channel < channels, "channel {channel} of {channels}");
+        let split = self.split;
+        let (a, b) = self.bytes_mut()[channel * bytes..][..bytes].split_at_mut(split);
+        [a, b]
     }
 }
 
 /// The inputs of one tick, synthesised at its index.
 struct Synthed {
-    grains: Vec<(String, bool, Option<Grain>)>,
+    grains: Vec<(String, Option<Grain>)>,
 }
 
 impl Synthed {
-    /// Each grain `off` bytes past a page boundary.
-    fn new(inputs: &[InPort], index: u64, off: usize) -> Synthed {
+    /// Each grain `off` bytes past a page boundary, cut as
+    /// [`Grain::new`] cuts it.
+    fn new(inputs: &[InPort], index: u64, off: usize, cut: Option<u64>) -> Synthed {
         let grains = inputs
             .iter()
             .map(|port| {
                 let grain = port.synth.map(|synth| {
-                    let mut grain = Grain::new(off);
-                    synth.fill(index, port.events, grain.bytes_mut());
+                    let mut grain = Grain::new(off, port.layout, cut);
+                    synth.fill(index, port.layout, grain.bytes_mut());
                     grain
                 });
-                (port.name.clone(), port.events, grain)
+                (port.name.clone(), grain)
             })
             .collect();
         Synthed { grains }
     }
 
-    fn find(&self, port: &str, events: bool) -> Option<&[u8]> {
+    /// The grain of input `port`, if it is laid out as `kind` accepts.
+    fn find(&self, port: &str, kind: fn(Layout) -> bool) -> Option<&Grain> {
         self.grains
             .iter()
-            .find(|(name, e, _)| name == port && *e == events)
-            .and_then(|(_, _, grain)| grain.as_ref().map(Grain::bytes))
+            .find(|(name, grain)| name == port && grain.as_ref().is_some_and(|g| kind(g.layout)))
+            .and_then(|(_, grain)| grain.as_ref())
     }
 }
 
 impl Inputs for Synthed {
     fn grain(&self, port: &str) -> Read<&[u8]> {
-        self.find(port, false).map_or(Read::Missing, Read::Ready)
+        let grains = |l| matches!(l, Layout::Data | Layout::Video { .. });
+        self.find(port, grains)
+            .map_or(Read::Missing, |g| Read::Ready(g.bytes()))
     }
 
-    fn samples(&self, _: &str) -> Read<&dyn Samples> {
-        Read::Missing
+    fn samples(&self, port: &str) -> Read<&dyn Samples> {
+        let audio = |l| matches!(l, Layout::Audio { .. });
+        self.find(port, audio)
+            .map_or(Read::Missing, |g| Read::Ready(g as &dyn Samples))
     }
 
     fn events(&self, port: &str) -> Read<Envelope<'_>> {
-        match self.find(port, true).map(Envelope::read) {
+        let events = |l| l == Layout::Events;
+        match self.find(port, events).map(|g| Envelope::read(g.bytes())) {
             Some(Ok(envelope)) => Read::Ready(envelope),
             _ => Read::Missing,
         }
@@ -714,12 +950,16 @@ struct Slots {
 }
 
 impl Slots {
-    /// Each grain `off` bytes past a page boundary.
-    fn new(outputs: &[OutPort], off: usize) -> Slots {
+    /// Each grain `off` bytes past a page boundary, cut as
+    /// [`Grain::new`] cuts it.
+    fn new(outputs: &[OutPort], off: usize, cut: Option<u64>) -> Slots {
         Slots {
             names: outputs.iter().map(|o| o.name.clone()).collect(),
             events: outputs.iter().map(|o| o.events).collect(),
-            grains: outputs.iter().map(|_| Grain::new(off)).collect(),
+            grains: outputs
+                .iter()
+                .map(|o| Grain::new(off, o.layout, cut))
+                .collect(),
             taken: vec![false; outputs.len()],
         }
     }
@@ -764,7 +1004,8 @@ impl Outputs for Slots {
     }
 
     fn samples(&mut self, port: &str) -> &mut dyn SamplesMut {
-        unreachable!("the harness refuses audio ports, such as {port}")
+        let i = self.take(port).expect("an audio output of the domain");
+        &mut self.grains[i]
     }
 
     fn events(&mut self, port: &str) -> EnvelopeWriter<'_> {
@@ -801,18 +1042,46 @@ pub(crate) fn config_of<F: Component>(value: &Value) -> Result<F::Config, String
 mod tests {
     use super::*;
 
+    // A cut lends each channel in two fragments, neither empty, as a live
+    // read that wraps lends them; no cut, or one sample, lends it whole.
+    #[test]
+    fn a_cut_lends_two_fragments_neither_empty() {
+        let audio = Layout::Audio {
+            channels: 2,
+            samples: 48,
+        };
+        for cut in 0..100 {
+            let grain = Grain::new(0, audio, Some(cut));
+            let [a, b] = Samples::channel(&grain, 1);
+            assert!(!a.is_empty() && !b.is_empty(), "cut {cut}");
+            assert_eq!(a.len() + b.len(), 48 * 4);
+        }
+        let whole = Grain::new(0, audio, None);
+        assert!(Samples::channel(&whole, 0)[1].is_empty());
+        let one = Layout::Audio {
+            channels: 1,
+            samples: 1,
+        };
+        assert!(Samples::channel(&Grain::new(0, one, Some(5)), 0)[1].is_empty());
+    }
+
     // The golden harness lends several outputs at once: each is that
     // output's zeroed grain, counted as taken, an event output's with its
     // envelope started; an output not named stays untaken.
     #[test]
     fn the_harness_lends_outputs_at_once() {
-        let port = |name: &str, events| OutPort {
+        let port = |name: &str, layout, events| OutPort {
             name: name.into(),
+            layout,
             events,
             hashed: 4,
         };
-        let outputs = [port("a", None), port("b", None), port("cues", Some((2, 4)))];
-        let mut slots = Slots::new(&outputs, 0);
+        let outputs = [
+            port("a", Layout::Data, None),
+            port("b", Layout::Data, None),
+            port("cues", Layout::Events, Some((2, 4))),
+        ];
+        let mut slots = Slots::new(&outputs, 0, None);
         slots.grains[1].bytes_mut().fill(9);
         let mut out: [&mut [u8]; 2] = Default::default();
         slots.grains(&["cues", "b"], &mut out);
@@ -825,20 +1094,95 @@ mod tests {
     }
     use xxhash_rust::xxh3::xxh3_128;
 
-    fn grain(synth: Synth, index: u64, events: bool) -> Vec<u8> {
-        let mut grain = vec![0xa5; DATA_GRAIN_BYTES as usize];
-        synth.fill(index, events, &mut grain);
+    fn grain(synth: Synth, index: u64, layout: Layout) -> Vec<u8> {
+        let mut grain = vec![0xa5; layout.bytes()];
+        synth.fill(index, layout, &mut grain);
         grain
+    }
+
+    // The same name's audio and v210 forms hold the values its doc
+    // states, and their hashes change only with a new name.
+    #[test]
+    fn index_stamp_samples_and_lines_are_pinned() {
+        let audio = Layout::Audio {
+            channels: 2,
+            samples: 4,
+        };
+        let samples = grain(Synth::IndexStamp, 65_534, audio);
+        let floats: Vec<f32> = samples
+            .chunks(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let at = |step: f32| step / 65536.0 - 0.5;
+        assert_eq!(floats[..4], [at(65534.0), at(65535.0), at(0.0), at(1.0)]);
+        assert_eq!(floats[4..], [at(65532.0), at(65534.0), at(0.0), at(2.0)]);
+        let video = Layout::Video {
+            stride: 128,
+            bytes: 2 * 128,
+        };
+        let lines = grain(Synth::IndexStamp, 1023, video);
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        let top = 1023 | 1023 << 10 | 1023 << 20;
+        assert!(lines[..128].chunks(4).all(|w| word(w) == top));
+        assert!(lines[128..].chunks(4).all(|w| word(w) == 0));
+        assert_eq!(
+            [xxh3_128(&samples), xxh3_128(&lines)],
+            [
+                0x7993_fb81_43cb_9e35_d812_65d8_fcea_2039,
+                0xbfb7_d13c_5f7d_37fa_0850_ed71_2595_2061,
+            ]
+        );
+    }
+
+    // An audio output is lent zeroed, one channel after the other, and an
+    // audio input reads back the channels it was synthesised with.
+    #[test]
+    fn audio_grains_are_read_and_written_by_channel() {
+        let audio = Layout::Audio {
+            channels: 3,
+            samples: 2,
+        };
+        let outputs = [OutPort {
+            name: "out".into(),
+            layout: audio,
+            events: None,
+            hashed: audio.bytes(),
+        }];
+        let mut slots = Slots::new(&outputs, 0, None);
+        slots.grains[0].bytes_mut().fill(9);
+        let samples = Outputs::samples(&mut slots, "out");
+        assert_eq!(SamplesMut::channels(samples), 3);
+        let [first, rest] = SamplesMut::channel(samples, 1);
+        assert_eq!((first.len(), rest.len()), (8, 0));
+        assert!(first.iter().all(|&b| b == 0));
+        first.fill(1);
+        let written = slots.written(0).unwrap();
+        assert_eq!(written.iter().filter(|&&b| b == 1).count(), 8);
+        assert_eq!(written[8..16], [1; 8]);
+
+        let inputs = [InPort {
+            name: "in".into(),
+            layout: audio,
+            synth: Some(Synth::IndexStamp),
+        }];
+        let synthed = Synthed::new(&inputs, 4, 0, None);
+        let Read::Ready(read) = Inputs::samples(&synthed, "in") else {
+            panic!("an audio input reads its synth");
+        };
+        let mut stamped = vec![0; audio.bytes()];
+        Synth::IndexStamp.fill(4, audio, &mut stamped);
+        assert_eq!(read.channel(2), [&stamped[16..], &[][..]]);
+        assert!(matches!(Inputs::grain(&synthed, "in"), Read::Missing));
     }
 
     // A synth's bytes are fixed under its name: these hashes change only
     // with a new name.
     #[test]
     fn index_stamp_grains_are_pinned_in_both_forms() {
-        let data = grain(Synth::IndexStamp, 5, false);
+        let data = grain(Synth::IndexStamp, 5, Layout::Data);
         assert!(data.chunks(8).all(|c| c == 5u64.to_le_bytes()));
         let late = (1 << 40) + 3;
-        let events = grain(Synth::IndexStamp, late, true);
+        let events = grain(Synth::IndexStamp, late, Layout::Events);
         let envelope = Envelope::read(&events).unwrap();
         assert_eq!(
             envelope.events().collect::<Vec<_>>(),
@@ -846,8 +1190,8 @@ mod tests {
         );
         let grains = [
             data,
-            grain(Synth::IndexStamp, late, false),
-            grain(Synth::IndexStamp, 5, true),
+            grain(Synth::IndexStamp, late, Layout::Data),
+            grain(Synth::IndexStamp, 5, Layout::Events),
             events,
         ];
         assert_eq!(

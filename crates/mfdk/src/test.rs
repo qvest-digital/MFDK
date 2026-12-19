@@ -11,7 +11,7 @@
 use std::ops::Range;
 
 use mfdk_describe::declare::Vocabulary;
-use mfdk_describe::describe::{Component, Data, Out, PortRef};
+use mfdk_describe::describe::{Audio, Component, Data, Out, PortRef, Video};
 use mfdk_describe::reduce::EntryPoints;
 use mfdk_describe::tick::{Entry, Outcome};
 
@@ -92,7 +92,23 @@ impl Run {
     /// The bytes a data output's grain held after the tick at `index`, up to
     /// its `maxBytes`. Panics where `process` did not write it.
     pub fn data(&self, port: Out<Data>, index: u64) -> &[u8] {
-        let name = port.port().0;
+        self.written(port.port().0, index)
+    }
+
+    /// The samples an audio output held after the tick at `index`, each
+    /// channel's 32-bit floats one channel after the other. Panics where
+    /// `process` did not write it.
+    pub fn audio(&self, port: Out<Audio>, index: u64) -> &[u8] {
+        self.written(port.port().0, index)
+    }
+
+    /// The v210 grain a video output held after the tick at `index`.
+    /// Panics where `process` did not write it.
+    pub fn video(&self, port: Out<Video>, index: u64) -> &[u8] {
+        self.written(port.port().0, index)
+    }
+
+    fn written(&self, name: &str, index: u64) -> &[u8] {
         self.grains
             .get(&(name.to_owned(), index))
             .unwrap_or_else(|| panic!("no grain of {name} at {index}"))
