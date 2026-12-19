@@ -214,9 +214,9 @@ pub fn stranded(
 
 /// The witness's readiness. It is ready once joined, its log holding the
 /// known commit, the timing in force known and its clock verified, and in
-/// contact with a majority of the booked voters.
-/// From then on it turns unready only after [`T_UNREADY_NS`] without being
-/// healthy: in majority contact, its clock verified, and not late.
+/// contact with a majority of the booked voters. From then on it turns
+/// unready only after [`T_UNREADY_NS`] without being healthy: in majority
+/// contact, its clock verified, and not late.
 ///
 /// ```
 /// use mfdk_replica::witness::{Readiness, T_UNREADY_NS};

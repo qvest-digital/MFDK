@@ -258,6 +258,9 @@ pub struct Contact {
     peers: Vec<Peer>,
     /// How many voters the booking holds, this one included.
     booked: usize,
+    /// The node id of the incarnation each other booked slot runs, as its
+    /// latest `Hello` on this voter's listener names it; 0 before one.
+    slots: Ids,
     /// In (apply point, log index) order.
     known: Vec<Known>,
     committed: Option<LogId<NodeId>>,
@@ -375,6 +378,7 @@ impl Contact {
             sent: Box::new([(0, 0); SENT]),
             peers: Vec::with_capacity(crate::report::HEARD),
             booked: 1,
+            slots: Ids::new(),
             known: Vec::with_capacity(KNOWN),
             committed: None,
             floor: None,
@@ -721,6 +725,12 @@ impl Contact {
     /// the witness.
     pub fn set_booked(&mut self, voters: usize) {
         self.booked = voters;
+    }
+
+    /// The node id of the incarnation each other booked slot runs, as its
+    /// latest `Hello` on this voter's listener names it, 0 before one.
+    pub fn set_slots(&mut self, slots: impl IntoIterator<Item = NodeId>) {
+        self.slots = slots.into_iter().take(self.slots.capacity()).collect();
     }
 
     /// This engine's compatibility key, the versions it is built under and
@@ -2064,12 +2074,13 @@ impl Contact {
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
     }
 
-    /// Whether the voters this one heard directly within w of `now`, itself
-    /// included, are a majority of the booked voters. A voter turns ready
-    /// only then: a group's first configuration holds slot 0 alone, in
-    /// majority contact of itself.
+    /// Whether the booked slots this voter heard directly within w of
+    /// `now`, its own included, are a majority of the booked voters. A
+    /// voter turns ready only then: a group's first configuration holds
+    /// slot 0 alone, in majority contact of itself. A slot counts once, by
+    /// the incarnation it runs, so two heard during a swap count as one.
     pub fn booked_majority(&self, now: u64) -> bool {
-        let heard = (self.peers.iter()).filter(|p| p.id != self.me && self.in_contact(p.id, now));
+        let heard = (self.slots.iter()).filter(|&&id| id != 0 && self.in_contact(id, now));
         2 * (1 + heard.count()) > self.booked
     }
 
@@ -3362,6 +3373,7 @@ mod tests {
             for heard in 1..=booked {
                 let mut cs = mesh(booked);
                 cs.iter_mut().for_each(|c| c.set_booked(booked as usize));
+                cs[0].set_slots(2..=booked);
                 if heard == 1 {
                     cs[0].set_config(config(&[&[1]]), &[]);
                 }
@@ -3376,6 +3388,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Two incarnations of one slot, both heard within w during a swap,
+    // count as that slot once: of five booked voters, slot 0 hearing slot 1
+    // before and after its restart is two, short of a majority, and a
+    // third slot heard makes it.
+    #[test]
+    fn a_slot_heard_in_two_incarnations_counts_once() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_booked(5);
+        c.set_slots([12, 3, 4, 5]);
+        c.fold(&report(2, 1, &[], None), MS, MS);
+        c.fold(&report(12, 1, &[], None), 2 * MS, 2 * MS);
+        assert!(c.in_contact(2, 2 * MS) && c.in_contact(12, 2 * MS));
+        assert!(!c.booked_majority(2 * MS), "slot 1 twice");
+        c.fold(&report(3, 1, &[], None), 3 * MS, 3 * MS);
+        assert!(c.booked_majority(3 * MS));
     }
 
     // A core comes from a built engine of the joiner's key and config
