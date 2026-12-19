@@ -71,7 +71,7 @@ a part works; reference pages list what it holds.
 - [Chart](reference/chart.md): the Helm chart generated from a
   descriptor, the `mfdk-chart` library and the objects of each mode.
 - [Images](reference/images.md): the runtime, witness and builder images,
-  the self-check and the image smoke.
+  the self-check, the image smoke and what a release publishes.
 - [Observability](reference/observability.md): probes, status pages,
   metrics, the JSON log, dashboards and alert rules.
 - [Command HTTP API](reference/http-api.md): the routes, the checks
