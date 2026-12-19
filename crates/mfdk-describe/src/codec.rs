@@ -120,6 +120,31 @@ pub fn decode(ty: &Type, bytes: &[u8]) -> Result<Value, Error> {
     Ok(full)
 }
 
+/// Takes the fields declared `view = skip` out of `value`, a value of
+/// `ty` as [`decode`] returns it, at every depth: the state a client
+/// reads.
+pub fn view(ty: &Type, value: &mut Value) {
+    match (ty, value) {
+        (Type::Struct { fields }, Value::Object(members)) => {
+            for f in fields {
+                if f.view_skip {
+                    members.remove(&f.name);
+                } else if let Some(v) = members.get_mut(&f.name) {
+                    view(&f.ty, v);
+                }
+            }
+        }
+        (Type::List { item, .. } | Type::Set { item }, Value::Array(items)) => {
+            items.iter_mut().for_each(|v| view(item, v));
+        }
+        (Type::Map { value: ty, .. }, Value::Object(members)) => {
+            members.values_mut().for_each(|v| view(ty, v));
+        }
+        (Type::Option { item: ty } | Type::Named { ty, .. }, v) => view(ty, v),
+        _ => {}
+    }
+}
+
 /// Refuses a type outside the vocabulary's rules, whose values have no
 /// one encoding: an option of an option encodes `None` and `Some(None)`
 /// alike.
@@ -338,6 +363,50 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A field skipped from the view goes at every depth: in the state, in
+    // a struct a list holds, and under an option and a name; the rest is
+    // as decode returns it.
+    #[test]
+    fn the_view_leaves_out_every_skipped_field() {
+        let inner = Type::Named {
+            name: "Ramp".into(),
+            ty: Box::new(Type::Struct {
+                fields: vec![
+                    Field::new("to", Type::Bool).with_default(json!(false)),
+                    Field::new("secret", Type::Bool)
+                        .with_default(json!(false))
+                        .with_view_skip(),
+                ],
+            }),
+        };
+        let ty = Type::Struct {
+            fields: vec![
+                Field::new(
+                    "ramps",
+                    Type::List {
+                        item: Box::new(inner.clone()),
+                        max_len: 4,
+                    },
+                )
+                .with_default(json!([])),
+                Field::new(
+                    "last",
+                    Type::Option {
+                        item: Box::new(inner),
+                    },
+                )
+                .with_default(Value::Null),
+                Field::new("internal", Type::Bool)
+                    .with_default(json!(false))
+                    .with_view_skip(),
+            ],
+        };
+        let bytes = br#"{"last":{"secret":true},"ramps":[{"to":true}]}"#;
+        let mut v = decode(&ty, bytes).unwrap();
+        view(&ty, &mut v);
+        assert_eq!(v, json!({"last": {"to": false}, "ramps": [{"to": true}]}));
+    }
     use crate::vocab::{Field, IntKind};
     use serde_json::json;
 

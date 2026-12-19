@@ -26,13 +26,53 @@ authenticator yet, so a replica refuses every request 401.
 | `GET /api/v1/commands/{id}` | the record of command `id` |
 | `POST /api/v1/commands/{id}:cancel` | the cancelled command's record |
 | `GET /api/v1/commands?status=&key=` | the records with that status, of commands setting that key |
-| `GET /api/v1/state?min_cursor=` | the state once the replica applied the log up to the cursor |
+| `GET /api/v1/state?min_cursor=` | the replica's view and its cursor, once the view reached `min_cursor` |
 | `GET /api/v1/time` | the clock, the fence point, the stamping floor and the lead |
 | `GET /api/v1/replicas` | the set, its leader and each replica's slack |
 | `GET /api/v1/describe` | the API version, the descriptor digest, and each command's entry with its argument schema |
 | `GET /api/v1/openapi.json` | the OpenAPI 3.1 document |
 
 A command id is 32 lowercase hex digits.
+
+## The view
+
+`GET /api/v1/state` answers with the view the replica's reducer last
+recorded and the cursor that names it:
+
+```json
+{
+  "cursor": "...",
+  "view": {
+    "state": {"gain": []},
+    "config": {"block": 48, "channels": 16, "max_ramp_ms": 5000},
+    "io": {
+      "inputs": {"audio-in-01": {"liveness": "live", "fill": "silence"}},
+      "outputs": {"audio-out": {"enabled": true}}
+    }
+  }
+}
+```
+
+| Member | Holds |
+| --- | --- |
+| `state` | the component's state with every field, defaulted ones too, but those declared `view = skip`; null before the first tick |
+| `config` | the booking's values of its key- and breaking-class parameters |
+| `io.inputs` | per input port, `live` or `lost` by the set's liveness observations, and the fill it declares or null |
+| `io.outputs` | per output port, `enabled`; no control disables an output |
+
+Every replica that reduced the same ticks holds the same view.
+
+A cursor is an opaque string with three properties:
+
+- A later view of the same history has a cursor that reaches it, so
+  `min_cursor` set to a cursor a replica answered with is reached on every
+  replica once it holds that view or a later one.
+- Two equal cursors name equal views.
+- A cursor of another history, after the set's log started fresh, names
+  nothing in this one and is reached at once.
+
+A replica whose view has not reached `min_cursor` within 2 s answers
+`not_applied`. A `min_cursor` that is no cursor is `malformed`.
 
 ## A command request
 

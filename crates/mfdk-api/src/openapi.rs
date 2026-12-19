@@ -212,9 +212,9 @@ pub fn document(
             }},
         }}),
     );
-    let mut state = read("The state, and the cursor it reflects", &["malformed"]);
+    let mut state = read("The view, and the cursor it reflects", &["malformed"]);
     state["get"]["parameters"] = json!([
-        {"name": "min_cursor", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+        {"name": "min_cursor", "in": "query", "schema": {"type": "string", "pattern": "^[0-9a-f]{48}$"}},
     ]);
     paths.insert("/api/v1/state".into(), state);
     paths.insert("/api/v1/time".into(), read("The clock and the floor", &[]));

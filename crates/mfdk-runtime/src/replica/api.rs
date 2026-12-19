@@ -17,10 +17,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mfdk_api::activation::format_time;
-use mfdk_api::{Backend, Problem, Record, Status};
+use mfdk_api::{Backend, Cursor, Problem, Record, Status};
 use mfdk_describe::codec;
 use mfdk_describe::vocab::{Type, from_vocabulary};
 use mfdk_replica::admission::Admitted;
@@ -32,6 +33,7 @@ use mfdk_replica::entry::{
 };
 use mfdk_replica::leader::{Forward, Leader, Refused};
 use mfdk_replica::net::{CommandCall, Endpoint, Network};
+use mfdk_replica::store::Store;
 use mfdk_replica::timeline::{CommandRecord, Fate};
 use mfdk_replica::{NodeId, Raft};
 use serde_json::{Value, json};
@@ -237,6 +239,16 @@ struct Tracked {
     duplicate: Option<CommandId>,
 }
 
+/// What a replica's view holds beside the state, fixed for the booking:
+/// its key- and breaking-class parameter values, and its ports in the
+/// lane's order, each input with the fill it declares or null.
+#[derive(Clone, Debug, Default)]
+pub struct Fixed {
+    pub config: Value,
+    pub inputs: Vec<(String, Value)>,
+    pub outputs: Vec<String>,
+}
+
 /// The backend the API of this replica serves from.
 pub struct Served {
     pub me: NodeId,
@@ -247,7 +259,13 @@ pub struct Served {
     pub state: Type,
     pub decls: Decls,
     pub tai: fn() -> u64,
+    pub fixed: Fixed,
+    /// The store, whose group epoch names the view's history.
+    pub store: Store,
     tracked: Mutex<(BTreeMap<CommandId, Tracked>, VecDeque<CommandId>)>,
+    /// The tick boundary the reducer last recorded the state at, as the
+    /// last drain saw it.
+    through: AtomicU64,
     version: watch::Sender<u64>,
 }
 
@@ -314,6 +332,7 @@ impl Served {
         (state, types): (&Value, &serde_json::Map<String, Value>),
         decls: Decls,
         tai: fn() -> u64,
+        (fixed, store): (Fixed, Store),
     ) -> Result<Served, String> {
         Ok(Served {
             me,
@@ -324,9 +343,64 @@ impl Served {
             state: from_vocabulary(state, types)?,
             decls,
             tai,
+            fixed,
+            store,
             tracked: Mutex::default(),
+            through: AtomicU64::new(0),
             version: watch::channel(0).0,
         })
+    }
+
+    /// The view at the tick boundary the reducer last recorded, and its
+    /// cursor. The state is every field but those skipped from the view;
+    /// an input is lost from its `InputLiveness` going down to its going
+    /// up, at that boundary. Nothing disables an output.
+    fn view(&self) -> Result<(Cursor, Value), Problem> {
+        let (at, bytes, live) = {
+            let c = self.commands.get();
+            let (at, bytes) = c.product();
+            (at, bytes.to_vec(), c.observed().live.clone())
+        };
+        let mut state = Value::Null;
+        if !bytes.is_empty() {
+            state = codec::decode(&self.state, &bytes).map_err(|e| not_applied(&e.to_string()))?;
+            codec::view(&self.state, &mut state);
+        }
+        let inputs = self
+            .fixed
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (port, fill))| {
+                let lost = u16::try_from(i)
+                    .ok()
+                    .and_then(|i| live.get(&i))
+                    .and_then(|changes| changes.iter().rev().find(|(t, _)| *t <= at))
+                    .is_some_and(|(_, up)| !up);
+                let liveness = if lost { "lost" } else { "live" };
+                (port.clone(), json!({"liveness": liveness, "fill": fill}))
+            });
+        let outputs = self
+            .fixed
+            .outputs
+            .iter()
+            .map(|port| (port.clone(), json!({"enabled": true})));
+        let view = json!({
+            "state": state,
+            "config": self.fixed.config,
+            "io": {
+                "inputs": inputs.collect::<serde_json::Map<_, _>>(),
+                "outputs": outputs.collect::<serde_json::Map<_, _>>(),
+            },
+        });
+        let canonical =
+            mfdk_describe::jcs::to_vec(&view).map_err(|e| not_applied(&e.to_string()))?;
+        let cursor = Cursor {
+            epoch: self.store.group_epoch().unwrap_or(0),
+            at,
+            hash: xxhash_rust::xxh3::xxh3_64(&canonical),
+        };
+        Ok((cursor, view))
     }
 
     /// Takes what admission and the reducer made of the commands since
@@ -339,10 +413,11 @@ impl Served {
     }
 
     fn take(&self) {
-        let (outcomes, settled) = {
+        let (outcomes, settled, through) = {
             let mut c = self.commands.get();
-            (c.take_outcomes(), c.take_settled())
+            (c.take_outcomes(), c.take_settled(), c.product().0)
         };
+        let moved = self.through.swap(through, Ordering::Relaxed) != through;
         let mut tracked = lock(&self.tracked);
         for (_, id, admitted) in &outcomes {
             let Some(t) = tracked.0.get_mut(id) else {
@@ -357,7 +432,7 @@ impl Served {
             }
         }
         drop(tracked);
-        if !outcomes.is_empty() || !settled.is_empty() {
+        if moved || !outcomes.is_empty() || !settled.is_empty() {
             self.version.send_modify(|v| *v += 1);
         }
     }
@@ -603,33 +678,23 @@ impl Backend for Served {
             .collect()
     }
 
-    async fn state(&self, min_cursor: Option<u64>) -> Result<Value, Problem> {
-        let applied = |raft: &Raft| {
-            let m = raft.metrics().borrow().clone();
-            m.last_applied.map_or(0, |l| l.index)
-        };
-        let mut metrics = self.raft.metrics();
+    async fn state(&self, min_cursor: Option<Cursor>) -> Result<Value, Problem> {
+        let mut version = self.version.subscribe();
+        let epoch = self.store.group_epoch().unwrap_or(0);
+        // A cursor of another history is reached at once.
+        let target = min_cursor.filter(|c| c.epoch == epoch).map_or(0, |c| c.at);
         let reached = async {
-            while applied(&self.raft) < min_cursor.unwrap_or(0) {
-                if metrics.changed().await.is_err() {
+            while self.commands.get().product().0 < target {
+                if version.changed().await.is_err() {
                     break;
                 }
             }
         };
         if tokio::time::timeout(WAIT, reached).await.is_err() {
-            return Err(not_applied("the log is not applied up to min_cursor"));
+            return Err(not_applied("the view has not reached min_cursor"));
         }
-        let cursor = applied(&self.raft);
-        // Copied under the lock the reducer takes each tick, decoded
-        // outside it.
-        let (through, bytes) = {
-            let c = self.commands.get();
-            let (through, bytes) = c.product();
-            (through, bytes.to_vec())
-        };
-        let state = (!bytes.is_empty()).then(|| codec::decode(&self.state, &bytes));
-        let state = state.transpose().map_err(|e| not_applied(&e.to_string()))?;
-        Ok(json!({"cursor": cursor, "through": format_time(through), "state": state}))
+        let (cursor, view) = self.view()?;
+        Ok(json!({"cursor": cursor.to_string(), "view": view}))
     }
 
     fn time(&self) -> Value {

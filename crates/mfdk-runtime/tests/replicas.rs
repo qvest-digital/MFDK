@@ -1733,3 +1733,147 @@ fn a_command_sent_to_a_follower_is_stamped_by_the_leader_and_admitted() {
         r.stop();
     }
 }
+
+// Every replica of a set at one tick boundary answers one view under one
+// cursor, with the state a command changed. That cursor, or one of
+// another history, is reached at once on any replica. On one replica the
+// cursor never goes back, and the same history and view give the same
+// hash; one ahead of every replica answers not applied once the wait
+// runs out.
+#[test]
+fn every_replica_answers_one_view_under_one_cursor() {
+    use mfdk_api::Cursor;
+    use mfdk_describe::codec;
+    use mfdk_describe::vocab::{Field, IntKind, Type};
+
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let ty = Type::Struct {
+        fields: vec![Field::new("value", Type::int(IntKind::U32)).with_default(json!(0))],
+    };
+    let changed = codec::encode(&ty, &json!({"value": 5})).unwrap();
+    let read = |r: &Replica, cursor: Option<String>| {
+        let query = cursor.map_or(String::new(), |c| format!("?min_cursor={c}"));
+        http(r.api.unwrap(), "GET", &format!("/api/v1/state{query}"), "")
+    };
+    let mut fences = fences(&replicas);
+    let mut tick = 0;
+    let at = leading(&replicas, || {
+        committing(&mut fences, &mut tick);
+        let api = replicas[0].api.unwrap();
+        let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "1:0"}}"#;
+        let deadline = Instant::now() + STUCK;
+        let (status, record) = loop {
+            let (status, body) = keyed(api, "POST", "/api/v1/commands/set", soon, Some("v1"));
+            if status != 409 && status != 503 {
+                break (status, body);
+            }
+            assert!(Instant::now() < deadline, "{status} {body}");
+            committing(&mut fences, &mut tick);
+        };
+        assert_eq!(status, 202, "{record}");
+        // Each timeline is taken up to now as a reducer would, which sets
+        // the value once the command is due; this set runs none.
+        let mut state: Vec<Vec<u8>> = vec![Vec::new(); replicas.len()];
+        while state.iter().any(Vec::is_empty) {
+            assert!(Instant::now() < deadline, "the command never came due");
+            committing(&mut fences, &mut tick);
+            for (r, s) in replicas.iter().zip(&mut state) {
+                let mut c = r.commands.timeline().lock().unwrap();
+                c.advance(
+                    tai_now(),
+                    |_| false,
+                    |due| {
+                        if !due.is_empty() {
+                            *s = changed.clone();
+                        }
+                        s.clone()
+                    },
+                );
+            }
+        }
+        let at = tai_now();
+        for r in &replicas {
+            let mut c = r.commands.timeline().lock().unwrap();
+            c.advance(at, |_| false, |_| changed.clone());
+        }
+        at
+    });
+    let (status, view) = read(&replicas[0], None);
+    assert_eq!(status, 200, "{view}");
+    let cursor = view["cursor"].as_str().unwrap().to_owned();
+    let c = Cursor::parse(&cursor).expect("a cursor");
+    assert_eq!(c.at, at);
+    assert_ne!(c.epoch, 0);
+    let canonical = mfdk_describe::jcs::to_vec(&view["view"]).unwrap();
+    assert_eq!(c.hash, xxhash_rust::xxh3::xxh3_64(&canonical));
+    let io = json!({
+        "inputs": {"in": {"liveness": "live", "fill": "silence"}},
+        "outputs": {"out": {"enabled": true}},
+    });
+    assert_eq!(view["view"]["state"], json!({"value": 5}));
+    assert_eq!(view["view"]["config"], json!({"level": 3}));
+    assert_eq!(view["view"]["io"], io);
+    for r in &replicas {
+        assert_eq!(read(r, None), (200, view.clone()));
+        assert_eq!(read(r, Some(cursor.clone())), (200, view.clone()));
+    }
+    // A later boundary that changes nothing reaches the earlier cursor,
+    // with no step back and the same hash.
+    let later = at + 20_000_000;
+    let mut c0 = replicas[0].commands.timeline().lock().unwrap();
+    c0.advance(later, |_| false, |_| changed.clone());
+    drop(c0);
+    let (status, moved) = read(&replicas[0], Some(cursor.clone()));
+    assert_eq!(status, 200, "{moved}");
+    let m = Cursor::parse(moved["cursor"].as_str().unwrap()).expect("a cursor");
+    assert_eq!(moved["view"], view["view"]);
+    assert_eq!((m.epoch, m.hash), (c.epoch, c.hash));
+    assert!(m.at >= c.at, "{m} went back from {c}");
+    let other = Cursor {
+        epoch: c.epoch ^ 1,
+        at: u64::MAX,
+        ..c
+    };
+    assert_eq!(read(&replicas[1], Some(other.to_string())), (200, view));
+    let ahead = Cursor { at: u64::MAX, ..c };
+    let (status, problem) = read(&replicas[2], Some(ahead.to_string()));
+    assert_eq!((status, &problem["code"]), (503, &json!("not_applied")));
+    drop(fences);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A replica whose store took no group epoch yet holds no history, and
+// names its view with epoch 0, which no history takes: every epoch is
+// at least 1 above the highest heard. A cursor of a history is reached
+// there at once.
+#[test]
+fn a_replica_with_no_history_names_epoch_0() {
+    use mfdk_api::Cursor;
+
+    let set = Set::new(3, false);
+    let lone = set.engine(1, [7; 32]).unwrap();
+    let read = |query: &str| {
+        http(
+            lone.api.unwrap(),
+            "GET",
+            &format!("/api/v1/state{query}"),
+            "",
+        )
+    };
+    let (status, view) = read("");
+    assert_eq!(status, 200, "{view}");
+    let c = Cursor::parse(view["cursor"].as_str().unwrap()).expect("a cursor");
+    assert_eq!(c.epoch, 0, "{view}");
+    assert_eq!(view["view"]["state"], json!(null));
+    let other = Cursor {
+        epoch: 9,
+        at: u64::MAX,
+        ..c
+    };
+    assert_eq!(read(&format!("?min_cursor={other}")), (200, view));
+    lone.stop();
+}

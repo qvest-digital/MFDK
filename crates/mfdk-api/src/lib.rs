@@ -147,6 +147,47 @@ impl Record {
     }
 }
 
+/// A position in the history of a replica's view, as `GET /state` answers
+/// it and its `min_cursor` takes it; a client holds it as an opaque
+/// string. A later view of the same history has a cursor that reaches it;
+/// two equal cursors name equal views; a cursor of another history names
+/// nothing in this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// The history: the log's group epoch, new whenever a log starts
+    /// fresh.
+    pub epoch: u64,
+    /// Where in it: the tick boundary the view was recorded at.
+    pub at: u64,
+    /// The view's hash.
+    pub hash: u64,
+}
+
+impl Cursor {
+    /// The cursor `text` writes, if it is one.
+    pub fn parse(text: &str) -> Option<Cursor> {
+        let field = |i: usize| {
+            let digits = text.get(16 * i..16 * (i + 1))?;
+            digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                .then(|| u64::from_str_radix(digits, 16).ok())?
+        };
+        (text.len() == 48).then_some(())?;
+        Some(Cursor {
+            epoch: field(0)?,
+            at: field(1)?,
+            hash: field(2)?,
+        })
+    }
+}
+
+impl std::fmt::Display for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}{:016x}{:016x}", self.epoch, self.at, self.hash)
+    }
+}
+
 /// What the API serves from: the replica that received a request, which
 /// takes a command to the log and reads the state, the records, the
 /// clock and the set.
@@ -175,9 +216,12 @@ pub trait Backend: Send + Sync + 'static {
     /// The records with `status`, of commands setting `key`.
     fn records(&self, status: Option<&str>, key: Option<&str>) -> Vec<Record>;
 
-    /// The state once the replica applied the log up to `min_cursor`.
-    fn state(&self, min_cursor: Option<u64>)
-    -> impl Future<Output = Result<Value, Problem>> + Send;
+    /// The view and its cursor once the replica's view reached
+    /// `min_cursor`: at once for a cursor of another history.
+    fn state(
+        &self,
+        min_cursor: Option<Cursor>,
+    ) -> impl Future<Output = Result<Value, Problem>> + Send;
 
     /// The clock, the fence point, the stamping floor and the lead.
     fn time(&self) -> Value;
@@ -358,9 +402,9 @@ impl Api {
             "time" => get(is_get, backend.time()),
             "replicas" => get(is_get, backend.replicas()),
             "state" if is_get => {
-                let min_cursor = match param(&query, "min_cursor").map(|c| c.parse::<u64>()) {
-                    Some(Ok(c)) => Some(c),
-                    Some(Err(_)) => {
+                let min_cursor = match param(&query, "min_cursor").map(|c| Cursor::parse(&c)) {
+                    Some(Some(c)) => Some(c),
+                    Some(None) => {
                         return problem(&Problem::new("malformed").detail("min_cursor"));
                     }
                     None => None,
