@@ -247,6 +247,10 @@ pub struct Replica {
     /// state of the set's, so it withholds every tick until a join hands
     /// it over on the tick thread, which sets it.
     pub built: Arc<AtomicBool>,
+    /// Whether this start may be the set's first: a store empty at the
+    /// start, and for slot 0 the bootstrap marker created by it. Only a
+    /// first start waits for its followed inputs before it is ready.
+    pub(crate) first_start: bool,
     /// Slot 0 on an empty store that found the bootstrap marker or holds
     /// a restart ballot: the set started before, so it does not start it
     /// again and waits, in no
@@ -567,6 +571,7 @@ impl Replica {
             commands,
             seen: Mutex::default(),
             built,
+            first_start: fresh && !emptied,
             departure: Set {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,

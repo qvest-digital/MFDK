@@ -54,12 +54,14 @@ use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Unresolved, geometry, media};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Unresolved, geometry, media};
 use mfdk_mxl::member_flow_id;
+use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
 use mfdk_replica::leader::Passes;
+use mfdk_replica::observe::Observed;
 use mfdk_replica::report::UNITS;
 use mfdk_replica::stamp::start_tick;
 use mfdk_replica::witness::Readiness;
@@ -459,6 +461,15 @@ fn memory_fs(listed: Option<&str>) -> Result<Vec<u64>, Exit> {
         })
 }
 
+/// Whether a process is ready at `now` while a followed input holds its
+/// lane unbuilt: past the first start's wait from `waits`, at once on a
+/// later start, and a replica only while in majority `contact`, so that
+/// an install completes.
+fn held_ready(waits: Option<Instant>, now: Instant, contact: bool) -> bool {
+    const START_WAIT: Duration = Duration::from_secs(120);
+    waits.is_none_or(|started| now.duration_since(started) >= START_WAIT) && contact
+}
+
 /// The exit of a lane whose host returned `ended` and whose output
 /// `found` another writer, if any: a find of the pull host's clock thread
 /// can come after the loop returned `Ok`, and decides the exit.
@@ -679,6 +690,7 @@ where
     F::State: Clone + PartialEq + Send,
     F::Params: Send,
 {
+    let started = Instant::now();
     let booking = start::check::<F>(|n| env::var(n).ok(), |p| fs::read(p))?;
     let key = match &booking.replica {
         Some(r) => r.key,
@@ -896,25 +908,45 @@ where
     // that applies the last of their flows to pass, alike on every
     // replica. Until then a replica runs its leader and the arrival
     // observer, a singleton its log of one, and no output runs.
-    // Whether an input's flow of `digest` and definition `def` builds the
-    // lane: the frame cap, `accept` and each following output's geometry
-    // take it.
-    let passes = |input: u16, digest: u64, def: &str| {
+    // Why an input's flow of `digest` and definition `def` does not build
+    // the lane, if it does not: the frame cap, `accept` and each
+    // following output's geometry take it.
+    let refusal = |input: u16, digest: u64, def: &str| {
         let spec = &watched[usize::from(input)];
         let accept = |d: &_| F::accept(&spec.name, d, &booking.config);
         let cap = spec.frame.unwrap_or((u32::MAX, u32::MAX));
         let media = media(def);
-        let fits = |out: &&Value| {
+        let unfit = |out: &&Value| {
             let format = out["format"].as_str().unwrap_or_default();
             let def = Some((media.as_str(), cap));
-            !follows(out, spec) || geometry(&out["geometry"], format, &booking.values, def).is_ok()
+            match geometry(&out["geometry"], format, &booking.values, def) {
+                Err(Unresolved::Config { field } | Unresolved::Follow(Mismatch { field, .. })) => {
+                    Some(field.to_owned())
+                }
+                Ok(_) => None,
+            }
         };
         let judged = judge(spec, digest, Some(def), None, &[], accept);
-        judged.refused.is_none() && declared.iter().all(fits)
+        let refused = judged.refused.map(|r| r.reason().to_owned());
+        refused.or_else(|| {
+            declared
+                .iter()
+                .filter(|out| follows(out, spec))
+                .find_map(unfit)
+        })
     };
+    let passes = |input: u16, digest: u64, def: &str| refusal(input, digest, def).is_none();
+    // An established replica's probe stays ready through T_unready
+    // unhealthy, from the hold on.
+    let mut probe = Readiness::default();
     let built = if followed.is_empty() {
         None
     } else {
+        // A process holding its start has started: its liveness counts
+        // the supervisor's heartbeat from now, and no tick's yet.
+        obs.health.start(0);
+        let waits = replica.as_ref().is_none_or(|(r, _)| r.first_start);
+        let waits = waits.then_some(started);
         let wait = AtomicBool::new(false);
         let built = thread::scope(|s| {
             let (path, watched, libmxl, wait) =
@@ -942,10 +974,12 @@ where
             let owned = |(at, defs): (u64, Vec<&str>)| {
                 (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
             };
+            let (mut told, mut published) = (Vec::new(), None::<Instant>);
             let built = loop {
                 if let Some(signal) = wait_signal(signals, POLL) {
                     break Err(signal);
                 }
+                obs.health.beat(Beat::Supervisor);
                 let built = match r {
                     // The build the log recorded, which a snapshot carries.
                     Some((r, _)) => r.commands.get().observed().built.as_ref().map(|b| {
@@ -965,8 +999,47 @@ where
                 if let Some(built) = built {
                     break Ok(built);
                 }
+                if published.is_some_and(|at| at.elapsed() < PUBLISH) {
+                    continue;
+                }
+                published = Some(Instant::now());
+                let seen = seen_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let input_specs = (watched.as_slice(), followed.as_slice());
+                let mut pending =
+                    |o: &Observed| inputs::pending(o, input_specs, &seen, refusal, &mut told);
+                let pending = match r {
+                    Some((r, _)) => pending(r.commands.get().observed()),
+                    None => pending(log_of_one.observed()),
+                };
+                obs.hold_start(Some(pending));
+                let outputs: Vec<Value> = booking
+                    .outputs
+                    .iter()
+                    .map(|o| json!({"name": o.name, "pending": true}))
+                    .collect();
+                obs.health
+                    .publish("/delivering", json!({ "outputs": outputs }));
+                let contact = |(r, _): &(replica::Replica, _)| {
+                    r.exchange.with(|c, at| c.majority_contact(at))
+                };
+                let majority = r.is_none_or(contact);
+                let held = held_ready(waits, Instant::now(), majority);
+                let ready = probe.observe(held, held, math.now());
+                obs.set_lifecycle("held");
+                if ready != obs.health.ready() {
+                    obs.health.set_ready(ready);
+                    let msg = if ready { "ready" } else { "not ready" };
+                    log(events::READINESS, msg, json!({"ready": ready}));
+                    if let Some((r, _)) = r {
+                        r.exchange.with(|c, _| c.set_ready(ready));
+                    }
+                }
+                let clock = ClockStatus::read(&math).ok();
+                let rt = (threads.strict, threads.require_fifo);
+                obs.publish_status(obs.health.ready(), clock, 0, rt);
             };
             wait.store(true, Ordering::Release);
+            obs.hold_start(None);
             built
         });
         match built {
@@ -1388,14 +1461,19 @@ where
             ended
         });
         let mut settled = Settled::default();
-        let mut was_ready = false;
-        // Logged on a change, and told to the set's peers, whose order of
-        // baselines ranks a ready replica first.
-        let mut report_ready = |is_ready: bool| {
-            if is_ready != was_ready {
-                let msg = if is_ready { "ready" } else { "not ready" };
-                log(events::READINESS, msg, json!({"ready": is_ready}));
-                was_ready = is_ready;
+        // Ready past the first start's wait while the lane waited.
+        let (mut was_ready, mut lane_ready) = (obs.health.ready(), obs.health.ready());
+        // What /readyz answers is logged on a change; the lane's own
+        // readiness is told to the set's peers, whose order of baselines
+        // ranks a ready replica first.
+        let mut report_ready = |ready: bool, is_ready: bool| {
+            if ready != was_ready {
+                let msg = if ready { "ready" } else { "not ready" };
+                log(events::READINESS, msg, json!({"ready": ready}));
+                was_ready = ready;
+            }
+            if is_ready != lane_ready {
+                lane_ready = is_ready;
                 if let Some((r, _)) = &replica {
                     r.exchange.with(|c, _| c.set_ready(is_ready));
                 }
@@ -1411,9 +1489,6 @@ where
         let mut told_steps = 0;
         let mut draining: Option<(Drain, Instant)> = None;
         let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
-        // An established replica's probe stays ready through T_unready
-        // unhealthy.
-        let mut probe = Readiness::default();
         let mut published: Option<Instant> = None;
         obs.health.start((8 * tau).max(1_000_000_000));
         // Once the lane was asked to stop, the arrival observer ends within
@@ -1455,7 +1530,7 @@ where
                             obs.gate_timed_out();
                         }
                         obs.health.drain();
-                        report_ready(false);
+                        report_ready(false, false);
                         unfinished = left;
                         stop.store(true, Ordering::Release);
                         let now = Instant::now();
@@ -1487,7 +1562,7 @@ where
                     }
                     None => {
                         obs.health.drain();
-                        report_ready(false);
+                        report_ready(false, false);
                         // The last page, as the loop publishes no more.
                         let clock = ClockStatus::read(&math).ok();
                         let rt = (threads.strict, threads.require_fifo);
@@ -1615,17 +1690,13 @@ where
                 kernel_tai: clock.map(|c| c.kernel_tai_offset_s),
             });
             let is_ready = !unready && threads.fifo() && ready(&schedule, settled.newest, now);
-            let probed = match &replica {
-                None => is_ready,
-                Some((r, _)) => {
-                    let majority = r.exchange.with(|c, at| c.majority_contact(at));
-                    probed(&mut probe, is_ready, majority, now)
-                }
-            };
-            // Published before a change is logged: a singleton's /readyz
-            // answers as its last readiness line says.
+            let majority = (replica.as_ref())
+                .is_none_or(|(r, _)| r.exchange.with(|c, at| c.majority_contact(at)));
+            let probed = probed(&mut probe, is_ready, majority, now);
+            // Published before a change is logged: /readyz, unready while
+            // draining, answers as the last readiness line says.
             obs.health.set_ready(probed);
-            report_ready(is_ready);
+            report_ready(obs.health.ready(), is_ready);
             if !matches!(obs.lifecycle(), Some("draining" | "restart_wait")) {
                 obs.set_lifecycle(match () {
                     _ if is_ready => "producing",
@@ -2091,8 +2162,9 @@ fn schedules<M: IndexMath + Copy>(
     Ok((schedule, replica::Capped::new(schedule, inputs, block)?))
 }
 
-/// A replica's `/readyz`: ready once it was ready, and from then on until
-/// it was unhealthy, not ready or out of majority contact, for T_unready.
+/// A process's `/readyz`: ready once it was ready, and from then on until
+/// it was unhealthy, not ready or, a replica, out of majority contact, for
+/// T_unready.
 fn probed(probe: &mut Readiness, ready: bool, majority: bool, now: u64) -> bool {
     probe.observe(ready, ready && majority, now)
 }
@@ -2650,6 +2722,22 @@ mod tests {
             t.fifo_lost.store(true, Ordering::Release);
             assert_eq!(t.fifo(), ready);
         }
+    }
+
+    // A process whose lane waits for a followed input turns ready once
+    // the first start's 120 s have passed, at once on a later start, a
+    // replica only while in majority contact.
+    #[test]
+    fn a_held_start_is_ready_after_120_s_in_contact() {
+        let started = Instant::now();
+        let at = |s| started + Duration::from_secs(s);
+        let first = Some(started);
+        assert!(!held_ready(first, at(0), true));
+        assert!(!held_ready(first, at(120) - Duration::from_nanos(1), true));
+        assert!(held_ready(first, at(120), true));
+        assert!(!held_ready(first, at(121), false));
+        assert!(held_ready(None, at(0), true));
+        assert!(!held_ready(None, at(0), false));
     }
 
     // MFDK_MEMORY_FS lists further memory file system types in decimal;

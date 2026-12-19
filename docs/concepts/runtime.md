@@ -163,6 +163,24 @@ media fields, as `accept` judges them, and a later flow that changes it
 leaves the input `Absent`. After a restart that empties the store, the
 lane waits for the flow again.
 
+While the lane waits the start is held: `/status` carries `startHold`,
+naming each followed input still pending and why, `absent` with no
+flow read on this replica, `refused` with the reason, or `unentered`,
+read here and passing but not entered, as when the leader cannot read
+it; `/delivering` reports each output `pending`; and
+`mfdk_replica_start_held{reason="inputs_pending"}` is 1. A refused flow
+is logged once as `input.refused`. A flow the reader refuses on open,
+above the frame cap or at another rate, is not read, so it shows as
+`absent`. The lifecycle reads `held`. A held process has started:
+`/startupz` answers 200, and `/livez` follows the supervisor's
+heartbeat, as no tick runs yet. It turns ready, so that an install
+completes while the lane waits, once the first start's 120 s have
+passed, and at once on a later start: a replica whose store held
+records at its start, or slot 0 that found the bootstrap marker. A
+replica is ready only in majority contact. From its first ready on, a
+process keeps `/readyz` through T_unready unhealthy, so it stays ready
+while the lane builds and starts.
+
 ## Replicas
 
 At n and 2w the process is one engine of a set: slot `k` of

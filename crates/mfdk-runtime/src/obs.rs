@@ -127,12 +127,14 @@ pub struct Obs {
     unlocked: Counter,
     leaked: Counter,
     kernel_tai: Gauge,
+    inputs_pending: Gauge,
     /// Each set-up step's worst outcome and its detail then.
     setup: Mutex<BTreeMap<String, (&'static str, String)>>,
     /// The build and the booking, as `/status` names them.
     build: Value,
     /// The replica's state at the last turn, as `/status` names it.
     replica_status: Mutex<Value>,
+    start_hold: Mutex<Value>,
     setup_series: BTreeMap<String, OneOf>,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
@@ -302,6 +304,7 @@ impl Obs {
             unlocked: r.counter("mfdk_rt_unlocked_buffers_total", &[]),
             leaked: r.counter("mfdk_rt_leaked_buffers_total", &[]),
             kernel_tai: r.gauge("mfdk_clock_kernel_tai_offset_seconds", &[]),
+            inputs_pending: r.gauge("mfdk_replica_start_held", &[("reason", "inputs_pending")]),
             setup: Mutex::default(),
             setup_series,
             throttled,
@@ -318,6 +321,7 @@ impl Obs {
                 "libmxlSha256": libmxl.0,
             }),
             replica_status: Mutex::new(Value::Null),
+            start_hold: Mutex::new(Value::Null),
             function,
             events,
             records: Mutex::default(),
@@ -409,6 +413,10 @@ impl Obs {
         m.insert("rtSteps".into(), steps.into());
         m.insert("outputs".into(), outputs.into());
         m.insert("replica".into(), replica);
+        let hold = self.start_hold.lock().unwrap_or_else(|e| e.into_inner());
+        if !hold.is_null() {
+            m.insert("startHold".into(), hold.clone());
+        }
         m
     }
 
@@ -418,6 +426,18 @@ impl Obs {
 
     pub fn lifecycle(&self) -> Option<&str> {
         self.lifecycle.get()
+    }
+
+    /// Holds the start for the `inputs` a followed output reads, each
+    /// one's name and why it is pending, or releases it with `None`.
+    pub fn hold_start(&self, inputs: Option<Vec<Value>>) {
+        self.inputs_pending
+            .set(f64::from(u8::from(inputs.is_some())));
+        let hold = inputs.map_or(
+            Value::Null,
+            |inputs| json!({"reason": "inputs_pending", "inputs": inputs}),
+        );
+        *self.start_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
     }
 
     /// Takes one of the lane's reports.
@@ -1098,6 +1118,8 @@ mod tests {
                 kernel_tai_offset_s: 37,
                 clock_offset_s: 37,
             };
+            let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
+            o.hold_start(Some(vec![refused]));
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();
@@ -1105,9 +1127,23 @@ mod tests {
             assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
+            assert_eq!(status["startHold"]["inputs"][0]["cause"], "refused");
             let mut lost = status.clone();
             lost["replica"] = Value::Null;
             assert_eq!(schema.is_valid(&lost), profile == "singleton");
+            let mut unknown = status.clone();
+            unknown["startHold"]["inputs"][0]["cause"] = "late".into();
+            assert!(!schema.is_valid(&unknown));
+            // A refusal names its reason.
+            let mut unnamed = status.clone();
+            unnamed["startHold"]["inputs"][0] = json!({"name": "in", "cause": "refused"});
+            assert!(!schema.is_valid(&unnamed));
+            // Released once the lane builds.
+            o.hold_start(None);
+            o.publish_status(true, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            assert!(status.get("startHold").is_none(), "{status:#}");
         }
     }
 

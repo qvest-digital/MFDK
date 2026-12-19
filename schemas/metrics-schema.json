@@ -42,7 +42,7 @@
       "unit": "",
       "help": "1 for the state the process is in, 0 for every other",
       "labels": {
-        "state": ["starting", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]
+        "state": ["starting", "held", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]
       },
       "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
@@ -302,6 +302,16 @@
       "help": "Unix time the group restarted empty, by why; 0 unless a restart empty formed it",
       "labels": {"cause": ["majority_lost", "all_restarted"]},
       "profiles": ["lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_start_held",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the start is held for the reason, 0 otherwise",
+      "labels": {"reason": ["inputs_pending"]},
+      "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"
     },

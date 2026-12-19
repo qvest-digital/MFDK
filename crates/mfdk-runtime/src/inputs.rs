@@ -181,6 +181,45 @@ pub fn build_at<'o>(
     })
 }
 
+/// The followed inputs that hold the lane unbuilt, by the committed
+/// observations `observed`, each with why from what this replica `seen`:
+/// no flow read here, `absent`; its flow refused, `refused` with the
+/// `refusal` reason, logged once per input and flow in `told`; or read here
+/// and taken, yet not committed with its definition, `unentered`, as when
+/// the leader cannot read it.
+pub fn pending(
+    observed: &Observed,
+    (inputs, followed): (&[InputSpec], &[u16]),
+    seen: &[Seen],
+    refusal: impl Fn(u16, u64, &str) -> Option<String>,
+    told: &mut Vec<(u16, u64)>,
+) -> Vec<serde_json::Value> {
+    let entered = |input| {
+        let last = observed.flow.get(input).and_then(|f| f.last());
+        last.is_some_and(|(_, f)| f.definition.is_some())
+    };
+    let why = |&input: &u16| {
+        let name = &inputs[usize::from(input)].name;
+        let Some(def) = seen.get(usize::from(input)).and_then(|s| s.def.as_deref()) else {
+            return json!({"name": name, "cause": "absent"});
+        };
+        let digest = mfdk_mxl::flow::digest(def);
+        let Some(reason) = refusal(input, digest, def) else {
+            return json!({"name": name, "cause": "unentered"});
+        };
+        if !told.contains(&(input, digest)) {
+            told.push((input, digest));
+            log::log(
+                events::INPUT_REFUSED,
+                &format!("input {name} holds the lane unbuilt: its flow is refused: {reason}"),
+                json!({"input": input, "reason": reason}),
+            );
+        }
+        json!({"name": name, "cause": "refused", "reason": reason})
+    };
+    followed.iter().filter(|i| !entered(i)).map(why).collect()
+}
+
 /// A singleton's log of one: it appends what it observes of its own
 /// inputs, applies it with [`Observed::apply`] as a replica applies what
 /// its set committed, and judges it as a replica does. An entry applies
@@ -307,6 +346,56 @@ mod tests {
     use mfdk_time::{Harness, Rate};
 
     use super::*;
+
+    // A followed input holds the lane while it has no committed flow with
+    // its definition, and the hold says why from what this replica reads:
+    // no flow, a refused one, logged once, or one the set has not entered.
+    #[test]
+    fn a_pending_followed_input_says_why_it_holds_the_lane() {
+        use mfdk_replica::observe::Flow as Entered;
+        let inputs = ["in", "wide", "gone", "unread"].map(spec);
+        let entered = |definition: Option<&str>| {
+            let definition = definition.map(Into::into);
+            vec![(
+                1,
+                Entered {
+                    digest: 1,
+                    definition,
+                },
+            )]
+        };
+        let mut observed = Observed::default();
+        observed.flow.insert(0, entered(Some("a")));
+        observed.flow.insert(1, entered(None));
+        let seen = |def: Option<&str>| Seen {
+            def: def.map(Into::into),
+            ..Seen::default()
+        };
+        let seen = [
+            seen(Some("a")),
+            seen(Some("wide")),
+            seen(None),
+            seen(Some("b")),
+        ];
+        let refusal = |_, _, d: &str| (d == "wide").then(|| "width".to_owned());
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let held = pending(
+                &observed,
+                (&inputs, &[0, 1, 2, 3]),
+                &seen,
+                refusal,
+                &mut told,
+            );
+            let want = [
+                json!({"name": "wide", "cause": "refused", "reason": "width"}),
+                json!({"name": "gone", "cause": "absent"}),
+                json!({"name": "unread", "cause": "unentered"}),
+            ];
+            assert_eq!(held, want);
+        }
+        assert_eq!(told, [(1, digest("wide"))], "logged once");
+    }
 
     fn spec(name: &str) -> InputSpec {
         InputSpec {
