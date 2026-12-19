@@ -211,7 +211,7 @@ jobs:
       # links, which the artifact above drops.
       - name: Runtime tarball
         run: tar -C target/domain-runtime/opt -cf "$RUNNER_TEMP/domain-runtime.tar" mxl
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v4
         with:
           name: domain-runtime-tar-${{ runner.arch }}
           path: ${{ runner.temp }}/domain-runtime.tar
@@ -562,6 +562,16 @@ jobs:
           images/cve_gate.sh "$RUNNER_TEMP/runtime.cdx.json" "$RUNNER_TEMP/witness.cdx.json" \
             "$RUNNER_TEMP/flavour.cdx.json"
 
+      # The function and witness images, for the kind job of this arch.
+      - name: Save kind images
+        run: docker save mfdk-smoke-timecode:ci mfdk-witness:ci | gzip > "$RUNNER_TEMP/kind-images.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kind-images-${{ runner.arch }}
+          path: ${{ runner.temp }}/kind-images.tar.gz
+          if-no-files-found: error
+
       # The flavour's build fails on a base named by tag and on one whose
       # libstdc++ lacks what libmxl needs.
       - name: Flavour refusals
@@ -579,6 +589,97 @@ jobs:
           }
           refused ubuntu:24.04 'FLAVOUR_BASE "ubuntu:24.04" names no digest'
           refused "$OLD_BASE" "version \`GLIBCXX_"
+
+  # The kind cases against this arch's images from the images job.
+  kind:
+    needs: images
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      HELM_VERSION: v4.2.2
+      KIND_VERSION: v0.33.0
+      NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      # qvest-digital/mxl-k8s v1.1.0-rc.68: the MxlFlowRedundancySet CRD.
+      MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: ${{ env.KIND_VERSION }}
+          install_only: true
+
+      - name: Helm
+        run: |
+          set -eu
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 sha=9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6 ;;
+            ARM64) arch=arm64 sha=78803142087a0069fa4b50d3f32a84d3ef25c14d1ee8a40fbccf86a6216d2f36 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-$arch.tar.gz"
+          echo "$sha  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP/bin" --strip-components 1 "linux-$arch/helm"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kind-images-${{ runner.arch }}
+          path: ${{ runner.temp }}
+
+      # The chart names the witness image by its contract version.
+      - name: Images
+        run: |
+          gunzip -c "$RUNNER_TEMP/kind-images.tar.gz" | docker load
+          docker tag mfdk-witness:ci ghcr.io/qvest-digital/mfdk-witness:0.0.0
+          curl -fsSL -o "$RUNNER_TEMP/crd.yaml" \
+            "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$MXL_K8S_REF/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
+
+      # The handle over the StatefulSets the chart renders in each mode.
+      - name: Readiness
+        run: cargo test --locked -p mfdk-kind --test readiness -- --ignored
+
+      - name: Cases
+        run: >-
+          cargo run --locked -p mfdk-kind --
+          --descriptor examples/timecode/mfdk.descriptor.json
+          --library chart/mfdk-chart
+          --node-image "$NODE_IMAGE"
+          --image mfdk-smoke-timecode:ci
+          --load mfdk-smoke-timecode:ci
+          --load ghcr.io/qvest-digital/mfdk-witness:0.0.0
+          --crd "$RUNNER_TEMP/crd.yaml"
+
+      # The artifact is public: a kubeconfig or a client key in it fails
+      # the job and is not uploaded.
+      - name: Check the evidence for credentials
+        id: credentials
+        if: always()
+        run: |
+          [ -d target/mfdk/kind ] || exit 0
+          found=$( { find target/mfdk/kind -type f -iname '*kubeconfig*'; grep -rlF client-key-data target/mfdk/kind || true; } | sort -u)
+          if [ -n "$found" ]; then
+            echo "::error::credentials in the evidence: $found"
+            exit 1
+          fi
+
+      - if: always() && steps.credentials.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kind-${{ runner.arch }}
+          path: |
+            target/mfdk/kind/
+            !target/mfdk/kind/cluster/kubeconfig
+          if-no-files-found: ignore
 
   # Whether the builder's image or what its test builds changed: the
   # builder job runs only then.
@@ -789,7 +890,7 @@ jobs:
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, changes, builder]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
