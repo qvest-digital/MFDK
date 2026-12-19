@@ -35,7 +35,7 @@ use mfdk_replica::exchange::Exchange;
 use mfdk_replica::leader::{Forward, Leader, Refused};
 use mfdk_replica::net::{CommandCall, Endpoint, Network};
 use mfdk_replica::store::Store;
-use mfdk_replica::timeline::{CommandRecord, Fate};
+use mfdk_replica::timeline::{CommandRecord, Commands, Fate};
 use mfdk_replica::{NodeId, Raft};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -274,6 +274,8 @@ pub struct Served {
     ring: Mutex<Option<Held>>,
     /// Counts the ring's steps and resets.
     steps: watch::Sender<u64>,
+    /// Counts the drains that saw admission take a command or one settle.
+    admitted: watch::Sender<u64>,
     tracked: Mutex<(BTreeMap<CommandId, Tracked>, VecDeque<CommandId>)>,
     /// The tick boundary the reducer last recorded the state at, as the
     /// last drain saw it.
@@ -389,6 +391,7 @@ impl Served {
             exchange,
             ring: Mutex::default(),
             steps: watch::channel(0).0,
+            admitted: watch::channel(0).0,
             tracked: Mutex::default(),
             through: AtomicU64::new(0),
             version: watch::channel(0).0,
@@ -438,14 +441,22 @@ impl Served {
     /// ring named: the ring then starts at the one it named, so a later
     /// view of this history never names an earlier boundary.
     fn catch_up(&self) -> Result<(), Problem> {
+        self.catch_up_reading(|_| ())
+    }
+
+    /// As [`Served::catch_up`], answering what `read` takes from the
+    /// timeline under the lock the changes are taken under, so the ring
+    /// holds every change that reading reflects.
+    fn catch_up_reading<R>(&self, read: impl FnOnce(&Commands) -> R) -> Result<R, Problem> {
         let mut held = lock(&self.ring);
         let epoch = self.store.group_epoch().unwrap_or(0);
         let named = held.as_ref().filter(|h| h.epoch == epoch);
         let named = named.map_or(0, |h| h.ring.head().0.at);
-        let (changes, resets, fresh, as_of) = {
+        let (changes, resets, fresh, as_of, read) = {
             let mut c = self.commands.get();
             c.keep_changes();
             let as_of = c.product().0;
+            let read = read(&c);
             let resets = c.resets();
             let fresh = !held
                 .as_ref()
@@ -455,7 +466,7 @@ impl Served {
                 let (live, now) = live_at(&c.observed().live, through);
                 (product.to_vec(), now, c.changed().max(live).max(named))
             });
-            (c.take_changes(), resets, fresh, as_of)
+            (c.take_changes(), resets, fresh, as_of, read)
         };
         let cursor = |at, view: &Value| {
             let canonical =
@@ -474,7 +485,7 @@ impl Served {
                 as_of,
             });
             self.steps.send_modify(|s| *s += 1);
-            return Ok(());
+            return Ok(read);
         }
         let h = held.as_mut().expect("a ring unless fresh");
         h.as_of = as_of;
@@ -499,7 +510,7 @@ impl Served {
         if stepped {
             self.steps.send_modify(|s| *s += 1);
         }
-        Ok(())
+        Ok(read)
     }
 
     /// The view at the tick boundary the reducer last recorded, its
@@ -545,6 +556,9 @@ impl Served {
             }
         }
         drop(tracked);
+        if !outcomes.is_empty() || !settled.is_empty() {
+            self.admitted.send_modify(|v| *v += 1);
+        }
         if moved || !outcomes.is_empty() || !settled.is_empty() {
             self.version.send_modify(|v| *v += 1);
         }
@@ -857,16 +871,44 @@ impl Backend for Served {
         status
     }
 
-    fn admission(&self) -> mfdk_api::Admission {
-        let c = self.commands.get();
-        let enabled = self.known.iter().map(|(name, digest)| {
-            let on = c.admission().is_enabled(name, digest);
-            (name.clone(), on)
-        });
-        mfdk_api::Admission {
-            log: c.applied(),
-            enabled: enabled.collect(),
-        }
+    fn admission(&self, pending: bool) -> mfdk_api::Admission {
+        let read = |c: &Commands| {
+            let enabled = self.known.iter().map(|(name, digest)| {
+                let on = c.admission().is_enabled(name, digest);
+                (name.clone(), on)
+            });
+            let pending = c.pending().filter(|_| pending);
+            let pending = pending
+                .filter(|(_, e)| e.name != CANCEL)
+                .filter_map(|(slot, e)| {
+                    let record = to_record(e.id, &c.record_of(e.id)?);
+                    Some(mfdk_api::Pending {
+                        id: e.id,
+                        name: e.name.clone(),
+                        args: e.args.clone(),
+                        apply_at: slot.0,
+                        keys: self
+                            .decls
+                            .get(&e.name)
+                            .map(|d| d.keys.clone())
+                            .unwrap_or_default(),
+                        record,
+                    })
+                });
+            mfdk_api::Admission {
+                log: c.applied(),
+                enabled: enabled.collect(),
+                pending: pending.collect(),
+            }
+        };
+        // A state that does not decode leaves the view where it was; the
+        // admission is read all the same.
+        self.catch_up_reading(read)
+            .unwrap_or_else(|_| read(&self.commands.get()))
+    }
+
+    fn admitted(&self) -> watch::Receiver<u64> {
+        self.admitted.subscribe()
     }
 
     fn time(&self) -> Value {

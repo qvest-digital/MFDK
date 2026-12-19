@@ -42,13 +42,19 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::activation::format_time;
-use crate::{Api, Backend, Cursor, Problem, VIEWER_ROLE, authorised, id_string, problem};
+use crate::{
+    Admission, Api, Backend, Cursor, Pending, Problem, Status, VIEWER_ROLE, authorised, id_string,
+    problem,
+};
+use mfdk_describe::codec;
+use mfdk_replica::entry::CommandId;
 
 /// The stream protocol's version.
 pub const VERSION: u64 = 1;
 
-/// The topics a stream offers, and takes when a `hello` names none.
-pub const TOPICS: [&str; 2] = ["view", "status"];
+/// The topics a stream offers; it takes the first two when a `hello`
+/// names none.
+pub const TOPICS: [&str; 3] = ["view", "status", "pending"];
 
 /// The longest a client may take to take one message.
 pub const SEND: Duration = Duration::from_secs(5);
@@ -106,7 +112,7 @@ pub(crate) fn upgrade<B: Backend>(
         let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         let principal = api.authenticate.principal(&method, &headers).await;
         let end = match authorised(principal, VIEWER_ROLE) {
-            Ok(_) => run(&mut ws, &*backend).await,
+            Ok(_) => run(&mut ws, &api, &*backend).await,
             Err(_) => End::Close(4003),
         };
         if let End::Close(code) = end {
@@ -165,12 +171,13 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn run<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
+    api: &Api,
     backend: &B,
 ) -> End {
     if leaving(&backend.status()) {
         return End::Close(4005);
     }
-    match serve(ws, backend).await {
+    match serve(ws, api, backend).await {
         Ok(never) => match never {},
         Err(end) => end,
     }
@@ -178,13 +185,14 @@ async fn run<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
+    api: &Api,
     backend: &B,
 ) -> Result<std::convert::Infallible, End> {
     let hello = tokio::time::timeout(SEND, receive(ws))
         .await
         .map_err(|_| End::Close(4004))??;
     let topics: Vec<&str> = match hello.get("topics") {
-        None => TOPICS.to_vec(),
+        None => TOPICS[..2].to_vec(),
         Some(t) => t
             .as_array()
             .and_then(|t| t.iter().map(Value::as_str).collect())
@@ -209,13 +217,19 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     let view = topics.contains(&"view");
     let mut steps = backend.steps();
     steps.borrow_and_update();
-    let mut at = None;
-    // The enabled commands as this stream last sent them.
-    let mut enabled = BTreeMap::new();
+    let mut admitted = backend.admitted();
+    admitted.borrow_and_update();
+    let mut sent = Sent {
+        at: None,
+        enabled: BTreeMap::new(),
+        pending: topics.contains(&"pending").then(BTreeMap::new),
+    };
     if view {
         let resume = hello.get("resume").and_then(Value::as_str);
-        let from = resume.and_then(Cursor::parse);
-        at = Some(start(ws, backend, from, &mut enabled).await?);
+        start(ws, backend, api, resume.and_then(Cursor::parse), &mut sent).await?;
+    }
+    if sent.pending.is_some() {
+        follow(ws, backend, api, &mut sent).await?;
     }
     let mut poll = tokio::time::interval(STATUS);
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING, PING);
@@ -236,23 +250,15 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             }
             changed = steps.changed(), if view => {
                 changed.map_err(|_| End::Close(1001))?;
-                let from = at.expect("a cursor once the view started");
-                at = Some(match backend.since(&from) {
-                    Some(deltas) => deltas_after(ws, from, deltas).await?,
-                    None => snapshot(ws, backend, &mut enabled).await?,
-                });
+                follow(ws, backend, api, &mut sent).await?;
+            }
+            changed = admitted.changed(), if sent.pending.is_some() => {
+                changed.map_err(|_| End::Close(1001))?;
+                follow(ws, backend, api, &mut sent).await?;
             }
             _ = poll.tick() => {
-                if view {
-                    let admission = backend.admission();
-                    for (name, &on) in &admission.enabled {
-                        if enabled.get(name) != Some(&on) {
-                            let log = admission.log;
-                            let event = json!({"type": "commands", "log": log, "name": name, "enabled": on});
-                            send(ws, event).await?;
-                        }
-                    }
-                    enabled = admission.enabled;
+                if view || sent.pending.is_some() {
+                    follow(ws, backend, api, &mut sent).await?;
                 }
                 let now = backend.status();
                 if status.is_some() && status.as_ref() != Some(&now) {
@@ -275,6 +281,120 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// What a stream's client holds as the stream last sent it.
+struct Sent {
+    /// The view's cursor, once the view started.
+    at: Option<Cursor>,
+    enabled: BTreeMap<String, bool>,
+    /// On the `pending` topic, the apply point of each pending command.
+    pending: Option<BTreeMap<CommandId, u64>>,
+}
+
+/// Sends what changed since `sent`: the view's deltas, or a snapshot
+/// once the replica no longer holds the cursor, then each enable and, on
+/// the `pending` topic, each pending command added, moved or gone. A
+/// command that applied, left unchanged or was refused leaves with a
+/// `command` event after the delta of its change, any other with a
+/// `remove`.
+async fn follow<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    backend: &B,
+    api: &Api,
+    sent: &mut Sent,
+) -> Result<(), End> {
+    let admission = backend.admission(sent.pending.is_some());
+    if let Some(from) = sent.at {
+        match backend.since(&from) {
+            Some(deltas) => sent.at = Some(deltas_after(ws, from, deltas).await?),
+            None => return snapshot(ws, backend, api, sent).await,
+        }
+        for (name, &on) in &admission.enabled {
+            if sent.enabled.get(name) != Some(&on) {
+                let log = admission.log;
+                let event = json!({"type": "commands", "log": log, "name": name, "enabled": on});
+                send(ws, event).await?;
+            }
+        }
+        sent.enabled = admission.enabled;
+    }
+    let Some(held) = sent.pending.as_mut() else {
+        return Ok(());
+    };
+    let log = admission.log;
+    let now: BTreeMap<CommandId, u64> = admission
+        .pending
+        .iter()
+        .map(|p| (p.id, p.apply_at))
+        .collect();
+    let gone: Vec<CommandId> = held
+        .keys()
+        .filter(|id| !now.contains_key(id))
+        .copied()
+        .collect();
+    for id in gone {
+        let record = backend.record(id);
+        let event = match &record {
+            Some(r) if r.status == Status::Scheduled => continue,
+            Some(r)
+                if matches!(
+                    r.status,
+                    Status::Applied | Status::Unchanged | Status::Failed
+                ) =>
+            {
+                let status = match r.status {
+                    Status::Failed => "refused",
+                    s => s.name(),
+                };
+                let mut event = json!({"type": "command", "id": id_string(id), "status": status, "record": r.json()});
+                if let Some(at) = sent.at {
+                    event["cursor"] = json!(at.to_string());
+                }
+                event
+            }
+            r => {
+                let reason = r
+                    .as_ref()
+                    .map(|r| r.reason.clone().unwrap_or(r.status.name().into()));
+                json!({"type": "pending", "log": log, "remove": {"id": id_string(id), "reason": reason}})
+            }
+        };
+        held.remove(&id);
+        send(ws, event).await?;
+    }
+    for p in &admission.pending {
+        let change = match held.insert(p.id, p.apply_at) {
+            None => json!({"add": item(api, p)}),
+            Some(at) if at != p.apply_at => {
+                let at = format_time(p.apply_at);
+                json!({"change": {"id": id_string(p.id), "applyAt": at, "key": p.keys}})
+            }
+            Some(_) => continue,
+        };
+        let mut event = json!({"type": "pending", "log": log});
+        event
+            .as_object_mut()
+            .expect("an object")
+            .extend(change.as_object().cloned().expect("an object"));
+        send(ws, event).await?;
+    }
+    Ok(())
+}
+
+/// A pending command as a `snapshot`, `resume` or `pending` event
+/// carries it.
+fn item(api: &Api, p: &Pending) -> Value {
+    let declared = api.commands.get(&p.name);
+    let args = declared.and_then(|d| codec::decode(&d.args, &p.args).ok());
+    json!({
+        "id": id_string(p.id),
+        "name": p.name,
+        "args": args,
+        "applyAt": format_time(p.apply_at),
+        "key": p.keys,
+        "record": p.record.json(),
+    })
+}
+
 /// Whether a replica's `status` says it leaves.
 fn leaving(status: &Value) -> bool {
     status["leaving"] == true
@@ -292,9 +412,10 @@ fn typed(kind: &str, mut value: Value) -> Value {
 async fn start<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     backend: &B,
+    api: &Api,
     resume: Option<Cursor>,
-    enabled: &mut BTreeMap<String, bool>,
-) -> Result<Cursor, End> {
+    sent: &mut Sent,
+) -> Result<(), End> {
     if let Some(from) = resume {
         match backend.state(Some(from)).await {
             Err(p) if p.code() == "not_applied" => {
@@ -304,39 +425,52 @@ async fn start<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) => return Err(End::Close(4005)),
             Ok(_) => {}
         }
+        let admission = backend.admission(sent.pending.is_some());
         if let Some(deltas) = backend.since(&from) {
-            let admission = backend.admission();
-            let commands = commands(&admission.enabled);
-            let resume = json!({"type": "resume", "from": from.to_string(), "commands": commands});
+            let mut resume = json!({"type": "resume", "from": from.to_string()});
+            hold(api, &mut resume, admission, sent);
             send(ws, resume).await?;
-            *enabled = admission.enabled;
-            return deltas_after(ws, from, deltas).await;
+            sent.at = Some(deltas_after(ws, from, deltas).await?);
+            return Ok(());
         }
     }
-    snapshot(ws, backend, enabled).await
+    snapshot(ws, backend, api, sent).await
 }
 
-/// The enabled commands as a `snapshot` or `resume` carries them.
-fn commands(enabled: &BTreeMap<String, bool>) -> Value {
-    let each = enabled
-        .iter()
-        .map(|(name, &on)| (name.clone(), json!({"enabled": on})));
-    Value::Object(each.collect())
+/// Puts the enabled commands and, on the `pending` topic, the pending
+/// ones into `message`, a `snapshot` or `resume`, as the client holds
+/// them from then on.
+fn hold(api: &Api, message: &mut Value, admission: Admission, sent: &mut Sent) {
+    let each = admission.enabled.iter();
+    let each = each.map(|(name, &on)| (name.clone(), json!({"enabled": on})));
+    message["commands"] = Value::Object(each.collect());
+    sent.enabled = admission.enabled;
+    if let Some(held) = sent.pending.as_mut() {
+        message["pending"] = Value::Array(admission.pending.iter().map(|p| item(api, p)).collect());
+        *held = admission
+            .pending
+            .iter()
+            .map(|p| (p.id, p.apply_at))
+            .collect();
+    }
 }
 
+/// Sends a snapshot. The admission is read first, so the view holds
+/// every command no longer pending in it.
 async fn snapshot<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     backend: &B,
-    enabled: &mut BTreeMap<String, bool>,
-) -> Result<Cursor, End> {
+    api: &Api,
+    sent: &mut Sent,
+) -> Result<(), End> {
+    let admission = backend.admission(sent.pending.is_some());
     let mut state = backend.state(None).await.map_err(|_| End::Close(4005))?;
     let cursor = state["cursor"].as_str().and_then(Cursor::parse);
     let cursor = cursor.ok_or(End::Close(4005))?;
-    let admission = backend.admission();
-    state["commands"] = commands(&admission.enabled);
+    hold(api, &mut state, admission, sent);
     send(ws, typed("snapshot", state)).await?;
-    *enabled = admission.enabled;
-    Ok(cursor)
+    sent.at = Some(cursor);
+    Ok(())
 }
 
 /// Sends each of `deltas` that changes the view, and answers the cursor

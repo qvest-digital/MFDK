@@ -11,7 +11,9 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use mfdk_api::{Admission, Api, Backend, Cursor, Delta, IN_FLIGHT, Problem, Record, Status, serve};
+use mfdk_api::{
+    Admission, Api, Backend, Cursor, Delta, IN_FLIGHT, Pending, Problem, Record, Status, serve,
+};
 use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Request, Requested};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,6 +39,9 @@ struct Fake {
     cancel_keys: Mutex<Vec<Option<String>>>,
     leaving: AtomicBool,
     admission: Mutex<Admission>,
+    admitted: tokio::sync::watch::Sender<u64>,
+    /// Records of commands no longer pending, by id.
+    settled: Mutex<Vec<Record>>,
 }
 
 fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
@@ -90,6 +95,9 @@ impl Backend for Fake {
     }
 
     fn record(&self, id: CommandId) -> Option<Record> {
+        if let Some(r) = self.settled.lock().unwrap().iter().find(|r| r.id == id) {
+            return Some(r.clone());
+        }
         (id == CommandId([1; 16]))
             .then(|| record(1, "jam", Status::Scheduled, Requested::Absolute(5)))
     }
@@ -128,8 +136,16 @@ impl Backend for Fake {
         json!({"replica": 1, "tai": "1:0"})
     }
 
-    fn admission(&self) -> Admission {
-        self.admission.lock().unwrap().clone()
+    fn admission(&self, pending: bool) -> Admission {
+        let mut admission = self.admission.lock().unwrap().clone();
+        if !pending {
+            admission.pending.clear();
+        }
+        admission
+    }
+
+    fn admitted(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.admitted.subscribe()
     }
 
     fn status(&self) -> Value {
@@ -642,6 +658,7 @@ async fn a_stream_says_which_commands_are_enabled() {
     let held = |log, on| Admission {
         log,
         enabled: [("jam".to_string(), true), ("set_user_bits".to_string(), on)].into(),
+        ..Default::default()
     };
     *fake.admission.lock().unwrap() = held(3, false);
     *fake.deltas.lock().unwrap() = vec![delta(101, json!([]))];
@@ -660,6 +677,106 @@ async fn a_stream_says_which_commands_are_enabled() {
     let enabled = json!({"type": "commands", "log": 4, "name": "set_user_bits", "enabled": true});
     assert_eq!(next(&mut ws).await, enabled);
     assert_eq!(next(&mut again).await, enabled);
+}
+
+// On the pending topic the view comes with the commands still to apply,
+// and each one admitted, moved or gone follows as admission takes it:
+// one that applied leaves with a `command` event at the view's cursor,
+// one cancelled with a `remove` naming why.
+#[tokio::test]
+async fn a_stream_follows_the_pending_commands() {
+    use mfdk_describe::{codec, vocab::from_vocabulary};
+    let (addr, fake) = start(Fake::default()).await;
+    let pending = |id: u8, name: &str, apply_at, args: Value| {
+        let ty = json!({"struct": {"tc_frames": {"u32": {}}}});
+        let ty = from_vocabulary(&ty, &serde_json::Map::new()).unwrap();
+        Pending {
+            id: CommandId([id; 16]),
+            name: name.into(),
+            args: codec::encode(&ty, &args).unwrap(),
+            apply_at,
+            keys: vec!["/mode".into()],
+            record: record(id, name, Status::Scheduled, Requested::Absolute(apply_at)),
+        }
+    };
+    let hold = |log, held: Vec<Pending>| {
+        *fake.admission.lock().unwrap() = Admission {
+            log,
+            pending: held,
+            ..Default::default()
+        };
+        fake.admitted.send_modify(|n| *n += 1);
+    };
+    let frames = json!({"tc_frames": 5});
+    hold(3, vec![pending(1, "jam", 7_000_000_001, frames.clone())]);
+    let hello = json!({"type": "hello", "v": 1, "topics": ["view", "pending"]});
+    let mut ws = stream(&addr, hello).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    let snapshot = next(&mut ws).await;
+    let id = "01".repeat(16);
+    let item = &snapshot["pending"][0];
+    assert_eq!(
+        (
+            &item["id"],
+            &item["name"],
+            &item["args"],
+            &item["applyAt"],
+            &item["key"]
+        ),
+        (
+            &json!(id),
+            &json!("jam"),
+            &frames,
+            &json!("7:1"),
+            &json!(["/mode"])
+        ),
+        "{snapshot}"
+    );
+    assert_eq!(item["record"]["status"], "scheduled");
+    hold(4, vec![pending(1, "jam", 8_000_000_000, frames.clone())]);
+    let moved = json!({"id": id, "applyAt": "8:0", "key": ["/mode"]});
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "pending", "log": 4, "change": moved})
+    );
+    let more = json!({"tc_frames": 6});
+    hold(
+        5,
+        vec![
+            pending(1, "jam", 8_000_000_000, frames.clone()),
+            pending(2, "jam", 9_000_000_000, more.clone()),
+        ],
+    );
+    let added = next(&mut ws).await;
+    assert_eq!(
+        (&added["log"], &added["add"]["args"]),
+        (&json!(5), &more),
+        "{added}"
+    );
+    let applied = record(
+        1,
+        "jam",
+        Status::Applied,
+        Requested::Absolute(8_000_000_000),
+    );
+    let mut cancelled = record(
+        2,
+        "jam",
+        Status::Cancelled,
+        Requested::Absolute(9_000_000_000),
+    );
+    cancelled.reason = Some("cancelled".into());
+    *fake.settled.lock().unwrap() = vec![applied.clone(), cancelled];
+    hold(6, Vec::new());
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "command", "cursor": CURSOR, "id": id, "status": "applied", "record": applied.json()})
+    );
+    let gone = json!({"id": "02".repeat(16), "reason": "cancelled"});
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "pending", "log": 6, "remove": gone})
+    );
 }
 
 // A hello of another version, or naming a topic not offered, closes

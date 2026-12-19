@@ -1098,6 +1098,11 @@ impl Commands {
         self.voids.get(&index).copied()
     }
 
+    /// The commands still to apply, by slot.
+    pub fn pending(&self) -> impl Iterator<Item = (&Slot, &Envelope)> {
+        self.pending.iter()
+    }
+
     /// The pending commands of the entry at log index `index`, by position.
     pub fn pending_of(&self, index: u64) -> impl Iterator<Item = (&Slot, &Envelope)> {
         self.pending.iter().filter(move |(s, _)| s.1 == index)

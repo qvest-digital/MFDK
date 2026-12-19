@@ -102,18 +102,22 @@ client                               replica
                                   <-  status {replica, contact, leader,      topic status
                                               halted, commands, leaving}
                                   <-  snapshot {cursor, asOf, view,          no cursor held
-                                                commands}
-                                      | resume {from, commands}, delta ...   a cursor held
+                                                commands, pending?}
+                                      | resume {from, commands, pending?},   a cursor held
+                                        delta ...
                                       | behind {}, close 4002                one not reached
                                   <-  delta {cursor, applyAt, ops, entries}  each change
                                   <-  commands {log, name, enabled}          an enable
+                                  <-  pending {log, add | change | remove}   topic pending
+                                  <-  command {cursor, id, status, record}   topic pending
   ping {t}                        ->
                                   <-  pong {t}
                                   <-  ping {t}                           every 5 s
   pong {t}                        ->
 ```
 
-- `topics` is a list of `view` and `status`, both when absent.
+- `topics` is a list of `view`, `status` and `pending`; `view` and
+  `status` when absent.
   `status` comes after `welcome` and again whenever it changes.
 - `status` names the `replica`. `contact` is `ok` while the replica
   hears a majority of the set and `lost` otherwise; `leader` says
@@ -144,6 +148,16 @@ client                               replica
   refused `command_unavailable` before. An enable taken later is a
   `commands` event with the index of the log entry admission last
   took, within 1 s.
+- On the `pending` topic a `snapshot` or `resume` carries `pending`,
+  the client commands admitted and still to apply, each `{id, name,
+  args, applyAt, key, record}`, `key` the JSON Pointers it sets. A
+  command admitted later is a `pending` event with `add`, and one
+  restamped a `pending` event with `change` `{id, applyAt, key}`. One
+  that applies, leaves the state as it was or is refused as it applies
+  leaves with a `command` event, `status` `applied`, `unchanged` or
+  `refused`, after the `delta` of its change and at its cursor; one
+  cancelled, expired or voided leaves with `remove` `{id, reason}`.
+  Each `pending` event carries `log` as `commands` does.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
   pings more often sees a lost link in its own time. A client message

@@ -1990,7 +1990,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     // answers, so it stays open however long the test takes between
     // reads: what it sends, and what it received.
     type Stream = (UnboundedSender<Value>, UnboundedReceiver<Value>);
-    let open = |r: &Replica, resume: Option<&str>| -> Stream {
+    let open = |r: &Replica, resume: Option<&str>, topics: &[&str]| -> Stream {
         let addr = r.api.unwrap();
         let ws = runtime.block_on(async {
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2021,7 +2021,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
                 }
             }
         });
-        let mut hello = json!({"type": "hello", "v": 1, "topics": ["view"]});
+        let mut hello = json!({"type": "hello", "v": 1, "topics": topics});
         if let Some(c) = resume {
             hello["resume"] = json!(c);
         }
@@ -2044,7 +2044,8 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         assert!(commands.contains_key("add"), "{resume}");
         assert!(commands.values().all(|c| *c == on), "{resume}");
     };
-    let mut streams: Vec<_> = replicas.iter().map(|r| open(r, None)).collect();
+    let view = &["view"][..];
+    let mut streams: Vec<_> = replicas.iter().map(|r| open(r, None, view)).collect();
     let mut first = Vec::new();
     for ws in &mut streams {
         assert_eq!(next(ws)["type"], "welcome");
@@ -2100,15 +2101,43 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
             mfdk_api::activation::parse_time(at).unwrap()
         })
     };
+    // A stream of the pending topic too sees the command admitted, then
+    // the delta of its change, then the command at that delta's cursor.
+    let mut both = open(&replicas[0], None, &["view", "pending"]);
+    assert_eq!(next(&mut both)["type"], "welcome");
+    assert_eq!(next(&mut both)["pending"], json!([]));
     command("v1", &[], &states[0]);
     let deltas: Vec<Value> = streams.iter_mut().map(&next).collect();
+    let added = next(&mut both);
+    assert_eq!(
+        (&added["type"], &added["add"]["name"]),
+        (&json!("pending"), &json!("set")),
+        "{added}"
+    );
+    assert_eq!(next(&mut both), deltas[0]);
+    let applied = next(&mut both);
+    assert_eq!(
+        (
+            &applied["type"],
+            &applied["id"],
+            &applied["status"],
+            &applied["cursor"]
+        ),
+        (
+            &json!("command"),
+            &added["add"]["id"],
+            &json!("applied"),
+            &deltas[0]["cursor"]
+        ),
+        "{applied}"
+    );
     assert_eq!(deltas[0]["type"], "delta", "{}", deltas[0]);
     assert_eq!(
         deltas[0]["ops"],
         json!([{"op": "replace", "path": "/state", "value": {"value": 5, "names": {}}}])
     );
     assert!(deltas.iter().all(|d| *d == deltas[0]), "{deltas:?}");
-    let mut late = open(&replicas[2], first[0].as_str());
+    let mut late = open(&replicas[2], first[0].as_str(), view);
     assert_eq!(next(&mut late)["type"], "welcome");
     resumed(&mut late, first[0].as_str().unwrap());
     assert_eq!(next(&mut late), deltas[0]);
@@ -2119,7 +2148,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     let c2 = Cursor::parse(body["cursor"].as_str().unwrap()).unwrap();
     assert_eq!((c2.at, c2.epoch, c2.hash), (unseen, c1.epoch, c1.hash));
     for (r, from) in [(&replicas[1], c1), (&replicas[2], c2)] {
-        let mut ws = open(r, Some(&from.to_string()));
+        let mut ws = open(r, Some(&from.to_string()), view);
         assert_eq!(next(&mut ws)["type"], "welcome");
         resumed(&mut ws, &from.to_string());
         ws.0.send(json!({"type": "ping", "t": 1})).unwrap();
@@ -2173,7 +2202,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         assert_eq!((at, &d["ops"]), (apply_ns, &json!([op])), "{d}");
     }
     let between = lost[0][0]["cursor"].as_str().unwrap();
-    let mut late = open(&replicas[1], Some(between));
+    let mut late = open(&replicas[1], Some(between), view);
     assert_eq!(next(&mut late)["type"], "welcome");
     resumed(&mut late, between);
     assert_eq!(next(&mut late), lost[0][1]);
