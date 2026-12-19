@@ -3,15 +3,16 @@
 //! A function chart is four files. Its one template includes the library
 //! chart `mfdk-chart`, which renders every object; `values.yaml` carries
 //! what the library reads from the descriptor under `mfdk`, and the
-//! booking's keys with their defaults; `values.schema.json` is closed, so
-//! Helm refuses a key the chart does not read.
+//! booking's keys with their defaults; `values.schema.json` refuses a key
+//! the chart does not read under any key it reads, and admits an unknown
+//! top-level key, which the chart ignores.
 //!
 //! ```mermaid
 //! flowchart LR
 //!   d["mfdk.descriptor.json"] --> g["mfdk_chart::render"]
 //!   g --> c["Chart.yaml<br/>(depends on mfdk-chart)"]
 //!   g --> v["values.yaml<br/>(mfdk.*, mode keys, config)"]
-//!   g --> s["values.schema.json<br/>(closed)"]
+//!   g --> s["values.schema.json"]
 //!   g --> t["templates/function.yaml<br/>(include mfdk.function)"]
 //! ```
 

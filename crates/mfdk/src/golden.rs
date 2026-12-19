@@ -172,7 +172,7 @@ where
     let s = value
         .as_object()
         .ok_or_else(|| bad("a scenario is an object".into()))?;
-    const KEYS: [&str; 4] = ["range", "config", "inputs", "commands"];
+    const KEYS: [&str; 5] = ["range", "config", "members", "inputs", "commands"];
     if let Some(key) = s.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(bad(format!("a scenario has no key {key}")));
     }
@@ -189,6 +189,21 @@ where
         .unwrap_or_else(|| Value::Object(Default::default()));
     let config = offline::config_of::<F>(&config).map_err(|e| bad(format!("config: {e}")))?;
     let mut run = Scenario::<F>::new(config);
+    for (family, names) in s
+        .get("members")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let names = names
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|n| n.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad(format!("members of {family}: a list of port names")))?;
+        run.members.insert(family.clone(), names);
+    }
     for (port, synth) in s
         .get("inputs")
         .and_then(Value::as_object)

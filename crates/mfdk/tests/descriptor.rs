@@ -1494,7 +1494,29 @@ fn the_descriptor_schema_refuses_what_the_builder_refuses() {
         d["function"]["name"] = json!(name);
         descriptors.is_valid(&d)
     };
+    // The schema's pattern is the list, the metric namespaces also before
+    // a hyphen, and nothing else.
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/mfdk-descriptor-v1.schema.json"
+    ))
+    .unwrap();
+    let text: Value = serde_json::from_str(&text).unwrap();
+    let (namespaces, subsystems) = RESERVED_FUNCTION_NAMES.split_at(3);
+    let pattern = format!(
+        "^(({})(-.*)?|{})$",
+        namespaces.join("|"),
+        subsystems.join("|")
+    );
+    assert_eq!(
+        text["properties"]["function"]["properties"]["name"]["not"]["pattern"],
+        pattern
+    );
     for name in RESERVED_FUNCTION_NAMES {
+        assert!(!named(name), "{name}");
+    }
+    // A function name is a DNS label.
+    for name in ["build_info", "Tc", "-tc", "tc-", &"a".repeat(64)] {
         assert!(!named(name), "{name}");
     }
     for name in ["mfdk-sync", "mxl-gen", "otlp-x"] {

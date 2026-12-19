@@ -37,7 +37,7 @@ tests:
   - it: refuses a mode key the profile does not offer
     set: {redundancy: {enabled: true}}
     asserts:
-      - failedTemplate: {errorPattern: "additional properties 'redundancy' not allowed"}
+      - failedTemplate: {errorPattern: "at '/redundancy': false schema"}
   - it: reserves a whole core per hard-rt domain and SMT sibling, plus two
     documentSelector: *engine
     asserts:

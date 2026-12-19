@@ -1325,7 +1325,7 @@ impl Fence for After {
 
 // An audio replica at 1 ms ticks computes its next ticks while its fence
 // holds earlier ones and while a tick waits for its params, so it stays
-// within its catch-up budget of two ticks.
+// within its catch-up budget.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
@@ -1415,6 +1415,72 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
         let view = reader.samples(tick * 48..(tick + 1) * 48).unwrap();
         let [a, b] = view.channel(0);
         assert!(a.iter().chain(b).all(|&x| x == 0x3f), "tick {tick}");
+    }
+}
+
+// An audio replica at 1 ms ticks whose thread is away 5 ms past the next
+// tick's due computes every tick when it is back, and one away 11 ms is
+// beyond its catch-up budget of 10 ms.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_audio_replica_catches_up_a_stall_of_up_to_10_ms() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let rate = Rate::new(48000, 1).unwrap();
+    for (stall, name) in [(5 * MS, "stall-5"), (11 * MS, "stall-11")] {
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule =
+            Schedule::new(math, rate, 48, 1, true, Profile::Replicated, timing()).unwrap();
+        let start = math.now();
+        let first = schedule.first_tick(start, 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+        let (mut lane, _reports, _opener) = Lane::new(
+            &domain,
+            schedule,
+            1,
+            first,
+            taker,
+            vec![],
+            vec![audio_output()],
+            Some(Box::new(After(5 * MS))),
+        )
+        .unwrap();
+        let end = schedule.times(first + 40).unwrap().due;
+        let stop = AtomicBool::new(false);
+        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+        let away = first + 10;
+        let back = schedule.times(away + 1).unwrap().due + stall;
+        let mut computed = Vec::with_capacity(64);
+        assert!(mfdk_rt::fpenv::set());
+        let stopped = hard::run(
+            &mut lane,
+            |tick, t, _| {
+                computed.push(tick);
+                if tick == away {
+                    clock.sleep(back - clock.now());
+                }
+                let (_, mut outs) = t.split();
+                for part in outs.samples(AUDIO).channel(0) {
+                    part.fill(0x3f);
+                }
+                Outcome::Write
+            },
+            &clock,
+            &stop,
+        );
+        assert_eq!(computed, every(first, computed.len()), "{name}");
+        if stall < 10 * MS {
+            assert_eq!(stopped, Stop::Stopped, "{name}");
+            assert!(computed.len() >= 40, "{name}: {computed:?}");
+        } else {
+            let beyond = Stop::Beyond {
+                tick: away + 1,
+                newest: away + 12,
+            };
+            assert_eq!(stopped, beyond, "{name}");
+            assert_eq!(computed.last(), Some(&away), "{name}");
+        }
     }
 }
 

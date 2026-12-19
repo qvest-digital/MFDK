@@ -441,7 +441,8 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             tick,
             place,
         };
-        let mut t = Tick::new(range, times.start, &inputs, &mut outputs);
+        let mut t =
+            Tick::new(range, times.start, &inputs, &mut outputs).with_members(&lane.members);
         if let Some(records) = lane.records.as_deref() {
             t = t.with_records(records);
         }

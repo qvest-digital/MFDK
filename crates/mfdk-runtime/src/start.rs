@@ -24,7 +24,7 @@ use mfdk_describe::codec;
 use mfdk_describe::declare::{AsValue, Vocabulary};
 use mfdk_describe::describe::{Component, Describe, Extension, InputFlows, Plan, check_plan};
 use mfdk_describe::descriptor::{check_lock, descriptor, sha256};
-use mfdk_describe::family::{Members, resolve};
+use mfdk_describe::family::{Families, Members, resolve};
 use mfdk_describe::jcs;
 use mfdk_describe::key::{
     CONTENT_VERSION, Core, ExtensionPin, NMOS_PROJECTION_VERSION, compatibility_key, config_hash,
@@ -60,6 +60,8 @@ pub struct Booking<F: Component> {
     pub inputs: Vec<Booked>,
     /// The booked outputs, ordered as the inputs.
     pub outputs: Vec<Booked>,
+    /// Each family's member names, ordered byte-wise.
+    pub members: Families,
     /// What `plan` gave the booking: the caps of the inputs declared
     /// `caps_from_plan`.
     pub plan: Plan,
@@ -216,7 +218,7 @@ pub fn check<F: Component>(
             identity(&descriptor, &values, &pins)?,
         )?),
     };
-    let plan = F::plan(&config, &InputFlows::new(families))
+    let plan = F::plan(&config, &InputFlows::new(families.clone()))
         .map_err(|r| Exit::refused(format!("plan refuses the booking: {}", r.reason)))?;
     check_plan::<F>(&plan).map_err(|e| Exit::refused(format!("the booking's plan: {e}")))?;
     Ok(Booking {
@@ -225,6 +227,7 @@ pub fn check<F: Component>(
         values,
         inputs,
         outputs,
+        members: families,
         plan,
         domain: path("MFDK_MXL_DOMAIN", MXL_DOMAIN),
         replica,

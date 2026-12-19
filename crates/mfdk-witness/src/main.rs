@@ -24,6 +24,9 @@
 //! waits for at the gate up to the grace less `T_drain` and 10 s, and
 //! leaves once it committed; it writes nothing, so it waits for no A.
 //!
+//! `mfdk-witness --mfdk-gate ...` runs the roll gate instead
+//! ([`mfdk_obs::gate`]).
+//!
 //! Exit codes: 0 once departed, with a termination message naming a step
 //! a deadline cut short; 78 for a configuration, store or wire version it
 //! refuses, 70 for `store_full` and `log_stranded`, 1 for anything else.
@@ -272,7 +275,12 @@ impl Series {
                             "diverged": own.diverged,
                         })
                     });
-                    json!({"id": id.to_string(), "self": id == w.id, "heard": heard})
+                    json!({
+                        "id": id.to_string(),
+                        "self": id == w.id,
+                        "direct": c.in_contact(id, now),
+                        "heard": heard,
+                    })
                 })
                 .collect();
             let commit = c.last_committed().map_or(0, |l| l.index);
@@ -314,7 +322,7 @@ impl Series {
         );
         health.publish(
             "/replicas",
-            json!({"measuring": measured.is_none(), "voters": voters}),
+            json!({"ready": health.ready(), "measuring": measured.is_none(), "voters": voters}),
         );
         self.log_bytes.set(w.store.bytes() as f64);
         let (throttled, pressure) = mfdk_obs::cgroup::read(mfdk_obs::cgroup::ROOT);
@@ -328,6 +336,10 @@ impl Series {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(mfdk_obs::gate::GATE) {
+        return mfdk_obs::gate::main(&args[2..]).into();
+    }
     let env = |n| std::env::var(n).unwrap_or_default();
     mfdk_obs::log::context(&[
         ("role", "witness"),

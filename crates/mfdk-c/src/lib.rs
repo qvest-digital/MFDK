@@ -303,12 +303,13 @@ fn domains(bytes: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether the process runs golden mode or prints the descriptor, which
-/// both entry points do for a function of any execution class.
+/// Whether the process runs golden mode, prints the descriptor or runs
+/// the roll gate, which both entry points do for a function of any
+/// execution class.
 fn offline() -> bool {
     matches!(
         std::env::args().nth(1).as_deref(),
-        Some("--mfdk-golden" | "--mfdk-describe")
+        Some("--mfdk-golden" | "--mfdk-describe" | "--mfdk-gate")
     )
 }
 
@@ -619,6 +620,8 @@ pub unsafe extern "C" fn mfdk_tick_input_state(
             InputState::Live => (MFDK_INPUT_LIVE, MFDK_FILL_DEFAULT),
             InputState::Filled(f) => (MFDK_INPUT_FILLED, decl::fill_code(f)),
             InputState::Absent => (MFDK_INPUT_ABSENT, MFDK_FILL_DEFAULT),
+            // C cannot reach a family member, the only input unbooked.
+            InputState::Unbooked => (MFDK_INPUT_ABSENT, MFDK_FILL_DEFAULT),
         };
         let value = mfdk_input_state {
             struct_size: 0,
