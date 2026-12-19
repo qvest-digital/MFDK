@@ -1,0 +1,321 @@
+//! A singleton's log of one: an append-only file that reaches the disk
+//! before an entry is acknowledged, and a snapshot that bounds it.
+//!
+//! ```text
+//! <dir>/journal            frames: (index, entry bytes, check)
+//! <dir>/journal.snapshot   one frame: (index, state bytes, check)
+//! ```
+//!
+//! [`Journal::append`] writes one frame and `fdatasync`s it before it
+//! returns. [`Journal::compact`] writes the snapshot beside the journal,
+//! syncs it, renames it over the old one, syncs the directory and only then
+//! empties the journal, so a crash at any point leaves a snapshot and a
+//! journal that [`Journal::open`] replays to the same state: entries at or
+//! below the snapshot's index are skipped. A frame that is cut short or
+//! fails its check at the end of the journal is a torn write; it is cut off
+//! at open.
+//!
+//! The thresholds are the replicated store's ([`SNAPSHOT_BYTES`],
+//! [`SNAPSHOT_ENTRIES`]).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::store::{SNAPSHOT_BYTES, SNAPSHOT_ENTRIES};
+use crate::wire::{frame, unframe};
+
+const LOG: &str = "journal";
+const SNAPSHOT: &str = "journal.snapshot";
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    index: u64,
+    body: Vec<u8>,
+    check: u64,
+}
+
+impl Record {
+    fn new(index: u64, body: Vec<u8>) -> Record {
+        let check = check(index, &body);
+        Record { index, body, check }
+    }
+
+    fn sound(&self) -> bool {
+        self.check == check(self.index, &self.body)
+    }
+}
+
+fn check(index: u64, body: &[u8]) -> u64 {
+    xxh3_64(&[&index.to_le_bytes()[..], body].concat())
+}
+
+/// What a journal held when it was opened: the snapshot, and the entries
+/// after it in order.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Recovered {
+    /// The index the snapshot covers through, and its state bytes.
+    pub snapshot: Option<(u64, Vec<u8>)>,
+    /// Each entry above the snapshot: its index and bytes.
+    pub entries: Vec<(u64, Vec<u8>)>,
+}
+
+/// The open journal of one singleton.
+pub struct Journal {
+    dir: PathBuf,
+    log: File,
+    last: u64,
+    bytes: u64,
+    entries: u64,
+    syncs: u64,
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn read_snapshot(dir: &Path) -> io::Result<Option<(u64, Vec<u8>)>> {
+    let bytes = match fs::read(dir.join(SNAPSHOT)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The file is renamed into place whole: a snapshot that does not read
+    // is damage, not a torn write.
+    let unreadable = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the journal snapshot is unreadable",
+        )
+    };
+    let (record, _) = unframe::<Record>(&bytes).ok_or_else(unreadable)?;
+    let record = record.map_err(|_| unreadable())?;
+    if !record.sound() {
+        return Err(unreadable());
+    }
+    Ok(Some((record.index, record.body)))
+}
+
+impl Journal {
+    /// Opens the journal in `dir`, creating it empty, and returns what it
+    /// held. A torn frame at the end of the journal is cut off.
+    pub fn open(dir: &Path) -> io::Result<(Journal, Recovered)> {
+        fs::create_dir_all(dir)?;
+        let snapshot = read_snapshot(dir)?;
+        let floor = snapshot.as_ref().map_or(0, |(i, _)| *i);
+        let path = dir.join(LOG);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let (mut entries, mut at, mut last) = (Vec::new(), 0, floor);
+        while let Some((record, len)) = unframe::<Record>(&bytes[at..]) {
+            let Ok(r) = record else { break };
+            if !r.sound() {
+                break;
+            }
+            // At or below the snapshot: a compaction crashed before it
+            // emptied the journal.
+            if r.index > floor {
+                if r.index != last + 1 {
+                    break;
+                }
+                last = r.index;
+                entries.push((r.index, r.body));
+            }
+            at += len;
+        }
+        let log = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut journal = Journal {
+            dir: dir.to_path_buf(),
+            log,
+            last,
+            bytes: at as u64,
+            entries: entries.len() as u64,
+            syncs: 0,
+        };
+        if at < bytes.len() {
+            journal.log.set_len(at as u64)?;
+            journal.sync()?;
+        }
+        sync_dir(dir)?;
+        Ok((journal, Recovered { snapshot, entries }))
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.syncs += 1;
+        self.log.sync_data()
+    }
+
+    /// Appends `body` as the next entry, `fdatasync`ed before it returns,
+    /// and returns its index.
+    pub fn append(&mut self, body: &[u8]) -> io::Result<u64> {
+        let index = self.last + 1;
+        let bytes = frame(&Record::new(index, body.to_vec()))?;
+        self.log.write_all(&bytes)?;
+        self.sync()?;
+        self.last = index;
+        self.bytes += bytes.len() as u64;
+        self.entries += 1;
+        Ok(index)
+    }
+
+    /// The index of the last entry.
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+
+    /// How many times the journal has synced its data file.
+    pub fn syncs(&self) -> u64 {
+        self.syncs
+    }
+
+    /// Whether the journal holds enough above its snapshot that the next
+    /// one is due.
+    pub fn due(&self) -> bool {
+        self.bytes >= SNAPSHOT_BYTES || self.entries >= SNAPSHOT_ENTRIES
+    }
+
+    /// Replaces the snapshot with `state`, the state after the entry
+    /// [`Journal::last`], and empties the journal.
+    pub fn compact(&mut self, state: &[u8]) -> io::Result<()> {
+        self.save(state)?;
+        self.log.set_len(0)?;
+        self.sync()?;
+        self.bytes = 0;
+        self.entries = 0;
+        Ok(())
+    }
+
+    /// The part of [`Journal::compact`] before the journal is emptied.
+    fn save(&self, state: &[u8]) -> io::Result<()> {
+        let tmp = self.dir.join(format!("{SNAPSHOT}.tmp"));
+        let mut file = File::create(&tmp)?;
+        file.write_all(&frame(&Record::new(self.last, state.to_vec()))?)?;
+        file.sync_all()?;
+        fs::rename(&tmp, self.dir.join(SNAPSHOT))?;
+        sync_dir(&self.dir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bodies(r: &Recovered) -> Vec<(u64, &[u8])> {
+        r.entries.iter().map(|(i, b)| (*i, b.as_slice())).collect()
+    }
+
+    #[test]
+    fn each_append_is_synced_before_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        let before = j.syncs();
+        assert_eq!(j.append(b"a").unwrap(), 1);
+        assert_eq!(j.syncs(), before + 1);
+        assert_eq!(j.append(b"b").unwrap(), 2);
+        assert_eq!(j.syncs(), before + 2);
+    }
+
+    #[test]
+    fn a_reopened_journal_replays_its_entries_and_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!(found, Recovered::default());
+        j.append(b"a").unwrap();
+        j.append(b"b").unwrap();
+        drop(j);
+        let (mut j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!(bodies(&found), [(1, &b"a"[..]), (2, &b"b"[..])]);
+        assert_eq!(j.append(b"c").unwrap(), 3);
+    }
+
+    #[test]
+    fn a_torn_tail_is_cut_off_and_the_entries_before_it_kept() {
+        for tear in [
+            |bytes: &mut Vec<u8>| bytes.truncate(bytes.len() - 3),
+            |bytes: &mut Vec<u8>| *bytes.last_mut().unwrap() ^= 0xff,
+            |bytes: &mut Vec<u8>| bytes.extend_from_slice(&[9, 0, 0, 0, 1]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut j, _) = Journal::open(dir.path()).unwrap();
+            j.append(b"a").unwrap();
+            j.append(b"b").unwrap();
+            drop(j);
+            let path = dir.path().join(LOG);
+            let mut bytes = fs::read(&path).unwrap();
+            tear(&mut bytes);
+            fs::write(&path, &bytes).unwrap();
+            let (mut j, found) = Journal::open(dir.path()).unwrap();
+            let kept = found.entries.len();
+            assert!(kept == 1 || kept == 2, "{kept}");
+            assert_eq!(found.entries[0], (1, b"a".to_vec()));
+            assert_eq!(j.append(b"z").unwrap(), kept as u64 + 1);
+            drop(j);
+            let (_, again) = Journal::open(dir.path()).unwrap();
+            assert_eq!(again.entries.len(), kept + 1);
+            assert_eq!(again.entries[kept].1, b"z");
+        }
+    }
+
+    #[test]
+    fn a_compacted_journal_replays_the_snapshot_and_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        j.append(b"a").unwrap();
+        j.append(b"b").unwrap();
+        j.compact(b"state-2").unwrap();
+        assert_eq!(fs::metadata(dir.path().join(LOG)).unwrap().len(), 0);
+        j.append(b"c").unwrap();
+        drop(j);
+        let (j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!(found.snapshot, Some((2, b"state-2".to_vec())));
+        assert_eq!(bodies(&found), [(3, &b"c"[..])]);
+        assert_eq!(j.last(), 3);
+    }
+
+    #[test]
+    fn a_crash_between_the_snapshot_and_the_truncate_replays_each_entry_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        j.append(b"a").unwrap();
+        j.append(b"b").unwrap();
+        j.save(b"state-2").unwrap();
+        drop(j);
+        let (mut j, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!(found.snapshot, Some((2, b"state-2".to_vec())));
+        assert!(found.entries.is_empty());
+        assert_eq!(j.append(b"c").unwrap(), 3);
+        drop(j);
+        let (_, found) = Journal::open(dir.path()).unwrap();
+        assert_eq!(bodies(&found), [(3, &b"c"[..])]);
+    }
+
+    #[test]
+    fn the_snapshot_thresholds_are_the_replicated_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        assert!(!j.due());
+        for _ in 0..SNAPSHOT_ENTRIES {
+            j.append(b"x").unwrap();
+        }
+        assert!(j.due());
+        j.compact(b"s").unwrap();
+        assert!(!j.due());
+    }
+
+    #[test]
+    fn a_damaged_snapshot_refuses_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut j, _) = Journal::open(dir.path()).unwrap();
+        j.append(b"a").unwrap();
+        j.compact(b"s").unwrap();
+        drop(j);
+        fs::write(dir.path().join(SNAPSHOT), b"junk").unwrap();
+        assert!(Journal::open(dir.path()).is_err());
+    }
+}
