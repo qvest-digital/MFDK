@@ -139,6 +139,30 @@ pub trait Commands: Sized {
     fn from_args(name: &str, args: &Value) -> Option<Result<Self, Error>>;
 }
 
+/// The commands of a function that takes none, as `type Command =
+/// mfdk::NoCommands;`. It has no value: it declares no command, and no
+/// name decodes to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoCommands {}
+
+impl Commands for NoCommands {
+    fn commands() -> Vec<Command> {
+        Vec::new()
+    }
+
+    fn name(&self) -> &'static str {
+        match *self {}
+    }
+
+    fn args(&self) -> Value {
+        match *self {}
+    }
+
+    fn from_args(_: &str, _: &Value) -> Option<Result<Self, Error>> {
+        None
+    }
+}
+
 /// The function `#[mfdk::function]` names.
 pub trait Function {
     /// The function's name, whatever the crate's.
@@ -855,6 +879,13 @@ fn array(value: &Value) -> Result<&Vec<Value>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A function without commands declares none and decodes no name.
+    #[test]
+    fn no_commands_declares_none_and_decodes_none() {
+        assert!(NoCommands::commands().is_empty());
+        assert!(NoCommands::from_args("set_gain", &json!({})).is_none());
+    }
 
     #[test]
     fn ids_read_and_write_their_text() {

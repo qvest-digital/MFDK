@@ -11,7 +11,7 @@ tests:
   - it: refuses a mode key
     set: {redundancy: {enabled: true}}
     asserts:
-      - failedTemplate: {errorPattern: "additional properties 'redundancy' not allowed"}
+      - failedTemplate: {errorPattern: "at '/redundancy': false schema"}
   - it: refuses a lockstep replica count
     set: {replicaCount: 3}
     asserts:

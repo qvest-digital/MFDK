@@ -1,0 +1,4 @@
+[
+{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"clean":"7836d6e5ca68b4167c70656d2860f08e"},"scenario":"index-stamp-50","state":"502c802b6cf69901c541ab341c18bab4","stateVersion":1,"triple":"aarch64-unknown-linux-gnu"},
+{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"clean":"7836d6e5ca68b4167c70656d2860f08e"},"scenario":"index-stamp-50","state":"502c802b6cf69901c541ab341c18bab4","stateVersion":1,"triple":"x86_64-unknown-linux-gnu"}
+]

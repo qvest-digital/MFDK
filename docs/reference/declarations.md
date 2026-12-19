@@ -155,6 +155,9 @@ unique within the enum.
 The descriptor entry lists keys, outputs and modes sorted, so the order of
 the attribute does not change it.
 
+The derive refuses an enum without variants. A function that takes no
+commands sets `type Command = mfdk::NoCommands;`, which declares none.
+
 ## Function
 
 ```rust

@@ -58,3 +58,16 @@ openssl x509 -in "$work/ca.pem" -noout -text | grep -q "ASN1 OID: prime256v1" ||
 openssl x509 -in "$work/ca.pem" -noout -checkend $((5 * 365 * 86400 - 86400)) || { echo "peer CA is valid for under five years" >&2; exit 1; }
 ! openssl x509 -in "$work/ca.pem" -noout -checkend $((6 * 365 * 86400)) || { echo "peer CA is valid for over five years" >&2; exit 1; }
 echo "peer CA is P-256 for five years"
+
+# Each voter's leaf is signed by that CA for its name under the peer
+# Service, for a server and a client.
+helm template r "$work/ca" -n ns1 -f "$tests/modes/cluster.yaml" -f "$tests/modes/timecode/2w.yaml" >"$work/2w.yaml"
+leaf() {
+	awk -v key="$1:" '/^kind: Secret/{s=1} s && $1 == key {print $2; exit}' "$work/2w.yaml" | base64 -d
+}
+leaf ca.crt >"$work/ca2.pem"
+leaf r-tcgen-w-0.crt >"$work/leaf.pem"
+openssl verify -CAfile "$work/ca2.pem" "$work/leaf.pem" >/dev/null || { echo "leaf not signed by the peer CA" >&2; exit 1; }
+openssl x509 -in "$work/leaf.pem" -noout -ext subjectAltName | grep -q "DNS:r-tcgen-w-0.r-tcgen-peers.ns1.svc$" || { echo "leaf SAN" >&2; exit 1; }
+openssl x509 -in "$work/leaf.pem" -noout -ext extendedKeyUsage | grep -q "Server Authentication, TLS Web Client Authentication" || { echo "leaf usage" >&2; exit 1; }
+echo "voter leaves are signed by the peer CA for their names"

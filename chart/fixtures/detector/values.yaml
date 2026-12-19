@@ -43,6 +43,8 @@ mfdk:
     persistent: true
     singleton: true
     witness: true
+  rollGate:
+    skipOnce: ""
 monitoring:
   serviceMonitor:
     enabled: false
@@ -67,9 +69,17 @@ resources:
 rt:
   mode: "none"
   smt: true
+runtimeClassName: ""
 startup:
   maxSeconds: 60
 tolerations: []
 witness:
+  identity:
+    gid: 65532
+    uid: 65532
+  liveness:
+    maxSeconds: 30
   nodeSelector: {}
+  startup:
+    maxSeconds: 60
   tolerations: []

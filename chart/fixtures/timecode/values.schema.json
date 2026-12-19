@@ -1,6 +1,5 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "additionalProperties": false,
   "properties": {
     "affinity": {
       "type": "object"
@@ -259,6 +258,18 @@
             "singleton": true,
             "witness": true
           }
+        },
+        "rollGate": {
+          "additionalProperties": false,
+          "properties": {
+            "skipOnce": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "skipOnce"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -272,7 +283,8 @@
         "memory",
         "nmos",
         "outputs",
-        "profile"
+        "profile",
+        "rollGate"
       ],
       "type": "object"
     },
@@ -457,6 +469,9 @@
       ],
       "type": "object"
     },
+    "runtimeClassName": {
+      "type": "string"
+    },
     "startup": {
       "additionalProperties": false,
       "properties": {
@@ -476,10 +491,54 @@
     "witness": {
       "additionalProperties": false,
       "properties": {
+        "identity": {
+          "additionalProperties": false,
+          "properties": {
+            "gid": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "uid": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "gid",
+            "uid"
+          ],
+          "type": "object"
+        },
+        "liveness": {
+          "additionalProperties": false,
+          "properties": {
+            "maxSeconds": {
+              "minimum": 10,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "maxSeconds"
+          ],
+          "type": "object"
+        },
         "nodeSelector": {
           "additionalProperties": {
             "type": "string"
           },
+          "type": "object"
+        },
+        "startup": {
+          "additionalProperties": false,
+          "properties": {
+            "maxSeconds": {
+              "minimum": 2,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "maxSeconds"
+          ],
           "type": "object"
         },
         "tolerations": {
@@ -487,7 +546,10 @@
         }
       },
       "required": [
+        "identity",
+        "liveness",
         "nodeSelector",
+        "startup",
         "tolerations"
       ],
       "type": "object"
@@ -510,6 +572,7 @@
     "replicaCount",
     "resources",
     "rt",
+    "runtimeClassName",
     "startup",
     "tolerations",
     "witness"

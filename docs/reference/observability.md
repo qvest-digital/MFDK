@@ -37,7 +37,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
 | `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock; an engine only |
-| `/replicas` | JSON: per voter of the set, what this replica last heard from it; a replica only. The witness's also says whether it still measures w, `measuring` |
+| `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
 The chart's startup, readiness and liveness probes read `/startupz`,
@@ -179,6 +179,7 @@ and not written. A line stdout refuses is counted in
 | `readiness` | info | readiness changed |
 | `signal` | info | a signal starts the drain |
 | `exit`, `exit.failed` | info, error | the process ends with a message; `code` and `reason` |
+| `replica.roll_passed`, `replica.roll_refused` | info, error | the roll gate lets the upgrade roll, or refuses it; `code` |
 | `input.margin` | info | a singleton raised its margin for an input |
 | `input.unopened` | warn | an input's flow was not opened |
 | `output.write_failed` | warn | the first failed write of a run |
@@ -249,6 +250,7 @@ itself, so the scrape renames none.
 | `MfdkDeadlineMisses` | warning | more than 1 tick in 1000 missed its deadline over 5 min |
 | `MfdkOutputWithholding` | warning | an output is withheld for 1 min |
 | `MfdkReplicaDiverged` | critical | a replica diverged in the last 5 min |
+| `MfdkRollRefused` | warning | a roll gate Job of the release failed, kept for 15 min after it went; reads kube-state-metrics |
 | `MfdkRollStuck` | warning | a StatefulSet of the release has pods short of its update revision for 15 min; reads kube-state-metrics |
 | `MfdkProcessFaultUnattributed` | critical | the unattributed-fault alarm is raised |
 | `MfdkClockUnverified` | warning | a replica's clock is unverified for 1 min |

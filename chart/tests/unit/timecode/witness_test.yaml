@@ -54,12 +54,91 @@ tests:
     asserts:
       - equal: &witnessTemplate
           path: 'metadata.annotations["mfdk.qvest-digital.com/template"]'
-          value: 7334daf9ff4c473fd173d6a72bea05dfc612749b7100ed542e23dfb67c5b7f34
+          value: d5ba8c70a2e931593d8cdbf9f21b2f00a0703e790898be9e4592a855c365a7d9
   - it: keeps the witness pod template across an image and a config change
     set: {image: "ghcr.io/qvest-digital/mfdk-example-timecode:2.0.0", config: {utc_offset_s: 3600}}
     documentSelector: *witness
     asserts:
       - equal: *witnessTemplate
+  # Every value of a booking but witness.* and affinity leaves it too: the
+  # witness has its own identity, probes and placement, and no runtime
+  # class.
+  - it: keeps the witness pod template under every other value
+    set:
+      identity: {uid: 1000, gid: 1000}
+      startup: {maxSeconds: 300}
+      runtimeClassName: rt
+      imagePullSecrets: [{name: pull}]
+      nodeSelector: {node-role: media}
+      tolerations: [{key: media, operator: Exists}]
+      resources: {cpu: "4", memoryBaseMiB: 512}
+      rt: {smt: false}
+      mxl: {csi: {enabled: true}}
+      ingress: {hostname: tc.example.org}
+      networkPolicy: {opsFrom: [monitoring]}
+      monitoring: {serviceMonitor: {enabled: true}}
+      mfdk: {rollGate: {skipOnce: "1.0.0"}}
+    documentSelector: *witness
+    asserts:
+      - equal: *witnessTemplate
+      - notExists: {path: spec.template.spec.runtimeClassName}
+      - equal: {path: spec.template.spec.securityContext.runAsUser, value: 65532}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 30}
+  - it: takes the witness's identity and probes from witness.*
+    set: {witness: {identity: {uid: 2000, gid: 2001}, startup: {maxSeconds: 120}, liveness: {maxSeconds: 60}}}
+    documentSelector: *witness
+    asserts:
+      - equal: {path: spec.template.spec.securityContext.runAsUser, value: 2000}
+      - equal: {path: spec.template.spec.securityContext.fsGroup, value: 2001}
+      - equal: {path: 'spec.template.spec.containers[0].startupProbe.failureThreshold', value: 60}
+      - equal: {path: 'spec.template.spec.containers[0].livenessProbe.failureThreshold', value: 6}
+  - it: follows witness.* with the witness pod template
+    set: {witness: {nodeSelector: {node-role: witness}}}
+    documentSelector: *witness
+    asserts:
+      - notEqual: *witnessTemplate
+  - it: follows affinity with the witness pod template
+    set: {affinity: {nodeAffinity: {preferredDuringSchedulingIgnoredDuringExecution: [{weight: 1, preference: {matchExpressions: [{key: zone, operator: In, values: [a]}]}}]}}}
+    documentSelector: *witness
+    asserts:
+      - notEqual: *witnessTemplate
+  - it: runs the engines in the runtime class asked for
+    set: {runtimeClassName: rt}
+    documentSelector: *engine
+    asserts:
+      - equal: {path: spec.template.spec.runtimeClassName, value: rt}
+  # Both lists name every voter, the reader itself included; the
+  # witness's names the contact listeners only.
+  - it: gives the engines every voter's log and contact address
+    documentSelector: *engine
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MFDK_PEERS
+            value: "0=r-tcgen-0.r-tcgen-peers.ns1.svc:9443/r-tcgen-0.r-tcgen-peers.ns1.svc:9444,1=r-tcgen-1.r-tcgen-peers.ns1.svc:9443/r-tcgen-1.r-tcgen-peers.ns1.svc:9444,w=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9443/r-tcgen-w-0.r-tcgen-peers.ns1.svc:9444"
+  - it: gives every voter the voters, its listeners and its leaf
+    documentSelector: *witness
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: MFDK_PEERS
+            value: "0=r-tcgen-0.r-tcgen-peers.ns1.svc:9444,1=r-tcgen-1.r-tcgen-peers.ns1.svc:9444,w=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9444"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_CLUSTER_ID, value: ns1/r-tcgen}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_TLS_CERT, value: "/etc/mfdk/peer-tls/$(MFDK_POD_NAME).crt"}
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content: {name: contact, containerPort: 9444}
+  - it: lists the witness's leaf beside the engines'
+    documentSelector: {path: metadata.name, value: r-tcgen-peer-tls}
+    asserts:
+      - exists: {path: 'data["r-tcgen-w-0.crt"]'}
+      - exists: {path: 'data["r-tcgen-1.key"]'}
   - it: parks both sets at replicaCount 0 and keeps their minimums
     set: {replicaCount: 0}
     asserts:
@@ -85,23 +164,13 @@ tests:
   - it: lets an engine replace a stuck peer and read the marker
     documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen')].kind"}
     asserts:
-      - contains:
-          path: rules
-          content: {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen, r-tcgen-w]}
-      - contains:
-          path: rules
-          content: {apiGroups: [""], resources: [pods], verbs: [get, delete], resourceNames: [r-tcgen-0, r-tcgen-1, r-tcgen-w-0]}
-      - contains:
-          path: rules
-          content: {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
-  - it: lets the witness read its own set and the marker only
-    documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen-w')].kind"}
-    asserts:
       - equal:
           path: rules
           value:
-            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen-w]}
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen, r-tcgen-w]}
             - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [create]}
+            - {apiGroups: [""], resources: [pods], verbs: [get, delete], resourceNames: [r-tcgen-0, r-tcgen-1, r-tcgen-w-0]}
   - it: monitors the witness beside the engines
     documentSelector: {path: "$[?(@.kind == 'ServiceMonitor' && @.metadata.name == 'r-tcgen-w')].kind"}
     asserts:
@@ -113,3 +182,16 @@ tests:
       - equal: {path: spec.clusterIP, value: None}
       - equal: {path: spec.publishNotReadyAddresses, value: true}
       - equal: {path: spec.ports, value: [{name: ops, port: 9090, targetPort: ops}]}
+  - it: lets the witness read its own StatefulSet and nothing else
+    documentSelector: {path: "$[?(@.kind == 'Role' && @.metadata.name == 'r-tcgen-w')].kind"}
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen-w]}
+  - it: gives the witness no marker, which it never reads
+    documentSelector: *witness
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_MARKER, value: r-tcgen-bootstrap}

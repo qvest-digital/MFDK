@@ -1116,6 +1116,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-example-v210"
+version = "0.0.0"
+dependencies = [
+ "mfdk",
+]
+
+[[package]]
 name = "mfdk-golden"
 version = "0.0.0"
 dependencies = [

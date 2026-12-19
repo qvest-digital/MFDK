@@ -64,7 +64,7 @@ error: the default 0 lies outside 1..=5
 73 |         #[mfdk(default = 0, range = 1..=5)]
    |                          ^
 
-error: Commands derives on an enum with a variant
+error: Commands derives on an enum with a variant; a function without commands takes `type Command = mfdk::NoCommands;`
   --> tests/ui/command_attributes.rs:79:10
    |
 79 | pub enum Empty {}
