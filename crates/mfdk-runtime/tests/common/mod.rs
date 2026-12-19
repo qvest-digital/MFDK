@@ -266,15 +266,22 @@ pub fn pki(dir: &Path) {
     fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
 }
 
-/// Waits up to 20 s for `leader`'s log to hold `voters` as its voters.
+/// Waits up to [`STUCK`] for a leader that applied a configuration of
+/// one half, `voters`. A joint configuration names both halves' voters
+/// but still needs its old half's majority: one that grows a set from
+/// its first voter leaves the others no quorum once that voter stops.
 pub fn formed(replicas: &[Replica], voters: &std::collections::BTreeSet<NodeId>) {
     let deadline = Instant::now() + STUCK;
     loop {
         let found = replicas.iter().any(|r| {
             let m = r.raft.metrics().borrow().clone();
+            let config = &m.membership_config;
             let have: std::collections::BTreeSet<NodeId> =
-                m.membership_config.membership().voter_ids().collect();
-            m.current_leader == Some(r.id) && &have == voters
+                config.membership().voter_ids().collect();
+            m.current_leader == Some(r.id)
+                && config.membership().get_joint_config().len() == 1
+                && config.log_id() <= &m.last_applied
+                && &have == voters
         });
         if found {
             return;
