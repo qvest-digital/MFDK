@@ -1,17 +1,93 @@
 # MFDK
 
-The Media Function Development Kit: a Rust library with a C ABI for
-building media functions, programs that produce, read, analyse or process
-media streams.
+The Media Function Development Kit (MFDK) is a Rust library, with a C
+ABI, for writing media functions: programs that produce, read, analyse or
+process media streams. A function reads and writes its streams as
+[MXL](https://github.com/dmf-mxl/mxl) flows, media in shared memory in
+which every grain or sample has an index. The function declares its
+inputs, outputs, parameters and commands, and writes the code for one
+tick, one block of indices. MFDK runs that code at the flow's rate, reads
+and writes the flows, applies each command at a set tick, and runs the
+function as one process or as a set of replicas that write the same
+output.
+
+## What it gives a function
+
+- **Declarations.** Parameters, commands and state are Rust types with
+  derives; one `describe` call declares clock domains, inputs, outputs and
+  modes. The binary prints the result, its descriptor:
+  [Declarations](docs/reference/declarations.md),
+  [Descriptor](docs/reference/descriptor.md).
+- **A process to run in.** `mfdk::run` gives the function a real-time tick
+  thread; `mfdk::run_pull` hands each tick to the function's own loop.
+  Start checks, readiness, SIGTERM and exit codes:
+  [The runtime process](docs/concepts/runtime.md).
+- **MXL I/O by index.** Each tick reads its inputs and writes its outputs
+  at the tick's own indices: [MXL I/O](docs/concepts/mxl-io.md).
+- **Replication.** A function runs in one of three
+  [modes](docs/reference/chart.md#modes): a singleton, one process;
+  lockstep N, N engines that each compute every tick; or 2 + W, two
+  engines and a [witness](docs/concepts/witness.md), a voter that runs no
+  function code. A replicated log carries the commands, so every engine
+  applies each one at the same tick:
+  [Replication](docs/concepts/replication.md),
+  [Commit and withhold](docs/concepts/commit-and-withhold.md).
+- **Commands over HTTP**, with an OpenAPI document built from the
+  descriptor: [Command HTTP API](docs/reference/http-api.md).
+- **Tests of what it computes.** A harness runs the function offline.
+  Golden rows pin its output per CPU architecture, and `mfdk bless` writes
+  and checks them: [Golden rows](docs/concepts/goldens.md).
+- **Observability.** Metrics, JSON logs, health probes, status pages,
+  dashboards and alert rules:
+  [Observability](docs/reference/observability.md).
+- **C.** `mfdk.h` and `libmfdk.so` run a C function on the same core:
+  [C ABI](docs/reference/c-abi.md).
+- **Deployment parts.** A Helm chart generated from the descriptor, and
+  the runtime, witness and builder images:
+  [Chart](docs/reference/chart.md), [Images](docs/reference/images.md).
+
+## How it fits together
+
+A function is four calls. `describe` declares it. `reduce` applies a
+command to the command state. `derive` turns that state into the
+parameters a tick reads. `process` computes one tick. MFDK is everything
+below them.
+
+```mermaid
+flowchart TB
+  fn["a function: describe, reduce, derive, process"]
+  c["C ABI: mfdk.h, libmfdk.so"]
+  sdk["mfdk: derives, run, run_pull, test harness, golden mode"]
+  describe["mfdk-describe: declarations, descriptor"]
+  runtime["mfdk-runtime: the process, start checks, signals"]
+  rt["mfdk-rt: tick scheduler"]
+  replica["mfdk-replica: log, contact, commit"]
+  api["mfdk-api: command HTTP API"]
+  obs["mfdk-obs: metrics, logs, probes"]
+  io["mfdk-mxl, mfdk-time: flows and time by index"]
+  libmxl["libmxl, loaded through mxl-sys"]
+  fn --> sdk
+  fn -. "or in C" .-> c --> sdk
+  sdk --> describe
+  sdk --> runtime
+  runtime --> rt & replica & api & obs
+  rt --> io --> libmxl
+```
 
 ## Status
 
-Under construction. Nothing here is usable yet, and the API is not settled.
+MFDK has no release. Its API, C ABI and file formats still change, often
+in breaking ways, and no crate, image or chart is published. What works
+on `main` is what the pages above describe; CI builds and tests it on
+amd64 and arm64. The `mfdk` command line has one verb, `bless`.
 
-## Documentation
+## Where to start
 
-[docs/](docs/README.md)
+1. [Examples](examples/README.md): five small functions, from a tick
+   counter to a function on a device, with the commands that test them.
+2. [Documentation](docs/README.md): every page, in learning order.
+3. [AGENTS.md](AGENTS.md): the rules for changing this repository.
 
-## License
+## Licence
 
 Apache-2.0, see [LICENSE](LICENSE).
