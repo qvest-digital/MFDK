@@ -78,4 +78,5 @@ The documentation of the MFDK is indexed here, one entry per document.
   `mfdk-witness` binary.
 - [C ABI](reference/c-abi.md): `mfdk.h` and `libmfdk.so`, declaring a
   function with field tables, running it, struct growth and the ABI
-  check, and building, installing and linking.
+  check, the pinned libm and its link check, the C harness, and
+  building, installing and linking.

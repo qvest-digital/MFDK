@@ -14,11 +14,14 @@
     clippy::all,
     unsafe_op_in_unsafe_fn
 )]
-mod bindings {
+#[doc(hidden)]
+pub mod bindings {
     include!("bindings.rs");
 }
-mod decl;
-mod function;
+#[doc(hidden)]
+pub mod decl;
+#[doc(hidden)]
+pub mod function;
 
 use std::ffi::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -36,7 +39,7 @@ use crate::decl::Decl;
 use crate::function::{CConfig, CFn, CTick};
 
 /// Runs `f`, turning a panic into `MFDK_ERR_PANIC`.
-pub(crate) fn guard(f: impl FnOnce() -> mfdk_status) -> mfdk_status {
+pub fn guard(f: impl FnOnce() -> mfdk_status) -> mfdk_status {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(MFDK_ERR_PANIC)
 }
 
@@ -127,6 +130,27 @@ fn declare(table: mfdk_function) -> Result<Vec<u8>, String> {
         decl::set_current(None);
     }
     bytes
+}
+
+/// Declares `table` as the process's one function, for the runtime or
+/// another caller such as the C harness, until [`release`], and returns
+/// its descriptor bytes.
+#[doc(hidden)]
+pub fn hold(table: mfdk_function) -> Result<Vec<u8>, (mfdk_status, String)> {
+    if RUNTIME.swap(true, Ordering::AcqRel) {
+        return Err((MFDK_ERR_STATE, "a runtime exists".into()));
+    }
+    declare(table).map_err(|e| {
+        RUNTIME.store(false, Ordering::Release);
+        (MFDK_ERR_DESCRIBE, e)
+    })
+}
+
+/// Ends what [`hold`] began.
+#[doc(hidden)]
+pub fn release() {
+    decl::set_current(None);
+    RUNTIME.store(false, Ordering::Release);
 }
 
 /// # Safety
@@ -348,26 +372,18 @@ pub unsafe extern "C" fn mfdk_runtime_create(
         return MFDK_ERR_ARG;
     };
     guard(|| {
-        if RUNTIME.swap(true, Ordering::AcqRel) {
-            return MFDK_ERR_STATE;
-        }
-        let refuse = |e: String| {
-            refused(
-                "mfdk_runtime_create",
-                &format!("the declaration is refused: {e}"),
-            );
-            decl::set_current(None);
-            RUNTIME.store(false, Ordering::Release);
-            MFDK_ERR_DESCRIBE
-        };
-        let domains = match declare(table) {
+        let domains = match hold(table) {
             Ok(bytes) => domains(&bytes),
-            Err(e) => return refuse(e),
+            Err((status, e)) => {
+                refused("mfdk_runtime_create", &e);
+                return status;
+            }
         };
         if let Some((name, _)) = domains.iter().find(|(_, c)| c == "control") {
-            return refuse(format!(
-                "domain {name} is control, which no runtime call runs"
-            ));
+            let control = format!("domain {name} is control, which no runtime call runs");
+            refused("mfdk_runtime_create", &control);
+            release();
+            return MFDK_ERR_DESCRIBE;
         }
         take_signals();
         let rt = Runtime {
@@ -463,8 +479,7 @@ pub unsafe extern "C" fn mfdk_runtime_destroy(rt: *mut mfdk_runtime) {
     }
     // SAFETY: the runtime came from mfdk_runtime_create.
     drop(unsafe { Box::from_raw(rt.cast::<Runtime>()) });
-    decl::set_current(None);
-    RUNTIME.store(false, Ordering::Release);
+    release();
 }
 
 // ---- ticks -----------------------------------------------------------------

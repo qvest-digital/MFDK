@@ -142,6 +142,11 @@ jobs:
             fi
           done
 
+      - name: Cargo.lock holds the BOM's content pins
+        run: |
+          yq -o json bom/bom.yaml > "$RUNNER_TEMP/bom.json"
+          python3 .github/scripts/content_pins.py "$RUNNER_TEMP/bom.json" Cargo.lock
+
       # The domain-runtime build checks this as well, but a cached build
       # skips the check while the BOM is unchanged.
       - name: The BOM's tag resolves to its commit
@@ -459,6 +464,7 @@ jobs:
           "$RUNNER_TEMP/promtool" test rules mfdk.rules.test.yaml
 
   c-abi:
+    needs: domain-runtime
     strategy:
       fail-fast: false
       matrix:
@@ -470,6 +476,11 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: domain-runtime-${{ runner.arch }}
+          path: /opt/mxl
 
       - name: Tools
         run: >-
@@ -486,7 +497,7 @@ jobs:
           key: c-abi
 
       - name: Build
-        run: cargo build --locked --release -p mfdk-c
+        run: cargo build --locked --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
 
       - name: Exports are the functions of mfdk.h
         run: |
@@ -504,8 +515,8 @@ jobs:
 
       - name: C tests
         run: |
-          crates/mfdk-c/install.sh target/release/libmfdk_c.so "$RUNNER_TEMP/prefix"
-          cmake -S crates/mfdk-c/tests/c -B "$RUNNER_TEMP/build" \
+          crates/mfdk-c/install.sh target/release "$RUNNER_TEMP/prefix"
+          cmake -S crates/mfdk-c/tests/c -B "$RUNNER_TEMP/build" -DMFDK_C_GOLDEN=ON \
             -DCMAKE_C_COMPILER=clang-22 -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/prefix"
           cmake --build "$RUNNER_TEMP/build"
           ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure

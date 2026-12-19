@@ -31,18 +31,18 @@ static CURRENT: RwLock<Option<Arc<Decl>>> = RwLock::new(None);
 
 /// The current declaration. Panics without one: every caller runs while a
 /// runtime or `mfdk_describe_json` holds it.
-pub(crate) fn current() -> Arc<Decl> {
+pub fn current() -> Arc<Decl> {
     let current = CURRENT.read().unwrap_or_else(PoisonError::into_inner);
     current.clone().expect("a C function is declared")
 }
 
-pub(crate) fn set_current(decl: Option<Arc<Decl>>) {
+pub fn set_current(decl: Option<Arc<Decl>>) {
     *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = decl;
 }
 
 /// `s` with a `'static` lifetime, as the Rust declaration types take
 /// names: each distinct string is kept once for the process.
-pub(crate) fn intern(s: &str) -> &'static str {
+pub fn intern(s: &str) -> &'static str {
     static STRINGS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
     let mut strings = STRINGS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(kept) = strings.get(s) {
@@ -57,7 +57,7 @@ pub(crate) fn intern(s: &str) -> &'static str {
 ///
 /// # Safety
 /// `p` is NULL or a NUL-terminated string.
-pub(crate) unsafe fn text(p: *const c_char, what: &str) -> Result<&'static str, String> {
+pub unsafe fn text(p: *const c_char, what: &str) -> Result<&'static str, String> {
     if p.is_null() {
         return Err(format!("{what} is NULL"));
     }
@@ -95,7 +95,7 @@ unsafe fn items<'a, T>(p: *const T, n: u32, what: &str) -> Result<&'a [T], Strin
 ///
 /// # Safety
 /// `p` is NULL or points to `struct_size` readable bytes.
-pub(crate) unsafe fn read<T: Copy>(p: *const T) -> Option<T> {
+pub unsafe fn read<T: Copy>(p: *const T) -> Option<T> {
     if p.is_null() {
         return None;
     }
@@ -120,7 +120,7 @@ pub(crate) unsafe fn read<T: Copy>(p: *const T) -> Option<T> {
 /// # Safety
 /// `p` points to a struct of the header whose `struct_size` bytes are
 /// writable.
-pub(crate) unsafe fn write<T: Copy>(p: *mut T, value: T) -> bool {
+pub unsafe fn write<T: Copy>(p: *mut T, value: T) -> bool {
     if p.is_null() {
         return false;
     }
@@ -144,7 +144,7 @@ pub(crate) unsafe fn write<T: Copy>(p: *mut T, value: T) -> bool {
 /// A newtype for what C hands over: the function table and its `user`
 /// pointer, which the callbacks receive on the threads their tags name.
 #[derive(Clone, Copy)]
-pub(crate) struct Table(pub mfdk_function);
+pub struct Table(pub mfdk_function);
 
 // SAFETY: the table is a set of function pointers and the author's `user`
 // pointer; the header's thread tags say where each callback runs, and the
@@ -154,7 +154,7 @@ unsafe impl Send for Table {}
 unsafe impl Sync for Table {}
 
 /// The declaration of a C function, read from its `describe`.
-pub(crate) struct Decl {
+pub struct Decl {
     pub table: Table,
     pub name: &'static str,
     pub compute_version: u32,
@@ -169,7 +169,7 @@ pub(crate) struct Decl {
 }
 
 /// A command of the declaration.
-pub(crate) struct CCommand {
+pub struct CCommand {
     pub type_id: u32,
     pub decl: Command,
     pub args: CStruct,
@@ -177,20 +177,20 @@ pub(crate) struct CCommand {
 
 /// A C struct a field table describes.
 #[derive(Debug, Clone)]
-pub(crate) struct CStruct {
+pub struct CStruct {
     pub size: usize,
     pub fields: Vec<CField>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CField {
+pub struct CField {
     pub field: Field,
     pub offset: usize,
     pub ty: CType,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum CType {
+pub enum CType {
     Bool,
     Int(IntKind),
     Idx,
@@ -361,7 +361,7 @@ unsafe fn write_int(
 /// Which declaration a field table belongs to, which decides what a
 /// field without a default takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Of {
+pub enum Of {
     /// Required to have a default; the vocabulary refuses one without.
     Parameters,
     /// The type's zero, written as the default.
@@ -374,7 +374,7 @@ pub(crate) enum Of {
 ///
 /// # Safety
 /// `p` points to `n` field tables, each as the header declares.
-pub(crate) unsafe fn fields(
+pub unsafe fn fields(
     p: *const mfdk_field,
     n: u32,
     size: usize,
@@ -503,7 +503,7 @@ fn default_of(ty: &CType, json: &str) -> Result<Value, String> {
 /// The builder behind `mfdk_describer`: what the `mfdk_d_*` calls of one
 /// `describe` declared, and the first refusal among them.
 #[derive(Default)]
-pub(crate) struct Describer {
+pub struct Describer {
     pub name: Option<(&'static str, u32)>,
     pub describe: Describe,
     pub config: Option<CStruct>,
@@ -531,7 +531,7 @@ impl Describer {
 
 /// The declaration of the function whose table is `table`: its
 /// `describe` called once.
-pub(crate) fn declare(table: mfdk_function) -> Result<Decl, String> {
+pub fn declare(table: mfdk_function) -> Result<Decl, String> {
     let describe = table.describe.ok_or("the function has no describe")?;
     if table.process.is_none() || table.reduce.is_none() || table.derive.is_none() {
         return Err("the function needs describe, reduce, derive and process".into());
@@ -1001,6 +1001,6 @@ pub unsafe extern "C" fn mfdk_d_command(
 }
 
 /// The pointer C passes as `user`, for a closure that needs it as data.
-pub(crate) fn user(decl: &Decl) -> *mut c_void {
+pub fn user(decl: &Decl) -> *mut c_void {
     decl.table.0.user
 }
