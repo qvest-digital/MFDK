@@ -3123,20 +3123,28 @@ fn a_pull_host_computes_the_ticks_its_function_misses() {
         .unwrap();
     let stop = AtomicBool::new(false);
     let mut computed = Vec::with_capacity(64);
-    let (before, after, written, late, stopped) = pull::run(
+    let (written, late, stopped) = pull::run(
         &mut lane,
         &math,
         &stop,
         || {},
         |puller| {
-            let (mut before, mut after, mut written, mut late) = (0, 0, None, 0);
+            let (mut written, mut late) = (None, 0);
             let mut next = first;
             for n in 0..30 {
                 if n == 10 {
                     // Beyond the catch-up budget: the ticks missed are a gap.
-                    before = out.head().unwrap();
+                    let before = out.head().unwrap();
                     thread::sleep(Duration::from_millis(300));
-                    after = out.head().unwrap();
+                    // The clock thread moves the head on while the step is
+                    // away, however late its passes run.
+                    let stuck = math.now() + 10_000 * MS;
+                    let mut after = out.head().unwrap();
+                    while after < before + 10 {
+                        assert!(math.now() < stuck, "the head stopped at {after}");
+                        math.sleep_until(math.now() + MS);
+                        after = out.head().unwrap();
+                    }
                     written = out.grain(after).err();
                 }
                 if n == 20 {
@@ -3158,11 +3166,9 @@ fn a_pull_host_computes_the_ticks_its_function_misses() {
             }
             stop.store(true, Ordering::Release);
             let stopped = puller.next_tick().err();
-            (before, after, written, late, stopped)
+            (written, late, stopped)
         },
     );
-    // Ten ticks at 50 Hz in 300 ms, less the last instant's lag.
-    assert!(after >= before + 10, "{before} -> {after}");
     assert_eq!(stopped, Some(Stop::Stopped));
     let (mut fates, mut gaps) = (vec![], vec![]);
     while let Some(report) = reports.pop() {
@@ -3591,12 +3597,15 @@ struct Watched<'l> {
     mxl: Mxl<'l>,
     clock_thread: OnceLock<thread::ThreadId>,
     latest: AtomicU64,
+    /// The clock thread's reads, counted before `latest` takes each.
+    reads: AtomicU64,
 }
 
 impl Clock for Watched<'_> {
     fn now(&self) -> u64 {
         let now = self.mxl.now();
         if self.clock_thread.get() == Some(&thread::current().id()) {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             self.latest.fetch_max(now, Ordering::SeqCst);
         }
         now
@@ -3621,6 +3630,7 @@ fn a_find_the_body_never_saw_is_found_after_it_returns() {
         mxl: math,
         clock_thread: OnceLock::new(),
         latest: AtomicU64::new(0),
+        reads: AtomicU64::new(0),
     };
     let schedule = schedule(math);
     let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
@@ -3644,11 +3654,21 @@ fn a_find_the_body_never_saw_is_found_after_it_returns() {
             tick.run(copy).unwrap();
             tick.commit();
             holder.commit(k + 10);
-            // The clock thread withholds tick k + 1 in the pass that reads
-            // the clock past its last instant, and the scope joins it only
-            // once that pass ended.
+            // The clock thread withholds tick k + 1 in a pass that starts
+            // with a read past its last instant, and the scope joins it
+            // only once that pass ended. The first read past it may be the
+            // one a sleep starts with, after which the thread stops if the
+            // body returned: the read after it starts such a pass.
             let last = schedule.times(k + 1).unwrap().withhold;
+            // Ends the test should the clock thread stop reading the clock.
+            let stuck = last + 10_000 * MS;
             while clock.latest.load(Ordering::SeqCst) < last {
+                assert!(math.now() < stuck, "the clock thread stopped");
+                math.sleep_until(math.now() + MS);
+            }
+            let past = clock.reads.load(Ordering::SeqCst);
+            while clock.reads.load(Ordering::SeqCst) == past {
+                assert!(math.now() < stuck, "the clock thread stopped");
                 math.sleep_until(math.now() + MS);
             }
             k
