@@ -77,6 +77,7 @@ tests:
         - apiVersion: v1
           kind: Secret
           metadata: {name: r-tcgen-peer-ca, namespace: ns1}
+          # A throwaway CA made for this test, its key included.
           data: &ca
             ca.crt: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJlVENDQVIrZ0F3SUJBZ0lVUGFXcU9vZnJaUmttQXByMUVqYlRDUkFsWUpVd0NnWUlLb1pJemowRUF3SXcKRWpFUU1BNEdBMVVFQXd3SGNpMTBZMmRsYmpBZUZ3MHlOakV5TVRrd01qTXlNVFJhRncwek1URXlNVGt3TWpNeQpNVFJhTUJJeEVEQU9CZ05WQkFNTUIzSXRkR05uWlc0d1dUQVRCZ2NxaGtqT1BRSUJCZ2dxaGtqT1BRTUJCd05DCkFBU0JVU1FQb3JKajdROWQ3NTlRMFBjYU5EdVBDOHp5SFdYYU5hRWxXR2VibEp5NVRCUktLTzdhSHhNRVdTM28KdkVIeXFMUk9TbDdVYjFheGVSbC92QWFlbzFNd1VUQWRCZ05WSFE0RUZnUVVpempmaFNCNkhhNzV6NUNrK3ZpbgpNUnZucHhBd0h3WURWUjBqQkJnd0ZvQVVpempmaFNCNkhhNzV6NUNrK3Zpbk1Sdm5weEF3RHdZRFZSMFRBUUgvCkJBVXdBd0VCL3pBS0JnZ3Foa2pPUFFRREFnTklBREJGQWlFQW81VlhsS2pReEkxVEtEN01mSzdPaUIrZWY1VzMKUUpwdzhBWk9SM3VOdFhzQ0lITGIzTkEyUUNsTERLN3I0ZUQzSTQ4R2crdGNjWEhXWDhtckphUlhxT1BWCi0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
             ca.key: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0tCk1IY0NBUUVFSUNRRFdUeFloOER2eFhGTEpVS01RcTFpVG9TaTk1R2gxVXFMdk5IY3dZVVFvQW9HQ0NxR1NNNDkKQXdFSG9VUURRZ0FFZ1ZFa0Q2S3lZKzBQWGUrZlVORDNHalE3and2TThoMWwyaldoSlZobm01U2N1VXdVU2lqdQoyaDhUQkZrdDZMeEI4cWkwVGtwZTFHOVdzWGtaZjd3R25nPT0KLS0tLS1FTkQgRUMgUFJJVkFURSBLRVktLS0tLQo=
@@ -84,6 +85,37 @@ tests:
     asserts:
       - equal: {path: data, value: *ca}
       - equal: {path: 'metadata.annotations["helm.sh/resource-policy"]', value: keep}
+  # A leaf is kept while the CA that signed it is; slot 2 has none yet.
+  - it: keeps the leaves a previous render signed with the kept CA
+    kubernetesProvider:
+      scheme:
+        "v1/Secret": {gvr: {version: v1, resource: secrets}, namespaced: true}
+      objects:
+        - apiVersion: v1
+          kind: Secret
+          metadata: {name: r-tcgen-peer-ca, namespace: ns1}
+          data: *ca
+        - apiVersion: v1
+          kind: Secret
+          metadata: {name: r-tcgen-peer-tls, namespace: ns1}
+          data: &leaves {r-tcgen-0.crt: bGVhZjA=, r-tcgen-0.key: a2V5MA==, r-tcgen-1.crt: bGVhZjE=, r-tcgen-1.key: a2V5MQ==}
+    documentSelector: {path: metadata.name, value: r-tcgen-peer-tls}
+    asserts:
+      - equal: {path: 'data["r-tcgen-0.crt"]', value: bGVhZjA=}
+      - equal: {path: 'data["r-tcgen-1.key"]', value: a2V5MQ==}
+      - exists: {path: 'data["r-tcgen-2.crt"]'}
+  - it: signs new leaves with a new CA
+    kubernetesProvider:
+      scheme:
+        "v1/Secret": {gvr: {version: v1, resource: secrets}, namespaced: true}
+      objects:
+        - apiVersion: v1
+          kind: Secret
+          metadata: {name: r-tcgen-peer-tls, namespace: ns1}
+          data: *leaves
+    documentSelector: {path: metadata.name, value: r-tcgen-peer-tls}
+    asserts:
+      - notEqual: {path: 'data["r-tcgen-0.crt"]', value: bGVhZjA=}
   - it: gives each voter a leaf for its name under the peer Service
     documentSelector: {path: metadata.name, value: r-tcgen-peer-tls}
     asserts:

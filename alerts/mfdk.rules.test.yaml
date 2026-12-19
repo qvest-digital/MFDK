@@ -102,6 +102,11 @@ tests:
         values: '_x3 1x15 _x20 1x11'
       - series: 'kube_job_status_failed{namespace="a", job_name="q-mfdk-gate"}'
         values: '0x60'
+      # Release h's component is named mix-w, and its engine reports.
+      - series: 'mfdk_build_info{namespace="a", release="h", pod="h-mix-w-0"}'
+        values: '1x60'
+      - series: 'kube_job_status_failed{namespace="a", job_name="h-mix-w-mfdk-gate"}'
+        values: '_x3 1x20'
     alert_rule_test:
       - {eval_time: 1m, alertname: MfdkDown, exp_alerts: []}
       - eval_time: 3m
@@ -130,11 +135,13 @@ tests:
         alertname: MfdkRollRefused
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: g}
+          - exp_labels: {severity: warning, namespace: a, release: h}
       # Between the attempts, and for 15 min after the last Job went.
       - eval_time: 8m
         alertname: MfdkRollRefused
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: g}
+          - exp_labels: {severity: warning, namespace: a, release: h}
       - eval_time: 31m
         alertname: MfdkRollRefused
         exp_alerts:

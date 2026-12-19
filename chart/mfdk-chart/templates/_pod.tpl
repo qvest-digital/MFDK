@@ -20,7 +20,7 @@ capabilities:
   {{- end }}
 {{- end -}}
 
-{{/* The probes of a container that starts within .seconds. */}}
+{{/* The probes of a container that starts within .seconds and is restarted after .liveness seconds without an answer. */}}
 {{- define "mfdk.probes" -}}
 startupProbe:
   httpGet: {path: /startupz, port: ops}
@@ -36,7 +36,7 @@ livenessProbe:
   httpGet: {path: /livez, port: ops}
   periodSeconds: 10
   timeoutSeconds: 2
-  failureThreshold: 3
+  failureThreshold: {{ div (add (int .liveness) 9) 10 }}
 {{- end -}}
 
 {{- define "mfdk.identityEnv" -}}
@@ -139,7 +139,7 @@ spec:
         - name: MFDK_MARKER
           value: {{ include "mfdk.markerName" . }}
         {{- if $replicated }}
-        {{- include "mfdk.replicaEnv" . | nindent 8 }}
+        {{- include "mfdk.replicaEnv" (dict "root" . "witness" false) | nindent 8 }}
         {{- end }}
         - name: MFDK_STATEFULSET
           value: {{ include "mfdk.name" . }}
@@ -187,7 +187,7 @@ spec:
           {{- range .Values.mfdk.devices }}
           {{ .resource }}: {{ .count }}
           {{- end }}
-      {{- include "mfdk.probes" (dict "seconds" .Values.startup.maxSeconds) | nindent 6 }}
+      {{- include "mfdk.probes" (dict "seconds" .Values.startup.maxSeconds "liveness" 30) | nindent 6 }}
       volumeMounts:
         - {name: store, mountPath: /var/lib/mfdk/store}
         - {name: config, mountPath: /etc/mfdk/config, readOnly: true}
@@ -250,7 +250,7 @@ spec:
   serviceAccountName: {{ include "mfdk.witnessName" . }}
   terminationGracePeriodSeconds: 690
   securityContext:
-    {{- include "mfdk.podSecurity" (dict "uid" 65532 "gid" 65532) | nindent 4 }}
+    {{- include "mfdk.podSecurity" .Values.witness.identity | nindent 4 }}
   {{- with .Values.witness.nodeSelector }}
   nodeSelector:
     {{- toYaml . | nindent 4 }}
@@ -273,13 +273,13 @@ spec:
         - {name: contact, containerPort: 9444}
       env:
         {{- include "mfdk.identityEnv" . | nindent 8 }}
-        {{- include "mfdk.replicaEnv" . | nindent 8 }}
+        {{- include "mfdk.replicaEnv" (dict "root" . "witness" true) | nindent 8 }}
         - name: MFDK_STATEFULSET
           value: {{ include "mfdk.witnessName" . }}
       resources:
         requests: {cpu: 50m, memory: 64Mi}
         limits: {memory: 64Mi}
-      {{- include "mfdk.probes" (dict "seconds" 60) | nindent 6 }}
+      {{- include "mfdk.probes" (dict "seconds" .Values.witness.startup.maxSeconds "liveness" .Values.witness.liveness.maxSeconds) | nindent 6 }}
       volumeMounts:
         - {name: store, mountPath: /var/lib/mfdk/store}
         - {name: tmp, mountPath: /tmp}

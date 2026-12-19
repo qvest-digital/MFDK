@@ -50,6 +50,13 @@ tests:
       - equal: {path: spec.template.spec.tolerations, value: [{key: media, operator: Exists}]}
       - equal: {path: spec.template.spec.runtimeClassName, value: rt}
       - equal: {path: spec.template.spec.restartPolicy, value: Never}
+      # The NetworkPolicy admits the release's own pods to the ops port by
+      # these labels; without them every voter is absent and the gate
+      # passes.
+      - equal:
+          path: spec.template.metadata.labels
+          value: {app.kubernetes.io/name: tcgen, app.kubernetes.io/instance: r, mfdk.qvest-digital.com/gate: r}
+      - equal: {path: spec.template.spec.securityContext.runAsUser, value: 65532}
       - equal:
           path: 'spec.template.spec.containers[0].args'
           value:
@@ -59,6 +66,24 @@ tests:
             - --voters=3
   # The live voter count is the live set's spec.replicas, read before the
   # upgrade changes it.
+  - it: selects the gate pod by the NetworkPolicy's own selector
+    kubernetesProvider: *live
+    set: {networkPolicy: {enabled: true}}
+    documentSelector: {path: kind, value: NetworkPolicy}
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value: {app.kubernetes.io/name: tcgen, app.kubernetes.io/instance: r}
+      - equal:
+          path: 'spec.ingress[1].from[0].podSelector.matchLabels'
+          value: {app.kubernetes.io/name: tcgen, app.kubernetes.io/instance: r}
+  - it: runs the gate as the engines run at N
+    kubernetesProvider: *live
+    set: {identity: {uid: 1000, gid: 1001}}
+    documentSelector: *job
+    asserts:
+      - equal: {path: spec.template.spec.securityContext.runAsUser, value: 1000}
+      - equal: {path: spec.template.spec.securityContext.runAsGroup, value: 1001}
   - it: passes the live voter count across a change of N
     kubernetesProvider: *live
     set: {mfdk: {component: {replicas: 5}}}
@@ -93,7 +118,7 @@ tests:
     set: {mfdk: {rollGate: {skipOnce: "1.0.0"}}}
     asserts:
       - hasDocuments: {count: 14}
-  - it: gates again at a later chart version
+  - it: gates an upgrade to a chart version skipOnce does not name
     kubernetesProvider: *live
     set: {mfdk: {rollGate: {skipOnce: "0.9.0"}}}
     asserts:
@@ -135,7 +160,7 @@ tests:
           metadata:
             name: r-tcgen-w
             namespace: ns1
-            annotations: {mfdk.qvest-digital.com/template: 0f16d68604822c516e1509615345a3b7ebdcbb2a6c972546456e4c27545685e2}
+            annotations: {mfdk.qvest-digital.com/template: d5ba8c70a2e931593d8cdbf9f21b2f00a0703e790898be9e4592a855c365a7d9}
           spec: {replicas: "1"}
           status: {currentRevision: r-tcgen-w-5c8b}
         - apiVersion: apps/v1
@@ -151,6 +176,86 @@ tests:
           value:
             - --mfdk-gate
             - --rolling=engines
+            - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090
+            - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
+            - --voters=3
+  - it: runs the gate for a witness-only roll at 2 + W
+    values: [modes/cluster.yaml, modes/timecode/2w.yaml]
+    kubernetesProvider:
+      scheme:
+        "apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}
+        "apps/v1/ControllerRevision": {gvr: {group: apps, version: v1, resource: controllerrevisions}, namespaced: true}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: r-tcgen
+            namespace: ns1
+            labels: {mfdk.qvest-digital.com/mode: 2w}
+            annotations: {mfdk.qvest-digital.com/template: c0f853f171042e43d5c31b53dd5cc4f8fc7a202653fd819ea61d91128e398756}
+          spec: {replicas: "2"}
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: r-tcgen-w
+            namespace: ns1
+            annotations: {mfdk.qvest-digital.com/template: old}
+          spec: {replicas: "1"}
+          status: {currentRevision: r-tcgen-w-5c8b}
+        - apiVersion: apps/v1
+          kind: ControllerRevision
+          metadata: {name: r-tcgen-w-5c8b, namespace: ns1}
+          data: {spec: {template: {spec: {containers: [{name: witness, image: "ghcr.io/qvest-digital/mfdk-witness:0.0.0-live"}]}}}}
+    documentSelector: *job
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/qvest-digital/mfdk-witness:0.0.0-live"}
+      - notExists: {path: spec.template.spec.nodeSelector}
+      - equal:
+          path: 'spec.template.spec.containers[0].args'
+          value:
+            - --mfdk-gate
+            - --rolling=witness
+            - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090
+            - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
+            - --voters=3
+  - it: runs the gate for an MFDK bump, which rolls both sets
+    values: [modes/cluster.yaml, modes/timecode/2w.yaml]
+    set: {witness: {identity: {uid: 2000, gid: 2001}}}
+    kubernetesProvider:
+      scheme:
+        "apps/v1/StatefulSet": {gvr: {group: apps, version: v1, resource: statefulsets}, namespaced: true}
+        "apps/v1/ControllerRevision": {gvr: {group: apps, version: v1, resource: controllerrevisions}, namespaced: true}
+      objects:
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: r-tcgen
+            namespace: ns1
+            labels: {mfdk.qvest-digital.com/mode: 2w}
+            annotations: {mfdk.qvest-digital.com/template: old}
+          spec: {replicas: "2"}
+        - apiVersion: apps/v1
+          kind: StatefulSet
+          metadata:
+            name: r-tcgen-w
+            namespace: ns1
+            annotations: {mfdk.qvest-digital.com/template: old}
+          spec: {replicas: "1"}
+          status: {currentRevision: r-tcgen-w-5c8b}
+        - apiVersion: apps/v1
+          kind: ControllerRevision
+          metadata: {name: r-tcgen-w-5c8b, namespace: ns1}
+          data: {spec: {template: {spec: {containers: [{name: witness, image: "ghcr.io/qvest-digital/mfdk-witness:0.0.0-live"}]}}}}
+    documentSelector: *job
+    asserts:
+      - equal: {path: 'spec.template.spec.containers[0].image', value: "ghcr.io/qvest-digital/mfdk-witness:0.0.0-live"}
+      - notExists: {path: spec.template.spec.nodeSelector}
+      - equal: {path: spec.template.spec.securityContext.runAsUser, value: 2000}
+      - equal:
+          path: 'spec.template.spec.containers[0].args'
+          value:
+            - --mfdk-gate
+            - --rolling=engines,witness
             - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090
             - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
             - --voters=3

@@ -32,6 +32,8 @@ being rendered.
 {{- $pod := dig "data" "spec" "template" "spec" dict $revision -}}
 {{- $container := first (dig "containers" (list dict) $pod) -}}
 {{- $image := $container.image | default (ternary (printf "ghcr.io/qvest-digital/mfdk-witness:%s" .Values.mfdk.chartContract) .Values.image (eq $mode "2w")) -}}
+{{- $identity := .Values.identity -}}
+{{- if eq $mode "2w" -}}{{- $identity = .Values.witness.identity -}}{{- end -}}
 {{- $addrs := list -}}
 {{- range $k := until (ternary 2 $live (eq $mode "2w")) -}}
 {{- $addrs = append $addrs (printf "%s:9090" (include "mfdk.peerHost" (dict "root" $ "pod" (printf "%s-%d" $name $k)))) -}}
@@ -60,7 +62,7 @@ spec:
       restartPolicy: Never
       automountServiceAccountToken: false
       securityContext:
-        {{- include "mfdk.podSecurity" (dict "uid" 65532 "gid" 65532) | nindent 8 }}
+        {{- include "mfdk.podSecurity" $identity | nindent 8 }}
       {{- with $pod.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

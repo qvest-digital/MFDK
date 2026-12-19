@@ -195,8 +195,15 @@ data:
   ca.crt: {{ get $data "ca.crt" }}
   ca.key: {{ get $data "ca.key" }}
 ---
-{{- /* Each voter's leaf, signed by the kept CA, for its name under the peer Service. */}}
+{{- /*
+Each voter's leaf, signed by the kept CA, for its name under the peer
+Service. A leaf a previous render signed with the same CA is kept.
+*/}}
 {{- $signer := buildCustomCert (get $data "ca.crt") (get $data "ca.key") }}
+{{- $leaves := dict }}
+{{- if $ca }}
+{{- $leaves = dig "data" dict (lookup "v1" "Secret" .Release.Namespace (include "mfdk.tlsName" .)) }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -208,9 +215,16 @@ type: Opaque
 data:
   {{- range fromJsonArray (include "mfdk.voterPods" .) }}
   {{- $host := include "mfdk.peerHost" (dict "root" $ "pod" (index . 1)) }}
+  {{- $crt := printf "%s.crt" (index . 1) }}
+  {{- $key := printf "%s.key" (index . 1) }}
+  {{- if and (hasKey $leaves $crt) (hasKey $leaves $key) }}
+  {{ $crt }}: {{ get $leaves $crt }}
+  {{ $key }}: {{ get $leaves $key }}
+  {{- else }}
   {{- $leaf := genSignedCertWithKey $host nil (list $host) 1826 $signer (genPrivateKey "ecdsa") }}
-  {{ index . 1 }}.crt: {{ $leaf.Cert | b64enc }}
-  {{ index . 1 }}.key: {{ $leaf.Key | b64enc }}
+  {{ $crt }}: {{ $leaf.Cert | b64enc }}
+  {{ $key }}: {{ $leaf.Key | b64enc }}
+  {{- end }}
   {{- end }}
 {{- range .Values.mfdk.io }}
 {{- if and (eq .direction "Output") (eq .type "MxlFlow") }}

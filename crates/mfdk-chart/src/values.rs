@@ -392,6 +392,10 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     let string_map = json!({"type": "object", "additionalProperties": {"type": "string"}});
     let list = json!({"type": "array"});
     let names = json!({"type": "array", "items": {"type": "string"}});
+    let identity = closed(object(json!({
+        "uid": {"type": "integer", "minimum": 1},
+        "gid": {"type": "integer", "minimum": 1},
+    })));
     let mut schema = object(json!({
         "global": {"type": "object"},
         "mfdk-chart": {"type": "object"},
@@ -413,10 +417,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "memoryBaseMiB": {"type": "integer", "minimum": 1},
         }))),
         "startup": closed(object(json!({"maxSeconds": {"type": "integer", "minimum": 2}}))),
-        "identity": closed(object(json!({
-            "uid": {"type": "integer", "minimum": 1},
-            "gid": {"type": "integer", "minimum": 1},
-        }))),
+        "identity": identity.clone(),
         "mxl": closed(object(json!({
             "domainName": {"type": "string"},
             "csi": closed(object(json!({"enabled": {"type": "boolean"}}))),
@@ -457,12 +458,24 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     if witness {
         values.insert(
             "witness".into(),
-            json!({"nodeSelector": {}, "tolerations": []}),
+            json!({
+                "nodeSelector": {},
+                "tolerations": [],
+                "identity": {"uid": 65532, "gid": 65532},
+                "startup": {"maxSeconds": 60},
+                "liveness": {"maxSeconds": 30},
+            }),
         );
         schema.insert(
             "witness".into(),
             closed(object(
-                json!({"nodeSelector": string_map, "tolerations": list}),
+                json!({
+                    "nodeSelector": string_map,
+                    "tolerations": list,
+                    "identity": identity.clone(),
+                    "startup": closed(object(json!({"maxSeconds": {"type": "integer", "minimum": 2}}))),
+                    "liveness": closed(object(json!({"maxSeconds": {"type": "integer", "minimum": 10}}))),
+                }),
             )),
         );
         required.push("witness".into());

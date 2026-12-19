@@ -179,14 +179,22 @@ per booked port of an output family.
 {{- end -}}
 
 {{/*
-A voter's replica environment: its listeners, store, instance id, the
-voters as <slot>=<log address>/<contact address>, and its TLS files.
+A voter's replica environment, .root's, for the witness when .witness:
+its listeners, store, instance id, every voter, itself included, as
+<slot>=<log address>/<contact address> for an engine and
+<slot>=<contact address> for the witness, and its TLS files.
 */}}
 {{- define "mfdk.replicaEnv" -}}
+{{- $root := .root -}}
+{{- $witness := .witness -}}
 {{- $peers := list -}}
-{{- range fromJsonArray (include "mfdk.voterPods" .) -}}
-{{- $host := include "mfdk.peerHost" (dict "root" $ "pod" (index . 1)) -}}
+{{- range fromJsonArray (include "mfdk.voterPods" $root) -}}
+{{- $host := include "mfdk.peerHost" (dict "root" $root "pod" (index . 1)) -}}
+{{- if $witness -}}
+{{- $peers = append $peers (printf "%s=%s:9444" (index . 0) $host) -}}
+{{- else -}}
 {{- $peers = append $peers (printf "%s=%s:9443/%s:9444" (index . 0) $host $host) -}}
+{{- end -}}
 {{- end -}}
 - name: MFDK_PEER_LISTEN
   value: "0.0.0.0:9443"
@@ -195,7 +203,7 @@ voters as <slot>=<log address>/<contact address>, and its TLS files.
 - name: MFDK_STORE
   value: /var/lib/mfdk/store
 - name: MFDK_CLUSTER_ID
-  value: {{ printf "%s/%s" .Release.Namespace (include "mfdk.name" .) }}
+  value: {{ printf "%s/%s" $root.Release.Namespace (include "mfdk.name" $root) }}
 - name: MFDK_PEERS
   value: {{ join "," $peers | quote }}
 - name: MFDK_TLS_CERT

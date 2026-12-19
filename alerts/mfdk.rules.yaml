@@ -32,11 +32,15 @@ groups:
         keep_firing_for: 15m
         labels: {severity: critical}
       # The gate Job is <release>-<component>-mfdk-gate, so it is the
-      # release's whose engine or witness pod names the same set.
+      # release's whose engine pod <release>-<component>-<k> or witness
+      # pod <release>-<component>-w-<k> names the same set.
       - alert: MfdkRollRefused
         expr: |
           max by (namespace, release) (
-            label_replace(mfdk_build_info, "statefulset", "$1", "pod", "(.+?)(-w)?-[0-9]+")
+            (
+              label_replace(mfdk_build_info, "statefulset", "$1", "pod", "(.+)-[0-9]+")
+              or label_replace(mfdk_build_info, "statefulset", "$1", "pod", "(.+)-w-[0-9]+")
+            )
             and on (namespace, statefulset)
             label_replace(kube_job_status_failed{job_name=~".+-mfdk-gate"} > 0,
               "statefulset", "$1", "job_name", "(.+)-mfdk-gate")

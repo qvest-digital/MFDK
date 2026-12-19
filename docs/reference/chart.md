@@ -34,6 +34,8 @@ descriptor's parameters.
 | `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity` | empty | engine placement |
 | `runtimeClassName` | `""` | the engines' RuntimeClass; never the witness's |
 | `witness.nodeSelector`, `witness.tolerations` | empty | witness placement, only where 2 + W is offered |
+| `witness.identity.uid`, `witness.identity.gid` | `65532` | the witness's user and group |
+| `witness.startup.maxSeconds`, `witness.liveness.maxSeconds` | `60`, `30` | how long the witness's startup probe waits, and how long it may not answer its liveness probe |
 | `rt.mode` | the descriptor's | `capabilities` or `none`; `capabilities` only with a hard-rt domain |
 | `rt.smt` | `true` | whether hard-rt cores have an SMT sibling |
 | `resources.cpu` | `""` | the CPU request without hard-rt capabilities, `1` when empty |
@@ -146,12 +148,13 @@ run time and `int(string(...))` evaluates.
 
 | probe | path | period | timeout | failures |
 |---|---|---|---|---|
-| startup | `/startupz` | 2 s | 1 s | ceil(`startup.maxSeconds` / 2); the witness's 30 |
+| startup | `/startupz` | 2 s | 1 s | ceil(`startup.maxSeconds` / 2); the witness's ceil(`witness.startup.maxSeconds` / 2) |
 | readiness | `/readyz` | 1 s | 1 s | 2 |
-| liveness | `/livez` | 10 s | 2 s | 3 |
+| liveness | `/livez` | 10 s | 2 s | 3; the witness's ceil(`witness.liveness.maxSeconds` / 10) |
 
 Engines run as non-root with `identity.uid` and `identity.gid`, the
-witness and the gate Job as 65532, with a
+witness with `witness.identity`, and the gate Job as the pods of the
+set it runs from, with a
 RuntimeDefault seccomp profile, `supplementalGroupsPolicy: Strict`, a
 read-only root filesystem and every capability dropped. With
 `rt.mode: capabilities` and a hard-rt domain the engine adds `SYS_NICE`
@@ -204,6 +207,46 @@ its pod template. The engine pod template carries
 data, which holds `parameters.json` (`config` with the mode keys) and
 `io.json` (`mfdk.io`).
 
+The engine's environment:
+
+| variable | value |
+|---|---|
+| `MFDK_POD_NAME`, `MFDK_NAMESPACE`, `MFDK_NODE_NAME`, `MFDK_POD_IP` | the pod's identity |
+| `MFDK_REVISION` | the pod's `controller-revision-hash` |
+| `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
+| `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
+| `MFDK_MARKER` | the bootstrap marker ConfigMap |
+| `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
+| `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
+| `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
+| `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
+
+At n and 2w the engines and the witness also get:
+
+| variable | value |
+|---|---|
+| `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | `0.0.0.0:9443`, `0.0.0.0:9444` |
+| `MFDK_STORE` | `/var/lib/mfdk/store` |
+| `MFDK_CLUSTER_ID` | `<namespace>/<release>-<component>` |
+| `MFDK_PEERS` | every voter, itself included, comma separated: `<slot>=<log address>/<contact address>` for an engine, `<slot>=<contact address>` for the witness; slots `0` to N-1, and `w` at 2w, each at `<pod>.<release>-<component>-peers.<namespace>.svc` |
+| `MFDK_TLS_CERT`, `MFDK_TLS_KEY` | the pod's leaf in `r-c-peer-tls`: `<pod>.crt`, `<pod>.key` |
+| `MFDK_TLS_CA` | `ca.crt` of `r-c-peer-ca` |
+
+A render signs a P-256 leaf for each voter that has none yet, with the
+kept CA, for the pod's name under the peer Service, valid for five years
+for server and client authentication; a leaf a previous render signed
+with the same CA is kept.
+
+The engines' Role grants `get` on their StatefulSet, and the witness's
+at 2w; at n and 2w `get` on the bootstrap marker and `create` on
+ConfigMaps; at 2w `get` and `delete` on the three voters' pods. The
+witness's Role grants `get` on its own StatefulSet only.
+
+At n and 2w the engines require one node each by hostname anti-affinity
+and one architecture by `kubernetes.io/arch` affinity, and spread over
+zones where they can. The witness avoids every engine's node. A function
+built for one platform pins `kubernetes.io/arch` on the engines.
+
 ## Roll gate
 
 At n and 2w an upgrade runs the Job `<release>-<component>-mfdk-gate` as
@@ -244,45 +287,6 @@ through the peer Service and refuses while
 A voter that gives no answer is left out, so a Job that reaches none
 passes. Its arguments are `--name=value` tokens only, and a binary skips
 a name it does not know.
-
-
-The engine's environment:
-
-| variable | value |
-|---|---|
-| `MFDK_POD_NAME`, `MFDK_NAMESPACE`, `MFDK_NODE_NAME`, `MFDK_POD_IP` | the pod's identity |
-| `MFDK_REVISION` | the pod's `controller-revision-hash` |
-| `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
-| `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
-| `MFDK_MARKER` | the bootstrap marker ConfigMap |
-| `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
-| `MFDK_DESCRIPTOR_DIGEST` | `mfdk.descriptorDigest` |
-| `MFDK_CPU_REQUEST`, `MFDK_CPU_LIMIT`, `MFDK_MEMORY_LIMIT` | the container's resources, CPU in millicores |
-| `MFDK_NMOS_REGISTRY`, `MFDK_NMOS_SEED`, `MFDK_NMOS_NODE_LABEL` | with IS-04 on; the label is `<release> <namespace>` |
-
-At n and 2w the engines and the witness also get:
-
-| variable | value |
-|---|---|
-| `MFDK_PEER_LISTEN`, `MFDK_CONTACT_LISTEN` | `0.0.0.0:9443`, `0.0.0.0:9444` |
-| `MFDK_STORE` | `/var/lib/mfdk/store` |
-| `MFDK_CLUSTER_ID` | `<namespace>/<release>-<component>` |
-| `MFDK_PEERS` | `<slot>=<log address>/<contact address>` per voter, comma separated: slots `0` to N-1, and `w` at 2w, each at `<pod>.<release>-<component>-peers.<namespace>.svc` |
-| `MFDK_TLS_CERT`, `MFDK_TLS_KEY` | the pod's leaf in `r-c-peer-tls`: `<pod>.crt`, `<pod>.key` |
-| `MFDK_TLS_CA` | `ca.crt` of `r-c-peer-ca` |
-
-Each render signs a P-256 leaf per voter with the kept CA, for the pod's
-name under the peer Service, valid for server and client authentication.
-
-The engines' Role grants `get` on their StatefulSet, and the witness's
-at 2w; at n and 2w `get` on the bootstrap marker and `create` on
-ConfigMaps; at 2w `get` and `delete` on the three voters' pods. The
-witness's Role grants `get` on its own StatefulSet only.
-
-At n and 2w the engines require one node each by hostname anti-affinity
-and one architecture by `kubernetes.io/arch` affinity, and spread over
-zones where they can. The witness avoids every engine's node. A function
-built for one platform pins `kubernetes.io/arch` on the engines.
 
 ## Merged outputs
 
