@@ -78,8 +78,9 @@ libmxl from `/opt/mxl/lib/libmxl.so.1`.
 
 Run those in the image of CI's `golden` job, read from
 `.github/workflows/ci.yml`, with the domain runtime mounted at
-`/opt/mxl`. rustup in it installs the toolchain `rust-toolchain.toml`
-pins. This runs the gain example's process tests:
+`/opt/mxl`. rustup in it downloads the toolchain `rust-toolchain.toml`
+pins on every run, so it needs the network. This runs the gain example's
+process tests:
 
 ```sh
 image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
@@ -132,4 +133,6 @@ flow](../concepts/goldens.md#the-bless-flow). `cargo test --locked` in
 
 ## Next
 
-[Build an image](build.md) packs an example into a container image.
+[Examples](../../examples/README.md) lists the example functions and
+the commands that build and test them. [Build an image](build.md) packs
+one into a container image.

@@ -57,8 +57,20 @@ declares.
 ## Other functions
 
 `images/Dockerfile` has targets for the examples only:
-`smoke-timecode`, `smoke-count` and `smoke-c`. A function outside this
-repository has no image template yet.
+`smoke-timecode`, `smoke-count` and `smoke-c`. A function that
+[`mfdk new`](../reference/new.md) scaffolds carries a
+[`Dockerfile`](../../crates/mfdk-cli/templates/rust/Dockerfile) of its
+own. It builds the function in the MFDK builder image of the pinned
+commit, for the platform the image is built for, and adds it to the
+runtime image of that commit; the build arguments `BUILDER` and
+`RUNTIME` name the two images.
+
+The MFDK publishes neither image yet.
+[Builder](../reference/images.md#builder) builds both from a clone on a
+machine of either arch, the builder for that arch alone with
+`images/build.sh builder-host`, and then a scaffold's image on them. The
+`builder` job of [CI](../../.github/workflows/ci.yml) builds the builder
+of both arches and starts a scaffold's image with `images/smoke.sh`.
 
 ## Next
 
