@@ -122,6 +122,7 @@ fn def(slot: u32, rate: Rate, essence: Essence) -> FlowDef {
         label: "test out".into(),
         group_hint: "test:out".into(),
         lateness: Some((48_000_000, 30_000_000)),
+        its_shift: Vec::new(),
         rate,
         essence,
     }
@@ -893,6 +894,7 @@ fn a_second_writer_and_another_definition_are_refused() {
     // process then holds it.
     let moved = FlowDef {
         lateness: Some((60_000_000, 40_000_000)),
+        its_shift: Vec::new(),
         ..d.clone()
     };
     let _taken = domain.grain_writer(&moved).unwrap();

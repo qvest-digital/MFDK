@@ -152,6 +152,8 @@ pub struct Obs {
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
+    raise_refused: Counter,
+    raise_capped: Gauge,
     unlocked: Counter,
     leaked: Counter,
     kernel_tai: Gauge,
@@ -342,6 +344,11 @@ impl Obs {
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
+            raise_refused: r.counter(
+                "mfdk_replica_raise_refused_total",
+                &[("field", "margin_ceiling")],
+            ),
+            raise_capped: r.gauge("mfdk_replica_raise_capped", &[("field", "margin_ceiling")]),
             unlocked: r.counter("mfdk_rt_unlocked_buffers_total", &[]),
             leaked: r.counter("mfdk_rt_leaked_buffers_total", &[]),
             kernel_tai: r.gauge("mfdk_clock_kernel_tai_offset_seconds", &[]),
@@ -557,6 +564,10 @@ impl Obs {
                     c.inc();
                 }
             }
+            Report::MarginCeiling { .. } => {
+                self.raise_refused.inc();
+                self.raise_capped.set(1.0);
+            }
             Report::Gap { .. } | Report::Margin { .. } => {}
         }
     }
@@ -669,6 +680,7 @@ impl Obs {
         r.commit.set(s.commit as f64);
         r.applied.set(s.applied as f64);
         r.committed_late.raise(s.committed_late);
+        self.raise(s.raise_refused, s.raise_capped);
         r.verified.set(f64::from(u8::from(s.verified)));
         r.guard.set(s.guard_ns as f64 / 1e9);
         for g in &r.diverged {
@@ -680,6 +692,13 @@ impl Obs {
                 g.set(at);
             }
         }
+    }
+
+    /// The raises entered only up to the raise allowance, `total` so far,
+    /// and whether the last requirement observed exceeds it.
+    pub fn raise(&self, total: u64, capped: bool) {
+        self.raise_refused.raise(total);
+        self.raise_capped.set(f64::from(u8::from(capped)));
     }
 
     /// How late input `input` became readable, in ticks.
@@ -765,6 +784,11 @@ pub struct ReplicaSample {
     /// Why the group restarted empty and when, in Unix seconds, if a
     /// restart empty formed it.
     pub restarted: Option<(&'static str, f64)>,
+    /// The raises the leader entered only up to the allowance.
+    pub raise_refused: u64,
+    /// Whether the leader's last observed requirement exceeds the
+    /// allowance.
+    pub raise_capped: bool,
 }
 
 fn reason_name(r: Reason) -> &'static str {
@@ -1090,6 +1114,8 @@ mod tests {
             diverged: true,
             committed_late: 6,
             restarted: Some(("majority_lost", 1_700_000_000.5)),
+            raise_refused: 2,
+            raise_capped: true,
         });
         o.arrival(0, 0.25);
         o.reversals(2);
@@ -1114,6 +1140,14 @@ mod tests {
         assert_eq!(v("mfdk_replica_process_fault_unattributed"), 1.0);
         assert_eq!(v("mfdk_replica_departure_gate_timeouts_total"), 1.0);
         assert_eq!(v("mfdk_replica_committed_late_total"), 6.0);
+        assert_eq!(
+            v("mfdk_replica_raise_refused_total{field=\"margin_ceiling\"}"),
+            2.0
+        );
+        assert_eq!(
+            v("mfdk_replica_raise_capped{field=\"margin_ceiling\"}"),
+            1.0
+        );
         assert_eq!(v("mfdk_replica_diverged{output=\"out\"}"), 1.0);
         assert_eq!(v(&cause), 1_700_000_000.5);
         let rejoins = |c: &str| v(&format!("mfdk_replica_rejoins_total{{cause=\"{c}\"}}"));
@@ -1197,6 +1231,8 @@ mod tests {
                 diverged: false,
                 committed_late: 0,
                 restarted: None,
+                raise_refused: 0,
+                raise_capped: false,
             });
             let clock = ClockStatus {
                 kernel_tai_offset_s: 37,

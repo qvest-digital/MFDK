@@ -540,6 +540,25 @@ fn overlong(outputs: &[Booked], block: u64, found: Option<(usize, u64)>) -> Resu
 
 /// A lane built, with its reports and the end its opener takes.
 type Built<'d, 'l, P, M> = (Lane<'d, 'l, P, M>, Reports, OpenerEnd<'d, 'l>);
+/// An output's write lateness and earliest commit, and each input's port
+/// and content offset.
+type TimingRecord = ((i64, i64), Vec<(String, u64)>);
+
+/// The timing record each output's member flow is created with. The
+/// definition is written once, so it carries the write lateness at the
+/// starting values plus the raise allowance `raise`, which stays true for
+/// the booking's life, the starting E, and each input's content offset.
+/// `None` past the timeline.
+fn record(
+    lateness: mfdk_rt::schedule::Lateness,
+    raise: u64,
+    inputs: &[InputSpec],
+) -> Option<TimingRecord> {
+    let write = i64::try_from(lateness.write.checked_add(raise)?).ok()?;
+    let earliest = i64::try_from(lateness.earliest).ok()?;
+    let shifts = inputs.iter().map(|i| (i.name.clone(), i.offset)).collect();
+    Some(((write, earliest), shifts))
+}
 
 /// The lane of a booking from tick `first`, at `depth`, of `block`
 /// indices a tick, or the refusal of the booking where it cannot run:
@@ -864,12 +883,19 @@ where
         continuous_rate(&def, rate, block).ok()
     });
     let tau = tick_ns(rate, block);
+    // The booking's raise allowance Y.
+    let raise = booking.timing["raiseMs"].as_u64().unwrap_or(0) * 1_000_000;
     // The replica's control plane, before the lane: its timing is the
     // schedule's hold and window.
     let replica = match &booking.replica {
         Some(r) => {
             let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
                 .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
+            let floor = mfdk_replica::observe::Requirement {
+                w: timing.w,
+                g: timing.g,
+                m: timing.m,
+            };
             let setup = replica::Setup {
                 replica: r,
                 descriptor: &booking.descriptor,
@@ -878,6 +904,7 @@ where
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
+                timings: mfdk_replica::observe::Timings::new(floor, tau, !continuous, raise),
             };
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
             obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
@@ -952,6 +979,7 @@ where
             }
         })
     })?;
+    schedule.allow_raise(raise);
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
     let discrete: Vec<bool> = declared.iter().map(|out| !audio(out)).collect();
@@ -1235,11 +1263,13 @@ where
                 following.map(|(o, _)| o.def.essence.clone()).collect()
             })
             .collect();
-        let lateness = schedule.lateness();
+        let (published, shifts) = record(schedule.lateness(), raise, &inputs)
+            .ok_or_else(|| Exit::refused("a write lateness past the timeline"))?;
         let outputs: Vec<OutputSpec> = outputs
             .into_iter()
             .map(|mut o| {
-                o.def.lateness = Some((lateness.write, lateness.earliest));
+                o.def.lateness = Some(published);
+                o.def.its_shift = shifts.clone();
                 o
             })
             .collect();
@@ -1925,6 +1955,8 @@ where
                         let offset = ClockStatus::read(&math).map_or(0, |c| c.kernel_tai_offset_s);
                         (cause.as_str(), at as f64 / 1e9 - f64::from(offset))
                     }),
+                    raise_refused: r.raise_refused.load(Ordering::Relaxed),
+                    raise_capped: r.raise_capped.load(Ordering::Relaxed),
                 });
                 verified = sample.verified;
                 obs.replica(sample);
@@ -2303,6 +2335,7 @@ fn outputs<'c>(
                 label: format!("{function} {name}"),
                 group_hint: format!("{function}:{name}"),
                 lateness: None,
+                its_shift: Vec::new(),
                 rate,
                 essence,
             },
@@ -2738,6 +2771,7 @@ mod tests {
                 label: "out".into(),
                 group_hint: "out:audio".into(),
                 lateness: None,
+                its_shift: Vec::new(),
                 rate,
                 essence: Essence::Audio { channels: 1 },
             },
@@ -3322,6 +3356,26 @@ mod tests {
             ),
             ("fn aux-0", "fn:aux-0")
         );
+    }
+
+    // The member flows publish the write lateness at the starting values
+    // plus the raise allowance, the starting E, and each input's offset,
+    // a family member's under its own port name.
+    #[test]
+    fn the_member_flows_publish_the_allowance_and_each_offset() {
+        let rate = Rate::new(50, 1).unwrap();
+        let mut keys = resolved(&ported());
+        keys["inputs"]["src"]["offset"] = json!(3);
+        let booked = [booked("src", 0), booked("mic-1", 2)];
+        let specs = inputs(&ported(), &keys, &booked, rate, planned, content).unwrap();
+        let lateness = mfdk_rt::schedule::Lateness {
+            write: 30_000_000,
+            earliest: 10_000_000,
+        };
+        let (tags, shifts) = record(lateness, 1_000_000, &specs).unwrap();
+        assert_eq!(tags, (31_000_000, 10_000_000));
+        assert_eq!(shifts, [("src".to_owned(), 3), ("mic-1".to_owned(), 0)]);
+        assert_eq!(record(lateness, u64::MAX, &specs), None);
     }
 
     // A singleton's margin is its largest input floor less the input's

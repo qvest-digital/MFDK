@@ -39,10 +39,12 @@ pub enum Essence {
     Data { max_bytes: u32 },
 }
 
-/// The tags of an output's write lateness W and earliest commit E.
-const LATENESS_TAGS: [&str; 2] = [
+/// The tags of an output's write lateness W, earliest commit E and
+/// content shift per input.
+const LATENESS_TAGS: [&str; 3] = [
     "urn:x-mfdk:write-lateness-ns",
     "urn:x-mfdk:earliest-commit-ns",
+    "urn:x-mfdk:its-shift",
 ];
 
 /// The definition of a flow a writer creates. For interlaced video `rate`
@@ -55,7 +57,12 @@ pub struct FlowDef {
     pub group_hint: String,
     /// The output's write lateness W and earliest commit E, in
     /// nanoseconds after a grain's end, as tags for downstream margins.
-    pub lateness: Option<(u64, u64)>,
+    /// Either is negative for an output written ahead of the clock.
+    pub lateness: Option<(i64, i64)>,
+    /// Each input's content offset d, in that input's index units: the
+    /// output at index i carries the input's content of index i - d.
+    /// Tagged as `<port>=<d>` in byte-wise port order; no tag when empty.
+    pub its_shift: Vec<(String, u64)>,
     pub rate: Rate,
     pub essence: Essence,
 }
@@ -70,12 +77,16 @@ impl FlowDef {
     ///     id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
     ///     label: "gain out".into(),
     ///     group_hint: "gain:out".into(),
-    ///     lateness: Some((38_000_000, 10_000_000)),
+    ///     lateness: Some((38_000_000, -10_000_000)),
+    ///     its_shift: vec![("mics".into(), 480), ("cue".into(), 0)],
     ///     rate: Rate::new(48000, 1).unwrap(),
     ///     essence: Essence::Audio { channels: 2 },
     /// };
-    /// assert!(def.to_json().contains(r#""channel_count":2"#));
-    /// assert!(def.to_json().contains(r#""urn:x-mfdk:write-lateness-ns":["38000000"]"#));
+    /// let json = def.to_json();
+    /// assert!(json.contains(r#""channel_count":2"#));
+    /// assert!(json.contains(r#""urn:x-mfdk:write-lateness-ns":["38000000"]"#));
+    /// assert!(json.contains(r#""urn:x-mfdk:earliest-commit-ns":["-10000000"]"#));
+    /// assert!(json.contains(r#""urn:x-mfdk:its-shift":["cue=0","mics=480"]"#));
     /// ```
     pub fn to_json(&self) -> String {
         let rate =
@@ -87,11 +98,17 @@ impl FlowDef {
             "tags": {"urn:x-nmos:tag:grouphint/v1.0": [self.group_hint]},
             "parents": [],
         });
+        let tags = &mut def["tags"];
         if let Some((write, earliest)) = self.lateness {
-            let tags = &mut def["tags"];
             for (tag, ns) in LATENESS_TAGS.into_iter().zip([write, earliest]) {
                 tags[tag] = json!([ns.to_string()]);
             }
+        }
+        if !self.its_shift.is_empty() {
+            let mut shifts: Vec<_> = self.its_shift.iter().collect();
+            shifts.sort_unstable();
+            let shifts: Vec<String> = shifts.iter().map(|(p, d)| format!("{p}={d}")).collect();
+            tags[LATENESS_TAGS[2]] = json!(shifts);
         }
         let fields = match &self.essence {
             Essence::Video {
@@ -143,10 +160,42 @@ impl FlowDef {
     }
 }
 
+/// The write lateness W and earliest commit E a flow definition `def`
+/// publishes, in nanoseconds after a grain's end, as [`FlowDef::lateness`]
+/// writes them: an upstream output's W at its starting values plus its
+/// raise allowance, and its starting E. `None` where either tag is absent
+/// or does not hold one signed integer.
+///
+/// ```
+/// use mfdk_mxl::flow::{Essence, FlowDef, lateness};
+/// use mfdk_time::Rate;
+/// let mut def = FlowDef {
+///     id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+///     label: "gain out".into(),
+///     group_hint: "gain:out".into(),
+///     lateness: Some((38_000_000, -10_000_000)),
+///     its_shift: vec![],
+///     rate: Rate::new(48000, 1).unwrap(),
+///     essence: Essence::Audio { channels: 2 },
+/// };
+/// assert_eq!(lateness(&def.to_json()), Some((38_000_000, -10_000_000)));
+/// def.lateness = None;
+/// assert_eq!(lateness(&def.to_json()), None);
+/// assert_eq!(lateness("not json"), None);
+/// ```
+pub fn lateness(def: &str) -> Option<(i64, i64)> {
+    let def: Value = serde_json::from_str(def).ok()?;
+    let tag = |name: &str| match def["tags"][name].as_array()?.as_slice() {
+        [Value::String(ns)] => ns.parse::<i64>().ok(),
+        _ => None,
+    };
+    Some((tag(LATENESS_TAGS[0])?, tag(LATENESS_TAGS[1])?))
+}
+
 /// The top-level fields in which two flow documents differ, in name order.
 /// A document that is not a JSON object differs in every field. The write
-/// lateness tags are left out: they describe the output's timing, not the
-/// flow, so a moved value is the same flow.
+/// lateness, earliest commit and shift tags are left out: they describe
+/// the output's timing, not the flow, so a moved value is the same flow.
 pub fn differing_fields(ours: &str, theirs: &str) -> Vec<String> {
     let parse = |s: &str| match serde_json::from_str(s) {
         Ok(Value::Object(mut map)) => {
@@ -620,6 +669,7 @@ mod tests {
             label: "f out".into(),
             group_hint: "f:out".into(),
             lateness: None,
+            its_shift: Vec::new(),
             rate,
             essence,
         };
@@ -690,24 +740,27 @@ mod tests {
         assert_eq!(differing_fields(a, "[]"), ["frame_width", "id", "label"]);
     }
 
+    // The write lateness, earliest commit and shift tags describe the
+    // output's timing: a flow whose timing moved is the same flow.
     #[test]
-    fn the_write_lateness_is_not_part_of_the_definition() {
-        let flow = |lateness, group_hint: &str| {
+    fn the_timing_tags_are_not_part_of_the_definition() {
+        let flow = |lateness, shift: u64, group_hint: &str| {
             FlowDef {
                 id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
                 label: "f out".into(),
                 group_hint: group_hint.into(),
                 lateness,
+                its_shift: vec![("in".into(), shift)],
                 rate: rate(50, 1),
                 essence: Essence::Data { max_bytes: 64 },
             }
             .to_json()
         };
-        let ours = flow(Some((48_000_000, 30_000_000)), "f:out");
-        let measured = flow(Some((49_000_000, 31_000_000)), "f:out");
+        let ours = flow(Some((48_000_000, 30_000_000)), 0, "f:out");
+        let measured = flow(Some((49_000_000, -1_000_000)), 2, "f:out");
         assert!(differing_fields(&ours, &measured).is_empty());
-        assert!(differing_fields(&ours, &flow(None, "f:out")).is_empty());
-        assert_eq!(differing_fields(&ours, &flow(None, "g:out")), ["tags"]);
+        assert!(differing_fields(&ours, &flow(None, 0, "f:out")).is_empty());
+        assert_eq!(differing_fields(&ours, &flow(None, 0, "g:out")), ["tags"]);
     }
 
     // Copies of one flow carry the label, group hint and lateness tags of
@@ -729,6 +782,7 @@ mod tests {
                 label: label.into(),
                 group_hint: format!("{label}:out"),
                 lateness,
+                its_shift: Vec::new(),
                 rate: rate(50, 1),
                 essence: video(width),
             }

@@ -88,6 +88,7 @@ impl Sources {
                         label: (*port).into(),
                         group_hint: format!("source:{port}"),
                         lateness: None,
+                        its_shift: Vec::new(),
                         rate: rate(),
                         essence: Essence::Audio { channels: 1 },
                     };

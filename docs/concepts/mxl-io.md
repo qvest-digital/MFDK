@@ -248,13 +248,19 @@ A flow definition is the NMOS IS-04 flow document libmxl creates the flow
 from: id, label, group hint, format, media type, rate, and the resolved
 geometry. Video carries width, height, interlace mode, colorspace,
 transfer characteristic and its components; audio is 32-bit float with a
-channel count. The output's write lateness W and earliest commit E are
-tags of it, `urn:x-mfdk:write-lateness-ns` and
-`urn:x-mfdk:earliest-commit-ns`, whole nanoseconds as strings. A writer
-that finds its flow existing leaves both out of the comparison, so a flow
-that differs only in them is taken over. A flow taken over keeps the
-definition it was created from, the other writer's W and E included,
-for as long as it exists.
+channel count. The output's timing record is in its tags:
+
+| tag | value |
+|---|---|
+| `urn:x-mfdk:write-lateness-ns` | `["<W>"]`: the starting W plus the raise allowance ([scheduler](scheduler.md)), in ns |
+| `urn:x-mfdk:earliest-commit-ns` | `["<E>"]`: the starting E, in ns |
+| `urn:x-mfdk:its-shift` | one `"<input port>=<d>"` per input, in byte-wise port order, d the input's content offset in its own index units; absent with no input |
+
+W and E are decimal integer strings, `-` marking a negative one. A
+writer that finds its flow existing leaves all three out of the
+comparison, so a flow that differs only in them is taken over. A flow
+taken over keeps the definition it was created from, the other
+writer's W and E included, for as long as it exists.
 
 An output's geometry comes from its descriptor entry: each dimension a
 literal or a parameter the booking sets, or, for a followed geometry,

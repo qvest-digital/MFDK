@@ -417,6 +417,7 @@ mod tests {
             label: "out".into(),
             group_hint: "test:out".into(),
             lateness: None,
+            its_shift: Vec::new(),
             rate,
             essence,
         }

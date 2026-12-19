@@ -107,6 +107,10 @@ pub struct Observation {
     /// no timing at all: each cannot take part, and its requirement is
     /// alarmed.
     pub exceeds: Vec<NodeId>,
+    /// The raise the requirements ask for moves the write lateness past
+    /// the starting one plus the raise allowance: it enters up to there
+    /// and the rest is refused (`margin_ceiling`).
+    pub capped: bool,
 }
 
 /// The leader's timing observer of one set.
@@ -115,20 +119,77 @@ pub struct Timings {
     floor: Requirement,
     tau: u64,
     video: bool,
+    /// The most `M + D + w` may reach: its value at the floor plus the
+    /// raise allowance Y, so the write lateness `M + K + D + w` stays
+    /// within the `W_0 + Y` the member flows publish.
+    ceiling: u64,
     /// Since when the requirement has been below the timing in force.
     lower_since: Option<u64>,
 }
 
 impl Timings {
     /// `floor` is the initial timing: w from the table, g and M from the
-    /// descriptor.
-    pub fn new(floor: Requirement, tau: u64, video: bool) -> Timings {
+    /// descriptor. `raise` is the booking's raise allowance Y in ns.
+    /// `floor` derives a timing at `tau`: a set without one is refused
+    /// before it starts.
+    pub fn new(floor: Requirement, tau: u64, video: bool, raise: u64) -> Timings {
+        let ceiling = derive(floor, tau, video)
+            .map_or(0, |t| t.m.saturating_add(t.d).saturating_add(t.w))
+            .saturating_add(raise);
         Timings {
             floor,
             tau,
             video,
+            ceiling,
             lower_since: None,
         }
+    }
+
+    /// `M + D + w` of `r`, `None` without a timing.
+    fn variable(&self, r: Requirement) -> Option<u64> {
+        let t = derive(r, self.tau, self.video)?;
+        t.m.checked_add(t.d)?.checked_add(t.w)
+    }
+
+    /// `raised` within the ceiling: w enters up to it first, then M, each
+    /// never below what is in force (`held`), which is within it. A w
+    /// short of what the voters need decides ticks before their reports
+    /// arrive and withholds them; an M short of an input's arrival fills
+    /// its late reads alike on every replica.
+    fn within(&self, held: Requirement, raised: Requirement) -> (Requirement, bool) {
+        let fits = |r| self.variable(r).is_some_and(|v| v <= self.ceiling);
+        if fits(raised) {
+            return (raised, false);
+        }
+        let at = |w| Requirement {
+            w,
+            m: held.m,
+            ..raised
+        };
+        if fits(at(held.w)) {
+            // M + D + w does not fall as w rises, so the largest w that
+            // fits is found by halving.
+            let (mut lo, mut hi) = (held.w, raised.w.max(held.w));
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if fits(at(mid)) {
+                    lo = mid
+                } else {
+                    hi = mid - 1
+                }
+            }
+            let at = at(lo);
+            let v = self.variable(at).unwrap_or(self.ceiling);
+            let m = held.m.saturating_add(self.ceiling - v).min(raised.m);
+            return (Requirement { m, ..at }, true);
+        }
+        (
+            Requirement {
+                g: raised.g,
+                ..held
+            },
+            true,
+        )
     }
 
     /// What to enter at `now`, from the timing in force `current` (`None`
@@ -154,7 +215,7 @@ impl Timings {
         let Some(current) = current else {
             return Observation {
                 to: derive(self.floor),
-                exceeds: Vec::new(),
+                ..Observation::default()
             };
         };
         let held = Requirement {
@@ -175,11 +236,11 @@ impl Timings {
             }
         }
         exceeds.sort_unstable();
-        let raised = held.max(target);
+        let (raised, capped) = self.within(held, held.max(target));
         let to = if raised != held {
             self.lower_since = None;
             derive(raised)
-        } else if target == held {
+        } else if target == held || capped {
             self.lower_since = None;
             None
         } else {
@@ -191,7 +252,11 @@ impl Timings {
                 derive(target)
             }
         };
-        Observation { to, exceeds }
+        Observation {
+            to,
+            exceeds,
+            capped,
+        }
     }
 }
 
@@ -741,6 +806,74 @@ mod tests {
         g: 2 * MS,
         m: 4 * MS,
     };
+    /// The raise allowance.
+    const Y: u64 = 10 * MS;
+
+    // At the floor M + D + w is 4 + 10 + 8 = 22 ms, so the allowance lets
+    // it reach 32 ms. A raise past that enters up to it, w first: the set
+    // runs on at the capped values, never held. A w raise shrinks D, so
+    // with w at 18 ms (D 2 ms) M reaches 12 ms. Once capped nothing more
+    // enters, and a requirement within the allowance enters whole.
+    #[test]
+    fn a_raise_past_the_allowance_enters_up_to_it() {
+        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let current = derive(FLOOR, TAU, true).unwrap();
+        let late = |r: Requirement| [(1, r)];
+        let m = t.observe(
+            Some(current),
+            &late(Requirement {
+                m: 20 * MS,
+                ..FLOOR
+            }),
+            |_| true,
+            0,
+        );
+        assert!(m.capped);
+        assert_eq!(m.to.map(|t| (t.m, t.w)), Some((14 * MS, 8 * MS)));
+        let both = Requirement {
+            w: 18 * MS,
+            m: 20 * MS,
+            ..FLOOR
+        };
+        let wm = t.observe(Some(current), &late(both), |_| true, 0);
+        assert_eq!(
+            wm.to.map(|t| (t.m, t.d, t.w)),
+            Some((12 * MS, 2 * MS, 18 * MS))
+        );
+        let at_cap = t.observe(wm.to, &late(both), |_| true, 0);
+        assert_eq!((at_cap.to, at_cap.capped), (None, true));
+        let within = t.observe(
+            Some(current),
+            &late(Requirement {
+                m: 14 * MS,
+                ..FLOOR
+            }),
+            |_| true,
+            0,
+        );
+        assert_eq!(
+            (within.to.map(|t| t.m), within.capped),
+            (Some(14 * MS), false)
+        );
+    }
+
+    // At a 60 ms tick D stays 10 ms, so a w raise costs its whole size:
+    // with M + D + w at 22 ms and the allowance at 32 ms, w enters up to
+    // 18 ms and M stays, though M alone would have fitted 10 ms more.
+    #[test]
+    fn a_raise_enters_w_before_m() {
+        let tau = 60 * MS;
+        let mut t = Timings::new(FLOOR, tau, true, Y);
+        let current = derive(FLOOR, tau, true).unwrap();
+        let both = Requirement {
+            w: 30 * MS,
+            m: 20 * MS,
+            ..FLOOR
+        };
+        let o = t.observe(Some(current), &[(1, both)], |_| true, 0);
+        assert!(o.capped);
+        assert_eq!(o.to.map(|t| (t.m, t.w)), Some((4 * MS, 18 * MS)));
+    }
 
     // c + w + 2g + M = 4 + 8 + 4 + 4 = 20 ms, plus tau 40, below 50: the
     // cap is 50 ms in whole ticks, 60 ms.
@@ -766,7 +899,7 @@ mod tests {
 
     #[test]
     fn the_first_timing_is_the_floor() {
-        let mut t = Timings::new(FLOOR, TAU, true);
+        let mut t = Timings::new(FLOOR, TAU, true, Y);
         let first = t.observe(None, &[], |_| true, 0);
         assert_eq!(first.to, derive(FLOOR, TAU, true));
     }
@@ -775,7 +908,7 @@ mod tests {
     // held for 300 s, and never below the floor.
     #[test]
     fn a_raise_enters_at_once_and_a_lowering_after_300_s() {
-        let mut t = Timings::new(FLOOR, TAU, true);
+        let mut t = Timings::new(FLOOR, TAU, true, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let high = [(
             1,
@@ -798,13 +931,14 @@ mod tests {
 
     #[test]
     fn a_raise_past_the_checks_is_refused_and_alarmed() {
-        let mut t = Timings::new(FLOOR, TAU, true);
+        let mut t = Timings::new(FLOOR, TAU, true, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let high = [(2, Requirement { g: 9 * MS, ..FLOOR })];
         let fits = |t: &Timing| 2 * t.g < 10 * MS;
         let refused = Observation {
             to: None,
             exceeds: vec![2],
+            capped: false,
         };
         assert_eq!(t.observe(Some(current), &high, fits, 0), refused);
         // No timing at all: a margin past the arrival windows' span.
@@ -822,7 +956,7 @@ mod tests {
     // w rises to 12 ms, and only 3 is alarmed.
     #[test]
     fn an_engine_past_the_checks_costs_only_its_own_slot() {
-        let mut t = Timings::new(FLOOR, TAU, true);
+        let mut t = Timings::new(FLOOR, TAU, true, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let fits = |t: &Timing| t.w <= 20 * MS;
         let required = [

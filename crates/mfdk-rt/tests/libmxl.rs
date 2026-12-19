@@ -118,7 +118,8 @@ fn video(id: String, width: u32, height: u32) -> FlowDef {
         id,
         label: "test".into(),
         group_hint: "test:video".into(),
-        lateness: Some((48 * MS, 30 * MS)),
+        lateness: Some((48 * MS as i64, 30 * MS as i64)),
+        its_shift: Vec::new(),
         rate: rate(),
         essence: Essence::Video {
             media_type: "video/v210".into(),
@@ -1373,7 +1374,8 @@ fn an_audio_replica_keeps_its_budget_while_ticks_wait() {
         id: member_flow_id(OUTPUT, 0),
         label: "test".into(),
         group_hint: "test:audio".into(),
-        lateness: Some((48 * MS, 30 * MS)),
+        lateness: Some((48 * MS as i64, 30 * MS as i64)),
+        its_shift: Vec::new(),
         rate,
         essence: Essence::Audio { channels: 1 },
     };
@@ -1523,7 +1525,8 @@ fn audio_output() -> OutputSpec {
             id: member_flow_id(OUTPUT, 0),
             label: "test".into(),
             group_hint: "test:audio".into(),
-            lateness: Some((48 * MS, 30 * MS)),
+            lateness: Some((48 * MS as i64, 30 * MS as i64)),
+            its_shift: Vec::new(),
             rate: Rate::new(48000, 1).unwrap(),
             essence: Essence::Audio { channels: 1 },
         },
@@ -2855,13 +2858,61 @@ fn audio_flow(rate: Rate) -> FlowDef {
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn an_absent_audio_input_opens_at_its_flows_rate() {
+    let (seen, margin) = open_absent_audio("rate", None);
+    assert_eq!(
+        seen,
+        [
+            Report::Margin {
+                input: 0,
+                margin: 12 * MS
+            },
+            Report::Reopen { input: 0 }
+        ]
+    );
+    // Held where the supervisor reads it each turn, with or without the
+    // report, which a full ring drops.
+    assert_eq!(margin, 12 * MS);
+}
+
+// With a raise allowance of 1 ms the margin the flow's rate needs, 12 ms,
+// is past the 10 ms floor plus the allowance: the margin rises to 11 ms
+// and no further, so the write lateness stays within what the member
+// flows publish, and the shortfall is reported as `margin_ceiling`.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_singleton_margin_rises_no_further_than_its_allowance() {
+    let (seen, margin) = open_absent_audio("ceiling", Some(MS));
+    assert_eq!(
+        seen,
+        [
+            Report::MarginCeiling {
+                input: 0,
+                margin: 12 * MS
+            },
+            Report::Margin {
+                input: 0,
+                margin: 11 * MS
+            },
+            Report::Reopen { input: 0 }
+        ]
+    );
+    assert_eq!(margin, 11 * MS);
+}
+
+/// Opens an audio input whose 48 kHz flow appears after the build, on a
+/// 50/1 singleton domain with raise allowance `raise`, and gives the
+/// margin and reopen reports and the margin in force.
+fn open_absent_audio(name: &str, raise: Option<u64>) -> (Vec<Report>, u64) {
     const MIC: In<Audio> = In::new("in");
     let libmxl = libmxl();
-    let dir = domain_dir(&libmxl, "rate");
+    let dir = domain_dir(&libmxl, name);
     let domain = Domain::open(&libmxl, &dir.0).unwrap();
     let upstream = Domain::open(&libmxl, &dir.0).unwrap();
     let math = Mxl::new(&libmxl);
-    let schedule = schedule(math);
+    let mut schedule = schedule(math);
+    if let Some(raise) = raise {
+        schedule.allow_raise(raise);
+    }
     let start = math.now();
     let first = schedule.first_tick(start, 20 * MS).unwrap();
     let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
@@ -2911,24 +2962,15 @@ fn an_absent_audio_input_opens_at_its_flows_rate() {
     assert!(read.iter().all(|bytes| *bytes == 960 * 4), "{read:?}");
     let mut seen = vec![];
     while let Some(report) = reports.pop() {
-        if matches!(report, Report::Reopen { .. } | Report::Margin { .. }) {
+        if matches!(
+            report,
+            Report::Reopen { .. } | Report::Margin { .. } | Report::MarginCeiling { .. }
+        ) {
             seen.push(report);
         }
     }
-    assert_eq!(
-        seen,
-        [
-            Report::Margin {
-                input: 0,
-                margin: 12 * MS
-            },
-            Report::Reopen { input: 0 }
-        ]
-    );
-    // Held where the supervisor reads it each turn, with or without the
-    // report, which a full ring drops.
-    assert_eq!(margin.load(Ordering::Acquire), 12 * MS);
     assert_eq!(reports.refused(), None);
+    (seen, margin.load(Ordering::Acquire))
 }
 
 // A flow at a rate the input cannot take is not opened and is reported,
