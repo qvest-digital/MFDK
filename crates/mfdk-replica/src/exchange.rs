@@ -518,7 +518,6 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
             contact.set_booking(&heard);
             booking = heard;
         }
-        contact.set_slots(inboxes.iter().map(|s| s.peer()));
         // Read once the core and the metrics are held, so a wait for
         // either does not date what this period learns and sends early.
         let monotonic_before = clock(libc::CLOCK_MONOTONIC);
@@ -543,6 +542,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
                 && let Ok(report) = decode(&frame[..len])
                 && report.from == node
             {
+                contact.name(report.from, &slot.name);
                 contact.fold(&report, at, now);
                 *latest = Some(Latest {
                     node: report.from,
