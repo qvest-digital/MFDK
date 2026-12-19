@@ -435,6 +435,50 @@ jobs:
           path: target/${{ env.TARGET }}/release/mfdk-witness
           if-no-files-found: error
 
+  # The runtime and witness images and the image smoke, on each arch. The
+  # images are built and checked, not pushed.
+  images:
+    needs: domain-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Closure test
+        run: images/closure_test.sh
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          version: v0.39.1
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      # Gives buildx in the build scripts the cache service.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4
+
+      # The domain-runtime job's build, from its cache; a local export keeps
+      # libmxl's symbolic links, which the artifact does not.
+      - name: Domain runtime
+        run: >-
+          domain-runtime/build.sh runtime target/domain-runtime
+          --cache-from type=gha,scope=domain-runtime-${{ runner.arch }}
+
+      - name: Build
+        run: |
+          for target in runtime witness smoke-timecode smoke-count smoke-c; do
+            images/build.sh "$target" target/domain-runtime/opt/mxl --load -t "mfdk-$target:ci" \
+              --cache-from type=gha,scope=images-${{ runner.arch }} \
+              --cache-to type=gha,mode=max,ignore-error=true,scope=images-${{ runner.arch }}
+          done
+
+      - name: Smoke
+        run: >-
+          images/smoke.sh mfdk-runtime:ci mfdk-witness:ci
+          mfdk-smoke-timecode:ci mfdk-smoke-count:ci mfdk-smoke-c:ci
+
   # The main ruleset requires this check rather than the jobs it needs, so
   # the required set stays the same when jobs are added here: each new job
   # goes into `needs`.
@@ -536,7 +580,7 @@ jobs:
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2

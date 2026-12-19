@@ -18,6 +18,7 @@ pub mod health;
 pub mod log;
 pub mod metrics;
 pub mod ops;
+pub mod selfcheck;
 
 /// The MFDK version a process was built with.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

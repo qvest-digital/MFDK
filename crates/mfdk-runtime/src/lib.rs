@@ -36,6 +36,7 @@ pub mod ext;
 pub mod obs;
 pub mod reducer;
 pub mod replica;
+pub mod selfcheck;
 pub mod start;
 pub mod verifier;
 
@@ -234,6 +235,9 @@ where
     let args: Vec<String> = args.into_iter().collect();
     if args.get(1).map(String::as_str) == Some(mfdk_obs::gate::GATE) {
         return mfdk_obs::gate::main(&args[2..]).into();
+    }
+    if args.get(1).map(String::as_str) == Some(mfdk_obs::selfcheck::FLAG) {
+        return selfcheck::run::<F>().finish();
     }
     if args.get(1).map(String::as_str) == Some(DESCRIBE) {
         return match start::descriptor_bytes::<F>() {

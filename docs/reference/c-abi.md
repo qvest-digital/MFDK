@@ -85,7 +85,8 @@ program set stays. An ignored SIGPIPE stays ignored across exec: children
 a C function starts with fork and exec, `posix_spawn` or `system` inherit
 it, unlike those of Rust's `Command`. `mfdk_runtime_run` runs the runtime
 with the process's command line and returns its exit code, so
-`--mfdk-describe` prints the descriptor as for a Rust function.
+`--mfdk-describe` prints the descriptor and `--mfdk-selfcheck` runs the
+image self-check as for a Rust function.
 `mfdk_runtime_request_stop` sends the process SIGTERM, which the runtime
 takes as its stop. One runtime exists per process.
 

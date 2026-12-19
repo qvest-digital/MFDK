@@ -1,0 +1,42 @@
+#!/bin/sh
+# Builds a target of images/Dockerfile natively for the arch of the Docker
+# daemon over DOMAIN_RUNTIME, the /opt/mxl tree domain-runtime/build.sh
+# exports, and writes the in-image BOM: bom/bom.yaml with the arch, the
+# MFDK version, the domain runtime key and the sha256 of its libmxl. Needs Docker with buildx and
+# yq 4. Further arguments go to buildx.
+set -eu
+
+if [ $# -lt 2 ]; then
+    echo "usage: $0 TARGET DOMAIN_RUNTIME [buildx argument...]" >&2
+    exit 2
+fi
+target=$1 runtime=$2
+shift 2
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(dirname "$here")
+
+case $(docker info --format '{{.Architecture}}') in
+    x86_64) arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) echo "MFDK builds no image for this Docker daemon's arch" >&2; exit 1 ;;
+esac
+
+key=$(cat "$runtime/share/mfdk/domain-runtime-key")
+sha=$(sha256sum "$(readlink -f "$runtime/lib/libmxl.so.1")")
+sha=${sha%% *}
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
+meta=$(mktemp -d)
+trap 'rm -rf "$meta"' EXIT
+ARCH=$arch VERSION=$version KEY=$key SHA=$sha yq -e -o=json -I=0 \
+    '. + {"arch": strenv(ARCH), "mfdkVersion": strenv(VERSION), "domainRuntime": strenv(KEY), "libmxlSha256": strenv(SHA)}' \
+    "$repo/bom/bom.yaml" > "$meta/bom.json"
+
+docker buildx build "$repo" \
+    --file "$here/Dockerfile" \
+    --platform "linux/$arch" \
+    --target "$target" \
+    --build-context domain-runtime="$runtime" \
+    --build-context meta="$meta" \
+    --build-arg DOMAIN_RUNTIME="$key" \
+    "$@"

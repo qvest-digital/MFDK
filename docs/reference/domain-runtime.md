@@ -40,7 +40,7 @@ daemon, natively, and exports it to `DEST`. It needs Docker with buildx and
 yq 4; further arguments go to `docker buildx build`.
 
 - `runtime` exports the domain runtime under `DEST/opt/mxl`: `lib/` with
-  `libmxl.so*`, `include/mxl/`, pkg-config and CMake files, the licences of
+  `libmxl.so*`, stripped of its symbol table, `include/mxl/`, pkg-config and CMake files, the licences of
   libmxl and of the vcpkg ports it was built with under `share/licenses/`,
   and the key in `share/mfdk/domain-runtime-key`.
 - `bindings` exports `bindings.rs` for `crates/mxl-sys/src/`.
@@ -54,7 +54,8 @@ dr-<first 8 hex of the libmxl commit>-<first 12 hex of a sha256>
 ```
 
 The sha256 is taken over the `sha256sum` lines of the regular files named
-`libmxl.so*` in `lib/`, sorted by name; symbolic links do not count.
+`libmxl.so*` in `lib/`, sorted by name, after stripping; symbolic links do
+not count.
 `domain-runtime/key.sh` computes it. Two builds with different keys are
 different libmxl binaries, even from one commit.
 
