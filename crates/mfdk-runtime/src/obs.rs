@@ -1145,11 +1145,18 @@ mod tests {
             };
             let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
             o.hold_start(Some(vec![refused]));
+            o.set_auth_mode("oidc");
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();
             let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
             assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
+            // A replica names its sign-in mode, one the schema lists.
+            let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
+            assert_eq!(status.get("auth").cloned(), auth, "{status:#}");
+            let mut mode = status.clone();
+            mode["auth"] = json!({"mode": "basic"});
+            assert!(!schema.is_valid(&mode));
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
             assert_eq!(status["startHold"]["inputs"][0]["cause"], "refused");
