@@ -1,0 +1,4 @@
+[
+{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"audio-out":"defd7f871b270369220e6ae6f1771a80"},"scenario":"ramp-two-members","state":"dbc1fdb2a91bb0546622a6ad8f693736","stateVersion":1,"triple":"aarch64-unknown-linux-gnu"},
+{"computeVersion":1,"contentVersion":1,"emulated":false,"outputs":{"audio-out":"defd7f871b270369220e6ae6f1771a80"},"scenario":"ramp-two-members","state":"dbc1fdb2a91bb0546622a6ad8f693736","stateVersion":1,"triple":"x86_64-unknown-linux-gnu"}
+]

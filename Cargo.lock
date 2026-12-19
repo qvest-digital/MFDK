@@ -1088,6 +1088,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-example-gain"
+version = "0.0.0"
+dependencies = [
+ "jsonschema",
+ "libc",
+ "mfdk",
+ "mfdk-mxl",
+ "mfdk-replica",
+ "mfdk-time",
+ "mxl-sys",
+ "openraft",
+ "rcgen",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "mfdk-example-stubdev"
 version = "0.0.0"
 dependencies = [

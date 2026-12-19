@@ -1,0 +1,227 @@
+//! The gain's binary as pods run it, on a booked input family of three
+//! members: each member on the output channel of its place in byte-wise
+//! order, as a singleton, as lockstep N and as two engines and a witness,
+//! every engine of a set writing the same samples.
+
+#[path = "../../timecode/tests/process/mod.rs"]
+mod process;
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use mfdk_mxl::domain::Domain;
+use mfdk_mxl::flow::{Essence, FlowDef, Format};
+use mfdk_mxl::member_flow_id;
+use mfdk_time::{IndexMath, Mxl, Rate};
+use mxl_sys::{LIBMXL_PATH, Libmxl};
+use process::{Booking, Engines, Restarting, Set, lines, wait_for};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_mfdk-example-gain")
+}
+const DIR: &str = env!("CARGO_MANIFEST_DIR");
+const FLOW: &str = "8e0f3c52-6a1d-4b7e-9c24-5d8a1f3e6b90";
+const PORT: &str = "audio-out";
+const NAME: &str = "gain";
+
+/// The booked members as io.json lists them, not in byte-wise order, with
+/// each one's flow and the constant its flow carries.
+const MEMBERS: [(&str, &str, f32); 3] = [
+    ("audio-in-02", "2b7d9e41-0c3a-4f6b-8e15-7a9c2d4f6e83", 0.75),
+    ("audio-in-00", "5c1e8a37-9d2f-4b60-a7c3-1e4f6b8d0a29", 0.25),
+    ("audio-in-01", "a4f62d18-3b9c-4e7a-8150-6c2e9f1d3b74", 0.5),
+];
+
+/// Each output channel's constant: member `n` by byte-wise name on
+/// channel `n`.
+const CHANNELS: [f32; 3] = [0.25, 0.5, 0.75];
+
+/// How long a test waits for a process before it fails.
+const STUCK: Duration = Duration::from_secs(120);
+
+fn rate() -> Rate {
+    Rate::new(48_000, 1).unwrap()
+}
+
+/// io.json booking the members and the output, and parameters.json with
+/// three channels, a block of 960 samples and `redundancy`.
+fn book(b: &mut Booking, redundancy: &str) {
+    let inputs = MEMBERS.map(|(port, id, _)| {
+        format!(r#"{{"direction":"Input","port":"{port}","type":"MxlFlow","id":"{id}"}}"#)
+    });
+    let output =
+        format!(r#"{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{FLOW}"}}"#);
+    b.write("io.json", &format!("[{},{output}]", inputs.join(",")));
+    // 20 ms blocks keep passing independent of the host's scheduling; the
+    // harness test covers block independence at 48 and 960.
+    b.write(
+        "parameters.json",
+        &format!(r#"{{"channels":3,"block":960,"redundancy":{redundancy}}}"#),
+    );
+}
+
+/// Writes each member's flow in the domain at `dir`, its constant on
+/// every sample, a few milliseconds ahead of the clock until dropped.
+struct Sources {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Sources {
+    fn start(dir: &Path) -> Sources {
+        let stop = Arc::new(AtomicBool::new(false));
+        let dir = dir.to_owned();
+        let stopped = stop.clone();
+        let thread = thread::spawn(move || {
+            // SAFETY: the path holds the domain runtime's libmxl.
+            let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+            let domain = Domain::open(&libmxl, &dir).unwrap();
+            let mut writers: Vec<_> = MEMBERS
+                .iter()
+                .map(|(port, id, value)| {
+                    let def = FlowDef {
+                        id: (*id).into(),
+                        label: (*port).into(),
+                        group_hint: format!("source:{port}"),
+                        lateness: None,
+                        rate: rate(),
+                        essence: Essence::Audio { channels: 1 },
+                    };
+                    (domain.sample_writer(&def).unwrap(), value.to_le_bytes())
+                })
+                .collect();
+            let mxl = Mxl::new(&libmxl);
+            let mut next = mxl.index_at(rate(), mxl.now());
+            while !stopped.load(Ordering::Relaxed) {
+                let ahead = mxl.index_at(rate(), mxl.now()) + 480;
+                for (writer, value) in &mut writers {
+                    let mut samples = writer.open(next..ahead).unwrap();
+                    for part in samples.channel(0) {
+                        part.as_chunks_mut::<4>().0.fill(*value);
+                    }
+                    samples.commit().unwrap();
+                }
+                next = ahead;
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        Sources {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Sources {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let failed = self.thread.take().is_some_and(|t| t.join().is_err());
+        if failed && !thread::panicking() {
+            panic!("a source failed");
+        }
+    }
+}
+
+/// Waits until every flow of `flows` in the domain at `dir` holds the
+/// member constants on its channels over the same recent block, calling
+/// `tend` on each round, and panics after [`STUCK`]. An engine that has
+/// not opened an input yet writes silence on its channel, so the flows
+/// may differ until each engine has.
+fn members_on_their_channels(dir: &Path, flows: &[String], tend: &mut dyn FnMut()) {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, dir).unwrap();
+    let deadline = Instant::now() + STUCK;
+    let mut seen = String::new();
+    loop {
+        assert!(Instant::now() < deadline, "the outputs read {seen}");
+        thread::sleep(Duration::from_millis(20));
+        tend();
+        // An engine started again writes its member flow anew, so the
+        // readers are opened on each round.
+        let Ok(readers) = flows
+            .iter()
+            .map(|f| domain.reader(f, Format::Audio, rate()))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            continue;
+        };
+        let Some(head) = readers.iter().map(|r| r.head().ok()).min().flatten() else {
+            continue;
+        };
+        let block = head.saturating_sub(48)..head;
+        let read: Option<Vec<Vec<Vec<f32>>>> = readers
+            .iter()
+            .map(|r| {
+                let view = r.samples(block.clone()).ok()?;
+                let channel = |c| {
+                    let [a, b] = view.channel(c);
+                    let bytes = a.iter().chain(b).copied().collect::<Vec<u8>>();
+                    let floats = bytes.as_chunks::<4>().0.iter();
+                    floats.map(|x| f32::from_le_bytes(*x)).collect()
+                };
+                Some((0..view.channels()).map(channel).collect())
+            })
+            .collect();
+        let Some(read) = read else { continue };
+        let want: Vec<Vec<f32>> = CHANNELS.iter().map(|&v| vec![v; 48]).collect();
+        if read.iter().all(|r| *r == want) {
+            return;
+        }
+        let firsts = read
+            .iter()
+            .map(|r| r.iter().map(|c| c[0]).collect::<Vec<_>>());
+        seen = format!("{:?} at {block:?}", firsts.collect::<Vec<_>>());
+    }
+}
+
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_puts_each_member_on_the_channel_of_its_place() {
+    let mut b = Booking::new("members");
+    book(&mut b, r#"{"enabled":false,"witness":false}"#);
+    let _sources = Sources::start(&b.dir.join("mxl"));
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let said = lines(&mut child);
+    wait_for(&said, "mfdk: ready");
+    let mut engines = Engines(vec![(child, said)]);
+    members_on_their_channels(&b.dir.join("mxl"), &[FLOW.to_string()], &mut || {});
+    engines.end();
+}
+
+/// Runs `set` on its members until every engine writes them to the
+/// channels of their places, alike. An engine that exits past its
+/// catch-up budget is started again, as its StatefulSet would: a stall
+/// of the host can end a hard-rt engine that way.
+fn set_puts_each_member_on_the_channel_of_its_place(mut set: Set, witness: bool) {
+    let redundancy = format!(r#"{{"enabled":true,"witness":{witness}}}"#);
+    for b in &mut set.engines {
+        book(b, &redundancy);
+    }
+    let _sources = Sources::start(&set.dir.join("mxl"));
+    let flows: Vec<String> = (0..set.engines.len() as u32)
+        .map(|k| member_flow_id(FLOW, k))
+        .collect();
+    let mut run = Restarting::new(&set);
+    members_on_their_channels(&set.dir.join("mxl"), &flows, &mut || run.tend());
+    run.end();
+}
+
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_lockstep_set_of_three_puts_each_member_on_the_channel_of_its_place() {
+    set_puts_each_member_on_the_channel_of_its_place(Set::new("n3", 3, false), false);
+}
+
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn two_engines_and_a_witness_put_each_member_on_the_channel_of_its_place() {
+    let set = Set::new("2w", 2, true);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _witness = set.witness(&runtime);
+    set_puts_each_member_on_the_channel_of_its_place(set, true);
+}
