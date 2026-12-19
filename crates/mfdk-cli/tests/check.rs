@@ -386,6 +386,47 @@ fn skills_edited_by_hand_refuse_the_check() {
     );
 }
 
+// A skills manifest naming a path outside the skills directory is an
+// error of the skills step, and no other step runs.
+#[test]
+fn a_skills_manifest_naming_a_path_outside_is_an_error() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let m = serde_json::json!({"format": "mfdk-skills/v1", "files": {"../x.md": "sha256:00"}});
+    fs::write(dir.join(".mfdk-skills.json"), m.to_string()).unwrap();
+    let (out, report) = check(dir, &[]);
+    exit(&out, 2);
+    assert_eq!(report["results"].as_array().unwrap().len(), 1, "{report:#}");
+    let (status, reason) = result(&report, "skills", Some("MFDK-SKL-001"));
+    assert_eq!(status, "error");
+    assert!(
+        reason.contains("not a path below the skills directory"),
+        "{reason}"
+    );
+}
+
+// A skills directory that resolves outside the function is an error of
+// the skills step, as mfdk skills sync refuses it, and no other step
+// runs, even with the skills there current.
+#[test]
+fn a_skills_directory_linked_outside_is_an_error() {
+    let tmp = repository();
+    let dir = tmp.path();
+    let outside = tempfile::tempdir().unwrap();
+    let skills = outside.path().join("skills");
+    fs::rename(dir.join(".agents/skills"), &skills).unwrap();
+    std::os::unix::fs::symlink(&skills, dir.join(".agents/skills")).unwrap();
+    let (out, report) = check(dir, &[]);
+    exit(&out, 2);
+    assert_eq!(report["results"].as_array().unwrap().len(), 1, "{report:#}");
+    let (status, reason) = result(&report, "skills", Some("MFDK-SKL-001"));
+    assert_eq!(status, "error");
+    assert!(
+        reason.contains("does not resolve to a directory inside"),
+        "{reason}"
+    );
+}
+
 #[test]
 fn a_manifest_without_a_package_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();

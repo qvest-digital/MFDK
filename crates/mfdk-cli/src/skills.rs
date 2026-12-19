@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use mfdk_describe::descriptor::sha256;
@@ -77,6 +77,9 @@ impl Options {
 
 /// Where one scope's skills go.
 pub(crate) struct Place {
+    /// The project's root, which the skills directory must resolve
+    /// inside; the user's skills directory may resolve anywhere.
+    root: Option<PathBuf>,
     dir: PathBuf,
     manifest: PathBuf,
     /// The `.claude/skills` link a project gets.
@@ -87,6 +90,7 @@ pub(crate) struct Place {
 impl Place {
     pub(crate) fn project(root: &Path) -> Place {
         Place {
+            root: Some(root.to_owned()),
             dir: root.join(".agents/skills"),
             manifest: root.join(".mfdk-skills.json"),
             link: Some(root.join(".claude/skills")),
@@ -97,6 +101,7 @@ impl Place {
     fn user(home: &Path) -> Place {
         let dir = home.join(".agents/skills");
         Place {
+            root: None,
             manifest: dir.join(".mfdk-skills.json"),
             dir,
             link: None,
@@ -113,8 +118,22 @@ fn digests(files: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The manifest's digests; none for a missing manifest.
+/// The manifest's digests; none for a missing manifest. A path that
+/// is not relative and below the skills directory refuses with exit 3:
+/// a sync would remove the file it names.
 fn written(manifest: &Path) -> Result<BTreeMap<String, String>, Fail> {
+    // A link, dangling or not, would be read as the manifest and
+    // written through, outside the skills.
+    if is_link(manifest) {
+        return Err(Fail(
+            3,
+            format!(
+                "refused: {} is a symbolic link; mfdk skills sync writes and removes \
+                 nothing while it is",
+                manifest.display()
+            ),
+        ));
+    }
     let bytes = match fs::read(manifest) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
         other => other?,
@@ -127,12 +146,69 @@ fn written(manifest: &Path) -> Result<BTreeMap<String, String>, Fail> {
             format!("{}: no {FORMAT} manifest", manifest.display()),
         ));
     }
-    Ok(value["files"]
+    let files: BTreeMap<String, String> = value["files"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-        .collect())
+        .collect();
+    let below = |path: &str| {
+        let mut parts = Path::new(path).components().peekable();
+        parts.peek().is_some() && parts.all(|c| matches!(c, Component::Normal(_)))
+    };
+    if let Some(path) = files.keys().find(|p| !below(p)) {
+        return Err(Fail(
+            3,
+            format!(
+                "refused: {} names {path:?}, which is not a path below the skills \
+                 directory; mfdk skills sync writes and removes nothing for it",
+                manifest.display()
+            ),
+        ));
+    }
+    Ok(files)
+}
+
+/// Refuses a project whose skills directory resolves outside it.
+fn contained(place: &Place) -> Result<(), Fail> {
+    match &place.root {
+        Some(root) if !inside(root, &place.dir) => Err(Fail(
+            3,
+            format!(
+                "refused: {} does not resolve to a directory inside {}; mfdk skills \
+                 sync writes and removes nothing for it",
+                place.dir.display(),
+                root.display()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `dir`, or the deepest of its directories that exists, resolves
+/// inside `root`: a committed link there would reach out of the project.
+fn inside(root: &Path, dir: &Path) -> bool {
+    let Some(at) = dir.ancestors().find(|a| fs::symlink_metadata(a).is_ok()) else {
+        return false;
+    };
+    match (root.canonicalize(), at.canonicalize()) {
+        (Ok(root), Ok(at)) => at.starts_with(root),
+        _ => false,
+    }
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// The first of `target` and its directories below `dir` that is a
+/// symbolic link: a write or removal there would reach past the skills.
+fn linked(dir: &Path, target: &Path) -> Option<PathBuf> {
+    target
+        .ancestors()
+        .take_while(|a| a.starts_with(dir) && *a != dir)
+        .find(|a| is_link(a))
+        .map(Path::to_path_buf)
 }
 
 /// The digest of the file at `path`, `None` if there is none.
@@ -147,6 +223,7 @@ fn digest(path: &Path) -> Result<Option<String>, Fail> {
 /// The paths at `place` that differ from the shipped skills, the
 /// manifest included; none when the skills are current.
 pub(crate) fn stale(place: &Place) -> Result<Vec<PathBuf>, Fail> {
+    contained(place)?;
     let want = digests(place.files);
     let mut off = Vec::new();
     for (path, sum) in &want {
@@ -172,6 +249,7 @@ pub(crate) fn stale(place: &Place) -> Result<Vec<PathBuf>, Fail> {
 /// written or removed. A file the manifest does not record as written
 /// refuses the sync with exit 3, and nothing is written.
 pub(crate) fn sync(place: &Place) -> Result<Vec<String>, Fail> {
+    contained(place)?;
     let want = digests(place.files);
     let had = written(&place.manifest)?;
     let mut writes = Vec::new();
@@ -192,6 +270,36 @@ pub(crate) fn sync(place: &Place) -> Result<Vec<String>, Fail> {
             Some(found) if &found == sum => removals.push(target),
             Some(_) => refused.push(target),
         }
+    }
+    let mut links: Vec<PathBuf> = writes
+        .iter()
+        .map(|(target, _)| target)
+        .chain(&removals)
+        .filter_map(|target| linked(&place.dir, target))
+        .collect();
+    // The directory the project's link is to be made in.
+    links.extend(
+        place
+            .link
+            .as_ref()
+            .filter(|link| fs::symlink_metadata(link).is_err())
+            .and_then(|link| link.parent())
+            .filter(|parent| is_link(parent))
+            .map(Path::to_path_buf),
+    );
+    links.sort();
+    links.dedup();
+    if !links.is_empty() {
+        let list: Vec<String> = links.iter().map(|p| p.display().to_string()).collect();
+        return Err(Fail(
+            3,
+            format!(
+                "refused: {} is a symbolic link, which mfdk skills sync writes \
+                 nothing through; replace it with a directory and run mfdk skills \
+                 sync again",
+                list.join(", ")
+            ),
+        ));
     }
     if !refused.is_empty() {
         let list: Vec<String> = refused.iter().map(|p| p.display().to_string()).collect();
@@ -217,7 +325,7 @@ pub(crate) fn sync(place: &Place) -> Result<Vec<String>, Fail> {
         // The directories the file leaves empty, up to the skills
         // directory.
         let mut dir = target.parent();
-        while let Some(d) = dir.filter(|d| *d != place.dir) {
+        while let Some(d) = dir.filter(|d| d.starts_with(&place.dir) && *d != place.dir) {
             if fs::remove_dir(d).is_err() {
                 break;
             }
@@ -384,5 +492,21 @@ mod tests {
             assert!(description.contains("Use when"), "{path}");
             assert!(text.is_ascii(), "{path}");
         }
+    }
+
+    // A project reached through a symbolic link, as a checkout under a
+    // linked directory is, still syncs: both sides compare resolved.
+    #[test]
+    fn a_project_under_a_symlinked_path_still_syncs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(real.join("f")).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
+        let root = tmp.path().join("link/f");
+        let done = sync(&Place::project(&root)).unwrap_or_else(|Fail(_, m)| panic!("{m}"));
+        assert!(!done.is_empty());
+        assert!(real.join("f/.agents/skills/mfdk-check/SKILL.md").is_file());
+        let off = stale(&Place::project(&root)).unwrap_or_else(|Fail(_, m)| panic!("{m}"));
+        assert!(off.is_empty(), "{off:?}");
     }
 }
