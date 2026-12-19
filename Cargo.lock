@@ -1037,6 +1037,7 @@ dependencies = [
 name = "mfdk-example-count"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
  "mfdk",
  "mfdk-mxl",
@@ -1206,10 +1207,12 @@ dependencies = [
 name = "mfdk-witness"
 version = "0.0.0"
 dependencies = [
+ "jsonschema",
  "libc",
  "mfdk-obs",
  "mfdk-replica",
  "openraft",
+ "rcgen",
  "serde_json",
  "tokio",
  "tokio-rustls",

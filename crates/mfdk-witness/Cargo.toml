@@ -18,3 +18,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # ring builds with a C compiler alone, musl's included.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+# The status page's schema, and the test's instance CA.
+jsonschema = { version = "0.66", default-features = false }
+rcgen = "0.14"

@@ -157,7 +157,6 @@ impl Obs {
             "mfdk_build_info",
             &[
                 ("mfdk_version", mfdk_obs::VERSION),
-                ("function", &function),
                 ("compute_version", &compute),
                 ("compat_key", &b.key),
                 ("domain_runtime", &libmxl.1),
@@ -865,8 +864,9 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("mfdk_build_info{"))
             .unwrap();
+        // The scrape target's label carries the function.
+        assert!(!line.contains("function="), "{line}");
         for label in [
-            "function=\"tc-gen\"",
             "compute_version=\"3\"",
             "compat_key=\"ab\"",
             "domain_runtime=\"dr-1\"",
@@ -1081,6 +1081,9 @@ mod tests {
             assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
+            let mut lost = status.clone();
+            lost["replica"] = Value::Null;
+            assert_eq!(schema.is_valid(&lost), profile == "singleton");
         }
     }
 

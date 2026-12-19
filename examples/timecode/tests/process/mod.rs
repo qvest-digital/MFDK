@@ -123,6 +123,18 @@ pub fn ops_get(addr: &str, path: &str) -> String {
     out.split_once("\r\n\r\n").unwrap().1.to_owned()
 }
 
+/// The status of a GET of `path` on the ops listener at `addr`, or
+/// `None` once nothing answers there.
+pub fn ops_code(addr: &str, path: &str) -> Option<u16> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).ok()?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+        .ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    out.get(9..12)?.parse().ok()
+}
+
 /// A log line: one JSON object with the fields every record carries.
 fn record(line: &str) -> serde_json::Value {
     let r: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
@@ -364,7 +376,12 @@ impl Set {
             .collect();
         self.commit_alike(self.engines.len());
         // Each engine's /replicas names every engine of the set, itself
-        // among them once.
+        // among them once, and its /status, with its replica section,
+        // follows the schema.
+        let schema =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/mfdk-status-v1.schema.json");
+        let schema: serde_json::Value = serde_json::from_slice(&fs::read(schema).unwrap()).unwrap();
+        let schema = jsonschema::draft202012::new(&schema).unwrap();
         for s in &said {
             let addr = s
                 .lines()
@@ -388,6 +405,11 @@ impl Set {
                 1,
                 "{voters:?}"
             );
+            let status: serde_json::Value =
+                serde_json::from_str(&ops_get(addr, "/status")).unwrap();
+            let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
+            assert!(errors.is_empty(), "{errors:#?}\n{status:#}");
+            assert!(status["replica"].is_object(), "{status:#}");
         }
         (children, said)
     }

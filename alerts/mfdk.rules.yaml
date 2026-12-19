@@ -20,10 +20,20 @@ groups:
         for: 1m
         labels: {severity: warning}
       - alert: MfdkReplicaDiverged
-        expr: max by (namespace, release) (mfdk_replica_diverged) == 1
+        expr: max by (namespace, release) (max_over_time(mfdk_replica_diverged[5m])) == 1
         labels: {severity: critical}
       - alert: MfdkRollStuck
-        expr: sum by (namespace, release) (increase(mfdk_replica_departure_gate_timeouts_total[15m])) > 0
+        # A StatefulSet of the release that kube-state-metrics shows with
+        # pods short of its update revision.
+        expr: |
+          max by (namespace, release) (
+            label_replace(mfdk_build_info, "statefulset", "$1", "pod", "(.+)-[0-9]+")
+            and on (namespace, statefulset)
+            (kube_statefulset_status_update_revision
+              unless on (namespace, statefulset, revision)
+              kube_statefulset_status_current_revision)
+          )
+        for: 15m
         labels: {severity: warning}
       - alert: MfdkProcessFaultUnattributed
         expr: max by (namespace, release) (mfdk_replica_process_fault_unattributed) == 1
@@ -52,6 +62,7 @@ groups:
       - alert: MfdkWitnessLate
         expr: max by (namespace, release) (mfdk_witness_late) == 1
         for: 5s
+        keep_firing_for: 1m
         labels: {severity: warning}
       - alert: MfdkWitnessLogNearCap
         expr: max by (namespace, release) (mfdk_witness_log_bytes / mfdk_witness_log_cap_bytes) > 0.8

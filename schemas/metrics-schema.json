@@ -11,11 +11,10 @@
       "name": "mfdk_build_info",
       "type": "gauge",
       "unit": "",
-      "help": "1, labelled with the MFDK version, the function, the compatibility key and the libmxl the process mapped",
+      "help": "1, labelled with the MFDK version, the compute version, the compatibility key and the libmxl the process mapped",
       "labels": {
         "mfdk_version": "info",
-        "function": "info",
-        "compute_version": "info",
+                "compute_version": "info",
         "compat_key": "info",
         "domain_runtime": "info",
         "libmxl_sha256": "info"
@@ -45,7 +44,7 @@
       "labels": {
         "state": ["starting", "clock_unverified", "fence_held", "producing", "restart_wait", "draining"]
       },
-      "profiles": ["singleton", "lockstep", "2w"],
+      "profiles": ["singleton", "lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"
     },

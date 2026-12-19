@@ -1282,6 +1282,10 @@ where
                     None => {
                         report_ready(false);
                         obs.health.drain();
+                        // The last page, as the loop publishes no more.
+                        let clock = ClockStatus::read(&math).ok();
+                        let rt = (threads.strict, threads.require_fifo);
+                        obs.publish_status(false, clock, steps.count(), rt);
                         stop.store(true, Ordering::Release);
                         term = Some((Instant::now(), T_DRAIN));
                     }
@@ -1419,7 +1423,7 @@ where
             if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
                 published = Some(Instant::now());
                 let rt = (threads.strict, threads.require_fifo);
-                obs.publish_status(probed, clock, stepped, rt);
+                obs.publish_status(obs.health.ready(), clock, stepped, rt);
                 let outputs: Vec<Value> = booking
                     .outputs
                     .iter()

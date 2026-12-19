@@ -26,7 +26,7 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Set, lines, refused, wait, wait_for};
+use process::{Booking, Set, lines, ops_code, refused, wait, wait_for};
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
 // one, with no environment at all.
@@ -372,6 +372,41 @@ fn an_engine_outside_the_set_the_profile_allows_is_refused() {
     refused(&b.run(), "MFDK_ENGINES 3: 2 + W runs 2 engines");
 }
 
+// A replica that loses its majority stays ready through T_unready, so a
+// short partition takes no engine out of the Service, and then answers
+// unready while it still runs.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_replica_without_its_majority_turns_unready_after_t_unready() {
+    let set = Set::new("majority", 3, false);
+    let (mut children, said) = set.start();
+    let ops = said[2]
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap();
+    assert_eq!(ops_code(ops, "/readyz"), Some(200));
+    for (child, _) in &mut children.0[..2] {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    let lost = Instant::now();
+    let unready = loop {
+        if ops_code(ops, "/readyz") == Some(503) {
+            break lost.elapsed();
+        }
+        assert!(
+            lost.elapsed() < Duration::from_secs(60),
+            "engine 2 stayed ready"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    let hold = Duration::from_nanos(mfdk_replica::witness::T_UNREADY_NS);
+    assert!(
+        unready >= hold - Duration::from_secs(1),
+        "unready after {unready:?}"
+    );
+}
+
 // A roll SIGTERMs one engine of three. The API says its pod does not run
 // the update revision, so it departs through the gate: it turns unready,
 // its Departure commits, it writes until A and leaves with exit 0, its
@@ -385,7 +420,7 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut set = Set::new("roll", 3, false);
     set.api(&runtime, "tc-2");
-    let (mut children, _) = set.start();
+    let (mut children, said) = set.start();
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
@@ -412,13 +447,21 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
     };
     let k = 2;
     let (child, lines) = &mut children.0[k];
+    let ops = said[k]
+        .lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap();
+    assert_eq!(ops_code(ops, "/readyz"), Some(200));
     // Only a hang reaches it: a departure ends within its grace, 150 s.
     let hang = Duration::from_secs(300);
     let sent = Instant::now();
     // SAFETY: kill reads its two integer arguments.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    // The departing engine answers unready before it stops answering.
+    let mut unready = false;
     let status = loop {
         read(&mut grains);
+        unready = unready || ops_code(ops, "/readyz") == Some(503);
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
@@ -440,6 +483,7 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(status.code(), Some(0));
+    assert!(unready, "engine {k} never answered /readyz 503");
     let said: Vec<String> = lines.iter().collect();
     let departing = said
         .iter()

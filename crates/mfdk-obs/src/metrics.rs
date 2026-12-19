@@ -593,7 +593,6 @@ mod tests {
             "mfdk_build_info",
             &[
                 ("mfdk_version", "a\"b\\c\nd"),
-                ("function", "f"),
                 ("compute_version", "1"),
                 ("compat_key", ""),
                 ("domain_runtime", ""),

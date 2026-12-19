@@ -100,19 +100,18 @@ impl Health {
     }
 
     /// Whether each heartbeat advanced within its window; before the
-    /// start, whether the process is still starting.
+    /// start, and once the process drains, true.
     pub fn alive(&self) -> bool {
         self.alive_at(self.now())
     }
 
     fn alive_at(&self, now: u64) -> bool {
-        if !self.started.load(Ordering::Acquire) {
+        if !self.started.load(Ordering::Acquire) || self.draining.load(Ordering::Acquire) {
             return true;
         }
         let since = |b: Beat| now.saturating_sub(self.beats[b as usize].load(Ordering::Relaxed));
         let window = self.tick_window.load(Ordering::Relaxed);
-        let ticking =
-            window == 0 || self.draining.load(Ordering::Acquire) || since(Beat::Tick) <= window;
+        let ticking = window == 0 || since(Beat::Tick) <= window;
         ticking && since(Beat::Supervisor) <= SUPERVISOR_WINDOW_NS
     }
 
@@ -168,6 +167,7 @@ mod tests {
         h.beat_at(Beat::Supervisor, at + 5 * S);
         h.drain();
         assert!(h.alive_at(at + 9 * S), "the lane stopped on the signal");
+        assert!(h.alive_at(at + 99 * S), "the supervisor stopped too");
     }
 
     #[test]

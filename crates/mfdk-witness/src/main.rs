@@ -29,8 +29,8 @@
 //! refuses, 70 for `store_full` and `log_stranded`, 1 for anything else.
 //!
 //! It logs JSON lines on stdout and serves `/livez`, `/healthz`,
-//! `/startupz`, `/readyz` and `/metrics` on `MFDK_OPS_LISTEN`,
-//! `0.0.0.0:9090` when unset ([`mfdk_obs`]).
+//! `/startupz`, `/readyz`, `/metrics`, `/status` and `/replicas` on
+//! `MFDK_OPS_LISTEN`, `0.0.0.0:9090` when unset ([`mfdk_obs`]).
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -161,6 +161,7 @@ fn refuse(code: u8, message: &str) -> ExitCode {
 /// The witness's series.
 struct Series {
     beat: Counter,
+    lifecycle: OneOf,
     role: OneOf,
     term: Gauge,
     commit: Gauge,
@@ -180,7 +181,6 @@ impl Series {
             "mfdk_build_info",
             &[
                 ("mfdk_version", mfdk_obs::VERSION),
-                ("function", none),
                 ("compute_version", none),
                 ("compat_key", none),
                 ("domain_runtime", none),
@@ -214,6 +214,7 @@ impl Series {
         r.counter_on(cpu, &[], throttled.clone(), 1e-6);
         Series {
             beat: r.counter("mfdk_rt_heartbeat_total", &[("thread", "supervisor")]),
+            lifecycle: r.one_of("mfdk_lifecycle_state", &[], "state"),
             role: r.one_of("mfdk_replica_role", &[], "role"),
             term: r.gauge("mfdk_replica_term", &[]),
             commit: r.gauge("mfdk_replica_commit_index", &[]),
@@ -227,31 +228,94 @@ impl Series {
         }
     }
 
-    /// The witness's state after a turn.
-    fn sample(&self, w: &Witness) {
+    /// The witness's state after a turn, as its series and as the
+    /// `/status` and `/replicas` pages of `health`.
+    fn sample(&self, w: &Witness, health: &Health, lifecycle: &'static str) {
         use openraft::ServerState;
         self.beat.inc();
+        self.lifecycle.set(lifecycle);
         let m = w.raft.metrics().borrow().clone();
-        self.role.set(match m.state {
+        let role = match m.state {
             ServerState::Leader => "leader",
             ServerState::Follower => "follower",
             ServerState::Candidate => "candidate",
             ServerState::Learner => "learner",
             ServerState::Shutdown => "shutdown",
-        });
+        };
+        self.role.set(role);
         self.term.set(m.current_term as f64);
-        self.applied
-            .set(m.last_applied.map_or(0, |l| l.index) as f64);
-        let (commit, verified, guard, late) = w.exchange.with(|c, now| {
-            let t = c.timing(now);
-            let late = c.measured_w(now).is_some_and(|m| m > t.w);
+        let applied = m.last_applied.map_or(0, |l| l.index);
+        self.applied.set(applied as f64);
+        let ids: Vec<_> = m.membership_config.membership().voter_ids().collect();
+        let (commit, verified, t, measured, engines, voters) = w.exchange.with(|c, now| {
+            let engines: Vec<Value> = ids
+                .iter()
+                .filter(|&&id| id != w.id)
+                .map(|&id| {
+                    json!({
+                        "id": id.to_string(),
+                        "snapshotIndex": c.snapshot_index(id),
+                        "inContact": c.in_contact(id, now),
+                    })
+                })
+                .collect();
+            let voters: Vec<Value> = ids
+                .iter()
+                .map(|&id| {
+                    let heard = c.heard(id).map(|(sent, own)| {
+                        json!({
+                            "agoNs": now.saturating_sub(sent),
+                            "role": format!("{:?}", own.role).to_lowercase(),
+                            "ready": own.ready,
+                            "withdrawn": own.withdrawn.is_some(),
+                            "clockVerified": own.clock_verified,
+                            "diverged": own.diverged,
+                        })
+                    });
+                    json!({"id": id.to_string(), "self": id == w.id, "heard": heard})
+                })
+                .collect();
             let commit = c.last_committed().map_or(0, |l| l.index);
-            (commit, c.clock_verified(now), t.g, late)
+            let verified = c.clock_verified(now);
+            (
+                commit,
+                verified,
+                c.timing(now),
+                c.measured_w(now),
+                engines,
+                voters,
+            )
         });
+        let late = measured.is_some_and(|m| m > t.w);
         self.commit.set(commit as f64);
         self.verified.set(f64::from(u8::from(verified)));
-        self.guard.set(guard as f64 / 1e9);
+        self.guard.set(t.g as f64 / 1e9);
         self.late.set(f64::from(u8::from(late)));
+        health.publish(
+            "/status",
+            json!({
+                "build": {"mfdkVersion": mfdk_obs::VERSION, "profile": "witness"},
+                "lifecycle": lifecycle,
+                "ready": health.ready(),
+                "witness": {
+                    "role": role,
+                    "term": m.current_term,
+                    "commitIndex": commit,
+                    "appliedIndex": applied,
+                    "clockVerified": verified,
+                    "timing": {"wNs": t.w, "gNs": t.g, "dNs": t.d, "mNs": t.m, "capNs": t.cap},
+                    "logBytes": w.store.bytes(),
+                    "logCapBytes": LOG_CAP,
+                    "late": late,
+                    "measuring": measured.is_none(),
+                    "engines": engines,
+                },
+            }),
+        );
+        health.publish(
+            "/replicas",
+            json!({"measuring": measured.is_none(), "voters": voters}),
+        );
         self.log_bytes.set(w.store.bytes() as f64);
         let (throttled, pressure) = mfdk_obs::cgroup::read(mfdk_obs::cgroup::ROOT);
         if let Some(t) = throttled {
@@ -299,17 +363,19 @@ fn main() -> ExitCode {
     };
     health.start(0);
     loop {
-        match runtime.block_on(w.turn(tai_now())) {
-            Ok(ready) => health.set_ready(ready),
+        let ready = match runtime.block_on(w.turn(tai_now())) {
+            Ok(ready) => ready,
             Err(e) => return exit(e),
-        }
-        series.sample(&w);
+        };
+        health.set_ready(ready);
+        series.sample(&w, &health, if ready { "producing" } else { "starting" });
         health.beat(Beat::Supervisor);
         if signal(&signals) {
             break;
         }
     }
     health.drain();
+    series.sample(&w, &health, "draining");
     log(events::SIGNAL, "signal, departing", Value::Null);
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
