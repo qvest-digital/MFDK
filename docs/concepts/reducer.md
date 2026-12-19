@@ -173,12 +173,17 @@ input observation -----------^                        |
   a command is answered after that.
 - A start replays the snapshot, `journal.snapshot`, then the entries above
   it. A frame cut short or failing its check at the end is a torn write
-  and is cut off. The journal carries the booking's config hash in
+  and is cut off; one before the end is damage to entries already
+  answered, and the start fails. The journal carries the booking's config hash in
   `MFDK_STORE/config`; a journal of another hash is refused, exit 78.
 - At 4096 entries or 6 MiB above the snapshot, the state is written to a
-  new snapshot, synced and renamed over the old one, and only then is the
-  journal emptied. Replay skips entries at or below the snapshot, so a
-  crash between the rename and the truncate replays each entry once.
+  new snapshot, synced and renamed over the old one. Only then is the
+  journal cut back to the entries from the oldest command whose tick is
+  not processed (`Commands::unprocessed`), written to `journal.tmp`,
+  synced and renamed over it, or emptied when there is none: a fault Void
+  on such a command still finds its entry. Replay skips entries at or
+  below the snapshot, so a crash between the two renames replays each
+  entry once.
 - A fault in `reduce` or `derive` falls on a command. The singleton decides
   the fault Void from its own report, as a lockstep leader does, and
   journals it; replay applies the Void and does not fault on the command
