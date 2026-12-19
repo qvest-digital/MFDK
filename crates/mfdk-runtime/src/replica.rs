@@ -591,7 +591,7 @@ impl Replica {
         })
     }
 
-    /// The leader's write path, every [`TURN`] until `stop`: while this
+    /// The leader's write path, every `TURN` until `stop`: while this
     /// replica leads within its quorum, the first timing entry is in the
     /// log and an entry of its term committed, it names a baseline when
     /// the rank order or the key changes, so a withdrawn engine resumes,
@@ -601,9 +601,9 @@ impl Replica {
     /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead;
     /// `followed` are the inputs an output takes its geometry from, whose
     /// flows build the lane once `passes` takes them. It checks `stop`
-    /// before each write, and a write waits at most [`TURN`]. A command
+    /// before each write, and a write waits at most `TURN`. A command
     /// arriving starts a turn that only queues and stamps; the rest runs
-    /// once a [`TURN`], so an arrival reads no log.
+    /// once a `TURN`, so an arrival reads no log.
     pub fn lead<M: IndexMath>(
         &self,
         schedule: &Capped<M>,

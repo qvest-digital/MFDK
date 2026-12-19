@@ -53,7 +53,7 @@ const POLL: Duration = Duration::from_millis(1);
 /// Polls `inputs`, in the lane's order, of a domain at `rate` in ticks of
 /// `block`, on a libmxl instance of its own on the domain directory
 /// `path`, until `stop`, and hands `record` each arrival as
-/// [`Arrivals::poll`] does, and `seen` what it sees of the inputs
+/// `Arrivals::poll` does, and `seen` what it sees of the inputs
 /// ([`Seen`]) each time that changed.
 pub fn observe(
     libmxl: &Libmxl,
