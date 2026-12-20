@@ -1426,10 +1426,14 @@ impl<M: Marker + Send + Sync> Form<M> {
             return;
         }
         let m = self.raft.metrics().borrow().clone();
-        let (timing_known, restarted) = {
+        let (timing_known, restarted, logged) = {
             let commands = self.commands.get();
             let observed = commands.observed();
-            (!observed.timing.is_empty(), observed.restarted)
+            (
+                !observed.timing.is_empty(),
+                observed.restarted,
+                observed.starting,
+            )
         };
         if self.built.load(Ordering::Acquire) {
             self.exchange.with(|c, _| reset(c));
@@ -1492,7 +1496,12 @@ impl<M: Marker + Send + Sync> Form<M> {
                 // its apply deadline.
                 body: match missed.or(self.rejoin.formed()) {
                     Some((cause, formed_ns)) => {
-                        let entered = self.restart_values(cause).await;
+                        // A restamp enters the starting timing its
+                        // `Restart` entered, whichever leader formed it.
+                        let entered = match missed {
+                            Some(_) => logged.map(|timing| (timing, cause)),
+                            None => self.restart_values(cause).await,
+                        };
                         let Some((timing, cause)) = entered else {
                             return;
                         };

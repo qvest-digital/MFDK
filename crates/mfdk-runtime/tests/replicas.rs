@@ -17,7 +17,7 @@ use mfdk_replica::contact::PERIOD;
 use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
-use mfdk_replica::kube::{Found, Marker};
+use mfdk_replica::kube::{Found, Marker, Memory};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::Ballot;
 use mfdk_replica::restart::Cause;
@@ -680,6 +680,18 @@ fn restarted(r: &Replica) -> Option<Option<mfdk_replica::contact::Timing>> {
     observed.restarted.map(|_| observed.starting)
 }
 
+/// As [`again`], reading `marker` as its bootstrap marker.
+fn again_with(set: &Set, k: u32, marker: Memory) -> Replica {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        match set.engine_with(k, [7; 32], tai_now, marker.clone()) {
+            Ok(r) => return r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Gives each of `replicas`, slot `k` at index `k`, what a read of its
 /// inputs gives where it asked, as the supervisor does, and starts again
 /// with `start` each the restart rules stopped, as its pod restarts.
@@ -821,6 +833,50 @@ fn a_restart_that_finds_no_marker_reads_the_inputs_and_creates_it() {
     for r in replicas {
         assert_eq!(restarted(&r), Some(Some(read)), "slot {}", r.id);
         assert_eq!(restarts(&r), [(read, Cause::FirstStart)], "slot {}", r.id);
+        r.stop();
+    }
+}
+
+// The same outside a cluster, where each process holds a marker of its
+// own that no other reads, for an unbounded set: no engine builds after
+// the restart empty, so the leader restamps the `Restart`. The leader
+// stops once every slot applied it, and its successor, whose own marker
+// is absent and whose inputs give another timing, restamps it with the
+// starting timing the log holds.
+#[test]
+fn a_restamp_enters_the_starting_timing_its_restart_entered() {
+    let mut set = Set::of("unbounded", 3, false);
+    let own = |set: &Set, k| again_with(set, k, Memory::default());
+    let replicas: Vec<Replica> = (0..3).map(|k| own(&set, k)).collect();
+    formed(&replicas, &set.ids());
+    for r in replicas {
+        r.stop();
+    }
+    for k in ["1", "2"] {
+        std::fs::remove_dir_all(set.path(k)).unwrap();
+    }
+    set.local = of_slot;
+    let mut replicas: Vec<Replica> = (0..3).map(|k| own(&set, k)).collect();
+    restart_empty_by(&set, &mut replicas, |k| own(&set, k));
+    let read = restarted(&replicas[0]).flatten().unwrap();
+    let led = leader(&replicas) as u32;
+    replicas.remove(led as usize).stop();
+    let slots: Vec<u32> = (0..3).filter(|&k| k != led).collect();
+    let deadline = Instant::now() + STUCK;
+    while !replicas.iter().all(|r| restarts(r).len() > 1) {
+        assert!(Instant::now() < deadline, "no restamp");
+        for (r, &k) in replicas.iter().zip(&slots) {
+            r.read_inputs(|| Some(set.inputs(k)));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for r in replicas {
+        assert_eq!(restarted(&r), Some(Some(read)), "slot {}", r.id);
+        assert!(
+            restarts(&r).iter().all(|&(t, _)| t == read),
+            "slot {}",
+            r.id
+        );
         r.stop();
     }
 }

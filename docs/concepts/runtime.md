@@ -323,8 +323,10 @@ no marker outlives the process, the leader reads the inputs as a
 first start does, without waiting for a flow, creates the marker
 carrying what they gave and enters that, under the cause
 `first_start`, for which no timestamp is exported and no alert fires.
-Slot 0 restarted before its first turn enters the marker's timing as
-the first timing entry, and none while the marker is unread.
+A restamp enters the starting timing its `Restart` entered, whichever
+leader restamps it. Slot 0 restarted before its first turn enters the
+marker's timing as the first timing entry, and none while the marker
+is unread.
 An engine that could not read the marker at its start reads it again
 2 s after each read; a read the API does not answer ends at the 10 s
 request timeout, so reads are up to 12 s apart. A tick's hold is D and
