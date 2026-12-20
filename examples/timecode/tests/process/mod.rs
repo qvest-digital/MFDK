@@ -103,6 +103,40 @@ impl Booking {
     pub fn run(&self) -> Output {
         self.command().output().unwrap()
     }
+
+    /// Runs the process as a singleton's pod in a cluster whose API
+    /// server, on `runtime`, answers a read of its bootstrap marker with
+    /// `bootstrap` where given, as [`api`] does.
+    pub fn in_cluster(&mut self, runtime: &tokio::runtime::Runtime, bootstrap: Option<String>) {
+        pki(&self.dir);
+        let sa = self.dir.join("sa");
+        fs::create_dir_all(&sa).unwrap();
+        fs::copy(self.dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
+        fs::write(sa.join("token"), "token").unwrap();
+        let port = api(&self.dir, runtime, String::new(), bootstrap);
+        for (n, v) in [
+            ("KUBERNETES_SERVICE_HOST", "127.0.0.1".to_owned()),
+            ("KUBERNETES_SERVICE_PORT", port.to_string()),
+            ("MFDK_SERVICE_ACCOUNT", sa.display().to_string()),
+            ("MFDK_NAMESPACE", "ns".to_owned()),
+            ("MFDK_STATEFULSET", NAME.to_owned()),
+            ("MFDK_POD_NAME", format!("{NAME}-0")),
+            ("MFDK_REVISION", format!("{NAME}-1")),
+            ("MFDK_MARKER", "marker".to_owned()),
+        ] {
+            self.set(n, &v);
+        }
+    }
+}
+
+/// A bootstrap marker ConfigMap carrying `timing` and no default-floor
+/// input, as the API server answers a read of it.
+pub fn bootstrap(timing: &Timing) -> String {
+    serde_json::json!({"data": {
+        "timing": serde_json::to_string(timing).unwrap(),
+        "defaultFloor": "[]",
+    }})
+    .to_string()
 }
 
 impl Drop for Booking {

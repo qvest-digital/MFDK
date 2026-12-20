@@ -364,13 +364,14 @@ async fn read_again(marker: Arc<impl Marker>, marked: Marked) {
     }
 }
 
-/// A singleton's starting values, and whether this is its first start.
-/// A replacement takes those of the bootstrap marker the first start
-/// created and reads no input; the first start, the one that found no
-/// marker carrying values, runs `first_read` and creates the marker
-/// carrying its values. A marker that does not answer ends the start with exit 1, as
-/// a read of the inputs in its place could take other values. Outside a
-/// cluster no marker survives the process, so every start reads.
+/// A singleton's starting values, and whether this is its first start,
+/// the one that found no marker. A replacement takes those of the
+/// bootstrap marker the first start created and reads no input; the first
+/// start runs `first_read` and creates the marker carrying its values, and
+/// a start that found a marker without values runs `first_read` alone. A
+/// marker that does not answer ends the start with exit 1, as a read of
+/// the inputs in its place could take other values. Outside a cluster no
+/// marker survives the process, so every start reads.
 pub fn singleton_starting(
     first_read: impl FnOnce() -> Result<Starting, Exit>,
     var: impl Fn(&str) -> Option<String>,
@@ -410,7 +411,9 @@ fn singleton_starting_on(
             given(runtime.block_on(marker.read())).map_err(|e| marked(e.to_string()))?,
             true,
         )),
-        false => Ok((s, true)),
+        // A marker without values, as a build before them wrote, still
+        // makes this a later start, as for slot 0; it stays as it is.
+        false => Ok((s, found == Found::Absent)),
     }
 }
 
@@ -2838,6 +2841,19 @@ mod tests {
         }
     }
 
+    /// A marker that carries no values.
+    struct Bare;
+
+    impl Marker for Bare {
+        async fn read(&self) -> std::io::Result<Found> {
+            Ok(Found::Present(None))
+        }
+
+        async fn claim(&self, _: &Starting) -> std::io::Result<bool> {
+            unreachable!("claimed a present marker")
+        }
+    }
+
     // A singleton's first start reads its inputs and creates the bootstrap
     // marker carrying their values. Its replacement takes them from the
     // marker without a read, so without the first read's wait, even where
@@ -2874,6 +2890,22 @@ mod tests {
         let failed = singleton_starting_on(Unanswered, unread).unwrap_err();
         assert_eq!(failed.code, crate::exit::ERROR, "{failed:?}");
         assert!(failed.message.contains("bootstrap marker"), "{failed:?}");
+    }
+
+    // A marker without values, as a build before them wrote, gives the
+    // start nothing to take: it reads its inputs and leaves the marker as
+    // it is. A marker is present, so this is not a first start, as for
+    // slot 0, and readiness does not wait for an absent followed input.
+    #[test]
+    fn a_singleton_reads_its_inputs_past_a_marker_without_values() {
+        let s = Starting {
+            timing: floor(&json!({"components": [{}]}), 40 * MS, 20 * MS, true).unwrap(),
+            default_floor: Vec::new(),
+        };
+        assert_eq!(
+            singleton_starting_on(Bare, || Ok(s.clone())),
+            Ok((s.clone(), false))
+        );
     }
 
     // An audio tick completes the page that holds its last sample. Of

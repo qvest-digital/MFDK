@@ -211,7 +211,7 @@ records at its start, slot 0 that found the bootstrap marker, or a
 singleton with a marker or records in its journal or snapshot.
 A singleton saves its starting margin and absent inputs in the
 marker. A replacement takes both from it. A failed marker read
-ends the start with exit 1. Without a persistent marker each start
+ends the start with exit 1. With a missing or empty marker each start
 reads the inputs and can wait up to 120 s even with journal records.
 
 A replica is ready only in majority contact. From its first ready on, a process
