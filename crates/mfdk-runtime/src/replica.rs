@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mfdk_mxl::flow::lateness;
 use mfdk_obs::log::{self, events};
@@ -293,8 +293,19 @@ pub struct Setup<'a> {
 /// definition `def`, `None` for an entry that carried its digest alone.
 pub type InputFloor = Box<dyn Fn(u16, Option<&str>) -> Floor + Send + Sync>;
 
+/// A read of the set's bootstrap marker.
+type ReadMarker = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Found>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// The leader's observer of raises from a set's starting requirement.
 pub type Observer = Box<dyn Fn(Requirement) -> Timings + Send + Sync>;
+
+/// How often a leader forming a `Restart` reads the bootstrap marker
+/// again while it gives no starting timing.
+const MARKER_RETRY: Duration = Duration::from_secs(1);
 
 /// The exit of a replica error: its own code and message.
 fn exit(e: Error) -> Exit {
@@ -335,7 +346,7 @@ pub struct Replica {
     default_floor: Mutex<Option<Vec<String>>>,
     /// Reads the bootstrap marker again, for a start that found none or
     /// could not read it.
-    read_marker: Box<dyn Fn() -> std::io::Result<Found> + Send + Sync>,
+    read_marker: ReadMarker,
     /// Slot 0 on an empty store that found the bootstrap marker or holds
     /// a restart ballot: the set started before, so it does not start it
     /// again and waits, in no
@@ -519,7 +530,6 @@ impl Replica {
             None => false,
         };
         let starting = starting.filter(|_| starts);
-        let timing = starting.as_ref().map_or(s.timing, |s| s.timing);
         let default_floor = match (&starting, &read) {
             (Some(s), _) => Some(s.default_floor.clone()),
             (None, Ok(Found::Present(s))) => Some(
@@ -533,9 +543,15 @@ impl Replica {
             Found::Absent => starting.as_ref().map(|s| s.timing),
         };
         let starting = starting.map(|s| s.timing);
-        let read_marker = {
-            let (marker, runtime) = (Arc::new(marker), runtime.handle().clone());
-            Box::new(move || runtime.block_on(marker.read()))
+        // A replica on a store whose log holds no timing entry yet, slot 0
+        // restarted before its first turn included, holds the set's.
+        let timing = marked.unwrap_or(s.timing);
+        let read_marker: ReadMarker = {
+            let marker = Arc::new(marker);
+            Arc::new(move || {
+                let marker = marker.clone();
+                Box::pin(async move { marker.read().await })
+            })
         };
         let emptied = fresh && s.replica.slot == 0 && !starts;
         if starts {
@@ -683,6 +699,8 @@ impl Replica {
             target,
             timing,
             marked,
+            read_marker: read_marker.clone(),
+            marker_read: None,
             ahead: s.ahead_ns,
             rejoin: Rejoin::new(
                 booking,
@@ -1120,7 +1138,7 @@ impl Replica {
     pub fn default_floor(&self) -> Option<Vec<String>> {
         let mut known = self.default_floor.lock().unwrap_or_else(|e| e.into_inner());
         if known.is_none()
-            && let Ok(Found::Present(starting)) = (self.read_marker)()
+            && let Ok(Found::Present(starting)) = self.runtime.block_on((self.read_marker)())
         {
             *known = Some(starting.map_or_else(Vec::new, |s| s.default_floor));
         }
@@ -1300,9 +1318,13 @@ struct Form {
     /// The voter count of the booking: the engines, and the witness.
     target: usize,
     timing: Timing,
-    /// The set's starting timing, as the bootstrap marker carried it at
-    /// this replica's start: what a `Restart` it leads enters again.
+    /// The set's starting timing as the bootstrap marker carries it: what
+    /// a `Restart` it leads enters again. Read again where this replica's
+    /// start did not find it.
     marked: Option<Timing>,
+    read_marker: ReadMarker,
+    /// When the marker was last read again, and why it gave no timing.
+    marker_read: Option<(Instant, String)>,
     /// The booking's write-ahead, ns.
     ahead: u64,
     rejoin: Rejoin,
@@ -1353,11 +1375,10 @@ impl Form {
             return;
         }
         let m = self.raft.metrics().borrow().clone();
-        let (timing_known, restarted, logged) = {
+        let (timing_known, restarted) = {
             let commands = self.commands.get();
             let observed = commands.observed();
-            let known = !observed.timing.is_empty();
-            (known, observed.restarted, observed.starting)
+            (!observed.timing.is_empty(), observed.restarted)
         };
         if self.built.load(Ordering::Acquire) {
             self.exchange.with(|c, _| reset(c));
@@ -1420,9 +1441,12 @@ impl Form {
                 // its apply deadline.
                 body: match missed.or(self.rejoin.formed()) {
                     Some((cause, formed_ns)) => Body::Restart {
-                        // The set's starting timing again, as the marker
-                        // carries it, else as the log does.
-                        timing: self.marked.or(logged).unwrap_or(self.timing),
+                        // The set's starting timing again: no `Restart`
+                        // forms without the marker's.
+                        timing: match self.starting().await {
+                            Some(timing) => timing,
+                            None => return,
+                        },
                         // g and w are the Restart's own, the maxima while
                         // no Timing entry raises them.
                         start_ns: restart_at(formed_ns, now, &self.timing, restamps, self.ahead),
@@ -1505,6 +1529,37 @@ impl Form {
     /// timing entered is the one raised from, so a raise not yet in force
     /// is not entered again. The set's start checks are not run again
     /// here; the allowance bounds the write lateness.
+    /// The set's starting timing as the bootstrap marker carries it, read
+    /// again at most once a [`MARKER_RETRY`] while it gives none; each new
+    /// reason it gives none is logged.
+    async fn starting(&mut self) -> Option<Timing> {
+        let due = (self.marker_read.as_ref()).is_none_or(|(at, _)| at.elapsed() >= MARKER_RETRY);
+        if self.marked.is_none() && due {
+            let why = match (self.read_marker)().await {
+                Ok(Found::Present(Some(s))) => {
+                    self.marked = Some(s.timing);
+                    return self.marked;
+                }
+                Ok(Found::Present(None)) => "it carries no starting timing".to_owned(),
+                Ok(Found::Absent) => "it is absent".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            if self
+                .marker_read
+                .as_ref()
+                .is_none_or(|(_, told)| *told != why)
+            {
+                log::log(
+                    events::REPLICA_MARKER_UNREAD,
+                    &format!("no restart formed: bootstrap marker: {why}"),
+                    Value::Null,
+                );
+            }
+            self.marker_read = Some((Instant::now(), why));
+        }
+        self.marked
+    }
+
     async fn raise(&mut self) {
         let now = tai_now();
         let (latest, floors, starting) = {
