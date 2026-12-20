@@ -152,6 +152,7 @@ impl Least {
 struct Input {
     name: String,
     /// Its state from the tick the lane took its change at.
+    source: OneOf,
     state: OneOf,
     /// Its committed flow's readable history and the upstream's earliest
     /// commit, in ns, once committed.
@@ -355,6 +356,7 @@ impl Obs {
                 state.set("live");
                 Input {
                     name: (*i).to_owned(),
+                    source: r.one_of("mfdk_input_floor_source", &[("input", i)], "source"),
                     state,
                     history: Mutex::default(),
                 }
@@ -600,7 +602,7 @@ impl Obs {
             .iter()
             .map(|i| {
                 let (history, earliest) = *i.history.lock().unwrap_or_else(|e| e.into_inner());
-                let mut v = json!({"name": i.name, "state": i.state.get()});
+                let mut v = json!({"name": i.name, "state": i.state.get(), "floorSource": i.source.get()});
                 if let Some(h) = history {
                     v["historyNs"] = h.into();
                 }
@@ -645,6 +647,17 @@ impl Obs {
 
     pub fn lifecycle(&self) -> Option<&str> {
         self.lifecycle.get()
+    }
+
+    /// Sets each input's floor source, in the instance's order: where its
+    /// margin floor comes from. `None` leaves an input's unset, as for one
+    /// whose flow is not known yet.
+    pub fn set_floor_sources(&self, sources: &[Option<&str>]) {
+        for (input, source) in self.inputs.iter().zip(sources) {
+            if let Some(source) = source {
+                input.source.set(source);
+            }
+        }
     }
 
     /// Holds the start for `hold`, or releases it with `None`.
@@ -1659,6 +1672,7 @@ mod tests {
             assert_eq!(status["inputs"][0]["state"], "live");
             // Tick 5's report dropped, tick 6's moves it.
             o.report(&at(6));
+            o.set_floor_sources(&[Some("default")]);
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();
@@ -1671,6 +1685,14 @@ mod tests {
                 hash,
                 "{status:#}"
             );
+            // Each input names its floor source, as its series does.
+            let text = o.registry.render();
+            let series = |s| format!("mfdk_input_floor_source{{input=\"in\",source=\"{s}\"}}");
+            assert_eq!(value(&text, &series("default")), 1.0);
+            assert_eq!(value(&text, &series("flow")), 0.0);
+            let mut configured = status.clone();
+            configured["inputs"][0]["floorSource"] = "unknown".into();
+            assert!(!schema.is_valid(&configured));
             // A replica names its sign-in mode, one the schema lists.
             let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
             assert_eq!(status.get("auth").cloned(), auth, "{status:#}");
@@ -1680,7 +1702,7 @@ mod tests {
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
             assert_eq!(status["startHold"]["inputs"][0]["cause"], "refused");
-            let input = json!({"name": "in", "state": "refused", "historyNs": 160_000_000, "earliestCommitNs": -10_000_000});
+            let input = json!({"name": "in", "state": "refused", "floorSource": "default", "historyNs": 160_000_000, "earliestCommitNs": -10_000_000});
             assert_eq!(status["inputs"], json!([input]));
             let mut unknown = status.clone();
             unknown["inputs"][0]["state"] = "late".into();
