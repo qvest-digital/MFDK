@@ -40,8 +40,11 @@ fn a_declared_secret_is_copied_into_a_buffer_it_fits() {
         profile: "singleton",
         slot: 0,
         key: String::new(),
+        config_hash: None,
         inputs: Vec::new(),
         outputs: Vec::new(),
+        input_histogram: false,
+        tick_ns: 20_000_000,
     };
     let o = obs::start(&b, Some("127.0.0.1:0")).unwrap();
     let dir = std::env::temp_dir().join(format!("mfdk-secret-{}", std::process::id()));
