@@ -595,6 +595,77 @@ mod tests {
         assert_eq!(step(&mut cs[0], &last, 70 * MS), Some(Decision::Committed));
     }
 
+    // 1 joins: missing its state it diverges on tick 0, then takes the
+    // set's state by hand-off. No rank order names it, while 2 and 3
+    // commit. It decides tick 1 at once, as in shadow, and the reports of
+    // 2 and 3 arrive only after its hold end, too late to commit it
+    // through on evidence. The hash of the unit it computed there equals
+    // theirs, which resumes it, and it commits tick 2.
+    #[test]
+    fn a_joiner_resumes_on_a_matching_unit_beside_committers_unnamed() {
+        use crate::report::UnitRecord;
+        let mut cs = in_contact();
+        cs[0].set_built(false, false);
+        let missing = Computed {
+            diverged: true,
+            ..computed(0)
+        };
+        assert_eq!(
+            step(&mut cs[0], &missing, TICK.due),
+            Some(Decision::Withheld)
+        );
+        cs[0].took_state();
+        assert!(!cs[0].diverged());
+        let tick = |index: u64| Tick {
+            index,
+            start: index * 20 * MS,
+            end: (index + 1) * 20 * MS,
+            due: (index + 1) * 20 * MS + 10 * MS,
+            ..TICK
+        };
+        let next = Computed {
+            tick: tick(1),
+            unit: Some(Unit::at(1, 20 * MS)),
+            ..computed(0)
+        };
+        let hashed = UnitRecord {
+            output: 0,
+            unit: 1,
+            hash: 5,
+            fingerprint: 1,
+            whole: true,
+        };
+        for now in (TICK.due..=50 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        for c in &mut cs[1..] {
+            assert_eq!(step(c, &next, 50 * MS), Some(Decision::Committed));
+            c.record_unit(hashed);
+        }
+        // Stepped as the decider steps an open tick, at its due time and
+        // at its hold end, while the reports of 2 and 3 do not reach it.
+        let hold_end = 50 * MS + HOLD_END - TICK.due;
+        let late = [(2, 1), (3, 1)];
+        let mut decided = step(&mut cs[0], &next, 50 * MS);
+        for now in (50 * MS + PERIOD..=hold_end).step_by(PERIOD as usize) {
+            round(&mut cs, now, &late);
+        }
+        decided = decided.or_else(|| step(&mut cs[0], &next, hold_end));
+        assert_eq!(decided, Some(Decision::Withheld));
+        cs[0].record_shadow_unit(hashed);
+        for now in (hold_end + PERIOD..=76 * MS).step_by(PERIOD as usize) {
+            round(&mut cs, now, &[]);
+        }
+        assert_eq!(cs[0].baseline(76 * MS), None, "named by no order");
+        assert!(!cs[0].shadow());
+        assert_eq!(cs[0].withdrawn(), None);
+        let last = Computed {
+            tick: tick(2),
+            ..computed(0)
+        };
+        assert_eq!(step(&mut cs[0], &last, 76 * MS), Some(Decision::Committed));
+    }
+
     // As in a live run, 1 decides tick 1 in shadow before 2 and 3 commit
     // it, so no committer's unit is there to compare. Their reports,
     // arriving after, resume 1 when its unit equals theirs, and tick 2

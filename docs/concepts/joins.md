@@ -338,8 +338,9 @@ flowchart LR
 - **Ends.** A hand-off marks the replica built and reports it to the
   peers (`Contact::took_state`). Missing its state, the joiner counted
   as diverged on every tick it decided; the hand-off ends that
-  divergence, as a snapshot install ends one, and withdraws the voter
-  until a unit it committed matches the set's. The decider reads the
+  divergence, as a snapshot install ends one, and puts the voter in
+  [shadow](#shadow), withdrawn, until a unit it computed there equals a
+  committed one or a rank order names it first. The decider reads the
   missing state under the lock the hand-off takes, so a tick decided
   across the hand-off does not diverge the joiner again. A stop ends the
   join, and so does a reset plan, which closes the hand-off slot. Every

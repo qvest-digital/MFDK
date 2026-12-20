@@ -296,6 +296,9 @@ that starts at or after that apply point. An engine whose reducer knows
 the entry by its step for the start tick withholds every tick before it
 and resets its lane there to the function's default state, since no
 member holds another to hand over ([reducer](reducer.md#restart-empty)).
+A class-3 engine takes that state as a joiner takes the set's, in
+[shadow](joins.md#shadow) until a unit matches a committed one or a
+rank order names it first.
 One whose reducer knows it later resets nothing and joins like any
 joiner. A leader that finds the start tick `2g + w` past, itself unbuilt
 and no built peer to join from, writes the entry again with a new apply
