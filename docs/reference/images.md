@@ -155,6 +155,9 @@ either arch. It holds:
 - `mfdk`, the CLI, built from the commit the image is built from, which
   pins the functions `mfdk new` scaffolds at that commit; `images/build.sh`
   builds the builder only from a clean tree.
+- [`mfdk-render`](chart.md#rendering-a-chart), built from the same
+  commit, and that commit's library chart at `/opt/mfdk/share/mfdk-chart`
+  for its `--library`.
 
 Its Debian packages come from the Debian snapshot archive at one date,
 and kind, kubectl and Helm are release binaries by version and sha256,

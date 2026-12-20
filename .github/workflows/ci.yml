@@ -759,12 +759,15 @@ jobs:
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           set -eu
-          paths='^(images/|domain-runtime/|crates/|examples/timecode/|schemas/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
+          paths='^(images/|domain-runtime/|crates/|examples/timecode/|schemas/|bom/|\.dockerignore$|rust-toolchain\.toml$|Cargo\.(toml|lock)$|chart/|\.github/workflows/(ci|function-release)\.yml$)'
           release_paths='^(\.github/workflows/release\.yml|\.github/release-please-manifest\.json|images/|domain-runtime/|chart/mfdk-chart/)'
           builder=true release=true
-          if git cat-file -e "$BASE^{commit}" 2> /dev/null; then
+          # A release PR always runs it, so no release is cut on an
+          # untested function-release workflow.
+          if [[ "$HEAD_REF" != release-please--* ]] && git cat-file -e "$BASE^{commit}" 2> /dev/null; then
             changed=$(git diff --name-only "$BASE...HEAD")
             grep -qE "$paths" <<< "$changed" || builder=false
             grep -qE "$release_paths" <<< "$changed" || release=false
@@ -878,6 +881,143 @@ jobs:
           docker buildx build --builder default --load -t mfdk-demo:ci \
             --build-arg BUILDER=mfdk-builder:host --build-arg RUNTIME=mfdk-runtime:ci "$w/demo"
           images/smoke.sh mfdk-runtime:ci mfdk-demo:ci
+
+      # The scaffold and the images it builds with, for release-test.
+      - name: Release inputs
+        run: |
+          set -eu
+          case "$RUNNER_ARCH" in X64) arch=amd64 ;; ARM64) arch=arm64 ;; esac
+          echo "RELEASE_ARCH=$arch" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/release-images"
+          docker save mfdk-builder:host -o "$RUNNER_TEMP/release-images/builder.tar"
+          docker save mfdk-runtime:ci -o "$RUNNER_TEMP/release-images/runtime.tar"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-images-${{ env.RELEASE_ARCH }}
+          path: ${{ runner.temp }}/release-images
+          retention-days: 1
+
+      - if: runner.arch == 'X64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-scaffold
+          path: |
+            ${{ runner.temp }}/scaffold/demo
+            !${{ runner.temp }}/scaffold/demo/.git
+            !${{ runner.temp }}/scaffold/demo/target
+          include-hidden-files: true
+          retention-days: 1
+
+  # The function-release workflow on the scaffold, built with the builder
+  # job's images and pushed to a registry of its own.
+  release-test:
+    needs: [changes, builder]
+    if: needs.changes.outputs.builder == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/function-release.yml
+    with:
+      version: 0.0.0-ci
+      image: demo
+      builder: mfdk-builder:host
+      runtime: mfdk-runtime:ci
+      source-artifact: release-scaffold
+      images-artifact: release-images
+      local-registry: true
+
+  # A plain helm install of the chart release-test pushed, pulled with its
+  # image from the registry it pushed to: ready when its StatefulSets have
+  # rolled out and its pods are ready.
+  release-kind:
+    needs: [release-test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HELM_VERSION: v4.2.2
+      KIND_VERSION: v0.33.0
+      NODE_IMAGE: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      MXL_K8S_REF: f44406ad32e6a2a940f46661405c0e60d4a14a04
+    steps:
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: ${{ env.KIND_VERSION }}
+          install_only: true
+
+      - name: Helm
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz"
+          echo "9adafecab4d406853bba163a70e9f104f47dbbf65ce24b7653bae7e36150bcb6  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP/bin" --strip-components 1 linux-amd64/helm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: function-registry
+          path: ${{ runner.temp }}/registry
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-scaffold
+          path: ${{ runner.temp }}/demo
+
+      # A worker per voter of lockstep's default 3, and containerd on each
+      # node sending pulls from localhost:5000 to the registry on kind's
+      # network.
+      - name: Cluster
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/kind.yaml" <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+            - role: worker
+            - role: worker
+            - role: worker
+          containerdConfigPatches:
+            - |-
+              [plugins."io.containerd.grpc.v1.cri".registry]
+                config_path = "/etc/containerd/certs.d"
+          EOF
+          kind create cluster --name release --image "$NODE_IMAGE" --config "$RUNNER_TEMP/kind.yaml" --wait 120s
+          docker run -d --name kind-registry --network kind -p 127.0.0.1:5000:5000 \
+            -v "$RUNNER_TEMP/registry:/var/lib/registry" \
+            registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          for node in $(kind get nodes --name release); do
+            docker exec "$node" mkdir -p /etc/containerd/certs.d/localhost:5000
+            printf '[host."http://kind-registry:5000"]\n  capabilities = ["pull", "resolve"]\n' \
+              | docker exec -i "$node" cp /dev/stdin /etc/containerd/certs.d/localhost:5000/hosts.toml
+          done
+          kubectl apply --server-side -f \
+            "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$MXL_K8S_REF/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
+
+      - name: Install
+        env:
+          CHART: ${{ needs.release-test.outputs.chart }}
+          VERSION: ${{ needs.release-test.outputs.version }}
+        run: |
+          set -eu
+          # Each declared output writes a flow of its own.
+          io='[]'
+          for port in $(jq -r '.components[0].outputs[].name' "$RUNNER_TEMP/demo/mfdk.descriptor.json"); do
+            io=$(jq -c --arg port "$port" --arg id "$(cat /proc/sys/kernel/random/uuid)" \
+              '. + [{direction: "Output", port: $port, type: "MxlFlow", id: $id}]' <<< "$io")
+          done
+          helm install demo "$CHART" --version "$VERSION" \
+            --plain-http --namespace demo --create-namespace \
+            --set-json 'mxl.volume={"emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}}' \
+            --set-json "mfdk.io=$io"
+          kubectl -n demo rollout status statefulset -l app.kubernetes.io/instance=demo --timeout 600s
+          kubectl -n demo wait pod --all --for=condition=Ready --timeout 300s
+
+      - if: failure()
+        name: State
+        run: |
+          kubectl -n demo get all,events -o wide || true
+          kubectl -n demo describe pods || true
 
   # The release workflow as a dry run on this run's domain runtime: it
   # builds, pushes, smokes, gates and signs everything a tag publishes,
@@ -999,7 +1139,7 @@ jobs:
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-test, release-kind]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -1010,11 +1150,11 @@ jobs:
         run: |
           set -eu
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          # The builder and release jobs are skipped where nothing they
-          # cover changed.
+          # The builder job and the release test are skipped where nothing
+          # they cover changed.
           bad=$(echo "$NEEDS" | jq '[to_entries[]
             | select(.value.result != "success")
-            | select((.key != "builder" and .key != "release") or .value.result != "skipped")] | length')
+            | select((.key | IN("builder", "release", "release-test", "release-kind")) and .value.result == "skipped" | not)] | length')
           if [ "$bad" -ne 0 ]; then
             echo "::error::$bad required job(s) did not succeed"
             exit 1

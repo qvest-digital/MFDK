@@ -1,0 +1,22 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # The images, the index and the chart of the tag, by the MFDK this
+  # function pins. Until the MFDK publishes its builder and runtime images
+  # at that commit, the repository variables MFDK_BUILDER and MFDK_RUNTIME
+  # name the images to build with.
+  release:
+    permissions:
+      contents: read
+      packages: write
+    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@{{rev}}
+    with:
+      builder: ${{ vars.MFDK_BUILDER }}
+      runtime: ${{ vars.MFDK_RUNTIME }}

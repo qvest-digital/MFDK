@@ -47,6 +47,14 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../templates/rust/.github/workflows/ci.yml"),
     ),
     (
+        ".github/workflows/release-please.yml",
+        include_str!("../templates/rust/.github/workflows/release-please.yml"),
+    ),
+    (
+        ".github/workflows/release.yml",
+        include_str!("../templates/rust/.github/workflows/release.yml"),
+    ),
+    (
         ".dockerignore",
         include_str!("../templates/rust/.dockerignore"),
     ),

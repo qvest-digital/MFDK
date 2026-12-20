@@ -102,6 +102,57 @@ jobs:
 
       - name: Merge
         run: mfdk check --merge reports/*/report.json
+==> .github/workflows/release-please.yml <==
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Opens the release PR, and tags v<version> once it merges. A tag or PR
+  # made with GITHUB_TOKEN starts no workflow, so neither the release PR's
+  # CI nor the release would run: the repository secret
+  # RELEASE_PLEASE_TOKEN holds a token that may write contents and pull
+  # requests.
+  release-please:
+    runs-on: ubuntu-24.04
+    steps:
+      - if: env.TOKEN == ''
+        env:
+          TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: echo "::warning::RELEASE_PLEASE_TOKEN is not set; a release PR or tag made with GITHUB_TOKEN starts no workflow"
+      - uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
+==> .github/workflows/release.yml <==
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # The images, the index and the chart of the tag, by the MFDK this
+  # function pins. Until the MFDK publishes its builder and runtime images
+  # at that commit, the repository variables MFDK_BUILDER and MFDK_RUNTIME
+  # name the images to build with.
+  release:
+    permissions:
+      contents: read
+      packages: write
+    uses: qvest-digital/MFDK/.github/workflows/function-release.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      builder: ${{ vars.MFDK_BUILDER }}
+      runtime: ${{ vars.MFDK_RUNTIME }}
 ==> .dockerignore <==
 /.git
 /target
