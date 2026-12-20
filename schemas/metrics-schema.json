@@ -157,10 +157,10 @@
       "name": "mfdk_input_state",
       "type": "gauge",
       "unit": "",
-      "help": "1 for the input's state: live, filled, refused or unbooked",
+      "help": "1 for the input's state from the tick the lane took it at: live, filled, refused or unconfigured",
       "labels": {
         "input": "input",
-        "state": ["live", "filled", "refused", "unbooked"]
+        "state": ["live", "filled", "refused", "unconfigured"]
       },
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",

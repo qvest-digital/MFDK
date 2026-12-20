@@ -10,7 +10,7 @@
       "if": {"properties": {"build": {"properties": {"profile": {"const": "witness"}}}}},
       "then": {"required": ["witness"]},
       "else": {
-        "required": ["rtSteps", "rt", "clock", "outputs", "replica"],
+        "required": ["rtSteps", "rt", "clock", "inputs", "outputs", "replica"],
         "properties": {
           "build": {"required": ["function", "computeVersion", "compatKey", "slot", "domainRuntime", "libmxlSha256"]}
         }
@@ -65,6 +65,19 @@
         "kernelTaiOffsetS": {"type": ["integer", "null"]},
         "clockOffsetS": {"type": ["integer", "null"]},
         "steps": {"type": "integer", "minimum": 0}
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "state"],
+        "properties": {
+          "name": {"type": "string"},
+          "state": {"enum": ["live", "filled", "refused", "unconfigured"]},
+          "historyNs": {"type": "integer", "minimum": 0},
+          "earliestCommitNs": {"type": "integer"}
+        }
       }
     },
     "outputs": {

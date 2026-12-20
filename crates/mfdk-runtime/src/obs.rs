@@ -65,6 +65,15 @@ struct Output {
     withheld: Option<OneCounter>,
 }
 
+struct Input {
+    name: String,
+    /// Its state from the tick the lane took its change at.
+    state: OneOf,
+    /// Its committed flow's readable history and the upstream's earliest
+    /// commit, in ns, once committed.
+    history: Mutex<(Option<u64>, Option<i64>)>,
+}
+
 /// One counter per value of a closed label.
 struct OneCounter(Vec<(String, Counter)>);
 
@@ -151,8 +160,7 @@ pub struct Obs {
     supervisor_beat: Counter,
     outputs: Vec<Output>,
     reopens: Vec<Counter>,
-    /// Per input, its state at the newest tick the params cover.
-    input_states: Vec<OneOf>,
+    inputs: Vec<Input>,
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
@@ -241,13 +249,17 @@ impl Obs {
             .iter()
             .map(|i| r.counter("mfdk_input_reopens_total", &[("input", i)]))
             .collect();
-        let input_states = b
+        let inputs = b
             .inputs
             .iter()
             .map(|i| {
                 let state = r.one_of("mfdk_input_state", &[("input", i)], "state");
                 state.set("live");
-                state
+                Input {
+                    name: (*i).to_owned(),
+                    state,
+                    history: Mutex::default(),
+                }
             })
             .collect();
         let replica = replicated.then(|| Replica {
@@ -354,7 +366,7 @@ impl Obs {
             supervisor_beat: beat("supervisor"),
             outputs,
             reopens,
-            input_states,
+            inputs,
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
@@ -471,6 +483,21 @@ impl Obs {
             .iter()
             .map(|o| json!({"name": o.name, "member": o.member.get(), "ticks": o.ticks.get()}))
             .collect();
+        let inputs: Vec<Value> = self
+            .inputs
+            .iter()
+            .map(|i| {
+                let (history, earliest) = *i.history.lock().unwrap_or_else(|e| e.into_inner());
+                let mut v = json!({"name": i.name, "state": i.state.get()});
+                if let Some(h) = history {
+                    v["historyNs"] = h.into();
+                }
+                if let Some(e) = earliest {
+                    v["earliestCommitNs"] = e.into();
+                }
+                v
+            })
+            .collect();
         let replica = self
             .replica_status
             .lock()
@@ -481,6 +508,7 @@ impl Obs {
         m.insert("lifecycle".into(), self.lifecycle().into());
         m.insert("rtSteps".into(), steps.into());
         m.insert("outputs".into(), outputs.into());
+        m.insert("inputs".into(), inputs.into());
         m.insert("replica".into(), replica);
         let hold = self.start_hold.lock().unwrap_or_else(|e| e.into_inner());
         if !hold.is_null() {
@@ -530,15 +558,11 @@ impl Obs {
         *self.start_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
     }
 
-    /// Input `input`'s state from the tick its change applies to.
-    pub fn input_state(&self, input: usize, state: InputState) {
-        if let Some(s) = self.input_states.get(input) {
-            s.set(match state {
-                InputState::Live => "live",
-                InputState::Filled(_) => "filled",
-                InputState::Absent => "refused",
-                InputState::Unbooked => "unbooked",
-            });
+    /// Input `input`'s committed flow's readable history and its
+    /// upstream's earliest commit, in ns, each once committed.
+    pub fn input_history(&self, input: usize, history: Option<u64>, earliest: Option<i64>) {
+        if let Some(i) = self.inputs.get(input) {
+            *i.history.lock().unwrap_or_else(|e| e.into_inner()) = (history, earliest);
         }
     }
 
@@ -589,6 +613,16 @@ impl Obs {
             Report::Foreign { output, .. } => {
                 if let Some(o) = self.outputs.get(output) {
                     o.member.set("stopped");
+                }
+            }
+            Report::Input { input, state } => {
+                if let Some(i) = self.inputs.get(input) {
+                    i.state.set(match state {
+                        InputState::Live => "live",
+                        InputState::Filled(_) => "filled",
+                        InputState::Absent => "refused",
+                        InputState::Unbooked => "unconfigured",
+                    });
                 }
             }
             Report::Reopen { input } => {
@@ -1276,6 +1310,17 @@ mod tests {
             let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
             o.hold_start(Some(Hold::InputsPending(vec![refused])));
             o.set_auth_mode("oidc");
+            o.input_history(0, Some(160_000_000), Some(-10_000_000));
+            o.publish_status(true, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            // An input's state moves when the lane takes its change, not
+            // before.
+            assert_eq!(status["inputs"][0]["state"], "live");
+            o.report(&Report::Input {
+                input: 0,
+                state: InputState::Absent,
+            });
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();
@@ -1297,6 +1342,11 @@ mod tests {
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
             assert_eq!(status["startHold"]["inputs"][0]["cause"], "refused");
+            let input = json!({"name": "in", "state": "refused", "historyNs": 160_000_000, "earliestCommitNs": -10_000_000});
+            assert_eq!(status["inputs"], json!([input]));
+            let mut unknown = status.clone();
+            unknown["inputs"][0]["state"] = "late".into();
+            assert!(!schema.is_valid(&unknown));
             let mut lost = status.clone();
             lost["replica"] = Value::Null;
             assert_eq!(schema.is_valid(&lost), profile == "singleton");
@@ -1325,6 +1375,10 @@ mod tests {
             );
             assert!(
                 metrics.contains("mfdk_replica_start_held{reason=\"inputs_pending\"} 0"),
+                "{metrics}"
+            );
+            assert!(
+                metrics.contains("mfdk_input_state{input=\"in\",state=\"refused\"} 1"),
                 "{metrics}"
             );
             // A joiner held opening names the refused flow and counts in

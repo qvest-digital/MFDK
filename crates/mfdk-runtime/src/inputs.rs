@@ -181,8 +181,13 @@ impl InputChanges {
                 });
             }
             let judged = self.judged[i].as_ref().map(|(_, j)| j);
-            let need = fit.need(spec, committed.and_then(|f| f.definition.as_deref()));
-            let short = observed.history_at(input, start).filter(|&h| h < need);
+            let def = committed.and_then(|f| f.definition.as_deref());
+            let need = fit.need(spec, def);
+            let history = observed.history_at(input, start);
+            let short = history.filter(|&h| h < need);
+            if let Some(o) = crate::obs::get() {
+                o.input_history(i, history, def.and_then(lateness).map(|(_, e)| e));
+            }
             if short.is_some() && !self.short[i] {
                 log::log(
                     events::INPUT_REFUSED,
@@ -203,9 +208,6 @@ impl InputChanges {
             let (last_state, last_flow) = &mut self.last[i];
             if state == *last_state && flow == *last_flow {
                 continue;
-            }
-            if let Some(o) = crate::obs::get() {
-                o.input_state(i, state);
             }
             self.pending.push_back(Change {
                 from: k,

@@ -131,6 +131,9 @@ pub enum Report {
     Foreign { output: usize, tick: u64 },
     /// A write of output `output` failed.
     WriteFailed { output: usize, tick: u64 },
+    /// Input `input` is in `state` from the tick the lane took its change
+    /// at on.
+    Input { input: usize, state: InputState },
     /// Input `input` reads a flow the opener opened again.
     Reopen { input: usize },
     /// A singleton's margin rose to `margin` ns for input `input`, opened
@@ -720,28 +723,30 @@ impl<'d, 'l> Input<'d, 'l> {
     }
 }
 
-/// Takes the input changes in force at tick `k` from `params`, once they
-/// cover it. A committed flow's black grain replaces a black fill's held
-/// slot; what it replaces, a grain no input renders, and the grain of a
-/// change for an input the lane does not have, go back to the opener.
-fn take_changes<P>(
+/// Takes the next input change in force at tick `k` from `params`, once
+/// they cover it, and returns its input and state. A committed flow's
+/// black grain replaces a black fill's held slot; what it replaces, a
+/// grain no input renders, and the grain of a change for an input the
+/// lane does not have, go back to the opener.
+fn take_change<P>(
     params: &mut Taker<P>,
     inputs: &mut [Input<'_, '_>],
     links: &mut Links<'_, '_>,
     k: u64,
-) {
-    while let Some(change) = params.change(k) {
-        let spent = match inputs.get_mut(change.input) {
-            Some(input) => input.take_change(change),
-            None => match change.flow {
-                Some(Flow::Judged { black, .. }) => black,
-                _ => continue,
-            },
-        };
-        if spent.capacity() > 0 {
-            links.hand_back(Spent::Slot(spent));
-        }
+) -> Option<(usize, InputState)> {
+    let change = params.change(k)?;
+    let taken = (change.input, change.state);
+    let spent = match inputs.get_mut(change.input) {
+        Some(input) => input.take_change(change),
+        None => match change.flow {
+            Some(Flow::Judged { black, .. }) => black,
+            _ => return Some(taken),
+        },
+    };
+    if spent.capacity() > 0 {
+        links.hand_back(Spent::Slot(spent));
     }
+    Some(taken)
 }
 
 /// The digest of the inputs whose read failed: FNV-1a over their
@@ -2116,9 +2121,13 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     }
 
     /// Takes the input states and flows in force at tick `k`, once its
-    /// params cover it.
+    /// params cover it, and reports each state taken.
     pub(crate) fn commit_inputs(&mut self, k: u64) {
-        take_changes(&mut self.params, &mut self.inputs, &mut self.links, k);
+        while let Some((input, state)) =
+            take_change(&mut self.params, &mut self.inputs, &mut self.links, k)
+        {
+            self.report(Report::Input { input, state });
+        }
     }
 
     /// Where `process` writes a tick the runtime does not yet withhold.
@@ -3219,7 +3228,7 @@ mod tests {
         };
         let ((), n) = crate::gate::rt(|| {
             for k in 0..3 {
-                take_changes(&mut taker, &mut inputs, &mut links, k);
+                while take_change(&mut taker, &mut inputs, &mut links, k).is_some() {}
             }
         });
         assert_eq!(n, 0);
