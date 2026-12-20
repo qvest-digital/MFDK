@@ -213,8 +213,9 @@ only in majority contact. From its first ready on, a process keeps
 `/readyz` through T_unready ([The witness](witness.md#readiness))
 unhealthy, so it stays ready while the lane builds and starts. A replica
 first turns ready only once the voters it hears directly, itself
-included, are a majority of the booked voters: slot 0 leads and commits
-in the group of one it forms, and is not ready before its first
+included, are a majority of the configured voters, a learner counting for
+none: slot 0 leads and commits in the group of one it forms, hears the
+engines it adds there as learners, and is not ready before its first
 promotion puts a second voter in contact.
 
 Once the build is recorded the start stays held, for `lane_building`,

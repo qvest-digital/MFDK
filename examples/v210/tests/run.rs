@@ -334,10 +334,11 @@ fn a_lockstep_set_of_three_on_one_picture_raises_no_verdict() {
 // hold series reading 1, while the others wait for the set's starting
 // timing. Each engine has started, live on its supervisor's heartbeat,
 // and its /delivering names each output pending. Each turns ready only
-// once the first start's wait has passed. With one engine stopped the other two stay ready; a lone one
-// is not. Engines started again with their stores do not wait again;
-// once the input's flow runs the lane builds, the hold ends, and no
-// engine turns unready while its lane starts.
+// once the first start's wait has passed. With one engine stopped the
+// other two stay ready; a lone one is not. Engines started again with
+// their stores do not wait again; once the input's flow runs the lane
+// builds, the hold ends, and no engine turns unready while its lane
+// starts.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_pending_followed_input_holds_the_lane() {

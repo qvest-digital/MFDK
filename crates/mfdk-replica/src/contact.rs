@@ -2148,11 +2148,18 @@ impl Contact {
     /// Whether the booked slots this voter heard directly within w of
     /// `now`, its own included, are a majority of the booked voters. A
     /// voter turns ready only then: a group's first configuration holds
-    /// slot 0 alone, in majority contact of itself. Each peer's slot is
-    /// the one its own `Hello` names, and a slot counts once, so two
-    /// incarnations of one heard during a swap count as one.
+    /// slot 0 alone, in majority contact of itself. A learner of its
+    /// configuration counts for no slot, as slot 0 hears the engines it
+    /// adds before it promotes them. Each peer's slot is the one its own
+    /// `Hello` names, and a slot counts once, so two incarnations of one
+    /// heard during a swap count as one.
     pub fn booked_majority(&self, now: u64) -> bool {
-        let heard = |p: &Peer| p.slot.is_some() && p.id != self.me && self.in_contact(p.id, now);
+        let heard = |p: &Peer| {
+            p.slot.is_some()
+                && p.id != self.me
+                && !self.learners.contains(&p.id)
+                && self.in_contact(p.id, now)
+        };
         let first = |(i, p): &(usize, &Peer)| {
             heard(p)
                 && !self.peers[..*i]
@@ -3584,6 +3591,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Slot 0 hears the engines it adds as learners before it promotes
+    // them. Every slot heard is not enough while they are learners of its
+    // group of one, so it is not ready alone where the learners stop
+    // before promotion; promoted, they make three of three.
+    #[test]
+    fn a_group_of_one_is_not_ready_on_the_learners_it_hears() {
+        let mut cs = mesh(3);
+        cs.iter_mut().for_each(|c| c.set_booked(3));
+        cs[0].set_config(config(&[&[1]]), &[2, 3]);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        (2..=3).for_each(|id| cs[0].name(id, &(id - 1).to_string()));
+        assert!(cs[0].majority_contact(20 * MS) && cs[0].in_contact(3, 20 * MS));
+        assert!(!cs[0].booked_majority(20 * MS), "a group of one");
+        cs[0].set_config(config(&[&[1, 2, 3]]), &[]);
+        assert!(cs[0].booked_majority(20 * MS));
     }
 
     // Two incarnations of one slot, both heard within w during a swap,
