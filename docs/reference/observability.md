@@ -231,9 +231,9 @@ runtime leaves it as the environment gives it.
 | `clock.stepped` | warn | the clock stepped |
 | `verifier.behind`, `verifier.unopened` | warn | committed ticks not hashed; a member flow that does not read back |
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
-| `output.built` | info | a lane whose outputs follow inputs builds: `tick`, its start tick from the committed flows, and `first`, the tick it starts at |
+| `output.built` | info | `tick` is the recorded start tick and `first` the start selected at build or handoff. A takeover or later handoff can change that selection. |
 | `output.build_failed` | warn | such a lane's build was refused for the definitions its followed inputs give, and runs again: `tick`, the start tick it was built for, and `error` |
-| `output.taken_over` | warn | an output's flow, taken over from another writer, holds that writer's commits at or past the lane's first tick: the lane starts past them; `tick`, the first tick it would have started at, and `first`, the tick it starts at |
+| `output.taken_over` | warn | another writer already committed output data. `tick` is the proposed start and `first` the start selected at takeover. A later handoff can move it no earlier than `first`. |
 | `rt.records_dropped` | warn | the tick thread's ring was full |
 | `function.records_dropped` | warn | once, the first metric write or log record of the function that names nothing it declared |
 | `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |

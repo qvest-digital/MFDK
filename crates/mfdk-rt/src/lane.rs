@@ -1902,12 +1902,10 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         ))
     }
 
-    /// The first tick from `first` on that writes no index at or below
-    /// the head of an output's flow: a flow taken over from a writer still
-    /// ahead of `first` is not written again where that writer committed,
-    /// in place, where a reader's index guard could not see it. A grain
-    /// flow's head is its last grain, a sample flow's the end of its last
-    /// write; a flow created by this process is at head 0.
+    /// The earliest tick at or after `first` that avoids rewriting committed
+    /// data. Each grain index must exceed its flow's head. Each sample block
+    /// must start at or beyond its flow's head, the exclusive end of the
+    /// last write.
     pub fn past_heads(&mut self, first: u64) -> u64 {
         let block = self.schedule.block();
         let outputs = Arc::get_mut(&mut self.outputs).expect("a lane that has not run");

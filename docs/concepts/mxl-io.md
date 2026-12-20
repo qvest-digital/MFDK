@@ -230,15 +230,14 @@ rewriting it.
 | another process commits to an output's flow after the process's first commit on it | the lane stops, exit 73 `foreign_writer` ([Scheduler](scheduler.md)) |
 | exit | releasing the last writer of a flow deletes it |
 
-A flow taken over is opened by libmxl as a second writer, and the
-process writes it from its first commit. Where the other writer's head
-is at or past the lane's first tick, as for a writer ahead of the clock,
-the lane starts at the first tick past that head and logs
-`output.taken_over`: an index rewritten in place keeps its slot index,
-so a reader's index guard could not see it. The other writer's commits
-before that commit are not counted as another writer's. When the other
-writer releases the flow, libmxl keeps it, since the process still
-holds it.
+On takeover the process opens the flow as a second writer. Rewriting
+a committed index in place would escape a reader's index guard. The
+lane advances its start if needed and logs `output.taken_over` when it
+does. The first grain index must exceed the last committed grain index.
+The first sample block can start at the sample head, the exclusive end
+of the last write, or later. Only commits by another writer after this
+process's first commit trigger `foreign_writer`. The flow stays open
+when the other writer releases it.
 
 libmxl opens each flow's data file with `O_NOATIME` to test whether a
 process holds it. That open fails on another uid's file without

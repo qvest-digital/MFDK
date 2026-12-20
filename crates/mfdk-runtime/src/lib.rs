@@ -438,6 +438,24 @@ fn memory_fs(listed: Option<&str>) -> Result<Vec<u64>, Exit> {
 /// A build: where it applies and the followed definitions it is on.
 type Record = (u64, Vec<String>);
 
+/// A revised record can move an unstarted lane on the same definitions
+/// only while the build lead and every output's committed indices are safe.
+fn move_start(
+    on: Option<&Record>,
+    now: Option<&Record>,
+    start: &mfdk_rt::start::Start,
+    first: impl FnOnce(u64) -> Option<u64>,
+    past: u64,
+    tick: impl FnOnce(u64) -> u64,
+) -> Option<u64> {
+    let (at, defs) = now?;
+    if on?.1 != *defs {
+        return None;
+    }
+    let i = tick(*at);
+    (first(i)? == i && i >= past && start.moved(i)).then_some(i)
+}
+
 /// The build a replica's log recorded, which a snapshot carries.
 fn recorded(observed: &Observed) -> Option<Record> {
     let built = observed.built.as_ref()?;
@@ -2001,13 +2019,15 @@ where
                 && let now = recorded(r.commands.get().observed())
                 && now != *on
             {
-                let same = |(_, defs): &Record| on.as_ref().is_some_and(|on| on.1 == *defs);
                 let mut candidate = replay_schedule;
-                let to = (now.as_ref().filter(|r| same(r)))
-                    .map(|(at, _)| start_tick(&math, rate, block, *at))
-                    .filter(|&i| {
-                        r.first_tick(&mut candidate, math.now(), i) == Some(i) && i >= past && start.moved(i)
-                    });
+                let to = move_start(
+                    on.as_ref(),
+                    now.as_ref(),
+                    &start,
+                    |i| r.first_tick(&mut candidate, math.now(), i),
+                    past,
+                    |at| start_tick(&math, rate, block, at),
+                );
                 if let Some(i) = to {
                     log(
                         events::OUTPUT_BUILT,
@@ -2804,6 +2824,28 @@ fn probed(probe: &mut Readiness, ready: bool, majority: bool, booked: bool, now:
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_revised_record_can_move_to_the_takeover_limit_but_no_earlier() {
+        let on = (120, vec!["flow".to_owned()]);
+        for (at, expected) in [(99, None), (100, Some(100))] {
+            let start = mfdk_rt::start::Start::new(on.0);
+            let now = (at, on.1.clone());
+            assert_eq!(
+                move_start(
+                    Some(&on),
+                    Some(&now),
+                    &start,
+                    |i| Some(i.max(90)),
+                    100,
+                    |i| i
+                ),
+                expected
+            );
+            assert_eq!(start.first(), expected.unwrap_or(on.0));
+            assert!(!start.started());
+        }
+    }
 
     // A Restart's start lies past the booking's write-ahead, which the
     // resolved timing gives in ms: 5 s of it is past what a u32 of ns

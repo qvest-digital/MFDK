@@ -368,26 +368,45 @@ fn another_producer_of_the_flow_ends_the_process_with_73() {
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_flow_taken_over_from_a_writer_ahead_is_written_past_its_head() {
     for (num, den) in [(25, 1), (50, 1), (60000, 1001)] {
-        taken_over_ahead(num, den);
+        taken_over_ahead(num, den, None);
     }
 }
 
-fn taken_over_ahead(num: i64, den: i64) {
-    let mut b = Booking::new(&format!("ahead-{num}"));
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_lockstep_engine_takes_over_its_member_past_the_held_head() {
+    taken_over_ahead(50, 1, Some(Set::new("held", 3, false)));
+}
+
+fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
+    let mut b = Booking::new(&format!("ahead-{num}-{}", set.is_some()));
     b.write(
         "parameters.json",
         &format!(r#"{{"grain_rate":{{"numerator":{num},"denominator":{den}}}}}"#),
     );
+    let (dir, flow) = if let Some(set) = &set {
+        let dir = set.dir.join("mxl");
+        let flow = member_flow_id(FLOW, 0);
+        b.set("MFDK_MXL_DOMAIN", dir.to_str().unwrap());
+        b.write(
+            "io.json",
+            &format!(
+                r#"[{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{flow}"}}]"#
+            ),
+        );
+        (dir, flow)
+    } else {
+        (b.dir.join("mxl"), FLOW.to_owned())
+    };
     let mut old = b.command().stdout(Stdio::piped()).spawn().unwrap();
     wait_for(&lines(&mut old), "mfdk: ready");
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
-    let dir = b.dir.join("mxl");
     let domain = Domain::open(&libmxl, &dir).unwrap();
     let rate = Rate::new(num, den).unwrap();
-    let reader = domain.reader(FLOW, Format::Data, rate).unwrap();
+    let reader = domain.reader(&flow, Format::Data, rate).unwrap();
     let path = CString::new(dir.to_str().unwrap()).unwrap();
-    let json = CString::new(domain.flow_def(FLOW).unwrap()).unwrap();
+    let json = CString::new(domain.flow_def(&flow).unwrap()).unwrap();
     let mxl = Mxl::new(&libmxl);
     let mut writer = ptr::null_mut();
     let mut config = mxlFlowConfigInfo::default();
@@ -424,10 +443,14 @@ fn taken_over_ahead(num: i64, den: i64) {
             );
         }
         assert_eq!(reader.head(), Ok(ahead));
-        let mut new = b.command().stdout(Stdio::piped()).spawn().unwrap();
-        let said = lines(&mut new);
-        // The process's first commit moves the head; the writer here and
-        // the process end before anything is asserted.
+        let mut children = if let Some(set) = &set {
+            set.spawn()
+        } else {
+            let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+            let said = lines(&mut child);
+            process::Engines(vec![(child, said)])
+        };
+        let said = &children.0[0].1;
         let deadline = Instant::now() + Duration::from_secs(30);
         let head = loop {
             match reader.head() {
@@ -447,15 +470,16 @@ fn taken_over_ahead(num: i64, den: i64) {
         }
         libmxl.mxlReleaseFlowWriter(instance, writer);
         libmxl.mxlDestroyInstance(instance);
-        assert_eq!(libc::kill(new.id() as i32, libc::SIGTERM), 0);
-        let code = wait(&mut new, Duration::from_secs(5));
         let head = head.unwrap();
         assert!(
             head > ahead,
             "{num}/{den}: the head went from {ahead} to {head}, not past it"
         );
         assert!(logged, "{num}/{den}: no output.taken_over line");
-        assert_eq!(code, Some(0));
+        if let Some(set) = &set {
+            set.commit_alike_from(3, ahead + 1);
+        }
+        children.end();
     }
 }
 
