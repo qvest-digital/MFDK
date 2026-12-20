@@ -256,7 +256,8 @@ generator built on the pushed runtime and the pushed witness through
 the tag's commit. The cell runs the [CVE gate](#cve-gate) on the
 runtime's and the witness's own SBOMs and signs each pushed digest. The
 builder is not gated: it is a build tool image, never deployed into a
-function's pod. An index is created only once every cell passed.
+function's pod. A release creates indexes only once every cell passed.
+The builder's version and commit tags name the same index.
 
 Every signature of a tag run is keyless, from the job's GitHub OIDC
 token, with the identity `https://github.com/qvest-digital/MFDK/.github/workflows/release.yml@refs/tags/vX.Y.Z`

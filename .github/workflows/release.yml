@@ -148,6 +148,7 @@ jobs:
     env:
       PUSH: ${{ needs.version.outputs.push }}
       SET: ${{ matrix.set }}
+      VERSION: ${{ needs.version.outputs.version }}
       # The dry run's key pair has an empty password.
       COSIGN_PASSWORD: ""
     steps:
@@ -304,6 +305,9 @@ jobs:
                 grep -qa "$1" "$(command -v mfdk)"
                 test -e /opt/mfdk/sysroot/emulated/opt/mxl/lib/libmxl.so.1' \
                 builder "$(git rev-parse HEAD)"
+              if [ "$PUSH" != true ]; then
+                images/builder_index.sh "$REGISTRY/mfdk-builder" "$VERSION" "$GITHUB_SHA" "$(ref mfdk-builder mfdk-builder)"
+              fi
               ;;
           esac
 
@@ -363,6 +367,7 @@ jobs:
       PUSH: ${{ needs.version.outputs.push }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-digests-*
@@ -392,16 +397,19 @@ jobs:
           indexes={}
           for repository in mfdk-runtime mfdk-witness mfdk-builder; do
             label=$repository tag=$VERSION
-            refs=
+            refs=()
             for arch in X64 ARM64; do
-              refs="$refs $IMAGES/$repository@$(cat "$RUNNER_TEMP/digests/$label-$arch")"
+              refs+=("$IMAGES/$repository@$(cat "$RUNNER_TEMP/digests/$label-$arch")")
             done
             if [ "$PUSH" != true ]; then
-              echo "dry run: $IMAGES/$repository:$tag over$refs"
+              echo "dry run: $IMAGES/$repository:$tag over ${refs[*]}"
               continue
             fi
-            # shellcheck disable=SC2086
-            docker buildx imagetools create -t "$IMAGES/$repository:$tag" $refs
+            if [ "$repository" = mfdk-builder ]; then
+              images/builder_index.sh "$IMAGES/$repository" "$tag" "$GITHUB_SHA" "${refs[@]}"
+            else
+              docker buildx imagetools create -t "$IMAGES/$repository:$tag" "${refs[@]}"
+            fi
             platforms=$(docker buildx imagetools inspect --raw "$IMAGES/$repository:$tag" |
               jq -r '[.manifests[].platform | select(.os == "linux") | .architecture] | sort | join(" ")')
             if [ "$platforms" != "amd64 arm64" ]; then
