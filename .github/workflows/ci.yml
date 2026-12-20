@@ -153,10 +153,14 @@ jobs:
           python3 -m unittest discover -s .agents/skills/docs-upkeep/scripts
           python3 .agents/skills/docs-upkeep/scripts/docs_check.py
 
-      # Until a release exists, main's layout is the one to keep.
+      # Until a release exists, the base's layout is the one to keep. The
+      # base is HEAD's first parent: the main a pull request's merge ref
+      # was built on, or the main before a push. A main fetched afresh
+      # could hold an addition the merge ref lacks.
       - name: The C ABI layout only grows
         run: |
-          git fetch --depth=1 origin main
+          base=$(git cat-file -p HEAD | awk '/^parent/{print $2; exit}')
+          git fetch --depth=1 origin "$base"
           git show FETCH_HEAD:crates/mfdk-c/src/bindings.rs > "$RUNNER_TEMP/base.rs" ||
             rm -f "$RUNNER_TEMP/base.rs"
           python3 .github/scripts/abi_layout.py "$RUNNER_TEMP/base.rs" crates/mfdk-c/src/bindings.rs

@@ -156,11 +156,11 @@ declares has the effect `set` and the grid `tick`.
   zero. A member added later starts at or after the struct's size in
   the release before it, so it never lies in an older caller's tail
   padding.
-- CI checks the bindings of the header against main's, until a release
-  exists: constants, types and functions keep their definitions, and
-  members their types and offsets. It also checks that the SONAME is
-  `libmfdk.so.<MFDK_ABI_MAJOR>` and that every function of the header
-  is defined with the header's type.
+- CI checks the bindings of the header against those of the main a
+  change is built on, until a release exists: constants, types and
+  functions keep their definitions, and members their types and offsets.
+  It also checks that the SONAME is `libmfdk.so.<MFDK_ABI_MAJOR>` and
+  that every function of the header is defined with the header's type.
 - `MFDK_NONBLOCKING` marks `process` and the tick calls, not
   `process_pull`. clang 20 and later with `-Wfunction-effects` refuse a
   `process` that calls a function without it, such as `malloc`.
