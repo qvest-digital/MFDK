@@ -597,15 +597,17 @@ fn built(said: &str) -> Option<u64> {
 // One line that differs on engine 2's input from grain K on, a line the
 // unit hash may not draw, is judged on the first whole grain at the
 // latest: within a second of grains from K, engine 2 alone diverged. The
-// leader judges a unit only while no engine is withdrawn, so an attempt
-// in which a stall of the host withdrew or ended an engine proves
-// nothing, and the test tries again on a new set.
+// leader judges a unit only while no engine is withdrawn, and a stall of
+// the host delays every engine's ticks, so an attempt proves nothing when
+// a stall shows on its own in the detection window: an engine withdrew,
+// ended, or counted a late or overrun tick, or the test's own clock saw a
+// gap above the bound. The test then tries again on a new set, three
+// attempts at most; with no such stall the bound stands.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn one_line_that_differs_on_one_engine_is_found_within_a_second() {
     let deadline = Instant::now() + STUCK;
-    for attempt in 0.. {
-        assert!(Instant::now() < deadline, "every attempt saw a stall");
+    for attempt in 0..3 {
         let set = set(&format!("diverge-{attempt}"), [SOURCE, SOURCE, OTHER]);
         let sources = Sources::start(&set.dir.join("mxl"));
         let mut run = Restarting::new(&set);
@@ -619,9 +621,31 @@ fn one_line_that_differs_on_one_engine_is_found_within_a_second() {
             run.exits.len(),
             run.said.iter().map(String::len).collect::<Vec<_>>(),
         );
+        let ops: Vec<String> = run.said.iter().map(|s| listener(s)).collect();
+        let counted = |ops: &[String]| -> u64 {
+            ops.iter()
+                .map(|a| late_ticks(&ops_get(a, "/metrics")))
+                .sum()
+        };
+        let before = counted(&ops);
+        let watching = Arc::new(AtomicBool::new(true));
+        let gap = {
+            let watching = watching.clone();
+            thread::spawn(move || {
+                let (mut last, mut gap) = (Instant::now(), Duration::ZERO);
+                while watching.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                    gap = gap.max(last.elapsed());
+                    last = Instant::now();
+                }
+                gap
+            })
+        };
         let from = sources.diverge();
         written(&mut run, &set.dir, from + 2 * SECOND);
         let found = verdicts(&set, 0);
+        watching.store(false, Ordering::Relaxed);
+        let gap = gap.join().unwrap();
         run.tend();
         // Engine 2 withdraws and turns not ready once it diverges; any
         // other change of an engine's state is a stall.
@@ -629,12 +653,20 @@ fn one_line_that_differs_on_one_engine_is_found_within_a_second() {
             .map(|(s, &m)| s[m..].lines().filter(|l| STATES.contains(l)).collect())
             .collect();
         let diverged = ["mfdk: withdrawn", "mfdk: not ready"];
-        let stalled = run.exits.len() > exits
+        let exited = run.exits.len() > exits;
+        let late = if exited { 0 } else { counted(&ops) - before };
+        let stalled = exited
             || !said[0].is_empty()
             || !said[1].is_empty()
-            || !diverged.starts_with(&said[2]);
+            || !diverged.starts_with(&said[2])
+            || late > 0
+            || gap > bound();
+        let why = format!(
+            "exited {exited}, states {said:?}, {late} late or overrun ticks, a gap of {gap:?}"
+        );
         run.end();
         if stalled {
+            eprintln!("attempt {attempt} spoiled by a stall: {why}");
             continue;
         }
         let engine_2 = set.voters[2].0;
@@ -649,6 +681,36 @@ fn one_line_that_differs_on_one_engine_is_found_within_a_second() {
         );
         return;
     }
+    panic!("three attempts in a row saw a stall");
+}
+
+/// The bound on detection as time: [`SECOND`] grains at [`rate`].
+fn bound() -> Duration {
+    let (n, d) = (rate().numerator() as u64, rate().denominator() as u64);
+    Duration::from_nanos(SECOND * 1_000_000_000 * d / n)
+}
+
+/// The address of the ops listener an engine last said it bound.
+fn listener(said: &str) -> String {
+    let addr = said
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "));
+    addr.unwrap().to_owned()
+}
+
+/// The ticks an engine's metrics count late or overrun, over its outputs.
+fn late_ticks(metrics: &str) -> u64 {
+    let counted = [
+        "mfdk_tick_deadline_misses_total{",
+        "mfdk_tick_overrun_withheld_total{",
+    ];
+    metrics
+        .lines()
+        .filter(|l| counted.iter().any(|c| l.starts_with(c)))
+        .filter_map(|l| l.rsplit_once(' ')?.1.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .sum()
 }
 
 /// The lines an engine says when it turns ready or not, or withdraws or
