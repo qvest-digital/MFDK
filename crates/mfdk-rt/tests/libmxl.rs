@@ -28,7 +28,7 @@ use mfdk_mxl::read::Failure;
 use mfdk_mxl::write::GrainWriter;
 use mfdk_rt::accept::{Refusal, judge};
 use mfdk_rt::clock::{Clock, ClockSteps};
-use mfdk_rt::fault::{self, Armed, Id, InCall, Record, Stage};
+use mfdk_rt::fault::{self, Armed, Cause, Id, InCall, Record, Stage};
 use mfdk_rt::host::{Class3, Class3Step};
 use mfdk_rt::lane::{
     Content, Error, Fate, Fence, Held, InputSpec, Lane, OutputSpec, POLL_NS, Reason, Report,
@@ -3640,6 +3640,7 @@ fn a_pull_tick_the_clock_took_is_computed_and_a_panic_ends_the_run() {
 /// fault record, and the tick boundary its restart halts from.
 const PULL_CHILD: &str = "MFDK_RT_TEST_PULL_CRASH";
 const PULL_HALT: &str = "MFDK_RT_TEST_PULL_HALT";
+const PULL_PANIC: &str = "MFDK_RT_TEST_PULL_PANIC";
 /// The command applied last before the faulted tick, and the one it
 /// applies, as the reducer tells the pull thread.
 const LAST: Id = [1; 16];
@@ -3655,8 +3656,10 @@ impl pull::Enter for Entering {
 }
 
 /// Pulls three ticks under the record in `dir`, aborting in each `process`
-/// call; with a halt at or before the first, they are withheld unrun.
+/// call, or with `PULL_PANIC` panicking in the first; with a halt at or
+/// before the first, they are withheld unrun.
 fn pull_crash(dir: &str) {
+    let panics = env::var_os(PULL_PANIC).is_some();
     let (record, _) = Record::open(&Path::new(dir).join("fault")).unwrap();
     let record: &'static Record = Box::leak(Box::new(record));
     fault::install(record).unwrap();
@@ -3703,33 +3706,35 @@ fn pull_crash(dir: &str) {
             let mut fates = Vec::new();
             for _ in 0..3 {
                 let mut tick = puller.next_tick().unwrap();
+                if panics && !halts {
+                    // Caught and recorded; the fault ends the host.
+                    assert!(tick.run(|_, _| panic!("in process")).is_err());
+                    return None;
+                }
                 tick.run(|_, _| process::abort()).unwrap();
                 fates.push(tick.commit().unwrap());
             }
-            fates
+            Some(fates)
         },
     );
-    assert_eq!(fates, [Fate::Filled(Reason::Halted); 3]);
+    if let Some(fates) = fates {
+        assert_eq!(fates, [Fate::Filled(Reason::Halted); 3]);
+    }
 }
 
-// The pull thread enters each `process` call in the fault record, so a
-// fatal signal in one is recorded with its tick and the commands the
-// reducer told it of. A restart halts processing from there, as the record
-// says (`Recorded::halts`), so the pull thread withholds those ticks
-// instead of dying in them again.
-#[test]
-#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-fn a_crash_in_a_pulled_process_is_recorded_and_the_restart_halts_it() {
+/// Crashes a pulled `process` call in a child, by a fatal signal or by a
+/// panic `run` catches, and checks its record and that a restart halts at
+/// the recorded tick.
+fn pull_crash_case(name: &str, panics: bool) {
     use std::os::unix::process::ExitStatusExt;
-    if let Ok(dir) = env::var(PULL_CHILD) {
-        return pull_crash(&dir);
-    }
-    let name = "a_crash_in_a_pulled_process_is_recorded_and_the_restart_halts_it";
     let dir = tempfile::tempdir().unwrap();
     let child = |halt: Option<u64>| {
         let mut c = process::Command::new(env::current_exe().unwrap());
         c.args(["--exact", name, "--include-ignored", "--nocapture"]);
         c.env(PULL_CHILD, dir.path());
+        if panics {
+            c.env(PULL_PANIC, "1");
+        }
         if let Some(at) = halt {
             c.env(PULL_HALT, at.to_string());
         }
@@ -3743,9 +3748,16 @@ fn a_crash_in_a_pulled_process_is_recorded_and_the_restart_halts_it() {
         (out.status, text(&out.stdout) + &text(&out.stderr))
     };
     let (status, text) = child(None);
-    assert_eq!(status.signal(), Some(libc::SIGABRT), "{text}");
+    let cause = if panics {
+        assert!(status.success(), "{text}");
+        Cause::Panic
+    } else {
+        assert_eq!(status.signal(), Some(libc::SIGABRT), "{text}");
+        Cause::Signal(libc::SIGABRT)
+    };
     let (_, recorded) = Record::open(&dir.path().join("fault")).unwrap();
     let recorded = recorded.expect("the crash is recorded");
+    assert_eq!(recorded.cause, cause);
     let call = recorded.call.as_ref().expect("the record names the call");
     assert_eq!(call.stage, Stage::Process);
     assert_eq!((call.last, &call.applied[..]), (Some(LAST), &[APPLIES][..]));
@@ -3754,6 +3766,37 @@ fn a_crash_in_a_pulled_process_is_recorded_and_the_restart_halts_it() {
     let (status, text) = child(Some(halts));
     assert!(status.success(), "the restart runs on: {text}");
     assert!(text.contains("1 passed"), "{name} did not run: {text}");
+}
+
+// The pull thread enters each `process` call in the fault record, so a
+// fatal signal in one is recorded with its tick and the commands the
+// reducer told it of. A restart halts processing from there, as the record
+// says (`Recorded::halts`), so the pull thread withholds those ticks
+// instead of dying in them again.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_crash_in_a_pulled_process_is_recorded_and_the_restart_halts_it() {
+    if let Ok(dir) = env::var(PULL_CHILD) {
+        return pull_crash(&dir);
+    }
+    pull_crash_case(
+        "a_crash_in_a_pulled_process_is_recorded_and_the_restart_halts_it",
+        false,
+    );
+}
+
+// A panic `run` catches ends the host as a fault. It is recorded first, so
+// a panic that recurs halts the restart there as a fatal signal does.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_caught_panic_in_a_pulled_tick_is_recorded_and_the_restart_halts_it() {
+    if let Ok(dir) = env::var(PULL_CHILD) {
+        return pull_crash(&dir);
+    }
+    pull_crash_case(
+        "a_caught_panic_in_a_pulled_tick_is_recorded_and_the_restart_halts_it",
+        true,
+    );
 }
 
 // A pull body that panics ends the clock thread, and the panic reaches

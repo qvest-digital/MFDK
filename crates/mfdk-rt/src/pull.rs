@@ -512,6 +512,12 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
         let mode = fpenv::is_set();
         let call = self.enter.as_mut().map(|e| e.enter(times.start));
         let result = catch_unwind(AssertUnwindSafe(|| process(&mut t, params)));
+        // Recorded as a fatal signal is, so the restart halts here.
+        if let (Err(_), Some(call)) = (&result, &call)
+            && let Err(e) = call.write()
+        {
+            unrecorded(tick, &e);
+        }
         drop(call);
         if !(mode && fpenv::is_set()) && lane.schedule.profile() == Profile::Replicated {
             withheld = withheld.or(Some(Reason::Fpenv));
@@ -714,6 +720,14 @@ impl<P, M: IndexMath, C: Clock> Drop for PullTick<'_, '_, '_, P, M, C> {
             self.finish();
         }
     }
+}
+
+/// Says the record of a panic in tick `tick` was not written, so the
+/// restart runs the tick again: once, as the host exits on the fault.
+#[cold]
+#[expect(clippy::disallowed_macros, reason = "the host exits after the fault")]
+fn unrecorded(tick: u64, e: &std::io::Error) {
+    eprintln!("mfdk: the panic in tick {tick} was not recorded: {e}");
 }
 
 /// The fate of a tick the runtime withheld for `reason`, a replica's for
