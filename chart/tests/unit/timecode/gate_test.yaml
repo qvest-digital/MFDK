@@ -64,6 +64,7 @@ tests:
             - --rolling=engines
             - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090,r-tcgen-2.r-tcgen-peers.ns1.svc:9090
             - --voters=3
+            - --min-ready=10
   # The live voter count is the live set's spec.replicas, read before the
   # upgrade changes it.
   - it: selects the gate pod by the NetworkPolicy's own selector
@@ -179,6 +180,7 @@ tests:
             - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090
             - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
             - --voters=3
+            - --min-ready=10
   - it: runs the gate for a witness-only roll at 2 + W
     values: [modes/cluster.yaml, modes/timecode/2w.yaml]
     kubernetesProvider:
@@ -218,6 +220,7 @@ tests:
             - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090
             - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
             - --voters=3
+            - --min-ready=10
   - it: runs the gate for an MFDK bump, which rolls both sets
     values: [modes/cluster.yaml, modes/timecode/2w.yaml]
     set: {witness: {identity: {uid: 2000, gid: 2001}}}
@@ -259,3 +262,4 @@ tests:
             - --engines=r-tcgen-0.r-tcgen-peers.ns1.svc:9090,r-tcgen-1.r-tcgen-peers.ns1.svc:9090
             - --witness=r-tcgen-w-0.r-tcgen-peers.ns1.svc:9090
             - --voters=3
+            - --min-ready=10

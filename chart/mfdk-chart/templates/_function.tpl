@@ -64,7 +64,7 @@ metadata:
 data:
   {{- include "mfdk.configData" . | nindent 2 }}
 ---
-{{ include "mfdk.statefulSet" (dict "root" . "name" $name "pod" (include "mfdk.enginePod" .) "replicas" (include "mfdk.engineReplicas" .) "readyMin" (include "mfdk.readyMin" .) "selector" (include "mfdk.engineSelector" .) "parallel" $replicated "minReady" (ternary 10 0 $replicated) "serviceName" (ternary (include "mfdk.peersName" .) .Release.Name $replicated)) }}
+{{ include "mfdk.statefulSet" (dict "root" . "name" $name "pod" (include "mfdk.enginePod" .) "replicas" (include "mfdk.engineReplicas" .) "readyMin" (include "mfdk.readyMin" .) "selector" (include "mfdk.engineSelector" .) "parallel" $replicated "minReady" (ternary (int (include "mfdk.engineMinReady" .)) 0 $replicated) "serviceName" (ternary (include "mfdk.peersName" .) .Release.Name $replicated)) }}
 ---
 apiVersion: v1
 kind: Service

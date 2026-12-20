@@ -89,6 +89,7 @@ spec:
             - --witness={{ include "mfdk.peerHost" (dict "root" . "pod" (printf "%s-0" (include "mfdk.witnessName" .))) }}:9090
             {{- end }}
             - --voters={{ ternary 3 $live (eq $mode "2w") }}
+            - --min-ready={{ include "mfdk.engineMinReady" . }}
           securityContext:
             {{- include "mfdk.containerSecurity" (dict "caps" false) | nindent 12 }}
           resources:

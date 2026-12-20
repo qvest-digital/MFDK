@@ -281,6 +281,7 @@ lookup the live sets ----> no running set, values that park it,
       v
 Job --mfdk-gate --rolling=<sets> --engines=<ops addresses>
     [--witness=<ops address>] --voters=<live voter count>
+    --min-ready=<engines' minReadySeconds>
       |
       +-- exit 0: Helm applies the upgrade
       +-- exit 1 after 120 s, or 78: the upgrade fails, the Job stays
@@ -298,14 +299,25 @@ through the peer Service and refuses while
 - two answering voters other than a rolling one do not hear each other
   directly;
 - a voter's configuration names fewer voters than the live count;
-- taking a rolling voter that is up leaves no majority of the voters up.
+- taking a rolling voter that is up leaves no majority of the voters up;
+- the rolling engines that are up but not yet available leave no
+  majority of the voters up, taken all at once and with the witness
+  when it rolls too.
 
 The voters are as many as their addresses, or as an answering voter's
 configuration names where that is more. An engine is up when it answers
 as a voter of its own configuration, the witness when it also is ready
 and not measuring. A voter that is not up, such as one that gives no
 answer or a learner still joining, counts as down, and taking it costs
-nothing, so a Job that reaches none passes. Its arguments are
+nothing, so a Job that reaches none passes. An engine is available once
+it has answered ready at every poll for `--min-ready`, the engines'
+`minReadySeconds` of 10, and one poll more: a Parallel roll deletes
+every engine that is not available at once, and the witness, one
+replica with no `minReadySeconds`, rolls at once too. The Job sees an
+engine ready only from its own first poll, so every upgrade that rolls
+engines waits at least `minReadySeconds` and one poll, 12 s, a settled
+set included; one begun right after an install or a whole-set restart
+waits until the engines are available. Its arguments are
 `--name=value` tokens only, and a binary skips a name it does not know.
 
 ## Merged outputs
