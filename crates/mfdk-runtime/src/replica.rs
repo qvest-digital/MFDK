@@ -1168,6 +1168,33 @@ impl Replica {
         (c.product().0, c.applied())
     }
 
+    /// Seeds the schedule at the first tick at or after `minimum` due
+    /// at least the build lead after `now`.
+    pub fn first_tick<M: IndexMath>(
+        &self,
+        schedule: &mut Schedule<M>,
+        now: u64,
+        minimum: u64,
+    ) -> Option<u64> {
+        self.exchange.with(|c, _| {
+            let mut tick = minimum;
+            loop {
+                let start = schedule.times(tick)?.start;
+                schedule.set_margin(c.timing(start).m).ok()?;
+                let first = tick.max(schedule.first_tick(now, crate::LEAD_NS)?);
+                // Skip only within one margin. A raise can make the
+                // apply tick eligible before the old margin would.
+                if let Some(at) = c.next_timing(start)
+                    && at <= schedule.times(first)?.start
+                {
+                    tick = schedule.tick_from(at);
+                    continue;
+                }
+                return Some(first);
+            }
+        })
+    }
+
     /// The set's margin M in force now, from the timing entries this
     /// replica holds in time: the one a lane follows from the tick it
     /// applies to, and a joiner's read window takes.

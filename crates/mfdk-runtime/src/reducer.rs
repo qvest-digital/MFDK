@@ -287,6 +287,19 @@ where
         Ok(reducer)
     }
 
+    /// Loads and derives before the clock read that selects the first tick.
+    pub(crate) fn prepared(
+        commands: &Commands,
+        config: &'a F::Config,
+        at: (usize, Domain, Rate, u64),
+        math: &'a (dyn IndexMath + Sync),
+        ring: (Feeder<F::Params>, Producer<Applied>),
+    ) -> Result<Self, Exit> {
+        let mut reducer = Reducer::new(commands, config, at, math, ring)?;
+        reducer.prepare();
+        Ok(reducer)
+    }
+
     /// [`Reducer::new`] with the params of the loaded state prepared
     /// ([`Reducer::prepare`]), and then the start tick: `now` is read once
     /// both are done, and the tick is the first of `schedule` due at least
@@ -302,8 +315,7 @@ where
         (schedule, lead): (&Schedule<M>, u64),
         now: impl Fn() -> u64,
     ) -> Result<(Self, u64), Exit> {
-        let mut reducer = Reducer::new(commands, config, at, math, ring)?;
-        reducer.prepare();
+        let reducer = Self::prepared(commands, config, at, math, ring)?;
         let first = schedule
             .first_tick(now(), lead)
             .ok_or_else(|| Exit::error("no tick on the timeline"))?;

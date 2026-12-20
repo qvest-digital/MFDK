@@ -2042,10 +2042,15 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
     /// the timeline cannot hold (`Overflow`) leaves the lane at the M
     /// before.
     pub(crate) fn follow_margin(&mut self) {
-        if let Some(m) = self.params.margin(self.next)
-            && m != self.schedule.timing().margin
-            && self.schedule.set_margin(m).is_ok()
-        {
+        if let Some(m) = self.params.margin(self.next) {
+            self.set_margin(m);
+        }
+    }
+
+    /// Sets the margin for a lane whose first tick moved or whose
+    /// params carry a new margin. Overflow leaves the old margin in force.
+    pub fn set_margin(&mut self, m: u64) {
+        if m != self.schedule.timing().margin && self.schedule.set_margin(m).is_ok() {
             self.margin.store(m, Ordering::Release);
         }
     }

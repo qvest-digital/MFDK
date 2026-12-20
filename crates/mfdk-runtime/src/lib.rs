@@ -1157,11 +1157,6 @@ where
             })
         })?;
     schedule.allow_raise(raise);
-    // A replica starts at the margin in force, which the log moved.
-    if let Some((r, _)) = &replica {
-        let in_force = r.commands.get().observed().timing_at(math.now());
-        let _ = schedule.set_margin(in_force.map_or(m, |t| t.m));
-    }
     // A singleton writes ahead of the clock by the configured aheadMs, within
     // the declared maximum and fixed for its life; the start check refused
     // one for a replica.
@@ -1453,16 +1448,20 @@ where
             }
         };
         let start = |at| start_tick(&math, rate, block, at);
+        let select = |schedule: &mut Schedule<_>, now, minimum| {
+            match &replica {
+                Some((r, _)) => r.first_tick(schedule, now, minimum),
+                None => schedule.first_tick(now, LEAD_NS),
+            }
+            .ok_or_else(|| Exit::error("no tick on the timeline"))
+        };
         if let Some((defs, bundle)) = kept.take()
             && let Some(i) = built
                 .as_ref()
                 .and_then(|record| kept_start(&defs, record, start))
         {
             let (lane, _, _, reducer, verified, decider, catch, halted, steps) = bundle;
-            let fresh = schedule
-                .first_tick(math.now(), LEAD_NS)
-                .ok_or_else(|| Exit::error("no tick on the timeline"))?;
-            let first = i.max(fresh);
+            let first = select(&mut schedule, math.now(), i)?;
             log(
                 events::OUTPUT_BUILT,
                 &format!("the lane built is kept for tick {i}, from tick {first}"),
@@ -1531,38 +1530,28 @@ where
         // its state derived, before the start tick is chosen, a state that
         // takes long to construct or derive delays the start rather than
         // making the ticks then due late.
-        let (reducer, fresh) = {
+        let reducer = {
             let commands = match (&replica, &single) {
                 (Some((r, _)), _) => r.commands.get(),
                 (None, Some(s)) => s.commands.get(),
                 (None, None) => return Err(Exit::error("no log of one")),
             };
             let ring = (feeder, told);
-            let ticks = (&schedule, LEAD_NS);
-            let now = || math.now();
-            let (mut reducer, fresh) =
-                Reducer::<F>::start(&commands, &booking.config, at, &math, ring, ticks, now)?;
+            let mut reducer = Reducer::<F>::prepared(&commands, &booking.config, at, &math, ring)?;
             reducer.inputs = inputs::InputChanges::new(watched.clone());
             reducer.inputs.follow(essences);
-            (reducer, fresh)
+            reducer
         };
-        // A built lane starts at the tick its build point starts; one that
-        // learns of it too late, at its next tick.
-        let first = match &built {
-            Some((at, _)) => {
-                let i = start_tick(&math, rate, block, *at);
-                let first = i.max(fresh);
-                log(
-                    events::OUTPUT_BUILT,
-                    &format!(
-                        "the lane builds on its followed inputs at tick {i}, from tick {first}"
-                    ),
-                    json!({"tick": i, "first": first}),
-                );
-                first
-            }
-            None => fresh,
-        };
+        let now = math.now();
+        let minimum = built.as_ref().map(|(at, _)| start(*at));
+        let first = select(&mut schedule, now, minimum.unwrap_or(0))?;
+        if let Some(i) = minimum {
+            log(
+                events::OUTPUT_BUILT,
+                &format!("the lane builds on its followed inputs at tick {i}, from tick {first}"),
+                json!({"tick": i, "first": first}),
+            );
+        }
         // What the verifier reads back of each member flow, the lane's order.
         let verified: Vec<verifier::Output> = outputs
             .iter()
@@ -1674,7 +1663,8 @@ where
     let live = replica.as_ref().map(|(r, _)| r.commands.get());
     let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
     drop(live);
-    // A kept lane starts at the record's start tick.
+    // A kept lane can cross a timing change before the record settles.
+    built_lane.0.set_margin(schedule.timing().margin);
     built_lane.0.start_at(first);
     let start = built_lane.0.start();
     reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
@@ -1991,10 +1981,12 @@ where
                 && now != *on
             {
                 let same = |(_, defs): &Record| on.as_ref().is_some_and(|on| on.1 == *defs);
-                let fresh = replay_schedule.first_tick(math.now(), LEAD_NS);
+                let mut candidate = replay_schedule;
                 let to = (now.as_ref().filter(|r| same(r)))
                     .map(|(at, _)| start_tick(&math, rate, block, *at))
-                    .filter(|&i| fresh.is_some_and(|fresh| i >= fresh) && start.moved(i));
+                    .filter(|&i| {
+                        r.first_tick(&mut candidate, math.now(), i) == Some(i) && start.moved(i)
+                    });
                 if let Some(i) = to {
                     log(
                         events::OUTPUT_BUILT,

@@ -1077,7 +1077,7 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
     let (_set, replicas, leader, _) = set();
     let runtime = current_thread();
     let raised = mfdk_replica::contact::Timing {
-        m: TIMING.m + 20 * MS,
+        m: TIMING.m + 150 * MS,
         ..TIMING
     };
     let spec = InputSpec {
@@ -1125,6 +1125,29 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
             .iter()
             .all(|r| r.exchange.with(|c, _| c.timing(t(late))) == TIMING)
     );
+    // At 50 Hz the old margin needs three tick ends to clear the
+    // build lead. A timely raise can clear it at the apply tick itself.
+    for r in &replicas {
+        for (now, minimum, expected, margin) in [
+            (t(late), 0, late + 2, TIMING.m),
+            (t(in_time), 0, in_time, raised.m),
+            (t(in_time - 1), 0, in_time, raised.m),
+            (t(late), in_time + 1, in_time + 1, raised.m),
+        ] {
+            let mut lane = schedule();
+            let first = r.first_tick(&mut lane, now, minimum).unwrap();
+            let delivered = r.exchange.with(|c, _| c.timing(t(first)).m);
+            assert_eq!(first, expected);
+            assert_eq!(delivered, margin);
+            assert_eq!(lane.timing().margin, delivered);
+            assert_eq!(lane.times(first).unwrap().due, t(first + 1) + delivered);
+            assert!(matches!(
+                lane.next(first, now),
+                Some(mfdk_rt::schedule::Next::Wait { due, .. })
+                    if due >= now + mfdk_replica::leader::BUILD_NS
+            ));
+        }
+    }
     let first = late - 3;
     let stop = AtomicBool::new(false);
     std::thread::scope(|s| {
