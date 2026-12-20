@@ -556,11 +556,35 @@ fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
 fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = run(dir.path());
-    assert_eq!(post(s.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
-    assert_eq!(s.params(s.first + 60), 4);
-    let panics = format!(r#"{{"args": {{"to": {PANICS}}}}}"#);
-    assert_eq!(post(s.api, "set", &panics).0, 200);
-    assert_eq!(s.params(s.first + 250), 4, "the Void restored the state");
+    // Admission can take several turns. Each command names its own tick.
+    let set = move |to: u64| {
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        let (status, record) = post(s.api, "set", &body);
+        assert_eq!(status, 200, "{record}");
+        let at = record["activation"]["activation_time"].as_str().unwrap();
+        Harness.index_at(rate(), mfdk_api::activation::parse_time(at).unwrap())
+    };
+    let applied = set(4);
+    assert_eq!(s.params(applied), 4);
+    let fault = set(PANICS);
+    let deadline = Instant::now() + STUCK;
+    loop {
+        {
+            let ran = s.ran.lock().unwrap();
+            if let Some(result) = ran.get(&fault) {
+                assert_eq!(*result, None, "the faulting tick halted");
+                if let Some(value) = ran.range(fault + 1..).find_map(|(_, value)| *value) {
+                    assert_eq!(value, 4, "the Void restored the state");
+                    break;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no recovery from fault at {fault}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     s.end();
 }
 
