@@ -338,6 +338,7 @@ impl Witness {
             identity.seq,
             false,
             BTreeMap::new(),
+            false,
         );
         let peers = p
             .peers

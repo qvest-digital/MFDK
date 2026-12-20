@@ -20,6 +20,7 @@ use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::Marker;
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::Ballot;
+use mfdk_replica::restart::Cause;
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
@@ -692,6 +693,45 @@ fn slot_0_holding_a_restart_ballot_never_starts_a_set_alone() {
     zero.stop();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     assert!(runtime.block_on(set.marker.claim()).unwrap(), "unclaimed");
+}
+
+// Every engine of a set replaced at once on an empty store, with the
+// set's bootstrap marker kept: slot 0 finds the marker and proposes, the
+// others vote once they hear its vote, and one group of the three forms,
+// whose leader appends a Restart of the cause all_restarted.
+#[test]
+fn every_engine_restarted_on_an_empty_store_forms_a_fresh_group() {
+    let set = Set::new(3, false);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(
+        runtime.block_on(set.marker.claim()).unwrap(),
+        "the set started"
+    );
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    assert!(replicas[0].emptied);
+    let voters: BTreeSet<NodeId> = replicas.iter().map(|r| r.id).collect();
+    formed(&replicas, &voters);
+    let restarted = |r: &Replica| {
+        log(r).into_iter().find_map(|e| match e.payload {
+            EntryPayload::Normal(body) => match Entry::decode(&body).ok()?.body {
+                Body::Restart { cause, .. } => Some(cause),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let deadline = Instant::now() + STUCK;
+    let cause = loop {
+        if let Some(cause) = replicas.iter().find_map(restarted) {
+            break cause;
+        }
+        assert!(Instant::now() < deadline, "no Restart appended");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(cause, Cause::AllRestarted);
+    for r in replicas {
+        r.stop();
+    }
 }
 
 // The leader's order of baselines ranks a ready engine before one that

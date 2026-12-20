@@ -633,6 +633,7 @@ impl Replica {
                 identity.seq,
                 true,
                 logs,
+                emptied,
             ),
             rejoined: rejoined.clone(),
             built: built.clone(),

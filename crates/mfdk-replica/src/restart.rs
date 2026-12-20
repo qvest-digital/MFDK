@@ -97,6 +97,9 @@ pub struct Me<'a> {
     pub newest: &'a Newest,
     /// The seq of its report this period.
     pub seq: u64,
+    /// Slot 0 on an empty store that found the set's bootstrap marker:
+    /// the set started before and every record may be lost.
+    pub marked: bool,
 }
 
 /// Whether `me` heard voter `v` replaced: its own slot running another
@@ -423,8 +426,10 @@ impl Restart {
             .iter()
             .all(|s| s == me.slot || slots.contains_key(s));
         // One that heard no group epoch at all is at a first start, which
-        // only slot 0 begins, through the bootstrap marker.
-        if !me.engine || !every || self.record.heard_group == 0 {
+        // only slot 0 begins, through the bootstrap marker; slot 0 finding
+        // the marker on an empty store proposes, since every record of
+        // the set may be lost.
+        if !me.engine || !every || (self.record.heard_group == 0 && !me.marked) {
             return;
         }
         // As for the floor: live while its proposer reports the proposal,
@@ -561,6 +566,7 @@ mod tests {
             leader: false,
             newest,
             seq: 100,
+            marked: false,
         }
     }
 
@@ -886,8 +892,9 @@ mod tests {
     }
 
     // Rule 4 at a first start: an engine that heard no group epoch at all
-    // proposes nothing, slot 0 included, since only slot 0 begins a set,
-    // through the bootstrap marker. A group epoch heard lets it propose.
+    // and did not find the bootstrap marker proposes nothing, slot 0
+    // included, since only slot 0 begins a set, through the marker. A
+    // group epoch heard lets it propose.
     #[test]
     fn rule_4_an_engine_that_heard_no_group_epoch_proposes_nothing() {
         let none = Newest::default();
@@ -900,6 +907,42 @@ mod tests {
         assert_eq!(zero.refused(&me0, 30), None);
         zero.turn(1, &me0, &all, fixed(7));
         assert_eq!(zero.record().vote, Some(ballot("0", 1, 38)));
+    }
+
+    // Rule 4 with every record lost: slot 0 on an empty store that found
+    // the bootstrap marker proposes with no group epoch heard, the other
+    // engines vote once they hear its vote, and it forms a group of all
+    // three slots, its cause all_restarted.
+    #[test]
+    fn rule_4_slot_0_finding_the_marker_forms_with_every_record_lost() {
+        let none = Newest::default();
+        let me0 = Me {
+            marked: true,
+            ..me("0", None, &none)
+        };
+        let mut zero = rules(&["0", "1", "2"]);
+        let fresh = slots([("1", heard("1", 1)), ("2", heard("2", 1))]);
+        zero.turn(0, &me0, &fresh, fixed(7));
+        let own = zero.record().vote.expect("slot 0 proposes");
+        let mut proposing = heard("0", 1);
+        proposing.vote = Some(own);
+        let mut one = rules(&["0", "1", "2"]);
+        let s = slots([("0", proposing), ("2", heard("2", 1))]);
+        let turn = one.turn(0, &me("1", None, &none), &s, fixed(7));
+        assert_eq!(one.vote(turn.votes), Some(own), "slot 1 votes");
+        let mut voting = heard("1", 1);
+        voting.vote = Some(own);
+        let s = slots([("1", voting), ("2", heard("2", 1))]);
+        let Some(Act::Form(formed)) = zero.turn(1, &me0, &s, fixed(7)).act else {
+            panic!("two of three form");
+        };
+        let members = vec![named("0", 1), named("1", 1), named("2", 1)];
+        let all = Formed {
+            epoch: own.epoch,
+            members,
+            cause: Cause::AllRestarted,
+        };
+        assert_eq!(formed, all);
     }
 
     // Rule 4's guard holds a fresh replica only beside a group at or
