@@ -130,8 +130,9 @@ fn a_missing_link_stops_the_provisioned_device() {
 }
 
 // With the device present, the hooks run in order around the ticks: the
-// staging buffers come from the extension's hook, one per tick in
-// flight, and a SIGTERM drains the extension before it stops.
+// staging buffer comes from the extension's hook, one at every depth
+// above 1, as a lane computes no tick before the one before it settled,
+// and a SIGTERM drains the extension before it stops.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn the_extension_hooks_run_around_the_ticks() {
@@ -172,7 +173,6 @@ fn the_extension_hooks_run_around_the_ticks() {
         .filter(|l| l.starts_with("stubdev: "))
         .collect();
     // A data output's grain is its maxBytes, 4096 by default.
-    let grain = "stubdev: staging 4096";
     assert_eq!(
         hooks,
         [
@@ -180,8 +180,7 @@ fn the_extension_hooks_run_around_the_ticks() {
             "stubdev: provision",
             "stubdev: contribute mfdk_ext_stubdev_faults_total",
             "stubdev: start",
-            grain,
-            grain,
+            "stubdev: staging 4096",
             "stubdev: drain signal",
             "stubdev: stop",
         ],

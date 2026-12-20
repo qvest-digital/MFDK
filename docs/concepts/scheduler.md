@@ -148,13 +148,12 @@ and so is `constant`, whose content no declaration gives.
 
 A tick whose params do not cover it at its due time is queued
 withheld, and computed into scratch slots once they do, before any
-later tick. The gate on pending ticks is the depth while an output
-writes grains, whose grain in place stays open until its commit, and
-the hold ring's blocks when every output is audio, so an audio tick
-waiting for its fence or its params does not hold the next ones back.
-Above depth 1 `process` writes tick k's grain into staging buffer
-`k % depth`, which keeps the tick it was opened for, so a tick
-committed after later ones ran writes its own grain.
+later tick. The gate on pending ticks is one while an output writes
+grains, whose grain in place stays open until its commit, and the hold
+ring's blocks when every output is audio, so an audio tick waiting for
+its fence or its params does not hold the next ones back. Above depth 1
+`process` writes the tick's grain into a staging buffer, which is
+committed at the fence's answer, before the next tick computes.
 A replicated profile without a fence is refused when the lane is
 built.
 

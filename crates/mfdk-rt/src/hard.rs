@@ -28,9 +28,9 @@ pub trait Step<P> {
     /// committed or withheld, before the thread computes another, `next`
     /// being the start of the tick after it, TAI ns. It delays no commit
     /// and counts in no tick's compute, but the next tick computes once it
-    /// returns. A lane holding one tick, at depth 1 with a video, data or
-    /// event output, computes no tick before the one before it settled, so
-    /// this runs after every tick. An audio lane computes the next tick at
+    /// returns. A lane with a video, data or event output holds one tick at
+    /// every depth and computes no tick before the one before it settled,
+    /// so this runs after every tick. An audio lane computes the next tick at
     /// its due whether this one settled or not, so this runs after a tick
     /// that settled by then; above depth 1 a tick settles at the earliest
     /// at the next one's due. A tick the reducer halted is not computed,

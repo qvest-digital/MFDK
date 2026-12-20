@@ -1599,8 +1599,8 @@ pub struct Lane<'d, 'l, P, M> {
     pub(crate) pending: VecDeque<Pending>,
     /// The last pending tick [`ask`] passed.
     asked: Option<u64>,
-    /// The most ticks pending: the depth while an output holds grains,
-    /// the hold ring's blocks when every output is audio.
+    /// The most ticks pending: one while an output holds grains, the
+    /// hold ring's blocks when every output is audio.
     gate: usize,
     /// Every output is audio: the pull host's clock thread commits them.
     pub(crate) audio: bool,
@@ -1857,7 +1857,7 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
             anchor: first,
             pending: VecDeque::with_capacity(capacity),
             asked: None,
-            gate: if audio { capacity } else { usize::from(depth) },
+            gate: if audio { capacity } else { 1 },
             audio,
             overlong,
             handed,
@@ -2554,8 +2554,8 @@ fn output<'d, 'l>(
         _ => {
             let mut w = domain.grain_writer(&spec.def).map_err(Error::Output)?;
             if depth > 1 {
-                // One tick in flight: at most `depth` ticks are pending.
-                w.stage_depth(usize::from(depth)).map_err(Error::Output)?;
+                // One tick pending at a time: one staging grain.
+                w.stage_depth(1).map_err(Error::Output)?;
             }
             (Writer::Grains(Box::new(w)), 0)
         }
