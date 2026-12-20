@@ -124,13 +124,18 @@ pub fn refused(out: &Output, why: &str) {
 
 /// The body of a GET of `path` on the ops listener at `addr`.
 pub fn ops_get(addr: &str, path: &str) -> String {
+    ops_read(addr, path).unwrap()
+}
+
+/// [`ops_get`], or the error that stopped it.
+pub fn ops_read(addr: &str, path: &str) -> std::io::Result<String> {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(addr).unwrap();
-    s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
-        .unwrap();
+    let mut s = std::net::TcpStream::connect(addr)?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())?;
     let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
-    out.split_once("\r\n\r\n").unwrap().1.to_owned()
+    s.read_to_string(&mut out)?;
+    let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned());
+    body.ok_or_else(|| std::io::Error::other(format!("no body: {out}")))
 }
 
 /// The status of a GET of `path` on the ops listener at `addr`, or
@@ -755,12 +760,30 @@ impl<'s> Restarting<'s> {
         let mut alike = BTreeSet::new();
         let deadline = Instant::now() + Duration::from_secs(180);
         while alike.len() < 10 {
-            assert!(
-                Instant::now() < deadline,
-                "ticks all committed: {alike:?}, exits {:?}, said: {:#?}",
-                self.exits,
-                self.said
-            );
+            if Instant::now() >= deadline {
+                // Each engine's state as the set stalled, read off its
+                // newest ops listener.
+                let pages: Vec<String> = (self.said.iter())
+                    .map(|s| {
+                        let mut at = s
+                            .lines()
+                            .filter_map(|l| l.strip_prefix("mfdk: ops listener on "));
+                        let Some(addr) = at.next_back() else {
+                            return "no ops listener".to_owned();
+                        };
+                        let page = |p| ops_read(addr, p).unwrap_or_else(|e| e.to_string());
+                        format!(
+                            "/status: {}\n/metrics: {}",
+                            page("/status"),
+                            page("/metrics")
+                        )
+                    })
+                    .collect();
+                panic!(
+                    "ticks all committed: {alike:?}, exits {:?}, said: {:#?}, pages: {pages:#?}",
+                    self.exits, self.said
+                );
+            }
             self.tend();
             let joined = joiners
                 .iter()
