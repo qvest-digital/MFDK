@@ -1048,7 +1048,7 @@ fn every_engine_restarted_on_an_empty_store_forms_a_fresh_group() {
     let set = Set::new(3, false);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     assert!(
-        runtime.block_on(set.marker.claim()).unwrap(),
+        runtime.block_on(set.marker.claim(&set.inputs(0))).unwrap(),
         "the set started"
     );
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
