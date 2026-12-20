@@ -131,25 +131,30 @@ pub fn ops_get(addr: &str, path: &str) -> String {
 
 /// [`ops_get`], or the error that stopped it.
 pub fn ops_read(addr: &str, path: &str) -> std::io::Result<String> {
+    ops_response(addr, path).map(|(_, body)| body)
+}
+
+/// The status and body of a GET, preserving probe errors.
+pub fn ops_response(addr: &str, path: &str) -> std::io::Result<(u16, String)> {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(addr)?;
     s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())?;
     let mut out = String::new();
     s.read_to_string(&mut out)?;
-    let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned());
-    body.ok_or_else(|| std::io::Error::other(format!("no body: {out}")))
+    let invalid = || std::io::Error::other(format!("invalid response: {out:?}"));
+    let (head, body) = out.split_once("\r\n\r\n").ok_or_else(invalid)?;
+    let code = head
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|line| line.split_once(' '))
+        .and_then(|(code, _)| code.parse().ok())
+        .ok_or_else(invalid)?;
+    Ok((code, body.to_owned()))
 }
 
 /// The status of a GET of `path` on the ops listener at `addr`, or
 /// `None` once nothing answers there.
 pub fn ops_code(addr: &str, path: &str) -> Option<u16> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(addr).ok()?;
-    s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
-        .ok()?;
-    let mut out = String::new();
-    s.read_to_string(&mut out).ok()?;
-    out.get(9..12)?.parse().ok()
+    ops_response(addr, path).ok().map(|(code, _)| code)
 }
 
 /// A log line: one JSON object with the fields every record carries.

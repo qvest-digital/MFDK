@@ -200,9 +200,6 @@ fn a_domain_it_cannot_open_ends_the_process_with_75() {
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_producing_singleton_serves_its_metrics() {
-    use std::io::Write;
-    use std::net::TcpStream;
-
     let b = Booking::new("metrics");
     let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
     let lines = lines(&mut child);
@@ -211,15 +208,7 @@ fn a_producing_singleton_serves_its_metrics() {
         .lines()
         .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
         .unwrap_or_else(|| panic!("no ops listener in:\n{said}"));
-    let get = |path: &str| {
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
-            .unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        let (head, body) = out.split_once("\r\n\r\n").unwrap();
-        (head[9..12].parse::<u16>().unwrap(), body.to_owned())
-    };
+    let get = |path: &str| process::ops_response(addr, path).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let text = loop {
         let (code, text) = get("/metrics");
@@ -423,16 +412,9 @@ fn lone_engine_produces(libmxl: &Libmxl, set: &Set, name: &str) -> bool {
     let member = member_flow_id(FLOW, 0);
     let mut reader = None;
     let mut first = None;
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            let said = lines.iter().collect::<Vec<_>>().join("\n");
-            assert!(!said.lines().any(|l| l == "mfdk: ready"), "{name}: {said}");
-            assert!(
-                past_budget(status.code(), &said, false, false),
-                "{name}: {status}: {said}"
-            );
-            eprintln!("{name}: {said}");
-            return false;
+    let failure = loop {
+        if child.try_wait().unwrap().is_some() {
+            break Some("engine exited".to_owned());
         }
         assert!(
             Instant::now() < deadline,
@@ -451,20 +433,52 @@ fn lone_engine_produces(libmxl: &Libmxl, set: &Set, name: &str) -> bool {
         if r.grain(head).is_err() || head <= *first.get_or_insert(head) {
             continue;
         }
-        let Ok(body) = process::ops_read(&ops, "/status") else {
-            continue;
+        let body = match process::ops_response(&ops, "/status") {
+            Ok((200, body)) => body,
+            Ok((code, _)) => panic!("{name}: /status returned {code}"),
+            Err(e) => break Some(format!("/status: {e}")),
         };
         let status: serde_json::Value = serde_json::from_str(&body).unwrap();
         if status["lifecycle"] != "producing" {
             continue;
         }
-        let Some(code) = ops_code(&ops, "/readyz") else {
-            continue;
-        };
-        assert_eq!(code, 503, "{name}");
-        assert!(!lines.try_iter().any(|l| l == "mfdk: ready"), "{name}");
-        return true;
+        match process::ops_response(&ops, "/readyz") {
+            Ok((503, _)) => break None,
+            Ok((code, _)) => panic!("{name}: /readyz returned {code}"),
+            Err(e) => break Some(format!("/readyz: {e}")),
+        }
+    };
+    if let Some(error) = &failure {
+        // The listener can close just before a catch-up exit. Wait for
+        // that exit without issuing another request.
+        let until = Instant::now() + Duration::from_millis(100);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until, "{name}: {error}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        child.kill().unwrap();
     }
+    let status = child.wait().unwrap();
+    let said = lines.iter().collect::<Vec<_>>().join("\n");
+    assert!(
+        !said.lines().any(|l| l == "mfdk: ready"),
+        "{name}: {failure:?}\n{said}"
+    );
+    let Some(failure) = failure else {
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGKILL),
+            "{name}: {status}: {said}"
+        );
+        return true;
+    };
+    assert!(
+        past_budget(status.code(), &said, false, false),
+        "{name}: {failure}: {status}: {said}"
+    );
+    eprintln!("{name}: {failure}: {said}");
+    false
 }
 
 // An engine whose store belongs to a booking of another config hash, the
