@@ -34,13 +34,14 @@ mfdk-kind --descriptor FILE --library DIR --node-image REF \
 
 ## Running it
 
-A run needs Docker, kind, kubectl and helm; the `kind` job installs kind
-and helm at the `KIND_VERSION` and `HELM_VERSION` it names.
+A run needs Docker, kind, kubectl, helm, cargo, curl and yq; the `kind`
+job installs kind and helm at the `KIND_VERSION` and `HELM_VERSION` it
+names.
 `MFDK-KND-001` needs only the descriptor and the node image. From the
 checkout's root, with the node image the job pins:
 
 ```sh
-node=$(yq '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
+node=$(yq -r '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
 cargo run --locked -p mfdk-kind -- --case MFDK-KND-001 \
   --descriptor examples/timecode/mfdk.descriptor.json --node-image "$node"
 ```
@@ -59,8 +60,8 @@ mxl-k8s at the commit it pins as `MXL_K8S_REF`. Over the domain runtime
 of [Install](../guides/install.md#3-build-the-domain-runtime) step 3:
 
 ```sh
-node=$(yq '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
-ref=$(yq '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
+node=$(yq -r '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
+ref=$(yq -r '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 witness=ghcr.io/qvest-digital/mfdk-witness:$version
 images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"

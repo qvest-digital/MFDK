@@ -64,7 +64,7 @@ machine's arch and compares them with the committed ones, in the same
 image. timecode, gain and v210 have golden rows:
 
 ```sh
-image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
+image=$(yq -r '.jobs.golden.container' .github/workflows/ci.yml)
 docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mxl:ro" \
   -e CARGO_TARGET_DIR=/tmp/target -w /src "$image" sh -c \
   'git config --global --add safe.directory /src && cargo run -q --locked -p mfdk-cli -- \
