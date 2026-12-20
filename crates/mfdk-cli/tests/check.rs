@@ -213,7 +213,7 @@ fn a_provisional_mark_fails_only_where_decisions_are_required() {
 // and a released command whose entry changed, each fail. The golden step
 // names the same output change as an unintended change.
 #[test]
-fn a_change_since_the_release_without_a_version_bump_fails_the_keys_until_a_major_version() {
+fn a_change_since_the_release_fails_the_keys_and_a_major_version_passes_the_commands() {
     let tmp = repository();
     let dir = tmp.path();
     git(dir, &["tag", "v0.1.0"]);
@@ -261,6 +261,8 @@ fn a_change_since_the_release_without_a_version_bump_fails_the_keys_until_a_majo
         result(&report, "keys", Some("MFDK-KEY-003")),
         ("pass", "against v0.1.0")
     );
+    // An output changed at a released key fails at any version.
+    assert_eq!(result(&report, "keys", Some("MFDK-KEY-001")).0, "fail");
 }
 
 // With no remote, the merged rows are the local main's, and a review

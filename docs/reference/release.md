@@ -22,6 +22,7 @@ flowchart LR
 | `builder` | the `BUILDER` default of the function's `Dockerfile` | the [builder](images.md#builder) image the build uses and `mfdk-render` runs in |
 | `runtime` | the `RUNTIME` default of the function's `Dockerfile` | the runtime image the function's image starts from |
 | `directory` | `.` | the function's directory in the checkout |
+| `attest` | `true` | attest the index and the chart where the repository allows it ([Attestations](#attestations)) |
 | `source-artifact`, `images-artifact`, `local-registry` | `""`, `""`, `false` | for the MFDK's own test: the function directory and the images from artifacts, and a registry on `localhost:5000` |
 
 The caller grants `packages: write`, which the pushes need, and
@@ -91,11 +92,14 @@ job of its own, the one granted `contents: write`.
 
 `publish` attests the index and the chart with `actions/attest`: a SLSA
 build provenance attestation per subject, signed through Sigstore and
-stored with the repository's attestations. A private repository on a
-GitHub plan without attestations, and a pull request from a fork, skip
-them; the run does not tell the plan, so every private repository
-skips. The output `attested` says whether they were made. The signer is
-the reusable workflow:
+stored with the repository's attestations. A private repository, a
+pull request from a fork and a run with `attest` false skip them: a
+private repository has attestations only on some GitHub plans, which
+the run cannot tell, and a fork's pull request gets no OIDC token. The
+output `attested` says whether they were made. The signer is
+`function-release.yml` at the commit the caller pins, not at a
+`refs/tags/v*` ref until the MFDK cuts releases, so
+`--signer-workflow` checks the workflow's path only:
 
 ```sh
 gh attestation verify oci://<image>@<digest> --repo <owner>/<repository> \
@@ -130,8 +134,11 @@ containerd at it for `localhost:5000`, and runs `helm install` of the
 pushed chart with its default mode, an MXL volume and a flow per output.
 With `rt.smt=false`, the engine requests three CPUs and leaves one for
 system pods.
-It first verifies the attestations of the index and the chart with
-`gh attestation verify` against `function-release.yml` as the signer.
+On a release-please PR it first verifies the attestations of the index
+and the chart with `gh attestation verify` against
+`function-release.yml` as the signer. `release-test` attests only
+there, `attest` false elsewhere: each attestation of a public
+repository is a permanent entry in Sigstore's public transparency log.
 It passes when the release's StatefulSets have rolled out and its pods
 are ready.
 

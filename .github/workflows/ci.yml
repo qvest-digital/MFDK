@@ -933,6 +933,9 @@ jobs:
       source-artifact: release-scaffold
       images-artifact: release-images
       local-registry: true
+      # Each attestation of a public repository is a permanent entry in
+      # Sigstore's public transparency log, so only a release PR makes one.
+      attest: ${{ startsWith(github.head_ref, 'release-please--') }}
 
   # The refusals of function-release.yml's setup and publish scripts: a
   # platform without a runner, an image outside ghcr.io, a missing image,
@@ -1055,7 +1058,7 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/function-release.yml"
           done
       - if: needs.release-test.outputs.attested != 'true'
-        run: echo "::notice::no attestations to verify, as in a pull request from a fork"
+        run: echo "::notice::no attestations to verify, since release-test attests only on a release-please PR from this repository"
 
       - name: Install
         env:

@@ -180,6 +180,10 @@ jobs:
         run: |
           set -eu
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/notes.md"
+          # A re-run finds the line already there.
+          if grep -q '^Change class from the previous release:' "$RUNNER_TEMP/notes.md"; then
+            exit 0
+          fi
           printf '\nChange class from the previous release: `%s`\n' "$CHANGE" >> "$RUNNER_TEMP/notes.md"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
 ==> .dockerignore <==
