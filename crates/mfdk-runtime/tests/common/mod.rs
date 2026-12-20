@@ -120,6 +120,10 @@ pub struct Set {
     /// start, and the inputs it finds on the default floor.
     pub starting: Timing,
     pub default_floor: Vec<String>,
+    /// The timing slot `k`'s inputs give it: what its contact core holds
+    /// until the log gives one, and what a read of them gives a `Restart`
+    /// it leads that finds no marker ([`Set::inputs`]).
+    pub local: fn(u32) -> Timing,
 }
 
 impl Set {
@@ -158,6 +162,16 @@ impl Set {
             raise: None,
             starting: TIMING,
             default_floor: Vec::new(),
+            local: |_| TIMING,
+        }
+    }
+
+    /// What a read of slot `k`'s inputs gives, as the supervisor gives it
+    /// to [`Replica::read_inputs`].
+    pub fn inputs(&self, k: u32) -> mfdk_replica::kube::Starting {
+        mfdk_replica::kube::Starting {
+            timing: (self.local)(k),
+            default_floor: self.default_floor.clone(),
         }
     }
 
@@ -251,7 +265,7 @@ impl Set {
         let setup = Setup {
             replica: &replica,
             descriptor: &descriptor,
-            timing: TIMING,
+            timing: (self.local)(k),
             first_read: Box::new(|| {
                 Ok(mfdk_replica::kube::Starting {
                     timing: self.starting,

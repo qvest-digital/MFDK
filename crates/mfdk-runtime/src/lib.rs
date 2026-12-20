@@ -958,6 +958,18 @@ where
             None => Ok(read),
         }
     };
+    // A read of every input that waits for no flow, for a `Restart` that
+    // finds no bootstrap marker: an absent input takes the default floor.
+    let read_inputs = || {
+        let read = |flow: &str| domain.flow_def(flow).ok();
+        let (rbg, wait) = ((rate, block, guard), |_: &[&str]| false);
+        let (m, default_floor) = starting_margin(&inputs, &followed, rbg, read, wait);
+        let timing = replica::floor(&booking.descriptor, m, tau, !continuous)?;
+        Some(Starting {
+            timing,
+            default_floor,
+        })
+    };
     // Each input's floor source in `/status`, from the default-floor
     // inputs and the definition of the flow it reads: a replica's from
     // its log, a singleton's from the domain.
@@ -1049,6 +1061,7 @@ where
                 None => {
                     obs.health.start(0);
                     loop {
+                        r.read_inputs(read_inputs);
                         if let Some(t) = r.commands.get().observed().starting {
                             break t;
                         }
@@ -2124,6 +2137,7 @@ where
             let mut verified = true;
             let mut voters = Vec::new();
             if let Some((r, _)) = &replica {
+                r.read_inputs(read_inputs);
                 let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
                 if withdrawn != was_withdrawn {
                     let msg = if withdrawn { "withdrawn" } else { "resumed" };

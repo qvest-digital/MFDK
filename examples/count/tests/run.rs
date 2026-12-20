@@ -63,7 +63,9 @@ fn engines_that_join_by_replay_commit_the_same_count() {
 // again on fresh stores, and with the third, which kept the old group,
 // form a new group by restart empty. Its `Restart` names a start tick
 // every engine knows before it prepares that tick, so each resets its
-// count there, and from then on all three commit the same grains.
+// count there, and from then on all three commit the same grains. No
+// bootstrap marker outlives a process outside a cluster, so the
+// `Restart` carries the cause `first_start`, which exports no timestamp.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_set_that_lost_its_majority_restarts_empty_and_commits_alike() {
@@ -87,7 +89,8 @@ fn a_set_that_lost_its_majority_restarts_empty_and_commits_alike() {
         run.said[k].clear();
     }
     // An engine restarted since says the address it listens on now last;
-    // one between a restart and its listener answers nothing yet.
+    // one between a restart and its listener answers nothing yet. Whether
+    // it exports a restart empty's timestamp of any cause.
     let restarted = |said: &str| {
         use std::io::{Read, Write};
         let mut at = said
@@ -97,17 +100,18 @@ fn a_set_that_lost_its_majority_restarts_empty_and_commits_alike() {
         s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").ok()?;
         let mut page = String::new();
         s.read_to_string(&mut page).ok()?;
-        let at = page.lines().find_map(|l| {
-            l.strip_prefix(RESTARTED)?
-                .strip_prefix("{cause=\"majority_lost\"} ")
-        })?;
-        Some(at.parse::<f64>().unwrap() > 0.0)
+        let mut at = page.lines().filter_map(|l| {
+            let at = l.strip_prefix(RESTARTED)?.split_once("} ")?.1;
+            Some(at.parse::<f64>().unwrap())
+        });
+        Some(at.any(|at| at > 0.0))
     };
+    let formed = "mfdk: restart empty: formed a new group";
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !run.said.iter().all(|s| restarted(s) == Some(true)) {
+    while !run.said.iter().any(|s| s.contains(formed)) {
         assert!(
             Instant::now() < deadline,
-            "every engine restarted empty, exits {:?}, said: {:#?}",
+            "a restart empty formed, exits {:?}, said: {:#?}",
             run.exits,
             run.said
         );
@@ -119,6 +123,9 @@ fn a_set_that_lost_its_majority_restarts_empty_and_commits_alike() {
     let mxl = Mxl::new(&libmxl);
     let from = mxl.first_index_from(Rate::new(50, 1).unwrap(), mxl.now());
     run.join_and_commit_alike(&[], from);
+    for said in &run.said {
+        assert_eq!(restarted(said), Some(false), "said: {said}");
+    }
     run.end();
 }
 

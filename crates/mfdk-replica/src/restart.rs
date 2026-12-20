@@ -143,6 +143,10 @@ pub enum Cause {
     MajorityLost,
     /// Every slot runs a pod that never held one.
     AllRestarted,
+    /// The leader found no bootstrap marker, so it read the set's
+    /// starting values from its inputs as a first start does: no
+    /// timestamp is exported and no alert fires.
+    FirstStart,
 }
 
 impl Cause {
@@ -151,6 +155,7 @@ impl Cause {
         match self {
             Cause::MajorityLost => "majority_lost",
             Cause::AllRestarted => "all_restarted",
+            Cause::FirstStart => "first_start",
         }
     }
 }
