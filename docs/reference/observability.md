@@ -86,7 +86,7 @@ each change of what it answers:
 ```mermaid
 stateDiagram-v2
     [*] --> not_ready
-    not_ready --> ready: ready, a replica with a majority of the booked voters
+    not_ready --> ready: ready, a replica with a majority of the configured voters
     ready --> unhealthy: not ready, or a replica out of majority contact
     unhealthy --> ready: healthy again
     unhealthy --> out: unhealthy for T_unready, 5 s
@@ -111,7 +111,7 @@ histogram, 19 series (16 buckets, `+Inf`, sum and count). The registry
 reads it at build time and refuses a
 series it does not list, a label it does not give the series, or a value
 outside a label's closed set. A label whose schema entry is a source,
-such as `output`, takes the booking's port names.
+such as `output`, takes the instance's port names.
 
 Each input adds 10 series on a singleton and 23 on a replica. The
 replica's `mfdk_input_lateness_ratio` adds 11 buckets, a sum and a

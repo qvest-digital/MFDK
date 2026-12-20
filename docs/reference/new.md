@@ -104,7 +104,7 @@ the variable, which both cells and the `ci` job then run in.
 | `.github/release-please-*.json`, `renovate.json` | release-please, tags `v<version>`, and Renovate |
 | `rust-toolchain.toml` | the MFDK's toolchain |
 
-The profile offers the singleton, lockstep N and 2 + W by the booking's
+The profile offers the singleton, lockstep N and 2 + W by the instance's
 `redundancy` keys, with the singleton as default and N = 3, and is
 marked provisional: `Profile::per_booking(Mode::Lockstep).provisional()
 .witness()`.

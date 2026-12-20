@@ -75,7 +75,7 @@ pub struct Booking<F: Component> {
     pub domain: PathBuf,
     /// The replica of a lockstep or 2 + W booking; `None` for a singleton.
     pub replica: Option<Replica>,
-    /// The booking's config hash, which binds a singleton's journal.
+    /// The instance's config hash, which binds a singleton's journal.
     pub config_hash: [u8; 32],
     /// The extension pins of the lock, by extension.
     pub pins: BTreeMap<String, ExtensionPin>,

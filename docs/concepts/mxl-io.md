@@ -192,7 +192,7 @@ A replica writes only its own member flow of each output. Its id is
 uuidv5(8ff3673d-e110-4192-97ee-847aa91e0b3c, <output flow id> NUL "replica-" <slot>)
 ```
 
-with the output flow id hashed as the booking spells it, as the library
+with the output flow id hashed as the instance spells it, as the library
 chart hashes it for the output's redundancy set. `check_listed`
 recomputes a list of member flow ids and refuses one shorter than the
 engines or an id that is not its slot's; extras serve a larger mode and
@@ -263,11 +263,11 @@ taken over keeps the definition it was created from, the other
 writer's W and E included, for as long as it exists.
 
 An output's geometry comes from its descriptor entry: each dimension a
-literal or a parameter the booking sets, or, for a followed geometry,
+literal or a parameter the instance sets, or, for a followed geometry,
 the width, height, interlace mode and colorimetry of the input's
 committed flow definition. A definition without a transfer
 characteristic is SDR, as IS-04 defaults it. The rate is never
-followed. A parameter the booking does not set is a configuration
+followed. A parameter the instance does not set is a configuration
 error. A video input with a static frame cap is not opened on a flow
 whose width or height is above it, and a followed geometry does not
 resolve from such a flow, so a following output's ring, sized at the

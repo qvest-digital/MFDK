@@ -133,7 +133,7 @@ cover it, so an engine whose reducer knew the entry by its step for i
 resets at i, never in the past. One whose reducer stepped i first resets
 nothing: its params are the set's from its next step, and a class-3
 replica stays unbuilt and joins by a core from an engine that reset at
-i. A late class-1 replica runs on the booking's params, which after a
+i. A late class-1 replica runs on the instance's params, which after a
 restart empty are the others' up to the first command's tick: the
 leader stamps no command before i while the entry is pending.
 
@@ -182,8 +182,9 @@ input observation -----------^                        |
 - A start replays the snapshot, `journal.snapshot`, then the entries above
   it. A frame cut short or failing its check at the end is a torn write
   and is cut off; one before the end is damage to entries already
-  answered, and the start fails. The journal carries the booking's config hash in
-  `MFDK_STORE/config`; a journal of another hash is refused, exit 78.
+  answered, and the start fails. The journal carries the instance's
+  config hash in `MFDK_STORE/config`; a journal of another hash is
+  refused, exit 78.
 - At 4096 entries or 6 MiB above the snapshot, the state is written to a
   new snapshot, synced and renamed over the old one. Only then is the
   journal cut back to the entries from the oldest command whose tick is

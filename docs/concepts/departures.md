@@ -43,7 +43,7 @@ all departing or `Unknown`.
 
 | class | from | gate | hands over | asks for a `Departure` |
 |---|---|---|---|---|
-| stop | `spec.replicas` 0, StatefulSet or booking deleting | no | no | no |
+| stop | `spec.replicas` 0, StatefulSet or instance deleting | no | no | no |
 | roll | revision not the StatefulSet's update revision | yes | yes | yes |
 | all departing | every other engine voter reports departing, outside a roll | no | no | no |
 | scale-in | ordinal at or above `spec.replicas` | no | yes | yes, then the voter is removed |

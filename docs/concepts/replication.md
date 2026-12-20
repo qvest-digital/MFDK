@@ -67,7 +67,7 @@ metadata. A voter builds one only when asked, off the state machine's
 task, so a snapshot can be installed while one is being built. The store
 never replaces a snapshot with an older one, by last log id.
 
-A snapshot whose state does not decode, or that belongs to a booking of
+A snapshot whose state does not decode, or that belongs to an instance of
 another config hash, is refused: at start, with exit code 78; at
 install, the store is left as it was and marked refused, openraft
 stops, and the replica exits 78. [Joins](joins.md) covers what a
@@ -181,7 +181,7 @@ the rules and their reports while its frames still carry that epoch.
 A group that keeps a quorum never restarts: a voter that loses its
 store rejoins it as a new incarnation. When a majority of a group's
 voters lose their stores at once, the set restarts empty from its
-booking under a new epoch. `mfdk_replica::restart` holds the rules,
+instance under a new epoch. `mfdk_replica::restart` holds the rules,
 fed each slot's latest report received since the slot's contact last
 broke:
 
@@ -199,7 +199,7 @@ broke:
    the replica sent after it saw that half lost, reporting neither a
    newer configuration nor leading. Leading here is the Raft role, with
    or without a quorum; rule 4 reads leading within a quorum.
-4. Restart. An empty engine that heard every other slot of the booking
+4. Restart. An empty engine that heard every other slot of the instance
    and some group epoch, or slot 0 on an empty store that found the
    bootstrap marker, proposes an epoch: the highest epoch it heard
    plus an increment in [1, 2^32], proposed again above every epoch
@@ -298,7 +298,7 @@ withdrawn from tick 0, and a naming may pick it (`replica.rebuilt`).
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.
 Its apply point is `2g + w` past that instant, and no earlier than the
-booking's write-ahead (`timing.aheadMs`) plus the larger of one lead cap
+instance's write-ahead (`timing.aheadMs`) plus the larger of one lead cap
 and `2g + w` after the leader writes the entry: the lead cap so the
 entry commits before any reducer steps the tick it names, ahead of the
 clock by the write-ahead, and `2g + w` so no index the old group wrote
@@ -328,7 +328,7 @@ the start tick.
 
 An engine that knows the entry late is withheld until it joins when its
 function is class 3, as it is unbuilt until then. A class-1 engine runs
-on the booking's params until it knows the entries, and after a restart
+on the instance's params until it knows the entries, and after a restart
 empty those are every engine's params up to the first command's tick. A
 command it learns past its apply point is a late commit like any other.
 A survivor still on an older group's params produces other units, and
@@ -344,7 +344,7 @@ the add would draw a fresh engine into a group with no quorum.
 A witness leader replaces none, since it knows no engine's log address
 to dial the new one at. A replica counts as leading only while it holds
 its quorum, since openraft does not step down a leader that lost it, and
-while its newest configuration names a majority of the booking's slots
+while its newest configuration names a majority of the instance's slots
 as voters, which slot 0's of itself alone at a first start does not; its
 quorum gate, which runs the turn that adds and promotes learners, is not
 changed by that.

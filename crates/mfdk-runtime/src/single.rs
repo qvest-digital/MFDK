@@ -62,7 +62,7 @@ pub struct Start<'a> {
     pub timing: Timing,
     pub tick_rate: Rate,
     pub tau: u64,
-    /// The booking's config hash: a journal of another one is refused.
+    /// The instance's config hash: a journal of another one is refused.
     pub config_hash: [u8; 32],
     /// The inputs an output takes its geometry from.
     pub followed: Vec<u16>,

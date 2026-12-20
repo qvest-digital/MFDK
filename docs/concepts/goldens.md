@@ -61,10 +61,10 @@ A scenario is `tests/golden/<name>.json` in the function's crate:
 ```
 
 `config` holds parameters that differ from their defaults, `members`
-the port names booked for each family by family name, `inputs` a synth
+the port names configured for each family by family name, `inputs` a synth
 per input, a family member by its port name, and `commands` each
 command at an index within the range, with its arguments in the codec's
-encoding. Only `range` is required. Members resolve as a booking's do,
+encoding. Only `range` is required. Members resolve as an instance's do,
 so a family outside its cardinality or a name no family of its
 direction takes is refused.
 
