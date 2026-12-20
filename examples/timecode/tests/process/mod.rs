@@ -36,6 +36,14 @@ use tokio_rustls::rustls::crypto::ring;
 
 use super::{DIR, FLOW, NAME, PORT, bin};
 
+/// Creates the MXL domain at `dir` with a flow history of 280 ms: at
+/// libmxl's default 200 ms, a 25p reader's start exits 78 `history_short`.
+fn domain(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    let options = r#"{"urn:x-mxl:option:history_duration/v1.0":280000000}"#;
+    fs::write(dir.join("options.json"), options).unwrap();
+}
+
 /// A booking as the chart hands it over, in a directory of its own.
 pub struct Booking {
     pub dir: PathBuf,
@@ -47,7 +55,7 @@ impl Booking {
         let dir = PathBuf::from(format!("/dev/shm/mfdk-{NAME}-{}-{name}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("config")).unwrap();
-        fs::create_dir_all(dir.join("mxl")).unwrap();
+        domain(&dir.join("mxl"));
         let descriptor = fs::read(Path::new(DIR).join("mfdk.descriptor.json")).unwrap();
         let mut booking = Booking {
             env: vec![
@@ -233,7 +241,7 @@ impl Set {
     pub fn new(name: &str, engines: u32, witness: bool) -> Set {
         let dir = PathBuf::from(format!("/dev/shm/mfdk-{NAME}-{}-{name}-set", process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("mxl")).unwrap();
+        domain(&dir.join("mxl"));
         pki(&dir);
         let slots = (0..engines).map(|k| k.to_string());
         let slots: Vec<String> = slots.chain(witness.then(|| witness::SLOT.into())).collect();

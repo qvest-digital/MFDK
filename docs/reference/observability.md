@@ -45,11 +45,15 @@ The chart's startup, readiness and liveness probes read `/startupz`,
 100 ms, the witness after each turn. A reader of `/status` ignores a
 field it does not know. An engine's page carries its build, in a set
 with the config hash it joins under, `build.configHash`, its RT set-up,
-clock, outputs and, in a set, its replica state, and while a followed
+clock, outputs, inputs and, in a set, its replica state, and while a followed
 input holds its lane unbuilt or the lane builds the start hold,
 `startHold`, its reason `inputs_pending`, `lane_building` or, for an
 engine whose build failed after the lane started on the others,
-`opening`; the witness's its role, indices, timing in force, log bytes
+`opening`. Each input names its state, `live`, `filled`, `refused` or
+`unconfigured`, from the tick the lane took it at, and once committed
+its flow's readable history, `historyNs`, and the upstream's earliest
+commit its definition carries, `earliestCommitNs`. The witness's page
+carries its role, indices, timing in force, log bytes
 against the cap, whether it is late or still measuring w, and per engine
 its snapshot index and whether it is in contact. `/delivering` and
 `/replicas` have no schema yet, and
@@ -98,7 +102,7 @@ such as `output`, takes the booking's port names.
 | build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while a followed input holds the lane unbuilt (`inputs_pending`) or from the recorded build until every output wrote its first tick (`lane_building`) |
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
-| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total` |
+| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state |
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | timing | `mfdk_replica_raise_refused_total{field="margin_ceiling"}`, raises entered only up to the raise allowance, and `mfdk_replica_raise_capped`, 1 while the requirement exceeds it, in every profile ([scheduler](../concepts/scheduler.md)) |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
@@ -196,7 +200,7 @@ runtime leaves it as the environment gives it.
 | `replica.roll_passed`, `replica.roll_refused` | info, error | the roll gate lets the upgrade roll, or refuses it; `code` |
 | `input.margin` | info | a singleton raised its margin for an input |
 | `input.unopened` | warn | an input's flow was not opened |
-| `input.refused` | warn | the input does not take its committed flow, or a followed input's flow is refused while it holds the lane unbuilt, once per flow; `input` and `reason` |
+| `input.refused` | warn | the input does not take its committed flow, or a followed input's flow is refused while it holds the lane unbuilt, once per flow; or its committed history became short of its reader's need, reason `history_short` with `history_ns` and `need_ns`; `input` and `reason` |
 | `output.write_failed` | warn | the first failed write of a run |
 | `tick.gap` | warn | ticks not computed |
 | `clock.stepped` | warn | the clock stepped |
@@ -292,6 +296,7 @@ itself, so the scrape renames none.
 | `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
+| `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |

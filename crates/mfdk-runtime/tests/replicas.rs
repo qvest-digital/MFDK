@@ -185,6 +185,38 @@ fn three_lockstep_engines_form_a_set() {
 // without slot 0. Slot 0 grows the set through a joint configuration
 // whose old half is slot 0 alone: two engines whose newest one is that
 // never elect once slot 0 stops.
+// Only slot 0 that created the bootstrap marker takes its start for the
+// set's first. The other slots start on empty stores too, and so does a
+// pod replaced under the running set: taken for first starts, an input
+// whose ring history is short would exit 78 on each of them, and the pod
+// would restart into the same refusal for good.
+#[test]
+fn only_slot_0_creating_the_marker_starts_the_set() {
+    let set = Set::new(3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let starts: Vec<bool> = replicas.iter().map(|r| r.starts).collect();
+    assert_eq!(starts, [true, false, false]);
+
+    replicas.pop().expect("slot 2").stop();
+    std::fs::remove_dir_all(set.path("2")).unwrap();
+    // The listeners close as the stopped runtime's tasks drop.
+    let deadline = Instant::now() + STUCK;
+    let replaced = loop {
+        match set.engine(2, [7; 32]) {
+            Ok(r) => break r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !replaced.starts,
+        "a replaced slot took its start for the set's first"
+    );
+    replaced.stop();
+    replicas.into_iter().for_each(Replica::stop);
+}
+
 #[test]
 fn a_formed_set_holds_one_half_on_a_majority() {
     let set = Set::of("unbounded", 3, false);

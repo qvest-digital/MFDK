@@ -6,6 +6,7 @@
 //! ```text
 //! observed at T(k), per input:
 //!   InputFlow in force -> judge(digest, carried, own) -> refused: Absent
+//!   InputHistory in force below the reader's need ----> Absent
 //!   InputLiveness down ------------------------------> Filled(fill)
 //!   else ---------------------------------------------> Live
 //!   state or judged flow differs from the last pushed -> Change { from: k }
@@ -13,17 +14,16 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use mfdk_describe::describe::{FlowDef, Refuse};
 use mfdk_describe::tick::InputState;
-use mfdk_mxl::flow::Essence;
+use mfdk_mxl::flow::{Essence, lateness};
 use mfdk_obs::log::{self, events};
 use mfdk_replica::entry::Body;
-use mfdk_replica::observe::Liveness;
-use mfdk_replica::observe::Observed;
+use mfdk_replica::observe::{Liveness, Observed, RESYNC_NS};
 use mfdk_rt::accept::{Judged, Refusal, judge};
 use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Change, Feeder, Flow, W_ARM_NS};
@@ -31,10 +31,81 @@ use mfdk_rt::schedule::Schedule;
 use mfdk_time::IndexMath;
 use serde_json::json;
 
-use crate::arrivals::{Seen, own, records};
+use crate::arrivals::{Seen, own, records, span_ns};
+use crate::exit::Exit;
 
 /// How often the singleton's input loop looks at the clock.
 const POLL: Duration = Duration::from_millis(5);
+
+/// What a reader of an input needs of its flow's readable history
+/// besides the input's own terms: the margin M in force, the declared
+/// compute C and the catch-up budget, in ns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fit {
+    pub m: u64,
+    pub compute: u64,
+    pub catch_up: u64,
+}
+
+impl Fit {
+    /// The fit of `schedule`'s lane at the margin `m`.
+    pub fn new<M: IndexMath>(schedule: &Schedule<M>, m: u64) -> Fit {
+        Fit {
+            m,
+            compute: schedule.timing().compute,
+            catch_up: schedule.budget().saturating_mul(schedule.tick_ns()),
+        }
+    }
+
+    /// The readable history the reader of `spec` needs,
+    /// `M + d + C + catch-up + 50 ms - E_up`: its read lag behind the
+    /// input's index, M and the content offset d, the compute, the
+    /// catch-up budget and the resync budget, less the upstream's
+    /// earliest commit E_up, signed, from the tag of `def`, the flow's
+    /// definition, and 0 without it. The head runs E_up ahead of the
+    /// clock's index, so a pass-through chain uses up no history.
+    pub fn need(&self, spec: &InputSpec, def: Option<&str>) -> u64 {
+        let e_up = def.and_then(lateness).map_or(0, |(_, e)| e);
+        let lag = [
+            span_ns(spec.offset, spec.rate),
+            self.compute,
+            self.catch_up,
+            RESYNC_NS,
+        ]
+        .into_iter()
+        .fold(self.m, u64::saturating_add);
+        (i128::from(lag) - i128::from(e_up)).clamp(0, i128::from(u64::MAX)) as u64
+    }
+}
+
+/// The set's first start's history fit: an input of `specs` whose flow's
+/// readable history in ns, which `read` gives with the flow's definition,
+/// is short of what its reader needs at `fit` refuses the start, exit 78
+/// `history_short`. An input without a flow is not tested.
+pub fn history_short(
+    specs: &[InputSpec],
+    fit: Fit,
+    read: impl Fn(&InputSpec) -> Option<(u64, String)>,
+) -> Result<(), Exit> {
+    for spec in specs {
+        let Some((have, def)) = read(spec) else {
+            continue;
+        };
+        let need = fit.need(spec, Some(&def));
+        if have < need {
+            let e_up = lateness(&def).map_or(0, |(_, e)| e);
+            return Err(Exit::refused(format!(
+                "history_short: input {}: its flow holds {} us of readable history, \
+                 its reader needs {} us at the upstream's earliest commit {} us",
+                spec.name,
+                have / 1000,
+                need / 1000,
+                e_up / 1000
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Per input, the state and judged flow pushed last; the changes to push.
 pub struct InputChanges {
@@ -45,6 +116,8 @@ pub struct InputChanges {
     judged: Vec<Option<(u64, Judged)>>,
     /// Per input, the video essences of the outputs that follow it.
     followed: Vec<Vec<Essence>>,
+    /// Per input, whether its history in force was below its need.
+    short: Vec<bool>,
     pending: VecDeque<Change>,
 }
 
@@ -57,6 +130,7 @@ impl InputChanges {
             last,
             judged: vec![None; specs.len()],
             followed: vec![Vec::new(); specs.len()],
+            short: vec![false; specs.len()],
             specs,
             pending: VecDeque::new(),
         }
@@ -73,13 +147,17 @@ impl InputChanges {
     /// `own` is this replica's definition of each input's flow, `accept`
     /// the function's for an input. A committed digest is judged until a
     /// definition of it judges it, and that judgment holds until another
-    /// digest is committed. Returns the refusals of the judgments made.
+    /// digest is committed. An input whose history in force is below what
+    /// its reader needs at `fit` is refused too, alike on every replica
+    /// from the committed history and flow, and logged once each time it
+    /// becomes so. Returns the refusals of the judgments made.
     pub fn at(
         &mut self,
         observed: &Observed,
         (k, start): (u64, u64),
         own: &[Option<String>],
         accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
+        fit: Fit,
     ) -> Vec<(usize, Refusal)> {
         let mut refusals = Vec::new();
         for (i, spec) in self.specs.iter().enumerate() {
@@ -103,8 +181,23 @@ impl InputChanges {
                 });
             }
             let judged = self.judged[i].as_ref().map(|(_, j)| j);
+            let def = committed.and_then(|f| f.definition.as_deref());
+            let need = fit.need(spec, def);
+            let history = observed.history_at(input, start);
+            let short = history.filter(|&h| h < need);
+            if let Some(o) = crate::obs::get() {
+                o.input_history(i, history, def.and_then(lateness).map(|(_, e)| e));
+            }
+            if short.is_some() && !self.short[i] {
+                log::log(
+                    events::INPUT_REFUSED,
+                    &format!("input {input} does not take its committed flow: history_short"),
+                    json!({"input": input, "reason": "history_short", "history_ns": short, "need_ns": need}),
+                );
+            }
+            self.short[i] = short.is_some();
             let state = match (
-                judged.is_some_and(|j| j.refused.is_some()),
+                judged.is_some_and(|j| j.refused.is_some()) || short.is_some(),
                 observed.live_at(input, start),
             ) {
                 (true, _) => InputState::Absent,
@@ -115,6 +208,9 @@ impl InputChanges {
             let (last_state, last_flow) = &mut self.last[i];
             if state == *last_state && flow == *last_flow {
                 continue;
+            }
+            if let Some(o) = crate::obs::get() {
+                o.input_change(i, state, k);
             }
             self.pending.push_back(Change {
                 from: k,
@@ -284,21 +380,24 @@ impl LogOfOne {
         now: u64,
         (k, start): (u64, u64),
         accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
+        fit: Fit,
     ) -> Vec<(usize, Refusal)> {
         self.observe(seen, now, start);
         let own: Vec<Option<String>> = seen.iter().map(|s| s.def.clone()).collect();
-        self.changes.at(&self.observed, (k, start), &own, accept)
+        self.changes
+            .at(&self.observed, (k, start), &own, accept, fit)
     }
 }
 
 /// A singleton's input loop, from tick `first` until `stop`: once tick
 /// k is within [`W_ARM_NS`] of its start by `clock`, appends what `seen`
-/// holds to `log`, pushes the input changes it queued and covers k.
+/// holds to `log`, pushes the input changes it queued and covers k. The
+/// lane's margin in force is `margin`.
 pub fn run<P, M: IndexMath>(
     mut log: LogOfOne,
     mut feeder: Feeder<P>,
     seen: &Mutex<Vec<Seen>>,
-    (schedule, first): (&Schedule<M>, u64),
+    (schedule, first, margin): (&Schedule<M>, u64, &AtomicU64),
     accept: impl Fn(&InputSpec, &FlowDef) -> Result<(), Refuse>,
     clock: impl Fn() -> u64,
     stop: &AtomicBool,
@@ -318,7 +417,8 @@ pub fn run<P, M: IndexMath>(
             }
         }
         let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        log_refusals(log.append(&seen, clock(), (k, start), &accept));
+        let fit = Fit::new(schedule, margin.load(Ordering::Acquire));
+        log_refusals(log.append(&seen, clock(), (k, start), &accept, fit));
         while let Some(change) = log.changes.next() {
             // Only a full ring refuses it: k is not covered yet.
             if feeder.change(change.clone()).is_err() {
@@ -459,7 +559,7 @@ mod tests {
         observed.apply(&liveness(true, 300));
         let mut inputs = InputChanges::new(vec![spec("in")]);
         let mut at = |k, start| {
-            let refusals = inputs.at(&observed, (k, start), &[None], takes);
+            let refusals = inputs.at(&observed, (k, start), &[None], takes, Fit::default());
             assert_eq!(refusals, []);
             changes(&mut inputs)
         };
@@ -498,7 +598,13 @@ mod tests {
             _ => Ok(()),
         };
         let mut inputs = InputChanges::new(specs.clone());
-        let refusals = inputs.at(&observed, (2, 100), &[None, None, None], accept);
+        let refusals = inputs.at(
+            &observed,
+            (2, 100),
+            &[None, None, None],
+            accept,
+            Fit::default(),
+        );
         let judged = judge(&specs[0], digest(&d), Some(&d), None, &[], |_| Ok(()));
         let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
         assert_eq!(refusals, [(1, refused)]);
@@ -517,14 +623,20 @@ mod tests {
             ]
         );
         assert_eq!(
-            inputs.at(&observed, (3, 200), &[None, None, None], accept),
+            inputs.at(
+                &observed,
+                (3, 200),
+                &[None, None, None],
+                accept,
+                Fit::default()
+            ),
             []
         );
         assert_eq!(changes(&mut inputs), []);
         // The replica's own flow of the committed digest judges it.
         let mut inputs = InputChanges::new(specs);
         let own = [None, None, Some(d.clone())];
-        inputs.at(&observed, (2, 100), &own, accept);
+        inputs.at(&observed, (2, 100), &own, accept, Fit::default());
         assert_eq!(changes(&mut inputs)[2].flow, Some(judged.flow));
     }
 
@@ -548,7 +660,13 @@ mod tests {
         let refused = Refusal::Accept(Refuse::new("odd_frame_width"));
         let mut inputs = InputChanges::new(vec![spec("picky")]);
         let mut at = |k, own: Option<&String>| {
-            let refusals = inputs.at(&observed, (k, k * 100), &[own.cloned()], refuse);
+            let refusals = inputs.at(
+                &observed,
+                (k, k * 100),
+                &[own.cloned()],
+                refuse,
+                Fit::default(),
+            );
             (refusals, changes(&mut inputs))
         };
         let judged = |d: &str| judge(&spec("picky"), digest(d), Some(d), None, &[], |_| Ok(()));
@@ -630,12 +748,18 @@ mod tests {
         let seen = |readable| {
             [Seen {
                 def: Some(d.clone()),
-                history_ns: 40 * MS,
+                history_ns: 180 * MS,
                 readable,
             }]
         };
         let mut append = |readable, now, k| {
-            let refusals = log.append(&seen(readable), now, (k, k * 20 * MS), takes);
+            let refusals = log.append(
+                &seen(readable),
+                now,
+                (k, k * 20 * MS),
+                takes,
+                Fit::default(),
+            );
             assert_eq!(refusals, []);
             changes(&mut log.changes)
         };
@@ -654,6 +778,117 @@ mod tests {
         assert_eq!(append(true, 80 * MS, 4), []);
         assert_eq!(append(true, 139 * MS, 5), []);
         assert_eq!(append(true, 140 * MS, 6), [change(6, live, None)]);
+    }
+
+    /// A definition carrying the upstream's write lateness and earliest
+    /// commit `e` ns.
+    fn tagged(e: i64) -> String {
+        json!({"media_type": "video/v210", "frame_width": 48, "frame_height": 2,
+            "interlace_mode": "progressive", "colorspace": "BT709",
+            "tags": {"urn:x-mfdk:write-lateness-ns": ["48000000"],
+                "urn:x-mfdk:earliest-commit-ns": [e.to_string()]}})
+        .to_string()
+    }
+
+    // A reader needs its read lag, M and the content offset, the compute,
+    // the catch-up budget and the 50 ms resync budget, less the upstream's
+    // earliest commit: an upstream written ahead of the clock needs more,
+    // and one without the tag counts 0.
+    #[test]
+    fn a_reader_needs_its_lag_and_budgets_less_the_upstreams_earliest_commit() {
+        let fit = Fit {
+            m: 20 * MS,
+            compute: 9 * MS,
+            catch_up: 20 * MS,
+        };
+        let one_back = InputSpec {
+            offset: 1,
+            ..spec("in")
+        };
+        let ms = MS as i64;
+        assert_eq!(fit.need(&spec("in"), None), 99 * MS);
+        assert_eq!(fit.need(&one_back, None), 119 * MS);
+        assert_eq!(fit.need(&spec("in"), Some(&tagged(30 * ms))), 69 * MS);
+        assert_eq!(fit.need(&spec("in"), Some(&tagged(-10 * ms))), 109 * MS);
+        assert_eq!(fit.need(&spec("in"), Some(&tagged(200 * ms))), 0);
+        assert_eq!(fit.need(&spec("in"), Some(&def(48))), 99 * MS);
+    }
+
+    // The first start refuses the first input whose flow's history is
+    // short of its reader's need, naming the input and both figures; an
+    // input without a flow, or whose history fits, passes.
+    #[test]
+    fn a_first_start_refuses_an_input_whose_history_is_short() {
+        let fit = Fit {
+            m: 20 * MS,
+            compute: 9 * MS,
+            catch_up: 20 * MS,
+        };
+        let specs = [spec("gone"), spec("fits"), spec("short")];
+        let read = |history: u64| {
+            move |s: &InputSpec| match s.name.as_str() {
+                "gone" => None,
+                "fits" => Some((69 * MS, tagged(30 * MS as i64))),
+                _ => Some((history, tagged(30 * MS as i64))),
+            }
+        };
+        assert_eq!(history_short(&specs, fit, read(69 * MS)), Ok(()));
+        let refused = history_short(&specs, fit, read(68 * MS)).unwrap_err();
+        assert_eq!(refused.code, 78);
+        assert_eq!(
+            refused.message,
+            "history_short: input short: its flow holds 68000 us of readable history, \
+             its reader needs 69000 us at the upstream's earliest commit 30000 us"
+        );
+    }
+
+    // An input whose committed history falls below what its reader needs
+    // at the M in force is refused from the tick that history applies to,
+    // and reads again once it fits: a lower M fits the same history, and
+    // so does a longer one.
+    #[test]
+    fn an_input_whose_history_stops_fitting_is_refused_until_it_fits() {
+        let d = tagged(30 * MS as i64);
+        let mut observed = Observed::default();
+        observed.apply(&Body::InputFlow {
+            input: 0,
+            digest: digest(&d),
+            definition: Some(d.clone()),
+            apply_ns: 100,
+        });
+        for (history_ns, apply_ns) in [(180 * MS, 100), (60 * MS, 300), (180 * MS, 500)] {
+            observed.apply(&Body::InputHistory {
+                input: 0,
+                history_ns,
+                apply_ns,
+            });
+        }
+        let mut inputs = InputChanges::new(vec![spec("in")]);
+        let mut at = |k, start, m| {
+            let fit = Fit {
+                m,
+                compute: 9 * MS,
+                catch_up: 20 * MS,
+            };
+            let refusals = inputs.at(&observed, (k, start), &[None], takes, fit);
+            assert_eq!(refusals, []);
+            changes(&mut inputs)
+        };
+        let judged = judge(&spec("in"), digest(&d), Some(&d), None, &[], |_| Ok(()));
+        let change = |from, state, flow| Change {
+            from,
+            input: 0,
+            state,
+            flow,
+        };
+        // 69 ms needed at M = 20 ms, 59 ms at M = 10 ms.
+        let live = InputState::Live;
+        assert_eq!(at(2, 100, 20 * MS), [change(2, live, Some(judged.flow))]);
+        assert_eq!(at(3, 300, 20 * MS), [change(3, InputState::Absent, None)]);
+        assert_eq!(at(4, 400, 20 * MS), []);
+        assert_eq!(at(5, 400, 10 * MS), [change(5, live, None)]);
+        assert_eq!(at(6, 400, 20 * MS), [change(6, InputState::Absent, None)]);
+        assert_eq!(at(7, 500, 20 * MS), [change(7, live, None)]);
     }
 
     // A singleton's input loop covers each tick once its clock is within
@@ -697,7 +932,17 @@ mod tests {
             let (seen, schedule, clock, stop) = (&seen, &schedule, &clock, &stop);
             let log = LogOfOne::new(vec![spec("in")], 20 * MS);
             let now = move || clock.load(Ordering::Acquire);
-            s.spawn(move || run(log, feeder, seen, (schedule, 0), takes, now, stop));
+            s.spawn(move || {
+                run(
+                    log,
+                    feeder,
+                    seen,
+                    (schedule, 0, &AtomicU64::new(0)),
+                    takes,
+                    now,
+                    stop,
+                )
+            });
             // Tick 50 starts 1 s in, tick 51 20 ms after.
             covered(&mut taker, 50);
             assert_eq!(taker.take(51), Take::Uncovered);

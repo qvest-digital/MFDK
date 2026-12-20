@@ -318,3 +318,18 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, namespace: a, release: r, pod: r-1}
       - {eval_time: 40m, alertname: MfdkReplicaRejoining, exp_alerts: []}
+  # A refused input alerts after a minute, naming the input, and clears
+  # once it reads again; a live one beside it does not.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_input_state{namespace="a", release="r", pod="r-0", input="in", state="refused"}'
+        values: '1x8 0x10'
+      - series: 'mfdk_input_state{namespace="a", release="q", pod="q-0", input="in", state="refused"}'
+        values: '0x18'
+    alert_rule_test:
+      - {eval_time: 45s, alertname: MfdkInputRefused, exp_alerts: []}
+      - eval_time: 1m15s
+        alertname: MfdkInputRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, input: in}
+      - {eval_time: 4m, alertname: MfdkInputRefused, exp_alerts: []}

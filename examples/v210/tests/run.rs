@@ -8,6 +8,7 @@
 mod process;
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -1118,6 +1119,33 @@ fn entered(set: &Set, k: usize) -> (u64, u64) {
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+// A 25p input's flow on a domain at libmxl's default 200 ms history
+// holds 160 ms, less than its reader needs: the start exits 78 and names
+// the input. The process tests' domains keep 280 ms for that reason.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_on_a_domain_at_the_default_history_exits_78() {
+    let mut b = process::Booking::new("default-history");
+    let src = format!(r#"{{"direction":"Input","port":"src","type":"MxlFlow","id":"{SOURCE}"}}"#);
+    let clean =
+        format!(r#"{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{FLOW}"}}"#);
+    b.write("io.json", &format!("[{src},{clean}]"));
+    b.write(
+        "parameters.json",
+        r#"{"rate":{"numerator":25,"denominator":1},"redundancy":{"enabled":false,"witness":false}}"#,
+    );
+    let mxl = b.dir.join("mxl");
+    fs::remove_file(mxl.join("options.json")).unwrap();
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &mxl).unwrap();
+    let _writer = domain.grain_writer(&source(SOURCE)).unwrap();
+    process::refused(
+        &b.run(),
+        "history_short: input src: its flow holds 160000 us",
+    );
 }
 
 // A singleton, its own leader, restamps a build the MXL domain refused

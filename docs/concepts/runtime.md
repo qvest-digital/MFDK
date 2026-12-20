@@ -518,6 +518,30 @@ input that is not video. It logs `output.build_failed` and builds again,
 as [the lane](#the-lane) shows. Any other build failure exits with its
 code.
 
+At the set's first start, slot 0's on an empty store that created the
+bootstrap marker, an input whose flow holds less readable
+history than its reader needs exits 78 `history_short`, naming the
+input, its history, the need and the upstream's earliest commit E_up.
+The need is `M + d + C + catch-up + 50 ms - E_up`: the starting margin,
+the content offset, the declared compute, the catch-up budget and the
+resync budget, less E_up from the flow definition's
+`urn:x-mfdk:earliest-commit-ns` tag, 0 without one. Any other start,
+a replica joining on an empty store or a replaced pod included, and an
+input whose flow, history or margin changes later, does not exit: the
+input is refused from the committed history and flow at the M in
+force, reads its fill alike on every replica, `mfdk_input_state` shows
+it `refused` from the tick the lane takes that, `/status` names the
+input's readable history and the upstream's earliest commit, and
+`MfdkInputRefused` fires after a minute. Every start of a singleton is
+a first start.
+
+The input reads again once its flow's history covers the need: a
+source whose upstream writes further ahead, a smaller margin or
+compute, or an MXL domain configured with a longer history, in ns, as
+`urn:x-mxl:option:history_duration/v1.0` in the `options.json` at the
+domain's root. libmxl fixes a flow's history when the flow is created:
+a flow created before the domain changed keeps its history.
+
 The message of every exit but a clean one is logged as `exit.failed`
 and written to `/dev/termination-log`, which Kubernetes shows as the
 container's last termination reason. The log, the metrics and the ops

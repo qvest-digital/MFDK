@@ -574,11 +574,17 @@ where
             .map(|s| s.def.clone())
             .collect();
         let config = reducer.reduction.config;
+        let commands = replica.commands.get();
+        let observed = commands.observed();
+        let m = observed
+            .timing_at(start)
+            .map_or(schedule.timing().margin, |t| t.m);
         let refusals = reducer.inputs.at(
-            replica.commands.get().observed(),
+            observed,
             (k, start),
             &own,
             |spec, def| F::accept(&spec.name, def, config),
+            crate::inputs::Fit::new(schedule, m),
         );
         crate::inputs::log_refusals(refusals);
         while !reducer.push(k, start, tai_now()) {

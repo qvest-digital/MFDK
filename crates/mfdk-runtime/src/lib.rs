@@ -1044,6 +1044,17 @@ where
         })
     };
     let passes = |input: u16, digest: u64, def: &str| refusal(input, digest, def).is_none();
+    // The set's first start refuses an input whose flow holds less history
+    // than its reader needs at the starting M; any other start, a joiner
+    // on an empty store included, refuses it from the log, as `Absent`:
+    // exiting, a joiner would only start again into the same refusal.
+    if replica.as_ref().is_none_or(|(r, _)| r.starts) {
+        let m = replica.as_ref().map_or(m, |(_, t)| t.m);
+        inputs::history_short(&inputs, inputs::Fit::new(&schedule, m), |spec| {
+            let (reader, at, def) = mfdk_rt::lane::reader(&domain, spec, rate, block).ok()?;
+            Some((arrivals::span_ns(reader.depth()?, at), def))
+        })?;
+    }
     let seed = booking.replica.as_ref().map_or(0, |r| {
         u64::from_le_bytes(r.config_hash[..8].try_into().expect("eight bytes"))
     });
@@ -1685,10 +1696,11 @@ where
         }
         if let Some((log_of_one, feeder, armed)) = single {
             let (stop, seen, config) = (&stop, seen_store, &booking.config);
+            let margin = &*margin_in_force;
             let spawned = control.spawn(s, "inputs", move || {
                 let accept = |spec: &InputSpec, def: &_| F::accept(&spec.name, def, config);
                 let clock = || math.now();
-                let ticks = (&schedule, armed);
+                let ticks = (&schedule, armed, margin);
                 inputs::run(log_of_one, feeder, seen, ticks, accept, clock, stop);
             });
             if let Err(e) = spawned {

@@ -10,12 +10,12 @@
 //! ```
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use mfdk_describe::tick::Records;
+use mfdk_describe::tick::{InputState, Records};
 use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
@@ -63,6 +63,15 @@ struct Output {
     member: OneOf,
     write_failures: Counter,
     withheld: Option<OneCounter>,
+}
+
+struct Input {
+    name: String,
+    /// Its state from the tick the lane took its change at.
+    state: OneOf,
+    /// Its committed flow's readable history and the upstream's earliest
+    /// commit, in ns, once committed.
+    history: Mutex<(Option<u64>, Option<i64>)>,
 }
 
 /// One counter per value of a closed label.
@@ -151,6 +160,10 @@ pub struct Obs {
     supervisor_beat: Counter,
     outputs: Vec<Output>,
     reopens: Vec<Counter>,
+    inputs: Vec<Input>,
+    /// Input changes not yet in force, in the order queued: input, state
+    /// and the tick they apply from.
+    changes: Mutex<VecDeque<(usize, InputState, u64)>>,
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
@@ -238,6 +251,19 @@ impl Obs {
             .inputs
             .iter()
             .map(|i| r.counter("mfdk_input_reopens_total", &[("input", i)]))
+            .collect();
+        let inputs = b
+            .inputs
+            .iter()
+            .map(|i| {
+                let state = r.one_of("mfdk_input_state", &[("input", i)], "state");
+                state.set("live");
+                Input {
+                    name: (*i).to_owned(),
+                    state,
+                    history: Mutex::default(),
+                }
+            })
             .collect();
         let replica = replicated.then(|| Replica {
             role: r.one_of("mfdk_replica_role", &[], "role"),
@@ -343,6 +369,8 @@ impl Obs {
             supervisor_beat: beat("supervisor"),
             outputs,
             reopens,
+            inputs,
+            changes: Mutex::default(),
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
@@ -459,6 +487,21 @@ impl Obs {
             .iter()
             .map(|o| json!({"name": o.name, "member": o.member.get(), "ticks": o.ticks.get()}))
             .collect();
+        let inputs: Vec<Value> = self
+            .inputs
+            .iter()
+            .map(|i| {
+                let (history, earliest) = *i.history.lock().unwrap_or_else(|e| e.into_inner());
+                let mut v = json!({"name": i.name, "state": i.state.get()});
+                if let Some(h) = history {
+                    v["historyNs"] = h.into();
+                }
+                if let Some(e) = earliest {
+                    v["earliestCommitNs"] = e.into();
+                }
+                v
+            })
+            .collect();
         let replica = self
             .replica_status
             .lock()
@@ -469,6 +512,7 @@ impl Obs {
         m.insert("lifecycle".into(), self.lifecycle().into());
         m.insert("rtSteps".into(), steps.into());
         m.insert("outputs".into(), outputs.into());
+        m.insert("inputs".into(), inputs.into());
         m.insert("replica".into(), replica);
         let hold = self.start_hold.lock().unwrap_or_else(|e| e.into_inner());
         if !hold.is_null() {
@@ -518,10 +562,39 @@ impl Obs {
         *self.start_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
     }
 
+    /// Input `input`'s committed flow's readable history and its
+    /// upstream's earliest commit, in ns, each once committed.
+    pub fn input_history(&self, input: usize, history: Option<u64>, earliest: Option<i64>) {
+        if let Some(i) = self.inputs.get(input) {
+            *i.history.lock().unwrap_or_else(|e| e.into_inner()) = (history, earliest);
+        }
+    }
+
+    /// Input `input` is in `state` from tick `from` on: its state moves
+    /// once a tick from `from` on is reported, so a dropped report delays
+    /// it to the next.
+    pub fn input_change(&self, input: usize, state: InputState, from: u64) {
+        let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        changes.push_back((input, state, from));
+    }
+
     /// Takes one of the lane's reports.
     pub fn report(&self, report: &Report) {
         match *report {
-            Report::Tick { fate, .. } => {
+            Report::Tick { tick, fate, .. } => {
+                let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some(&(input, state, _)) = changes.front().filter(|c| c.2 <= tick) {
+                    changes.pop_front();
+                    if let Some(i) = self.inputs.get(input) {
+                        i.state.set(match state {
+                            InputState::Live => "live",
+                            InputState::Filled(_) => "filled",
+                            InputState::Absent => "refused",
+                            InputState::Unbooked => "unconfigured",
+                        });
+                    }
+                }
+                drop(changes);
                 self.tick_beat.inc();
                 self.health.beat(Beat::Tick);
                 let (outcome, member) = match fate {
@@ -969,7 +1042,7 @@ mod tests {
     // Every label takes values from a closed set or the booking's ports,
     // so a process's series grow by a fixed count per input and per
     // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
-    // stays within 242 series and 66 per output and 11 per input.
+    // stays within 242 series and 66 per output and 15 per input.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
         let count = |profile: &str, inputs: usize, outputs: usize| {
@@ -996,7 +1069,7 @@ mod tests {
                 let n = count(profile, i, o);
                 assert_eq!(n, base + i * per_input + o * per_output);
                 assert!(
-                    n <= 242 + 66 * o + 11 * i,
+                    n <= 242 + 66 * o + 15 * i,
                     "{profile}, {i} in, {o} out: {n}"
                 );
             }
@@ -1252,6 +1325,26 @@ mod tests {
             let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
             o.hold_start(Some(Hold::InputsPending(vec![refused])));
             o.set_auth_mode("oidc");
+            o.input_history(0, Some(160_000_000), Some(-10_000_000));
+            o.publish_status(true, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            // An input's state moves when the lane takes its change, not
+            // before.
+            assert_eq!(status["inputs"][0]["state"], "live");
+            let at = |tick| Report::Tick {
+                tick,
+                fate: Fate::Committed,
+                digest: 0,
+            };
+            o.input_change(0, InputState::Absent, 5);
+            o.report(&at(4));
+            o.publish_status(true, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            assert_eq!(status["inputs"][0]["state"], "live");
+            // Tick 5's report dropped, tick 6's moves it.
+            o.report(&at(6));
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();
@@ -1273,6 +1366,11 @@ mod tests {
             assert_eq!(status["rtSteps"]["fifo"]["outcome"], "degraded");
             assert_eq!(status["replica"].is_null(), profile == "singleton");
             assert_eq!(status["startHold"]["inputs"][0]["cause"], "refused");
+            let input = json!({"name": "in", "state": "refused", "historyNs": 160_000_000, "earliestCommitNs": -10_000_000});
+            assert_eq!(status["inputs"], json!([input]));
+            let mut unknown = status.clone();
+            unknown["inputs"][0]["state"] = "late".into();
+            assert!(!schema.is_valid(&unknown));
             let mut lost = status.clone();
             lost["replica"] = Value::Null;
             assert_eq!(schema.is_valid(&lost), profile == "singleton");
@@ -1301,6 +1399,10 @@ mod tests {
             );
             assert!(
                 metrics.contains("mfdk_replica_start_held{reason=\"inputs_pending\"} 0"),
+                "{metrics}"
+            );
+            assert!(
+                metrics.contains("mfdk_input_state{input=\"in\",state=\"refused\"} 1"),
                 "{metrics}"
             );
             // A joiner held opening names the refused flow and counts in
