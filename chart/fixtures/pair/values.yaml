@@ -86,15 +86,15 @@ mfdk:
 # Monitoring objects.
 monitoring:
   # A ConfigMap with MFDK's Grafana dashboard, which selects an instance
-  # by namespace and release.
+  # by namespace and release: enable it on one instance only.
   dashboard:
     # Whether the chart renders the dashboard ConfigMap.
     enabled: false
     # The labels of the ConfigMap, such as the one a Grafana sidecar
     # selects dashboards by.
     labels: {}
-  # A PrometheusRule with MFDK's alert rules. They cover the series of
-  # every instance in the cluster.
+  # A PrometheusRule with MFDK's alert rules, which cover the series of
+  # every instance: enable it on one instance only.
   prometheusRule:
     # Whether the chart renders the PrometheusRule.
     enabled: false

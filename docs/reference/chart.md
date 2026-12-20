@@ -32,7 +32,7 @@ package` fails, and 2 on a usage error.
 ## Generating a chart
 
 `mfdk_chart::render(descriptor, options)` takes the descriptor's bytes and
-returns four files:
+returns six files:
 
 | file | content |
 |---|---|

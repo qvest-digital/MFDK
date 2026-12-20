@@ -352,7 +352,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "monitoring.prometheusRule",
-        "A PrometheusRule with MFDK's alert rules. They cover the series of\nevery instance in the cluster.",
+        "A PrometheusRule with MFDK's alert rules, which cover the series of\nevery instance: enable it on one instance only.",
     ),
     (
         "monitoring.prometheusRule.enabled",
@@ -364,7 +364,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "monitoring.dashboard",
-        "A ConfigMap with MFDK's Grafana dashboard, which selects an instance\nby namespace and release.",
+        "A ConfigMap with MFDK's Grafana dashboard, which selects an instance\nby namespace and release: enable it on one instance only.",
     ),
     (
         "monitoring.dashboard.enabled",

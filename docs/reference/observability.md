@@ -315,9 +315,11 @@ itself, so the scrape renames none.
 A function's chart carries the dashboard and the rules in `files/`.
 `monitoring.dashboard.enabled` renders the dashboard in a ConfigMap and
 `monitoring.prometheusRule.enabled` the rules in a PrometheusRule
-([Chart](chart.md)). The dashboard selects a release by its variables,
-and the rules cover the series of every release in the cluster, so one
-release with either enabled serves them all.
+([Chart](chart.md)). Enable each on one release only: the dashboard
+selects a release by its variables and the rules cover the series of
+every release, so a second copy duplicates the rules and the dashboard's
+uid. Where Prometheus enforces a namespace label on rules, they cover
+only the namespace of their PrometheusRule.
 
 | alert | severity | fires when |
 |---|---|---|
