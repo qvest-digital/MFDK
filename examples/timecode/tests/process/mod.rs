@@ -12,13 +12,15 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::{fs, process, thread};
 
 use mfdk_mxl::domain::Domain;
-use mfdk_mxl::flow::Format;
+use mfdk_mxl::flow::{Essence, FlowDef, Format};
 use mfdk_mxl::member_flow_id;
+use mfdk_mxl::read::Reader;
 use mfdk_replica::contact::Timing;
 use mfdk_replica::node_id;
 use mfdk_replica::store::{Store, store_bound};
@@ -488,10 +490,7 @@ impl Set {
             );
             let head = readers.iter().map(|r| r.head().unwrap()).min().unwrap();
             for k in head.saturating_sub(16)..=head {
-                let grains: Vec<Option<Vec<u8>>> = readers
-                    .iter()
-                    .map(|r| r.grain(k).ok().map(|g| g.payload.to_vec()))
-                    .collect();
+                let grains: Vec<Option<Vec<u8>>> = readers.iter().map(|r| copied(r, k)).collect();
                 let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
                 assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
                 if grains[..committing].iter().all(Option::is_some) {
@@ -545,6 +544,78 @@ fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
     assert!(past_budget(Some(75), resync, false, true));
     let budget = "mfdk: exit 1: tick 9 beyond the catch-up budget\n";
     assert!(past_budget(Some(1), budget, false, false));
+}
+
+/// Grain `k` of `r`, copied, or `None` when it does not read. A view
+/// holds the slot's bytes, which the writer overwrites once it opens the
+/// slot a ring on, so a copy that crossed that open holds bytes of the
+/// later index; the read again after it then finds the later index, and
+/// the copy is dropped, as the verifier drops such a hash.
+pub fn copied(r: &Reader<'_, '_>, k: u64) -> Option<Vec<u8>> {
+    let bytes = r.grain(k).ok()?.payload.to_vec();
+    // Keeps the copy's reads before the read again.
+    fence(Ordering::Acquire);
+    r.grain(k).ok().map(|_| bytes)
+}
+
+// The writer runs ahead as fast as it opens slots while the oldest grain
+// the ring holds is copied, so it often opens that grain's slot again
+// under the copy: no copy `copied` keeps holds bytes of another index.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_grain_copied_while_its_slot_opens_again_reads_as_none() {
+    let dir = PathBuf::from(format!("/dev/shm/mfdk-harness-{}-copied", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let rate = Rate::new(50, 1).unwrap();
+    let def = FlowDef {
+        id: member_flow_id(FLOW, 0),
+        label: "copied".into(),
+        group_hint: "copied:out".into(),
+        lateness: None,
+        its_shift: Vec::new(),
+        rate,
+        essence: Essence::Data { max_bytes: 4096 },
+    };
+    let mut w = domain.grain_writer(&def).unwrap();
+    let r = domain.reader(&def.id, Format::Data, rate).unwrap();
+    let stop = AtomicBool::new(false);
+    let other = thread::scope(|s| {
+        s.spawn(|| {
+            for k in 0.. {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut g = w.open(k).unwrap();
+                g.payload()[..8].copy_from_slice(&k.to_le_bytes());
+                g.commit().unwrap();
+            }
+        });
+        let mut other = None;
+        let mut kept = 0;
+        while kept < 10_000 && other.is_none() {
+            // The ring's oldest grain that still reads: libmxl reads one
+            // fewer than the ring holds.
+            let Some(k) = r.head().ok().and_then(|h| h.checked_sub(r.ring() - 2)) else {
+                continue;
+            };
+            if let Some(bytes) = copied(&r, k) {
+                let at = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                other = (at != k).then_some((k, at));
+                kept += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        other
+    });
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        other, None,
+        "a copy of a grain held another grain's bytes: (grain, held)"
+    );
 }
 
 /// The most times [`Restarting`] starts an engine again, over all of them.
@@ -703,10 +774,8 @@ impl<'s> Restarting<'s> {
                 .and_then(|h| h.into_iter().min())
             {
                 for k in head.saturating_sub(16)..=head {
-                    let grains: Vec<Option<Vec<u8>>> = readers
-                        .iter()
-                        .map(|r| r.as_ref()?.grain(k).ok().map(|g| g.payload.to_vec()))
-                        .collect();
+                    let grains: Vec<Option<Vec<u8>>> =
+                        readers.iter().map(|r| copied(r.as_ref()?, k)).collect();
                     let committed: Vec<&Vec<u8>> = grains.iter().flatten().collect();
                     assert!(committed.windows(2).all(|w| w[0] == w[1]), "tick {k}");
                     if joined && k >= from && grains.iter().all(Option::is_some) {
