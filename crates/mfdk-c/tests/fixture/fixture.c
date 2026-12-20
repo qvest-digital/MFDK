@@ -1,9 +1,10 @@
-/* C functions the Rust tests of the C ABI run: fx_copy and fx_events
- * through the offline harness, beside tests/c/tcgen.c, and fx_audio and
- * its pull loop on a lane over libmxl. */
+/* C functions the Rust tests of the C ABI run: fx_copy, fx_events and
+ * fx_wait through the offline harness, beside tests/c/tcgen.c, and
+ * fx_audio and its pull loop on a lane over libmxl. */
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <mfdk.h>
 
@@ -168,6 +169,76 @@ const mfdk_function fx_events = {
     .reduce = reduce,
     .derive = derive,
     .process = ev_process,
+};
+
+/* fx_wait: a pull function whose tick waits 1 ms, as one waiting for a
+ * device does, then writes the tick's index. fx_wait_hard is the same
+ * function on a hard-rt domain. fx_wait_old is a minor-5 table, sized to
+ * end before process_pull: the process_pull past its end, which refuses
+ * every tick, is not the caller's, and process writes the index. */
+static mfdk_port WT_OUT;
+static mfdk_exec WT_PULL = MFDK_EXEC_SOFT_RT_PULL, WT_HARD = MFDK_EXEC_HARD_RT;
+
+static mfdk_status wt_describe(void* user, mfdk_describer* d) {
+    mfdk_d_function(d, "fx_wait", 1);
+    mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "d",
+                                         .rate = {50, 1}, .exec = *(mfdk_exec*)user,
+                                         .compute_us = 2000});
+    mfdk_d_output(d,
+                  &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc),
+                                      .kind = MFDK_KIND_DATA, .name = "out", .domain = "d",
+                                      .format = "video/smpte291"},
+                  &WT_OUT);
+    return mfdk_d_state(d, 1, no_fields, 0, 0);
+}
+
+static mfdk_outcome wt_write(void* user, mfdk_tick* t, const void* params) MFDK_NONBLOCKING {
+    (void)user, (void)params;
+    mfdk_tick_info info = {.struct_size = sizeof info};
+    mfdk_slot out = {.struct_size = sizeof out};
+    if (mfdk_tick_get_info(t, &info) != MFDK_OK || mfdk_tick_output(t, WT_OUT, &out) != MFDK_OK ||
+        out.len < 8)
+        return MFDK_INVALID;
+    memcpy(out.data, &info.index, 8);
+    return MFDK_WRITE;
+}
+
+static mfdk_outcome wt_process(void* user, mfdk_tick* t, const void* params) {
+    nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    return wt_write(user, t, params);
+}
+
+static mfdk_outcome wt_refuse(void* user, mfdk_tick* t, const void* params) {
+    (void)user, (void)t, (void)params;
+    return MFDK_INVALID;
+}
+
+const mfdk_function fx_wait = {
+    .struct_size = sizeof(mfdk_function),
+    .user = &WT_PULL,
+    .describe = wt_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process_pull = wt_process,
+};
+
+const mfdk_function fx_wait_hard = {
+    .struct_size = sizeof(mfdk_function),
+    .user = &WT_HARD,
+    .describe = wt_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process_pull = wt_process,
+};
+
+const mfdk_function fx_wait_old = {
+    .struct_size = offsetof(mfdk_function, process_pull),
+    .user = &WT_PULL,
+    .describe = wt_describe,
+    .reduce = reduce,
+    .derive = derive,
+    .process = wt_write,
+    .process_pull = wt_refuse,
 };
 
 /* fx_audio: writes each sample of its one channel as the tick count its

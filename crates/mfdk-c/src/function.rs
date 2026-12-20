@@ -304,7 +304,11 @@ impl Component for CFn {
     }
 
     fn process(&mut self, t: &mut Tick<'_>, p: &CParams) -> Outcome {
-        let process = self.decl.table.0.process.expect("a declared process");
+        let table = &self.decl.table.0;
+        let process = table
+            .process_pull
+            .or(table.process)
+            .expect("a declared process");
         let (range, time) = (t.range(), t.time());
         let (ins, mut outs) = t.split();
         let mut tick = CTick {
