@@ -1349,10 +1349,8 @@ mod tests {
         }
     }
 
-    // Every label takes values from a closed set or the booking's ports,
-    // so a process's series grow by a fixed count per input and per
-    // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
-    // stays within 242 series and 66 per output, plus each input.
+    // Per-port growth must stay linear. The total budget also bounds
+    // growth in series independent of the number of ports.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
         let series = |profile: &str, inputs: usize, outputs: usize, histogram: bool| {
