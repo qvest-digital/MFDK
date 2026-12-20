@@ -381,6 +381,7 @@ mod tests {
         let pin = Pin {
             dependency: format!("path = {:?}", krate.to_string_lossy()),
             rev: "0".repeat(40),
+            version: "0.0.0".into(),
         };
         let dir = tmp.path().join("demo");
         for (path, text) in render("demo", &pin) {

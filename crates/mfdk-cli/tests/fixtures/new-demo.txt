@@ -93,7 +93,7 @@ jobs:
   ci:
     needs: check
     runs-on: ubuntu-24.04
-    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:0123456789abcdef0123456789abcdef01234567' }}
+    container: ${{ vars.MFDK_BUILDER || 'ghcr.io/qvest-digital/mfdk-builder:0.0.0' }}
     steps:
       - uses: actions/download-artifact@v4
         with:

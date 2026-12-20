@@ -57,8 +57,8 @@ same. A step that fails after the first file is written removes what
 ### A builder for CI
 
 The scaffold's `.github/workflows/ci.yml` runs its `check` cells, one
-on an amd64 runner and one on an arm64 runner, and its `ci` job in the
-one image `MFDK_BUILDER` names, and passes no registry credentials. So
+on an amd64 runner and one on an arm64 runner, and its `ci` job in
+the same builder image, and passes no registry credentials. So
 that one reference holds amd64 and arm64, and its registry serves it
 without credentials. The builder of
 [Start a function](../guides/install.md#5-start-a-function) step 5
