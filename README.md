@@ -31,6 +31,15 @@ output.
 - **Golden rows:** what a function computes for one scenario, as a hash
   per output and of the state after each command, recorded per target
   triple: [Golden rows](docs/concepts/goldens.md).
+- **L2, L3:** an output's identity across the replicas of a set: L3
+  outputs are equal bit for bit and hashed per unit, L2 outputs compute
+  alike but not bit for bit and are not hashed:
+  [Unit hashes](docs/concepts/verification.md#unit-hashes).
+- **class-1, class-3:** a `stateless` component, which a joining
+  replica starts on from a snapshot, and an `unbounded` one, which
+  carries content from tick to tick in its signal state that a joiner
+  takes from a donor:
+  [Join classes](docs/concepts/joins.md#join-classes).
 
 ## What it gives a function
 

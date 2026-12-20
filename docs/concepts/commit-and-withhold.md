@@ -88,7 +88,8 @@ the fields.
 A withheld tick withdraws the replica from that tick's start on, on
 every output. So does a commit through that counted this replica's
 silence, which it also withholds. Withdrawn, a replica commits only
-through on evidence. It resumes after a whole unit that started past
+through on evidence. It resumes after a whole
+[unit](verification.md#unit-hashes) that started past
 its last withheld tick hashes equal to every peer that committed it
 ([verification](verification.md)), or where a committed rank order
 names it.
@@ -140,7 +141,8 @@ A replica whose compatibility key differs from the baseline's computes
 nothing that commits: on each output, from the first switch point at or
 after the naming's apply point, it withholds every tick. A switch point
 is a tick start that is also a unit start: every grain, and for audio
-the first tick that starts a page, so the old key's last page and the
+the first tick that starts a [page](verification.md#unit-hashes), so
+the old key's last page and the
 new key's first are whole. It decides each such tick as any other and
 withholds it where it would commit. The key alone does not withdraw it,
 since it computed under another key, not wrongly; every other cause

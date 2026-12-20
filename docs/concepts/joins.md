@@ -30,6 +30,21 @@ The diagram leaves out two calls this crate does not make itself:
 or the load. `restore` merges, so its result does not depend on whether
 entries above `n` reached the core before it.
 
+## Join classes
+
+A component's state class decides how a replica of it joins. Its
+descriptor's `state.class` is `stateless` (class 1) or `unbounded`
+(class 3):
+
+- class 1: the component carries nothing from tick to tick
+  outside its snapshot, so a joiner takes the snapshot and computes from
+  the next tick;
+- class 3: the component carries content from tick to tick
+  in its signal state, so a joiner also takes that state from a donor
+  and replays the ticks since: [A class-3 join](#a-class-3-join).
+
+This version declares no other class.
+
 ## A class-3 join
 
 A class-3 component carries content from tick to tick in its signal

@@ -6,7 +6,10 @@ runtime owns, or `mfdk::run_pull::<F, _>(body)` for a soft-rt pull
 domain, whose loop `body` is. Both run golden mode when the first
 argument is `--mfdk-golden`. This version runs a component's inputs,
 outputs and families as a singleton, or as an engine of a lockstep or
-2 + W set with the set's control plane: [Replicas](#replicas).
+2 + W set with the set's control plane: [Replicas](#replicas). The
+durations it names, `M`, `K`, `D`, `C`, `J` and `w`, are those of
+[A tick's instants](scheduler.md#a-ticks-instants), and `g` and the
+timing values are those of [Timing](verification.md#timing).
 
 ```text
 main thread                         other threads
@@ -79,11 +82,14 @@ defaults are where the chart and the image put them:
 
 The domain's rate and block come from the descriptor, a parameter taken
 at the booking's value. A singleton's schedule has the margin below,
-hold 0, window 0 and J 0. C is the declared `computeUs`, which holds at the
-largest block, scaled to the booked block B and rounded up: `C(B) =
-computeUs x B / B_max`, with `B_max` the top of the block parameter's
-range, or the literal block. The bound and the withhold of each tick,
-and the W the output flows publish, follow from it. Each output writes
+and a tick's hold D, its contact window w and J are 0. C is the declared
+`computeUs`, which holds at the largest block, scaled to the booked
+block B and rounded up: `C(B) = computeUs x B / B_max`, with `B_max`
+the top of the block parameter's range, or the literal block. The
+bound and the withhold of each tick, and the write lateness W the
+output flows publish
+([Flows of the process](mxl-io.md#flows-of-the-process)), follow from
+it. Each output writes
 the flow id `io.json` gives its port, its geometry resolved from the
 booking's config, labelled `<function> <port>` with the group hint
 `<function>:<port>`. The first tick is due at least 50 ms after the
@@ -202,8 +208,9 @@ completes while the lane waits, once the first start's 120 s have
 passed, and at once on a later start: a replica whose store held
 records at its start, or slot 0 that found the bootstrap marker. A
 singleton has no store, so it waits on every start. A replica is ready
-only in majority contact. From its first ready on, a
-process keeps `/readyz` through T_unready unhealthy, so it stays ready
+only in majority contact. From its first ready on, a process keeps
+`/readyz` through T_unready ([The witness](witness.md#readiness))
+unhealthy, so it stays ready
 while the lane builds and starts.
 
 Once the build is recorded the start stays held, for `lane_building`,
@@ -268,7 +275,7 @@ longer names: the replica logs `replica.start_moved` and diverges.
 
 At n and 2w the process is one engine of a set: slot `k` of
 `MFDK_POD_NAME`, writing the member flow of each output for that slot
-(`docs/concepts/mxl-io.md`). Its control plane runs on threads of its
+([MXL I/O](mxl-io.md)). Its control plane runs on threads of its
 own beside the lane ([Threads](#threads)):
 
 ```text
@@ -433,7 +440,7 @@ built, its slots and fills are prefaulted and then the memory is locked,
 so the lock holds what the build mapped. The inputs open after the
 lock, which holds none of their flows' mappings; each input's readable
 history is mapped as it opens. Each thread locks its own stack.
-`docs/concepts/rt-setup.md` lists the steps.
+[RT set-up](rt-setup.md) lists the steps.
 
 | descriptor | effect |
 |---|---|

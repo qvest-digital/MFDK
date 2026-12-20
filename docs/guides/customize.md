@@ -48,7 +48,28 @@ Helm refuses it, `a mode change needs a fresh booking`. A lockstep or
 output flow, a custom resource of
 [mxl-k8s](https://github.com/qvest-digital/mxl-k8s), so it installs only
 on a cluster that runs mxl-k8s; on the kind cluster here Helm refuses it
-with `no matches for kind "MxlFlowRedundancySet"`.
+with `no matches for kind "MxlFlowRedundancySet"`. The fresh booking
+a mode change needs removes the release and installs it again with the
+mode's keys:
+
+```sh
+helm uninstall timecode
+helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+  --set redundancy.enabled=true
+```
+
+`helm uninstall` prints `release "timecode" uninstalled`. On the kind
+cluster here the install then ends with:
+
+```text
+Error: INSTALLATION FAILED: unable to build kubernetes objects from release manifest: resource mapping not found for name: "default.timecode.timecode" namespace: "" from "": no matches for kind "MxlFlowRedundancySet" in version "mxl.qvest-digital.com/v1alpha1"
+ensure CRDs are installed first
+```
+
+It leaves no release, so the [Deploy](deploy.md) guide's `helm install`
+books the singleton again.
+Running lockstep N needs a cluster with mxl-k8s, and 2 + W also the
+witness image; the guides set up neither.
 
 `mfdk.component.replicas` sets N, an odd count within the range the
 descriptor declares, 3 to 7 for timecode. The schema refuses an even one:

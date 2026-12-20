@@ -70,10 +70,13 @@ Its `first_index_from` values come from the definition, the smallest
 index whose time is not before the given time, found with libmxl's
 `time_of`. To regenerate the table, run the integration test with
 `MFDK_TIME_TABLE` naming the file, then run it again, since the test
-compares against the table it was built with:
+compares against the table it was built with. `MFDK_DOMAIN_RUNTIME`
+names the domain runtime's prefix, the tree that
+[Install](../guides/install.md#3-build-the-domain-runtime) step 3
+builds:
 
 ```sh
-MFDK_DOMAIN_RUNTIME=<prefix> \
+MFDK_DOMAIN_RUNTIME=$PWD/target/domain-runtime/opt/mxl \
 MFDK_TIME_TABLE=$PWD/crates/mfdk-time/tests/libmxl-table.txt \
   cargo test -p mfdk-time --test libmxl -- --ignored
 ```
