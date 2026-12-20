@@ -13,6 +13,8 @@ tests:
           path: 'spec.template.spec.volumes[0]'
           value: {name: store, persistentVolumeClaim: {claimName: r-detector-store}}
         documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-detector')].kind"}
+      - notExists: {path: 'spec.template.spec.containers[0].resources.requests["ephemeral-storage"]'}
+        documentSelector: *engine
   - it: renders two engines and a witness when redundancy is enabled
     values: [modes/detector/2w.yaml]
     asserts:

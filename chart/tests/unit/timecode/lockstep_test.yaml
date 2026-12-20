@@ -15,6 +15,7 @@ tests:
       - equal: {path: spec.serviceName, value: r-tcgen-peers}
       - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 150}
       - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {medium: Memory, sizeLimit: 24Mi}}}
+      - notExists: {path: 'spec.template.spec.containers[0].resources.requests["ephemeral-storage"]'}
       - contains:
           path: spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution
           content:
