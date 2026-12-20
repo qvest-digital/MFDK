@@ -103,6 +103,14 @@ writer token, the state handoff, the lane's start and the halt:
 RUSTFLAGS="--cfg loom" cargo test -p mfdk-rt --lib --release loom
 ```
 
+`RUSTFLAGS` gives every crate the cfg, so cargo compiles the whole crate
+graph again rather than reusing a build without it. The filter runs the
+loom tests alone, and the run ends with:
+
+```text
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out
+```
+
 ## The tick loop
 
 A lane is one clock domain: its schedule, params, input readers,

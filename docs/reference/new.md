@@ -34,14 +34,15 @@ triples, the other one's under emulation ([goldens](../concepts/goldens.md)).
 The scaffold depends on the MFDK by git at the commit the `mfdk` binary
 was built from, which the build reads from `MFDK_SOURCE_REV`; a binary
 built without it refuses unless `--mfdk-path` names a checkout, which
-the scaffold then depends on by path. The commit also names the builder
-image the scaffold's CI runs in; the MFDK publishes no builder image at a
-commit yet, so until it does the repository variable `MFDK_BUILDER`
-names the one to run in. The same holds for the runtime image the
-`Dockerfile` builds on: until the MFDK publishes images, `BUILDER` and
-`RUNTIME` name ones built from its `images/Dockerfile`, which
+the scaffold then depends on by path. The commit also names the images
+the scaffold builds with: `ghcr.io/qvest-digital/mfdk-builder:<commit>`,
+which its CI runs in and its `Dockerfile` builds in, and
+`ghcr.io/qvest-digital/mfdk-runtime:<commit>`, which the `Dockerfile`
+builds on. The MFDK publishes neither. The `Dockerfile`'s build
+arguments `BUILDER` and `RUNTIME` name others, such as the ones
 [Start a function](../guides/install.md#5-start-a-function) builds for
-the machine's arch.
+the machine's arch, and the repository variable `MFDK_BUILDER` names the
+builder the CI runs in: [A builder for CI](#a-builder-for-ci).
 
 The builder image carries `mfdk`, built from the commit the image is
 built from, so `mfdk new` run there pins that commit. Cargo fetches the
@@ -52,6 +53,41 @@ The identity is git's configuration where `mfdk new` runs; the new
 repository has no configuration of its own, so its commit takes the
 same. A step that fails after the first file is written removes what
 `mfdk new` wrote, so a rerun can write it.
+
+### A builder for CI
+
+The scaffold's `.github/workflows/ci.yml` runs its `check` cells, one
+on an amd64 runner and one on an arm64 runner, and its `ci` job in the
+one image `MFDK_BUILDER` names, and passes no registry credentials. So
+that one reference holds amd64 and arm64, and its registry serves it
+without credentials. The builder of
+[Start a function](../guides/install.md#5-start-a-function) step 5
+holds one arch, so one is built on a machine of each arch, from a
+checkout at the commit the scaffold pins, and pushed under a tag of its
+own. With `registry` naming a repository path in a registry this
+machine can push to, from the checkout's root after step 5:
+
+```sh
+rev=$(git rev-parse HEAD)
+arch=$(docker info --format '{{.Architecture}}' | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+docker tag mfdk-builder:host "$registry/mfdk-builder:$rev-$arch"
+docker push "$registry/mfdk-builder:$rev-$arch"
+```
+
+The push ends with `<rev>-amd64: digest: sha256:<digest> size: <n>`.
+On an arm64 machine, the domain runtime of Install step 3, the builder
+of step 5 and the same commands, at the same commit, push the tag
+`<rev>-arm64`. `docker buildx imagetools create` then writes one
+image index over both tags, from either machine:
+
+```sh
+docker buildx imagetools create -t "$registry/mfdk-builder:$rev" \
+  "$registry/mfdk-builder:$rev-amd64" "$registry/mfdk-builder:$rev-arm64"
+```
+
+In the function's repository,
+`gh variable set MFDK_BUILDER --body "$registry/mfdk-builder:$rev"` sets
+the variable, which both cells and the `ci` job then run in.
 
 ## The scaffold
 

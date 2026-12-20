@@ -43,7 +43,8 @@ descriptor's `state.class` is `stateless` (class 1) or `unbounded`
   in its signal state, so a joiner also takes that state from a donor
   and replays the ticks since: [A class-3 join](#a-class-3-join).
 
-This version declares no other class.
+This version has join classes 1 and 3 only, the two values
+`state.class` takes in `schemas/mfdk-descriptor-v1.schema.json`.
 
 ## A class-3 join
 

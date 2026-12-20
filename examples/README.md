@@ -46,9 +46,16 @@ cargo run -q --locked -p mfdk-example-count -- --mfdk-describe
 Started without an argument, the binary runs as a function, which needs
 what its chart gives it: the environment and files
 [Start checks](../docs/concepts/runtime.md#start-checks) lists. Without
-them it exits 78 and names the first that is missing,
-`MFDK_DESCRIPTOR_DIGEST is not set`. The process tests start it with
-all of them.
+them it exits 78 and names the first that is missing:
+
+```sh
+cargo run -q --locked -p mfdk-example-count; echo "exit $?"
+```
+
+It prints one JSON line of its log on stdout, the
+`"event":"exit.failed"` record, whose reason is
+`"reason":"MFDK_DESCRIPTOR_DIGEST is not set"`, then `exit 78`. The
+process tests start it with all of them.
 
 ## With libmxl
 

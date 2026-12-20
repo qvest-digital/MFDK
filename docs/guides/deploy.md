@@ -97,14 +97,14 @@ step and when it is degraded.
 
 The pod serves its probes and metrics on the `ops` port, 9090;
 [Observability](../reference/observability.md) lists every endpoint,
-metric and log event. Forward the port to this machine and read two of
-them:
+metric and log event. Forward the port to local port 19090 and read two
+of them:
 
 ```sh
-kubectl port-forward service/timecode 9090 > target/port-forward.log 2>&1 &
+kubectl port-forward service/timecode 19090:9090 > target/port-forward.log 2>&1 &
 sleep 3
-curl -s -w '%{http_code}\n' localhost:9090/readyz
-curl -s localhost:9090/metrics | grep '^mfdk_tick_total'
+curl -s -w '%{http_code}\n' localhost:19090/readyz
+curl -s localhost:19090/metrics | grep '^mfdk_tick_total'
 kill $!
 ```
 

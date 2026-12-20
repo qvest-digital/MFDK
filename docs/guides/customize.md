@@ -35,15 +35,23 @@ running replica set depends on its class:
 The mode is chosen per booking where the function's profile offers more
 than one. `redundancy.enabled: true` runs lockstep N; adding
 `redundancy.witness: true` runs 2 + W;
-[Chart](../reference/chart.md#modes) has the keys. The witness pod of a
-2 + W booking runs `ghcr.io/qvest-digital/mfdk-witness`, which is not
-published yet. The mode of a running booking does not change:
+[Chart](../reference/chart.md#modes) has the keys. The witness pod of
+2 + W runs `ghcr.io/qvest-digital/mfdk-witness` at the MFDK version,
+which [Run 2 + W](#run-2--w) builds. The mode of a running instance does
+not change:
 
 ```sh
 helm upgrade timecode chart/fixtures/timecode -f target/timecode-values.yaml --set redundancy.enabled=true
 ```
 
-Helm refuses it, `a mode change needs a fresh booking`. A lockstep or
+Helm refuses it:
+
+```text
+Error: UPGRADE FAILED: execution error at (tcgen/templates/function.yaml:1:4): mfdk: the booking runs in mode 1 and the values ask for n; a mode change needs a fresh booking
+```
+
+`1`, `n` and `2w` are the [modes](../reference/chart.md#modes): the
+singleton, lockstep N and 2 + W. A lockstep or
 2 + W booking with a booked output renders an `MxlFlowRedundancySet` per
 output flow, a custom resource of
 [mxl-k8s](https://github.com/qvest-digital/mxl-k8s), so it installs only
@@ -104,25 +112,25 @@ helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
 kubectl rollout status statefulset/timecode-tcgen --timeout=300s
 ```
 
-The command API is on the `api` port, 8080. `jam` needs the `operator`
+The command API is on the `api` port, 8080, which kubectl forwards to
+local port 18080. `jam` needs the `operator`
 role, which the token carries. Until the set has a leader that stamps
 commands, a request is answered 503 `not_applied`, which is retryable,
 so the loop sends it again with the same `Idempotency-Key`:
 
 ```sh
 token=$(kubectl get secret timecode-tcgen-api -o jsonpath='{.data.token}' | base64 -d)
-kubectl port-forward service/timecode 8080 > target/port-forward.log 2>&1 &
+kubectl port-forward service/timecode 18080:8080 > target/port-forward.log 2>&1 &
 sleep 3
 for i in $(seq 60); do
   code=$(curl -s -o target/jam.json -w '%{http_code}' -H "Authorization: Bearer $token" \
     -H 'Content-Type: application/json' -H 'Idempotency-Key: jam-90000' \
-    -d '{"args": {"tc_frames": 90000}}' localhost:8080/api/v1/commands/jam)
+    -d '{"args": {"tc_frames": 90000}}' localhost:18080/api/v1/commands/jam)
   [ "$code" != 503 ] && break
   sleep 5
 done
 echo "$code"; cat target/jam.json; echo
 kill $!
-kind delete cluster --name mfdk-lockstep
 ```
 
 `kubectl rollout status` ends with `partitioned roll out complete: 3
@@ -130,6 +138,43 @@ new pods have been updated...`, each engine on a worker of its own. The
 loop prints `200` and the command's record, `"name":"jam"` with
 `"status":"applied"`. [Command HTTP API](../reference/http-api.md) lists the routes and the
 record a command answers with.
+
+### Run 2 + W
+
+2 + W runs two engines and a witness pod. The chart names the witness
+image `ghcr.io/qvest-digital/mfdk-witness` with the MFDK version as its
+tag, so this builds it from the domain runtime of
+[Install](install.md#3-build-the-domain-runtime) step 3 under that name,
+as [Kind runner](../reference/kind.md#running-it) does, and loads it.
+A mode change is a fresh install, on the same cluster. `helm uninstall`
+leaves the bootstrap marker, the ConfigMap `timecode-tcgen-bootstrap`
+that slot 0 of the lockstep set created; slot 0 of the new set that
+finds it does not start a set
+([The runtime process](../concepts/runtime.md#replicas)), so it is
+deleted before the install:
+
+```sh
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+witness=ghcr.io/qvest-digital/mfdk-witness:$version
+images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
+kind load docker-image "$witness" --name mfdk-lockstep
+helm uninstall timecode
+kubectl delete configmap timecode-tcgen-bootstrap
+helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+  --set redundancy.enabled=true --set redundancy.witness=true
+kubectl rollout status statefulset/timecode-tcgen --timeout=300s
+kubectl rollout status statefulset/timecode-tcgen-w --timeout=300s
+kubectl get pods -l app.kubernetes.io/instance=timecode
+kind delete cluster --name mfdk-lockstep
+```
+
+`helm uninstall` names the two Secrets it keeps,
+`timecode-tcgen-peer-ca` and `timecode-tcgen-api`, and prints
+`release "timecode" uninstalled`. The engines' rollout ends with
+`partitioned roll out complete: 2 new pods have been updated...` and the
+witness's with `partitioned roll out complete: 1 new pods have been
+updated...`. `kubectl get pods` lists `timecode-tcgen-0`,
+`timecode-tcgen-1` and `timecode-tcgen-w-0`, each `1/1` and `Running`.
 
 ## Extensions and devices
 
