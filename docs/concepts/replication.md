@@ -219,7 +219,7 @@ broke:
    it, and the slots slot 0 adds at a first start stay held before and
    after their addition. An engine that heard no group epoch at all is
    at a first start, which only slot 0 begins, through the bootstrap
-   marker. A majority of the booking's slots voting for a proposal forms
+   marker, which carries the set's starting timing. A majority of the booking's slots voting for a proposal forms
    the group: every slot of the booking, by the incarnation the proposer
    heard it run. A proposer whose replica holds a group epoch at or
    above its proposal's epoch forms nothing. A proposer whose proposal

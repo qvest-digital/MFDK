@@ -207,7 +207,8 @@ heartbeat, as no tick runs yet. It turns ready, so that an install
 completes while the lane waits, once the first start's 120 s have
 passed, and at once on a later start: a replica whose store held
 records at its start, or slot 0 that found the bootstrap marker. A
-singleton has no store, so it waits on every start. A replica is ready
+singleton has no store, so it waits on every start, and runs its first
+read of the inputs at every start. A replica is ready
 only in majority contact. From its first ready on, a process keeps
 `/readyz` through T_unready ([The witness](witness.md#readiness))
 unhealthy, so it stays ready
@@ -299,13 +300,22 @@ tick thread: fence --wait-free ring--> fence thread
 ```
 
 The set's timing starts at w 8 ms, the descriptor's clock guard g, 6 ms
-by default, and the margin M of the inputs, with D taken from the tick
-period. The leader enters it as the first timing entry and adds no
-learner before it is in the log. A tick's hold is D and its window w.
-M is each engine's own in this version: the M of its inputs at its
-start, raised by its lane as a singleton's is, while the first timing
-entry carries the leader's; one M for the whole set, raised by the
-leader from the engines' observations, is not done.
+by default, and the starting margin M, with D taken from the tick
+period. At the set's first start slot 0 reads every input's flow
+first, waiting up to 120 s for one not there yet, its start held
+`inputs_pending` meanwhile: M is the largest floor of the inputs
+([Margin floor](verification.md#margin-floor)), a followed input still
+absent then taking none and any other absent input its booked or
+default floor. Slot 0 creates the bootstrap marker carrying that
+timing, enters it as the first timing entry and adds no learner before
+it is in the log. Every other start takes the starting timing from the
+log, and waits for it, before its schedule and member flows exist: its
+member flows publish W and E from it, its lane starts at the margin in
+force, and the leader's raises and lowerings are bounded by it. A
+`Restart` enters the marker's timing again, else the log's. A tick's
+hold is D and its window w. The lane keeps the margin it started at;
+a raise entered later moves the contact core's instants, not the
+lane's due time.
 
 The fence on the tick thread hands each tick to the fence thread and
 takes its answer, over two wait-free rings, so it neither allocates nor

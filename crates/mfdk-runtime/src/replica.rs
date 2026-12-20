@@ -59,7 +59,7 @@ use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
-use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
+use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy};
 use mfdk_replica::leader::{Forward, Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
@@ -264,8 +264,12 @@ pub fn peers(list: &str, own: &str) -> Result<Vec<Peer>, Exit> {
 pub struct Setup<'a> {
     pub replica: &'a start::Replica,
     pub descriptor: &'a Value,
-    /// The timing the contact core holds until the log gives one.
+    /// The timing the contact core holds until the log gives one, where
+    /// this start does not initialise the set.
     pub timing: Timing,
+    /// The set's starting timing, from a read of its inputs: run once,
+    /// where this start initialises the set ([`Replica::start`]).
+    pub first_read: Box<dyn FnOnce() -> Result<Timing, Exit> + 'a>,
     /// The booking's write-ahead, ns: how far ahead of the clock its
     /// domains may write.
     pub ahead_ns: u64,
@@ -276,9 +280,9 @@ pub struct Setup<'a> {
     pub authenticate: mfdk_api::Authenticate,
     /// What the API's view holds beside the state.
     pub fixed: api::Fixed,
-    /// The leader's observer of raises, from that timing and the
-    /// booking's raise allowance.
-    pub timings: Timings,
+    /// The leader's observer of raises from the set's starting
+    /// requirement and the booking's raise allowance.
+    pub timings: Observer,
     /// The margin an input's committed flow requires, from the flow's
     /// definition where the entry carried one: the leader raises M to it
     /// and lowers M no further.
@@ -288,6 +292,9 @@ pub struct Setup<'a> {
 /// The margin input `input` requires reading a committed flow of
 /// definition `def`, `None` for an entry that carried its digest alone.
 pub type InputFloor = Box<dyn Fn(u16, Option<&str>) -> Floor + Send + Sync>;
+
+/// The leader's observer of raises from a set's starting requirement.
+pub type Observer = Box<dyn Fn(Requirement) -> Timings + Send + Sync>;
 
 /// The exit of a replica error: its own code and message.
 fn exit(e: Error) -> Exit {
@@ -314,6 +321,10 @@ pub struct Replica {
     /// start, and for slot 0 the bootstrap marker created by it. Only a
     /// first start waits for its followed inputs before it is ready.
     pub(crate) first_start: bool,
+    /// The set's starting timing where this start initialised the set,
+    /// from its first read of the inputs. Every other start takes it from
+    /// the log ([`mfdk_replica::observe::Observed::starting`]).
+    pub starting: Option<Timing>,
     /// Slot 0 on an empty store that found the bootstrap marker or holds
     /// a restart ballot: the set started before, so it does not start it
     /// again and waits, in no
@@ -370,11 +381,14 @@ impl Replica {
     /// takes or draws its incarnation, and starts the log, the peer
     /// channels, the contact exchange and the leader's turn. Slot 0 on an
     /// empty store holding no restart ballot claims the set's bootstrap
-    /// marker through the API ([`Kube`]); creating it, it initialises the
-    /// set alone under a fresh group epoch. Every other voter, slot 0
-    /// finding the marker present or holding a ballot included, waits to
-    /// be added. Outside a cluster no marker survives
-    /// the process, so slot 0 on an empty store always initialises.
+    /// marker through the API ([`Kube`]): finding none, it runs the first
+    /// read of the inputs and creates the marker carrying the starting
+    /// timing; creating it, it initialises the set alone under a fresh
+    /// group epoch. Every other voter, slot 0 finding the marker present
+    /// or holding a ballot included, waits to be added, and takes the
+    /// marker's timing for a `Restart` it leads. Outside a cluster no
+    /// marker survives the process, so slot 0 on an empty store always
+    /// initialises.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
         #[expect(
             deprecated,
@@ -467,12 +481,37 @@ impl Replica {
         // A slot 0 whose restart record holds a ballot voted in restart
         // empty, so the set started before: it neither claims the marker
         // nor starts the set again.
-        let starts = fresh
-            && s.replica.slot == 0
-            && store.record().is_none_or(|r| r.vote.is_none())
-            && runtime
-                .block_on(marker.claim())
-                .map_err(|e| Exit::error(format!("bootstrap marker: {e}")))?;
+        let claims =
+            fresh && s.replica.slot == 0 && store.record().is_none_or(|r| r.vote.is_none());
+        let marked = |e: std::io::Error| Exit::error(format!("bootstrap marker: {e}"));
+        let found = match runtime.block_on(marker.read()) {
+            Ok(found) => found,
+            Err(e) if claims => return Err(marked(e)),
+            // Only a `Restart` this replica leads reads it, and the log's
+            // starting timing stands in.
+            Err(e) => {
+                log::log(
+                    events::REPLICA_MARKER_UNREAD,
+                    &format!("bootstrap marker unread: {e}"),
+                    Value::Null,
+                );
+                Found::Present(None)
+            }
+        };
+        let starting = match claims && found == Found::Absent {
+            true => Some((s.first_read)()?),
+            false => None,
+        };
+        let starts = match &starting {
+            Some(t) => runtime.block_on(marker.claim(t)).map_err(marked)?,
+            None => false,
+        };
+        let starting = starting.filter(|_| starts);
+        let timing = starting.unwrap_or(s.timing);
+        let marked = match found {
+            Found::Present(t) => t,
+            Found::Absent => starting,
+        };
         let emptied = fresh && s.replica.slot == 0 && !starts;
         if starts {
             let record = store.record().unwrap_or_default();
@@ -521,7 +560,7 @@ impl Replica {
         ));
         let unbounded = component["state"]["class"] == "unbounded";
         let built = Arc::new(AtomicBool::new(!(unbounded && !starts)));
-        let mut contact = Contact::new(id, Role::Engine, s.timing);
+        let mut contact = Contact::new(id, Role::Engine, timing);
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
@@ -615,7 +654,8 @@ impl Replica {
             commands: commands.clone(),
             peers: peers.clone(),
             target,
-            timing: s.timing,
+            timing,
+            marked,
             ahead: s.ahead_ns,
             rejoin: Rejoin::new(
                 booking,
@@ -631,7 +671,8 @@ impl Replica {
             built: built.clone(),
             restamps: 0,
             first_heard: BTreeMap::new(),
-            timings: s.timings,
+            observer: s.timings,
+            timings: None,
             floor: s.floor,
             raise_refused: raise_refused.clone(),
             raise_capped: raise_capped.clone(),
@@ -652,11 +693,12 @@ impl Replica {
             seen: Mutex::default(),
             built,
             first_start: fresh && !emptied,
+            starting,
             departure: Set {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,
                 grace: depart::grace(s.replica.witness),
-                skew: skew(&s.timing),
+                skew: skew(&timing),
             },
             committed_late: Arc::default(),
             raise_refused: raise_refused.clone(),
@@ -1204,6 +1246,9 @@ struct Form {
     /// The voter count of the booking: the engines, and the witness.
     target: usize,
     timing: Timing,
+    /// The set's starting timing, as the bootstrap marker carried it at
+    /// this replica's start: what a `Restart` it leads enters again.
+    marked: Option<Timing>,
     /// The booking's write-ahead, ns.
     ahead: u64,
     rejoin: Rejoin,
@@ -1217,7 +1262,10 @@ struct Form {
     /// For each peer slot, the incarnation this leader has yet to add and
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
-    timings: Timings,
+    observer: Observer,
+    /// The observer of raises from the set's starting timing, made once
+    /// the log holds it.
+    timings: Option<(Timing, Timings)>,
     floor: InputFloor,
     raise_refused: Arc<AtomicU64>,
     raise_capped: Arc<AtomicBool>,
@@ -1244,10 +1292,11 @@ impl Form {
             return;
         }
         let m = self.raft.metrics().borrow().clone();
-        let (timing_known, restarted) = {
+        let (timing_known, restarted, logged) = {
             let commands = self.commands.get();
             let observed = commands.observed();
-            (!observed.timing.is_empty(), observed.restarted)
+            let known = !observed.timing.is_empty();
+            (known, observed.restarted, observed.starting)
         };
         if self.built.load(Ordering::Acquire) {
             self.exchange.with(|c, _| reset(c));
@@ -1302,7 +1351,9 @@ impl Form {
                 // its apply deadline.
                 body: match missed.or(self.rejoin.formed()) {
                     Some((cause, formed_ns)) => Body::Restart {
-                        timing: self.timing,
+                        // The set's starting timing again, as the marker
+                        // carries it, else as the log does.
+                        timing: self.marked.or(logged).unwrap_or(self.timing),
                         // g and w are the Restart's own, the maxima while
                         // no Timing entry raises them.
                         start_ns: restart_at(formed_ns, now, &self.timing, restamps, self.ahead),
@@ -1386,14 +1437,22 @@ impl Form {
     /// here; the allowance bounds the write lateness.
     async fn raise(&mut self) {
         let now = tai_now();
-        let (latest, floors) = {
+        let (latest, floors, starting) = {
             let commands = self.commands.get();
             let observed = commands.observed();
             let latest = observed.timing.last().map(|(_, t)| *t);
-            (latest, observed.floors(now, &self.floor))
+            (latest, observed.floors(now, &self.floor), observed.starting)
+        };
+        let Some(starting) = starting else {
+            return;
+        };
+        // Bounded by the set's starting values, whichever replica leads.
+        let timings = match &mut self.timings {
+            Some((s, timings)) if *s == starting => timings,
+            slot => &mut slot.insert((starting, (self.observer)(starting.into()))).1,
         };
         let required = self.exchange.with(|c, now| c.requirements(now));
-        let seen = (self.timings).observe(latest, &required, floors, |_| true, now);
+        let seen = timings.observe(latest, &required, floors, |_| true, now);
         if seen.capped != self.raise_capped.swap(seen.capped, Ordering::Relaxed) && seen.capped {
             self.raise_refused.fetch_add(1, Ordering::Relaxed);
         }

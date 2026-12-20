@@ -70,6 +70,16 @@ impl Requirement {
     }
 }
 
+impl From<Timing> for Requirement {
+    fn from(t: Timing) -> Requirement {
+        Requirement {
+            w: t.w,
+            g: t.g,
+            m: t.m,
+        }
+    }
+}
+
 /// The timing for w, g and M at tick period `tau`: D is `min(10 ms,
 /// tau - w)` for video and 10 ms for audio, and the lead cap is
 /// `max(50 ms, lead_min + tau)` in whole ticks and at least two, with
@@ -461,6 +471,11 @@ pub struct Flow {
 pub struct Observed {
     /// The timing from each apply point on.
     pub timing: Vec<(u64, Timing)>,
+    /// The timing the set started with: the first timing entry, or the
+    /// latest `Restart`'s, which enters it again. Never pruned: the
+    /// member flows publish their write lateness and earliest commit from
+    /// it, and a replica that starts later takes it.
+    pub starting: Option<Timing>,
     /// Each input's state from each apply point on.
     pub live: BTreeMap<u16, Vec<(u64, bool)>>,
     /// Each input's readable history, in ns, from each apply point on.
@@ -517,13 +532,17 @@ impl Observed {
     /// order.
     pub fn apply(&mut self, body: &Body) {
         match body {
-            Body::Timing { timing, apply_ns } => keep(&mut self.timing, *apply_ns, *timing),
+            Body::Timing { timing, apply_ns } => {
+                self.starting.get_or_insert(*timing);
+                keep(&mut self.timing, *apply_ns, *timing);
+            }
             Body::Restart {
                 timing,
                 start_ns,
                 formed_ns,
                 cause,
             } => {
+                self.starting = Some(*timing);
                 keep(&mut self.timing, *start_ns, *timing);
                 self.restarted = Some((*cause, *formed_ns, *start_ns));
             }
@@ -1499,6 +1518,37 @@ mod tests {
         });
         assert_eq!((o.timing_at(79), o.timing_at(80)), (None, Some(t)));
         assert_eq!(o.restarted, Some((cause, 20, 80)));
+    }
+
+    // The set's starting timing is the first one entered: a raise and the
+    // pruning of the first leave it, so a replica that starts after both
+    // publishes what the first members did. A `Restart` enters it again.
+    #[test]
+    fn the_starting_timing_outlives_a_raise_and_its_pruning() {
+        let mut o = Observed::default();
+        let first = derive(FLOOR, TAU, true).unwrap();
+        let raised = derive(
+            Requirement {
+                m: 30 * MS,
+                ..FLOOR
+            },
+            TAU,
+            true,
+        )
+        .unwrap();
+        for (timing, apply_ns) in [(first, 50), (raised, 100)] {
+            o.apply(&Body::Timing { timing, apply_ns });
+        }
+        o.prune(150);
+        assert_eq!(o.timing, vec![(100, raised)]);
+        assert_eq!(o.starting, Some(first));
+        o.apply(&Body::Restart {
+            timing: raised,
+            start_ns: 200,
+            formed_ns: 180,
+            cause: crate::restart::Cause::MajorityLost,
+        });
+        assert_eq!(o.starting, Some(raised));
     }
 
     #[test]

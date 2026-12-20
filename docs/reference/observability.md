@@ -44,8 +44,9 @@ The chart's startup, readiness and liveness probes read `/startupz`,
 `/readyz` and `/livez`. The supervisor publishes the JSON pages every
 100 ms, the witness after each turn. A reader of `/status` ignores a
 field it does not know. An engine's page carries its build, RT set-up,
-clock, outputs and, in a set, its replica state, and while a followed
-input holds its lane unbuilt or the lane builds the start hold,
+clock, outputs and, in a set, its replica state, and while the first
+read waits for an input's flow, a followed input holds its lane
+unbuilt or the lane builds the start hold,
 `startHold`, its reason `inputs_pending`, `lane_building` or, for an
 engine whose build failed after the lane started on the others,
 `opening`; the witness's its role, indices, timing in force, log bytes
@@ -94,7 +95,7 @@ such as `output`, takes the booking's port names.
 
 | group | series |
 |---|---|
-| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while a followed input holds the lane unbuilt (`inputs_pending`) or from the recorded build until every output wrote its first tick (`lane_building`) |
+| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while the first read waits for an input's flow or a followed input holds the lane unbuilt (`inputs_pending`) or from the recorded build until every output wrote its first tick (`lane_building`) |
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total` |
@@ -213,6 +214,7 @@ runtime leaves it as the environment gives it.
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |
 | `replica.restart_wait` | warn | slot 0 waits for restart empty |
+| `replica.marker_unread` | warn | an engine other than an initialising slot 0 could not read the bootstrap marker at its start; a `Restart` it leads takes the log's starting timing |
 | `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule, or the divergence a donor resyncs, and the restart record counts a rule's rejoin under `fresh` (rule 5), `leave` (rule 6) or `form` (rule 4), which `mfdk_replica_rejoins_total{cause}` exports from the next start |
 | `replica.rebuilt` | warn | a diverged replica with no donor committing on its key took its own state as the set's: withdrawn from tick 0 and a naming candidate again |
 | `replica.diverged` | warn | a replica diverged and withholds every tick from `tick` on until a resync, logged at that first tick; `unit` and `log_index` name the committed verdict that diverged it, null for another cause |
