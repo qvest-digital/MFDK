@@ -2113,6 +2113,11 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
                     );
                 }
             }
+            // A leader that learns the commit late restamps the command,
+            // so its apply point is read once it applied.
+            let path = format!("/api/v1/commands/{}", record["id"].as_str().unwrap());
+            let (status, record) = http(api, "GET", &path, "");
+            assert_eq!(status, 200, "{record}");
             let at = record["activation"]["activation_time"].as_str().unwrap();
             mfdk_api::activation::parse_time(at).unwrap()
         })
@@ -2142,10 +2147,17 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
             if m["type"] == "pending" {
                 assert!(m["log"].as_u64().unwrap() >= log, "{m}");
                 log = m["log"].as_u64().unwrap();
-                match m["add"]["id"].as_str() {
-                    Some(id) => held.insert(id.to_owned(), m["add"].clone()),
-                    None => held.remove(m["remove"]["id"].as_str().unwrap()),
-                };
+                // A restamp is a `change`, which leaves the command held.
+                if let Some(id) = m["add"]["id"].as_str() {
+                    held.insert(id.to_owned(), m["add"].clone());
+                } else if let Some(id) = m["remove"]["id"].as_str() {
+                    held.remove(id);
+                } else {
+                    assert!(
+                        held.contains_key(m["change"]["id"].as_str().unwrap()),
+                        "{m}"
+                    );
+                }
             } else if m["type"] == "command" {
                 held.remove(m["id"].as_str().unwrap());
                 break m;
