@@ -85,7 +85,14 @@ term, or the voter reports it committed. A rolled voter leaves the
 configuration only once its replacement is swapped in, so the next roll
 waits for the replacement. Phase 1 of a Parallel StatefulSet roll
 deletes every old-revision pod that is not available; the gate keeps
-those deletes from taking two voters at once. When every voter rolls,
+those deletes from taking two voters at once. The chart's roll gate
+holds an upgrade until the engines not yet available, ready for less
+than their `minReadySeconds`, leave a majority of the voters up when
+they go at once, with the witness when it rolls too. The gate sees an
+engine ready only from its own first poll, so every upgrade that rolls
+engines waits at least `minReadySeconds` and one poll, and one begun
+right after an install or a whole-set restart waits for the set to
+settle. When every voter rolls,
 the leader has no successor: it leads on, passes the others' rolls first
 and keeps the log going for their replacements, and the first
 replacement to join takes the leadership over.

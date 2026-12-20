@@ -207,3 +207,6 @@ its TLS files. Engines and the witness read the same list.
 - name: MFDK_TLS_CA
   value: /etc/mfdk/peer-ca/ca.crt
 {{- end -}}
+
+{{/* The engines' minReadySeconds in a set; the roll gate waits until each engine has been ready that long. */}}
+{{- define "mfdk.engineMinReady" -}}10{{- end -}}

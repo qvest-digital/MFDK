@@ -12,6 +12,7 @@
 //! --engines=<host:port>,...  each engine voter's ops address
 //! --witness=<host:port>      the witness's ops address, at 2 + W
 //! --voters=<n>               the live voter count, empty without a live set
+//! --min-ready=<s>            the engines' minReadySeconds, 0 without it
 //! ```
 
 use std::io::{Read, Write};
@@ -38,6 +39,7 @@ pub struct Args {
     pub engines: Vec<String>,
     pub witness: Option<String>,
     pub voters: Option<usize>,
+    pub min_ready: Duration,
 }
 
 impl Args {
@@ -66,6 +68,10 @@ impl Args {
                 "voters" if value.is_empty() => a.voters = None,
                 "voters" => {
                     a.voters = Some(value.parse().map_err(|_| format!("--voters={value}"))?);
+                }
+                "min-ready" => {
+                    let s = value.parse().map_err(|_| format!("--min-ready={value}"))?;
+                    a.min_ready = Duration::from_secs(s);
                 }
                 _ => {}
             }
@@ -188,6 +194,44 @@ pub fn decide(a: &Args, engines: &[Option<Page>], witness: Option<&Page>) -> Res
     Ok(())
 }
 
+/// Whether the rolling engines that are not available may go at once:
+/// with Parallel pod management the controller deletes every
+/// old-revision pod that is not available before it rolls one at a
+/// time, with no budget. `available` says, per engine, whether it has
+/// been ready for `--min-ready`. The up voters those leave must be a
+/// majority; a rolling witness, one replica with no minReadySeconds,
+/// goes with them.
+pub fn settled(
+    a: &Args,
+    engines: &[Option<Page>],
+    available: &[bool],
+    witness: Option<&Page>,
+) -> Result<(), String> {
+    let at_once = engines.iter().zip(available);
+    let taken = at_once.filter(|(p, ok)| p.is_some() && !**ok).count();
+    if !a.engines_roll || taken == 0 {
+        return Ok(());
+    }
+    let witness_up = !a.witness_roll && witness.is_some_and(|w| w.ready && !w.measuring);
+    let up = engines.iter().flatten().count() + usize::from(witness_up);
+    let named = engines
+        .iter()
+        .flatten()
+        .chain(witness)
+        .map(|p| p.voters.len());
+    let addrs = a.engines.len() + usize::from(a.witness.is_some());
+    let n = named.max().unwrap_or(0).max(addrs);
+    let left = up - taken;
+    if left <= n / 2 {
+        return Err(format!(
+            "{taken} engines not yet ready for {} s go at once, leaving {left} of {n} \
+             voters up, no majority",
+            a.min_ready.as_secs()
+        ));
+    }
+    Ok(())
+}
+
 /// The voter's `/replicas` page; `Ok(None)` when it gives no answer or
 /// is no voter.
 fn fetch(addr: &str, witness: bool) -> Result<Option<Page>, String> {
@@ -211,23 +255,36 @@ fn fetch(addr: &str, witness: bool) -> Result<Option<Page>, String> {
     Page::read(&page, witness).map_err(|e| format!("{addr}: /replicas: {e}"))
 }
 
-/// One poll of every voter.
-fn poll(a: &Args) -> Result<(), String> {
+/// One poll of every voter, `every` after the last; `since` holds when
+/// each engine answered ready at every poll from.
+fn poll(a: &Args, every: Duration, since: &mut [Option<Instant>]) -> Result<(), String> {
     let engines = a
         .engines
         .iter()
         .map(|addr| fetch(addr, false))
         .collect::<Result<Vec<_>, _>>()?;
     let witness = a.witness.as_deref().map(|w| fetch(w, true)).transpose()?;
-    decide(a, &engines, witness.flatten().as_ref())
+    let witness = witness.flatten();
+    let now = Instant::now();
+    // Ready for `--min-ready` and one poll more: the readiness probe, every
+    // 1 s with a 1 s timeout, marks a ready process Ready within a poll.
+    let available: Vec<bool> = (engines.iter().zip(since.iter_mut()))
+        .map(|(p, s)| {
+            *s = p.as_ref().filter(|p| p.ready).map(|_| s.unwrap_or(now));
+            s.is_some_and(|s| now - s >= a.min_ready + every)
+        })
+        .collect();
+    decide(a, &engines, witness.as_ref())?;
+    settled(a, &engines, &available, witness.as_ref())
 }
 
 /// Polls every `every` until the upgrade may roll or `limit` passed:
 /// `Ok` to roll, else the last reason it may not.
 pub fn wait(a: &Args, every: Duration, limit: Duration) -> Result<(), String> {
     let end = Instant::now() + limit;
+    let mut since = vec![None; a.engines.len()];
     loop {
-        let why = match poll(a) {
+        let why = match poll(a, every, &mut since) {
             Ok(()) => return Ok(()),
             Err(why) => why,
         };
@@ -503,6 +560,75 @@ mod tests {
             .unwrap()
             .remove("direct");
         assert!(Page::read(&no_direct, false).is_err());
+    }
+
+    // Every rolling engine not yet available goes at once: a set that has
+    // not been ready for --min-ready is refused, one fresh engine is not.
+    #[test]
+    fn engines_not_yet_available_go_at_once() {
+        let all = [
+            page('A', "ABC", "BC"),
+            page('B', "ABC", "AC"),
+            page('C', "ABC", "AB"),
+        ];
+        let a = n3("engines");
+        let fresh = settled(&a, &all, &[false; 3], None).unwrap_err();
+        assert!(fresh.contains("leaving 0 of 3 voters up"), "{fresh}");
+        assert!(settled(&a, &all, &[true, false, false], None).is_err());
+        assert_eq!(settled(&a, &all, &[true, true, false], None), Ok(()));
+        assert_eq!(settled(&a, &all, &[true; 3], None), Ok(()));
+        // An engine that gives no answer is down already.
+        let down = [all[0].clone(), all[1].clone(), None];
+        assert_eq!(settled(&a, &down, &[true, true, false], None), Ok(()));
+        // Engines that do not roll stay.
+        let w = page('W', "ABW", "AB");
+        let two = [page('A', "ABW", "BW"), page('B', "ABW", "AW")];
+        assert_eq!(
+            settled(&w2("witness"), &two, &[false; 2], w.as_ref()),
+            Ok(())
+        );
+        assert!(settled(&w2("engines"), &two, &[false, true], w.as_ref()).is_ok());
+        assert!(settled(&w2("engines"), &two, &[false; 2], w.as_ref()).is_err());
+        // A rolling witness goes with the engines not yet available.
+        let both = w2("engines,witness");
+        assert!(settled(&both, &two, &[true, false], w.as_ref()).is_err());
+        assert_eq!(settled(&both, &two, &[true; 2], w.as_ref()), Ok(()));
+    }
+
+    // A set ready for less than --min-ready is refused, and the gate
+    // passes once it has been ready that long.
+    #[test]
+    fn it_waits_until_the_engines_are_available() {
+        use crate::ops::{Response, Routes, bind, serve};
+        use std::sync::Arc;
+        let serve_page = |id: &'static str| {
+            let routes: Arc<Routes> = Arc::new(move |path| {
+                let voters: Vec<Value> = ["A", "B", "C"]
+                    .iter()
+                    .map(|v| json!({"id": v, "self": *v == id, "direct": true}))
+                    .collect();
+                let page = json!({"ready": true, "voters": voters});
+                (path == "/replicas").then(|| Response::json(200, &page))
+            });
+            serve(bind(Some("127.0.0.1:0")).unwrap(), routes)
+                .unwrap()
+                .to_string()
+        };
+        let addrs = ["A", "B", "C"].map(serve_page).join(",");
+        let a = Args::parse(&[
+            "--rolling=engines".to_string(),
+            format!("--engines={addrs}"),
+            "--voters=3".to_string(),
+            "--min-ready=1".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.min_ready, Duration::from_secs(1));
+        let ms = Duration::from_millis;
+        let err = wait(&a, ms(20), ms(500)).unwrap_err();
+        assert!(err.contains("not yet ready for 1 s"), "{err}");
+        let started = Instant::now();
+        assert_eq!(wait(&a, ms(20), ms(3000)), Ok(()));
+        assert!(started.elapsed() >= ms(1020), "{:?}", started.elapsed());
     }
 
     // The gate reads live pages: it waits for a cut to heal, and refuses
