@@ -264,7 +264,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "resources.memoryBaseMiB",
-        "The engine's memory beside rings, log and store, in MiB.",
+        "The engine's memory beside its rings, heap, signal state and a replica's store, in MiB.",
     ),
     ("startup", "The engines' startup probe."),
     (
@@ -350,7 +350,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "monitoring.serviceMonitor.labels",
         "The labels of each ServiceMonitor.",
     ),
-    ("auth", "Who may use the command API at lockstep and 2w."),
+    ("auth", "Who may use the command API."),
     ("auth.mode", "oidc, token or off; empty, nobody."),
     (
         "auth.token",
@@ -365,7 +365,7 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("oidc.scopes", "The scopes asked for at sign-in."),
     ("oidc.roleClaim", "The claim the roles come from."),
-    ("oidc.roleMap", "Each claim value's role."),
+    ("oidc.roleMap", "The role of each value of roleClaim."),
     ("oidc.defaultRole", "The role of a token without one."),
     ("oidc.allowedClients", "Further clients."),
     ("oidc.aggregatorAudience", "The aggregators' audience."),
@@ -821,7 +821,10 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     }
     let parked = "0 parks the instance, 1 runs it";
     let text = if modes == [Mode::Lockstep] {
-        format!("{parked}, and {} run that many engines.", counted(&counts))
+        format!(
+            "0 parks the instance, mfdk.component.replicas ({}) runs that many\nengines, and 1 runs one engine of them.",
+            counted(&counts)
+        )
     } else {
         format!("{parked}.")
     };

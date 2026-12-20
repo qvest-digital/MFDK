@@ -7,7 +7,7 @@
     },
     "auth": {
       "additionalProperties": false,
-      "description": "Who may use the command API at lockstep and 2w.",
+      "description": "Who may use the command API.",
       "properties": {
         "mode": {
           "description": "oidc, token or off; empty, nobody.",
@@ -450,7 +450,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Each claim value's role.",
+          "description": "The role of each value of roleClaim.",
           "type": "object"
         },
         "scopes": {
@@ -479,7 +479,7 @@
     },
     "redundancy": false,
     "replicaCount": {
-      "description": "0 parks the instance, 1 runs it, and 3, 5 run that many engines.",
+      "description": "0 parks the instance, mfdk.component.replicas (3, 5) runs that many\nengines, and 1 runs one engine of them.",
       "enum": [
         0,
         1,
@@ -496,7 +496,7 @@
           "type": "string"
         },
         "memoryBaseMiB": {
-          "description": "The engine's memory beside rings, log and store, in MiB.",
+          "description": "The engine's memory beside its rings, heap, signal state and a replica's store, in MiB.",
           "minimum": 1,
           "type": "integer"
         }

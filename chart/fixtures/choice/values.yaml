@@ -1,7 +1,7 @@
 # Generated from mfdk.descriptor.json; do not edit.
 # The engine pods' affinity.
 affinity: {}
-# Who may use the command API at lockstep and 2w.
+# Who may use the command API.
 auth:
   # oidc, token or off; empty, nobody.
   mode: ""
@@ -134,7 +134,7 @@ oidc:
   issuer: ""
   # The claim the roles come from.
   roleClaim: "roles"
-  # Each claim value's role.
+  # The role of each value of roleClaim.
   roleMap: {}
   # The scopes asked for at sign-in.
   scopes: "openid"
@@ -152,7 +152,7 @@ replicaCount: 1
 resources:
   # The CPU request without hard-rt capabilities; empty, 1.
   cpu: ""
-  # The engine's memory beside rings, log and store, in MiB.
+  # The engine's memory beside its rings, heap, signal state and a replica's store, in MiB.
   memoryBaseMiB: 256
 # The engines' real-time set-up.
 rt:

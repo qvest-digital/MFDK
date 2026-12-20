@@ -5,8 +5,8 @@
 //! ```
 //!
 //! Writes the chart to `DIR`. Exits 0 when it is written, 1 when the
-//! descriptor has no chart or a file cannot be written, and 2 on a usage
-//! error.
+//! descriptor cannot be read or has no chart, a file cannot be written or
+//! `helm package` fails, and 2 on a usage error.
 
 use std::path::PathBuf;
 use std::process::ExitCode;

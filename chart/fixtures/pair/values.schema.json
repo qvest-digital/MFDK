@@ -7,7 +7,7 @@
     },
     "auth": {
       "additionalProperties": false,
-      "description": "Who may use the command API at lockstep and 2w.",
+      "description": "Who may use the command API.",
       "properties": {
         "mode": {
           "description": "oidc, token or off; empty, nobody.",
@@ -456,7 +456,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Each claim value's role.",
+          "description": "The role of each value of roleClaim.",
           "type": "object"
         },
         "scopes": {
@@ -511,7 +511,7 @@
           "type": "string"
         },
         "memoryBaseMiB": {
-          "description": "The engine's memory beside rings, log and store, in MiB.",
+          "description": "The engine's memory beside its rings, heap, signal state and a replica's store, in MiB.",
           "minimum": 1,
           "type": "integer"
         }

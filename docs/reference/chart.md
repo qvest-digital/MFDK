@@ -26,7 +26,8 @@ repository, where no version is published before the MFDK's first
 release; with it, `helm package` puts the library chart from that
 directory into `charts/`, and the chart installs without the repository.
 `mfdk-render` exits 0 when the chart is written, 1 when the descriptor
-has no chart or a file cannot be written, and 2 on a usage error.
+cannot be read or has no chart, a file cannot be written or `helm
+package` fails, and 2 on a usage error.
 
 ## Generating a chart
 
@@ -42,7 +43,7 @@ returns four files:
 
 The schema refuses a key the chart does not read. The values under `mfdk`
 come from the descriptor and the schema pins each to its generated value,
-but for `mfdk.component.replicas` and `mfdk.io`. `config` takes the schema of the
+but for `mfdk.component.replicas`, `mfdk.io` and `mfdk.rollGate`. `config` takes the schema of the
 descriptor's parameters.
 
 | key | default | meaning |
@@ -65,7 +66,7 @@ descriptor's parameters.
 | `rt.mode` | the descriptor's | `capabilities` or `none`; `capabilities` only with a hard-rt domain |
 | `rt.smt` | `true` | whether hard-rt cores have an SMT sibling |
 | `resources.cpu` | `""` | the CPU request without hard-rt capabilities, `1` when empty |
-| `resources.memoryBaseMiB` | `256` | the engine's memory beside rings, log and store |
+| `resources.memoryBaseMiB` | `256` | the engine's memory beside its rings, heap, signal state and a replica's store |
 | `startup.maxSeconds` | `60` | how long the startup probe waits |
 | `identity.uid`, `identity.gid` | `65532` | the pods' user and group |
 | `mxl.domainName`, `mxl.csi.enabled`, `mxl.volume` | `""`, `false`, `{}` | the MXL domain: the CSI driver, or a volume source |
@@ -75,7 +76,7 @@ descriptor's parameters.
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
-| `auth.mode` | `""` | who may use the command API at n and 2w: `oidc`, `token`, `off`; empty, nobody |
+| `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |
 | `auth.token` | `false` | with `oidc`, the instance token is the operator beside the issuer's tokens |
 | `oidc.issuer`, `clientId`, `clientSecret` | `""` | the issuer and this function's client; the secret for browser sign-in |
 | `oidc.roleClaim`, `roleMap`, `defaultRole` | `roles`, `{}`, `none` | the claim the roles come from, each value's role, the role without one |

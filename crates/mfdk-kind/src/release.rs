@@ -109,9 +109,10 @@ pub fn chart(descriptor: &[u8], image: &str, library: &Path, dir: &Path) -> Resu
         version: "0.0.0".into(),
         image: image.into(),
     };
-    mfdk_chart::write(descriptor, &options, Some(library), dir)
+    let chart = dir.join("chart");
+    mfdk_chart::write(descriptor, &options, Some(library), &chart)
         .map_err(|e| Infra(e.to_string()))?;
-    Ok(dir.to_path_buf())
+    Ok(chart)
 }
 
 /// A release installed into a namespace of its own.
