@@ -805,6 +805,33 @@ fn no_restart_forms_until_the_marker_gives_the_starting_timing() {
     }
 }
 
+// The same restart empty outside a cluster, where no marker outlives the
+// process: nothing holds the timing the set started with, so the
+// `Restart` enters the leader's own, and the set restarts at all.
+#[test]
+fn outside_a_cluster_a_restart_enters_the_leader_s_timing() {
+    let mut set = Set::new(3, false);
+    set.starting = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    for r in replicas {
+        r.stop();
+    }
+    for k in ["1", "2"] {
+        std::fs::remove_dir_all(set.path(k)).unwrap();
+    }
+    set.marker = mfdk_replica::kube::Memory::local();
+    let mut replicas: Vec<Replica> = (0..3).map(|k| again(&set, k)).collect();
+    restart_empty(&set, &mut replicas);
+    for r in replicas {
+        assert_eq!(restarted(&r), Some(Some(TIMING)), "slot {}", r.id);
+        r.stop();
+    }
+}
+
 // Slot 0 stopped after it initialised the set and before its first turn
 // entered the timing starts again on that store: it does not start the
 // set again, and the first `Timing` it enters is the starting timing the

@@ -451,7 +451,7 @@ impl Replica {
     /// or holding a ballot included, waits to be added, and takes the
     /// marker's timing for a `Restart` it leads. Outside a cluster no
     /// marker survives the process, so slot 0 on an empty store always
-    /// initialises.
+    /// initialises, and a `Restart` takes the leader's own timing.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
         #[expect(
             deprecated,
@@ -460,7 +460,7 @@ impl Replica {
         let provider = Arc::new(ring::default_provider());
         match Kube::from_env(&var, provider).map_err(Exit::refused)? {
             Some(kube) => Replica::start_on(tai_now, s, var, kube),
-            None => Replica::start_on(tai_now, s, var, Memory::default()),
+            None => Replica::start_on(tai_now, s, var, Memory::local()),
         }
     }
 
@@ -580,6 +580,7 @@ impl Replica {
         let timing = values.as_ref().map_or(s.timing, |s| s.timing);
         let unknown = values.is_err();
         let marked: Marked = Arc::new(Mutex::new(values));
+        let outlives = marker.outlives();
         if unknown {
             runtime.spawn(read_again(marker, marked.clone()));
         }
@@ -730,6 +731,7 @@ impl Replica {
             target,
             timing,
             marked: marked.clone(),
+            outlives,
             told: String::new(),
             ahead: s.ahead_ns,
             rejoin: Rejoin::new(
@@ -1345,6 +1347,10 @@ struct Form {
     /// The set's starting values as the bootstrap marker carries them:
     /// what a `Restart` it leads enters again.
     marked: Marked,
+    /// Whether the marker outlives the process: where it does not,
+    /// outside a cluster, a `Restart` enters the contact core's timing,
+    /// as nothing else holds the set's.
+    outlives: bool,
     /// The last reason logged for a `Restart` not formed.
     told: String,
     /// The booking's write-ahead, ns.
@@ -1464,8 +1470,11 @@ impl Form {
                 body: match missed.or(self.rejoin.formed()) {
                     Some((cause, formed_ns)) => Body::Restart {
                         // The set's starting timing again: no `Restart`
-                        // forms without the marker's.
-                        timing: match self.starting("restart", None) {
+                        // forms without the marker's, but outside a
+                        // cluster.
+                        timing: match self
+                            .starting("restart", (!self.outlives).then_some(self.timing))
+                        {
                             Some(timing) => timing,
                             None => return,
                         },

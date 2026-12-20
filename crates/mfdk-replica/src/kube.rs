@@ -267,6 +267,11 @@ pub trait Marker {
     /// Creates the marker carrying `starting` unless it is present;
     /// whether this call created it.
     fn claim(&self, starting: &Starting) -> impl Future<Output = io::Result<bool>> + Send;
+    /// Whether a later process reads what this one claimed. Outside a
+    /// cluster none does, so nothing carries the set's starting values.
+    fn outlives(&self) -> bool {
+        true
+    }
 }
 
 /// What a read of the bootstrap marker found.
@@ -355,8 +360,9 @@ impl Marker for Kube {
 }
 
 /// A marker in memory: absent until the first claim. Outside a cluster
-/// nothing durable holds one, so every process starts with it absent;
-/// tests share one across the starts of a slot.
+/// nothing durable holds one, so every process starts with a
+/// [`Memory::local`] one, absent; tests share one across the starts of a
+/// slot.
 ///
 /// ```
 /// use mfdk_replica::contact::Timing;
@@ -372,13 +378,26 @@ impl Marker for Kube {
 /// let second = Starting { timing: Timing { m: 1, ..first.timing }, default_floor: vec![] };
 /// assert!(!rt.block_on(marker.claim(&second)).unwrap(), "present");
 /// assert_eq!(rt.block_on(marker.read()).unwrap(), Found::Present(Some(first)));
+/// assert!(marker.outlives() && !Memory::local().outlives());
 /// ```
 #[derive(Clone, Default)]
-pub struct Memory(Arc<std::sync::Mutex<Found>>);
+pub struct Memory {
+    held: Arc<std::sync::Mutex<Found>>,
+    /// Read by this process alone, as outside a cluster.
+    local: bool,
+}
 
 impl Memory {
+    /// A marker no later process reads: [`Marker::outlives`] is false.
+    pub fn local() -> Memory {
+        Memory {
+            local: true,
+            ..Memory::default()
+        }
+    }
+
     fn found(&self) -> std::sync::MutexGuard<'_, Found> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -394,6 +413,10 @@ impl Marker for Memory {
             *found = Found::Present(Some(starting.clone()));
         }
         Ok(created)
+    }
+
+    fn outlives(&self) -> bool {
+        !self.local
     }
 }
 
