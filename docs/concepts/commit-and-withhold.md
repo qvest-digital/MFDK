@@ -122,6 +122,10 @@ first:     none named yet: a committing replica that reports a key,
            once it stalled: the same; it stalled when it withheld for
            a cause from the apply point, or when a counted replica
            processed past the start bound while it committed nothing
+           with none heard committing and no other named: the
+           baseline, named again unchanged, since only a naming newer
+           than its withdrawal resumes a voter; one diverged or gone
+           is never named again
 apply at:  the floor the entry is stamped at
 P:         per output, the first switch point at or after the apply
            point
@@ -129,9 +133,12 @@ start:     the end of the first whole unit from P on every output,
            + D + w + L, checked for overflow
 stalled:   withheld for a cause from the apply point, or the start
            bound processed by a counted replica while the baseline
-           did not process its first unit from P
-naming:    on a change of order or key, one in flight until it is in
-           force, or 1 s past its apply point, when it is known lost
+           did not process its first unit from P; unlike E it counts
+           unverified clocks, so it lapses with none verified too
+naming:    on a change of order or key, or the baseline named again,
+           one in flight until it is in force, or 1 s past its apply
+           point, when it is known lost; one naming the baseline again
+           counts as in force only then
 ```
 
 A committed run counts as committed through on the baseline's silence
