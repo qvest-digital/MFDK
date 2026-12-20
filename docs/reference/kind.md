@@ -32,6 +32,53 @@ mfdk-kind --descriptor FILE --library DIR --node-image REF \
 | `--checkout` | the checkout the cluster is named after, `.` by default |
 | `--out` | where the report and evidence go, `target/mfdk/kind` under the checkout by default |
 
+## Running it
+
+A run needs Docker, kind, kubectl and helm; the `kind` job installs kind
+and helm at the `KIND_VERSION` and `HELM_VERSION` it names.
+`MFDK-KND-001` needs only the descriptor and the node image. From the
+checkout's root, with the node image the job pins:
+
+```sh
+node=$(yq '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
+cargo run --locked -p mfdk-kind -- --case MFDK-KND-001 \
+  --descriptor examples/timecode/mfdk.descriptor.json --node-image "$node"
+```
+
+It prints `MFDK-KND-001 Pass` and `report: ./target/mfdk/kind/report.json`
+and exits 0. For timecode, a control plane and three workers, the
+report's `observed` reads `4 nodes Ready, the evidence of an empty
+namespace written, no cluster after teardown`.
+
+`MFDK-RED-009` also needs the function's image, the witness image and
+the `MxlFlowRedundancySet` CRD. The timecode example's image is the one
+[Build](../guides/build.md#1-build-it) builds. The chart runs the
+witness as `ghcr.io/qvest-digital/mfdk-witness:<chartContract>`, the
+MFDK version ([Pods](chart.md#pods)), and the job takes the CRD from
+mxl-k8s at the commit it pins as `MXL_K8S_REF`. Over the domain runtime
+of [Install](../guides/install.md#3-build-the-domain-runtime) step 3:
+
+```sh
+node=$(yq '.jobs.kind.env.NODE_IMAGE' .github/workflows/ci.yml)
+ref=$(yq '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+witness=ghcr.io/qvest-digital/mfdk-witness:$version
+images/build.sh witness target/domain-runtime/opt/mxl --load -t "$witness"
+curl -fsSL -o target/mxlflowredundancysets.yaml \
+  "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
+cargo run --locked -p mfdk-kind -- \
+  --descriptor examples/timecode/mfdk.descriptor.json --library chart/mfdk-chart \
+  --node-image "$node" --image mfdk-example-timecode:local \
+  --load mfdk-example-timecode:local --load "$witness" \
+  --crd target/mxlflowredundancysets.yaml
+```
+
+It prints `MFDK-KND-001 Pass`, `MFDK-RED-009 Pass` and the report's
+path, and exits 0. The report's `observed` for `MFDK-RED-009` reads
+`in modes ["1", "n", "2w"]: the handle ready within 300 s, N engines,
+each output's N member flows the runtime's, the witness's timing
+committed`.
+
 ## Cluster
 
 The cluster is called `mfdk-` and the first 8 hex digits of the sha256
