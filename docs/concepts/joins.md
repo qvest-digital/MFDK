@@ -309,7 +309,7 @@ flowchart LR
     P -. core .-> R
 ```
 
-- **Built.** A replica that starts the set is built from its start,
+- **Built.** A replica that starts the set is built from then on,
   and one that reset at a restart empty's start tick from that tick
   ([reducer](reducer.md#restart-empty)). That one takes the default
   state as a joiner takes the set's: no longer diverged for the ticks

@@ -1104,34 +1104,29 @@ where
                     Value::Null,
                 );
             }
-            // Every later start takes the set's starting timing from the
-            // log before its schedule and member flows exist.
-            let starting = match r.starting {
-                Some(t) => t,
-                None => {
-                    obs.health.start(0);
-                    loop {
-                        r.read_inputs(read_inputs);
-                        if let Some(t) = r.commands.get().observed().starting {
-                            break t;
-                        }
-                        // A log stopped meanwhile never gives it.
-                        if let Some(exit) = r.stopped() {
-                            r.stop();
-                            return Ok(exit);
-                        }
-                        obs.health.beat(Beat::Supervisor);
-                        let clock = ClockStatus::read(&math).ok();
-                        let rt = (threads.strict, threads.require_fifo);
-                        floor_sources(Some(&r), &[]);
-                        obs.publish_status(false, clock, 0, rt);
-                        if let Some(signal) = wait_signal(signals, PUBLISH) {
-                            let line = format!("signal {signal} before the log gave the timing");
-                            log(events::SIGNAL, &line, json!({"signal": signal}));
-                            r.stop();
-                            return Ok(Exit::clean());
-                        }
-                    }
+            // Every start takes the set's starting timing from the log
+            // before its schedule and member flows exist; slot 0 starting
+            // the set enters it once it initialised the set.
+            obs.health.start(0);
+            let starting = loop {
+                r.read_inputs(read_inputs);
+                if let Some(t) = r.commands.get().observed().starting {
+                    break t;
+                }
+                if let Some(exit) = r.stopped() {
+                    r.stop();
+                    return Ok(exit);
+                }
+                obs.health.beat(Beat::Supervisor);
+                let clock = ClockStatus::read(&math).ok();
+                let rt = (threads.strict, threads.require_fifo);
+                floor_sources(Some(&r), &[]);
+                obs.publish_status(false, clock, 0, rt);
+                if let Some(signal) = wait_signal(signals, PUBLISH) {
+                    let line = format!("signal {signal} before the log gave the timing");
+                    log(events::SIGNAL, &line, json!({"signal": signal}));
+                    r.stop();
+                    return Ok(Exit::clean());
                 }
             };
             Some((r, starting))
