@@ -210,9 +210,9 @@ lane --withheld in shadow--> Fence::withheld --> Shadow, tick thread
 
 These hashes are the replica's own and in no report: a hash of a tick
 it withheld takes part in no verdict, before it resumes or after. Up
-to as many as a report carries are kept; one dropped before the reports
-of the replicas that committed its unit arrive leaves the resume to a
-later unit. Under `verify: full` every grain withheld in shadow is
+to as many as a report carries are kept, those of the units it awaits
+first: with every one kept of an awaited unit, a newer one is not.
+Under `verify: full` every grain withheld in shadow is
 hashed whole on the tick thread. A unit the ring from the fence to the
 decider has no room for is not recorded, and is logged as
 `replica.shadow_unrecorded`:

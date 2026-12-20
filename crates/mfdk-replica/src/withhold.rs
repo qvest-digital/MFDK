@@ -666,6 +666,85 @@ mod tests {
         assert_eq!(step(&mut cs[0], &last, 76 * MS), Some(Decision::Committed));
     }
 
+    // 1 joins and takes the set's state, and decides each tick at once in
+    // shadow, recording its own unit of it. 2 and 3 commit every tick on
+    // time, and at tick k record the unit `recorded(k)` names, if any; their
+    // units equal 1's. The tick at which 1 left shadow, if it did by
+    // `ticks`.
+    fn joiner_beside(recorded: impl Fn(u64) -> Option<u64>, ticks: u64) -> Option<u64> {
+        use crate::report::UnitRecord;
+        let mut cs = in_contact();
+        cs[0].set_built(false, false);
+        let missing = Computed {
+            diverged: true,
+            ..computed(0)
+        };
+        assert_eq!(
+            step(&mut cs[0], &missing, TICK.due),
+            Some(Decision::Withheld)
+        );
+        cs[0].took_state();
+        let tick = |index: u64| Tick {
+            index,
+            start: index * 20 * MS,
+            end: (index + 1) * 20 * MS,
+            due: (index + 1) * 20 * MS + 10 * MS,
+            ..TICK
+        };
+        let unit = |index: u64| UnitRecord {
+            output: 0,
+            unit: index,
+            hash: 100 + index,
+            fingerprint: 1,
+            whole: true,
+        };
+        let mut now = TICK.due;
+        for k in 1..=ticks {
+            let t = tick(k);
+            for at in (now..t.due + 2 * MS).step_by(PERIOD as usize) {
+                round(&mut cs, at, &[]);
+            }
+            now = t.due + 2 * MS;
+            let c = Computed {
+                tick: t,
+                unit: Some(Unit::at(k, t.start)),
+                ..computed(0)
+            };
+            for p in &mut cs[1..] {
+                assert_eq!(step(p, &c, now), Some(Decision::Committed), "tick {k}");
+                if let Some(u) = recorded(k) {
+                    p.record_unit(unit(u));
+                }
+            }
+            if !cs[0].shadow() {
+                return Some(k);
+            }
+            assert_eq!(step(&mut cs[0], &c, now), Some(Decision::Withheld));
+            cs[0].record_shadow_unit(unit(k));
+        }
+        None
+    }
+
+    // 2 and 3 hash each tick LAG ticks late, so the newest units their
+    // reports carry are LAG behind the newest 1 awaits: 1 resumes once
+    // their reports reach a unit it still awaits, at any lag.
+    #[test]
+    fn a_joiner_resumes_beside_committers_whose_units_lag_its_own() {
+        const LAG: u64 = crate::report::UNITS as u64 + 4;
+        let resumed = joiner_beside(|k| k.checked_sub(LAG).filter(|&u| u > 0), 4 * LAG);
+        assert!(resumed.is_some(), "still in shadow after {} ticks", 4 * LAG);
+    }
+
+    // 2 and 3 record no unit of the first FROM ticks, so the units 1
+    // awaits first are in no report: once their reports carry only newer
+    // units, 1 drops those and resumes on a later one.
+    #[test]
+    fn a_joiner_resumes_past_units_no_committer_reports() {
+        const FROM: u64 = crate::report::UNITS as u64 + 4;
+        let resumed = joiner_beside(|k| (k > FROM).then_some(k), 4 * FROM);
+        assert!(resumed.is_some_and(|k| k > FROM), "{resumed:?}");
+    }
+
     // As in a live run, 1 decides tick 1 in shadow before 2 and 3 commit
     // it, so no committer's unit is there to compare. Their reports,
     // arriving after, resume 1 when its unit equals theirs, and tick 2

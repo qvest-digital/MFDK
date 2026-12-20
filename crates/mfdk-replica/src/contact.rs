@@ -967,15 +967,23 @@ impl Contact {
     /// shadow, and compares the units it awaits again. The record is in
     /// no report, so it takes part in no verdict, and it is dropped once
     /// this voter leaves shadow; out of shadow it is not taken. Past
-    /// [`UNITS`] the oldest is dropped: a unit dropped before the reports
-    /// of the peers that committed it arrive is not compared, which only
-    /// leaves the resume to a later unit.
+    /// [`UNITS`] the oldest record of a unit not awaited is dropped, and
+    /// with every record awaited the new one is: the records of the
+    /// awaited units stay until the committers' reports reach them.
     pub fn record_shadow_unit(&mut self, record: UnitRecord) {
         if !self.shadow {
             return;
         }
         if self.shadow_units.is_full() {
-            self.shadow_units.remove(0);
+            let awaited = |r: &UnitRecord| {
+                (self.awaited.iter()).any(|a| a.0 == r.output && a.2.index == r.unit)
+            };
+            match self.shadow_units.iter().position(|r| !awaited(r)) {
+                Some(i) => {
+                    self.shadow_units.remove(i);
+                }
+                None => return,
+            }
         }
         let _ = self.shadow_units.push(record);
         self.compare_awaited();
@@ -1154,19 +1162,21 @@ impl Contact {
     /// seen committing the tick, and compared again on each record and
     /// each report folded from then on, against the records of every peer
     /// seen committing it by then, until the voter resumes, diverges or
-    /// installs a snapshot, or [`UNITS`] newer units are awaited. A unit
-    /// that started before the end of the last withheld
+    /// installs a snapshot, or no report can carry it any more: every
+    /// peer seen committing it, or with none seen any peer, reports only
+    /// newer units of its output. With [`UNITS`] awaited a newer unit
+    /// is not kept: the committers' reports carry their newest [`UNITS`]
+    /// units, and where those lag this voter's by as many, dropping the
+    /// oldest awaited unit for each new one would leave none that a report
+    /// reaches. A unit that started before the end of the last withheld
     /// tick, or in shadow before the first tick reported there, is not
     /// kept: that bound never moves earlier, so it would wait for good.
     pub fn await_unit(&mut self, tick: &Tick, unit: Unit) {
         let early = self
             .withheld_end(tick.output)
             .is_some_and(|e| unit.start < e);
-        if early {
+        if early || self.awaited.is_full() {
             return;
-        }
-        if self.awaited.is_full() {
-            self.awaited.remove(0);
         }
         let committers = self.committers(tick.output, tick.index);
         let _ = self
@@ -1179,7 +1189,9 @@ impl Contact {
     /// place, and only when none differs does one that is equal resume it:
     /// a report that arrives late can carry an equal unit and a newer one
     /// that differs at once. A unit this voter recorded sampled, not
-    /// whole, never decides and is dropped.
+    /// whole, never decides and is dropped, and so is one no report can
+    /// carry any more: every peer seen committing it, or with none seen
+    /// any peer, reports only newer units of its output.
     fn compare_awaited(&mut self) {
         use crate::verify::Resume;
         let own = self.units.iter().chain(&self.shadow_units);
@@ -1187,7 +1199,20 @@ impl Contact {
             own.clone()
                 .any(|r| r.output == o && r.unit == u.index && !r.whole)
         };
-        self.awaited.retain(|a| !sampled(a));
+        let peers = &self.peers;
+        let passed = |a: &(u16, u64, Unit, Ids)| {
+            let past = |p: &Peer| {
+                p.last.as_ref().is_some_and(|r| {
+                    let mut of = r.units.iter().filter(|x| x.output == a.0).peekable();
+                    of.peek().is_some() && of.all(|x| x.unit > a.2.index)
+                })
+            };
+            match a.3.is_empty() {
+                true => peers.iter().any(past),
+                false => peers.iter().filter(|p| a.3.contains(&p.id)).all(past),
+            }
+        };
+        self.awaited.retain(|a| !sampled(a) && !passed(a));
         // A unit that differs short of a majority neither diverges the
         // voter nor lets an equal one resume it.
         let (mut resume, mut diverged, mut held) = (false, false, false);
