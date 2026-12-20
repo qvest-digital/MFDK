@@ -1059,6 +1059,24 @@ where
     // An established replica's probe stays ready through T_unready
     // unhealthy, from the hold on.
     let mut probe = Readiness::default();
+    // What a replica's state is reduced at, and a joiner's replay copy of
+    // the state, constructed before any start tick is chosen as the live
+    // reducer's is.
+    let at = match &replica {
+        Some(_) => {
+            let max_bytes = component["state"]["maxBytes"]
+                .as_u64()
+                .and_then(|b| usize::try_from(b).ok())
+                .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
+            let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
+            Some((max_bytes, domain, rate, block))
+        }
+        None => None,
+    };
+    let replay = joining
+        .as_ref()
+        .zip(at)
+        .map(|(_, at)| Reduction::new(&booking.config, at, &math));
     let (
         mut built_lane,
         built,
@@ -1070,7 +1088,6 @@ where
         catch,
         halted,
         steps,
-        at,
     ) = loop {
         let built = if followed.is_empty() {
             None
@@ -1226,7 +1243,7 @@ where
                 .as_ref()
                 .and_then(|record| kept_start(&defs, record, start))
         {
-            let (lane, _, _, single, reducer, verified, decider, catch, halted, steps, rt) = bundle;
+            let (lane, _, _, single, reducer, verified, decider, catch, halted, steps) = bundle;
             let fresh = schedule
                 .first_tick(math.now(), LEAD_NS)
                 .ok_or_else(|| Exit::error("no tick on the timeline"))?;
@@ -1237,7 +1254,7 @@ where
                 json!({"tick": i, "first": first}),
             );
             break (
-                lane, built, first, single, reducer, verified, decider, catch, halted, steps, rt,
+                lane, built, first, single, reducer, verified, decider, catch, halted, steps,
             );
         }
         // A followed output's geometry is that of its input's flow where the
@@ -1289,6 +1306,31 @@ where
                 o
             })
             .collect();
+        let (feeder, taker) = feed();
+        // The commands each tick applies, from a replica's reducer to the
+        // fault record its tick thread enters each call in.
+        let (told, applied) = ring(PENDING);
+        // A replica's reducer pushes the params of each tick from the live
+        // state; a singleton, which keeps no commands in this version, runs
+        // every tick with the params of the default state, and its log of one
+        // ([`inputs::LogOfOne`]) pushes its input changes.
+        // Constructed before the start tick is chosen, a state that takes
+        // long to construct delays the start rather than making the ticks
+        // then due late: a replica's reducer, Ok, or a singleton's feeder and
+        // the params of its default state.
+        let state = match (&replica, at) {
+            (Some((r, _)), Some(at)) => {
+                let commands = r.commands.get();
+                Ok(Reducer::<F>::new(
+                    &commands,
+                    &booking.config,
+                    at,
+                    &math,
+                    (feeder, told),
+                )?)
+            }
+            _ => Err((feeder, derived_default::<F>(&booking.config)?)),
+        };
         let now = math.now();
         let fresh = schedule
             .first_tick(now, LEAD_NS)
@@ -1310,38 +1352,14 @@ where
             }
             None => fresh,
         };
-        let (feeder, taker) = feed();
-        // The commands each tick applies, from a replica's reducer to the
-        // fault record its tick thread enters each call in.
-        let (told, applied) = ring(PENDING);
-        // A replica's reducer pushes the params of each tick from the live
-        // state; a singleton, which keeps no commands in this version, runs
-        // every tick with the params of the default state, and its log of one
-        // ([`inputs::LogOfOne`]) pushes its input changes.
-        let at = match &replica {
-            Some(_) => {
-                let max_bytes = component["state"]["maxBytes"]
-                    .as_u64()
-                    .and_then(|b| usize::try_from(b).ok())
-                    .ok_or_else(|| Exit::refused("the state declares no maxBytes"))?;
-                let domain = mfdk_describe::describe::Domain::new(Box::leak(name.clone().into()));
-                Some((max_bytes, domain, rate, block))
-            }
-            None => None,
-        };
         let mut single = None;
-        let reducer = match (&replica, at) {
-            (Some((r, _)), Some(at)) => {
-                let commands = r.commands.get();
-                let mut reducer =
-                    Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
+        let reducer = match state {
+            Ok(mut reducer) => {
                 reducer.inputs = inputs::InputChanges::new(watched.clone());
                 reducer.inputs.follow(essences);
                 Some(reducer)
             }
-            _ => {
-                let mut feeder = feeder;
-                let params = derived_default::<F>(&booking.config)?;
+            Err((mut feeder, params)) => {
                 let start = schedule.times(first).map_or(now, |t| t.start);
                 let slot = Slot {
                     from: first,
@@ -1415,7 +1433,6 @@ where
                     catch,
                     halted,
                     steps,
-                    at,
                 );
                 // Built past the building entry's deadline, the replica
                 // holds the entry unresolved for the leader's decision.
@@ -1503,14 +1520,14 @@ where
         ),
         None => None,
     };
-    let mut joiner = match (joining, &replay_domain, &replica, at) {
-        (Some((giver, max)), Some(domain), Some((r, _)), Some(at)) => Some(class3::Joiner {
+    let mut joiner = match (joining, &replay_domain, &replica, replay) {
+        (Some((giver, max)), Some(domain), Some((r, _)), Some(reduction)) => Some(class3::Joiner {
             replica: r,
             schedule: &replay_schedule,
             lane: lane.replay(),
             domain,
             giver,
-            reduction: Reduction::new(&booking.config, at, &math),
+            reduction,
             max,
         }),
         _ => None,

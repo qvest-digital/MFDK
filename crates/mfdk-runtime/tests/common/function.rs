@@ -1,6 +1,7 @@
 //! A function with commands for the reducer's tests, and the log entries
 //! that carry them.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -87,7 +88,24 @@ impl Gate {
 #[derive(mfdk::State, Clone, PartialEq, Debug)]
 #[mfdk(version = 1)]
 pub struct St {
+    #[mfdk(default = constructed())]
     pub value: u64,
+}
+
+thread_local! {
+    static CONSTRUCTED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Counts a `Default` [`St`] constructed on this thread.
+fn constructed() -> u64 {
+    CONSTRUCTED.set(CONSTRUCTED.get() + 1);
+    0
+}
+
+/// The `Default` [`St`]s constructed on this thread so far.
+#[allow(dead_code)]
+pub fn defaults() -> u32 {
+    CONSTRUCTED.get()
 }
 
 /// Its params are its state's value; `derive` faults on `u32::MAX`.

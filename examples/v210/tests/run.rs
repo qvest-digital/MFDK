@@ -715,24 +715,6 @@ fn stop_after(engines: &mut Engines, line: &str, stop: Duration) {
     }
 }
 
-/// Ends each engine with a SIGTERM: each exits 0, or exited past its
-/// catch-up budget before the SIGTERM reached it, a stall of the host
-/// once the test's checks passed. Any other exit fails.
-fn end(engines: &mut Engines) {
-    for (child, _) in &engines.0 {
-        // SAFETY: kill reads its two integer arguments.
-        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-    }
-    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
-        let code = process::wait(child, Duration::from_secs(25));
-        if code != Some(0) {
-            // The engine exited, so its stdout is at its end.
-            let said: String = lines.iter().map(|l| l + "\n").collect();
-            stalled(k, code, &said);
-        }
-    }
-}
-
 /// The address of the ops listener an engine's `lines` say it bound.
 fn listening(lines: &mpsc::Receiver<String>) -> String {
     let listener = "mfdk: ops listener on ";
@@ -862,7 +844,7 @@ fn lanes_built_late_everywhere_build_on_the_restamped_record() {
     }
     let _sources = Sources::start(&mxl);
     on_the_restamped_record(&set, &mut engines).unwrap();
-    end(&mut engines);
+    engines.end();
 }
 
 // As above, with every engine stopped once the leader restamps, for
@@ -892,7 +874,7 @@ fn lanes_restamped_again_end_on_the_latest_record() {
         let _sources = Sources::start(&mxl);
         stop_after(&mut engines, restamped, Duration::from_millis(2500));
         match on_the_restamped_record(&set, &mut engines) {
-            Ok(()) => return end(&mut engines),
+            Ok(()) => return engines.end(),
             Err(stall) => eprintln!("attempt {attempt} spoiled by a stall: {stall}"),
         }
     }
@@ -969,9 +951,7 @@ fn resynced(
             {
                 return Err(stalled(k, code, said));
             }
-            // Without the slow build: a fresh incarnation that builds slowly
-            // exits past its catch-up budget at its start tick, a known bug.
-            engines.0[k] = spawn_slow(&set.engines[k], 0);
+            engines.0[k] = spawn_slow(&set.engines[k], SLOW_MS);
             left.retain(|&j| j != k);
         }
     }
@@ -1009,8 +989,46 @@ fn a_lane_built_late_on_one_engine_joins_the_others() {
         .collect();
     assert!(starts[2] >= starts[0], "{starts:?}");
     same_grains(&mxl, 2, &mut engines).unwrap();
-    end(&mut engines);
+    engines.end();
 }
+
+// An engine whose store is lost starts again as a fresh incarnation, its
+// state taking `SLOW_TICKS` ticks to construct. It constructs the state
+// before it chooses the tick its lane starts from, so the lane starts
+// within its catch-up budget, and it joins the two that ran on and writes
+// the grains they write.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_on_a_lost_store_slow_to_build_joins_the_others() {
+    let set = set("slow-fresh", [SOURCE; 3]);
+    let mxl = set.dir.join("mxl");
+    let engines = set.engines.iter().map(|b| spawn_slow(b, 0));
+    let mut engines = Engines(engines.collect());
+    for (_, lines) in &engines.0 {
+        listening(lines);
+    }
+    let _sources = Sources::start(&mxl);
+    for (_, lines) in &engines.0 {
+        starts_from(lines).unwrap();
+    }
+    let (child, _) = &mut engines.0[2];
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(set.dir.join("2")).unwrap();
+    engines.0[2] = spawn_slow(&set.engines[2], SLOW_TICKS * 1000 / SECOND);
+    let (_, lines) = &engines.0[2];
+    let start = starts_from(lines);
+    assert!(
+        start.is_ok(),
+        "the fresh incarnation did not start: {start:?}"
+    );
+    same_grains(&mxl, 2, &mut engines).unwrap();
+    engines.end();
+}
+
+/// How many ticks of [`rate`] the state of an engine started on a lost
+/// store takes to construct: a second, many times the catch-up budget.
+const SLOW_TICKS: u64 = SECOND;
 
 // Engines whose state takes 5 s to construct miss the building entry's
 // deadline, and the leader restamps it while they build. Their input's
@@ -1077,7 +1095,7 @@ fn a_flow_entered_while_lanes_build_meets_the_started_lanes() {
                 "{def}"
             );
         }
-        end(&mut engines);
+        engines.end();
         return;
     }
     panic!("three attempts in a row saw a stall");
