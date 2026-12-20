@@ -396,6 +396,28 @@ fn a_journal_of_another_config_hash_is_refused() {
     assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
 }
 
+// A journal of another format is refused, exit 78, before anything of it
+// is read: a build reads only its own format, so an older one rolled back
+// to does not misread a newer journal.
+#[test]
+fn a_journal_of_another_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path()).end();
+    let format = dir.path().join("format");
+    assert_eq!(
+        std::fs::read_to_string(&format).unwrap(),
+        mfdk_replica::journal::FORMAT
+    );
+    std::fs::write(&format, "mfdk-singleton-journal 2\n").unwrap();
+    let refused = start(dir.path(), [1; 32], |_| {}).err().expect("refused");
+    assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
+    assert!(
+        refused.message.contains("journal format"),
+        "{}",
+        refused.message
+    );
+}
+
 /// In a child process: a singleton on the directory [`CHILD`] names. In
 /// the `crash` phase it sets the value to 4, then posts the command whose
 /// `reduce` aborts the process; in `crash-process`, the command that sets

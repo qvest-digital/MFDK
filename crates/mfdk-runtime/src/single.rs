@@ -168,8 +168,14 @@ impl Single {
         commands.follow(start.followed.clone());
         bind(&dir, &start.config_hash)?;
         let (record, recorded) = fault_record(&dir)?;
-        let (journal, found) = Journal::open(&dir)
-            .map_err(|e| Exit::error(format!("journal {}: {e}", dir.display())))?;
+        let (journal, found) = Journal::open(&dir).map_err(|e| {
+            let message = format!("journal {}: {e}", dir.display());
+            // A journal of another format is refused, as a store's is.
+            match e.kind() {
+                std::io::ErrorKind::Unsupported => Exit::refused(message),
+                _ => Exit::error(message),
+            }
+        })?;
         let first_start =
             found.snapshot.is_none() && found.entries.is_empty() && found.retained.is_empty();
         if let Some((index, state)) = &found.snapshot {

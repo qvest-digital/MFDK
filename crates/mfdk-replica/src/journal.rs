@@ -2,9 +2,14 @@
 //! before an entry is acknowledged, and a snapshot that bounds it.
 //!
 //! ```text
+//! <dir>/format             the journal format, FORMAT
 //! <dir>/journal            frames: (index, entry bytes, check)
 //! <dir>/journal.snapshot   one frame: (index, state bytes, check)
 //! ```
+//!
+//! [`Journal::open`] writes the format of this build into a directory that
+//! holds no journal yet, and refuses a journal of any other format, or of
+//! none, as [`io::ErrorKind::Unsupported`]: a build reads only its own.
 //!
 //! [`Journal::append`] writes one frame and `fdatasync`s it before it
 //! returns. [`Journal::compact`] writes the snapshot beside the journal,
@@ -32,6 +37,10 @@ use crate::wire::{frame, unframe};
 
 const LOG: &str = "journal";
 const SNAPSHOT: &str = "journal.snapshot";
+const FORMAT_FILE: &str = "format";
+
+/// The one journal format of this build.
+pub const FORMAT: &str = "mfdk-singleton-journal 1\n";
 
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -82,6 +91,35 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Checks that the journal in `dir` is of this build's format, and marks
+/// a directory that holds none yet with it.
+fn check_format(dir: &Path) -> io::Result<()> {
+    let refused = |found: &str| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "journal format {found:?} is not readable; this build reads {:?}",
+                FORMAT.trim_end()
+            ),
+        )
+    };
+    match fs::read(dir.join(FORMAT_FILE)) {
+        Ok(found) if found == FORMAT.as_bytes() => Ok(()),
+        Ok(found) => Err(refused(String::from_utf8_lossy(&found).trim_end())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if dir.join(LOG).exists() || dir.join(SNAPSHOT).exists() {
+                return Err(refused(""));
+            }
+            let tmp = dir.join(format!("{FORMAT_FILE}.tmp"));
+            fs::write(&tmp, FORMAT)?;
+            File::open(&tmp)?.sync_all()?;
+            fs::rename(&tmp, dir.join(FORMAT_FILE))?;
+            sync_dir(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn read_snapshot(dir: &Path) -> io::Result<Option<(u64, Vec<u8>)>> {
     let bytes = match fs::read(dir.join(SNAPSHOT)) {
         Ok(bytes) => bytes,
@@ -110,6 +148,7 @@ impl Journal {
     /// before the end is [`io::ErrorKind::InvalidData`].
     pub fn open(dir: &Path) -> io::Result<(Journal, Recovered)> {
         fs::create_dir_all(dir)?;
+        check_format(dir)?;
         let snapshot = read_snapshot(dir)?;
         let floor = snapshot.as_ref().map_or(0, |(i, _)| *i);
         let path = dir.join(LOG);

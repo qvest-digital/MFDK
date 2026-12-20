@@ -171,6 +171,10 @@ input observation -----------^                        |
 - The journal, `MFDK_STORE/journal`, holds one frame per entry: its index,
   the entry and a check. An append returns once `fdatasync` returned, and
   a command is answered after that.
+- The directory carries its format in `format`,
+  `mfdk-singleton-journal 1`, written when the first start finds no
+  journal. A start that finds another format, or a journal without one,
+  exits 78: a build reads only its own.
 - A start replays the snapshot, `journal.snapshot`, then the entries above
   it. A frame cut short or failing its check at the end is a torn write
   and is cut off; one before the end is damage to entries already
