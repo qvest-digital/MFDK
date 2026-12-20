@@ -67,9 +67,9 @@ ensure CRDs are installed first
 ```
 
 It leaves no release, so the [Deploy](deploy.md) guide's `helm install`
-books the singleton again.
-Running lockstep N needs a cluster with mxl-k8s, and 2 + W also the
-witness image; the guides set up neither.
+installs the singleton again. [Run lockstep and send a
+command](#run-lockstep-and-send-a-command) installs the CRD on a
+cluster that holds a set.
 
 `mfdk.component.replicas` sets N, an odd count within the range the
 descriptor declares, 3 to 7 for timecode. The schema refuses an even one:
@@ -80,6 +80,56 @@ helm template timecode chart/fixtures/timecode -f target/timecode-values.yaml \
 ```
 
 It prints `  replicas: 5`; with `4` Helm refuses the values.
+
+## Run lockstep and send a command
+
+A lockstep set places each engine on a node of its own, so this cluster
+has a control plane and three workers. The chart's
+`MxlFlowRedundancySet` needs only its CRD, from mxl-k8s at the commit
+the `kind` job pins. `auth.mode=token` gives the command API a token,
+which the chart keeps in the Secret `timecode-tcgen-api`. From the
+checkout, with the image of [Build](build.md#1-build-it) and the
+library chart and `target/timecode-values.yaml` of [Deploy](deploy.md)
+steps 3 and 4:
+
+```sh
+printf '%s\n' 'kind: Cluster' 'apiVersion: kind.x-k8s.io/v1alpha4' 'nodes:' \
+  '- role: control-plane' '- role: worker' '- role: worker' '- role: worker' > target/kind-lockstep.yaml
+kind create cluster --name mfdk-lockstep --config target/kind-lockstep.yaml --wait 120s
+kind load docker-image mfdk-example-timecode:local --name mfdk-lockstep
+ref=$(yq -r '.jobs.kind.env.MXL_K8S_REF' .github/workflows/ci.yml)
+kubectl apply -f "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$ref/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
+helm install timecode chart/fixtures/timecode -f target/timecode-values.yaml \
+  --set redundancy.enabled=true --set auth.mode=token
+kubectl rollout status statefulset/timecode-tcgen --timeout=300s
+```
+
+The command API is on the `api` port, 8080. `jam` needs the `operator`
+role, which the token carries. Until the set has a leader that stamps
+commands, a request is answered 503 `not_applied`, which is retryable,
+so the loop sends it again with the same `Idempotency-Key`:
+
+```sh
+token=$(kubectl get secret timecode-tcgen-api -o jsonpath='{.data.token}' | base64 -d)
+kubectl port-forward service/timecode 8080 > target/port-forward.log 2>&1 &
+sleep 3
+for i in $(seq 60); do
+  code=$(curl -s -o target/jam.json -w '%{http_code}' -H "Authorization: Bearer $token" \
+    -H 'Content-Type: application/json' -H 'Idempotency-Key: jam-90000' \
+    -d '{"args": {"tc_frames": 90000}}' localhost:8080/api/v1/commands/jam)
+  [ "$code" != 503 ] && break
+  sleep 5
+done
+echo "$code"; cat target/jam.json; echo
+kill $!
+kind delete cluster --name mfdk-lockstep
+```
+
+`kubectl rollout status` ends with `partitioned roll out complete: 3
+new pods have been updated...`, each engine on a worker of its own. The
+loop prints `200` and the command's record, `"name":"jam"` with
+`"status":"applied"`. [Command HTTP API](../reference/http-api.md) lists the routes and the
+record a command answers with.
 
 ## Extensions and devices
 
