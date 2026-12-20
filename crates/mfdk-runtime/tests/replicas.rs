@@ -429,6 +429,71 @@ fn a_first_start_enters_its_first_read_and_every_slot_takes_it_from_the_log() {
     }
 }
 
+// Two of three engines restarted on emptied stores restart the set
+// empty. The `Restart` the new group appends enters the timing the set
+// started with, as the bootstrap marker or the log left carries it, not
+// the timing the proposer's contact core holds, so every member
+// publishes again what the first ones did.
+#[test]
+fn a_restart_empty_enters_the_timing_the_set_started_with() {
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let left = replicas.remove(1);
+    for r in replicas {
+        r.stop();
+    }
+    for k in ["0", "2"] {
+        std::fs::remove_dir_all(set.path(k)).unwrap();
+    }
+    // The listeners close as the stopped runtimes' tasks drop.
+    let deadline = Instant::now() + STUCK;
+    let start = |k| loop {
+        match set.engine(k, [7; 32]) {
+            Ok(r) => break r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut again = vec![start(0), left, start(2)];
+    let restarted = |r: &Replica| {
+        let commands = r.commands.timeline().lock().unwrap();
+        let observed = commands.observed();
+        observed.restarted.map(|_| observed.starting)
+    };
+    while !again.iter().all(|r| restarted(r).is_some()) {
+        assert!(Instant::now() < deadline, "no restart empty applied");
+        // A replica the restart rules stopped starts again on its store,
+        // as its pod restarts.
+        for k in 0..3 {
+            if again[k].stopped().is_some() {
+                again.remove(k).stop();
+                again.insert(k, start(k as u32));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for r in &again {
+        assert_eq!(restarted(r), Some(Some(read)), "slot {}", r.id);
+        let entered = log(r).iter().find_map(|e| match &e.payload {
+            EntryPayload::Normal(bytes) => match Entry::decode(bytes).ok()?.body {
+                Body::Restart { timing, .. } => Some(timing),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(entered, Some(read));
+    }
+    for r in again {
+        r.stop();
+    }
+}
+
 // A slot 0 whose restart record holds a ballot voted in restart empty,
 // so the set started before: on an empty store it neither starts the set
 // alone nor claims the bootstrap marker, which stays for no one.
