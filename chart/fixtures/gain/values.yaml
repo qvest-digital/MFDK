@@ -18,6 +18,8 @@ ingress:
   httproute:
     enabled: false
     parentRefs: []
+metrics:
+  inputLatenessHistogram: false
 mfdk:
   chartContract: "0.0.0"
   component:

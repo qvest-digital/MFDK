@@ -29,6 +29,7 @@ descriptor's parameters.
 | `mfdk.io` | `[]` | the booking's ports and flows |
 | `redundancy` | the profile's default mode | the mode keys, only where the profile offers more than one mode |
 | `timing` | the descriptor's defaults | the [timing keys](descriptor.md#timing-keys), only where the component has inputs, outputs or a domain written ahead |
+| `metrics` | `{inputLatenessHistogram: false}` | the metrics keys, only where the component has inputs: `inputLatenessHistogram` turns on each input's commit lateness histogram ([observability](observability.md)) |
 | `config` | the parameters' defaults | the function's parameters |
 | `replicaCount` | `1` | 0 parks the booking, 1 runs it; a lockstep-only profile also takes N |
 | `image` | `options.image` | the engine image |
@@ -58,7 +59,8 @@ descriptor's parameters.
 | `oidc.scopes`, `trustBundle` | `openid`, `""` | the scopes asked for at sign-in; PEM CA certificates trusted beside the public roots |
 
 `redundancy`, `witness` and `nmos` are refused where the profile does not
-offer them, and `timing` where the component takes no timing key. Any
+offer them, `timing` where the component takes no timing key, and
+`metrics` where it has no input. Any
 other top-level key is admitted and ignored.
 
 ## Modes

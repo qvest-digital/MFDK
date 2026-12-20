@@ -31,8 +31,8 @@ use mfdk_describe::key::{
     CONTENT_VERSION, Core, ExtensionPin, NMOS_PROJECTION_VERSION, compatibility_key, config_hash,
     mode,
 };
-use mfdk_describe::timing;
 use mfdk_describe::vocab::RESERVED_PARAMETER;
+use mfdk_describe::{metrics, timing};
 use mfdk_replica::report::Versions;
 use serde_json::Value;
 
@@ -59,6 +59,9 @@ pub struct Booking<F: Component> {
     /// The booking's timing keys, every key at its value, `null` for a
     /// component that takes none ([`mfdk_describe::timing`]).
     pub timing: Value,
+    /// Whether each input exports its commit lateness histogram
+    /// ([`mfdk_describe::metrics`]).
+    pub input_histogram: bool,
     /// The booked inputs, in the descriptor's order, a family's members
     /// ordered byte-wise.
     pub inputs: Vec<Booked>,
@@ -162,6 +165,9 @@ pub fn check<F: Component>(
     let redundancy = group(RESERVED_PARAMETER);
     let timing = timing::resolve(&descriptor, &group(timing::GROUP))
         .map_err(|e| Exit::refused(format!("parameters.json: {}: {e}", timing::GROUP)))?;
+    let input_histogram = metrics::resolve(&descriptor, &group(metrics::GROUP))
+        .map_err(|e| Exit::refused(format!("parameters.json: {}: {e}", metrics::GROUP)))?["inputLatenessHistogram"]
+        == true;
     let selected = mode(&descriptor, &redundancy);
     let named = match selected {
         "singleton" => "1",
@@ -204,6 +210,7 @@ pub fn check<F: Component>(
         config,
         values,
         timing,
+        input_histogram,
         inputs,
         outputs,
         members: families,

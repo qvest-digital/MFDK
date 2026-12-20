@@ -221,6 +221,7 @@ fn commit<M: IndexMath + Copy>(
                     tick: p.tick,
                     fate: withheld(&schedule, p.withheld.unwrap_or(Reason::Late), fenced),
                     digest: p.digest,
+                    written: clock.now(),
                 });
                 commits.taken.pop_front();
                 continue;
@@ -276,6 +277,7 @@ fn commit<M: IndexMath + Copy>(
                 tick: k,
                 fate: lane::fate(&verdict, singleton),
                 digest: p.digest,
+                written: clock.now(),
             });
         }
     }
@@ -646,6 +648,7 @@ impl<P, M: IndexMath, C: Clock> PullTick<'_, '_, '_, P, M, C> {
             tick: self.tick,
             fate,
             digest,
+            written: self.clock.now(),
         });
         Some(fate)
     }

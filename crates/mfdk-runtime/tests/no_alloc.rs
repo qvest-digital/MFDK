@@ -159,6 +159,8 @@ fn the_functions_records_take_no_allocation() {
         config_hash: None,
         inputs: vec![],
         outputs: vec!["out"],
+        input_histogram: false,
+        tick_ns: 20_000_000,
     };
     let obs = Obs::new(&b, Default::default());
     let records = obs.records(&d).unwrap();

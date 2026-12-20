@@ -432,7 +432,9 @@ fn two_replicas_read_one_input_alike() {
         assert_eq!(stopped, Stop::Stopped);
         let mut digests = vec![];
         while let Some(report) = reports.pop() {
-            if let Report::Tick { tick, fate, digest } = report
+            if let Report::Tick {
+                tick, fate, digest, ..
+            } = report
                 && tick <= first + 8
             {
                 digests.push((tick - first, digest != 0, fate));
@@ -608,7 +610,9 @@ fn replicas_refuse_one_flow_alike_and_read_it_absent() {
         assert_eq!(stopped, Stop::Stopped);
         let mut degraded = vec![];
         while let Some(report) = reports.pop() {
-            if let Report::Tick { tick, fate, digest } = report
+            if let Report::Tick {
+                tick, fate, digest, ..
+            } = report
                 && tick <= first + 8
             {
                 assert_eq!(fate, Fate::Committed, "tick {}", tick - first);
@@ -761,7 +765,9 @@ fn replicas_on_the_old_reader_and_on_none_fail_alike() {
         assert_eq!(stopped, Stop::Stopped);
         let mut digests = vec![];
         while let Some(report) = reports.pop() {
-            if let Report::Tick { tick, fate, digest } = report
+            if let Report::Tick {
+                tick, fate, digest, ..
+            } = report
                 && tick <= first + 8
             {
                 assert_eq!(fate, Fate::Committed, "tick {}", tick - first);

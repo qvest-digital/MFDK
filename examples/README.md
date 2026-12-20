@@ -1,6 +1,6 @@
 # Examples
 
-Five functions, each a crate of the workspace, in the order to read them.
+Six functions, each a crate of the workspace, in the order to read them.
 Each one's `src/lib.rs` starts with what it does, and its
 `mfdk.descriptor.json` is what it declares. CI builds and tests all of
 them.
@@ -12,6 +12,7 @@ them.
 | [gain](gain/) | audio at 48 kHz: a family of inputs, one output of several channels, and a command that ramps a gain from its apply point |
 | [v210](v210/) | video: an output whose geometry follows its input's flow, and replicas found computing other pictures by their hashes |
 | [stubdev](stubdev/) | a function on a device behind an extension: the extension hooks, a device fault that makes a tick `Suspect`, and a device absent at start |
+| [probe](probe/) | a function that computes nothing: an input family reading other writers' flows, whose commit windows its input metrics show |
 
 The timecode generator is also written in C, as a test of the C ABI:
 [tcgen.c](../crates/mfdk-c/tests/c/tcgen.c), whose descriptor equals the

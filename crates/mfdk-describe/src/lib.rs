@@ -32,6 +32,7 @@ pub mod ext;
 pub mod family;
 pub mod jcs;
 pub mod key;
+pub mod metrics;
 pub mod reduce;
 pub mod signal;
 pub mod tick;

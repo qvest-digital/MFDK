@@ -1,0 +1,5 @@
+error: the parameter `metrics` is the MFDK's: it holds the instance's metrics keys
+ --> tests/ui/parameter_named_metrics.rs:4:9
+  |
+4 |     pub metrics: bool,
+  |         ^^^^^^^

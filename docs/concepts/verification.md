@@ -253,9 +253,9 @@ recorded at, and arrivals never recorded. At 25p each arrival counts for
 and in 32 buckets per doubling from there, up to 4.096 s; an input later
 than that requires a margin no timing meets.
 
-A replica's arrival observer (`mfdk-runtime`'s `arrivals`) polls the
-heads of its inputs about every millisecond, off RT, on a libmxl
-instance of its own. An index arrives when it first meets the policy
+The arrival observer (`mfdk-runtime`'s `arrivals`) polls the heads of
+a process's inputs about every millisecond, off RT, on a libmxl
+instance of its own, in every profile. An index arrives when it first meets the policy
 the lane reads its input by: a video grain once all its slices are
 valid, a data grain once one is, samples once the head has passed them.
 libmxl records the time of a discrete flow's newest write after it
@@ -266,11 +266,17 @@ records no write time for a continuous flow, so each tick end an audio
 input's head passed is timed by a clock read after the poll read the
 head, late by at most the poll period: a 1 ms sleep, the poll, and the
 thread's wake-up. Every index the head passed between two polls is
-timed, each by the newest write or the clock read.
+timed, each by the newest write or the clock read. The lateness is
+signed: an index written before its end, by a writer ahead of the
+clock, is timed below 0. Every profile exports each input's least
+lateness per window, its commit window
+([observability](../reference/observability.md)); a replica also takes
+the lateness, from 0, into the margin it requires.
 
 ```text
 poll p --grain i arrived---------> poll p + 1: newest write - T(i + 1)
 poll p --head passed tick end e--> clock after the head read - T(e)
+       --> mfdk_input_commit_lateness_min_seconds, every profile
        --> Contact::record_arrival --> M required, in the reports
 ```
 

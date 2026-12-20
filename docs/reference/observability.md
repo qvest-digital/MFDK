@@ -92,7 +92,12 @@ signal on, a replica from its departure's first `Wait`, `Write` or
 
 `schemas/metrics-schema.json` is the contract: each series' name, type,
 unit, labels and the profiles that export it, `singleton`, `lockstep`,
-`2w` or `witness`. The registry reads it at build time and refuses a
+`2w` or `witness`. Every label is a closed set or a configured port, so a
+process exports a fixed count of series per input and per output, and
+an input family that count per member. An instance configured with
+`metrics.inputLatenessHistogram: true` adds each input's commit lateness
+histogram, 19 series (16 buckets, `+Inf`, sum and count). The registry
+reads it at build time and refuses a
 series it does not list, a label it does not give the series, or a value
 outside a label's closed set. A label whose schema entry is a source,
 such as `output`, takes the booking's port names.
@@ -105,6 +110,8 @@ such as `output`, takes the booking's port names.
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state |
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | timing | `mfdk_replica_raise_refused_total{field="margin_ceiling"}`, raises entered only up to the raise allowance, and `mfdk_replica_raise_capped`, 1 while the requirement exceeds it, in every profile ([scheduler](../concepts/scheduler.md)) |
+| commit window | `mfdk_output_commit_lateness_seconds`, per committed tick the margin of its commit above `E - tau`, the earliest commit in force less one tick period, on one ladder of 16 bounds from -0.4 to 4.8 tick periods, fixed in seconds at the lane's start, -8 to 96 ms at 50p; the edge moves with the timing in force; `mfdk_output_commit_lateness_min_seconds`, the least commit lateness, commit instant less T(i+1), over the last completed 60 s window of tick time, the measured E, NaN until one completes and again from a change of the timing in force |
+| input commit window | `mfdk_input_commit_lateness_min_seconds`, the least lateness of an input over the last completed 60 s window of its indices' ends, how late each became readable after its end as the arrival observer first sees it, below 0 for a writer ahead of the clock, NaN until a window completes; with `metrics.inputLatenessHistogram: true` configured, `mfdk_input_commit_lateness_seconds`, the same lateness on one ladder of 16 bounds from -64 to 128 ms. An input on another writer's flow so shows that writer's commit window ([probe](../../examples/probe)) |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
 | telemetry | log records suppressed or dropped, lane reports dropped, the function's records dropped |
 | witness | `mfdk_witness_log_bytes` against `mfdk_witness_log_cap_bytes`, `mfdk_witness_late`, and of the groups above build, process, heartbeat, replica, clock and telemetry |

@@ -7,8 +7,8 @@
 
 use crate::{CONTRACT, Error};
 use mfdk_describe::describe::{Mode, Profile};
-use mfdk_describe::timing;
 use mfdk_describe::vocab::{self, Type};
+use mfdk_describe::{metrics, timing};
 use serde_json::{Map, Value, json};
 
 const MIB: u64 = 1 << 20;
@@ -496,6 +496,15 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         schema.insert(timing::GROUP.into(), s);
         required.push(timing::GROUP.into());
     }
+    if let Some(group) = metrics::group(d) {
+        values.insert(
+            metrics::GROUP.into(),
+            group.default.clone().expect("a default"),
+        );
+        let s = group.ty.json_schema().map_err(|e| err(e.to_string()))?;
+        schema.insert(metrics::GROUP.into(), s);
+        required.push(metrics::GROUP.into());
+    }
     if witness {
         values.insert(
             "witness".into(),
@@ -540,7 +549,13 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     required.sort();
     // An MFDK key the profile does not offer is refused; any other key the
     // platform sets for its own charts is admitted and ignored.
-    for key in [vocab::RESERVED_PARAMETER, timing::GROUP, "witness", "nmos"] {
+    for key in [
+        vocab::RESERVED_PARAMETER,
+        timing::GROUP,
+        metrics::GROUP,
+        "witness",
+        "nmos",
+    ] {
         schema.entry(key).or_insert(Value::Bool(false));
     }
     let schema = json!({

@@ -25,7 +25,7 @@
     },
     "parameters": {
       "type": "object",
-      "propertyNames": {"not": {"enum": ["redundancy", "timing"]}},
+      "propertyNames": {"not": {"enum": ["redundancy", "timing", "metrics"]}},
       "additionalProperties": {"$ref": "#/$defs/field"}
     },
     "types": {"type": "object", "additionalProperties": {"$ref": "#/$defs/type"}},
