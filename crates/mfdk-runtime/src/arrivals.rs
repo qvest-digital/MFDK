@@ -240,7 +240,7 @@ pub fn own(seen: &[Seen], input: u16, of: u64) -> Option<String> {
 }
 
 /// The time `indices` take at `rate`, in ns.
-fn span_ns(indices: u64, rate: Rate) -> u64 {
+pub(crate) fn span_ns(indices: u64, rate: Rate) -> u64 {
     let ns = u128::from(indices) * 1_000_000_000 * rate.denominator().unsigned_abs() as u128
         / rate.numerator().unsigned_abs().max(1) as u128;
     u64::try_from(ns).unwrap_or(u64::MAX)

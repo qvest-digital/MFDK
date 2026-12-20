@@ -25,9 +25,9 @@ use mfdk_replica::store::{Identity, Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
 use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
-use mfdk_rt::lane::{Content, Fence, Held};
+use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::schedule::Times;
-use mfdk_runtime::replica::{ContactFence, Decider, Replica, Setup};
+use mfdk_runtime::replica::{ContactFence, Decider, InputFloor, Replica, Setup, input_floor};
 use mfdk_runtime::start;
 use mfdk_runtime::verifier::{Hashed, Shadow};
 use mfdk_time::Harness;
@@ -108,6 +108,12 @@ pub struct Set {
     voters: Vec<(NodeId, String, String)>,
     /// The set's bootstrap marker.
     pub marker: Memory,
+    /// The leader observer's raise allowance, its floor [`TIMING`]'s w
+    /// and g, with input 0 a data input at [`rate`] whose committed
+    /// flow's floor it raises M to, at a clock guard of 1 ms. `None`: the
+    /// leader enters no raise over the timings the tests enter by hand,
+    /// some below [`TIMING`].
+    pub raise: Option<u64>,
 }
 
 impl Set {
@@ -143,6 +149,7 @@ impl Set {
             class,
             voters,
             marker: Memory::default(),
+            raise: None,
         }
     }
 
@@ -203,8 +210,22 @@ impl Set {
             })
         };
         let descriptor = descriptor(self.class);
-        // From zero with no allowance: the leader enters no raise over the
-        // timings the tests enter by hand, some below TIMING.
+        let (timings, floor): (Timings, InputFloor) = match self.raise {
+            None => (
+                Timings::new(Requirement::default(), 20 * MS, true, 0),
+                Box::new(|_, _| Default::default()),
+            ),
+            Some(raise) => {
+                let floor = Requirement {
+                    w: TIMING.w,
+                    g: TIMING.g,
+                    m: 0,
+                };
+                let spec = data_input();
+                let at = move |_, def: Option<&str>| input_floor(&spec, def, (rate(), 1), MS);
+                (Timings::new(floor, 20 * MS, true, raise), Box::new(at))
+            }
+        };
         let setup = Setup {
             replica: &replica,
             descriptor: &descriptor,
@@ -226,7 +247,8 @@ impl Set {
                     ..Default::default()
                 })
             }),
-            timings: Timings::new(Requirement::default(), 20 * MS, true, 0),
+            timings,
+            floor,
         };
         Replica::start_on(tai, setup, var, &self.marker)
     }
@@ -358,6 +380,23 @@ pub const DATA_BYTES: usize = 64;
 
 /// The shadow hasher of a lane with one [`DATA`] output.
 /// The domain rate of the outputs of [`shadow`].
+/// A data input at [`rate`] with the default floor.
+pub fn data_input() -> InputSpec {
+    InputSpec {
+        name: "in".into(),
+        flow: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+        format: mfdk_mxl::flow::Format::Data,
+        events: false,
+        rate: rate(),
+        offset: 0,
+        floor: None,
+        fill: mfdk_describe::describe::Fill::Repeat,
+        constant: vec![],
+        channels: 0,
+        frame: None,
+    }
+}
+
 pub fn rate() -> mfdk_time::Rate {
     mfdk_time::Rate::new(50, 1).unwrap()
 }
