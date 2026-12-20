@@ -38,11 +38,13 @@ A command id is 32 lowercase hex digits.
 ## The view
 
 `GET /api/v1/state` answers with the view the replica's reducer last
-recorded and the cursor that names it:
+recorded, the cursor that names it, and as `asOf` the tick boundary it
+was recorded at, an instant as a command's activation time is written:
 
 ```json
 {
   "cursor": "...",
+  "asOf": "1734567890:500000000",
   "view": {
     "state": {"gain": []},
     "config": {"block": 48, "channels": 16, "max_ramp_ms": 5000},
@@ -97,19 +99,37 @@ object whose `type` names it:
 client                               replica
   hello {v: 1, resume?, topics?}  ->
                                   <-  welcome {v, replica, tai}
-                                  <-  status {replica, leader, halted}       topic status
-                                  <-  snapshot {cursor, view}                no cursor held
-                                      | resume {from}, delta ...             a cursor held
+                                  <-  status {replica, contact, leader,      topic status
+                                              halted, commands, leaving}
+                                  <-  snapshot {cursor, asOf, view,          no cursor held
+                                                commands, pending?}
+                                      | resume {from, commands, pending?},   a cursor held
+                                        delta ...
                                       | behind {}, close 4002                one not reached
                                   <-  delta {cursor, applyAt, ops, entries}  each change
+                                  <-  commands {log, name, enabled}          an enable
+                                  <-  pending {log, add | change | remove}   topic pending
+                                  <-  command {cursor, id, status, record}   topic pending
+  command {id, name, args,        ->
+           activation?, late?}
+  cancel {id, target}             ->
+                                  <-  ack {id, record, cursor?}              each answered
+                                      | problem {id, problem}
   ping {t}                        ->
                                   <-  pong {t}
                                   <-  ping {t}                           every 5 s
   pong {t}                        ->
 ```
 
-- `topics` is a list of `view` and `status`, both when absent.
+- `topics` is a list of `view`, `status` and `pending`; `view` and
+  `status` when absent.
   `status` comes after `welcome` and again whenever it changes.
+- `status` names the `replica`. `contact` is `ok` while the replica
+  hears a majority of the set and `lost` otherwise; `leader` says
+  whether it leads and `halted` whether it is halted. `commands` is
+  `available` while a leader is known, and `unavailable` with `reason`
+  `no_leader` otherwise. `leaving` turns `true` once the replica
+  departs; within 1 s it closes every stream 1001.
 - A `snapshot` is the answer of `GET /api/v1/state`. A `delta` carries
   the cursor of the view it makes, its boundary as `applyAt`, the RFC
   6902 `add`, `remove` and `replace` operations that turn the view
@@ -127,6 +147,40 @@ client                               replica
   dropped.
 - A change that leaves the view as it was sends no `delta`; the next
   one carries the cursor past it.
+- `commands` in a `snapshot` or `resume` maps each command the
+  replica's build declares to `{"enabled": bool}`: a command is enabled
+  once an entry enabling its digest committed, and requests for it are
+  refused `command_unavailable` before. An enable taken later is a
+  `commands` event with the index of the log entry admission last
+  took, within 1 s.
+- On the `pending` topic a `snapshot` or `resume` carries `pending`,
+  the client commands admitted and still to apply, each `{id, name,
+  args, applyAt, key, record}`, `key` the JSON Pointers it sets. A
+  command admitted later is a `pending` event with `add`, and one
+  restamped a `pending` event with `change` `{id, applyAt, key}`. One
+  that applies, leaves the state as it was or is refused as it applies
+  leaves with a `command` event, `status` `applied`, `unchanged` or
+  `refused`, after the `delta` of its change and at its cursor; one
+  cancelled, expired or voided leaves with `remove` `{id, reason}`.
+  Each `pending` event carries `log` as `commands` does.
+- Pending events are the replica's own reads of its admission, taken as
+  it admits commands, as its view steps and every second. A command
+  admitted and gone between two reads may never be sent, and `log` is
+  the index admission had taken at the read: it never goes down on one
+  stream, and another replica may name a later one for the same event.
+  After a reconnect or a move to another replica, the `snapshot` or
+  `resume` holds the pending commands as they are.
+- A `command` holds a command request's body, as `POST
+  /api/v1/commands/{name}` takes it, with the command's `name` and as
+  `id` the client key it is sent under, as `Idempotency-Key` names it
+  over REST. A `cancel` names the command it cancels by `target`. Each
+  is checked as its REST request is, the role it needs and its 64 KiB
+  body included, and answered with `ack` and the record, or with
+  `problem` and the problem. The `ack` of a command that applied comes
+  after the `delta` of its change and carries the view's `cursor`; that
+  of a scheduled one comes after its `pending` `add`. A stream holds at
+  most 64 calls unanswered, and the next is answered
+  `too_many_in_flight`.
 - The replica pings every 5 s, and the client answers with the same
   `t`. The replica answers a client's ping at once, so a client that
   pings more often sees a lost link in its own time. A client message
@@ -134,16 +188,23 @@ client                               replica
 
 | Close code | Why |
 | --- | --- |
-| 1001 | the replica stopped |
-| 1009 | a client message longer than 64 KiB |
-| 4003 | the request lacks the `viewer` role |
+| 1001 | the replica stopped or departs |
+| 1009 | a client message longer than 65 KiB: a command body's 64 KiB and 1 KiB for the stream's members |
 | 4002 | the resume cursor was not reached, or a ping is still unanswered when the next is due |
-| 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping` or `pong` |
-| 4005 | the replica could not read its view |
+| 4003 | the request lacks the `viewer` role, or the stream's credentials no longer carry it: expired, signed out or revoked; by session cookie, also an upgrade from another origin |
+| 4004 | no `hello` within 5 s, a first message that is no `hello` of version 1, a topic not offered, or a message after it other than `ping`, `pong`, `command` or `cancel` |
+| 4005 | the replica could not read its view, or departs |
 
 A request to `/api/v1/ws` that is no WebSocket upgrade is `malformed`.
 An upgrade without the `viewer` role completes and closes 4003 at once,
-since a browser sees a refused handshake only as 1006.
+since a browser sees a refused handshake only as 1006. An upgrade by
+session cookie needs the function's own origin, as a state change by
+cookie does: its `Origin`, or with none `Sec-Fetch-Site: same-origin`,
+since the stream carries commands and shows the state. A bearer token
+needs neither. The replica
+checks the upgrade's credentials again at each `command` and `cancel`
+and every second, and closes 4003 once they no longer carry the
+`viewer` role, so a stream keeps no access past its token or session.
 
 ## A command request
 

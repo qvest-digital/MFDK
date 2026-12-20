@@ -21,17 +21,19 @@
 //! that takes longer than [`SEND`] to take a message is dropped. A client
 //! that sends no `hello` within [`SEND`] is closed 4004, one whose ping
 //! is still unanswered when the next is due 4002, and a message longer
-//! than [`MAX_ENVELOPE`], the most a command request's body holds, 1009.
+//! than [`MAX_MESSAGE`] 1009.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request as HttpRequest, Response, StatusCode, header};
 use hyper_util::rt::TokioIo;
-use mfdk_replica::entry::MAX_ENVELOPE;
+use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Via};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
@@ -41,13 +43,24 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::activation::format_time;
-use crate::{Api, Backend, Cursor, Problem, VIEWER_ROLE, authorised, id_string, problem};
+use crate::{
+    Admission, Api, Audit, Backend, Cursor, IN_FLIGHT, MAX_KEY, Pending, Problem, Record, Status,
+    VIEWER_ROLE, authorised, id_string, parse_id, problem,
+};
+use mfdk_describe::codec;
+use std::future::Future;
+use std::pin::Pin;
 
 /// The stream protocol's version.
+/// The longest client message: a command request's largest body,
+/// [`MAX_ENVELOPE`], with room for the members a stream `command` adds.
+pub const MAX_MESSAGE: usize = MAX_ENVELOPE + 1024;
+
 pub const VERSION: u64 = 1;
 
-/// The topics a stream offers, and takes when a `hello` names none.
-pub const TOPICS: [&str; 2] = ["view", "status"];
+/// The topics a stream offers; it takes the first two when a `hello`
+/// names none.
+pub const TOPICS: [&str; 3] = ["view", "status", "pending"];
 
 /// The longest a client may take to take one message.
 pub const SEND: Duration = Duration::from_secs(5);
@@ -55,13 +68,30 @@ pub const SEND: Duration = Duration::from_secs(5);
 /// How often a stream pings its client.
 pub const PING: Duration = SEND;
 
-/// How often a stream of the `status` topic reads the status.
+/// How often a stream reads the status: a stream of the `status` topic
+/// sends it on a change, and every stream closes 1001 within this once
+/// the replica leaves.
 const STATUS: Duration = Duration::from_secs(1);
 
 /// The stream ended: closed with a code, or gone without one.
 enum End {
     Close(u16),
     Gone,
+}
+
+/// Whether `headers` ask for a WebSocket: an `Upgrade` naming the
+/// `websocket` token, among others or not. The upgrade below and the
+/// session's origin check both decide by it, so a request this upgrades
+/// is never a plain read to that check.
+pub(crate) fn websocket(headers: &header::HeaderMap) -> bool {
+    has(headers, header::UPGRADE, "websocket")
+}
+
+/// Whether a `name` header of `headers` lists `token`, case aside.
+fn has(headers: &header::HeaderMap, name: header::HeaderName, token: &str) -> bool {
+    let values = headers.get_all(name);
+    let mut tokens = values.iter().filter_map(|v| v.to_str().ok());
+    tokens.any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
 }
 
 /// Answers a WebSocket upgrade of `/api/v1/ws` and serves the stream on
@@ -74,15 +104,10 @@ pub(crate) fn upgrade<B: Backend>(
     mut req: HttpRequest<Incoming>,
 ) -> Response<Full<Bytes>> {
     let headers = req.headers();
-    let has = |name: header::HeaderName, token: &str| {
-        let values = headers.get_all(name);
-        let mut tokens = values.iter().filter_map(|v| v.to_str().ok());
-        tokens.any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
-    };
     let upgrades = req.method() == Method::GET
-        && has(header::UPGRADE, "websocket")
-        && has(header::CONNECTION, "upgrade")
-        && has(header::SEC_WEBSOCKET_VERSION, "13");
+        && websocket(headers)
+        && has(headers, header::CONNECTION, "upgrade")
+        && has(headers, header::SEC_WEBSOCKET_VERSION, "13");
     let accept = headers
         .get(header::SEC_WEBSOCKET_KEY)
         .filter(|_| upgrades)
@@ -97,14 +122,14 @@ pub(crate) fn upgrade<B: Backend>(
             return;
         };
         let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_ENVELOPE))
-            .max_frame_size(Some(MAX_ENVELOPE));
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
         let io = TokioIo::new(upgraded);
         let mut ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
-        let principal = api.authenticate.principal(&method, &headers).await;
-        let end = match authorised(principal, VIEWER_ROLE) {
-            Ok(_) => run(&mut ws, &*backend).await,
-            Err(_) => End::Close(4003),
+        let who = (method, headers);
+        let end = match sender(&api, &who).await {
+            Ok(_) => run(&mut ws, &api, &*backend, &who).await,
+            Err(end) => end,
         };
         if let End::Close(code) = end {
             let frame = CloseFrame {
@@ -162,9 +187,14 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn run<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
+    api: &Api,
     backend: &B,
+    who: &Who,
 ) -> End {
-    match serve(ws, backend).await {
+    if leaving(&backend.status()) {
+        return End::Close(4005);
+    }
+    match serve(ws, api, backend, who).await {
         Ok(never) => match never {},
         Err(end) => end,
     }
@@ -172,13 +202,15 @@ async fn run<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
+    api: &Api,
     backend: &B,
+    who: &Who,
 ) -> Result<std::convert::Infallible, End> {
     let hello = tokio::time::timeout(SEND, receive(ws))
         .await
         .map_err(|_| End::Close(4004))??;
     let topics: Vec<&str> = match hello.get("topics") {
-        None => TOPICS.to_vec(),
+        None => TOPICS[..2].to_vec(),
         Some(t) => t
             .as_array()
             .and_then(|t| t.iter().map(Value::as_str).collect())
@@ -203,15 +235,25 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     let view = topics.contains(&"view");
     let mut steps = backend.steps();
     steps.borrow_and_update();
-    let mut at = None;
+    let mut admitted = backend.admitted();
+    admitted.borrow_and_update();
+    let mut sent = Sent {
+        at: None,
+        enabled: BTreeMap::new(),
+        pending: topics.contains(&"pending").then(BTreeMap::new),
+    };
     if view {
         let resume = hello.get("resume").and_then(Value::as_str);
-        at = Some(start(ws, backend, resume.and_then(Cursor::parse)).await?);
+        start(ws, backend, api, resume.and_then(Cursor::parse), &mut sent).await?;
+    }
+    if sent.pending.is_some() {
+        follow(ws, backend, api, &mut sent).await?;
     }
     let mut poll = tokio::time::interval(STATUS);
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING, PING);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut pinged, mut unanswered) = (0u64, false);
+    let mut calls = FuturesUnordered::new();
     loop {
         // A message the client sent is read before a ping falls due.
         tokio::select! {
@@ -222,22 +264,43 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
                     Some("ping") => send(ws, json!({"type": "pong", "t": message["t"]})).await?,
                     Some("pong") if message["t"] == pinged => unanswered = false,
                     Some("pong") => {}
+                    Some("command" | "cancel") if calls.len() >= IN_FLIGHT => {
+                        let p = Problem::new("too_many_in_flight");
+                        send(ws, json!({"type": "problem", "id": message["id"], "problem": p.body()})).await?;
+                    }
+                    Some("command" | "cancel") => match call(api, backend, &message, &sender(api, who).await?) {
+                        Ok(call) => calls.push(call),
+                        Err(p) => {
+                            send(ws, json!({"type": "problem", "id": message["id"], "problem": p.body()})).await?;
+                        }
+                    },
                     _ => return Err(End::Close(4004)),
                 }
             }
+            Some((key, answer, audit)) = calls.next(), if !calls.is_empty() => {
+                let snapshot = follow(ws, backend, api, &mut sent).await?;
+                answered(ws, &sent, snapshot, key, answer, audit).await?;
+            }
             changed = steps.changed(), if view => {
                 changed.map_err(|_| End::Close(1001))?;
-                let from = at.expect("a cursor once the view started");
-                at = Some(match backend.since(&from) {
-                    Some(deltas) => deltas_after(ws, from, deltas).await?,
-                    None => snapshot(ws, backend).await?,
-                });
+                follow(ws, backend, api, &mut sent).await?;
             }
-            _ = poll.tick(), if status.is_some() => {
+            changed = admitted.changed(), if sent.pending.is_some() => {
+                changed.map_err(|_| End::Close(1001))?;
+                follow(ws, backend, api, &mut sent).await?;
+            }
+            _ = poll.tick() => {
+                sender(api, who).await?;
+                if view || sent.pending.is_some() {
+                    follow(ws, backend, api, &mut sent).await?;
+                }
                 let now = backend.status();
-                if status.as_ref() != Some(&now) {
+                if status.is_some() && status.as_ref() != Some(&now) {
                     send(ws, typed("status", now.clone())).await?;
-                    status = Some(now);
+                    status = Some(now.clone());
+                }
+                if leaving(&now) {
+                    return Err(End::Close(1001));
                 }
             }
             _ = ping.tick() => {
@@ -252,6 +315,216 @@ async fn serve<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// What a stream's client holds as the stream last sent it.
+struct Sent {
+    /// The view's cursor, once the view started.
+    at: Option<Cursor>,
+    enabled: BTreeMap<String, bool>,
+    /// On the `pending` topic, the apply point of each pending command.
+    pending: Option<BTreeMap<CommandId, u64>>,
+}
+
+/// Sends what changed since `sent`: the view's deltas, or a snapshot
+/// once the replica no longer holds the cursor, then each enable and, on
+/// the `pending` topic, each pending command added, moved or gone. A
+/// command that applied, left unchanged or was refused leaves with a
+/// `command` event after the delta of its change, any other with a
+/// `remove`.
+async fn follow<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    backend: &B,
+    api: &Api,
+    sent: &mut Sent,
+) -> Result<bool, End> {
+    let admission = backend.admission(sent.pending.is_some());
+    if let Some(from) = sent.at {
+        match backend.since(&from) {
+            Some(deltas) => sent.at = Some(deltas_after(ws, from, deltas).await?),
+            None => return snapshot(ws, backend, api, sent).await.map(|()| true),
+        }
+        for (name, &on) in &admission.enabled {
+            if sent.enabled.get(name) != Some(&on) {
+                let log = admission.log;
+                let event = json!({"type": "commands", "log": log, "name": name, "enabled": on});
+                send(ws, event).await?;
+            }
+        }
+        sent.enabled = admission.enabled;
+    }
+    let Some(held) = sent.pending.as_mut() else {
+        return Ok(false);
+    };
+    let log = admission.log;
+    let now: BTreeMap<CommandId, u64> = admission
+        .pending
+        .iter()
+        .map(|p| (p.id, p.apply_at))
+        .collect();
+    let gone: Vec<CommandId> = held
+        .keys()
+        .filter(|id| !now.contains_key(id))
+        .copied()
+        .collect();
+    for id in gone {
+        let record = backend.record(id);
+        let event = match &record {
+            Some(r) if r.status == Status::Scheduled => continue,
+            Some(r)
+                if matches!(
+                    r.status,
+                    Status::Applied | Status::Unchanged | Status::Failed
+                ) =>
+            {
+                let status = match r.status {
+                    Status::Failed => "refused",
+                    s => s.name(),
+                };
+                let mut event = json!({"type": "command", "id": id_string(id), "status": status, "record": r.json()});
+                if let Some(at) = sent.at {
+                    event["cursor"] = json!(at.to_string());
+                }
+                event
+            }
+            r => {
+                let reason = r
+                    .as_ref()
+                    .map(|r| r.reason.clone().unwrap_or(r.status.name().into()));
+                json!({"type": "pending", "log": log, "remove": {"id": id_string(id), "reason": reason}})
+            }
+        };
+        held.remove(&id);
+        send(ws, event).await?;
+    }
+    for p in &admission.pending {
+        let change = match held.insert(p.id, p.apply_at) {
+            None => json!({"add": item(api, p)}),
+            Some(at) if at != p.apply_at => {
+                let at = format_time(p.apply_at);
+                json!({"change": {"id": id_string(p.id), "applyAt": at, "key": p.keys}})
+            }
+            Some(_) => continue,
+        };
+        let mut event = json!({"type": "pending", "log": log});
+        event
+            .as_object_mut()
+            .expect("an object")
+            .extend(change.as_object().cloned().expect("an object"));
+        send(ws, event).await?;
+    }
+    Ok(false)
+}
+
+/// What a client's `command` or `cancel` was answered with: its client
+/// key, the backend's answer, and the audit record to complete.
+type Answer = (Value, Result<Record, Problem>, Audit);
+
+/// The backend call a client's `command` or `cancel` asks for, sent by
+/// `principal` under the client key `id`, once the API checked it as it
+/// checks the REST request.
+fn call<'a, B: Backend>(
+    api: &Api,
+    backend: &'a B,
+    message: &Value,
+    principal: &Principal,
+) -> Result<Pin<Box<dyn Future<Output = Answer> + Send + 'a>>, Problem> {
+    let malformed = |what: &str| Problem::new("malformed").detail(what.to_owned());
+    let key = message["id"]
+        .as_str()
+        .filter(|k| !k.is_empty() && k.len() <= MAX_KEY);
+    let key = key.ok_or_else(|| malformed("id"))?.to_owned();
+    if message["type"] == "cancel" {
+        let target = message["target"].as_str().and_then(parse_id);
+        let target = target.ok_or_else(|| malformed("target"))?;
+        let name = format!("{}:cancel", id_string(target));
+        let (mut by, audit) = api.cancelling(&name, Some(principal.clone()))?;
+        by.via = Via::Ws;
+        let answer = backend.cancel(target, by, Some(key.clone()));
+        return Ok(Box::pin(async move { (json!(key), answer.await, audit) }));
+    }
+    let name = message["name"].as_str().ok_or_else(|| malformed("name"))?;
+    let mut body = message.clone();
+    for field in ["type", "id", "name"] {
+        body.as_object_mut().map(|b| b.remove(field));
+    }
+    let body = serde_json::to_vec(&body).map_err(|e| malformed(&e.to_string()))?;
+    let (mut request, audit) =
+        api.submission(name, &body, Some(key.clone()), Some(principal.clone()))?;
+    request.principal.via = Via::Ws;
+    let answer = backend.submit(request, false);
+    Ok(Box::pin(async move { (json!(key), answer.await, audit) }))
+}
+
+/// Sends the `ack` or `problem` of a client's call, and completes its
+/// audit record with the status REST would have answered. An ack of a
+/// command the `snapshot` just sent already holds is not sent.
+async fn answered<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    sent: &Sent,
+    snapshot: bool,
+    key: Value,
+    answer: Result<Record, Problem>,
+    audit: Audit,
+) -> Result<(), End> {
+    let record = match answer {
+        Ok(record) => record,
+        Err(p) => {
+            let message = json!({"type": "problem", "id": key, "problem": p.body()});
+            audit.answered(p.status(), &p.body());
+            return send(ws, message).await;
+        }
+    };
+    let status = match record.status {
+        Status::Scheduled => 202,
+        Status::Failed => Problem::new("refused_at_apply").status(),
+        Status::Expired => Problem::new("expired").status(),
+        _ => 200,
+    };
+    audit.answered(status, &record.json());
+    let done = matches!(record.status, Status::Applied | Status::Unchanged);
+    let at = sent.at.filter(|_| done);
+    if snapshot && at.zip(record.apply_at).is_some_and(|(at, a)| a <= at.at) {
+        return Ok(());
+    }
+    let mut ack = json!({"type": "ack", "id": key, "record": record.json()});
+    if let Some(at) = at {
+        ack["cursor"] = json!(at.to_string());
+    }
+    send(ws, ack).await
+}
+
+/// A pending command as a `snapshot`, `resume` or `pending` event
+/// carries it.
+fn item(api: &Api, p: &Pending) -> Value {
+    let declared = api.commands.get(&p.name);
+    let args = declared.and_then(|d| codec::decode(&d.args, &p.args).ok());
+    json!({
+        "id": id_string(p.id),
+        "name": p.name,
+        "args": args,
+        "applyAt": format_time(p.apply_at),
+        "key": p.keys,
+        "record": p.record.json(),
+    })
+}
+
+/// The method and headers of a stream's upgrade, which say who sends it.
+type Who = (Method, header::HeaderMap);
+
+/// The sender of a stream as its credentials say now, or the close 4003
+/// once they no longer carry the viewer role: missing, expired or
+/// signed out.
+async fn sender(api: &Api, (method, headers): &Who) -> Result<Principal, End> {
+    let principal = api.authenticate.principal(method, headers).await;
+    let mut principal = authorised(principal, VIEWER_ROLE).map_err(|_| End::Close(4003))?;
+    principal.via = Via::Ws;
+    Ok(principal)
+}
+
+/// Whether a replica's `status` says it leaves.
+fn leaving(status: &Value) -> bool {
+    status["leaving"] == true
+}
+
 /// `value`, an object, as the message `kind`.
 fn typed(kind: &str, mut value: Value) -> Value {
     value["type"] = json!(kind);
@@ -264,8 +537,10 @@ fn typed(kind: &str, mut value: Value) -> Value {
 async fn start<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     backend: &B,
+    api: &Api,
     resume: Option<Cursor>,
-) -> Result<Cursor, End> {
+    sent: &mut Sent,
+) -> Result<(), End> {
     if let Some(from) = resume {
         match backend.state(Some(from)).await {
             Err(p) if p.code() == "not_applied" => {
@@ -275,23 +550,52 @@ async fn start<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) => return Err(End::Close(4005)),
             Ok(_) => {}
         }
+        let admission = backend.admission(sent.pending.is_some());
         if let Some(deltas) = backend.since(&from) {
-            send(ws, json!({"type": "resume", "from": from.to_string()})).await?;
-            return deltas_after(ws, from, deltas).await;
+            let mut resume = json!({"type": "resume", "from": from.to_string()});
+            hold(api, &mut resume, admission, sent);
+            send(ws, resume).await?;
+            sent.at = Some(deltas_after(ws, from, deltas).await?);
+            return Ok(());
         }
     }
-    snapshot(ws, backend).await
+    snapshot(ws, backend, api, sent).await
 }
 
+/// Puts the enabled commands and, on the `pending` topic, the pending
+/// ones into `message`, a `snapshot` or `resume`, as the client holds
+/// them from then on.
+fn hold(api: &Api, message: &mut Value, admission: Admission, sent: &mut Sent) {
+    let each = admission.enabled.iter();
+    let each = each.map(|(name, &on)| (name.clone(), json!({"enabled": on})));
+    message["commands"] = Value::Object(each.collect());
+    sent.enabled = admission.enabled;
+    if let Some(held) = sent.pending.as_mut() {
+        message["pending"] = Value::Array(admission.pending.iter().map(|p| item(api, p)).collect());
+        *held = admission
+            .pending
+            .iter()
+            .map(|p| (p.id, p.apply_at))
+            .collect();
+    }
+}
+
+/// Sends a snapshot. The admission is read first, so the view holds
+/// every command no longer pending in it.
 async fn snapshot<B: Backend, S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     backend: &B,
-) -> Result<Cursor, End> {
-    let state = backend.state(None).await.map_err(|_| End::Close(4005))?;
+    api: &Api,
+    sent: &mut Sent,
+) -> Result<(), End> {
+    let admission = backend.admission(sent.pending.is_some());
+    let mut state = backend.state(None).await.map_err(|_| End::Close(4005))?;
     let cursor = state["cursor"].as_str().and_then(Cursor::parse);
     let cursor = cursor.ok_or(End::Close(4005))?;
+    hold(api, &mut state, admission, sent);
     send(ws, typed("snapshot", state)).await?;
-    Ok(cursor)
+    sent.at = Some(cursor);
+    Ok(())
 }
 
 /// Sends each of `deltas` that changes the view, and answers the cursor

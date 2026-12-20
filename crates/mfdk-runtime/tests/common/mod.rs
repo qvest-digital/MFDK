@@ -212,10 +212,13 @@ impl Set {
                 inputs: vec![("in".into(), serde_json::json!("silence"))],
                 outputs: vec!["out".into()],
             },
-            // Every request to the command API is the operator's.
-            authenticate: std::sync::Arc::new(|_: &mfdk_api::HeaderMap| {
+            // Every request to the command API is the operator's, but one
+            // carrying `x-role: viewer`, which is a viewer's.
+            authenticate: std::sync::Arc::new(|h: &mfdk_api::HeaderMap| {
+                let viewer = h.get("x-role").is_some_and(|r| r == "viewer");
+                let role = if viewer { "viewer" } else { "operator" };
                 Some(mfdk_replica::entry::Principal {
-                    roles: vec!["operator".into()],
+                    roles: vec![role.into()],
                     ..Default::default()
                 })
             }),

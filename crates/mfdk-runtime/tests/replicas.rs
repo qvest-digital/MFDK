@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1879,6 +1879,84 @@ fn every_replica_answers_one_view_under_one_cursor() {
     }
 }
 
+// A stream's status says whether its replica hears a majority, whether
+// it takes commands and whether it leaves: a departing replica says so and
+// closes its streams 1001, and one left alone reports its contact lost.
+#[test]
+fn a_stream_status_names_contact_commands_and_leaving() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let set = Set::new(3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    let open = |r: &Replica| -> Ws {
+        let addr = r.api.unwrap();
+        runtime.block_on(async {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let url = format!("ws://{addr}/api/v1/ws");
+            let mut ws = tokio_tungstenite::client_async(url, tcp).await.unwrap().0;
+            let hello = json!({"type": "hello", "v": 1, "topics": ["status"]});
+            ws.send(Message::text(hello.to_string())).await.unwrap();
+            ws
+        })
+    };
+    // The next status, answering pings, or the close code as `{"close": code}`.
+    let status = |ws: &mut Ws| -> Value {
+        runtime.block_on(async {
+            loop {
+                let m = tokio::time::timeout(STUCK, ws.next()).await.unwrap();
+                match m.expect("the stream ended").unwrap() {
+                    Message::Close(f) => return json!({"close": f.map(|f| u16::from(f.code))}),
+                    Message::Text(t) => {
+                        let m: Value = serde_json::from_str(&t).unwrap();
+                        if m["type"] == "ping" {
+                            let pong = json!({"type": "pong", "t": m["t"]});
+                            ws.send(Message::text(pong.to_string())).await.unwrap();
+                        } else if m["type"] == "status" {
+                            return m;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
+    let until = |ws: &mut Ws, what: &str, done: &dyn Fn(&Value) -> bool| -> Value {
+        loop {
+            let m = status(ws);
+            assert!(m["type"] == "status", "{what}: {m}");
+            if done(&m) {
+                return m;
+            }
+        }
+    };
+    let mut streams: Vec<Ws> = replicas.iter().map(open).collect();
+    for ws in &mut streams {
+        let m = until(ws, "contact and commands", &|m| {
+            m["contact"] == "ok" && m["commands"] == "available"
+        });
+        assert_eq!(
+            (&m["leaving"], m.get("reason")),
+            (&json!(false), None),
+            "{m}"
+        );
+    }
+    replicas[2].exchange.with(|c, _| c.depart(None, false));
+    until(&mut streams[2], "leaving", &|m| m["leaving"] == true);
+    assert_eq!(status(&mut streams[2]), json!({"close": 1001}));
+    for r in replicas.drain(1..).rev() {
+        r.stop();
+    }
+    let m = until(&mut streams[0], "contact lost", &|m| m["contact"] == "lost");
+    assert_eq!(m["replica"], replicas[0].id);
+}
+
 // Every replica streams one view under one cursor, and the change a
 // command makes as one delta: a stream that names the cursor before it on
 // another replica resumes there with that delta. A command that changes
@@ -1912,7 +1990,7 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
     // answers, so it stays open however long the test takes between
     // reads: what it sends, and what it received.
     type Stream = (UnboundedSender<Value>, UnboundedReceiver<Value>);
-    let open = |r: &Replica, resume: Option<&str>| -> Stream {
+    let open = |r: &Replica, resume: Option<&str>, topics: &[&str]| -> Stream {
         let addr = r.api.unwrap();
         let ws = runtime.block_on(async {
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1934,14 +2012,16 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
             while let Some(Ok(m)) = source.next().await {
                 let Message::Text(t) = m else { continue };
                 let m: Value = serde_json::from_str(&t).unwrap();
+                // An enable committing after the snapshot is a `commands`
+                // event at no set point; the resume below reads the set.
                 if m["type"] == "ping" {
                     let _ = answer.send(json!({"type": "pong", "t": m["t"]}));
-                } else if incoming.send(m).is_err() {
+                } else if m["type"] != "commands" && incoming.send(m).is_err() {
                     break;
                 }
             }
         });
-        let mut hello = json!({"type": "hello", "v": 1, "topics": ["view"]});
+        let mut hello = json!({"type": "hello", "v": 1, "topics": topics});
         if let Some(c) = resume {
             hello["resume"] = json!(c);
         }
@@ -1952,27 +2032,64 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         let message = runtime.block_on(async { tokio::time::timeout(STUCK, ws.1.recv()).await });
         message.unwrap().expect("the stream ended")
     };
-    let mut streams: Vec<_> = replicas.iter().map(|r| open(r, None)).collect();
+    // A resume from `from`: every command is enabled by then.
+    let resumed = |ws: &mut Stream, from: &str| {
+        let resume = next(ws);
+        assert_eq!(
+            (&resume["type"], &resume["from"]),
+            (&json!("resume"), &json!(from))
+        );
+        let on = json!({"enabled": true});
+        let commands = resume["commands"].as_object().unwrap();
+        assert!(commands.contains_key("add"), "{resume}");
+        assert!(commands.values().all(|c| *c == on), "{resume}");
+    };
+    let view = &["view"][..];
+    let mut streams: Vec<_> = replicas.iter().map(|r| open(r, None, view)).collect();
     let mut first = Vec::new();
     for ws in &mut streams {
         assert_eq!(next(ws)["type"], "welcome");
         let snapshot = next(ws);
         assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+        let at = Cursor::parse(snapshot["cursor"].as_str().unwrap())
+            .unwrap()
+            .at;
+        let as_of = snapshot["asOf"].as_str().unwrap();
+        assert!(
+            mfdk_api::activation::parse_time(as_of).unwrap() >= at,
+            "{snapshot}"
+        );
         first.push(snapshot["cursor"].clone());
     }
     assert!(first.iter().all(|c| *c == first[0]), "{first:?}");
     let mut fences = fences(&replicas);
     let mut tick = 0;
-    // Sends a command that `reduce` turns `before` into `after` with, and
-    // takes every timeline past it; answers its apply point.
-    let mut command = |key: &str, before: &[u8], after: &[u8]| {
+    // Sends a command that `reduce` turns `before` into `after` with, over
+    // REST or on the stream `over`, and takes every timeline past it;
+    // answers its apply point.
+    let mut command = |key: &str, before: &[u8], after: &[u8], mut over: Option<&mut Stream>| {
         leading(&replicas, || {
             committing(&mut fences, &mut tick);
             let api = replicas[0].api.unwrap();
             let soon = r#"{"args": {"to": 5}, "activation": {"mode": "activate_scheduled_relative", "requested_time": "1:0"}}"#;
             let deadline = Instant::now() + STUCK;
             let record = loop {
-                let (status, body) = keyed(api, "POST", "/api/v1/commands/set", soon, Some(key));
+                let (status, body) = match &mut over {
+                    None => keyed(api, "POST", "/api/v1/commands/set", soon, Some(key)),
+                    Some(ws) => {
+                        let mut m: Value = serde_json::from_str(soon).unwrap();
+                        (m["type"], m["id"], m["name"]) =
+                            (json!("command"), json!(key), json!("set"));
+                        ws.0.send(m).unwrap();
+                        let answer = next(ws);
+                        match answer["type"].as_str() {
+                            Some("ack") if answer["record"]["status"] == "scheduled" => {
+                                (202, answer["record"].clone())
+                            }
+                            _ => (answer["problem"]["status"].as_u64().unwrap() as u16, answer),
+                        }
+                    }
+                };
                 if status == 202 {
                     break body;
                 }
@@ -1996,35 +2113,152 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
                     );
                 }
             }
+            // A leader that learns the commit late restamps the command,
+            // so its apply point is read once it applied.
+            let path = format!("/api/v1/commands/{}", record["id"].as_str().unwrap());
+            let (status, record) = http(api, "GET", &path, "");
+            assert_eq!(status, 200, "{record}");
             let at = record["activation"]["activation_time"].as_str().unwrap();
             mfdk_api::activation::parse_time(at).unwrap()
         })
     };
-    command("v1", &[], &states[0]);
+    // A stream of the pending topic too sees the command admitted, then
+    // the delta of its change, then the command at that delta's cursor.
+    // Pending events are each replica's own reads, so a stream on another
+    // replica ends with the same pending set and command events, its log
+    // values never going down.
+    let pending = &["view", "pending"][..];
+    let mut both = [
+        open(&replicas[0], None, pending),
+        open(&replicas[1], None, pending),
+    ];
+    for ws in &mut both {
+        assert_eq!(next(ws)["type"], "welcome");
+        assert_eq!(next(ws)["pending"], json!([]));
+    }
+    command("v1", &[], &states[0], None);
     let deltas: Vec<Value> = streams.iter_mut().map(&next).collect();
+    let mut ends = Vec::new();
+    for ws in &mut both {
+        let (mut held, mut log, mut seen) = (BTreeMap::new(), 0, Vec::new());
+        let applied = loop {
+            let m = next(ws);
+            seen.push(m["type"].clone());
+            if m["type"] == "pending" {
+                assert!(m["log"].as_u64().unwrap() >= log, "{m}");
+                log = m["log"].as_u64().unwrap();
+                // A restamp is a `change`, which leaves the command held.
+                if let Some(id) = m["add"]["id"].as_str() {
+                    held.insert(id.to_owned(), m["add"].clone());
+                } else if let Some(id) = m["remove"]["id"].as_str() {
+                    held.remove(id);
+                } else {
+                    assert!(
+                        held.contains_key(m["change"]["id"].as_str().unwrap()),
+                        "{m}"
+                    );
+                }
+            } else if m["type"] == "command" {
+                held.remove(m["id"].as_str().unwrap());
+                break m;
+            }
+        };
+        assert!(held.is_empty(), "{held:?}");
+        ends.push((
+            applied["id"].clone(),
+            applied["status"].clone(),
+            applied["cursor"].clone(),
+        ));
+        assert_eq!(seen.last(), Some(&json!("command")));
+        let delta = seen.iter().position(|t| t == "delta");
+        assert!(delta.is_some_and(|d| d + 1 == seen.len() - 1), "{seen:?}");
+    }
+    assert_eq!(ends[0], ends[1]);
+    assert_eq!(
+        (&ends[0].1, &ends[0].2),
+        (&json!("applied"), &deltas[0]["cursor"])
+    );
     assert_eq!(deltas[0]["type"], "delta", "{}", deltas[0]);
     assert_eq!(
         deltas[0]["ops"],
         json!([{"op": "replace", "path": "/state", "value": {"value": 5, "names": {}}}])
     );
     assert!(deltas.iter().all(|d| *d == deltas[0]), "{deltas:?}");
-    let mut late = open(&replicas[2], first[0].as_str());
+    let mut late = open(&replicas[2], first[0].as_str(), view);
     assert_eq!(next(&mut late)["type"], "welcome");
-    assert_eq!(next(&mut late), json!({"type": "resume", "from": first[0]}));
+    resumed(&mut late, first[0].as_str().unwrap());
     assert_eq!(next(&mut late), deltas[0]);
-    let unseen = command("v2", &states[0], &states[1]);
+    let unseen = command("v2", &states[0], &states[1], None);
     let c1 = Cursor::parse(deltas[0]["cursor"].as_str().unwrap()).unwrap();
     let (status, body) = http(replicas[0].api.unwrap(), "GET", "/api/v1/state", "");
     assert_eq!(status, 200, "{body}");
     let c2 = Cursor::parse(body["cursor"].as_str().unwrap()).unwrap();
     assert_eq!((c2.at, c2.epoch, c2.hash), (unseen, c1.epoch, c1.hash));
     for (r, from) in [(&replicas[1], c1), (&replicas[2], c2)] {
-        let mut ws = open(r, Some(&from.to_string()));
+        let mut ws = open(r, Some(&from.to_string()), view);
         assert_eq!(next(&mut ws)["type"], "welcome");
-        let resume = json!({"type": "resume", "from": from.to_string()});
-        assert_eq!(next(&mut ws), resume);
+        resumed(&mut ws, &from.to_string());
         ws.0.send(json!({"type": "ping", "t": 1})).unwrap();
         assert_eq!(next(&mut ws), json!({"type": "pong", "t": 1}), "no delta");
+    }
+    // A command sent on replica 0's stream is acked there, and applies
+    // on every replica at one cursor; one a viewer sends is refused 403
+    // and never reaches the log.
+    let mut sender = open(&replicas[0], None, &[]);
+    assert_eq!(next(&mut sender)["type"], "welcome");
+    let third = codec::encode(&ty, &json!({"value": 6, "hidden": 1})).unwrap();
+    let at = command("v3", &states[1], &third, Some(&mut sender));
+    let deltas: Vec<Value> = streams.iter_mut().map(&next).collect();
+    assert!(deltas.iter().all(|d| *d == deltas[0]), "{deltas:?}");
+    let c3 = Cursor::parse(deltas[0]["cursor"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (c3.at, &deltas[0]["applyAt"]),
+        (at, &json!(mfdk_api::activation::format_time(at)))
+    );
+    let refused = runtime.block_on(async {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let addr = replicas[0].api.unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("ws://{addr}/api/v1/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("x-role", "viewer".parse().unwrap());
+        let mut ws = tokio_tungstenite::client_async(req, tcp).await.unwrap().0;
+        let hello = json!({"type": "hello", "v": 1, "topics": []});
+        let m = json!({"type": "command", "id": "v4", "name": "set", "args": {"to": 6}});
+        for m in [hello, m] {
+            ws.send(Message::text(m.to_string())).await.unwrap();
+        }
+        loop {
+            let Some(Ok(Message::Text(t))) = tokio::time::timeout(STUCK, ws.next()).await.unwrap()
+            else {
+                continue;
+            };
+            let m: Value = serde_json::from_str(&t).unwrap();
+            if m["type"] == "problem" {
+                break m;
+            }
+        }
+    });
+    assert_eq!(
+        (&refused["id"], &refused["problem"]["status"]),
+        (&json!("v4"), &json!(403)),
+        "{refused}"
+    );
+    for r in &replicas {
+        let (status, records) = http(r.api.unwrap(), "GET", "/api/v1/commands", "");
+        assert_eq!(status, 200, "{records}");
+        let keys: Vec<_> = records
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["idem"].clone())
+            .collect();
+        assert!(
+            keys.contains(&json!("v3")) && !keys.contains(&json!("v4")),
+            "{keys:?}"
+        );
     }
     let down = tai_now() + 1_000_000_000;
     let changes = [(false, down), (true, down + 1_000_000)];
@@ -2074,9 +2308,9 @@ fn a_stream_resumes_on_another_replica_with_the_same_change() {
         assert_eq!((at, &d["ops"]), (apply_ns, &json!([op])), "{d}");
     }
     let between = lost[0][0]["cursor"].as_str().unwrap();
-    let mut late = open(&replicas[1], Some(between));
+    let mut late = open(&replicas[1], Some(between), view);
     assert_eq!(next(&mut late)["type"], "welcome");
-    assert_eq!(next(&mut late), json!({"type": "resume", "from": between}));
+    resumed(&mut late, between);
     assert_eq!(next(&mut late), lost[0][1]);
     drop(fences);
     for r in replicas {

@@ -16,8 +16,8 @@
 //! last [`RECORDS`] commands it received.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mfdk_api::activation::format_time;
@@ -31,10 +31,11 @@ use mfdk_replica::entry::{
     Body, CANCEL, CommandDigest, CommandId, Decl, Decls, Entry, Envelope, Late, Principal, Receipt,
     Request, Requested, Stamp, When,
 };
+use mfdk_replica::exchange::Exchange;
 use mfdk_replica::leader::{Forward, Leader, Refused};
 use mfdk_replica::net::{CommandCall, Endpoint, Network};
 use mfdk_replica::store::Store;
-use mfdk_replica::timeline::{CommandRecord, Fate};
+use mfdk_replica::timeline::{CommandRecord, Commands, Fate};
 use mfdk_replica::{NodeId, Raft};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -88,7 +89,7 @@ pub struct Intake {
     arrived: Mutex<Vec<CommandCall>>,
     own: mpsc::Sender<CommandCall>,
     parked: Mutex<BTreeMap<CommandId, oneshot::Sender<Result<Stamp, Forward>>>>,
-    known: Vec<(String, CommandDigest)>,
+    pub known: Vec<(String, CommandDigest)>,
     endpoint: Endpoint,
     pub decls: Decls,
 }
@@ -259,15 +260,22 @@ pub struct Served {
     pub forward: Network,
     pub state: Type,
     pub decls: Decls,
+    /// This build's command digests.
+    known: Vec<(String, CommandDigest)>,
     pub tai: fn() -> u64,
     pub fixed: Fixed,
     /// The store, whose group epoch names the view's history.
     pub store: Store,
+    /// The contact core, which says whether this replica hears a
+    /// majority and whether it departs.
+    exchange: Arc<Exchange>,
     /// The view's changes since the last reset in this history, and the
     /// state at the last of them.
     ring: Mutex<Option<Held>>,
     /// Counts the ring's steps and resets.
     steps: watch::Sender<u64>,
+    /// Counts the drains that saw admission take a command or one settle.
+    admitted: watch::Sender<u64>,
     tracked: Mutex<(BTreeMap<CommandId, Tracked>, VecDeque<CommandId>)>,
     /// The tick boundary the reducer last recorded the state at, as the
     /// last drain saw it.
@@ -281,6 +289,9 @@ struct Held {
     resets: u64,
     state: Vec<u8>,
     ring: Ring,
+    /// The tick boundary the reducer recorded the state at, as the last
+    /// catch-up took it: what the head view holds through.
+    as_of: u64,
 }
 
 /// Each input's liveness changes, by input.
@@ -361,9 +372,9 @@ impl Served {
         own: mpsc::Sender<CommandCall>,
         forward: Network,
         (state, types): (&Value, &serde_json::Map<String, Value>),
-        decls: Decls,
+        (decls, known): (Decls, Vec<(String, CommandDigest)>),
         tai: fn() -> u64,
-        (fixed, store): (Fixed, Store),
+        (fixed, store, exchange): (Fixed, Store, Arc<Exchange>),
     ) -> Result<Served, String> {
         Ok(Served {
             me,
@@ -373,11 +384,14 @@ impl Served {
             forward,
             state: from_vocabulary(state, types)?,
             decls,
+            known,
             tai,
             fixed,
             store,
+            exchange,
             ring: Mutex::default(),
             steps: watch::channel(0).0,
+            admitted: watch::channel(0).0,
             tracked: Mutex::default(),
             through: AtomicU64::new(0),
             version: watch::channel(0).0,
@@ -427,13 +441,22 @@ impl Served {
     /// ring named: the ring then starts at the one it named, so a later
     /// view of this history never names an earlier boundary.
     fn catch_up(&self) -> Result<(), Problem> {
+        self.catch_up_reading(|_| ())
+    }
+
+    /// As [`Served::catch_up`], answering what `read` takes from the
+    /// timeline under the lock the changes are taken under, so the ring
+    /// holds every change that reading reflects.
+    fn catch_up_reading<R>(&self, read: impl FnOnce(&Commands) -> R) -> Result<R, Problem> {
         let mut held = lock(&self.ring);
         let epoch = self.store.group_epoch().unwrap_or(0);
         let named = held.as_ref().filter(|h| h.epoch == epoch);
         let named = named.map_or(0, |h| h.ring.head().0.at);
-        let (changes, resets, fresh) = {
+        let (changes, resets, fresh, as_of, read) = {
             let mut c = self.commands.get();
             c.keep_changes();
+            let as_of = c.product().0;
+            let read = read(&c);
             let resets = c.resets();
             let fresh = !held
                 .as_ref()
@@ -443,7 +466,7 @@ impl Served {
                 let (live, now) = live_at(&c.observed().live, through);
                 (product.to_vec(), now, c.changed().max(live).max(named))
             });
-            (c.take_changes(), resets, fresh)
+            (c.take_changes(), resets, fresh, as_of, read)
         };
         let cursor = |at, view: &Value| {
             let canonical =
@@ -459,11 +482,13 @@ impl Served {
                 resets,
                 state,
                 ring,
+                as_of,
             });
             self.steps.send_modify(|s| *s += 1);
-            return Ok(());
+            return Ok(read);
         }
         let h = held.as_mut().expect("a ring unless fresh");
+        h.as_of = as_of;
         let head = h.ring.head().0.at;
         let mut changes = changes.into_iter().peekable();
         let mut stepped = false;
@@ -485,16 +510,18 @@ impl Served {
         if stepped {
             self.steps.send_modify(|s| *s += 1);
         }
-        Ok(())
+        Ok(read)
     }
 
-    /// The view at the tick boundary the reducer last recorded, and its
-    /// cursor, which names the boundary the view last changed at.
-    fn view(&self) -> Result<(Cursor, Value), Problem> {
+    /// The view at the tick boundary the reducer last recorded, its
+    /// cursor, which names the boundary the view last changed at, and the
+    /// boundary recorded.
+    fn view(&self) -> Result<(Cursor, Value, u64), Problem> {
         self.catch_up()?;
         let held = lock(&self.ring);
-        let (cursor, view) = held.as_ref().expect("caught up").ring.head();
-        Ok((cursor, view.clone()))
+        let held = held.as_ref().expect("caught up");
+        let (cursor, view) = held.ring.head();
+        Ok((cursor, view.clone(), held.as_of))
     }
 
     /// Takes what admission and the reducer made of the commands since
@@ -529,6 +556,9 @@ impl Served {
             }
         }
         drop(tracked);
+        if !outcomes.is_empty() || !settled.is_empty() {
+            self.admitted.send_modify(|v| *v += 1);
+        }
         if moved || !outcomes.is_empty() || !settled.is_empty() {
             self.version.send_modify(|v| *v += 1);
         }
@@ -793,8 +823,8 @@ impl Backend for Served {
         if tokio::time::timeout(WAIT, reached).await.is_err() {
             return Err(not_applied("the view has not reached min_cursor"));
         }
-        let (cursor, view) = self.view()?;
-        Ok(json!({"cursor": cursor.to_string(), "view": view}))
+        let (cursor, view, as_of) = self.view()?;
+        Ok(json!({"cursor": cursor.to_string(), "asOf": format_time(as_of), "view": view}))
     }
 
     fn since(&self, cursor: &Cursor) -> Option<Vec<Delta>> {
@@ -818,12 +848,67 @@ impl Backend for Served {
     }
 
     fn status(&self) -> Value {
-        let leader = self.raft.metrics().borrow().current_leader == Some(self.me);
+        let known = self.raft.metrics().borrow().current_leader;
         let halted = {
             let c = self.commands.get();
             c.halts(c.product().0)
         };
-        json!({"replica": self.me, "leader": leader, "halted": halted})
+        let (heard, leaving) = self
+            .exchange
+            .with(|c, now| (c.majority_contact(now), c.departs()));
+        let mut status = json!({
+            "replica": self.me,
+            "contact": if heard { "ok" } else { "lost" },
+            "leader": known == Some(self.me),
+            "halted": halted,
+            "commands": "available",
+            "leaving": leaving,
+        });
+        if known.is_none() {
+            status["commands"] = json!("unavailable");
+            status["reason"] = json!("no_leader");
+        }
+        status
+    }
+
+    fn admission(&self, pending: bool) -> mfdk_api::Admission {
+        let read = |c: &Commands| {
+            let enabled = self.known.iter().map(|(name, digest)| {
+                let on = c.admission().is_enabled(name, digest);
+                (name.clone(), on)
+            });
+            let pending = c.pending().filter(|_| pending);
+            let pending = pending
+                .filter(|(_, e)| e.name != CANCEL)
+                .filter_map(|(slot, e)| {
+                    let record = to_record(e.id, &c.record_of(e.id)?);
+                    Some(mfdk_api::Pending {
+                        id: e.id,
+                        name: e.name.clone(),
+                        args: e.args.clone(),
+                        apply_at: slot.0,
+                        keys: self
+                            .decls
+                            .get(&e.name)
+                            .map(|d| d.keys.clone())
+                            .unwrap_or_default(),
+                        record,
+                    })
+                });
+            mfdk_api::Admission {
+                log: c.applied(),
+                enabled: enabled.collect(),
+                pending: pending.collect(),
+            }
+        };
+        // A state that does not decode leaves the view where it was; the
+        // admission is read all the same.
+        self.catch_up_reading(read)
+            .unwrap_or_else(|_| read(&self.commands.get()))
+    }
+
+    fn admitted(&self) -> watch::Receiver<u64> {
+        self.admitted.subscribe()
     }
 
     fn time(&self) -> Value {

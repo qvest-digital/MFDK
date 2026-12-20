@@ -2,7 +2,9 @@
 //! on unanswered commands per HTTP/2 connection. A deadline only ends a
 //! stuck test.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +13,10 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Request as HttpRequest, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use mfdk_api::{Api, Backend, Cursor, Delta, IN_FLIGHT, Problem, Record, Status, serve};
+use mfdk_api::stream::MAX_MESSAGE;
+use mfdk_api::{
+    Admission, Api, Backend, Cursor, Delta, IN_FLIGHT, Pending, Problem, Record, Status, serve,
+};
 use mfdk_replica::entry::{CommandId, MAX_ENVELOPE, Principal, Request, Requested};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,6 +40,11 @@ struct Fake {
     deltas: Mutex<Vec<Delta>>,
     steps: tokio::sync::watch::Sender<u64>,
     cancel_keys: Mutex<Vec<Option<String>>>,
+    leaving: AtomicBool,
+    admission: Mutex<Admission>,
+    admitted: tokio::sync::watch::Sender<u64>,
+    /// Records of commands no longer pending, by id.
+    settled: Mutex<Vec<Record>>,
 }
 
 fn record(id: u8, name: &str, status: Status, requested: Requested) -> Record {
@@ -88,6 +98,9 @@ impl Backend for Fake {
     }
 
     fn record(&self, id: CommandId) -> Option<Record> {
+        if let Some(r) = self.settled.lock().unwrap().iter().find(|r| r.id == id) {
+            return Some(r.clone());
+        }
         (id == CommandId([1; 16]))
             .then(|| record(1, "jam", Status::Scheduled, Requested::Absolute(5)))
     }
@@ -126,8 +139,21 @@ impl Backend for Fake {
         json!({"replica": 1, "tai": "1:0"})
     }
 
+    fn admission(&self, pending: bool) -> Admission {
+        let mut admission = self.admission.lock().unwrap().clone();
+        if !pending {
+            admission.pending.clear();
+        }
+        admission
+    }
+
+    fn admitted(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.admitted.subscribe()
+    }
+
     fn status(&self) -> Value {
-        json!({"replica": 1, "leader": true, "halted": false})
+        let leaving = self.leaving.load(Ordering::Relaxed);
+        json!({"replica": 1, "leader": true, "halted": false, "leaving": leaving})
     }
 
     fn time(&self) -> Value {
@@ -571,7 +597,7 @@ async fn a_stream_sends_a_snapshot_then_each_change() {
     assert_eq!(next(&mut ws).await["type"], "status");
     assert_eq!(
         next(&mut ws).await,
-        json!({"type": "snapshot", "cursor": CURSOR, "view": {}})
+        json!({"type": "snapshot", "cursor": CURSOR, "view": {}, "commands": {}})
     );
     let op = json!([{"op": "replace", "path": "/state/v", "value": 2}]);
     *fake.deltas.lock().unwrap() = vec![delta(101, json!([])), delta(102, op.clone())];
@@ -605,7 +631,7 @@ async fn a_stream_resumes_from_a_cursor_the_replica_holds() {
     assert_eq!(next(&mut ws).await["type"], "welcome");
     assert_eq!(
         next(&mut ws).await,
-        json!({"type": "resume", "from": CURSOR})
+        json!({"type": "resume", "from": CURSOR, "commands": {}})
     );
     assert_eq!(next(&mut ws).await["ops"], op);
     let other = Cursor {
@@ -623,6 +649,368 @@ async fn a_stream_resumes_from_a_cursor_the_replica_holds() {
     assert_eq!(next(&mut ws).await["type"], "welcome");
     assert_eq!(next(&mut ws).await, json!({"type": "behind"}));
     assert_eq!(next(&mut ws).await, json!({"close": 4002}));
+}
+
+// The commands this build declares come with the view, each saying
+// whether it is enabled, so a UI disables a control the set does not
+// admit yet; an enable that commits later is a `commands` event naming
+// the log index admission took it at.
+#[tokio::test]
+async fn a_stream_says_which_commands_are_enabled() {
+    let (addr, fake) = start(Fake::default()).await;
+    let held = |log, on| Admission {
+        log,
+        enabled: [("jam".to_string(), true), ("set_user_bits".to_string(), on)].into(),
+        ..Default::default()
+    };
+    *fake.admission.lock().unwrap() = held(3, false);
+    *fake.deltas.lock().unwrap() = vec![delta(101, json!([]))];
+    let hello = json!({"type": "hello", "v": 1, "topics": ["view"]});
+    let mut ws = stream(&addr, hello.clone()).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    let snapshot = next(&mut ws).await;
+    let commands = json!({"jam": {"enabled": true}, "set_user_bits": {"enabled": false}});
+    assert_eq!(snapshot["commands"], commands, "{snapshot}");
+    let mut resumed = hello.clone();
+    resumed["resume"] = json!(CURSOR);
+    let mut again = stream(&addr, resumed).await;
+    assert_eq!(next(&mut again).await["type"], "welcome");
+    assert_eq!(next(&mut again).await["commands"], commands);
+    *fake.admission.lock().unwrap() = held(4, true);
+    let enabled = json!({"type": "commands", "log": 4, "name": "set_user_bits", "enabled": true});
+    assert_eq!(next(&mut ws).await, enabled);
+    assert_eq!(next(&mut again).await, enabled);
+}
+
+// On the pending topic the view comes with the commands still to apply,
+// and each one admitted, moved or gone follows as admission takes it:
+// one that applied leaves with a `command` event at the view's cursor,
+// one cancelled with a `remove` naming why.
+#[tokio::test]
+async fn a_stream_follows_the_pending_commands() {
+    use mfdk_describe::{codec, vocab::from_vocabulary};
+    let (addr, fake) = start(Fake::default()).await;
+    let pending = |id: u8, name: &str, apply_at, args: Value| {
+        let ty = json!({"struct": {"tc_frames": {"u32": {}}}});
+        let ty = from_vocabulary(&ty, &serde_json::Map::new()).unwrap();
+        Pending {
+            id: CommandId([id; 16]),
+            name: name.into(),
+            args: codec::encode(&ty, &args).unwrap(),
+            apply_at,
+            keys: vec!["/mode".into()],
+            record: record(id, name, Status::Scheduled, Requested::Absolute(apply_at)),
+        }
+    };
+    let hold = |log, held: Vec<Pending>| {
+        *fake.admission.lock().unwrap() = Admission {
+            log,
+            pending: held,
+            ..Default::default()
+        };
+        fake.admitted.send_modify(|n| *n += 1);
+    };
+    let frames = json!({"tc_frames": 5});
+    hold(3, vec![pending(1, "jam", 7_000_000_001, frames.clone())]);
+    let hello = json!({"type": "hello", "v": 1, "topics": ["view", "pending"]});
+    let mut ws = stream(&addr, hello).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    let snapshot = next(&mut ws).await;
+    let id = "01".repeat(16);
+    let item = &snapshot["pending"][0];
+    assert_eq!(
+        (
+            &item["id"],
+            &item["name"],
+            &item["args"],
+            &item["applyAt"],
+            &item["key"]
+        ),
+        (
+            &json!(id),
+            &json!("jam"),
+            &frames,
+            &json!("7:1"),
+            &json!(["/mode"])
+        ),
+        "{snapshot}"
+    );
+    assert_eq!(item["record"]["status"], "scheduled");
+    hold(4, vec![pending(1, "jam", 8_000_000_000, frames.clone())]);
+    let moved = json!({"id": id, "applyAt": "8:0", "key": ["/mode"]});
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "pending", "log": 4, "change": moved})
+    );
+    let more = json!({"tc_frames": 6});
+    hold(
+        5,
+        vec![
+            pending(1, "jam", 8_000_000_000, frames.clone()),
+            pending(2, "jam", 9_000_000_000, more.clone()),
+        ],
+    );
+    let added = next(&mut ws).await;
+    assert_eq!(
+        (&added["log"], &added["add"]["args"]),
+        (&json!(5), &more),
+        "{added}"
+    );
+    let applied = record(
+        1,
+        "jam",
+        Status::Applied,
+        Requested::Absolute(8_000_000_000),
+    );
+    let mut cancelled = record(
+        2,
+        "jam",
+        Status::Cancelled,
+        Requested::Absolute(9_000_000_000),
+    );
+    cancelled.reason = Some("cancelled".into());
+    *fake.settled.lock().unwrap() = vec![applied.clone(), cancelled];
+    hold(6, Vec::new());
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "command", "cursor": CURSOR, "id": id, "status": "applied", "record": applied.json()})
+    );
+    let gone = json!({"id": "02".repeat(16), "reason": "cancelled"});
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "pending", "log": 6, "remove": gone})
+    );
+}
+
+// A command or cancel sent on the stream is checked and answered as
+// over REST, under the client key it names: an `ack` with the record,
+// carrying the view's cursor once applied, or a `problem`.
+#[tokio::test]
+async fn a_stream_takes_commands_and_answers_each() {
+    use mfdk_replica::entry::Via;
+    let (addr, fake) = start(Fake::default()).await;
+    let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": ["view"]})).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    assert_eq!(next(&mut ws).await["type"], "snapshot");
+    let send = async |ws: &mut Ws, m: Value| ws.send(Message::text(m.to_string())).await.unwrap();
+    let jam = json!({"type": "command", "id": "k1", "name": "jam", "args": {"tc_frames": 1}});
+    send(&mut ws, jam).await;
+    let applied = record(1, "jam", Status::Applied, Requested::Immediate);
+    let ack = json!({"type": "ack", "id": "k1", "record": applied.json(), "cursor": CURSOR});
+    assert_eq!(next(&mut ws).await, ack);
+    let (request, _) = fake.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        (request.principal.via, request.key.as_deref()),
+        (Via::Ws, Some("k1"))
+    );
+    let bits = json!({"type": "command", "id": "k2", "name": "set_user_bits", "args": {"bits": 1}});
+    send(&mut ws, bits).await;
+    let locked = Problem::locked(CommandId([2; 16]), 9_000_000_000).body();
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "problem", "id": "k2", "problem": locked})
+    );
+    let target = "01".repeat(16);
+    send(
+        &mut ws,
+        json!({"type": "cancel", "id": "k3", "target": target}),
+    )
+    .await;
+    let cancelled = record(1, "jam", Status::Cancelled, Requested::Absolute(5));
+    assert_eq!(
+        next(&mut ws).await,
+        json!({"type": "ack", "id": "k3", "record": cancelled.json()})
+    );
+    assert_eq!(
+        fake.cancel_keys.lock().unwrap().last(),
+        Some(&Some("k3".into()))
+    );
+    for (m, code) in [
+        (
+            json!({"type": "command", "name": "jam", "args": {}}),
+            "malformed",
+        ),
+        (
+            json!({"type": "command", "id": "k4", "name": "nope", "args": {}}),
+            "not_found",
+        ),
+    ] {
+        send(&mut ws, m).await;
+        assert_eq!(next(&mut ws).await["problem"]["code"], code);
+    }
+}
+
+// A command or cancel on the stream needs the role its REST request
+// needs, not only the viewer role the stream does; and a stream whose
+// credentials no longer carry the viewer role, a token past its expiry
+// or a session ended, closes 4003 at its next call or status read.
+#[tokio::test]
+async fn a_stream_checks_its_sender_for_each_command_and_while_open() {
+    let viewer = |_: &hyper::HeaderMap| {
+        Some(Principal {
+            roles: vec!["viewer".into()],
+            ..Principal::default()
+        })
+    };
+    let (addr, fake) = start_as(Fake::default(), Arc::new(viewer)).await;
+    let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    let jam = json!({"type": "command", "id": "k1", "name": "jam", "args": {"tc_frames": 1}});
+    let cancel = json!({"type": "cancel", "id": "k2", "target": "01".repeat(16)});
+    for m in [jam.clone(), cancel] {
+        ws.send(Message::text(m.to_string())).await.unwrap();
+        let refused = next(&mut ws).await;
+        assert_eq!(
+            (&refused["type"], &refused["problem"]["status"]),
+            (&json!("problem"), &json!(403)),
+            "{refused}"
+        );
+    }
+    assert!(fake.seen.lock().unwrap().is_empty());
+    assert!(fake.cancel_keys.lock().unwrap().is_empty());
+    let valid = Arc::new(AtomicBool::new(true));
+    let held = valid.clone();
+    let expiring = move |_: &hyper::HeaderMap| {
+        held.load(Ordering::Relaxed).then(|| Principal {
+            roles: vec!["operator".into()],
+            ..Principal::default()
+        })
+    };
+    let (addr, _) = start_as(Fake::default(), Arc::new(expiring)).await;
+    let hello = json!({"type": "hello", "v": 1, "topics": []});
+    let (mut idle, mut sending) = (
+        stream(&addr, hello.clone()).await,
+        stream(&addr, hello).await,
+    );
+    assert_eq!(next(&mut idle).await["type"], "welcome");
+    assert_eq!(next(&mut sending).await["type"], "welcome");
+    valid.store(false, Ordering::Relaxed);
+    sending.send(Message::text(jam.to_string())).await.unwrap();
+    assert_eq!(next(&mut sending).await, json!({"close": 4003}));
+    assert_eq!(next(&mut idle).await, json!({"close": 4003}));
+}
+
+// A stream opened by session cookie serves only the function's own
+// origin: another site's page, which the browser sends the cookie from
+// too, is closed 4003 before it reads or sends anything, as is an
+// upgrade that names no origin, as REST treats a state change.
+#[tokio::test]
+async fn a_cookie_stream_serves_only_the_own_origin() {
+    use hyper::{Method, header};
+    use mfdk_api::Authenticator;
+    use mfdk_api::issuer::Issuer;
+    use mfdk_api::signin::{Keyring, LOGIN_COOKIE, SESSION_COOKIE, Session, SignIn};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    const ORIGIN: &str = "https://fn.test";
+    let ti = common::TestIssuer::start().await;
+    let session = Session {
+        origin: ORIGIN.into(),
+        secret: common::SECRET.into(),
+        scopes: "openid".into(),
+        context: "ns/fn".into(),
+    };
+    let keys = Keyring::new([("k1".to_owned(), vec![7; 32])]).unwrap();
+    let issuer = Issuer::new(ti.settings(), &ti.trust).unwrap();
+    let signin = Arc::new(SignIn::new(issuer, session, keys));
+    let get = async |path: &str, cookie: Option<String>| {
+        let mut h = hyper::HeaderMap::new();
+        if let Some(c) = cookie {
+            h.insert(header::COOKIE, c.parse().unwrap());
+        }
+        let uri = path.parse().unwrap();
+        signin.sign_in(&Method::GET, &uri, &h).unwrap().await
+    };
+    let cookie = |r: &hyper::Response<_>, name: &str| -> String {
+        let set = r.headers().get_all(header::SET_COOKIE).iter();
+        let mut pairs = set.map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned());
+        pairs.find(|c| c.starts_with(&format!("{name}="))).unwrap()
+    };
+    let login = get("/auth/login?return=/ui", None).await;
+    let callback = ti.authorize(login.headers()[header::LOCATION].to_str().unwrap());
+    let path = callback.strip_prefix(ORIGIN).unwrap();
+    let done = get(path, Some(cookie(&login, LOGIN_COOKIE))).await;
+    let session = cookie(&done, SESSION_COOKIE);
+    let (addr, fake) = start_as(Fake::default(), signin.clone()).await;
+    let open = async |extra: &[(&'static str, &str)]| {
+        let tcp = TcpStream::connect(&addr).await.unwrap();
+        let mut req = format!("ws://{addr}/api/v1/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert(header::COOKIE, session.parse().unwrap());
+        for (k, v) in extra {
+            req.headers_mut().insert(*k, v.parse().unwrap());
+        }
+        tokio_tungstenite::client_async(req, tcp).await.unwrap().0
+    };
+    for refused in [&[("origin", "https://evil.test")][..], &[]] {
+        let mut ws = open(refused).await;
+        assert_eq!(next(&mut ws).await, json!({"close": 4003}), "{refused:?}");
+    }
+    let hello = json!({"type": "hello", "v": 1, "topics": []});
+    let jam = json!({"type": "command", "id": "k1", "name": "jam", "args": {"tc_frames": 1}});
+    for own in [("origin", ORIGIN), ("sec-fetch-site", "same-origin")] {
+        let mut ws = open(&[own]).await;
+        for m in [&hello, &jam] {
+            ws.send(Message::text(m.to_string())).await.unwrap();
+        }
+        assert_eq!(next(&mut ws).await["type"], "welcome");
+        let ack = next(&mut ws).await;
+        assert_eq!(ack["type"], "ack", "{own:?}: {ack}");
+    }
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+}
+
+// A stream command's body is held to the size REST holds a body to:
+// 64 KiB is taken, a byte more is refused 413, though the message
+// around it fits the stream's cap.
+#[tokio::test]
+async fn a_stream_command_body_is_capped_as_rest_caps_one() {
+    let (addr, _) = start(Fake::default()).await;
+    let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    for (extra, refused) in [(0, false), (1, true)] {
+        let mut body = json!({"args": {"tc_frames": 1}, "pad": ""});
+        let pad = MAX_ENVELOPE - body.to_string().len() + extra;
+        body["pad"] = json!("x".repeat(pad));
+        assert_eq!(body.to_string().len(), MAX_ENVELOPE + extra);
+        let mut m = body;
+        (m["type"], m["id"], m["name"]) =
+            (json!("command"), json!(format!("k{extra}")), json!("jam"));
+        ws.send(Message::text(m.to_string())).await.unwrap();
+        let answer = next(&mut ws).await;
+        assert_eq!(answer["problem"]["status"] == 413, refused, "{answer}");
+    }
+}
+
+// A connection holds at most `IN_FLIGHT` commands unanswered; the next
+// is refused at once, and the held ones are each answered once they are.
+#[tokio::test]
+async fn a_stream_refuses_a_command_past_the_unanswered_bound() {
+    let gate = Arc::new(Semaphore::new(0));
+    let fake = Fake {
+        gate: Some(gate.clone()),
+        ..Fake::default()
+    };
+    let (addr, _) = start(fake).await;
+    let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+    assert_eq!(next(&mut ws).await["type"], "welcome");
+    for k in 0..=IN_FLIGHT {
+        let m = json!({"type": "command", "id": format!("c{k}"), "name": "jam", "args": {"tc_frames": 1}});
+        ws.send(Message::text(m.to_string())).await.unwrap();
+    }
+    let refused = next(&mut ws).await;
+    assert_eq!(
+        (&refused["id"], &refused["problem"]["code"]),
+        (
+            &json!(format!("c{IN_FLIGHT}")),
+            &json!("too_many_in_flight")
+        )
+    );
+    gate.add_permits(IN_FLIGHT);
+    for _ in 0..IN_FLIGHT {
+        assert_eq!(next(&mut ws).await["type"], "ack");
+    }
 }
 
 // A hello of another version, or naming a topic not offered, closes
@@ -648,6 +1036,30 @@ async fn a_stream_refused_closes_with_its_code() {
     let (addr, _) = start_as(Fake::default(), Arc::new(nobody)).await;
     let mut ws = upgraded(&addr).await;
     assert_eq!(received(&mut ws).await, json!({"close": 4003}));
+}
+
+// A replica that leaves says so on the status topic and closes every
+// stream 1001, so a client moves to another replica at once; an upgrade
+// it reads from then on completes and closes 4005, not serving.
+#[tokio::test]
+async fn a_leaving_replica_closes_its_streams() {
+    let (addr, fake) = start(Fake::default()).await;
+    let hello = json!({"type": "hello", "v": 1, "topics": ["status"]});
+    let mut status = stream(&addr, hello.clone()).await;
+    let mut quiet = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+    assert_eq!(next(&mut status).await["type"], "welcome");
+    assert_eq!(next(&mut status).await["leaving"], false);
+    assert_eq!(next(&mut quiet).await["type"], "welcome");
+    fake.leaving.store(true, Ordering::Relaxed);
+    let left = next(&mut status).await;
+    assert_eq!(
+        (&left["type"], &left["leaving"]),
+        (&json!("status"), &json!(true))
+    );
+    assert_eq!(next(&mut status).await, json!({"close": 1001}));
+    assert_eq!(next(&mut quiet).await, json!({"close": 1001}));
+    let mut late = stream(&addr, hello).await;
+    assert_eq!(received(&mut late).await, json!({"close": 4005}));
 }
 
 // A stream holds nothing for a client that does not take part: one that
@@ -677,12 +1089,12 @@ async fn a_stream_closes_on_a_client_that_does_not_take_part() {
             ws.send(Message::text(pong)).await.unwrap();
         }
     };
-    // A hello padded to the envelope's size, and to one byte more.
+    // A hello padded to the cap, and to one byte more.
     let padded = |extra| {
         let mut hello = json!({"type": "hello", "v": 1, "topics": [], "pad": ""});
-        let pad = MAX_ENVELOPE - hello.to_string().len() + extra;
+        let pad = MAX_MESSAGE - hello.to_string().len() + extra;
         hello["pad"] = json!("x".repeat(pad));
-        assert_eq!(hello.to_string().len(), MAX_ENVELOPE + extra);
+        assert_eq!(hello.to_string().len(), MAX_MESSAGE + extra);
         hello
     };
     let largest = async {
@@ -693,5 +1105,20 @@ async fn a_stream_closes_on_a_client_that_does_not_take_part() {
         let mut ws = stream(&addr, padded(1)).await;
         assert_eq!(received(&mut ws).await, json!({"close": 1009}));
     };
-    tokio::join!(idle, deaf, answering, largest, oversize);
+    // A command whose body is the largest REST takes is answered, not
+    // closed: the stream's members fit beside it.
+    let command = async {
+        let mut ws = stream(&addr, json!({"type": "hello", "v": 1, "topics": []})).await;
+        assert_eq!(received(&mut ws).await["type"], "welcome");
+        let head = r#"{"args":{"tc_frames":1}"#;
+        let body = format!("{head}{}}}", " ".repeat(MAX_ENVELOPE - head.len() - 1));
+        assert_eq!(body.len(), MAX_ENVELOPE);
+        let m = format!(
+            r#"{{"type":"command","id":"k1","name":"jam",{}"#,
+            &body[1..]
+        );
+        ws.send(Message::text(m)).await.unwrap();
+        assert_eq!(received(&mut ws).await["type"], "ack");
+    };
+    tokio::join!(idle, deaf, answering, largest, oversize, command);
 }

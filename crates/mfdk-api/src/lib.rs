@@ -258,7 +258,16 @@ pub trait Backend: Send + Sync + 'static {
     /// The fields of a stream's `welcome`: the replica and its clock.
     fn welcome(&self) -> Value;
 
-    /// The fields of a stream's `status`.
+    /// What admission holds once it took the log through its index, the
+    /// pending commands if `pending`. Every change of the view their
+    /// applies made is in [`Backend::since`] by then.
+    fn admission(&self, pending: bool) -> Admission;
+
+    /// Changes whenever admission takes a command or one is settled.
+    fn admitted(&self) -> watch::Receiver<u64>;
+
+    /// The fields of a stream's `status`. While `leaving` is `true` a
+    /// stream closes 1001 and a new one 4005.
     fn status(&self) -> Value;
 
     /// The clock, the fence point, the stamping floor and the lead.
@@ -266,6 +275,33 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The set, its leader and each replica's slack.
     fn replicas(&self) -> Value;
+}
+
+/// What a replica's admission holds once it took the log through `log`.
+#[derive(Clone, Debug, Default)]
+pub struct Admission {
+    /// The log index of the last entry taken.
+    pub log: u64,
+    /// Each command this build declares, and whether requests for it are
+    /// admitted: an `EnableCommands` entry for its digest committed.
+    pub enabled: BTreeMap<String, bool>,
+    /// The client commands still to apply, by apply point, when asked
+    /// for.
+    pub pending: Vec<Pending>,
+}
+
+/// A client command admitted and still to apply.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub id: CommandId,
+    pub name: String,
+    /// Its arguments, encoded as the command's declared type encodes them.
+    pub args: Vec<u8>,
+    /// Its apply point, in TAI ns.
+    pub apply_at: u64,
+    /// The JSON Pointers it sets.
+    pub keys: Vec<String>,
+    pub record: Record,
 }
 
 /// A command as the API checks a request for it.
@@ -527,6 +563,9 @@ impl Api {
         key: Option<String>,
         principal: Option<Principal>,
     ) -> Result<(Request, Audit), Problem> {
+        if body.len() > MAX_ENVELOPE {
+            return Err(Problem::new("too_large"));
+        }
         let request = self.request(name, body, key, principal)?;
         let mut audit = Audit::begin(name, &request.principal);
         audit.write = self.audit;

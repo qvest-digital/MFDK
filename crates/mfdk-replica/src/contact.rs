@@ -498,6 +498,11 @@ impl Contact {
         }
     }
 
+    /// Whether this voter departs.
+    pub fn departs(&self) -> bool {
+        self.departing.is_some()
+    }
+
     /// This voter's own `Departure`: its apply point A, and whether it
     /// committed.
     pub fn departure(&self) -> Option<(u64, bool)> {

@@ -499,9 +499,9 @@ impl Replica {
                 intake.own(),
                 Network::new(connector.clone(), endpoint.clone()),
                 (&component["state"]["type"], &types),
-                intake.decls.clone(),
+                (intake.decls.clone(), intake.known.clone()),
                 tai,
-                (s.fixed.clone(), store.clone()),
+                (s.fixed.clone(), store.clone(), exchange.clone()),
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;
