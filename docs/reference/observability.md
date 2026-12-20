@@ -122,7 +122,7 @@ output and 20 per input, or 39 per input with that option enabled.
 
 | group | series |
 |---|---|
-| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while the first read waits for an input's flow or a followed input holds the lane unbuilt (`inputs_pending`), from the recorded build until every output wrote its first tick (`lane_building`), or while an output's ring bound is below the write-ahead (`ring_short`) |
+| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while the first read waits for an input's flow or a followed input holds the lane unbuilt (`inputs_pending`), from the recorded build until every output wrote its first tick (`lane_building`), while an output's ring bound is below the write-ahead (`ring_short`), or while a class-3 joiner is too slow to replay (`replay_too_slow`) |
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
 | ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state, `mfdk_input_floor_source` by source |
@@ -328,7 +328,7 @@ itself, so the scrape renames none.
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
-| `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
+| `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, the lane has been building for 1 min, or a class-3 joiner has been too slow to join for 1 min |
 | `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |

@@ -265,6 +265,7 @@ pub struct Obs {
     kernel_tai: Gauge,
     inputs_pending: Gauge,
     lane_building: Gauge,
+    replay_too_slow: Gauge,
     /// Each set-up step's worst outcome and its detail then.
     setup: Mutex<BTreeMap<String, (&'static str, String)>>,
     /// The build and the booking, as `/status` names them.
@@ -498,6 +499,7 @@ impl Obs {
             kernel_tai: r.gauge("mfdk_clock_kernel_tai_offset_seconds", &[]),
             inputs_pending: r.gauge("mfdk_replica_start_held", &[("reason", "inputs_pending")]),
             lane_building: r.gauge("mfdk_replica_start_held", &[("reason", "lane_building")]),
+            replay_too_slow: r.gauge("mfdk_replica_start_held", &[("reason", "replay_too_slow")]),
             setup: Mutex::default(),
             setup_series,
             throttled,
@@ -676,6 +678,12 @@ impl Obs {
                 input.source.set(source);
             }
         }
+    }
+
+    /// Holds the start series of a class-3 joiner whose replay is judged
+    /// too slow to join, or releases it. The other reasons do not touch it.
+    pub fn replay_too_slow(&self, on: bool) {
+        self.replay_too_slow.set(f64::from(u8::from(on)));
     }
 
     /// Holds the start for `hold`, or releases it with `None`.
@@ -1187,6 +1195,31 @@ mod tests {
             "metrics": [{"name": "frames_total", "kind": "counter"}],
             "logEvents": [{"name": "wrapped", "fields": ["hours", "frames"]}],
         })
+    }
+
+    // A joiner too slow to replay holds its start series until it is no
+    // longer judged so, whatever the start hold says, so the start alert
+    // fires on a join that cannot finish.
+    #[test]
+    fn a_slow_joiner_holds_its_start_series() {
+        let o = obs("lockstep");
+        let held = |o: &Obs| {
+            let page = (o.health.clone().routes(o.registry.clone()))("/metrics").unwrap();
+            let metrics = String::from_utf8(page.body).unwrap();
+            let series = "mfdk_replica_start_held{reason=\"replay_too_slow\"} ";
+            let at = metrics.find(series).unwrap_or_else(|| panic!("{metrics}"));
+            metrics[at + series.len()..]
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        o.replay_too_slow(true);
+        assert_eq!(held(&o), "1");
+        o.hold_start(None);
+        assert_eq!(held(&o), "1");
+        o.replay_too_slow(false);
+        assert_eq!(held(&o), "0");
     }
 
     fn obs(profile: &str) -> Obs {

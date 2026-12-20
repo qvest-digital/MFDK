@@ -415,7 +415,7 @@
       "type": "gauge",
       "unit": "",
       "help": "1 while the start is held for the reason, 0 otherwise; ring_short: an output's ring bound is below the domain's write-ahead",
-      "labels": {"reason": ["inputs_pending", "lane_building", "ring_short"]},
+      "labels": {"reason": ["inputs_pending", "lane_building", "ring_short", "replay_too_slow"]},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"

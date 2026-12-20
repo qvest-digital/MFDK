@@ -320,6 +320,8 @@ pub struct Joiner<'a, 'd, 'l, F: Component> {
     pub reduction: Reduction<'a, F>,
     /// The declared largest signal state.
     pub max: usize,
+    /// Holds the start series while the replay is judged too slow.
+    pub obs: &'a crate::obs::Obs,
 }
 
 /// How one attempt ended, past the copy's failures.
@@ -404,6 +406,7 @@ where
         let retry = attempts.failed(&failed, requested, clock.now());
         if attempts.too_slow() != too_slow {
             too_slow = attempts.too_slow();
+            j.obs.replay_too_slow(too_slow);
             log::log(
                 events::REPLICA_REPLAY_TOO_SLOW,
                 &format!("replay_too_slow {too_slow}"),

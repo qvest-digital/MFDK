@@ -1810,6 +1810,7 @@ where
             giver,
             reduction,
             max,
+            obs,
         }),
         _ => None,
     };
@@ -1929,6 +1930,8 @@ where
                     Some(refused) => Err(refused),
                     None => class3::join(j, math, stop),
                 };
+                // A join that ended holds no start series.
+                obs.replay_too_slow(false);
                 if let Err(exit) = joined {
                     let _ = threads.refused.set(exit);
                     stop.store(true, Ordering::Release);
