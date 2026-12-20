@@ -176,9 +176,9 @@ pub fn lines(child: &mut Child) -> Receiver<String> {
     rx
 }
 
-/// Whether an engine withdrew by what it `said` and then says on `lines`;
-/// one that did is waited for up to 10 s to resume.
-pub fn resumed(lines: &Receiver<String>, said: &str) -> bool {
+/// Waits up to 10 s for an engine that withdrew, by what it `said` and
+/// then says on `lines`, to resume.
+pub fn resumed(lines: &Receiver<String>, said: &str) {
     let mut said: Vec<String> = said.lines().map(String::from).collect();
     let withdrawn = |said: &[String]| {
         let state = said
@@ -191,7 +191,7 @@ pub fn resumed(lines: &Receiver<String>, said: &str) -> bool {
     loop {
         said.extend(lines.try_iter());
         if !withdrawn(&said) {
-            return said.iter().any(|l| l == "mfdk: withdrawn");
+            return;
         }
         let left = deadline.saturating_duration_since(Instant::now());
         match lines.recv_timeout(left) {
@@ -445,13 +445,14 @@ impl Set {
     pub fn run(&self) {
         let (mut children, said) = self.start();
         // An engine withholds the ticks it computes before the set takes
-        // it in, and withdraws. A naming resumes the one it names first;
-        // every other resumes once a unit it hashed from what it committed
-        // equals the unit of every peer that committed it.
-        let withdrew = (children.0.iter().zip(&said))
-            .filter(|((_, lines), said)| resumed(lines, said))
-            .count();
-        assert!(withdrew > 0, "no engine withdrew");
+        // it in, and withdraws; one taken in before its lane's first tick,
+        // as it waits for the log's starting timing, computes none before.
+        // A naming resumes the one it names first; every other resumes
+        // once a unit it hashed from what it committed equals the unit of
+        // every peer that committed it.
+        for ((_, lines), said) in children.0.iter().zip(&said) {
+            resumed(lines, said);
+        }
         children.end();
         // Each engine's store holds the log the leader replicated to it,
         // whose last configuration names every engine. An engine turns
