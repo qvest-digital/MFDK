@@ -347,16 +347,22 @@ fn state_struct(name: &Ident, fields: &Fields) -> Result<TokenStream> {
             }
         }
 
+        // Built once: its field defaults come from a `Default` state, which
+        // can take long to construct, and every encode and decode reads it.
         #[automatically_derived]
         impl #k::declare::Vocabulary for #name {
             fn ty() -> #k::vocab::Type {
-                #defaults
-                #k::vocab::Type::Named {
-                    name: ::std::string::String::from(#type_name),
-                    ty: ::std::boxed::Box::new(#k::vocab::Type::Struct {
-                        fields: ::std::vec![#(#entries),*],
-                    }),
-                }
+                static TY: ::std::sync::OnceLock<#k::vocab::Type> = ::std::sync::OnceLock::new();
+                TY.get_or_init(|| {
+                    #defaults
+                    #k::vocab::Type::Named {
+                        name: ::std::string::String::from(#type_name),
+                        ty: ::std::boxed::Box::new(#k::vocab::Type::Struct {
+                            fields: ::std::vec![#(#entries),*],
+                        }),
+                    }
+                })
+                .clone()
             }
         }
     })

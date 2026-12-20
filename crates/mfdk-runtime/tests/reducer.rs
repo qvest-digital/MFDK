@@ -946,3 +946,22 @@ fn a_reduce_or_derive_that_blocks_holds_up_no_log_apply_and_no_fence_answer() {
         r.stop();
     }
 }
+
+// A state's `Default` can take long to construct. Its type, which every
+// encode and decode of the state reads, holds the defaults of its fields
+// and is built once, so an encode, a decode and a load of a stored
+// product construct none.
+#[test]
+fn encoding_and_loading_a_state_construct_no_default() {
+    use common::function::{St, defaults};
+    use mfdk_describe::declare::Vocabulary;
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let mut reduction = Reduction::<Counter>::new(&CONFIG, at, &Harness);
+    // Built here, or first on another test's thread.
+    St::ty();
+    let before = defaults();
+    let bytes = St { value: 7 }.encode().unwrap();
+    assert_eq!(St::decode(&bytes).unwrap(), St { value: 7 });
+    reduction.load(&bytes).unwrap();
+    assert_eq!(defaults() - before, 0);
+}
