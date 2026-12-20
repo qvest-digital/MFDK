@@ -262,7 +262,8 @@ tests:
           - exp_labels: {severity: warning, namespace: a, release: h, reason: inputs_pending}
       - {eval_time: 6m, alertname: MfdkStartHeld, exp_alerts: []}
   # An input on the default floor alerts after 10 min and stays alerting;
-  # one whose floor comes from its flow, or not yet known, does not.
+  # one whose floor comes from its flow or is configured, or is not yet
+  # known, does not.
   - interval: 1m
     input_series:
       - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="key", source="default"}'
@@ -273,6 +274,8 @@ tests:
         values: '0x30'
       - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-1", input="late", source="default"}'
         values: '0x30'
+      - series: 'mfdk_input_floor_source{namespace="a", release="d", pod="d-0", input="set", source="configured"}'
+        values: '1x30'
     alert_rule_test:
       - {eval_time: 9m, alertname: MfdkInputDefaultFloor, exp_alerts: []}
       - eval_time: 11m

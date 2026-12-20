@@ -220,15 +220,15 @@ broke:
    it, and the slots slot 0 adds at a first start stay held before and
    after their addition. An engine that heard no group epoch at all is
    at a first start, which only slot 0 begins, through the bootstrap
-   marker, which carries the set's starting timing. Slot 0 finding
-   the marker present on an empty store proposes    all the same,
-   since every record of the set may be lost, and the    others vote
-   once they hear its vote. A majority of the configured    slots
-   voting for a proposal forms the group: every slot of the    set, by
-   the incarnation the proposer heard it run. A proposer    whose
-   replica holds a group epoch at or above its proposal's epoch
-   forms nothing. A proposer whose proposal forms counts the
-   proposal's    epoch as a group epoch it heard.
+   marker, which carries the set's starting timing. Slot 0 finding the
+   marker present on an empty store proposes all the same, since every
+   record of the set may be lost, and the others vote once they hear
+   its vote. A majority of the configured slots voting for a proposal
+   forms the group: every slot of the set, by the incarnation the
+   proposer heard it run. A proposer whose replica holds a group epoch
+   at or above its proposal's epoch forms nothing. A proposer whose
+   proposal forms counts the proposal's epoch as a group epoch it
+   heard.
 5. Floor. A vote for another replica's epoch E bars the voter from
    every group below E and its entries, through joining E and through
    rule 6. It lapses when that slot runs another incarnation or reports

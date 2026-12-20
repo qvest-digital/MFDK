@@ -602,7 +602,8 @@ impl Obs {
             .iter()
             .map(|i| {
                 let (history, earliest) = *i.history.lock().unwrap_or_else(|e| e.into_inner());
-                let mut v = json!({"name": i.name, "state": i.state.get(), "floorSource": i.source.get()});
+                let mut v =
+                    json!({"name": i.name, "state": i.state.get(), "floorSource": i.source.get()});
                 if let Some(h) = history {
                     v["historyNs"] = h.into();
                 }
@@ -1351,8 +1352,7 @@ mod tests {
     // Every label takes values from a closed set or the booking's ports,
     // so a process's series grow by a fixed count per input and per
     // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
-    // stays within 242 series and 66 per output and 16 per input, 35 with
-    // the input lateness histogram on.
+    // stays within 242 series and 66 per output, plus each input.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
         let series = |profile: &str, inputs: usize, outputs: usize, histogram: bool| {
@@ -1374,7 +1374,7 @@ mod tests {
             text.lines().filter(|l| !l.starts_with('#')).count()
         };
         for profile in ["singleton", "lockstep", "2w"] {
-            for (histogram, most) in [(false, 16), (true, 35)] {
+            for (histogram, most) in [(false, 20), (true, 39)] {
                 let count = |i, o| series(profile, i, o, histogram);
                 let base = count(0, 0);
                 let per_input = count(1, 0) - base;
@@ -1390,6 +1390,7 @@ mod tests {
                 // The histogram, 16 buckets, +Inf, sum and count, only
                 // where the parameters ask for it.
                 let without = series(profile, 1, 0, false) - series(profile, 0, 0, false);
+                assert_eq!(without, if profile == "singleton" { 10 } else { 23 });
                 assert_eq!(
                     per_input,
                     without + if histogram { 19 } else { 0 },
@@ -1691,7 +1692,7 @@ mod tests {
             assert_eq!(value(&text, &series("default")), 1.0);
             assert_eq!(value(&text, &series("flow")), 0.0);
             let mut other = status.clone();
-            other["inputs"][0]["floorSource"] = "configured".into();
+            other["inputs"][0]["floorSource"] = "unknown".into();
             assert!(!schema.is_valid(&other));
             // A replica names its sign-in mode, one the schema lists.
             let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
