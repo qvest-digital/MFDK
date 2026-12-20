@@ -642,6 +642,13 @@ impl Replica {
             floor: s.floor,
             raise_refused: raise_refused.clone(),
             raise_capped: raise_capped.clone(),
+            kube: {
+                #[allow(deprecated)]
+                let provider = Arc::new(ring::default_provider());
+                Kube::from_env(&var, provider).ok().flatten()
+            },
+            classified: BTreeSet::new(),
+            told: String::new(),
         };
         runtime.spawn(async move {
             loop {
@@ -1232,6 +1239,13 @@ struct Form {
     floor: InputFloor,
     raise_refused: Arc<AtomicU64>,
     raise_capped: Arc<AtomicBool>,
+    /// The API, inside a cluster: it classifies a committed `unknown`
+    /// `Departure` ([`Form::classify`]).
+    kube: Option<Kube>,
+    /// The voters [`Form::classify`] read the API for.
+    classified: BTreeSet<NodeId>,
+    /// The API error [`Form::classify`] logged last.
+    told: String,
 }
 
 impl Form {
@@ -1341,6 +1355,7 @@ impl Form {
         }
         self.raise().await;
         let membership = m.membership_config.membership().clone();
+        self.classify(|v| membership.get_node(&v)).await;
         let nodes: BTreeSet<NodeId> = membership.nodes().map(|(id, _)| *id).collect();
         let scaled_in: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
         let added = |id: &NodeId| nodes.contains(id) || scaled_in.contains(id);
@@ -1446,6 +1461,47 @@ impl Form {
                 .is_ok_and(|e| matches!(e.body, Body::Timing { .. } | Body::Restart { .. })),
             _ => false,
         })
+    }
+
+    /// Reads the StatefulSet's `spec.replicas` once for the voters whose
+    /// `unknown` `Departure` committed ([`Contact::unclassified`]), as the
+    /// classifier does, again each turn while the API does not answer, and
+    /// scales in each whose slot, `member` names, is at or above it
+    /// ([`Contact::scale_in`]); it is then removed as for a scale-in.
+    async fn classify<'a>(&mut self, member: impl Fn(NodeId) -> Option<&'a Member>) {
+        let Some(kube) = &self.kube else {
+            return;
+        };
+        let unclassified: Vec<(NodeId, u32)> = (self.exchange.with(|c, _| c.unclassified()))
+            .into_iter()
+            .filter(|v| !self.classified.contains(v))
+            .filter_map(|v| Some((v, member(v)?.slot.parse().ok()?)))
+            .collect();
+        if unclassified.is_empty() {
+            return;
+        }
+        match kube.statefulset().await {
+            Ok(api) => {
+                for (voter, ordinal) in unclassified {
+                    self.classified.insert(voter);
+                    if ordinal >= api.replicas {
+                        self.exchange.with(|c, _| c.scale_in(voter));
+                    }
+                }
+                self.told.clear();
+            }
+            Err(e) => {
+                let e = e.to_string();
+                if e != self.told {
+                    log::log(
+                        events::DEPARTURE_API,
+                        &format!("departure: the API: {e}"),
+                        Value::Null,
+                    );
+                }
+                self.told = e;
+            }
+        }
     }
 }
 

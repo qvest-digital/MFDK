@@ -489,11 +489,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
     let mut gate = CheckQuorum::new(raft.config().election_timeout_min);
     let witness = lock(&shared.contact).role() == Role::Witness;
     let mut silence = Silence::new(witness);
-    // A hand-over by silence takes up to two election timeouts: the
-    // successor's first campaign can fall inside the leader lease,
-    // openraft's `election_timeout_max`, and be refused, and it wins on
-    // its next. A third leaves the vote's round trip and the periods room.
-    let hand_over = 3 * raft.config().election_timeout_max * 1_000_000;
+    let hand_over = crate::depart::hand_over(raft.config().election_timeout_max);
     let mut seen = None;
     let mut booking = Ids::new();
     let started = std::time::Instant::now();

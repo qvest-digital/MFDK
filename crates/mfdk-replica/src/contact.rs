@@ -512,8 +512,27 @@ impl Contact {
         ) {
             d.committed = true;
         }
-        let voter = departure.voter;
-        if committed && departure.class == Class::ScaleIn && !self.scaled_in.contains(&voter) {
+        if committed && departure.class == Class::ScaleIn {
+            self.scale_in(departure.voter);
+        }
+    }
+
+    /// The voters whose `unknown` `Departure` committed and that did not
+    /// scale in: the leader reads the StatefulSet's `spec.replicas` for
+    /// them, and [`Contact::scale_in`] each whose slot is at or above it,
+    /// so such a `Departure` does not stay outstanding and hold every
+    /// later gated one.
+    pub fn unclassified(&self) -> Vec<NodeId> {
+        (self.departures.iter())
+            .filter(|(_, d, committed)| *committed && d.class == Class::Unknown)
+            .map(|(_, d, _)| d.voter)
+            .filter(|v| !self.scaled_in.contains(v))
+            .collect()
+    }
+
+    /// `voter` scaled in: it is [`Contact::leaving`] from now on.
+    pub fn scale_in(&mut self, voter: NodeId) {
+        if !self.scaled_in.contains(&voter) {
             if self.scaled_in.is_full() {
                 self.scaled_in.remove(0);
             }
@@ -2658,11 +2677,15 @@ impl Contact {
     /// the voters of the newest configuration other than it that the
     /// leader hears, itself, the witness and diverged voters included,
     /// are a majority of every set, since a diverged voter keeps its store
-    /// and its vote; another engine voter of its key commits; and every
-    /// other engine voter is heard, built and committing, or diverged and
-    /// so waiting for its own resync. An engine down, filling or withdrawn
-    /// holds the resync, so a resync never takes a second engine out of a
-    /// set already short of one.
+    /// and its vote; another engine voter of its key commits; every other
+    /// engine voter is heard, built and not filling, and committing,
+    /// withdrawn, or diverged and so waiting for its own resync; and every
+    /// engine voter that reports a revision reports the same one, so no
+    /// resync lands between the steps of a roll. A withdrawn engine keeps
+    /// its store and its vote too, and resumes once the fresh incarnation
+    /// commits beside the others. An engine down, unbuilt or filling holds
+    /// the resync, so a resync never takes a second engine out of a set
+    /// already short of one.
     fn resync_passes(&self, voter: NodeId, now: u64) -> bool {
         let heard = |v: NodeId| v != voter && (v == self.me || self.in_contact(v, now));
         let own = |v: NodeId| match v == self.me {
@@ -2682,11 +2705,24 @@ impl Contact {
         let runs = |v: NodeId| {
             own(v).is_some_and(|o| {
                 o.role == Role::Witness
-                    || (heard(v) && o.built && (o.diverged || self.committing(&o, now)))
+                    || (heard(v)
+                        && o.built
+                        && !o.filling
+                        && (o.diverged || o.withdrawn.is_some() || self.committing(&o, now)))
             })
         };
+        let revision = |v: NodeId| match v == self.me {
+            true => self.revision,
+            false => self.peer(v)?.last.as_ref()?.revision,
+        };
+        let voters = self.voters();
+        let mut revisions = (voters.iter())
+            .filter(|&&v| own(v).is_some_and(|o| o.role == Role::Engine))
+            .filter_map(|&v| revision(v));
+        let one_revision = revisions.next().is_none_or(|r| revisions.all(|o| o == r));
         donor
-            && self.voters().iter().all(|&v| v == voter || runs(v))
+            && one_revision
+            && voters.iter().all(|&v| v == voter || runs(v))
             && !self.config.sets.is_empty()
             && (self.config.sets.iter())
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
@@ -3240,9 +3276,10 @@ mod tests {
     // A diverged, built engine asks to resync while a donor commits on its
     // key. The leader commits the resync while the voters it hears other
     // than that engine are a majority of every set, another engine of its
-    // key commits, and every other engine is heard, built and committing,
-    // or diverged and waiting for its own: one withdrawn, down or unbuilt
-    // holds it, so a resync never takes a second engine out at once.
+    // key commits, and every other engine is heard, built and not filling,
+    // and committing, withdrawn, or diverged and waiting for its own: one
+    // down, filling or unbuilt holds it, so a resync never takes a second
+    // engine out at once.
     #[test]
     fn a_resync_needs_a_quorum_without_the_engine_and_a_donor() {
         let mut cs = mesh(5);
@@ -3260,7 +3297,11 @@ mod tests {
         rounds(&mut cs, 22 * MS, 40 * MS, &[]);
         assert!(cs[3].ask_resync(40 * MS));
         rounds(&mut cs, 42 * MS, 60 * MS, &[]);
-        assert_eq!(cs[0].grant(60 * MS, &[]), [], "3 is withdrawn");
+        assert_eq!(
+            cs[0].grant(60 * MS, &[]),
+            [(4, Class::Resync)],
+            "3 is withdrawn"
+        );
         cs[2].resume();
         rounds(&mut cs, 62 * MS, 80 * MS, &[]);
         assert_eq!(
@@ -3268,6 +3309,10 @@ mod tests {
             [(4, Class::Resync)],
             "2 is diverged"
         );
+        cs[2].set_built(true, true);
+        rounds(&mut cs, 81 * MS, 81 * MS, &[]);
+        assert_eq!(cs[0].grant(81 * MS, &[]), [], "3 is filling");
+        cs[2].set_built(true, false);
         let five: std::vec::Vec<_> = (1..=4).map(|v| (5, v)).collect();
         rounds(&mut cs, 82 * MS, 100 * MS, &five);
         assert_eq!(cs[0].grant(100 * MS, &[]), [], "5 is down");
@@ -3282,6 +3327,84 @@ mod tests {
         assert_eq!(cs[0].grant(140 * MS, &[]), [], "no donor commits");
         cs[3].set_built(false, false);
         assert!(!cs[3].resync(140 * MS), "an unbuilt one joins as it does");
+    }
+
+    // At N = 3, 2 is diverged and 3 withdrawn by a late tick, so only 1
+    // commits: 3's mismatch with 1 alone diverges nobody. 2 resyncs beside
+    // 1 and 3, which keep their stores and votes, and once its fresh
+    // incarnation commits, 3 resumes on a unit equal to both, so 1 does
+    // not commit alone from then on.
+    #[test]
+    fn a_diverged_engine_resyncs_beside_a_withdrawn_one_which_then_resumes() {
+        let mut cs = mesh(3);
+        let versions = crate::report::Versions::default();
+        let start = |c: &mut Contact| {
+            c.set_identity([0; 32], versions, [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        };
+        cs.iter_mut().for_each(start);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        cs[1].diverge();
+        cs[2].withdraw(0);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(cs[1].ask_resync(40 * MS));
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+        cs[1] = Contact::new(2, Role::Engine, T);
+        cs[1].set_config(config(&[&[1, 2, 3]]), &[]);
+        start(&mut cs[1]);
+        for c in &mut cs[..2] {
+            c.set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+            c.record_unit(unit(TICK.index, 5));
+        }
+        cs[2].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        round(&mut cs, 62 * MS, &[]);
+        cs[2].record_unit(unit(TICK.index, 5));
+        rounds(&mut cs, 64 * MS, 80 * MS, &[]);
+        assert_eq!(cs[2].withdrawn(), None, "3 resumed");
+    }
+
+    // A roll replaces the engines one step at a time, and between two
+    // steps the replaced ones report the new revision: the leader commits
+    // no resync then, so a step does not land beside one. An engine that
+    // reports no revision passes, and the witness, of another
+    // StatefulSet, is left out.
+    #[test]
+    fn a_resync_waits_for_the_engines_to_roll() {
+        let mut cs = mesh(3);
+        let versions = crate::report::Versions::default();
+        for c in cs.iter_mut() {
+            c.set_identity([0; 32], versions, [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+        cs[0].set_revision(1);
+        cs[1].set_revision(1);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        cs[1].diverge();
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(cs[1].ask_resync(40 * MS));
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        let resync = [(2, Class::Resync)];
+        assert_eq!(cs[0].grant(60 * MS, &[]), resync, "3 reports none");
+        cs[2].set_revision(2);
+        rounds(&mut cs, 62 * MS, 80 * MS, &[]);
+        assert_eq!(cs[0].grant(80 * MS, &[]), [], "the engines roll");
+        cs[0].set_revision(2);
+        cs[1].set_revision(2);
+        rounds(&mut cs, 82 * MS, 100 * MS, &[]);
+        assert_eq!(cs[0].grant(100 * MS, &[]), resync, "the roll is done");
+        let mut w = Contact::new(3, Role::Witness, T);
+        w.set_config(config(&[&[1, 2, 3]]), &[]);
+        w.set_revision(3);
+        cs[2] = w;
+        rounds(&mut cs, 102 * MS, 120 * MS, &[]);
+        assert_eq!(
+            cs[0].grant(120 * MS, &[]),
+            resync,
+            "the witness is left out"
+        );
     }
 
     // 1 and 2 are withdrawn while 3, whose input differs, still commits,
@@ -6176,6 +6299,22 @@ mod departures {
         assert_eq!(c.departure(), Some((0, true)));
         assert!(c.departures.iter().all(|(_, d, _)| d.voter == 1));
         assert_eq!(c.leaving(), [1, 6]);
+    }
+
+    // An unknown departure, its API unread at SIGTERM, that committed is
+    // the leader's to classify: once it scales the voter in, the voter is
+    // leaving and no longer unclassified. An uncommitted one is not yet.
+    #[test]
+    fn a_committed_unknown_departure_is_classified_by_the_leader() {
+        let mut c = mesh(None).remove(0);
+        c.note_departure(id(4), departure(2, Class::Unknown), false);
+        c.note_departure(id(5), departure(3, Class::Unknown), true);
+        assert_eq!(c.unclassified(), [3]);
+        c.note_departure(id(4), departure(2, Class::Unknown), true);
+        assert_eq!(c.unclassified(), [2, 3]);
+        c.scale_in(3);
+        assert_eq!(c.unclassified(), [2]);
+        assert_eq!(c.leaving(), [3]);
     }
 
     // A diverged engine takes the leadership over from nobody: it commits
