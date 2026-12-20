@@ -482,7 +482,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::reversed_empty_ranges)]
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "the range is empty on purpose"
+    )]
     fn a_sample_range_ends_at_most_a_ring_below_u64_max() {
         let ring = 19456;
         let last = u64::MAX - ring;

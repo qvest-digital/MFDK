@@ -307,7 +307,10 @@ impl Replica {
     /// be added. Outside a cluster no marker survives
     /// the process, so slot 0 on an empty store always initialises.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = Arc::new(ring::default_provider());
         match Kube::from_env(&var, provider).map_err(Exit::refused)? {
             Some(kube) => Replica::start_on(tai_now, s, var, &kube),
@@ -363,9 +366,10 @@ impl Replica {
         // records but no incarnation.
         let fresh = store.is_empty();
         let peers = peers(&need("MFDK_PEERS")?, &slot)?;
-        // ring builds with a C compiler alone; its provider has no
-        // post-quantum key exchange.
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = Arc::new(ring::default_provider());
         let (acceptor, connector) = mfdk_replica::net::tls(
             provider,
@@ -597,7 +601,7 @@ impl Replica {
         })
     }
 
-    /// The leader's write path, every [`TURN`] until `stop`: while this
+    /// The leader's write path, every `TURN` until `stop`: while this
     /// replica leads within its quorum, the first timing entry is in the
     /// log and an entry of its term committed, it names a baseline when
     /// the rank order or the key changes, so a withdrawn engine resumes,
@@ -607,9 +611,9 @@ impl Replica {
     /// `tick_rate` and `lead_min`, `c + w + 2g + M`, set the stamping lead;
     /// `followed` are the inputs an output takes its geometry from, whose
     /// flows build the lane once `passes` takes them. It checks `stop`
-    /// before each write, and a write waits at most [`TURN`]. A command
+    /// before each write, and a write waits at most `TURN`. A command
     /// arriving starts a turn that only queues and stamps; the rest runs
-    /// once a [`TURN`], so an arrival reads no log.
+    /// once a `TURN`, so an arrival reads no log.
     pub fn lead<M: IndexMath>(
         &self,
         schedule: &Capped<M>,
@@ -795,7 +799,10 @@ impl Replica {
     /// budget. Outside a cluster, or on an API error, which goes to
     /// log, the departure classifies from contact.
     pub fn depart(&self, var: impl Fn(&str) -> Option<String>, set: Set) -> Drain {
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = Arc::new(ring::default_provider());
         let kube = Kube::from_env(var, provider)
             .inspect_err(|e| {
@@ -839,7 +846,10 @@ impl Replica {
         ) else {
             return;
         };
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = Arc::new(ring::default_provider());
         let kube = match Kube::from_env(var, provider) {
             Ok(Some(kube)) => kube,

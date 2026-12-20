@@ -45,7 +45,10 @@ impl Ca {
         let roots = Arc::new(roots);
         // ring needs no C build beyond a compiler; post-quantum key exchange
         // is not what these tests check.
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+        )]
         let provider = Arc::new(ring::default_provider());
         let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
             .build()
