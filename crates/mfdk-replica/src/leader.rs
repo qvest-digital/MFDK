@@ -2126,6 +2126,31 @@ mod tests {
         let log = [log[0].clone(), log[1].clone(), (3, decision.clone())];
         let again = l.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
         assert!(again.is_empty(), "decided once");
+        // A handed write that fails leaves its entry handed for the rest of
+        // its term, in which this replica no longer leads: a write fails
+        // only once it does not. A later term decides the entry again,
+        // unless that leader's log holds the decision, committed or not.
+        let mut c2 = contact();
+        c2.follow(Change::Committed(&raft(2, &command)), NOW + 20 * MS);
+        c2.set_processed(Some(NOW + 20 * MS), None);
+        let unwritten = &log[..2];
+        l.handing(decision);
+        let held = l.decide(&Harness, &mut c2, &commands, unwritten, |_| vec![], 1, NOW);
+        assert!(held.is_empty(), "handed for its term");
+        c2.note_commit(LogId::new(CommittedLeaderId::new(2, 1), 4));
+        let next = leader().decide(&Harness, &mut c2, &commands, &log, |_| vec![], 2, NOW);
+        assert!(next.is_empty(), "an earlier term's decision in the log");
+        let again = l.decide(&Harness, &mut c2, &commands, unwritten, |_| vec![], 2, NOW);
+        assert!(
+            matches!(
+                &again[..],
+                [Entry {
+                    body: Body::Decide { index: 2, .. },
+                    ..
+                }]
+            ),
+            "{again:?}"
+        );
 
         commands
             .apply(id(3), Some(&decision.encode().unwrap()))
