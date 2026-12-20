@@ -182,6 +182,12 @@ storeMiB = ceil(2 x (2 x (state.maxBytes + 1 MiB) + 8 MiB))
 At n and 2w an engine holds the live signal state, a core in transfer
 and the replay's copy of one; a singleton transfers no core.
 
+A singleton's store is an emptyDir on the node's disk, or the claim
+when persistent. Like the claim and the Memory emptyDir, the emptyDir
+holds storeMiB: its `sizeLimit` is storeMiB, and the engine requests
+that much `ephemeral-storage`, so the scheduler counts the store against
+the node's disk.
+
 An output ring holds 200 ms of history plus one grain at the fastest
 rate a booking can run the domain at: its literal rate, or the fastest
 of the rate parameter's allowed rates. A rate parameter without allowed

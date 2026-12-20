@@ -3,8 +3,13 @@ templates: [templates/function.yaml]
 release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml, modes/timecode/1.yaml]
 tests:
-  - it: renders one engine that starts in order and needs one ready pod
+  - it: requests the ephemeral storage its disk store may fill
     documentSelector: &engine {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
+    asserts:
+      - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {sizeLimit: 24Mi}}}
+      - equal: {path: 'spec.template.spec.containers[0].resources.requests["ephemeral-storage"]', value: 24Mi}
+  - it: renders one engine that starts in order and needs one ready pod
+    documentSelector: *engine
     asserts:
       - equal: {path: spec.replicas, value: 1}
       - equal: {path: spec.podManagementPolicy, value: OrderedReady}
@@ -15,7 +20,6 @@ tests:
       - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/mode"]', value: "1"}
       - equal: {path: spec.serviceName, value: r}
       - equal: {path: spec.template.spec.terminationGracePeriodSeconds, value: 30}
-      - equal: {path: 'spec.template.spec.volumes[0]', value: {name: store, emptyDir: {sizeLimit: 24Mi}}}
       - notExists: {path: spec.template.spec.affinity}
   - it: renders no lockstep object
     asserts:

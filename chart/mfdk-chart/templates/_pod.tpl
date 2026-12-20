@@ -71,6 +71,7 @@ livenessProbe:
 {{- $m := .Values.mfdk.memory -}}
 {{- $signal := mul (ternary 3 1 $replicated) ($m.signalMiB | default 0) -}}
 {{- $memory := add .Values.resources.memoryBaseMiB (include "mfdk.ringsMiB" .) $m.heapMiB (ternary $m.storeMiB 0 $replicated) $signal -}}
+{{- $disk := ternary "" (printf ", ephemeral-storage: %dMi" (int $m.storeMiB)) (or $replicated .Values.mfdk.profile.persistent) -}}
 {{- $engineTerm := dict "labelSelector" (dict "matchLabels" (include "mfdk.engineSelector" . | fromYaml)) -}}
 {{- $affinity := deepCopy .Values.affinity -}}
 {{- if $replicated -}}
@@ -181,11 +182,11 @@ spec:
       resources:
         {{- if $caps }}
         {{- $cpu := ternary (add 2 (mul 2 .Values.mfdk.hardRtDomains)) (add 2 .Values.mfdk.hardRtDomains) .Values.rt.smt }}
-        requests: {cpu: {{ $cpu | quote }}, memory: {{ printf "%dMi" $memory }}}
+        requests: {cpu: {{ $cpu | quote }}, memory: {{ printf "%dMi" $memory }}{{ $disk }}}
         limits:
           cpu: {{ $cpu | quote }}
         {{- else }}
-        requests: {cpu: {{ .Values.resources.cpu | default "1" | quote }}, memory: {{ printf "%dMi" $memory }}}
+        requests: {cpu: {{ .Values.resources.cpu | default "1" | quote }}, memory: {{ printf "%dMi" $memory }}{{ $disk }}}
         limits:
         {{- end }}
           memory: {{ printf "%dMi" $memory }}
