@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
@@ -818,16 +818,60 @@ fn slot_0_restarted_before_its_first_timing_enters_the_marker_s() {
         ..TIMING
     };
     set.starting = read;
+    untimed(&mut set);
+    let zero = again(&set, 0);
+    assert!(zero.starting.is_none(), "started the set again");
+    assert_eq!(first_timings(&zero), [read]);
+    zero.stop();
+}
+
+// As above, where the API does not answer slot 0's read of the marker at
+// that start: it enters no `Timing` while the marker is unread, read
+// again 2 s on, and then the marker's.
+#[test]
+fn slot_0_restarted_before_its_first_timing_waits_for_the_marker() {
+    /// Refuses the start's read, then reads `0`.
+    #[derive(Clone)]
+    struct Unread(mfdk_replica::kube::Memory, std::sync::Arc<AtomicU64>);
+    impl Marker for Unread {
+        async fn read(&self) -> std::io::Result<mfdk_replica::kube::Found> {
+            match self.1.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(std::io::Error::other("timed out")),
+                _ => self.0.read().await,
+            }
+        }
+        async fn claim(&self, s: &mfdk_replica::kube::Starting) -> std::io::Result<bool> {
+            self.0.claim(s).await
+        }
+    }
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
+    untimed(&mut set);
+    let unread = Unread(set.marker.clone(), Default::default());
+    let zero = set.engine_with(0, [7; 32], tai_now, unread).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(timings(&log(&zero)).is_empty(), "entered while unread");
+    assert_eq!(first_timings(&zero), [read]);
+    zero.stop();
+}
+
+/// Starts slot 0 of `set` until it stops after it initialised the set
+/// and before its first turn entered the timing: stopped at once, it has
+/// mostly not led a turn yet, and a start whose turn entered the timing
+/// is tried again from an empty store and marker.
+fn untimed(set: &mut Set) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    // Stopped at once, slot 0 has mostly not led a turn yet; a start whose
-    // turn entered the timing is tried again from an empty store.
     let deadline = Instant::now() + STUCK;
     loop {
-        again(&set, 0).stop();
+        again(set, 0).stop();
         let mut store = Store::open(&set.path("0"), store_bound(MAX_STATE)).unwrap();
         let entries = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
         if !entries.is_empty() && timings(&entries).is_empty() {
-            break;
+            return;
         }
         assert!(
             Instant::now() < deadline,
@@ -837,21 +881,25 @@ fn slot_0_restarted_before_its_first_timing_enters_the_marker_s() {
         std::fs::remove_dir_all(set.path("0")).unwrap();
         set.marker = Default::default();
     }
-    let zero = again(&set, 0);
-    assert!(zero.starting.is_none(), "started the set again");
+}
+
+/// The timings `r`'s log holds once it holds one.
+fn first_timings(r: &Replica) -> Vec<mfdk_replica::contact::Timing> {
     let deadline = Instant::now() + STUCK;
-    while timings(&log(&zero)).is_empty() {
+    loop {
+        let entered = timings(&log(r));
+        if !entered.is_empty() {
+            return entered;
+        }
         assert!(Instant::now() < deadline, "no timing entered");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(timings(&log(&zero)), [read]);
-    zero.stop();
 }
 
 // The supervisor reads the default-floor inputs for `/status` at every
 // publish, each 100 ms, and beats `/livez` between: a bootstrap marker
 // the API takes a read of and never answers holds none of those reads
-// up, and it is read again only every 2 s, not at each of them.
+// up, and it is read again only 2 s after each read, not at each of them.
 #[test]
 fn a_marker_read_that_never_answers_holds_up_no_default_floor_read() {
     /// Answers the start's read, absent, and none after it.

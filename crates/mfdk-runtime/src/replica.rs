@@ -296,7 +296,25 @@ pub type InputFloor = Box<dyn Fn(u16, Option<&str>) -> Floor + Send + Sync>;
 /// The set's starting values as the bootstrap marker gave them, or why
 /// it gave none: read at start, and again by [`read_again`] until it
 /// gives them.
-type Marked = Arc<Mutex<Result<Starting, String>>>;
+type Marked = Arc<Mutex<Result<Starting, Unmarked>>>;
+
+/// Why a read of the bootstrap marker gave no starting values.
+#[derive(Clone, Debug, PartialEq)]
+enum Unmarked {
+    /// The API did not answer the read, or refused it.
+    Unread(String),
+    /// The marker is absent, or carries none.
+    Without(&'static str),
+}
+
+impl std::fmt::Display for Unmarked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unmarked::Unread(e) => f.write_str(e),
+            Unmarked::Without(why) => f.write_str(why),
+        }
+    }
+}
 
 /// The leader's observer of raises from a set's starting requirement.
 pub type Observer = Box<dyn Fn(Requirement) -> Timings + Send + Sync>;
@@ -307,19 +325,20 @@ const MARKER_RETRY: Duration = Duration::from_secs(2);
 
 /// The set's starting values a read of the bootstrap marker gave, or why
 /// it gave none.
-fn given(read: std::io::Result<Found>) -> Result<Starting, String> {
+fn given(read: std::io::Result<Found>) -> Result<Starting, Unmarked> {
     match read {
         Ok(Found::Present(Some(s))) => Ok(s),
-        Ok(Found::Present(None)) => Err("it carries no starting timing".to_owned()),
-        Ok(Found::Absent) => Err("it is absent".to_owned()),
-        Err(e) => Err(e.to_string()),
+        Ok(Found::Present(None)) => Err(Unmarked::Without("it carries no starting timing")),
+        Ok(Found::Absent) => Err(Unmarked::Without("it is absent")),
+        Err(e) => Err(Unmarked::Unread(e.to_string())),
     }
 }
 
-/// Reads the bootstrap marker again every [`MARKER_RETRY`] until it gives
-/// the set's starting values, on the replica's runtime: a read the API
-/// does not answer holds neither the supervisor nor the leader's turn,
-/// which take what it last found.
+/// Reads the bootstrap marker again [`MARKER_RETRY`] after each read until
+/// it gives the set's starting values, on the replica's runtime: a read
+/// the API does not answer, which ends at the request timeout, holds
+/// neither the supervisor nor the leader's turn, which take what it last
+/// found.
 async fn read_again(marker: impl Marker, marked: Marked) {
     loop {
         tokio::time::sleep(MARKER_RETRY).await;
@@ -1446,7 +1465,7 @@ impl Form {
                     Some((cause, formed_ns)) => Body::Restart {
                         // The set's starting timing again: no `Restart`
                         // forms without the marker's.
-                        timing: match self.starting() {
+                        timing: match self.starting("restart", None) {
                             Some(timing) => timing,
                             None => return,
                         },
@@ -1456,8 +1475,13 @@ impl Form {
                         formed_ns,
                         cause,
                     },
+                    // The marker's, once read, on a slot 0 restarted
+                    // before its first turn.
                     None => Body::Timing {
-                        timing: self.timing,
+                        timing: match self.starting("first timing entry", Some(self.timing)) {
+                            Some(timing) => timing,
+                            None => return,
+                        },
                         apply_ns: now + self.timing.cap,
                     },
                 },
@@ -1527,24 +1551,26 @@ impl Form {
 }
 
 impl Form {
-    /// The set's starting timing as the bootstrap marker carries it; while
-    /// it gives none, each new reason why is logged.
-    fn starting(&mut self) -> Option<Timing> {
+    /// The set's starting timing as the bootstrap marker carries it, for
+    /// the entry `what` names. `local` stands in for a marker read that
+    /// found none, absent or without values, never for one unread. While
+    /// there is none, each new reason why is logged.
+    fn starting(&mut self, what: &str, local: Option<Timing>) -> Option<Timing> {
         let marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
-        match &*marked {
-            Ok(s) => Some(s.timing),
-            Err(why) => {
-                if *why != self.told {
-                    log::log(
-                        events::REPLICA_MARKER_UNREAD,
-                        &format!("no restart formed: bootstrap marker: {why}"),
-                        Value::Null,
-                    );
-                    self.told = why.clone();
-                }
-                None
-            }
+        let why = match &*marked {
+            Ok(s) => return Some(s.timing),
+            Err(Unmarked::Without(_)) if local.is_some() => return local,
+            Err(why) => why.to_string(),
+        };
+        if why != self.told {
+            log::log(
+                events::REPLICA_MARKER_UNREAD,
+                &format!("no {what} formed: bootstrap marker: {why}"),
+                Value::Null,
+            );
+            self.told = why;
         }
+        None
     }
 
     /// Enters the timing the engines' requirements and the committed
