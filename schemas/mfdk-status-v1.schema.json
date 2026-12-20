@@ -85,7 +85,7 @@
         "required": ["name", "floorSource"],
         "properties": {
           "name": {"type": "string"},
-          "floorSource": {"enum": ["flow", "untagged", "default", null]}
+          "floorSource": {"enum": ["flow", "untagged", "configured", "default", null]}
         }
       }
     },

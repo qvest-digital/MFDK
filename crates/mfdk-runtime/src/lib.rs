@@ -929,8 +929,8 @@ where
                         .and_then(|f| f.definition.clone()),
                     None => domain.flow_def(&spec.flow).ok(),
                 };
-                let default = default.as_ref().is_some_and(|d| d.contains(&spec.name));
-                floor_source(default, def.as_deref())
+                let absent = default.as_ref().is_some_and(|d| d.contains(&spec.name));
+                floor_source(absent, spec.floor.is_some(), def.as_deref())
             })
             .collect();
         obs.set_floor_sources(&sources);
@@ -2567,12 +2567,14 @@ fn starting_margin(
     }
 }
 
-/// An input's floor source: `default` for one the set started on the
-/// default floor, else `flow` or `untagged` as the definition `def` of the
-/// flow it reads carries the upstream's write lateness or not; none while
-/// no flow is known.
-fn floor_source(default: bool, def: Option<&str>) -> Option<&'static str> {
-    match (default, def.map(lateness)) {
+/// An input's floor source: for one `absent` at the end of the set's
+/// first read, `configured` where its floor is `configured`, else
+/// `default`; for any other `flow` or `untagged` as the definition `def`
+/// of the flow it reads carries the upstream's write lateness or not, and
+/// none while no flow is known.
+fn floor_source(absent: bool, configured: bool, def: Option<&str>) -> Option<&'static str> {
+    match (absent, def.map(lateness)) {
+        (true, _) if configured => Some("configured"),
         (true, _) => Some("default"),
         (false, Some(Some(_))) => Some("flow"),
         (false, Some(None)) => Some("untagged"),
@@ -3604,10 +3606,11 @@ mod tests {
         }
     }
 
-    // An input the set started on the default floor names it for the
-    // instance's life, whatever flow it reads later; any other names
-    // whether its flow carries the upstream's write lateness, and none
-    // before a flow is known.
+    // An input absent at the end of the first read names the floor it took
+    // then for the instance's life, whatever flow it reads later: the
+    // configured one, which raises no alert, or the default; any other
+    // names whether its flow carries the upstream's write lateness, and
+    // none before a flow is known.
     #[test]
     fn an_input_names_where_its_floor_comes_from() {
         let def = |lateness| {
@@ -3623,11 +3626,18 @@ mod tests {
             .to_json()
         };
         let (tagged, untagged) = (def(Some((30_000_000, 0))), def(None));
-        assert_eq!(floor_source(true, Some(&tagged)), Some("default"));
-        assert_eq!(floor_source(true, None), Some("default"));
-        assert_eq!(floor_source(false, Some(&tagged)), Some("flow"));
-        assert_eq!(floor_source(false, Some(&untagged)), Some("untagged"));
-        assert_eq!(floor_source(false, None), None);
+        assert_eq!(floor_source(true, false, Some(&tagged)), Some("default"));
+        assert_eq!(floor_source(true, false, None), Some("default"));
+        assert_eq!(floor_source(true, true, Some(&tagged)), Some("configured"));
+        assert_eq!(floor_source(true, true, None), Some("configured"));
+        for configured in [false, true] {
+            assert_eq!(floor_source(false, configured, Some(&tagged)), Some("flow"));
+            assert_eq!(
+                floor_source(false, configured, Some(&untagged)),
+                Some("untagged")
+            );
+            assert_eq!(floor_source(false, configured, None), None);
+        }
     }
 
     // A singleton's margin is its largest input floor less the input's

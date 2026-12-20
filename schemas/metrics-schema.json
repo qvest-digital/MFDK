@@ -158,7 +158,7 @@
       "type": "gauge",
       "unit": "",
       "help": "1 for where the input's margin floor comes from: the upstream's published write lateness, a flow without one, or the default floor of an input absent at the end of the first start's wait",
-      "labels": {"input": "input", "source": ["flow", "untagged", "default"]},
+      "labels": {"input": "input", "source": ["flow", "untagged", "configured", "default"]},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"

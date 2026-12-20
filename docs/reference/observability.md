@@ -59,11 +59,12 @@ their fields may change.
 An input's floor source, `floorSource` in `/status` and
 `mfdk_input_floor_source`, says where the margin floor it requires comes
 from: `flow` where the definition of the flow it reads carries the
-upstream's write lateness, `untagged` where it carries none, and
-`default` for an input absent at the end of the first start's wait,
-which keeps the default floor for the instance's life. The bootstrap
-marker carries the inputs on the default floor, so every replica of a
-set names them; an input whose flow is not known yet has none.
+upstream's write lateness, and `untagged` where it carries none. An
+input absent at the end of the first start's wait keeps the floor it
+took then for the instance's life: `configured` where its floor is
+configured, else `default`. The bootstrap marker carries the inputs
+absent then, so every replica of a set names them; an input whose flow
+is not known yet has none.
 
 ## Health
 
@@ -304,7 +305,7 @@ itself, so the scrape renames none.
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
-| `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
+| `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
 

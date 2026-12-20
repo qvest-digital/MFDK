@@ -984,7 +984,7 @@ mod tests {
     // Every label takes values from a closed set or the booking's ports,
     // so a process's series grow by a fixed count per input and per
     // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
-    // stays within 242 series and 66 per output and 14 per input, three
+    // stays within 242 series and 66 per output and 15 per input, four
     // of them the input's floor source.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
@@ -1011,7 +1011,7 @@ mod tests {
                 let n = count(profile, i, o);
                 assert_eq!(n, base + i * per_input + o * per_output);
                 assert!(
-                    n <= 242 + 66 * o + 14 * i,
+                    n <= 242 + 66 * o + 15 * i,
                     "{profile}, {i} in, {o} out: {n}"
                 );
             }
@@ -1280,7 +1280,7 @@ mod tests {
             assert_eq!(value(&text, &series("default")), 1.0);
             assert_eq!(value(&text, &series("flow")), 0.0);
             let mut other = status.clone();
-            other["inputs"][0]["floorSource"] = "configured".into();
+            other["inputs"][0]["floorSource"] = "unknown".into();
             assert!(!schema.is_valid(&other));
             // A replica names its sign-in mode, one the schema lists.
             let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
