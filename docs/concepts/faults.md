@@ -57,8 +57,16 @@ so the reducer can halt on the record before deriving again.
 | start thread | a replica or a singleton | first `derive` of the loaded state |
 | reducer thread | a replica or a singleton | `reduce`, `derive` |
 | tick thread | a hard-rt domain | `process` |
-| pull thread | a soft-rt pull domain | `process` |
-| replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process` |
+| pull thread | a soft-rt pull domain | each tick it holds, from `Puller::next_tick` to its commit |
+| replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process`, each flagged `replay` |
+
+The pull thread's entry covers all of the function's work on a tick, a
+device's submit and finish as well as `process`, and a panic
+`PullTick::run` catches is written to the record before the host exits.
+`next_tick` hands out no tick the reducer halted, so a restart halted at
+a tick runs none of the function's code on it. Code on the pull thread
+while it holds no tick, its set-up among it, and threads a function or a
+library starts are not recorded.
 
 The caller takes these steps:
 
@@ -167,17 +175,17 @@ comparing it would drop a notification the process armed.
 
 A record holds the cause (a panic, a signal by number, or a stack
 overflow) and the call, if one was entered: the stage, the tick, the
-last command applied before the tick, and the commands applied in it,
-the first 64 by id and their count. The write is one `pwritev` and one
-`ftruncate`, with no lock and no allocation; a call's write waits only
-for a write of no call under way, and lands after it. A thread holds one
-slot; arming a second one fails. A record that is empty, cut short or
-fails its checksum reads as none.
+last command applied before the tick, the commands applied in it, the
+first 64 by id and their count, and whether a replay thread entered it.
+The write is one `pwritev` and one `ftruncate`, with no lock and no
+allocation; a call's write waits only for a write of no call under way,
+and lands after it. A thread holds one slot; arming a second one fails.
+A record that is empty, cut short or fails its checksum reads as none.
 
 `Recorded::halts` gives the tick a replica restarting with a record
 halts at: the faulted call's tick, when the command its state applied
 last before that tick is the one the call names (see below). A fault of
-no call halts nothing. `Record::clear` empties the record.
+no call, or of a call a replay thread entered, halts nothing. `Record::clear` empties the record.
 
 ## Halting on a fault
 
@@ -207,17 +215,18 @@ Recorded::halts(Commands::last()) names the tick
 otherwise -> no halt: the state differs from the one that faulted
 ```
 
-A class-3 joiner's replay copy takes the same halt on each join attempt
-(`Reducing::halt_on`), so a restart after a fault in a replayed call
-does not run that call again. The copy advances one tick at a time from
-its seed, so it compares on its own state at the record's tick, or at
-its first tick if it was seeded past that one:
+A crash on a class-3 joiner's replay thread is the joiner's own: the set
+ran that call, or voided a crash it shared. Its record halts nothing, the
+joiner's live reducer included. The next join attempt asks for a core
+past the record's tick (`class3::core_request`), so its copy starts after
+that tick, does not run the call again, and takes its halts from the log
+and the core, as its donor does:
 
 ```text
-copy reaches the record's tick, or starts past it
-  Recorded::halts(Replay::last()) names the tick
-    -> Replay::halt(stage, tick, the record's first command)
-  otherwise -> no halt
+replay thread dies in a call for tick k -> record: the call at k, replay
+restart -> Recorded::halts is None: nothing halts
+next attempt -> CoreRequest { horizon: max(the seed's, k + 1) }
+             -> the core covers tick k, the copy replays from the tick after
 ```
 
 The record names the command applied last before the faulted tick: the

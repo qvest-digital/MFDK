@@ -30,6 +30,7 @@ fn call() -> Call {
         last: Some([1; 16]),
         applied: vec![[2; 16]],
         count: 1,
+        replay: false,
     }
 }
 

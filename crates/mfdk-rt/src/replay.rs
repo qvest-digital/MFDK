@@ -1318,31 +1318,31 @@ mod tests {
     }
 
     /// Set in the child runs of the crash test: the directory of its fault
-    /// record, and the tick its restart halts at.
+    /// record, and the tick its restart's core is past.
     const CHILD: &str = "MFDK_REPLAY_CHILD";
-    const HALT: &str = "MFDK_REPLAY_HALT";
+    const PAST: &str = "MFDK_REPLAY_PAST";
     /// The command the copy applied last before tick 13, and the one 13
     /// applies.
     const LAST: Id = [1; 16];
     const APPLIES: Id = [2; 16];
 
     /// Replays ticks 11 to 14 with the thread's slot of the record in the
-    /// child's directory; `process` aborts at tick 13 unless the copy halts
-    /// there.
+    /// child's directory, from a core at tick 11 or past the tick `PAST`
+    /// names; `process` aborts at tick 13.
     fn crash(dir: &str) {
         let (record, _) = crate::fault::Record::open(&std::path::Path::new(dir).join("fault"))
             .expect("the record opens");
         let record: &'static crate::fault::Record = Box::leak(Box::new(record));
         crate::fault::install(record).expect("the handler installs");
         let mut armed = record.arm().expect("a slot");
+        armed.replaying();
         fpenv::set();
         let s = schedule();
         let inputs = [input(0)];
-        let halt = std::env::var(HALT).ok().map(|k| k.parse().unwrap());
+        let past = std::env::var(PAST).ok().map(|k| k.parse::<u64>().unwrap());
         let log = Script {
             last: Some(LAST),
             ids: vec![APPLIES],
-            halts: halt.into_iter().collect(),
             ..fails(15)
         };
         let mut a = Attempt {
@@ -1355,7 +1355,7 @@ mod tests {
         };
         let (mut giver, _taker) = slot();
         let core = Offer {
-            at: 11,
+            at: past.map_or(11, |k| k + 1),
             state: Box::new(()),
         };
         let at = s.times(13).unwrap().start;
@@ -1373,24 +1373,23 @@ mod tests {
 
     // The replay thread enters each `process` call in the fault record, so
     // a fatal signal in one is recorded with its tick and the commands the
-    // copy applied before and in it. A restart halts the replica's
-    // commands there, as the record says ([`crate::fault::Recorded::halts`]),
-    // so the replay skips that call instead of dying of it again.
+    // copy applied before and in it, flagged a replay's. The record halts
+    // nothing ([`crate::fault::Recorded::halts`]): the next attempt starts
+    // from a core past its tick, so the replay does not die of it again.
     #[test]
-    fn a_crash_in_a_replayed_process_is_recorded_and_the_restart_halts_it() {
+    fn a_crash_in_a_replayed_process_is_recorded_and_the_next_attempt_starts_past_it() {
         use std::os::unix::process::ExitStatusExt;
         if let Ok(dir) = std::env::var(CHILD) {
             return crash(&dir);
         }
-        let name =
-            "replay::tests::a_crash_in_a_replayed_process_is_recorded_and_the_restart_halts_it";
+        let name = "replay::tests::a_crash_in_a_replayed_process_is_recorded_and_the_next_attempt_starts_past_it";
         let dir = tempfile::tempdir().unwrap();
-        let child = |halt: Option<u64>| {
+        let child = |past: Option<u64>| {
             let mut c = std::process::Command::new(std::env::current_exe().unwrap());
             c.args(["--exact", name, "--nocapture"])
                 .env(CHILD, dir.path());
-            if let Some(k) = halt {
-                c.env(HALT, k.to_string());
+            if let Some(k) = past {
+                c.env(PAST, k.to_string());
             }
             c.output().unwrap()
         };
@@ -1403,8 +1402,9 @@ mod tests {
         let at = schedule().times(13).unwrap().start;
         assert_eq!((call.stage, call.tick), (Stage::Process, at));
         assert_eq!((call.last, &call.applied[..]), (Some(LAST), &[APPLIES][..]));
-        let halts = recorded.halts(Some(LAST)).expect("the restart halts there");
-        let k = (11..15).find(|&k| schedule().times(k).unwrap().start == halts);
+        assert!(call.replay);
+        assert_eq!(recorded.halts(Some(LAST)), None);
+        let k = (11..15).find(|&k| schedule().times(k).unwrap().start == call.tick);
         let out = child(k);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "the restart runs on: {stderr}");

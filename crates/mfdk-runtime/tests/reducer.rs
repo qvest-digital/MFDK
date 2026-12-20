@@ -32,7 +32,7 @@ use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::{donor, handoff};
-use mfdk_runtime::class3::Reducing;
+use mfdk_runtime::class3::{self, Reducing};
 use mfdk_runtime::inputs::{Fit, InputChanges};
 use mfdk_runtime::reducer::{self, Reducer, Reduction};
 use mfdk_runtime::replica::Replica;
@@ -1413,19 +1413,21 @@ fn a_crash_in_reduce_on_a_replay_copy_is_recorded() {
 }
 
 /// Set in the child processes of
-/// [`a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there`]: the
-/// path of the record a restarted run halts on, empty in the first run.
+/// [`a_joiner_restarted_on_a_replayed_crash_takes_a_core_past_it`]: the
+/// path of the record a restarted run starts from, empty in the first run.
 const JOIN_CHILD: &str = "MFDK_JOIN_CHILD";
 
-// A joiner whose replayed `process` died of a fatal signal restarts and
-// joins again: its new copy halts at the recorded tick, on the state the
-// fault was raised on, as the live reducer halts its timeline, so the
-// replay does not run that call again. Each run is a child whose replay
-// thread takes a set's log into a copy and runs a `process` that aborts
-// once the params are 5, entered as `replay::run` enters it.
+// A joiner whose replayed `process` died of a fatal signal the set did
+// not share restarts and joins again. The record is a replay's, so it
+// halts nothing; the next attempt asks for a core past the recorded tick,
+// so its copy does not run that call again and holds the state the set
+// has, the Set the crashed tick applied included. Each run is a child whose
+// replay thread takes a set's log into a copy and runs `process`, entered
+// as `replay::run` enters it, from the core's horizon on, as a copy
+// installed from the donor's core does; it aborts at tick 4 alone.
 #[test]
-fn a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there() {
-    let name = "a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there";
+fn a_joiner_restarted_on_a_replayed_crash_takes_a_core_past_it() {
+    let name = "a_joiner_restarted_on_a_replayed_crash_takes_a_core_past_it";
     if let Some(record) = std::env::var_os(JOIN_CHILD) {
         // No core file: the child dies on purpose.
         let none = libc::rlimit {
@@ -1447,6 +1449,7 @@ fn a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there() {
         // The handler writes the record installed last, the last
         // engine's, so the replay thread enters its calls there.
         let mut armed = replicas.last().unwrap().record.arm().unwrap();
+        armed.replaying();
         let recorded = (!record.is_empty()).then(|| {
             let opened = mfdk_rt::fault::Record::open(std::path::Path::new(&record));
             opened.unwrap().1.expect("the crash's record")
@@ -1458,21 +1461,22 @@ fn a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there() {
             .seed()
             .unwrap()
             .expect("a store that purged nothing seeds");
+        let request = class3::core_request(&seed, recorded.as_ref());
         let mut copy = Reducing::new(seed, &mut reduction).unwrap();
-        copy.halt_on(recorded.as_ref());
         copy.catch_up(&r.store, last).unwrap();
         for k in 0..8 {
             let taken = copy.advance(t(k), u64::MAX, |_| false, || last, Some(&mut armed));
             assert!(taken.unwrap(), "tick {k} taken");
-            // A tick the copy does not halt runs `process`.
-            if let Some(&params) = copy.params() {
-                let (last, ids) = copy.applied();
-                let _call = armed.enter(mfdk_rt::fault::Stage::Process, t(k), last, ids);
-                if params == 5 {
-                    std::process::abort();
-                }
+            if t(k) < request.horizon {
+                continue;
+            }
+            let params = *copy.params().expect("the copy halts nothing");
+            let _call = armed.enter(mfdk_rt::fault::Stage::Process, t(k), None, &[]);
+            if (k, params) == (4, 5) {
+                std::process::abort();
             }
         }
+        assert_eq!(copy.params(), Some(&5), "the copy holds the set's state");
         return;
     }
     let run = |record: &std::path::Path| {
@@ -1494,12 +1498,14 @@ fn a_joiner_restarted_on_a_replayed_crash_halts_its_copy_there() {
         .find(|f| f.exists())
         .expect("the last engine's store");
     let recorded = mfdk_rt::fault::Record::open(&record).unwrap().1;
-    let call = recorded.expect("the crash is recorded").call;
-    let call = call.expect("the record names the call");
+    let recorded = recorded.expect("the crash is recorded");
+    let call = recorded.call.as_ref().expect("the record names the call");
     assert_eq!(
-        (call.stage, call.tick),
-        (mfdk_rt::fault::Stage::Process, t(4))
+        (call.stage, call.tick, call.replay),
+        (mfdk_rt::fault::Stage::Process, t(4), true)
     );
+    // The live reducer of the restarted joiner halts nothing on it either.
+    assert_eq!(recorded.halts(call.last), None);
     let (out, _dir) = run(&record);
     let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "the restarted joiner runs on: {text}");

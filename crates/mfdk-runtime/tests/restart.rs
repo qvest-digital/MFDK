@@ -197,6 +197,7 @@ fn fault_in(
             last: Some([last; 16]),
             applied: applied.iter().map(|id| [*id; 16]).collect(),
             count: applied.len() as u32,
+            replay: false,
         }),
     })
 }

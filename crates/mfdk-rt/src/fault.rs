@@ -133,6 +133,9 @@ pub struct Call {
     pub applied: Vec<Id>,
     /// How many commands `applied` would hold without its bound.
     pub count: u32,
+    /// The call ran on a joiner's replay thread ([`Armed::replaying`]),
+    /// not on the live timeline, so it halts nothing on restart.
+    pub replay: bool,
 }
 
 /// A fault as a record holds it.
@@ -146,11 +149,12 @@ pub struct Recorded {
 
 impl Recorded {
     /// The tick a replica restarting with this record starts halted at:
-    /// the faulted call's, when `last` is the one the call names. `last`
+    /// the faulted call's, when `last` is the one the call names and the
+    /// call ran on the live timeline, not on a joiner's replay thread. `last`
     /// is the command applied last by the replica's state reduced up to
     /// the tick boundary before the call's tick, not by the restored
     /// snapshot, which may be older. A replica whose state differs there,
-    /// or a fault of no call, halts nothing.
+    /// a fault of no call, or one in a replayed call, halts nothing.
     ///
     /// ```
     /// use mfdk_rt::fault::{Call, Cause, Recorded, Stage};
@@ -160,6 +164,7 @@ impl Recorded {
     ///     last: Some([1; 16]),
     ///     applied: vec![],
     ///     count: 0,
+    ///     replay: false,
     /// };
     /// let fault = Recorded {
     ///     cause: Cause::Signal(11),
@@ -167,6 +172,9 @@ impl Recorded {
     /// };
     /// assert_eq!(fault.halts(Some([1; 16])), Some(90));
     /// assert_eq!(fault.halts(Some([2; 16])), None);
+    /// let mut replayed = fault.clone();
+    /// replayed.call.as_mut().unwrap().replay = true;
+    /// assert_eq!(replayed.halts(Some([1; 16])), None);
     /// let outside = Recorded {
     ///     cause: Cause::Signal(11),
     ///     call: None,
@@ -176,7 +184,7 @@ impl Recorded {
     pub fn halts(&self, last: Option<Id>) -> Option<u64> {
         self.call
             .as_ref()
-            .filter(|call| call.last == last)
+            .filter(|call| !call.replay && call.last == last)
             .map(|call| call.tick)
     }
 }
@@ -310,6 +318,7 @@ impl Record {
         Ok(Armed {
             record: self,
             slot,
+            replay: false,
             _altstack: altstack,
             _thread: PhantomData,
         })
@@ -413,6 +422,8 @@ impl Record {
 pub struct Armed<'r> {
     record: &'r Record,
     slot: usize,
+    /// Every call entered is flagged [`Call::replay`].
+    replay: bool,
     /// The alternate signal stack `arm` set up; dropped after the slot is
     /// freed.
     _altstack: Option<AltStack>,
@@ -421,6 +432,12 @@ pub struct Armed<'r> {
 }
 
 impl Armed<'_> {
+    /// Flags each call entered on this slot from now on as a joiner's
+    /// replay of a call the live timeline ran ([`Call::replay`]).
+    pub fn replaying(&mut self) {
+        self.replay = true;
+    }
+
     /// Enters the call about to run: `stage` for `tick`, after `last`,
     /// with the commands `applied` in the tick, until the returned
     /// [`InCall`] drops. Allocates nothing.
@@ -439,7 +456,7 @@ impl Armed<'_> {
         // SAFETY: only this thread writes the buffer, and a handler that
         // interrupts the write finds `ready` unset and leaves it alone.
         let buf = unsafe { &mut *slot.buf.get() };
-        encode(buf, stage, tick, last, applied);
+        encode(buf, (stage, self.replay), tick, last, applied);
         slot.ready.store(true, Ordering::SeqCst);
         InCall {
             record: self.record,
@@ -626,14 +643,16 @@ fn fnv(from: u64, bytes: &[u8]) -> u64 {
     })
 }
 
-fn encode(buf: &mut [u8; BODY], stage: Stage, tick: u64, last: Option<Id>, applied: &[Id]) {
+fn encode(buf: &mut [u8; BODY], at: (Stage, bool), tick: u64, last: Option<Id>, applied: &[Id]) {
+    let (stage, replay) = at;
     buf[..8].copy_from_slice(MAGIC);
     buf[8] = match stage {
         Stage::Reduce => 1,
         Stage::Derive => 2,
         Stage::Process => 3,
     };
-    buf[9] = u8::from(last.is_some());
+    // Bit 0: `last` is set; bit 1: the call is a replay's.
+    buf[9] = u8::from(last.is_some()) | u8::from(replay) << 1;
     buf[10..18].copy_from_slice(&tick.to_le_bytes());
     buf[18..34].copy_from_slice(&last.unwrap_or_default());
     let count = u32::try_from(applied.len()).unwrap_or(u32::MAX);
@@ -669,9 +688,10 @@ fn decode(buf: &[u8]) -> Option<Recorded> {
     let call = Call {
         stage,
         tick: word(10),
-        last: (buf[9] == 1).then(|| id(18)),
+        last: (buf[9] & 1 == 1).then(|| id(18)),
         applied: (0..named).map(|i| id(IDS + 16 * i)).collect(),
         count,
+        replay: buf[9] & 2 != 0,
     };
     Some(Recorded {
         cause,
@@ -1083,6 +1103,24 @@ mod tests {
         Record::open(path).unwrap().1
     }
 
+    // A replay thread's call reads back flagged, beside its `last`, and so
+    // halts nothing.
+    #[test]
+    fn a_replaying_slot_flags_each_call_it_enters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fault");
+        let (record, _) = Record::open(&path).unwrap();
+        let mut armed = record.arm().unwrap();
+        armed.replaying();
+        let entered = armed.enter(Stage::Process, 77, Some([9; 16]), &[]);
+        entered.write().unwrap();
+        let fault = reopen(&path).unwrap();
+        let call = fault.call.as_ref().unwrap();
+        assert!(call.replay);
+        assert_eq!(call.last, Some([9; 16]));
+        assert_eq!(fault.halts(Some([9; 16])), None);
+    }
+
     #[test]
     fn a_written_fault_reads_back_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -1100,6 +1138,7 @@ mod tests {
             last: Some([9; 16]),
             applied: ids(2),
             count: 2,
+            replay: false,
         };
         let fault = Recorded {
             cause: Cause::Panic,
