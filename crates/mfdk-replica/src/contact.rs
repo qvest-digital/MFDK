@@ -746,6 +746,25 @@ impl Contact {
         })
     }
 
+    /// Whether `voter`, an engine, reports another config hash than this
+    /// voter's, or none, in the newest `own` heard of it: an instance of
+    /// the function configured otherwise. A voter not heard and a witness,
+    /// which reports none, do not, and none does while this voter has no
+    /// config hash.
+    pub fn other_config(&self, voter: NodeId) -> bool {
+        let Some(mine) = self.own.config_hash else {
+            return false;
+        };
+        (self.heard(voter))
+            .is_some_and(|(_, own)| own.role == Role::Engine && own.config_hash != Some(mine))
+    }
+
+    /// Whether a later incarnation `voter` may be swapped in for its
+    /// slot's earlier one: once heard, and not configured otherwise.
+    pub fn swappable(&self, voter: NodeId) -> bool {
+        self.heard(voter).is_some() && !self.other_config(voter)
+    }
+
     /// A digest of the revision this voter's pod runs, for its reports.
     pub fn set_revision(&mut self, revision: u64) {
         self.revision = Some(revision);
@@ -5562,6 +5581,56 @@ mod tests {
         rounds(&mut witnessed, 0, 20 * MS, &[]);
         assert!(witnessed[0].same_config(3));
         assert!(!witnessed[0].same_config(2), "no config hash reported");
+    }
+
+    // Only a voter heard reporting a config hash, other than the one this
+    // voter has, is configured otherwise: one of the same hash, a witness,
+    // one not heard, and any while this voter has none, are not.
+    #[test]
+    fn only_a_heard_voter_of_another_config_hash_is_configured_otherwise() {
+        let mut cs = mesh(3);
+        cs[0].set_config_hash([7; 32]);
+        cs[1].set_config_hash([7; 32]);
+        cs[2].set_config_hash([9; 32]);
+        assert!(!cs[0].other_config(3), "not heard");
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(!cs[0].other_config(2));
+        assert!(cs[0].other_config(3));
+        let mut unset = mesh(2);
+        unset[1].set_config_hash([9; 32]);
+        rounds(&mut unset, 0, 20 * MS, &[]);
+        assert!(!unset[0].other_config(2), "no config hash of its own");
+        let mut none = mesh(2);
+        none[0].set_config_hash([7; 32]);
+        rounds(&mut none, 0, 20 * MS, &[]);
+        assert!(none[0].other_config(2), "an engine reporting none");
+        let mut witnessed = mesh(3);
+        witnessed[0].set_config_hash([7; 32]);
+        witnessed[2] = Contact::new(3, Role::Witness, T);
+        witnessed[2].set_config(config(&[&[1, 2, 3]]), &[]);
+        rounds(&mut witnessed, 0, 20 * MS, &[]);
+        assert!(!witnessed[0].other_config(3), "a witness reports none");
+    }
+
+    // A leader asked to swap a slot's later incarnation in before it heard
+    // that incarnation's report waits for it: only the report says whether
+    // the incarnation is configured as the leader is.
+    #[test]
+    fn a_later_incarnation_is_swappable_once_heard_with_the_leaders_hash() {
+        let mut cs = mesh(3);
+        cs[0].set_config_hash([7; 32]);
+        cs[1].set_config_hash([7; 32]);
+        cs[2].set_config_hash([9; 32]);
+        assert!(!cs[0].swappable(2), "not heard yet");
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].swappable(2));
+        assert!(!cs[0].swappable(3), "another config hash");
+        let mut witnessed = mesh(3);
+        witnessed[0].set_config_hash([7; 32]);
+        witnessed[2] = Contact::new(3, Role::Witness, T);
+        witnessed[2].set_config(config(&[&[1, 2, 3]]), &[]);
+        rounds(&mut witnessed, 0, 20 * MS, &[]);
+        assert!(witnessed[0].swappable(3), "a witness");
     }
 
     const VIDEO: crate::baseline::Splice = crate::baseline::Splice {

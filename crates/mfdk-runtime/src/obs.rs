@@ -48,6 +48,8 @@ pub struct Booking<'a> {
     pub slot: u32,
     /// The compatibility key, hex.
     pub key: String,
+    /// The config hash, hex, of an engine of a set; a singleton has none.
+    pub config_hash: Option<String>,
     pub inputs: Vec<&'a str>,
     pub outputs: Vec<&'a str>,
 }
@@ -359,16 +361,22 @@ impl Obs {
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
             read_cgroup: Mutex::default(),
-            build: json!({
-                "mfdkVersion": mfdk_obs::VERSION,
-                "function": function,
-                "computeVersion": b.descriptor["function"]["computeVersion"],
-                "compatKey": b.key,
-                "profile": b.profile,
-                "slot": b.slot,
-                "domainRuntime": libmxl.1,
-                "libmxlSha256": libmxl.0,
-            }),
+            build: {
+                let mut build = json!({
+                    "mfdkVersion": mfdk_obs::VERSION,
+                    "function": function,
+                    "computeVersion": b.descriptor["function"]["computeVersion"],
+                    "compatKey": b.key,
+                    "profile": b.profile,
+                    "slot": b.slot,
+                    "domainRuntime": libmxl.1,
+                    "libmxlSha256": libmxl.0,
+                });
+                if let Some(hash) = &b.config_hash {
+                    build["configHash"] = hash.as_str().into();
+                }
+                build
+            },
             replica_status: Mutex::new(Value::Null),
             start_hold: Mutex::new(Value::Null),
             function,
@@ -927,6 +935,7 @@ mod tests {
             profile,
             slot: 1,
             key: "ab".into(),
+            config_hash: None,
             inputs: vec!["in"],
             outputs: vec!["out"],
         };
@@ -972,6 +981,7 @@ mod tests {
                 profile,
                 slot: 0,
                 key: String::new(),
+                config_hash: None,
                 inputs: ins.iter().map(String::as_str).collect(),
                 outputs: outs.iter().map(String::as_str).collect(),
             };
@@ -1214,6 +1224,7 @@ mod tests {
                 profile,
                 slot: 0,
                 key: key.clone(),
+                config_hash: (profile != "singleton").then(|| "cd".repeat(32)),
                 inputs: vec!["in"],
                 outputs: vec!["out"],
             };
@@ -1246,6 +1257,13 @@ mod tests {
             let status: Value = serde_json::from_slice(&page.body).unwrap();
             let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
             assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
+            // An engine of a set names the config hash it joins under.
+            let hash = (profile != "singleton").then(|| json!("cd".repeat(32)));
+            assert_eq!(
+                status["build"].get("configHash").cloned(),
+                hash,
+                "{status:#}"
+            );
             // A replica names its sign-in mode, one the schema lists.
             let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
             assert_eq!(status.get("auth").cloned(), auth, "{status:#}");
