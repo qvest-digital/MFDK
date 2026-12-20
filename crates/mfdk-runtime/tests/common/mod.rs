@@ -27,7 +27,9 @@ use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::schedule::Times;
-use mfdk_runtime::replica::{ContactFence, Decider, InputFloor, Replica, Setup, input_floor};
+use mfdk_runtime::replica::{
+    ContactFence, Decider, InputFloor, Observer, Replica, Setup, input_floor,
+};
 use mfdk_runtime::start;
 use mfdk_runtime::verifier::{Hashed, Shadow};
 use mfdk_time::Harness;
@@ -114,6 +116,9 @@ pub struct Set {
     /// leader enters no raise over the timings the tests enter by hand,
     /// some below [`TIMING`].
     pub raise: Option<u64>,
+    /// The timing slot 0's first read of the inputs gives at a first
+    /// start.
+    pub starting: Timing,
 }
 
 impl Set {
@@ -150,6 +155,7 @@ impl Set {
             voters,
             marker: Memory::default(),
             raise: None,
+            starting: TIMING,
         }
     }
 
@@ -210,9 +216,11 @@ impl Set {
             })
         };
         let descriptor = descriptor(self.class);
-        let (timings, floor): (Timings, InputFloor) = match self.raise {
+        // The observer keeps the floor the tests set, whatever the set
+        // started with.
+        let (timings, floor): (Observer, InputFloor) = match self.raise {
             None => (
-                Timings::new(Requirement::default(), 20 * MS, true, 0),
+                Box::new(|_| Timings::new(Requirement::default(), 20 * MS, true, 0)),
                 Box::new(|_, _| Default::default()),
             ),
             Some(raise) => {
@@ -223,13 +231,15 @@ impl Set {
                 };
                 let spec = data_input();
                 let at = move |_, def: Option<&str>| input_floor(&spec, def, (rate(), 1), MS);
-                (Timings::new(floor, 20 * MS, true, raise), Box::new(at))
+                let observer = move |_| Timings::new(floor, 20 * MS, true, raise);
+                (Box::new(observer), Box::new(at))
             }
         };
         let setup = Setup {
             replica: &replica,
             descriptor: &descriptor,
             timing: TIMING,
+            first_read: Box::new(|| Ok(self.starting)),
             ahead_ns: 0,
             followed: Vec::new(),
             fixed: mfdk_runtime::replica::api::Fixed {

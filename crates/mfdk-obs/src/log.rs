@@ -91,6 +91,7 @@ pub mod events {
     pub const REPLICA_CORE_REFUSED: Event = event("replica.core_refused", Error);
     pub const REPLICA_COMMITTED_LATE: Event = event("replica.committed_late", Warn);
     pub const REPLICA_RESTART_WAIT: Event = event("replica.restart_wait", Warn);
+    pub const REPLICA_MARKER_UNREAD: Event = event("replica.marker_unread", Warn);
     pub const REPLICA_RESTARTED_EMPTY: Event = event("replica.restarted_empty", Error);
     pub const REPLICA_REJOIN: Event = event("replica.rejoin", Warn);
     pub const REPLICA_REBUILT: Event = event("replica.rebuilt", Warn);
@@ -153,6 +154,7 @@ pub mod events {
         REPLICA_CORE_REFUSED,
         REPLICA_COMMITTED_LATE,
         REPLICA_RESTART_WAIT,
+        REPLICA_MARKER_UNREAD,
         REPLICA_RESTARTED_EMPTY,
         REPLICA_REJOIN,
         REPLICA_REBUILT,

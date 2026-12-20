@@ -22,8 +22,11 @@
 //! DELETE /api/v1/namespaces/<ns>/pods/<set>-<ordinal>
 //!   preconditions.uid: the pod judged; the pod's own grace
 //!
-//! the bootstrap marker, slot 0 on an empty store only:
-//! POST /api/v1/namespaces/<ns>/configmaps  name: MFDK_MARKER
+//! the bootstrap marker, read by every engine at its start:
+//! GET /api/v1/namespaces/<ns>/configmaps/<MFDK_MARKER>
+//!   data.timing: the set's starting timing, JSON   404: absent
+//! and created by slot 0 on an empty store that found none:
+//! POST /api/v1/namespaces/<ns>/configmaps  name: MFDK_MARKER, data.timing
 //!   201: created, the first start   409: present, a restart
 //! ```
 
@@ -40,6 +43,7 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
+use crate::contact::Timing;
 use crate::depart::Api;
 
 /// Where Kubernetes mounts a pod's service account; `MFDK_SERVICE_ACCOUNT`
@@ -253,27 +257,68 @@ impl Kube {
 }
 
 /// The set's bootstrap marker: what tells slot 0 on an empty store the
-/// set's first start from a later one, as the empty store cannot. Slot 0
-/// creates it and initialises the set alone; finding it present, it
-/// joins like any other slot.
+/// set's first start from a later one, as the empty store cannot, and
+/// what carries the timing the set started with past the loss of every
+/// store. Slot 0 creates it and initialises the set alone; finding it
+/// present, it joins like any other slot.
 pub trait Marker {
-    /// Creates the marker unless it is present; whether this call created
-    /// it.
-    fn claim(&self) -> impl Future<Output = io::Result<bool>> + Send;
+    /// What the marker holds.
+    fn read(&self) -> impl Future<Output = io::Result<Found>> + Send;
+    /// Creates the marker carrying `starting` unless it is present;
+    /// whether this call created it.
+    fn claim(&self, starting: &Timing) -> impl Future<Output = io::Result<bool>> + Send;
+}
+
+/// What a read of the bootstrap marker found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Found {
+    /// No marker: the set has not started.
+    #[default]
+    Absent,
+    /// The marker, and the starting timing it carries; `None` for one
+    /// without, as a build before the timing wrote.
+    Present(Option<Timing>),
+}
+
+/// The marker's data key holding the starting timing.
+const TIMING_KEY: &str = "timing";
+
+impl Kube {
+    fn marker_name(&self) -> io::Result<&str> {
+        self.marker
+            .as_deref()
+            .ok_or_else(|| io::Error::other("MFDK_MARKER is not set"))
+    }
 }
 
 impl Marker for Kube {
+    /// Reads the ConfigMap `MFDK_MARKER` names in the pod's namespace; a
+    /// timing it carries that does not decode is an error.
+    async fn read(&self) -> io::Result<Found> {
+        let path = format!(
+            "/api/v1/namespaces/{}/configmaps/{}",
+            self.namespace,
+            self.marker_name()?
+        );
+        let (status, answer) = self.request("GET", &path, "").await?;
+        if status == 404 {
+            return Ok(Found::Absent);
+        }
+        let map = json(ok(status, answer)?)?;
+        let Some(timing) = map["data"][TIMING_KEY].as_str() else {
+            return Ok(Found::Present(None));
+        };
+        Ok(Found::Present(Some(serde_json::from_str(timing)?)))
+    }
+
     /// Creates the ConfigMap `MFDK_MARKER` names in the pod's namespace;
     /// that variable unset is an error.
-    async fn claim(&self) -> io::Result<bool> {
-        let name = self
-            .marker
-            .as_deref()
-            .ok_or_else(|| io::Error::other("MFDK_MARKER is not set"))?;
+    async fn claim(&self, starting: &Timing) -> io::Result<bool> {
         let body = serde_json::json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
-            "metadata": {"name": name},
+            "metadata": {"name": self.marker_name()?},
+            "data": {TIMING_KEY: serde_json::to_string(starting)?},
         })
         .to_string();
         let path = format!("/api/v1/namespaces/{}/configmaps", self.namespace);
@@ -291,18 +336,37 @@ impl Marker for Kube {
 /// tests share one across the starts of a slot.
 ///
 /// ```
-/// use mfdk_replica::kube::{Marker, Memory};
+/// use mfdk_replica::contact::Timing;
+/// use mfdk_replica::kube::{Found, Marker, Memory};
 /// let marker = Memory::default();
 /// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-/// assert!(rt.block_on(marker.claim()).unwrap(), "created");
-/// assert!(!rt.block_on(marker.claim()).unwrap(), "present");
+/// let (first, second) = (Timing { w: 8, g: 6, d: 10, m: 40, cap: 100 }, Timing { w: 1, g: 1, d: 1, m: 1, cap: 2 });
+/// assert_eq!(rt.block_on(marker.read()).unwrap(), Found::Absent);
+/// assert!(rt.block_on(marker.claim(&first)).unwrap(), "created");
+/// assert!(!rt.block_on(marker.claim(&second)).unwrap(), "present");
+/// assert_eq!(rt.block_on(marker.read()).unwrap(), Found::Present(Some(first)));
 /// ```
 #[derive(Clone, Default)]
-pub struct Memory(Arc<std::sync::atomic::AtomicBool>);
+pub struct Memory(Arc<std::sync::Mutex<Found>>);
+
+impl Memory {
+    fn found(&self) -> std::sync::MutexGuard<'_, Found> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 impl Marker for Memory {
-    async fn claim(&self) -> io::Result<bool> {
-        Ok(!self.0.swap(true, std::sync::atomic::Ordering::SeqCst))
+    async fn read(&self) -> io::Result<Found> {
+        Ok(*self.found())
+    }
+
+    async fn claim(&self, starting: &Timing) -> io::Result<bool> {
+        let mut found = self.found();
+        let created = *found == Found::Absent;
+        if created {
+            *found = Found::Present(Some(*starting));
+        }
+        Ok(created)
     }
 }
 
@@ -637,9 +701,9 @@ mod tests {
         assert_eq!(requests.len(), 2);
     }
 
-    // Slot 0 creates the marker once: the API server's 201 is a first
-    // start, its 409 a marker another start created, and anything else an
-    // error, never taken for either.
+    // Slot 0 creates the marker once, carrying the starting timing: the
+    // API server's 201 is a first start, its 409 a marker another start
+    // created, and anything else an error, never taken for either.
     #[tokio::test]
     async fn the_marker_is_created_once_and_found_present_after() {
         let dir = tempfile::tempdir().unwrap();
@@ -650,9 +714,9 @@ mod tests {
         };
         let (var, requests) = api(dir.path(), answer).await;
         let kube = Kube::from_env(var, provider()).unwrap().unwrap();
-        assert!(kube.claim().await.unwrap(), "created");
-        assert!(!kube.claim().await.unwrap(), "present");
-        assert!(kube.claim().await.is_err(), "a server error");
+        assert!(kube.claim(&STARTING).await.unwrap(), "created");
+        assert!(!kube.claim(&STARTING).await.unwrap(), "present");
+        assert!(kube.claim(&STARTING).await.is_err(), "a server error");
         let requests = requests.lock().unwrap();
         let request = &requests[0];
         assert!(
@@ -663,6 +727,48 @@ mod tests {
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["kind"], "ConfigMap");
         assert_eq!(body["metadata"]["name"], "tc-bootstrap");
+        let timing = body["data"]["timing"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Timing>(timing).unwrap(), STARTING);
+    }
+
+    const STARTING: Timing = Timing {
+        w: 8_000_000,
+        g: 6_000_000,
+        d: 10_000_000,
+        m: 40_000_000,
+        cap: 100_000_000,
+    };
+
+    // Every engine reads the marker at its start: 404 is a set not
+    // started, a marker of an earlier build carries no timing, and a
+    // timing that does not decode, or a server error, is an error.
+    #[tokio::test]
+    async fn the_marker_read_gives_its_starting_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = serde_json::to_string(&STARTING).unwrap();
+        let carried = serde_json::json!({"data": {"timing": timing}}).to_string();
+        let answers = Mutex::new(vec![
+            (500, "{}".to_owned()),
+            (200, r#"{"data":{"timing":"{}"}}"#.to_owned()),
+            (200, "{}".to_owned()),
+            (200, carried),
+            (404, "{}".to_owned()),
+        ]);
+        let answer = move |_: &str| answers.lock().unwrap().pop().unwrap();
+        let (var, requests) = api(dir.path(), answer).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        assert_eq!(kube.read().await.unwrap(), Found::Absent);
+        assert_eq!(kube.read().await.unwrap(), Found::Present(Some(STARTING)));
+        assert_eq!(kube.read().await.unwrap(), Found::Present(None));
+        assert!(kube.read().await.is_err(), "an undecodable timing");
+        assert!(kube.read().await.is_err(), "a server error");
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests[0]
+                .starts_with("GET /api/v1/namespaces/ns/configmaps/tc-bootstrap HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
     }
 
     // A request the API server takes and never answers ends at

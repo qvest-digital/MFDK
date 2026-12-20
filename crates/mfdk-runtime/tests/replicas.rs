@@ -561,6 +561,37 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
     again.stop();
 }
 
+// Slot 0 at a set's first start enters the timing its first read of the
+// inputs gives, not the one the others' contact cores hold until the log
+// gives one, and creates the bootstrap marker carrying it, which a
+// `Restart` enters again. The slots it adds take it from the log, so
+// every member publishes one write lateness.
+#[test]
+fn a_first_start_enters_its_first_read_and_every_slot_takes_it_from_the_log() {
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    assert_eq!(replicas[0].starting, Some(read));
+    assert!(replicas[1..].iter().all(|r| r.starting.is_none()));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let found = runtime.block_on(set.marker.read()).unwrap();
+    assert_eq!(found, mfdk_replica::kube::Found::Present(Some(read)));
+    let deadline = Instant::now() + STUCK;
+    let starting = |r: &Replica| r.commands.timeline().lock().unwrap().observed().starting;
+    while !replicas.iter().all(|r| starting(r) == Some(read)) {
+        assert!(Instant::now() < deadline, "a slot took no starting timing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
 /// The timings `entries` enter, in log order.
 fn timings(entries: &[LogEntry]) -> Vec<mfdk_replica::contact::Timing> {
     let timing = |e: &LogEntry| {
@@ -692,7 +723,8 @@ fn slot_0_holding_a_restart_ballot_never_starts_a_set_alone() {
     assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
     zero.stop();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    assert!(runtime.block_on(set.marker.claim()).unwrap(), "unclaimed");
+    let found = runtime.block_on(set.marker.read()).unwrap();
+    assert_eq!(found, mfdk_replica::kube::Found::Absent, "unclaimed");
 }
 
 // Every engine of a set replaced at once on an empty store, with the
