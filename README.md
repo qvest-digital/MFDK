@@ -111,7 +111,8 @@ flowchart TB
 MFDK has no release. Its API, C ABI and file formats still change, often
 in breaking ways, and no crate, image or chart is published. What works
 on `main` is what the pages above describe; CI builds and tests it on
-amd64 and arm64. The `mfdk` command line has two verbs, `bless` and `new`.
+amd64 and arm64. The `mfdk` command line has three verbs, `bless`,
+`check` and `new`.
 
 ## Where to start
 

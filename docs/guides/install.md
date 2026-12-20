@@ -11,6 +11,7 @@ so everything is built from source.
 | Linux on amd64 or arm64 | the only platforms CI builds and tests |
 | git | the source |
 | [rustup](https://rustup.rs) | the Rust toolchain; it installs the version `rust-toolchain.toml` pins on first use |
+| a C compiler, such as gcc or clang | crates that build C code, `ring` among them |
 | Docker with buildx, and [yq](https://github.com/mikefarah/yq) 4 | the domain runtime and the images |
 
 The [deploy guide](deploy.md) also needs kind, kubectl and Helm.
@@ -138,6 +139,14 @@ docker run --rm -v "$(cd ../functions && pwd):/w" -w /w \
     git config --global user.email "$1"
     mfdk new demo --arch host
     chown -R "$OWNER" demo' "$(git config user.name)" "$(git config user.email)"
+```
+
+It builds and tests the scaffold before it prints anything, for minutes
+on a first run, and ends with two lines:
+
+```text
+wrote: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1)
+/w/demo: demo on the MFDK at <commit>
 ```
 
 `../functions/demo` holds one commit. `--arch host` blesses rows for

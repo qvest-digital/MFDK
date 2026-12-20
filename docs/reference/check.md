@@ -92,9 +92,10 @@ instead of the result lines with `--format json`.
 | 2 | a result is `error`, or the manifest names no package; this outranks 1 |
 
 The exempt skip reasons are `ci`, `no_previous`, `emulation` and
-`mfdk_ci`. So `--require decisions` fails while a provisional mark
-remains, `--require keys` fails before the first release, and
-`--require rt`, `budget` or `kind` always fails.
+`mfdk_ci`; of those, this `mfdk`'s steps report only `ci`. So
+`--require decisions` fails while a provisional mark remains,
+`--require keys` fails before the first release, and `--require rt`,
+`budget` or `kind` always fails.
 
 ## Merging the CI cells
 

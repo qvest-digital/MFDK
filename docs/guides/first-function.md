@@ -111,7 +111,8 @@ mfdk_bless --base HEAD --dry-run
 
 Rows at the merge base of `HEAD` and `--base` count as merged. `demo`
 has no remote, so `--base HEAD` names its one commit in place of the
-default `origin/HEAD`. The dry run writes nothing and exits 1:
+default `origin/HEAD`. The dry run writes nothing and exits 1, with
+the finding on stderr and the count on stdout:
 
 ```text
 MFDK-GLD-001 unintended change: count on x86_64-unknown-linux-gnu (content 1, compute 1, state 1): a merged row differs from this build's result; fix the code or raise the compute or state version

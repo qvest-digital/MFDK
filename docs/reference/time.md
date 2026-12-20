@@ -78,8 +78,18 @@ builds:
 ```sh
 MFDK_DOMAIN_RUNTIME=$PWD/target/domain-runtime/opt/mxl \
 MFDK_TIME_TABLE=$PWD/crates/mfdk-time/tests/libmxl-table.txt \
-  cargo test -p mfdk-time --test libmxl -- --ignored
+  cargo test -p mfdk-time --test libmxl -- --ignored the_table_is_libmxl_s
 ```
+
+The filter runs the table's test alone, and each run ends with:
+
+```text
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out
+```
+
+While libmxl's math is unchanged, so is the table. The file's clock
+tests fail where the kernel holds no TAI offset, and setting one takes
+root: [Tests](#tests).
 
 ## The clock
 

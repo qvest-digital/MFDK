@@ -3,7 +3,7 @@
 //! `offset` its commands set, a `u64` little-endian. The count is signal
 //! state the function's `self` holds, unbounded in class, so a replica
 //! that joins a running set takes it by replay from a donor's copy. It
-//! runs as lockstep N.
+//! runs as a singleton by default and offers lockstep N.
 //!
 //! `mfdk.descriptor.json` beside this crate is what it declares.
 

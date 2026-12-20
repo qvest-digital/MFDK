@@ -297,7 +297,10 @@ largest accepted block. Each bound is linear in the block or the
 minimum of linear terms, so those two blocks hold the extremes; the
 donor's copy below is checked at two more. `computeUs` is the p99.99
 compute per tick at the largest accepted block; a smaller block takes
-it scaled linearly.
+it scaled linearly. In the checks, tau is the tick, C that compute at
+the block, w the contact window, 8 ms, and J, K and D the durations of
+[A tick's instants](../concepts/scheduler.md#a-ticks-instants); f and b
+are the table's below.
 
 | Check | Holds when | Refused at |
 |---|---|---|
@@ -333,9 +336,9 @@ tick of compute 0.5 ms, 1 MB. 2 GB/s is the rate of a `memcpy`; a list
 of a type deriving `Snapshot` copies slower, which the check does not
 see ([Declarations](declarations.md#field-types)).
 
-w is the contact window, 8 ms, and tau the tick. A domain with a video,
-data or event output is discrete; any other is audio, a domain without
-outputs too, though its donor's copy takes the discrete slack above.
+A domain with a video, data or event output is discrete; any other is
+audio, a domain without outputs too, though its donor's copy takes the
+discrete slack above.
 
 | Domain | latency bound at depth 1 | latency bound at depth k > 1 | f |
 |---|---|---|---|
