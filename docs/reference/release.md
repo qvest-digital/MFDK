@@ -40,10 +40,10 @@ are `index`, the index as `<image>@<digest>`, `chart`,
   `function-image-<arch>`.
 - `publish` runs only when every `build` job passed. It pushes each image
   by its digest, with no tag, through crane, pinned by version and
-  checksum, creates the index `<image>:<version>` over those digests,
-  and fails when an image is missing, an image's platform is not the one
-  it was built for, or the index does not list exactly the declared
-  platforms. It then runs `mfdk-render` in the builder with
+  checksum, builds the index over those digests and checks it, and only
+  then tags it `<image>:<version>`. It fails, before any tag, when an
+  image is missing, an image's platform is not the one it was built for,
+  or the index does not list exactly the declared platforms. It then runs `mfdk-render` in the builder with
   the index as the image and the builder's library chart, packages the
   chart with `helm package` and pushes it with `helm push` to
   `oci://<image>/charts`.
@@ -53,7 +53,8 @@ helm install <release> oci://<image>/charts/<function> --version <version>
 ```
 
 The chart names the image by the index's digest and carries the library
-chart in `charts/`, so it installs without the library's repository.
+chart in `charts/`, so it installs without the library's repository,
+also once the library is published.
 Its `values.yaml` and `values.schema.json` describe every option of an
 instance ([Chart](chart.md)).
 

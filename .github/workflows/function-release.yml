@@ -260,16 +260,17 @@ jobs:
               echo "::error::the image for $platform is $got"
               exit 1
             fi
-            refs+=(-m "$IMAGE@$digest")
+            refs+=("$IMAGE@$digest")
           done
-          index=$(crane index append "${refs[@]}" -t "$IMAGE:$VERSION" | tail -n 1)
-          listed=$(crane manifest "$index" \
-            | jq -c '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort')
+          # The index is built and checked before anything tags it.
+          docker buildx imagetools create --dry-run "${refs[@]}" > "$RUNNER_TEMP/index.json"
+          listed=$(jq -c '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort' "$RUNNER_TEMP/index.json")
           if [ "$listed" != "$(jq -c 'sort' <<< "$PLATFORMS")" ]; then
             echo "::error::the index lists $listed, the descriptor declares $PLATFORMS"
             exit 1
           fi
-          echo "index=$index" | tee -a "$GITHUB_OUTPUT"
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "${refs[@]}"
+          echo "index=$IMAGE@$(crane digest "$IMAGE:$VERSION")" | tee -a "$GITHUB_OUTPUT"
 
       # The chart names the index by digest and carries the builder's
       # library chart, so it installs without the library's repository.

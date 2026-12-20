@@ -927,6 +927,33 @@ jobs:
       images-artifact: release-images
       local-registry: true
 
+  # The refusals of function-release.yml's setup and publish scripts: a
+  # platform without a runner, a missing image, an image of another
+  # platform. None tags anything.
+  release-refusals:
+    needs: changes
+    if: needs.changes.outputs.builder == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CRANE_VERSION: v0.22.1
+    steps:
+      - uses: actions/checkout@v7
+      - name: crane
+        run: |
+          set -eu
+          curl -fsSL -o "$RUNNER_TEMP/crane.tgz" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  $RUNNER_TEMP/crane.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/crane.tgz" -C "$RUNNER_TEMP/bin" crane
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Refusals
+        run: |
+          docker run -d --name release-registry -p 127.0.0.1:5000:5000 \
+            registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          REGISTRY=localhost:5000 images/release-test.sh
+
   # A plain helm install of the chart release-test pushed, pulled with its
   # image from the registry it pushed to: ready when its StatefulSets have
   # rolled out and its pods are ready.
@@ -1139,7 +1166,7 @@ jobs:
         run: cargo test --locked -p mfdk-c -- --include-ignored
 
   ci-summary:
-    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-test, release-kind]
+    needs: [rust, rtsan, repository, domain-runtime, chart, golden, witness, alerts, c-abi, images, kind, changes, builder, release, release-test, release-kind, release-refusals]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -1154,7 +1181,7 @@ jobs:
           # they cover changed.
           bad=$(echo "$NEEDS" | jq '[to_entries[]
             | select(.value.result != "success")
-            | select((.key | IN("builder", "release", "release-test", "release-kind")) and .value.result == "skipped" | not)] | length')
+            | select((.key | IN("builder", "release", "release-test", "release-kind", "release-refusals")) and .value.result == "skipped" | not)] | length')
           if [ "$bad" -ne 0 ]; then
             echo "::error::$bad required job(s) did not succeed"
             exit 1
