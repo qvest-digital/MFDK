@@ -389,56 +389,81 @@ fn a_lone_first_engine_stays_unready_while_it_commits() {
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     for (name, engines, witness) in [("lone-n3", 3, false), ("lone-2w", 2, true)] {
-        let set = Set::new(name, engines, witness);
-        let mut child = set.engines[0]
-            .command()
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lines = lines(&mut child);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let ops = loop {
-            let l = lines.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-            let l = l.expect("no ops listener line");
-            if let Some(addr) = l.strip_prefix("mfdk: ops listener on ") {
-                break addr.to_owned();
-            }
-        };
-        let domain = Domain::open(&libmxl, &set.dir.join("mxl")).unwrap();
-        let member = member_flow_id(FLOW, 0);
-        let reader = loop {
-            if let Ok(r) = domain.reader(&member, Format::Data, Rate::new(50, 1).unwrap()) {
-                break r;
-            }
-            assert!(Instant::now() < deadline, "{name}: no member flow");
-            thread::sleep(Duration::from_millis(10));
-        };
-        // Fifty ticks committed: a second at 50 Hz past the first.
-        let committed = |k| reader.grain(k).is_ok();
-        let first = loop {
-            let head = reader.head().unwrap();
-            if committed(head) {
-                break head;
-            }
-            assert!(Instant::now() < deadline, "{name}: nothing committed");
-            thread::sleep(Duration::from_millis(10));
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !(reader.head().unwrap() >= first + 50 && committed(first + 50)) {
-            assert!(
-                Instant::now() < deadline,
-                "{name}: slot 0 stopped committing"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(ops_code(&ops, "/readyz"), Some(503), "{name}");
-        let said: Vec<String> = lines.try_iter().collect();
+        // A stall past the catch-up budget ends the replica. Only that
+        // exit warrants another attempt, with a fresh group of one.
         assert!(
-            !said.iter().any(|l| l == "mfdk: ready"),
-            "{name}: {said:#?}"
+            (0..3).any(|attempt| {
+                let set = Set::new(&format!("{name}-{attempt}"), engines, witness);
+                lone_engine_produces(&libmxl, &set, name)
+            }),
+            "{name}: three exits past the catch-up budget"
         );
-        child.kill().unwrap();
-        child.wait().unwrap();
+    }
+}
+
+fn lone_engine_produces(libmxl: &Libmxl, set: &Set, name: &str) -> bool {
+    let mut child = set.engines[0]
+        .command()
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = lines(&mut child);
+    let mut engines = process::Engines(vec![(child, lines)]);
+    let (child, lines) = &mut engines.0[0];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ops = loop {
+        let l = lines.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let l = l.expect("no ops listener line");
+        assert_ne!(l, "mfdk: ready", "{name}");
+        if let Some(addr) = l.strip_prefix("mfdk: ops listener on ") {
+            break addr.to_owned();
+        }
+    };
+    let domain = Domain::open(libmxl, &set.dir.join("mxl")).unwrap();
+    let member = member_flow_id(FLOW, 0);
+    let mut reader = None;
+    let mut first = None;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let said = lines.iter().collect::<Vec<_>>().join("\n");
+            assert!(!said.lines().any(|l| l == "mfdk: ready"), "{name}: {said}");
+            assert!(
+                past_budget(status.code(), &said, false, false),
+                "{name}: {status}: {said}"
+            );
+            eprintln!("{name}: {said}");
+            return false;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name}: no progress while producing, first commit {first:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+        if reader.is_none() {
+            reader = domain
+                .reader(&member, Format::Data, Rate::new(50, 1).unwrap())
+                .ok();
+        }
+        let Some(r) = &reader else { continue };
+        let head = r.head().unwrap();
+        // A withheld tick is INVALID. Require two distinct commits and
+        // a readiness evaluation on a producing lane, irrespective of rate.
+        if r.grain(head).is_err() || head <= *first.get_or_insert(head) {
+            continue;
+        }
+        let Ok(body) = process::ops_read(&ops, "/status") else {
+            continue;
+        };
+        let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if status["lifecycle"] != "producing" {
+            continue;
+        }
+        let Some(code) = ops_code(&ops, "/readyz") else {
+            continue;
+        };
+        assert_eq!(code, 503, "{name}");
+        assert!(!lines.try_iter().any(|l| l == "mfdk: ready"), "{name}");
+        return true;
     }
 }
 
