@@ -15,6 +15,11 @@ so everything is built from source.
 
 The [deploy guide](deploy.md) also needs kind, kubectl and Helm.
 
+The guides take about 15 GB of free disk, most of it the builder image
+of step 5, 5.4 GB, and the build trees under `target/`. They need the
+network for rustup, crates, libmxl's source, CI's golden image, the
+MFDK's own repository on GitHub and kind's node image.
+
 ## 1. Get the source
 
 ```sh
@@ -42,7 +47,11 @@ It prints its usage, `usage: mfdk bless [--arch host|all] ...`,
 exits with status 2. `bless` records golden rows, [Golden
 rows](../concepts/goldens.md), `check` runs a function's checks in one
 run, [`mfdk check`](../reference/check.md), and `new` writes a new
-function's repository, [`mfdk new`](../reference/new.md).
+function's repository, [`mfdk new`](../reference/new.md). `bless` and
+`new` load libmxl, as does the golden step of `check`, so the later
+steps run `bless` and `new` in a container. This `mfdk` runs them on a
+machine with the domain runtime at `/opt/mxl`, step 4's last
+paragraph, and its `new` takes the checkout with `--mfdk-path`.
 
 ## 3. Build the domain runtime
 
@@ -92,7 +101,7 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mx
 ```
 
 It builds inside the container, so nothing it writes stays behind, and it
-ends with `test result: ok. 4 passed; 0 failed; 0 ignored`. Without
+ends with `test result: ok. 5 passed; 0 failed; 0 ignored`. Without
 libmxl at that path the tests panic with `DlOpen { desc:
 "/opt/mxl/lib/libmxl.so.1: cannot open ..." }`. A machine with the tree
 copied to `/opt/mxl`, which needs root, runs the same `cargo` command
@@ -101,40 +110,49 @@ without the container.
 ## 5. Start a function
 
 `mfdk new` writes a new function's repository, a counter, and blesses
-its golden rows, so it needs libmxl like `mfdk bless`. A binary that
-`cargo install` built names no MFDK commit to pin, so `mfdk new` takes
-this checkout with `--mfdk-path`, and the new function depends on the
-MFDK by that path. This writes `../functions/demo` from the same
-container, mounting the checkout at its own path so the dependency
-holds outside the container too, and hands the files to this machine's
-user. The commit takes the name and email `git config` gives here:
+its golden rows, so it needs libmxl like `mfdk bless`. It runs in the
+builder image, which carries `mfdk` built from this checkout's commit
+and libmxl at `/opt/mxl`, and the new function depends on the MFDK by
+git at that commit on GitHub, so its own `Dockerfile` builds it. Build
+the builder for this machine's arch, and the runtime image a function's
+image builds on, from the domain runtime of step 3. The builder is
+built only from a checkout with no change, at a commit GitHub holds:
 
 ```sh
-image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
-mkdir -p ../functions
-docker run --rm -v "$PWD:$PWD:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mxl:ro" \
-  -v "$(cd ../functions && pwd):/work" -e CARGO_TARGET_DIR=/tmp/target -e MFDK="$PWD" \
-  -e NAME="$(git config user.name)" -e EMAIL="$(git config user.email)" -e OWNER="$(id -u):$(id -g)" \
-  "$image" sh -euc '
-    git config --global user.name "$NAME"
-    git config --global user.email "$EMAIL"
-    git config --global --add safe.directory "*"
-    cd "$MFDK" && cargo build -q --locked -p mfdk-cli
-    cd /work && /tmp/target/debug/mfdk new demo --arch host --mfdk-path "$MFDK"
-    chown -R "$OWNER" demo'
+images/build.sh builder-host target/domain-runtime/opt/mxl \
+  --load -t mfdk-builder:host
+images/build.sh runtime target/domain-runtime/opt/mxl \
+  --load -t mfdk-runtime:host
 ```
 
-It ends with `/work/demo: demo on the MFDK at <commit>`, and
+[Builder](../reference/images.md#builder) lists what the builder holds.
+This writes `../functions/demo` with the builder's `mfdk` and hands the
+files to this machine's user. The commit takes the name and email
+`git config` gives here:
+
+```sh
+mkdir -p ../functions
+docker run --rm -v "$(cd ../functions && pwd):/w" -w /w \
+  -e OWNER="$(id -u):$(id -g)" mfdk-builder:host sh -euc '
+    git config --global user.name "$0"
+    git config --global user.email "$1"
+    mfdk new demo --arch host
+    chown -R "$OWNER" demo' "$(git config user.name)" "$(git config user.email)"
+```
+
 `../functions/demo` holds one commit. `--arch host` blesses rows for
-this machine's arch only. `all`, the default, also runs the other
-arch's binary under qemu-user, which needs that arch's Rust target,
-linker and sysroot with libmxl: [The bless
-flow](../concepts/goldens.md#the-bless-flow). `cargo test --locked` in
-`../functions/demo` runs on this machine without libmxl.
-[`mfdk new`](../reference/new.md) lists what it writes.
+this machine's arch only; the builder for one arch holds that arch's
+sysroot alone, so `--arch all` needs the builder of both, which CI
+builds: [The bless flow](../concepts/goldens.md#the-bless-flow).
+`cargo test --locked` in `../functions/demo` runs on this machine
+without libmxl; its first `cargo` command fetches the MFDK from GitHub
+at the pinned commit. `mfdk new` leaves the build it blessed with in
+`demo/target`, about 2 GB, which git ignores and `rm -rf demo/target`
+removes. [`mfdk new`](../reference/new.md) lists what it writes.
 
 ## Next
 
-[Examples](../../examples/README.md) lists the example functions and
-the commands that build and test them. [Build an image](build.md) packs
-one into a container image.
+[Your first function](first-function.md) changes `demo` and blesses
+its rows. [Examples](../../examples/README.md) lists the example
+functions and the commands that build and test them.
+[Build an image](build.md) packs one into a container image.

@@ -171,35 +171,21 @@ arch's binary loads that arch's libmxl and the multiarch glibc.
 `mfdk bless --arch all` runs it through binfmt_misc, which a container
 registers only with the privilege to.
 
-The builder's build fails when the domain runtime of either arch holds
-no `lib/libmxl.so.1`.
+The builder's build fails when the domain runtime of an arch it builds
+for holds no `lib/libmxl.so.1`.
 
 `images/build.sh builder-host DOMAIN_RUNTIME` builds the builder for the
 host's arch alone, over the domain runtime `domain-runtime/build.sh
 runtime` exports for that arch. It holds that arch's sysroot only, so
 it builds and blesses for that arch, and a build for the other arch
 fails at its linker, `<triple>-clang`, which says why; `mfdk bless
---arch all` there refuses before it compiles. From a clone, a function
-scaffolded in it and its image, which `docker build` builds on it for
-the host's arch with Docker's own builder, the `docker` driver that the
-`builder` CI job names as `docker buildx build --builder default`:
-
-```sh
-domain-runtime/build.sh runtime target/dr
-images/build.sh builder-host target/dr/opt/mxl --load -t mfdk-builder:host
-images/build.sh runtime target/dr/opt/mxl --load -t mfdk-runtime:host
-mkdir -p ../functions
-docker run --rm -v "$(cd ../functions && pwd):/work" -w /work \
-  -e NAME="$(git config user.name)" -e EMAIL="$(git config user.email)" -e OWNER="$(id -u):$(id -g)" \
-  mfdk-builder:host sh -euc '
-    git config --global user.name "$NAME"
-    git config --global user.email "$EMAIL"
-    mfdk new demo --arch host
-    chown -R "$OWNER" demo'
-cd ../functions/demo
-docker build --build-arg BUILDER=mfdk-builder:host \
-  --build-arg RUNTIME=mfdk-runtime:host .
-```
+--arch all` there refuses before it compiles.
+[Start a function](../guides/install.md#5-start-a-function) builds it
+and scaffolds a function in it, and
+[Your first function](../guides/first-function.md#5-build-its-image)
+builds that function's image on it with `docker build`, Docker's own
+builder: the `docker` driver, which the `builder` CI job names as
+`docker buildx build --builder default`.
 
 ## Image smoke
 

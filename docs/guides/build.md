@@ -66,9 +66,10 @@ runtime image of that commit; the build arguments `BUILDER` and
 `RUNTIME` name the two images.
 
 The MFDK publishes neither image yet.
-[Builder](../reference/images.md#builder) builds both from a clone on a
-machine of either arch, the builder for that arch alone with
-`images/build.sh builder-host`, and then a scaffold's image on them. The
+[Start a function](install.md#5-start-a-function) builds both from a
+clone, the builder for the machine's arch alone, and
+[Your first function](first-function.md#5-build-its-image) a scaffold's
+image on them. The
 `builder` job of [CI](../../.github/workflows/ci.yml) builds the builder
 of both arches and starts a scaffold's image with `images/smoke.sh`.
 
