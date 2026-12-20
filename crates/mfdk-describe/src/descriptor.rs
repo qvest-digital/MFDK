@@ -1018,8 +1018,8 @@ mod tests {
             ..a(compute_us, depth, false, false)
         };
         // A blocking commit leaves a discrete domain tau - w above depth 1:
-        // 40 ms - 8 ms at 25/1 and 20 ms - 8 ms at 50/1, at depth 2 and 3
-        // alike. A discrete hold at 60000/1001: 16.683 ms - 8 ms =
+        // 40 ms - 8 ms at 25/1 and 20 ms - 8 ms at 50/1, at depth 2. A
+        // discrete hold at 60000/1001: 16.683 ms - 8 ms =
         // 8.683 ms. Audio holds 10 ms. A tick of 2w is 62.5/1. Half a tick
         // at 100/1 is 5 ms, below the 10 ms audio holds. An unbounded
         // component offering lockstep or 2 + W runs at depth 1 only.
@@ -1047,16 +1047,12 @@ mod tests {
             (a(5_000, 1, false, true), r(100, 1), Ok(())),
             (a(5_001, 1, false, true), r(100, 1), half),
             (a(1, 2, false, true), r(50, 1), deep),
-            (a(1, 3, true, true), r(25, 1), deep),
             (a(20_000, 2, false, false), r(50, 1), Ok(())),
             (a(20_001, 2, false, false), r(50, 1), throughput),
             (block_48(1_000), r(48_000, 1), Ok(())),
             (block_48(1_001), r(48_000, 1), throughput),
-            (a(32_000, 3, true, false), r(25, 1), Ok(())),
-            (a(32_001, 3, true, false), r(25, 1), blocked),
-            (a(40_000, 3, true, false), r(25, 1), blocked),
-            (a(12_000, 3, true, false), r(50, 1), Ok(())),
-            (a(12_001, 3, true, false), r(50, 1), blocked),
+            (a(12_000, 2, true, false), r(50, 1), Ok(())),
+            (a(12_001, 2, true, false), r(50, 1), blocked),
             (block_256(5_333, 2), r(48_000, 1), Ok(())),
             (block_256(5_334, 2), r(48_000, 1), throughput),
             (block_256(15_333, 2), r(48_000, 1), throughput),

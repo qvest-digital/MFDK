@@ -107,7 +107,7 @@ pub struct Schedule<M> {
 /// Why a schedule cannot be made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The block is 0, or the depth outside 1 to 3.
+    /// The block is 0, or the depth outside 1 or 2.
     Shape,
     /// A duration does not fit the timeline's nanoseconds.
     Overflow,
@@ -129,7 +129,7 @@ impl<M: IndexMath> Schedule<M> {
         profile: Profile,
         floor: Timing,
     ) -> Result<Self, Error> {
-        if block == 0 || !(1..=3).contains(&depth) {
+        if block == 0 || !(1..=2).contains(&depth) {
             return Err(Error::Shape);
         }
         let tick_ns = tick_ns(rate, block).ok_or(Error::Overflow)?;
@@ -385,7 +385,7 @@ mod tests {
         Schedule::new(Harness, r, block, depth, continuous, profile, timing()).unwrap()
     }
 
-    // 25p, 50p, 59.94p and 48 kHz at depth 1 to 3: K is (depth - 1) ticks,
+    // 25p, 59.94p and 48 kHz at depth 1 and 2: K is (depth - 1) ticks,
     // and every instant follows from the tick's end.
     #[test]
     fn instants_per_rate_and_depth() {
@@ -393,9 +393,7 @@ mod tests {
             // rate, block, depth, K
             ((25, 1), 1, 1, 0),
             ((25, 1), 1, 2, 40 * MS),
-            ((50, 1), 1, 3, 40 * MS),
             ((60000, 1001), 1, 2, 16_683_334),
-            ((60000, 1001), 1, 3, 2 * 16_683_334),
             ((48000, 1), 48, 1, 0),
             ((48000, 1), 256, 2, 5_333_334),
         ];
@@ -599,6 +597,17 @@ mod tests {
             assert_eq!(s.fate(&t, t.bound), Fate::OnTime);
             assert_eq!(s.fate(&t, t.bound + 1), late);
             assert_eq!(s.fate(&t, t.withhold + 1), Fate::Overrun);
+        }
+    }
+
+    // A schedule takes depth 1 or 2 only, on either profile.
+    #[test]
+    fn depth_3_has_no_schedule() {
+        let r = rate(50, 1);
+        for profile in [Profile::Singleton, Profile::Replicated] {
+            let new = |depth| Schedule::new(Harness, r, 1, depth, false, profile, timing());
+            assert!(new(2).is_ok());
+            assert_eq!(new(3).unwrap_err(), Error::Shape);
         }
     }
 

@@ -2147,11 +2147,9 @@ fn two_outputs_lent_at_once_are_written_to_their_flows() {
     }
 }
 
-// Tick k + 1 runs before tick k commits: at depth 3 at any rate, since a
-// singleton's tick commits at its earliest instant two ticks after it is
-// due, and at depth 2 when a replica's fence passes a tick after the next
-// one is due. Each committed grain is the one `process` staged for its own
-// tick, not INVALID.
+// Tick k + 1 runs before tick k commits at depth 2 when a replica's fence
+// passes a tick after the next one is due. Each committed grain is the one
+// `process` staged for its own tick, not INVALID.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
 fn a_staged_grain_is_committed_after_later_ticks_ran() {
@@ -2161,63 +2159,56 @@ fn a_staged_grain_is_committed_after_later_ticks_ran() {
         hold: 60 * MS,
         ..timing()
     };
-    for (depth, profile, timing, fence) in [
-        (3, Profile::Singleton, timing(), None),
-        (
-            2,
-            Profile::Replicated,
-            fenced,
-            Some(Box::new(After(5 * MS)) as Box<dyn Fence + Send>),
-        ),
-    ] {
-        let dir = domain_dir(&libmxl, &format!("staged-{depth}"));
-        let domain = Domain::open(&libmxl, &dir.0).unwrap();
-        let schedule = Schedule::new(math, rate(), 1, depth, false, profile, timing).unwrap();
-        let start = math.now();
-        let first = schedule.first_tick(start, 20 * MS).unwrap();
-        let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
-        let outputs = vec![output(Fill::None)];
-        let (mut lane, mut reports, _opener) = Lane::new(
-            &domain,
-            schedule,
-            depth,
-            first,
-            taker,
-            vec![],
-            outputs,
-            fence,
-        )
+    let depth = 2;
+    let fence = Some(Box::new(After(5 * MS)) as Box<dyn Fence + Send>);
+    let dir = domain_dir(&libmxl, &format!("staged-{depth}"));
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let schedule =
+        Schedule::new(math, rate(), 1, depth, false, Profile::Replicated, fenced).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let outputs = vec![output(Fill::None)];
+    let (mut lane, mut reports, _opener) = Lane::new(
+        &domain,
+        schedule,
+        depth,
+        first,
+        taker,
+        vec![],
+        outputs,
+        fence,
+    )
+    .unwrap();
+    let end = schedule.times(first + 6).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    let byte = |k: u64| 0x10 + (k % 8) as u8;
+    // A replica's tick thread computes under the denormal mode.
+    assert!(mfdk_rt::fpenv::set());
+    let stopped = hard::run(
+        &mut lane,
+        |_, t, _| {
+            let b = byte(t.index());
+            let (_, mut outs) = t.split();
+            outs.get_mut(OUT).fill(b);
+            Outcome::Write
+        },
+        &clock,
+        &stop,
+    );
+    assert_eq!(stopped, Stop::Stopped);
+    let fates = fates(&mut reports);
+    assert!(fates.len() >= 4, "depth {depth}: {fates:?}");
+    let reader = domain
+        .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
         .unwrap();
-        let end = schedule.times(first + 6).unwrap().due;
-        let stop = AtomicBool::new(false);
-        let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
-        let byte = |k: u64| 0x10 + (k % 8) as u8;
-        // A replica's tick thread computes under the denormal mode.
-        assert!(mfdk_rt::fpenv::set());
-        let stopped = hard::run(
-            &mut lane,
-            |_, t, _| {
-                let b = byte(t.index());
-                let (_, mut outs) = t.split();
-                outs.get_mut(OUT).fill(b);
-                Outcome::Write
-            },
-            &clock,
-            &stop,
-        );
-        assert_eq!(stopped, Stop::Stopped);
-        let fates = fates(&mut reports);
-        assert!(fates.len() >= 4, "depth {depth}: {fates:?}");
-        let reader = domain
-            .reader(&member_flow_id(OUTPUT, 0), Format::Video, rate())
-            .unwrap();
-        for (k, fate) in fates {
-            assert_eq!(fate, Fate::Committed, "depth {depth}, tick {k}");
-            let grain = reader
-                .grain(k)
-                .map(|g| g.payload.iter().all(|&x| x == byte(k)));
-            assert_eq!(grain, Ok(true), "depth {depth}, tick {k}");
-        }
+    for (k, fate) in fates {
+        assert_eq!(fate, Fate::Committed, "depth {depth}, tick {k}");
+        let grain = reader
+            .grain(k)
+            .map(|g| g.payload.iter().all(|&x| x == byte(k)));
+        assert_eq!(grain, Ok(true), "depth {depth}, tick {k}");
     }
 }
 

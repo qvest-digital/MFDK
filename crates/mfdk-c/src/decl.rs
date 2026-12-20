@@ -734,7 +734,7 @@ pub unsafe extern "C" fn mfdk_d_domain(
         }
         .map(|e| decl.execution(e));
         if x.depth != 0 {
-            decl.depth(u8::try_from(x.depth).map_err(|_| "depth is 1 to 3")?);
+            decl.depth(u8::try_from(x.depth).map_err(|_| "depth is 1 or 2")?);
         }
         if x.compute_us != 0 {
             decl.compute_us(x.compute_us);

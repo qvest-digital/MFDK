@@ -19,7 +19,7 @@ instant of the tick is that end plus durations:
 | last instant | bound + w: the withhold is committed | bound + one tick: committed late until then, filled after |
 
 K is `depth - 1` ticks of the period rounded up to a nanosecond; depth
-is 1 to 3. The timeline is libmxl's, `i64` nanoseconds. Every duration
+is 1 or 2. The timeline is libmxl's, `i64` nanoseconds. Every duration
 is checked against it when the schedule is made, and an instant past it
 is `None`.
 
