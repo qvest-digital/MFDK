@@ -702,15 +702,11 @@ fn again(set: &Set, k: u32) -> Replica {
     }
 }
 
-/// Whether `r`'s log applied a `Restart`.
-fn restarted(r: &Replica) -> bool {
-    r.commands
-        .timeline()
-        .lock()
-        .unwrap()
-        .observed()
-        .restarted
-        .is_some()
+/// Whether `r`'s log applied a `Restart`, and the starting timing then.
+fn restarted(r: &Replica) -> Option<Option<mfdk_replica::contact::Timing>> {
+    let commands = r.commands.timeline().lock().unwrap();
+    let observed = commands.observed();
+    observed.restarted.map(|_| observed.starting)
 }
 
 /// Starts again on its store each of `replicas` the restart rules
@@ -728,7 +724,7 @@ fn restart_stopped(set: &Set, replicas: &mut Vec<Replica>) {
 /// `replicas` applied a `Restart`.
 fn restart_empty(set: &Set, replicas: &mut Vec<Replica>) {
     let deadline = Instant::now() + STUCK;
-    while !replicas.iter().all(restarted) {
+    while !replicas.iter().all(|r| restarted(r).is_some()) {
         assert!(Instant::now() < deadline, "no restart empty applied");
         restart_stopped(set, replicas);
         std::thread::sleep(Duration::from_millis(10));
@@ -742,7 +738,12 @@ fn restart_empty(set: &Set, replicas: &mut Vec<Replica>) {
 // and the set restarts empty.
 #[test]
 fn the_leader_on_its_store_beside_two_emptied_ones_restarts_the_set() {
-    let set = Set::new(3, false);
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let leads = replicas[0].raft.metrics().borrow().state;
@@ -756,6 +757,7 @@ fn the_leader_on_its_store_beside_two_emptied_ones_restarts_the_set() {
     let mut replicas: Vec<Replica> = (0..3).map(|k| again(&set, k)).collect();
     restart_empty(&set, &mut replicas);
     for r in replicas {
+        assert_eq!(restarted(&r), Some(Some(read)), "slot {}", r.id);
         r.stop();
     }
 }
