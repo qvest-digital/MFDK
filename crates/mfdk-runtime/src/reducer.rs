@@ -61,7 +61,7 @@
 //! the record names for a fatal signal in `process`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -74,7 +74,7 @@ use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{CommandId, Envelope, When};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::timeline::{Commands, Reduced, Slot as SlotOf};
-use mfdk_rt::fault::{self, APPLIED, Id, Recorded};
+use mfdk_rt::fault::{self, APPLIED, Armed, Id, Recorded};
 use mfdk_rt::handoff::Giver;
 use mfdk_rt::params::{Feeder, Refused, Slot, W_ARM_NS};
 use mfdk_rt::ring::Producer;
@@ -127,6 +127,9 @@ pub struct Reducer<'a, F: Component> {
     next: Option<Slot<F::Params>>,
     /// The params pushed last were derived from the state as it is.
     derived: bool,
+    /// The params [`Reducer::prepare`] derived of the state as loaded,
+    /// until a step takes them or the state changes.
+    prepared: Option<F::Params>,
     /// The slot pushed last halts processing.
     halted: bool,
     /// The commands each tick applies, to the tick thread.
@@ -189,8 +192,15 @@ where
 
     /// Applies `due` in order to the state; a fault stops it at the
     /// command it was raised on. The result carries the state encoded
-    /// when a command changed it.
-    pub fn reduce(&mut self, due: &[(mfdk_replica::timeline::Slot, Envelope)]) -> Reduced {
+    /// when a command changed it. With `entered`, a slot of the fault
+    /// record, the tick boundary taken through and the command applied
+    /// last before it, each call is entered on the slot, so a fatal signal
+    /// in `reduce` records the command it was raised on.
+    pub fn reduce(
+        &mut self,
+        due: &[(mfdk_replica::timeline::Slot, Envelope)],
+        mut entered: Option<(&mut Armed<'_>, u64, Option<Id>)>,
+    ) -> Reduced {
         let mut reduced = Reduced::default();
         let mut changed = false;
         for (i, ((apply_at, _, _), envelope)) in due.iter().enumerate() {
@@ -205,6 +215,9 @@ where
                 When::Immediate => None,
             };
             let ctx = ApplyCtx::new(self.config, *apply_at, requested_at, &self.rates, self.math);
+            let _call = (entered.as_mut()).map(|(armed, tick, last)| {
+                armed.enter(fault::Stage::Reduce, *tick, *last, &[envelope.id.0])
+            });
             match apply::<F>(&mut self.state, &cmd, &ctx, self.max_bytes) {
                 Ok(Effect::Applied) => changed = true,
                 Ok(Effect::Unchanged) => reduced.unchanged.push(i),
@@ -243,7 +256,8 @@ where
     /// state the store's newest snapshot recorded, or `Default` when it is
     /// empty, for ticks of `block` samples at `rate`. A stored state that
     /// does not decode refuses the start, exit 78. Its first step derives
-    /// the params of its first tick. The commands each tick applies go on
+    /// the params of its first tick, or takes those [`Reducer::prepare`]
+    /// derived when the state has not changed since. The commands each tick applies go on
     /// `applied`; a tick whose push finds it full is told with the next.
     pub fn new(
         commands: &Commands,
@@ -259,6 +273,7 @@ where
             feeder,
             next: None,
             derived: false,
+            prepared: None,
             halted: false,
             applied,
             told: None,
@@ -269,6 +284,29 @@ where
         Ok(reducer)
     }
 
+    /// [`Reducer::new`] with the params of the loaded state prepared
+    /// ([`Reducer::prepare`]), and then the start tick: `now` is read once
+    /// both are done, and the tick is the first of `schedule` due at least
+    /// `lead` after that time ([`Schedule::first_tick`]), so a state slow
+    /// to construct or derive delays the start rather than leave the first
+    /// tick uncovered. Returns the reducer and that tick.
+    pub fn start<M: IndexMath>(
+        commands: &Commands,
+        config: &'a F::Config,
+        at: (usize, Domain, Rate, u64),
+        math: &'a (dyn IndexMath + Sync),
+        ring: (Feeder<F::Params>, Producer<Applied>),
+        (schedule, lead): (&Schedule<M>, u64),
+        now: impl Fn() -> u64,
+    ) -> Result<(Self, u64), Exit> {
+        let mut reducer = Reducer::new(commands, config, at, math, ring)?;
+        reducer.prepare();
+        let first = schedule
+            .first_tick(now(), lead)
+            .ok_or_else(|| Exit::error("no tick on the timeline"))?;
+        Ok((reducer, first))
+    }
+
     /// Loads the live state from `commands`' product.
     fn load(&mut self, commands: &Commands) -> Result<(), Exit> {
         let (through, product) = commands.product();
@@ -276,7 +314,17 @@ where
             .load(product)
             .map_err(|e| Exit::refused(format!("the stored state does not decode: {e}")))?;
         (self.resets, self.loaded_at, self.derived) = (commands.resets(), through, false);
+        self.prepared = None;
         Ok(())
+    }
+
+    /// Derives the params of the state as loaded, before the lane's start
+    /// tick is chosen: the first step takes them unless a command, a reset
+    /// or a restore changed the state since, so a slow `derive` delays the
+    /// start rather than leaving the first tick uncovered. A `derive` that
+    /// faults prepares nothing; the step derives again.
+    pub fn prepare(&mut self) {
+        self.prepared = self.reduction.derive().ok();
     }
 
     /// Reduces through tick `k`, which starts at TAI `start`: takes the
@@ -291,16 +339,18 @@ where
     /// state the timeline
     /// replaced is loaded and reduced again one tick boundary at a time
     /// before the tick is taken; one that does not decode stops the
-    /// reducer, exit 78.
+    /// reducer, exit 78. Each `reduce` call is entered on `armed`, if
+    /// given ([`Reduction::reduce`]).
     pub fn step(
         &mut self,
         commands: &Mutex<Commands>,
         k: u64,
         start: u64,
         held: impl Fn(u64) -> bool,
+        mut armed: Option<&mut Armed<'_>>,
     ) -> Result<(), Exit> {
         let (last, applied, halts, restart) = loop {
-            self.reset(commands, start, &held)?;
+            self.reset(commands, start, &held, armed.as_deref_mut())?;
             let (last, due, restart) = {
                 let mut c = lock(commands);
                 if c.resets() != self.resets {
@@ -308,9 +358,11 @@ where
                 }
                 (c.last(), c.take(start, &held), c.observed().restarted)
             };
-            let reduced = self.reduction.reduce(&due);
+            let entered = (armed.as_deref_mut()).map(|a| (a, start, last.map(|id| id.0)));
+            let reduced = self.reduction.reduce(&due, entered);
             if reduced.state.is_some() {
                 self.derived = false;
+                self.prepared = None;
             }
             let mut c = lock(commands);
             if let Some(applied) = c.record(reduced) {
@@ -333,12 +385,13 @@ where
                 plans.offer(k, fresh());
             }
         }
+        let prepared = self.prepared.take();
         let params = if halts || i.is_some_and(|i| k < i) {
             None
         } else if self.derived && !self.halted && !reset {
             return Ok(());
         } else {
-            match self.reduction.derive() {
+            match prepared.map_or_else(|| self.reduction.derive(), Ok) {
                 Ok(params) => Some(Box::new(params)),
                 Err(_) => {
                     let mut c = lock(commands);
@@ -402,17 +455,19 @@ where
     /// A state restored from a snapshot past that boundary cannot be
     /// reduced back to it: it halts only if no command applied from the
     /// faulted tick up to the snapshot. Run before the first step, with
-    /// the entries `held` names held back.
+    /// the entries `held` names held back and each `reduce` call entered
+    /// on `armed`, if given.
     pub fn restart(
         &mut self,
         commands: &Mutex<Commands>,
         fault: &Recorded,
         held: impl Fn(u64) -> bool,
+        armed: Option<&mut Armed<'_>>,
     ) -> Result<(), Exit> {
         let Some(call) = &fault.call else {
             return Ok(());
         };
-        self.reset(commands, call.tick, &held)?;
+        self.reset(commands, call.tick, &held, armed)?;
         let mut c = lock(commands);
         if fault.halts(c.last().map(|id| id.0)) == Some(call.tick) {
             let stage = match call.stage {
@@ -435,9 +490,10 @@ where
         commands: &Mutex<Commands>,
         until: u64,
         held: &impl Fn(u64) -> bool,
+        mut armed: Option<&mut Armed<'_>>,
     ) -> Result<(), Exit> {
         loop {
-            let (at, due) = {
+            let (at, due, last) = {
                 let mut c = lock(commands);
                 if c.resets() != self.resets {
                     self.load(&c)?;
@@ -446,9 +502,13 @@ where
                 let Some(at) = next.filter(|at| *at < until) else {
                     return Ok(());
                 };
-                (at, c.take(at, held))
+                (at, c.take(at, held), c.last())
             };
-            let reduced = self.reduction.reduce(&due);
+            let entered = armed.as_deref_mut().map(|a| (a, at, last.map(|id| id.0)));
+            let reduced = self.reduction.reduce(&due, entered);
+            if reduced.state.is_some() {
+                self.prepared = None;
+            }
             let mut c = lock(commands);
             if c.record(reduced).is_some() && c.product().0 < at {
                 return Ok(());
@@ -548,7 +608,7 @@ where
             }
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
-        reducer.restart(replica.commands.timeline(), fault, held)?;
+        reducer.restart(replica.commands.timeline(), fault, held, None)?;
     }
     for k in first.. {
         let Some(start) = schedule.times(k).map(|t| t.start) else {
@@ -574,7 +634,7 @@ where
             }
         };
         let held = |index: u64| index > committed || unresolved.contains(&index);
-        reducer.step(replica.commands.timeline(), k, start, held)?;
+        reducer.step(replica.commands.timeline(), k, start, held, None)?;
         let own: Vec<Option<String>> = (replica.seen.lock())
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -595,6 +655,74 @@ where
         );
         crate::inputs::log_refusals(refusals);
         while !reducer.push(k, start, tai_now()) {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
+}
+
+/// A singleton's tick loop from tick `first` until `stop`: once tick `k`
+/// is within [`W_ARM_NS`] of its start by `clock`, the log of one takes
+/// what `seen` holds of the inputs and the commands that arrived, the
+/// state is reduced through `k` and its params and input changes pushed.
+/// The lane's margin in force is `margin`.
+///
+/// The thread arms a slot of the log's fault record and enters each
+/// `reduce` call on it. A singleton that started with a fault record halts
+/// on it before the first tick ([`Reducer::restart`]); its own leader then
+/// journals the fault Void.
+pub fn run_single<F, M>(
+    mut reducer: Reducer<'_, F>,
+    mut log: crate::single::Single,
+    seen: &Mutex<Vec<crate::arrivals::Seen>>,
+    (schedule, first, margin): (&Schedule<M>, u64, &AtomicU64),
+    clock: impl Fn() -> u64,
+    stop: &AtomicBool,
+) -> Result<(), Exit>
+where
+    F: EntryPoints,
+    F::State: Clone + PartialEq,
+    M: IndexMath,
+{
+    let mut armed = (log.record.arm()).map_err(|e| Exit::error(format!("fault record: {e}")))?;
+    if let Some(fault) = &log.recorded {
+        reducer.restart(log.commands.timeline(), fault, |_| false, Some(&mut armed))?;
+    }
+    for k in first.. {
+        let Some(start) = schedule.times(k).map(|t| t.start) else {
+            return Ok(());
+        };
+        let at = start.saturating_sub(W_ARM_NS);
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match at.checked_sub(clock()) {
+                Some(wait) if wait > 0 => std::thread::sleep(POLL.min(Duration::from_nanos(wait))),
+                _ => break,
+            }
+        }
+        log.caught(|k| schedule.times(k).map(|t| t.start));
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        log.observe(&seen, clock(), start)?;
+        log.turn(schedule.math(), start, clock())?;
+        let timeline = log.commands.timeline();
+        reducer.step(timeline, k, start, |_| false, Some(&mut armed))?;
+        let own: Vec<Option<String>> = seen.iter().map(|s| s.def.clone()).collect();
+        let config = reducer.reduction.config;
+        let fit = crate::inputs::Fit::new(schedule, margin.load(Ordering::Acquire));
+        let refusals = reducer.inputs.at(
+            &log.observed(),
+            (k, start),
+            &own,
+            |spec, def| F::accept(&spec.name, def, config),
+            fit,
+        );
+        crate::inputs::log_refusals(refusals);
+        while !reducer.push(k, start, clock()) {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }

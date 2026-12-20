@@ -120,7 +120,7 @@ fn the_tick_thread_takes_the_reducers_params_without_allocating() {
     for k in 0..ticks {
         let add = commands(0, 1, &[(Cmd::Add { by: 1 }, t(k))]);
         commit(&mut c.lock().unwrap(), 2 + k, &add);
-        r.step(&c, k, t(k), |_| false).unwrap();
+        r.step(&c, k, t(k), |_| false, None).unwrap();
         assert!(r.push(k, t(k), t(k)));
         let (taken, n) = rt(|| match taker.take(k) {
             Take::Params(p) => Some(*p),

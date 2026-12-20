@@ -78,6 +78,10 @@ chosen, and holds that state for its life: a state loaded from an empty
 product, at the start or on a reset, is a copy of it, so a reset never
 constructs one on a running lane. A large `Default` state takes its
 memory once more.
+It derives the params of the state it loaded then as well, and the
+first tick takes them unless a command, a reset or a restore changed
+the state since: a slow first `derive` delays the start, not the first
+tick.
 
 A snapshot install on a running engine, and the restore after a fault
 Void, replace the timeline's state and pending commands. The reducer
@@ -156,10 +160,60 @@ nothing and is recorded failed, `args_invalid`, on every replica, as is
 a command `reduce` refuses, with its code. One whose apply point lies
 past its `expires` leaves without applying, recorded `expired`.
 
+## A singleton's journal
+
+A singleton is its own leader in a log of one. Commands take the replicated
+path with no quorum: the leader stamps each against a contact core of one
+engine, and the entry is appended to a file before it applies.
+
+```text
+command -> leader stamps -> append + fdatasync -> apply to the timeline
+input observation -----------^                        |
+                                          reducer reduces through the tick
+```
+
+- The journal, `MFDK_STORE/journal`, holds one frame per entry: its index,
+  the entry and a check. An append returns once `fdatasync` returned, and
+  a command is answered after that.
+- The directory carries its format in `format`,
+  `mfdk-singleton-journal 1`, written when the first start finds no
+  journal. A start that finds another format, or a journal without one,
+  exits 78: a build reads only its own.
+- A start replays the snapshot, `journal.snapshot`, then the entries above
+  it. A frame cut short or failing its check at the end is a torn write
+  and is cut off; one before the end is damage to entries already
+  answered, and the start fails. The journal carries the booking's config hash in
+  `MFDK_STORE/config`; a journal of another hash is refused, exit 78.
+- At 4096 entries or 6 MiB above the snapshot, the state is written to a
+  new snapshot, synced and renamed over the old one. Only then is the
+  journal cut back to the entries from the oldest command whose tick is
+  not processed (`Commands::unprocessed`), written to `journal.tmp`,
+  synced and renamed over it, or emptied when there is none: a fault Void
+  on such a command still finds its entry. Replay skips entries at or
+  below the snapshot, so a crash between the two renames replays each
+  entry once.
+- A fault in `reduce` or `derive` falls on a command. The singleton decides
+  the fault Void from its own report, as a lockstep leader does, and
+  journals it; replay applies the Void and does not fault on the command
+  again.
+- A fatal signal in `reduce` or `process` is written to the fault record,
+  `MFDK_STORE/fault`, before the process dies. A restart halts on it
+  before the first tick and holds the command back, and the singleton
+  journals the Void as above
+  ([Common-mode faults](faults.md#on-a-singletons-reducer-thread)).
+- The stamp lead is the contact core's `c + M`, with no window, skew or
+  hold, since no peer is waited for.
+- The leader takes its first turn once the lane is built. A command
+  posted in the start hold waits for it, and the API answers it
+  `not_applied` 2 s after receipt. A turn drops each command received
+  more than 2 s less 62 ms before, as a replica's leader does, so a
+  command answered `not_applied` does not commit.
+
+The directory is the pod's `emptyDir` on disk, or the claim of a
+`persistent` profile. An `emptyDir` lives as long as the pod: a container
+restart replays the journal, a pod replacement starts empty.
+
 ## Not done yet
 
 - The lane's schedule does not follow timing entries; the contact
   core's timing does, and so does each later apply deadline.
-- A singleton takes no commands yet: it runs every tick with the params
-  of the default state. Its log of one holds its input observations
-  only, in memory ([Verification](verification.md#inputs)).

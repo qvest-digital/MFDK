@@ -37,3 +37,19 @@ tests:
           path: spec.template.spec.containers[0].env
           content: {name: MFDK_MEMORY_FS}
           any: true
+  - it: journals commands on a disk emptyDir, never in memory
+    documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-single')].kind"}
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: store, emptyDir: {sizeLimit: 24Mi}}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_STORE, value: /var/lib/mfdk/store}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_API_LISTEN, value: "0.0.0.0:8080"}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_PEERS}
+          any: true

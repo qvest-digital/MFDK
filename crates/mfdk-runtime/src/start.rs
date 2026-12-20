@@ -75,6 +75,8 @@ pub struct Booking<F: Component> {
     pub domain: PathBuf,
     /// The replica of a lockstep or 2 + W booking; `None` for a singleton.
     pub replica: Option<Replica>,
+    /// The booking's config hash, which binds a singleton's journal.
+    pub config_hash: [u8; 32],
     /// The extension pins of the lock, by extension.
     pub pins: BTreeMap<String, ExtensionPin>,
 }
@@ -192,13 +194,14 @@ pub fn check<F: Component>(
         .map_err(|e| Exit::refused(format!("io.json: {e}")))?;
     let inputs = booked("input", &component["inputs"], &ins, &families.inputs)?;
     let outputs = booked("output", &component["outputs"], &outs, &families.outputs)?;
+    let hash = config_hash(&descriptor, &values, &redundancy, &timing, &families);
     let replica = match selected {
         "singleton" => None,
         _ => Some(replica(
             &var,
             &descriptor,
             selected == "2w",
-            &config_hash(&descriptor, &values, &redundancy, &timing, &families),
+            &hash,
             identity(&descriptor, &values, &pins)?,
         )?),
     };
@@ -217,6 +220,7 @@ pub fn check<F: Component>(
         plan,
         domain: path("MFDK_MXL_DOMAIN", MXL_DOMAIN),
         replica,
+        config_hash: crate::replica::digest(&hash).expect("config_hash renders a sha256 digest"),
         pins,
     })
 }

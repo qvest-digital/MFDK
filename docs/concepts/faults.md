@@ -13,7 +13,8 @@ divergence between replicas.
 
 This page describes the panic catch in `reduce` and `derive`, the fault
 record, how a replica halts on a fault, the runtime's part on a replica's
-tick thread, and the leader's verdict.
+tick thread and on a singleton's reducer thread, and the leader's
+verdict.
 
 ## Reduce and derive
 
@@ -40,11 +41,14 @@ tick, as the decider halts the set's for a panic on the tick thread
 
 ## The fault record
 
-A fault that kills the process, in `reduce`, `derive` or `process`, is
-recorded before the process exits, in a file a container restart keeps
-(`mfdk_rt::fault::Record`). Each thread that runs the function's code
-arms a slot of the record once, and enters each call on it. The caller
-takes these steps:
+A fault that kills the process on a thread that holds a slot of the
+record is recorded before the process exits, in a file a container
+restart keeps (`mfdk_rt::fault::Record`). Two threads arm a slot once
+and enter each call of the function's code on it: the tick thread of a
+hard-rt domain, a replica's or a singleton's, each `process` call, and a
+singleton's reducer thread, each `reduce` call. No other thread holds a
+slot. The caller takes these
+steps:
 
 ```text
 start      Record::open(path) -> the fault an earlier run recorded, if any
@@ -350,6 +354,39 @@ tick that applied no command is logged as `fault.unattributed` and
 sets `mfdk_replica_process_fault_unattributed` to 1, and a growing
 count of `Commands::reversals` is logged as `fault.reversal` and
 exported as `mfdk_replica_void_reversal_total`.
+
+## On a singleton's reducer thread
+
+A singleton opens the record at `fault` in its journal directory,
+`MFDK_STORE`, and installs the handler at start, as a replica does. Its
+reducer thread arms a slot and enters each `reduce` call with the tick
+boundary it reduces through, the command applied last before that
+boundary, and the one command the call applies, so a fatal signal in
+`reduce` names that command. Before the first tick the reducer runs
+`Reducer::restart` on the replayed journal: it halts on the record by
+the rule above and holds the command back. The singleton's own leader
+then decides the fault Void from its report and journals it
+([A singleton's journal](reducer.md#a-singletons-journal)).
+
+The singleton's tick thread runs `process` under the same catch as a
+replica's, and its reducer thread plays the decider's part before each
+tick:
+
+```text
+tick thread                           reducer thread, before each tick
+  enter process in the record           faults ring -> Commands::halt
+  a panic: halt here -> faults ring     each tick the lane committed ->
+lane                                      Commands::processed, and the
+  a committed tick -> its index ->        record cleared once the tick is
+    the reducer thread                    at or after its fault
+                                        halt intervals -> HaltView
+```
+
+A fatal signal in `process` is recorded with the tick and its commands,
+and the restart halts on it by the rule above. The states the timeline
+keeps for a tick that applied commands go once the lane committed it. A
+fatal signal in `derive` finds the reducer thread in no call: a restart
+does not halt on it.
 
 ## The leader's verdict
 

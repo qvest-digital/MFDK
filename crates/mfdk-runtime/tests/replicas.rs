@@ -2221,7 +2221,7 @@ fn a_fault_record_is_cleared_once_a_tick_past_its_fault_ran() {
     let fault = replicas[1].recorded.as_ref().unwrap();
     reducer
         .unwrap()
-        .restart(timeline, fault, |_| false)
+        .restart(timeline, fault, |_| false, None)
         .unwrap();
     let mut fences = fences(&replicas);
     leading(&replicas, || {

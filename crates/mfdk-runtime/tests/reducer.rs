@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{
-    Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, defaults, enable, entry,
-    timeline,
+    Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, defaults, derives, enable,
+    entry, timeline,
 };
 use common::{MS, STUCK, Set, TIMING, fences, formed};
 use mfdk_describe::describe::Domain;
@@ -70,7 +70,7 @@ fn run(
 ) -> Vec<Option<u64>> {
     ticks
         .map(|k| {
-            r.step(c, k, t(k), &held).unwrap();
+            r.step(c, k, t(k), &held, None).unwrap();
             assert!(r.push(k, t(k), t(k)));
             match rx.take(k) {
                 Take::Params(p) => Some(*p),
@@ -203,6 +203,85 @@ fn the_default_state_is_constructed_once() {
     c.lock().unwrap().decode(&timeline().encode()).unwrap();
     assert_eq!(run(&mut r, &mut rx, &c, 2..4, |_| false), [0, 0].map(Some));
     assert_eq!(defaults() - before, 1, "constructed again at the reset");
+}
+
+// A first `derive` can take long too. The start derives the params of
+// the loaded state before it reads the clock to choose the start tick,
+// so the time a slow `derive` takes delays that tick, and the first
+// tick's step pushes those params rather than derive them past the
+// tick's start.
+#[test]
+fn the_start_derives_before_it_chooses_the_start_tick() {
+    let c = holding(&[]);
+    let (feeder, mut rx) = feed();
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let timing = Timing {
+        margin: 0,
+        hold: 0,
+        window: 0,
+        compute: 0,
+        jitter: 0,
+    };
+    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
+    let ring = (feeder, mfdk_rt::ring::ring(1).0);
+    let before = derives();
+    let at_clock = std::cell::Cell::new(None);
+    let now = || {
+        at_clock.set(Some(derives() - before));
+        t(0)
+    };
+    let (mut r, first) = Reducer::<Counter>::start(
+        &c.lock().unwrap(),
+        &CONFIG,
+        at,
+        &Harness,
+        ring,
+        (&schedule, 10 * MS),
+        now,
+    )
+    .unwrap();
+    assert_eq!(at_clock.get(), Some(1), "derives before the clock read");
+    assert_eq!(Some(first), schedule.first_tick(t(0), 10 * MS));
+    let start = schedule.times(first).unwrap().start;
+    r.step(&c, first, start, |_| false, None).unwrap();
+    assert_eq!(derives() - before, 1, "the first step derived again");
+    assert!(r.push(first, start, start));
+    assert!(matches!(rx.take(first), Take::Params(p) if *p == 0));
+}
+
+/// A reducer on `c` whose loaded state's params are prepared.
+fn prepared(c: &Mutex<Commands>) -> (Reducer<'static, Counter>, Taker<u64>) {
+    let (mut r, rx) = reducer(c);
+    r.prepare();
+    (r, rx)
+}
+
+// The prepared params are those of the state as loaded. A command the
+// first tick applies changes that state, and so does one due before the
+// first tick, which the first step replays one boundary at a time: either
+// way the first tick gets the params derived again.
+#[test]
+fn a_command_drops_the_prepared_params() {
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 4 }, t(0))])]);
+    let (mut r, mut rx) = prepared(&c);
+    assert_eq!(run(&mut r, &mut rx, &c, 0..2, |_| false), [4, 4].map(Some));
+    let c = holding(&[commands(0, 1, &[(Cmd::Set { to: 4 }, t(1))])]);
+    let (mut r, mut rx) = prepared(&c);
+    assert_eq!(run(&mut r, &mut rx, &c, 3..5, |_| false), [4, 4].map(Some));
+}
+
+// A snapshot installed after the params were prepared replaces the state
+// they were derived of: the first tick gets the installed state's params.
+#[test]
+fn an_install_drops_the_prepared_params() {
+    let c = holding(&[]);
+    let (mut r, mut rx) = prepared(&c);
+    let donor = holding(&[commands(0, 1, &[(Cmd::Set { to: 5 }, t(1))])]);
+    let (mut d, mut drx) = reducer(&donor);
+    run(&mut d, &mut drx, &donor, 0..3, |_| false);
+    let snapshot = donor.lock().unwrap().encode();
+    c.lock().unwrap().decode(&snapshot).unwrap();
+    assert_eq!(run(&mut r, &mut rx, &c, 3..5, |_| false), [5, 5].map(Some));
 }
 
 // A snapshot from a replica that reduced further than this one holds a
@@ -450,7 +529,7 @@ impl Engine {
     /// Runs tick `k`: the params it took, `None` for a tick withheld, and
     /// the state after it, `None` for one not processed.
     fn tick(&mut self, k: u64) -> (Option<u64>, Option<u64>) {
-        self.r.step(&self.c, k, t(k), |_| false).unwrap();
+        self.r.step(&self.c, k, t(k), |_| false, None).unwrap();
         assert!(self.r.push(k, t(k), t(k)));
         let p = match self.rx.take(k) {
             Take::Params(p) => *p,

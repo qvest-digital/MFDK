@@ -30,7 +30,8 @@ tests:
         documentSelector: *engine
       - notContains:
           path: spec.template.spec.containers[0].env
-          content: {name: MFDK_API_LISTEN, value: "0.0.0.0:8080"}
+          content: {name: MFDK_PEERS}
+          any: true
         documentSelector: *engine
   - it: parks at replicaCount 0 and keeps its minimum
     set: {replicaCount: 0}

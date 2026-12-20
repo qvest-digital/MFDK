@@ -190,6 +190,10 @@ pub fn guard(descriptor: &Value) -> u64 {
 pub struct Live(Arc<Mutex<Commands>>);
 
 impl Live {
+    pub(crate) fn new(commands: Commands) -> Live {
+        Live(Arc::new(Mutex::new(commands)))
+    }
+
     pub(crate) fn get(&self) -> MutexGuard<'_, Commands> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -361,7 +365,7 @@ async fn read_again(marker: Arc<impl Marker>, marked: Marked) {
 }
 
 /// The exit of a replica error: its own code and message.
-fn exit(e: Error) -> Exit {
+pub(crate) fn exit(e: Error) -> Exit {
     Exit::new(e.exit_code(), e.to_string())
 }
 
@@ -497,22 +501,7 @@ impl Replica {
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
-        let (record, recorded) = Record::open(&PathBuf::from(need("MFDK_STORE")?).join("fault"))
-            .map_err(|e| Exit::error(format!("fault record: {e}")))?;
-        // A fault an earlier run recorded, which the reducer halts the
-        // restarted state on.
-        if let Some(r) = &recorded {
-            let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
-                format!("in {:?} at tick {}", c.stage, c.tick)
-            });
-            log::log(
-                events::FAULT_RECORD,
-                &format!("fault record: {:?} {call}", r.cause),
-                Value::Null,
-            );
-        }
-        let record: &'static Record = Box::leak(Box::new(record));
-        fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
+        let (record, recorded) = fault_record(&PathBuf::from(need("MFDK_STORE")?))?;
         timeline::guard(&store, known.clone()).map_err(exit)?;
         let slot = s.replica.slot.to_string();
         let cluster = need("MFDK_CLUSTER_ID")?;
@@ -615,7 +604,7 @@ impl Replica {
         let decls = api::decls(component);
         let mut commands = Commands::new(known.clone(), s.replica.config_hash, decls.clone());
         commands.follow(s.followed.clone());
-        let commands = Live(Arc::new(Mutex::new(commands)));
+        let commands = Live::new(commands);
         let state = StateMachine::new(store.clone(), commands.clone()).map_err(exit)?;
         let network = Network::new(connector.clone(), endpoint.clone());
         let core_network = network.clone();
@@ -685,16 +674,21 @@ impl Replica {
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
+            let route = api::Group {
+                me: id,
+                raft: raft.clone(),
+                own: intake.own(),
+                forward: Network::new(connector.clone(), endpoint.clone()),
+                store: store.clone(),
+                exchange: exchange.clone(),
+            };
             let served = api::Served::new(
-                id,
-                raft.clone(),
+                route,
                 commands.clone(),
-                intake.own(),
-                Network::new(connector.clone(), endpoint.clone()),
                 (&component["state"]["type"], &types),
                 (intake.decls.clone(), intake.known.clone()),
                 tai,
-                (s.fixed.clone(), store.clone(), exchange.clone()),
+                s.fixed.clone(),
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;
@@ -1344,6 +1338,29 @@ fn command_keys(component: &Value) -> BTreeMap<String, Vec<String>> {
 }
 
 /// The 32 bytes of a `sha256:<hex>` digest.
+/// Opens the fault record at `fault` in the store directory `dir`, logs a
+/// fault an earlier run recorded there, which the reducer halts the
+/// restarted state on, and installs the handler.
+pub(crate) fn fault_record(
+    dir: &std::path::Path,
+) -> Result<(&'static Record, Option<Recorded>), Exit> {
+    let (record, recorded) =
+        Record::open(&dir.join("fault")).map_err(|e| Exit::error(format!("fault record: {e}")))?;
+    if let Some(r) = &recorded {
+        let call = r.call.as_ref().map_or("outside a call".to_owned(), |c| {
+            format!("in {:?} at tick {}", c.stage, c.tick)
+        });
+        log::log(
+            events::FAULT_RECORD,
+            &format!("fault record: {:?} {call}", r.cause),
+            Value::Null,
+        );
+    }
+    let record: &'static Record = Box::leak(Box::new(record));
+    fault::install(record).map_err(|e| Exit::error(format!("fault handler: {e}")))?;
+    Ok((record, recorded))
+}
+
 pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
     let hex = s.strip_prefix("sha256:")?;
     let mut out = [0u8; 32];

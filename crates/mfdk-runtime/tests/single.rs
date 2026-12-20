@@ -1,0 +1,585 @@
+//! A singleton takes commands through its journal: it stamps and applies
+//! a REST command at its tick, and a restart on the same directory
+//! replays the command. A fatal signal in `reduce` or `process` is a child
+//! process that dies of it, restarted on the same directory.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::function::{Config, Counter};
+use common::{STUCK, TIMING, descriptor};
+use mfdk_describe::describe::Domain;
+use mfdk_describe::tick::Outcome;
+use mfdk_replica::exchange::tai_now;
+use mfdk_rt::fault::{Cause, Record, Stage};
+use mfdk_rt::params::{Take, Taker, feed};
+use mfdk_rt::ring::Producer;
+use mfdk_rt::schedule::{Profile, Schedule, Timing};
+use mfdk_runtime::arrivals::Seen;
+use mfdk_runtime::catch::Catch;
+use mfdk_runtime::reducer::{self, Reducer};
+use mfdk_runtime::replica::Live;
+use mfdk_runtime::replica::api::Fixed;
+use mfdk_runtime::single::{Single, Start};
+use mfdk_time::{Harness, IndexMath, Rate};
+use serde_json::{Value, json};
+
+const CONFIG: Config = Config { level: 0 };
+/// Set in a child process to the directory it runs on.
+const CHILD: &str = "MFDK_SINGLE_CHILD";
+/// Set in a child process to `crash`, `crash-process` or `restart`.
+const PHASE: &str = "MFDK_SINGLE_PHASE";
+/// The params on which the lane's `process` aborts the process.
+const ABORT: u64 = 4242;
+/// The params on which the lane's `process` panics.
+const PANICS: u64 = 4343;
+
+fn rate() -> Rate {
+    Rate::new(50, 1).unwrap()
+}
+
+fn http(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, Value) {
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(STUCK)).unwrap();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nhost: api\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+/// A singleton on `dir` serving its API, with its tick loop running from
+/// now, until `stop`, and a lane that runs `process` under the singleton's
+/// catch and reports each tick it did not halt committed.
+struct Running {
+    api: std::net::SocketAddr,
+    /// The params of each tick the lane ran, `None` for one halted.
+    ran: Arc<Mutex<BTreeMap<u64, Option<u64>>>>,
+    stop: &'static AtomicBool,
+    thread: Option<std::thread::JoinHandle<()>>,
+    lane: Option<std::thread::JoinHandle<()>>,
+    first: u64,
+    /// The singleton's command state, shared with its threads.
+    live: Live,
+    /// Whether the singleton took this start as its first.
+    first_start: bool,
+}
+
+fn run(dir: &std::path::Path) -> Running {
+    start(dir, [1; 32], |_| {}).unwrap_or_else(|e| panic!("{}", e.message))
+}
+
+/// The singleton on `dir`, which runs `held` on its API's address in its
+/// start hold: serving, before its leader's first turn.
+fn start(
+    dir: &std::path::Path,
+    hash: [u8; 32],
+    held: impl FnOnce(std::net::SocketAddr),
+) -> Result<Running, mfdk_runtime::exit::Exit> {
+    let descriptor = Box::leak(Box::new(descriptor("stateless")));
+    let var = |name: &str| {
+        Some(match name {
+            "MFDK_STORE" => dir.display().to_string(),
+            "MFDK_API_LISTEN" => "127.0.0.1:0".into(),
+            _ => return None,
+        })
+    };
+    let start = Start {
+        descriptor,
+        timing: mfdk_replica::contact::Timing {
+            w: 0,
+            g: 0,
+            d: 0,
+            ..TIMING
+        },
+        tick_rate: rate(),
+        tau: 20_000_000,
+        config_hash: hash,
+        followed: Vec::new(),
+        // Every request to the command API is the operator's.
+        authenticate: std::sync::Arc::new(|_: &mfdk_api::HeaderMap| {
+            Some(mfdk_replica::entry::Principal {
+                roles: vec!["operator".into()],
+                ..Default::default()
+            })
+        }),
+        fixed: Fixed {
+            config: json!({"level": 0}),
+            inputs: Vec::new(),
+            outputs: vec!["out".into()],
+        },
+    };
+    let mut single = Single::start(start, var)?;
+    let api = single.api.unwrap();
+    held(api);
+    let live = single.commands.clone();
+    let first_start = single.first_start;
+    let timing = Timing {
+        margin: 0,
+        hold: 0,
+        window: 0,
+        compute: 0,
+        jitter: 0,
+    };
+    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
+    let first = Harness.first_index_from(rate(), tai_now() + 200_000_000);
+    let (feeder, taker) = feed();
+    let (told, applied) = mfdk_rt::ring::ring(64);
+    let (catch, committed) = single.catch(applied);
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let reducer = Reducer::<Counter>::new(
+        &single.commands.timeline().lock().unwrap(),
+        &CONFIG,
+        at,
+        &Harness,
+        (feeder, told),
+    )
+    .unwrap();
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let thread = std::thread::spawn(move || {
+        let seen = Mutex::new(Vec::<Seen>::new());
+        let margin = AtomicU64::new(schedule.timing().margin);
+        let ticks = (&schedule, first, &margin);
+        let run = reducer::run_single(reducer, single, &seen, ticks, tai_now, stop);
+        run.unwrap();
+    });
+    let ran = Arc::new(Mutex::new(BTreeMap::new()));
+    let lane = {
+        let ran = ran.clone();
+        let times =
+            Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
+        std::thread::spawn(move || lane(taker, (catch, committed), &times, first, &ran, stop))
+    };
+    Ok(Running {
+        api,
+        ran,
+        stop,
+        thread: Some(thread),
+        lane: Some(lane),
+        first,
+        live,
+        first_start,
+    })
+}
+
+/// The lane's part from tick `first` on: at each tick's start, `process`
+/// runs under `catch` on the tick's params, aborts the process on
+/// [`ABORT`] and panics on [`PANICS`]; each tick neither the reducer nor
+/// the catch halted goes to `committed`. The reducer runs a turn
+/// `mfdk_rt::params::W_ARM_NS` ahead of each tick, so the turns of later ticks have run
+/// by then.
+fn lane(
+    mut taker: Taker<u64>,
+    (mut catch, mut committed): (Catch, Producer<u64>),
+    times: &Schedule<Harness>,
+    first: u64,
+    ran: &Mutex<BTreeMap<u64, Option<u64>>>,
+    stop: &AtomicBool,
+) {
+    let mut armed = catch.arm().unwrap();
+    for k in first.. {
+        let params = loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            match taker.take(k) {
+                Take::Params(p) => break Some(*p),
+                Take::Halted => break None,
+                Take::Uncovered => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let start = times.times(k).unwrap().start;
+        while tai_now() < start {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let done = params.filter(|&p| {
+            let outcome = catch.call(&mut armed, start, || {
+                if p == ABORT {
+                    std::process::abort();
+                }
+                assert_ne!(p, PANICS, "process faults on its params");
+                Outcome::Write
+            });
+            !matches!(outcome, Outcome::Suspect(_))
+        });
+        if done.is_some() {
+            let _ = committed.push(k);
+        }
+        ran.lock().unwrap().insert(k, done);
+    }
+}
+
+impl Running {
+    /// The params of tick `k`, once the lane ran it.
+    fn params(&mut self, k: u64) -> u64 {
+        let deadline = Instant::now() + STUCK;
+        loop {
+            if let Some(ran) = self.ran.lock().unwrap().get(&k) {
+                return ran.unwrap_or_else(|| panic!("tick {k} halted"));
+            }
+            assert!(Instant::now() < deadline, "tick {k} not covered");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn end(mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.thread.take().unwrap().join().unwrap();
+        self.lane.take().unwrap().join().unwrap();
+    }
+}
+
+// A command posted to the singleton's API is stamped, entered in its
+// journal, applied at its tick and answered applied. A singleton started
+// again on the same directory replays it: its first tick runs with the
+// params the command made.
+#[test]
+fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = run(dir.path());
+    let deadline = Instant::now() + STUCK;
+    // Until the leader enabled the command's digest the API answers 409.
+    let (status, record) = loop {
+        let (status, body) = http(first.api, "/api/v1/commands/set", r#"{"args": {"to": 5}}"#);
+        if status != 409 && status != 503 {
+            break (status, body);
+        }
+        assert!(Instant::now() < deadline, "{status} {body}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status, 200, "{record}");
+    assert_eq!(record["status"], "applied", "{record}");
+    assert_eq!(first.params(first.first), 0, "the first tick precedes it");
+    let after = first.first + 100;
+    assert_eq!(first.params(after), 5);
+    first.end();
+    assert!(dir.path().join("journal").metadata().unwrap().len() > 0);
+
+    let mut again = run(dir.path());
+    assert_eq!(again.params(again.first), 5);
+    again.end();
+}
+
+// A command posted in the start hold of a later start, the journal having
+// enabled its digest, waits for a turn that no thread runs yet. The API
+// answers it `not_applied` once its wait passed, so the first turn after
+// the hold drops it rather than committing it.
+#[test]
+fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = run(dir.path());
+    assert_eq!(post(first.api, "set", r#"{"args": {"to": 5}}"#).0, 200);
+    first.end();
+
+    let held = |api| {
+        let (status, body) = http(api, "/api/v1/commands/set", r#"{"args": {"to": 7}}"#);
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["code"], "not_applied", "{body}");
+    };
+    let mut again = start(dir.path(), [1; 32], held).unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(again.params(again.first + 100), 5, "the command committed");
+    again.end();
+}
+
+/// Posts `body` to the command `name` until the leader enabled its digest,
+/// and returns the status and record it answers.
+fn post(api: std::net::SocketAddr, name: &str, body: &str) -> (u16, Value) {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let (status, record) = http(api, &format!("/api/v1/commands/{name}"), body);
+        if status != 409 && status != 503 {
+            return (status, record);
+        }
+        assert!(Instant::now() < deadline, "{status} {record}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// A command that faults `reduce` halts the ticks until the singleton, its
+// own leader, journals the fault Void from its own report. The state is
+// then the one before the command, the ticks run on, and a restart on the
+// same directory replays the Void and does not fault again.
+#[test]
+fn a_fault_in_reduce_is_voided_in_the_journal_and_a_restart_does_not_repeat_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = run(dir.path());
+    let (status, _) = post(first.api, "set", r#"{"args": {"to": 4}}"#);
+    assert_eq!(status, 200);
+    // `at` 3 panics in reduce.
+    post(first.api, "park", r#"{"args": {"at": 3}}"#);
+    assert_eq!(
+        first.params(first.first + 150),
+        4,
+        "the Void let ticks run on"
+    );
+    first.end();
+
+    let mut again = run(dir.path());
+    assert_eq!(
+        again.params(again.first),
+        4,
+        "the replay skips the voided command"
+    );
+    assert_eq!(again.params(again.first + 100), 4);
+    again.end();
+}
+
+// A compaction between a faulting command's write and its reduce keeps
+// the command's entry, so the singleton still journals its Void, and a
+// restart, from the snapshot and the kept entries, replays it.
+#[test]
+fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
+    use mfdk_replica::entry::{Body, Entry};
+    let dir = tempfile::tempdir().unwrap();
+    // Three entries short of a compaction: the first turn's entry that
+    // enables the commands, then set, then park, whose write compacts
+    // before it applies.
+    let (mut journal, _) = mfdk_replica::journal::Journal::open(dir.path()).unwrap();
+    let body = Body::Commands(Vec::new());
+    let empty = (Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body,
+    })
+    .encode()
+    .unwrap();
+    for _ in 0..mfdk_replica::store::SNAPSHOT_ENTRIES - 3 {
+        journal.append(&empty).unwrap();
+    }
+    drop(journal);
+    let mut first = run(dir.path());
+    assert_eq!(post(first.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+    post(first.api, "park", r#"{"args": {"at": 3}}"#);
+    assert_eq!(
+        first.params(first.first + 150),
+        4,
+        "the Void let ticks run on"
+    );
+    first.end();
+    assert!(
+        dir.path().join("journal.snapshot").exists(),
+        "a compaction ran"
+    );
+
+    let mut again = run(dir.path());
+    assert_eq!(
+        again.params(again.first),
+        4,
+        "the replay skips the voided command"
+    );
+    again.end();
+}
+
+// A journal of another booking's config is refused, exit 78, before
+// anything of it is replayed.
+#[test]
+fn a_journal_of_another_config_hash_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path()).end();
+    let refused = start(dir.path(), [2; 32], |_| {}).err().expect("refused");
+    assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
+}
+
+// A journal of another format is refused, exit 78, before anything of it
+// is read: a build reads only its own format, so an older one rolled back
+// to does not misread a newer journal.
+#[test]
+fn a_journal_of_another_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path()).end();
+    let format = dir.path().join("format");
+    assert_eq!(
+        std::fs::read_to_string(&format).unwrap(),
+        mfdk_replica::journal::FORMAT
+    );
+    std::fs::write(&format, "mfdk-singleton-journal 2\n").unwrap();
+    let refused = start(dir.path(), [1; 32], |_| {}).err().expect("refused");
+    assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
+    assert!(
+        refused.message.contains("journal format"),
+        "{}",
+        refused.message
+    );
+}
+
+/// In a child process: a singleton on the directory [`CHILD`] names. In
+/// the `crash` phase it sets the value to 4, then posts the command whose
+/// `reduce` aborts the process; in `crash-process`, the command that sets
+/// the [`ABORT`] value `process` aborts on. In the `restart` phase it runs
+/// on until
+/// the Void let the ticks run on, then starts again without the fault
+/// record, from the journal alone. Returns false in the parent.
+fn child() -> bool {
+    let Some(dir) = std::env::var_os(CHILD) else {
+        return false;
+    };
+    let dir = Path::new(&dir);
+    // No core file: the child dies on purpose.
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `none` is a valid rlimit.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) }, 0);
+    // A stuck child dies of SIGALRM instead of hanging the case.
+    // SAFETY: alarm only schedules the signal.
+    unsafe { libc::alarm(180) };
+    let mut single = run(dir);
+    let phase = std::env::var(PHASE).unwrap();
+    if phase.starts_with("crash") {
+        assert_eq!(post(single.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+        assert_eq!(single.params(single.first + 100), 4);
+        match phase.as_str() {
+            "crash" => post(single.api, "park", r#"{"args": {"at": 5}}"#),
+            _ => post(
+                single.api,
+                "set",
+                &format!(r#"{{"args": {{"to": {ABORT}}}}}"#),
+            ),
+        };
+        std::thread::sleep(STUCK);
+    } else {
+        let ran = single.params(single.first + 150);
+        assert_eq!(ran, 4, "the Void let ticks run on");
+        single.end();
+        std::fs::remove_file(dir.join("fault")).unwrap();
+        let mut replayed = run(dir);
+        let first = replayed.first;
+        assert_eq!(replayed.params(first), 4, "the journal holds the Void");
+        replayed.end();
+    }
+    std::process::exit(0);
+}
+
+/// Runs case `name` as a child in phase `phase` on `dir`: the signal it
+/// died of, if one killed it.
+fn spawn(name: &str, dir: &Path, phase: &str) -> Option<i32> {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, dir)
+        .env(PHASE, phase)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.signal().is_none() {
+        assert_eq!(out.status.code(), Some(0), "{phase}: {stderr}");
+    }
+    out.status.signal()
+}
+
+// A command whose `reduce` aborts the process is recorded in the fault
+// record beside the journal before the process dies. The restart replays
+// the journal, halts on the record before the command applies again, and
+// journals the fault Void the singleton decides as its own leader: the
+// value stays 4, the ticks run on, and a start from the journal alone
+// does not apply the command either.
+#[test]
+fn a_crash_in_reduce_is_recorded_and_the_restart_voids_the_command() {
+    if child() {
+        return;
+    }
+    let name = "a_crash_in_reduce_is_recorded_and_the_restart_voids_the_command";
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(spawn(name, dir.path(), "crash"), Some(libc::SIGABRT));
+    let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
+    let recorded = recorded.expect("the crash is recorded");
+    assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
+    let call = recorded.call.expect("in a call");
+    assert_eq!((call.stage, call.count), (Stage::Reduce, 1));
+    assert_eq!(spawn(name, dir.path(), "restart"), None, "no crash again");
+}
+
+// A tick whose `process` aborts the process is recorded in the fault
+// record with the command the tick applied, by the singleton's catch on
+// its tick thread. The restart halts that tick and the ticks after it,
+// journals the fault Void of the command as its own leader, and the ticks
+// run on with the state from before it: the restart does not die again.
+#[test]
+fn a_crash_in_process_is_recorded_and_the_restart_halts_its_tick() {
+    if child() {
+        return;
+    }
+    let name = "a_crash_in_process_is_recorded_and_the_restart_halts_its_tick";
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        spawn(name, dir.path(), "crash-process"),
+        Some(libc::SIGABRT)
+    );
+    let recorded = Record::open(&dir.path().join("fault")).unwrap().1;
+    let recorded = recorded.expect("the crash is recorded");
+    assert_eq!(recorded.cause, Cause::Signal(libc::SIGABRT));
+    let call = recorded.call.expect("in a call");
+    assert_eq!((call.stage, call.count), (Stage::Process, 1));
+    assert_eq!(spawn(name, dir.path(), "restart"), None, "no crash again");
+}
+
+// The state kept from before each tick that applied commands goes once
+// the lane committed the tick: after many applying ticks, nothing older
+// than the ticks still to run is kept.
+#[test]
+fn the_states_kept_for_applying_ticks_go_once_they_are_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = run(dir.path());
+    for to in 1..=20 {
+        let body = format!(r#"{{"args": {{"to": {to}}}}}"#);
+        assert_eq!(post(s.api, "set", &body).0, 200);
+    }
+    assert_eq!(s.params(s.first + 200), 20);
+    s.params(s.first + 210);
+    let unprocessed = s.live.timeline().lock().unwrap().unprocessed();
+    assert_eq!(unprocessed, None, "a committed tick's state is still kept");
+    s.end();
+}
+
+// A tick whose `process` panics runs after the reducer's turns for the
+// ticks after it, which run W_ARM_NS ahead. The state kept from before
+// the tick goes only once the lane committed the tick, so it is still
+// there when the fault arrives: the singleton voids the command as its
+// own leader, and the ticks run on with the state from before it.
+#[test]
+fn a_fault_in_process_after_the_next_turn_still_voids_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = run(dir.path());
+    assert_eq!(post(s.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+    assert_eq!(s.params(s.first + 60), 4);
+    let panics = format!(r#"{{"args": {{"to": {PANICS}}}}}"#);
+    assert_eq!(post(s.api, "set", &panics).0, 200);
+    assert_eq!(s.params(s.first + 250), 4, "the Void restored the state");
+    s.end();
+}
+
+// A singleton whose journal held records at its start is on a later
+// start, as a replica whose store held records is, and its held lane is
+// ready at once; one on an empty journal is on its first start and waits
+// for its followed inputs.
+#[test]
+fn a_journal_with_records_makes_a_later_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = run(dir.path());
+    assert!(first.first_start, "an empty journal is a first start");
+    assert_eq!(post(first.api, "set", r#"{"args": {"to": 4}}"#).0, 200);
+    assert_eq!(first.params(first.first + 60), 4);
+    first.end();
+    let again = run(dir.path());
+    assert!(
+        !again.first_start,
+        "a journal with records is a later start"
+    );
+    again.end();
+}

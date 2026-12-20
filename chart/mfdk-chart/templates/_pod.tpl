@@ -141,6 +141,9 @@ spec:
           value: {{ include "mfdk.markerName" . }}
         {{- if $replicated }}
         {{- include "mfdk.replicaEnv" . | nindent 8 }}
+        {{- else }}
+        - name: MFDK_STORE
+          value: /var/lib/mfdk/store
         {{- end }}
         - name: MFDK_STATEFULSET
           value: {{ include "mfdk.name" . }}
@@ -148,11 +151,9 @@ spec:
         - name: MFDK_WITNESS_STATEFULSET
           value: {{ include "mfdk.witnessName" . }}
         {{- end }}
-        {{- if $replicated }}
         - name: MFDK_API_LISTEN
           value: "0.0.0.0:8080"
         {{- with include "mfdk.authEnv" . | trim }}{{ . | nindent 8 }}{{- end }}
-        {{- end }}
         - name: MFDK_MODE
           value: {{ $mode | quote }}
         - name: MFDK_ENGINES
@@ -201,8 +202,8 @@ spec:
         {{- if $replicated }}
         - {name: peer-ca, mountPath: /etc/mfdk/peer-ca, readOnly: true}
         - {name: peer-tls, mountPath: /etc/mfdk/peer-tls, readOnly: true}
-        {{- with include "mfdk.authMounts" . | trim }}{{ . | nindent 8 }}{{- end }}
         {{- end }}
+        {{- with include "mfdk.authMounts" . | trim }}{{ . | nindent 8 }}{{- end }}
         - {name: mxl, mountPath: /run/mxl}
   volumes:
     {{- if and (not $replicated) .Values.mfdk.profile.persistent }}
@@ -225,8 +226,8 @@ spec:
       secret: {secretName: {{ include "mfdk.caName" . }}}
     - name: peer-tls
       secret: {secretName: {{ include "mfdk.tlsName" . }}}
-    {{- with include "mfdk.authVolumes" . | trim }}{{ . | nindent 4 }}{{- end }}
     {{- end }}
+    {{- with include "mfdk.authVolumes" . | trim }}{{ . | nindent 4 }}{{- end }}
     - name: mxl
       {{- if .Values.mxl.csi.enabled }}
       csi:

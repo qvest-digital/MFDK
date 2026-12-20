@@ -1,0 +1,481 @@
+//! A singleton's control plane: its own leader in a log of one.
+//!
+//! Commands take the replicated path with no quorum. The leader of
+//! [`mfdk_replica::leader`] stamps each against a contact core of one voter,
+//! its processed end the start of the tick being run. Every entry, a
+//! command's or an observation of an input, is appended to the
+//! [`Journal`] and `fdatasync`ed before it is applied to the timeline
+//! and before its command is answered. A restart replays the journal into
+//! the timeline, from its snapshot when it has one. A fatal signal in
+//! `reduce` is written to a fault record beside the journal, which the
+//! restart halts on.
+//!
+//! The singleton's tick thread runs `process` under a [`Catch`], as a
+//! replica's does, and [`Single::caught`] plays the decider's part off RT:
+//!
+//! ```text
+//! tick thread                          reducer thread, each tick
+//!   enter the call in the fault record   faults -> Commands::halt(Process)
+//!   process; a panic -> faults ring      committed ticks -> processed, and
+//! lane                                     the record cleared past its fault
+//!   a committed tick -> committed ring   halt intervals -> HaltView
+//! ```
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mfdk_obs::log::{self, events};
+use mfdk_replica::admission::to_enable;
+use mfdk_replica::contact::{Contact, Timing};
+use mfdk_replica::decide::Stage;
+use mfdk_replica::entry::{Body, CommandDigest, CommandId, Decls, Entry, Stamp};
+use mfdk_replica::exchange::tai_now;
+use mfdk_replica::journal::Journal;
+use mfdk_replica::leader::{Forward, Leader};
+use mfdk_replica::net::CommandCall;
+use mfdk_replica::observe::{Liveness, Observed};
+use mfdk_replica::stamp::Lead;
+use mfdk_replica::state::State;
+use mfdk_replica::timeline::Commands;
+use mfdk_rt::fault::{Record, Recorded};
+use mfdk_rt::halt::{HaltView, Halts};
+use mfdk_rt::ring::{Consumer, Producer, ring};
+use mfdk_time::{IndexMath, Rate};
+use openraft::{CommittedLeaderId, LogId};
+use serde_json::Value;
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::arrivals::{Seen, own, records};
+use crate::catch::{Applied, Catch, Payload};
+use crate::exit::Exit;
+use crate::replica::api::{self, Alone, Fixed};
+use crate::replica::{Live, digest, exit, fault_record};
+
+/// What a singleton's log starts from.
+pub struct Start<'a> {
+    pub descriptor: &'a Value,
+    /// The timing the contact core holds, and the tick rate and least lead
+    /// the stamp starts from.
+    pub timing: Timing,
+    pub tick_rate: Rate,
+    pub tau: u64,
+    /// The booking's config hash: a journal of another one is refused.
+    pub config_hash: [u8; 32],
+    /// The inputs an output takes its geometry from.
+    pub followed: Vec<u16>,
+    pub authenticate: mfdk_api::Authenticate,
+    /// What the API's view holds beside the state.
+    pub fixed: Fixed,
+}
+
+pub struct Single {
+    pub commands: Live,
+    /// The fault record beside the journal, which a fatal signal in a
+    /// `reduce` call the reducer thread entered writes before the process
+    /// exits.
+    pub record: &'static Record,
+    /// The fault the record held at start, which the reducer halts the
+    /// replayed state on.
+    pub recorded: Option<Recorded>,
+    journal: Journal,
+    liveness: Liveness,
+    leader: Option<Leader>,
+    contact: Contact,
+    calls: mpsc::Receiver<CommandCall>,
+    own: mpsc::Sender<CommandCall>,
+    parked: BTreeMap<CommandId, oneshot::Sender<Result<Stamp, Forward>>>,
+    known: Vec<(String, CommandDigest)>,
+    decls: Decls,
+    applied: Arc<AtomicU64>,
+    me: u64,
+    lead: (Rate, u64),
+    /// The entries from the oldest command whose tick is not yet
+    /// processed, by index: what a fault Void looks its command up in.
+    log: Vec<(u64, Entry)>,
+    /// Whether this is the singleton's first start: its journal and its
+    /// snapshot held no records. Only a first start waits for its followed
+    /// inputs before it is ready, as a replica's does.
+    pub first_start: bool,
+    /// The side of the tick thread's catch, once [`Single::catch`] made it.
+    side: Option<Side>,
+    /// Serves the command API; none without `MFDK_API_LISTEN`.
+    runtime: Option<Runtime>,
+    /// Where the command API listens, with `MFDK_API_LISTEN` set.
+    pub api: Option<std::net::SocketAddr>,
+}
+
+/// What [`Single::caught`] takes from the tick thread and the lane.
+struct Side {
+    /// The ticks `process` panicked at, with the panics' payloads.
+    faults: Consumer<(u64, Payload)>,
+    /// The ticks the lane committed, by index.
+    committed: Consumer<u64>,
+    /// The halt the tick thread reads.
+    view: Arc<HaltView>,
+    /// The tick of the fault the record held at start, until a tick at or
+    /// after it commits; 0 for a fault in no call.
+    recorded: Option<u64>,
+}
+
+/// Binds the journal in `dir` to the config hash `hash`: written once, then
+/// checked at every start.
+fn bind(dir: &std::path::Path, hash: &[u8; 32]) -> Result<(), Exit> {
+    let file = dir.join("config");
+    let io = |e: std::io::Error| Exit::error(format!("journal config {}: {e}", file.display()));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    match std::fs::read(&file) {
+        Ok(found) if found == hash => Ok(()),
+        Ok(_) => Err(exit(mfdk_replica::Error::ConfigHash { of: "journal" })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Synced on both sides of the rename, so a crash leaves no
+            // empty config beside a kept journal.
+            let tmp = dir.join("config.tmp");
+            let mut out = std::fs::File::create(&tmp).map_err(io)?;
+            std::io::Write::write_all(&mut out, hash).map_err(io)?;
+            out.sync_all().map_err(io)?;
+            std::fs::rename(&tmp, &file).map_err(io)?;
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(io)
+        }
+        Err(e) => Err(io(e)),
+    }
+}
+
+fn at(index: u64) -> LogId<u64> {
+    LogId::new(CommittedLeaderId::new(1, 0), index)
+}
+
+impl Single {
+    /// Opens the journal in `MFDK_STORE` and replays it into the
+    /// timeline, opens the fault record there and installs its handler,
+    /// then serves the command API when `MFDK_API_LISTEN` is set.
+    pub fn start(start: Start<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Single, Exit> {
+        let dir =
+            PathBuf::from(var("MFDK_STORE").ok_or_else(|| Exit::refused("MFDK_STORE is not set"))?);
+        let component = &start.descriptor["components"][0];
+        let known: BTreeMap<String, CommandDigest> = component["commands"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, c)| Some((name.clone(), digest(c["digest"].as_str()?)?)))
+            .collect();
+        let decls = api::decls(component);
+        let mut commands = Commands::new(known.clone(), start.config_hash, decls.clone());
+        commands.follow(start.followed.clone());
+        bind(&dir, &start.config_hash)?;
+        let (record, recorded) = fault_record(&dir)?;
+        let (journal, found) = Journal::open(&dir).map_err(|e| {
+            let message = format!("journal {}: {e}", dir.display());
+            // A journal of another format is refused, as a store's is.
+            match e.kind() {
+                std::io::ErrorKind::Unsupported => Exit::refused(message),
+                _ => Exit::error(message),
+            }
+        })?;
+        let first_start =
+            found.snapshot.is_none() && found.entries.is_empty() && found.retained.is_empty();
+        if let Some((index, state)) = &found.snapshot {
+            commands.install(state, Some(at(*index))).map_err(exit)?;
+        }
+        let mut log = Vec::new();
+        for (index, body) in &found.retained {
+            log.push((*index, Entry::decode(body).map_err(exit)?));
+        }
+        for (index, body) in &found.entries {
+            commands.apply(at(*index), Some(body)).map_err(exit)?;
+            log.push((*index, Entry::decode(body).map_err(exit)?));
+        }
+        log::log(
+            events::JOURNAL_REPLAYED,
+            &format!("journal replayed: {} entries", found.entries.len()),
+            serde_json::json!({
+                "entries": found.entries.len(),
+                "snapshot": found.snapshot.as_ref().map(|(i, _)| i),
+            }),
+        );
+        let me = mfdk_replica::draw();
+        let (own, calls) = mpsc::channel(1024);
+        let mut single = Single {
+            commands: Live::new(commands),
+            record,
+            recorded,
+            applied: Arc::new(AtomicU64::new(journal.last())),
+            journal,
+            liveness: Liveness::new(start.tau),
+            leader: None,
+            contact: Contact::alone(me, start.timing),
+            calls,
+            own,
+            parked: BTreeMap::new(),
+            known: known.into_iter().collect(),
+            decls,
+            me,
+            lead: (start.tick_rate, start.timing.lead_min()),
+            log,
+            first_start,
+            side: None,
+            runtime: None,
+            api: None,
+        };
+        if let Some(addr) = var("MFDK_API_LISTEN") {
+            single.serve(&addr, &start, &var)?;
+        }
+        Ok(single)
+    }
+
+    fn serve(
+        &mut self,
+        addr: &str,
+        start: &Start<'_>,
+        var: &impl Fn(&str) -> Option<String>,
+    ) -> Result<(), Exit> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("single-api")
+            .enable_all()
+            .build()
+            .map_err(|e| Exit::error(format!("api runtime: {e}")))?;
+        let listener = std::net::TcpListener::bind(addr)
+            .and_then(|l| l.set_nonblocking(true).map(|()| l))
+            .map_err(|e| Exit::refused(format!("MFDK_API_LISTEN {addr}: {e}")))?;
+        let _entered = runtime.enter();
+        let listener = tokio::net::TcpListener::from_std(listener)
+            .map_err(|e| Exit::refused(format!("MFDK_API_LISTEN {addr}: {e}")))?;
+        self.api = listener.local_addr().ok();
+        let descriptor = start.descriptor;
+        let component = &descriptor["components"][0];
+        let digest = var("MFDK_DESCRIPTOR_DIGEST").unwrap_or_default();
+        let name = component["name"].as_str().unwrap_or_default();
+        let api = mfdk_api::Api::new(descriptor, name, &digest, start.authenticate.clone())
+            .map_err(Exit::refused)?;
+        let types = descriptor["types"].as_object().cloned().unwrap_or_default();
+        let served = api::Served::new(
+            self.route(),
+            self.commands.clone(),
+            (&component["state"]["type"], &types),
+            (self.decls.clone(), self.known.clone()),
+            tai_now,
+            start.fixed.clone(),
+        )
+        .map(Arc::new)
+        .map_err(Exit::refused)?;
+        let drained = served.clone();
+        runtime.spawn(async move { drained.drain().await });
+        runtime.spawn(mfdk_api::serve(listener, Arc::new(api), served));
+        self.runtime = Some(runtime);
+        Ok(())
+    }
+
+    /// The route the command API reaches this log by.
+    pub fn route(&self) -> Alone {
+        Alone {
+            me: self.me,
+            own: self.own.clone(),
+            applied: self.applied.clone(),
+        }
+    }
+
+    /// The observations applied so far.
+    pub fn observed(&self) -> Observed {
+        self.commands.get().observed().clone()
+    }
+
+    /// The catch of the tick thread, which reads the commands each tick
+    /// applies from `applied`, and where the lane hands over the index of
+    /// each tick it committed. A full ring drops the report, and a later
+    /// one covers it.
+    pub fn catch(&mut self, applied: Consumer<Applied>) -> (Catch, Producer<u64>) {
+        let (fault, faults) = ring(4);
+        let (committed, reports) = ring(64);
+        // A tick the catch skipped is Suspect, which the lane never
+        // commits, so only the committed ticks are processed.
+        let (skips, _) = ring(1);
+        let view = Arc::new(HaltView::default());
+        let catch = Catch::new(self.record, view.clone(), (fault, skips), applied);
+        let recorded = self.recorded.as_ref();
+        self.side = Some(Side {
+            faults,
+            committed: reports,
+            view,
+            recorded: recorded.map(|f| f.call.as_ref().map_or(0, |c| c.tick)),
+        });
+        (catch, committed)
+    }
+
+    /// The decider's part for the tick thread, off RT: takes each fault
+    /// `process` raised into the commands as a halt, lets the states kept
+    /// for each committed tick go and clears the fault record once a tick
+    /// at or after its fault committed, then publishes the halt.
+    /// `start_of` gives a tick's start from its index.
+    pub fn caught(&mut self, start_of: impl Fn(u64) -> Option<u64>) {
+        let Some(side) = self.side.as_mut() else {
+            return;
+        };
+        let mut c = self.commands.get();
+        let mut taken = None;
+        while let Some((at, payload)) = side.faults.pop() {
+            drop(payload);
+            c.halt(Stage::Process, at, None);
+            taken = Some(at);
+        }
+        while let Some(start) = side.committed.pop().and_then(&start_of) {
+            if c.halts(start) {
+                continue;
+            }
+            c.processed(start);
+            if side.recorded.is_some_and(|at| start >= at) {
+                side.recorded = None;
+                if let Err(e) = self.record.clear() {
+                    log::log(
+                        events::FAULT_RECORD_NOT_CLEARED,
+                        &format!("fault record not cleared: {e}"),
+                        Value::Null,
+                    );
+                }
+            }
+        }
+        side.view.publish(Halts::new(c.halt_intervals()), taken);
+    }
+
+    /// Appends `entry`, applies it, and compacts the journal when it is
+    /// due. The entry is on disk before it applies.
+    fn write(&mut self, entry: &Entry) -> Result<u64, Exit> {
+        let bytes = entry
+            .encode()
+            .map_err(|_| Exit::error("an entry is too large"))?;
+        let index = (self.journal.append(&bytes))
+            .map_err(|e| Exit::error(format!("journal append: {e}")))?;
+        let mut commands = self.commands.get();
+        commands.apply(at(index), Some(&bytes)).map_err(exit)?;
+        self.applied.store(index, Ordering::Relaxed);
+        self.contact.note_commit(at(index));
+        self.log.push((index, entry.clone()));
+        if self.journal.due() {
+            // A fault can still fall on a command whose tick is not
+            // processed, and its Void needs the command's entry.
+            let keep = commands.unprocessed();
+            (self.journal.compact(&commands.encode(), keep))
+                .map_err(|e| Exit::error(format!("journal compact: {e}")))?;
+            self.log.retain(|(i, _)| keep.is_some_and(|k| *i >= k));
+        }
+        Ok(index)
+    }
+
+    /// Appends and applies the observations of `seen`, taken at `now`, to
+    /// apply at `start`: `InputLiveness` once an input's readability held
+    /// against its state for the hold, `InputFlow` and `InputHistory` as a
+    /// set of one engine enters them.
+    pub fn observe(&mut self, seen: &[Seen], now: u64, start: u64) -> Result<(), Exit> {
+        let bodies: Vec<Body> = {
+            let commands = self.commands.get();
+            let observed = commands.observed();
+            let mut bodies: Vec<Body> = (0..)
+                .zip(seen)
+                .filter_map(|(input, s)| {
+                    let live = observed.live_at(input, start);
+                    let live = self.liveness.observe(input, live, Some(s.readable), now)?;
+                    Some(Body::InputLiveness {
+                        input,
+                        live,
+                        apply_ns: start,
+                    })
+                })
+                .collect();
+            let records: Vec<_> = records(seen).into_iter().map(|r| (0, r)).collect();
+            let own = |input, digest| own(seen, input, digest);
+            bodies.extend(observed.input_entries(&records, 1, own, start));
+            bodies
+        };
+        for body in bodies {
+            let entry = Entry {
+                e_ns: start,
+                floor_ns: 0,
+                body,
+            };
+            self.write(&entry)?;
+        }
+        Ok(())
+    }
+
+    /// One turn of the leader at `now`, the tick starting at `start` being
+    /// the one the state is reduced through: stamps what arrived, writes
+    /// the entries and answers each command with its stamp.
+    pub fn turn<M: IndexMath>(&mut self, math: &M, start: u64, now: u64) -> Result<(), Exit> {
+        self.contact.set_processed(Some(start), None);
+        let mut leader = self.leader.take().unwrap_or_else(|| {
+            Leader::new(
+                Lead::new(math, self.lead.0, self.lead.1),
+                self.decls.clone(),
+            )
+        });
+        while let Ok(call) = self.calls.try_recv() {
+            let id = call.envelope.id;
+            match leader.receive(call.envelope) {
+                Ok(()) => {
+                    self.parked.insert(id, call.answer);
+                }
+                Err(r) => {
+                    let _ = call.answer.send(Err(Forward::Refused(r)));
+                }
+            }
+        }
+        // A command its turn comes too late for, as one posted in the
+        // start hold before any turn runs: the API answered it
+        // `not_applied`, so it must not commit.
+        let wait = (api::WAIT - api::UNQUEUE_MARGIN).as_nanos() as u64;
+        for id in leader.unqueue(now.saturating_sub(wait)) {
+            self.answer(id, Err(Forward::NotLeading));
+        }
+        let announced = [self.known.as_slice()];
+        let enable = to_enable(
+            self.commands.get().admission().enabled(),
+            announced.iter().copied(),
+        );
+        let turn = (leader.queued() || !enable.is_empty()).then(|| {
+            let commands = self.commands.get();
+            let next = self.journal.last() + 1;
+            let admission = commands.admission();
+            leader.turn(math, &mut self.contact, admission, &announced, 1, next, now)
+        });
+        let mut written = Ok(());
+        for (id, why) in turn.iter().flat_map(|t| &t.refused) {
+            self.answer(*id, Err(Forward::Refused(*why)));
+        }
+        for entry in turn.into_iter().flat_map(|t| t.entries) {
+            match self.write(&entry) {
+                Ok(index) => leader.written(math, index, &entry, now),
+                Err(e) => {
+                    written = Err(e);
+                    break;
+                }
+            }
+            if let Body::Commands(commands) = &entry.body {
+                for (envelope, stamp) in commands {
+                    self.answer(envelope.id, Ok(*stamp));
+                }
+            }
+        }
+        // A fault of the state on a command: the leader of one decides its
+        // Void from its own report, as a lockstep leader does, and the
+        // journaled verdict moves every replay past the entry.
+        self.contact.set_fault(self.commands.get().fault());
+        let (verdicts, _) = leader.faults(math, &mut self.contact, &self.log, |_, _| true, 1, now);
+        for entry in verdicts {
+            if written.is_ok() {
+                written = self.write(&entry).map(drop);
+            }
+        }
+        self.leader = Some(leader);
+        written
+    }
+
+    fn answer(&mut self, id: CommandId, answer: Result<Stamp, Forward>) {
+        if let Some(tx) = self.parked.remove(&id) {
+            let _ = tx.send(answer);
+        }
+    }
+}
