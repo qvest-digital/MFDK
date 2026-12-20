@@ -73,6 +73,12 @@ snapshot also holds the commands still pending at its boundary, so the
 reducer applies each command once. A stored state that does not decode
 refuses the start, exit 78.
 
+The reducer constructs `Default` once, before the lane's start tick is
+chosen, and holds that state for its life: a state loaded from an empty
+product, at the start or on a reset, is a copy of it, so a reset never
+constructs one on a running lane. A large `Default` state takes its
+memory once more.
+
 A snapshot install on a running engine, and the restore after a fault
 Void, replace the timeline's state and pending commands. The reducer
 then loads that state and reduces it again one tick boundary at a time,
