@@ -34,6 +34,9 @@ a part works; reference pages list what it holds.
 - [`mfdk check`](reference/check.md): a function's checks in one run,
   the steps and their ids, the results and the report, the exit codes,
   and the merge of the CI cells' reports.
+- [Kind runner](reference/kind.md): the scratch kind cluster of a
+  checkout, the function releases and their handle, the kind cases and
+  their report.
 
 ## Run it
 
