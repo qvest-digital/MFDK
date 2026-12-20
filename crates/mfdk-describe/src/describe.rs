@@ -790,7 +790,7 @@ impl DomainDecl {
         self
     }
 
-    /// Ticks in flight, 1 to 3; 1 unless given.
+    /// Ticks in flight, 1 or 2; 1 unless given.
     pub fn depth(&mut self, depth: u8) -> &mut Self {
         self.depth = depth;
         self
@@ -830,8 +830,8 @@ impl DomainDecl {
         let compute = self
             .compute_us
             .ok_or_else(|| DescribeError::new(&at, "a domain needs compute_us"))?;
-        if !(1..=3).contains(&self.depth) {
-            return Err(DescribeError::new(&at, "depth is 1 to 3"));
+        if !(1..=2).contains(&self.depth) {
+            return Err(DescribeError::new(&at, "depth is 1 or 2"));
         }
         if self.params_pool_bytes == 0 {
             return Err(DescribeError::new(
@@ -2986,6 +2986,26 @@ mod tests {
         let err = domain.render(Rational::new(50, 1), 1).unwrap_err();
         assert_eq!(err.at, "/components/0/domains/");
         assert_eq!(err.reason, "an empty name");
+    }
+
+    // Depth 3 is refused: above depth 1 a discrete tick computes within
+    // tau - w at any depth, so a third tick in flight adds latency and
+    // no compute.
+    #[test]
+    fn a_domain_at_depth_3_is_refused() {
+        let render = |depth| {
+            let mut d = Describe::default();
+            let domain = d
+                .domain(Domain::new("video"))
+                .rate(Rate::lit(50, 1))
+                .compute_us(1_000)
+                .depth(depth);
+            domain.render(Rational::new(50, 1), 1)
+        };
+        assert!(render(2).is_ok());
+        let err = render(3).unwrap_err();
+        assert_eq!(err.at, "/components/0/domains/video");
+        assert_eq!(err.reason, "depth is 1 or 2");
     }
 
     /// A parameter set with `channels`, an integer of 1 to 16, and `gain`,

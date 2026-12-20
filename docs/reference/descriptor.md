@@ -218,7 +218,7 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
 - a state type without `#[mfdk(version = N)]`, or whose `{}` decodes to
   something other than its `Default`;
 - no clock domain or more than one, a domain without rate or
-  `computeUs`, a depth outside 1 to 3, a rate parameter that is not a
+  `computeUs`, a depth outside 1 or 2, a rate parameter that is not a
   `Rational`, a params pool or state bound of zero bytes, or an
   `ahead.maxMs` of 0;
 - a block, a geometry dimension, a channel count or a cardinality
@@ -347,8 +347,7 @@ tick is committed or withheld, at the latest at the withhold instant
 [due(k)](../concepts/contact.md#the-fence) + K + D + w. Tick k + 1 is
 fenced by `due(k + 1) + K + D`, so it computes within tau - w at every
 depth above 1: at 25/1 a discrete domain is allowed 32 ms of compute at
-depth 2 and at depth 3 alike, and depth 3 adds a tick of latency only.
-The time f from the end of the
+depth 2. The time f from the end of the
 compute to the fence is taken at its bound w. An audio commit returns
 once the block is in the ring, so audio keeps K + D and f = 0. J, the
 wake jitter, and the staging copy are measured where the function

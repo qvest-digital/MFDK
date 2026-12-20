@@ -185,7 +185,7 @@ typedef struct mfdk_domain_desc {
     mfdk_rational rate; /* the rate when rate_param is NULL */
     uint32_t block; /* grains or samples per tick; 0: 1 */
     mfdk_exec exec;
-    uint32_t depth; /* ticks in flight, 1 to 3; 0: 1 */
+    uint32_t depth; /* ticks in flight, 1 or 2; 0: 1 */
     uint32_t compute_us; /* p99.99 compute per tick */
     uint64_t params_pool_max_bytes; /* 0: the MFDK's default */
 } mfdk_domain_desc;
