@@ -464,23 +464,37 @@ fn spawn_slow(b: &process::Booking, ms: u64) -> (std::process::Child, mpsc::Rece
 /// The tick the lane of the engine whose `lines` these are starts from:
 /// that of the last lane it says it built or kept before it is ready and
 /// not withdrawn, writing what the set writes, with its builds and the
-/// line that gave the tick.
-fn starts_from(lines: &mpsc::Receiver<String>) -> (u64, usize, String) {
+/// line that gave the tick, or before a decision diverges the lane, with
+/// the line that says so. A diverged lane withholds until a resync
+/// replaces its state, so it is not ready before then. Err with its exit
+/// line where the engine exits first.
+fn starts_from(lines: &mpsc::Receiver<String>) -> Result<(u64, usize, String), String> {
     let (mut first, mut ready, mut withdrawn, mut builds) = (None, false, false, 0);
-    let mut path = String::new();
+    let (mut path, mut said) = (String::new(), String::new());
+    let deadline = Instant::now() + STUCK;
     loop {
-        let line = said_line(lines, "mfdk: ");
+        let line = match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if line.starts_with("mfdk: ") => line,
+            Ok(_) => continue,
+            Err(e) => panic!("no start, {e}; it said:\n{said}"),
+        };
+        said.push_str(&format!("{line}\n"));
+        if line.starts_with("mfdk: exit ") {
+            return Err(line);
+        }
         match line.as_str() {
             "mfdk: ready" | "mfdk: not ready" => ready = line == "mfdk: ready",
             "mfdk: withdrawn" | "mfdk: resumed" => withdrawn = line == "mfdk: withdrawn",
             _ => {}
         }
-        if ready && !withdrawn {
-            return (first.expect("no lane built"), builds, path);
-        }
         builds += usize::from(line.starts_with(BUILDS));
-        if let Some(tick) = start_line(&line) {
-            (first, path) = (Some(tick), line);
+        first = start_line(&line).or(first);
+        let diverged = line.starts_with(DIVERGED);
+        if start_line(&line).is_some() || diverged {
+            path = line;
+        }
+        if ready && !withdrawn || diverged {
+            return Ok((first.expect("no lane built"), builds, path));
         }
     }
 }
@@ -543,25 +557,35 @@ fn refused_after_start(
 /// Asserts that every engine's member flow holds the same grain at each of
 /// a second of grains, from the newest one engine `k` wrote, that every
 /// engine wrote valid: an engine whose read of the input missed a grain
-/// writes that grain invalid.
-fn same_grains(mxl: &Path, k: usize) {
+/// writes that grain invalid. Err where an engine exited past its
+/// catch-up budget.
+fn same_grains(mxl: &Path, k: usize, engines: &mut Engines) -> Result<(), String> {
     // SAFETY: the path holds the domain runtime's libmxl.
     let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
     let domain = Domain::open(&libmxl, mxl).unwrap();
-    let readers: Vec<_> = (0..3)
-        .map(|k| {
-            let reader = domain.reader(&member_flow_id(FLOW, k), Format::Video, rate());
-            reader.unwrap()
-        })
-        .collect();
-    let from = readers[k].head().unwrap();
     let deadline = Instant::now() + STUCK;
+    // An engine's member flow goes when it exits.
+    let readers = loop {
+        let readers: Result<Vec<_>, _> = (0..3)
+            .map(|k| domain.reader(&member_flow_id(FLOW, k), Format::Video, rate()))
+            .collect();
+        match readers {
+            Ok(readers) => break readers,
+            Err(e) => {
+                exited(engines)?;
+                assert!(Instant::now() < deadline, "no member flow: {e:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    let from = readers[k].head().unwrap();
     let mut compared = 0;
     for k in from.. {
         if compared == SECOND {
-            return;
+            break;
         }
         while !readers.iter().all(|r| r.head().is_ok_and(|h| h >= k)) {
+            exited(engines)?;
             assert!(
                 Instant::now() < deadline,
                 "{compared} grains valid on every engine"
@@ -574,6 +598,136 @@ fn same_grains(mxl: &Path, k: usize) {
         if let Some(grains) = grains {
             assert!(grains.iter().all(|g| *g == grains[0]), "grain {k}");
             compared += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Err where an engine exited past its catch-up budget, a stall of the
+/// host; any other exit fails.
+fn exited(engines: &mut Engines) -> Result<(), String> {
+    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let said: String = lines.iter().map(|l| l + "\n").collect();
+            return Err(stalled(k, status.code(), &said));
+        }
+    }
+    Ok(())
+}
+
+/// What a stall of the host that ended engine `k` past its catch-up
+/// budget, its exit `code` after it said `said`, is reported as; any
+/// other exit fails.
+fn stalled(k: usize, code: Option<i32>, said: &str) -> String {
+    let stalled = process::past_budget(code, said, false, false);
+    assert!(stalled, "engine {k} exited {code:?}; it said last:\n{said}");
+    format!("engine {k} exited past its catch-up budget")
+}
+
+/// The start tick of the record a start line names: the record a lane
+/// built or kept is for, or the one a decision moved the lane to.
+fn record_of(line: &str) -> Option<u64> {
+    let handed = line.strip_prefix("mfdk: the lane handed over starts at tick ");
+    let built = line
+        .split_once(" tick ")
+        .and_then(|(_, t)| t.split_once(", from tick "));
+    handed.or(built.map(|b| b.0)).and_then(|t| t.parse().ok())
+}
+
+/// The line an engine logs as a decision moves the record past its lane.
+const DIVERGED: &str = "mfdk: the record moved after the lane started";
+
+/// Each engine's start line from `paths` on, read until every engine's
+/// names the latest record or says its lane diverged: a decision that
+/// moves the record moves a lane yet to start to the record's start tick
+/// and diverges one that started (docs/concepts/runtime.md, the lane).
+/// A diverged engine's later lines, up to its resync, are left unread.
+/// Err where an engine exited past its catch-up budget.
+fn on_one_record(engines: &mut Engines, mut paths: Vec<String>) -> Result<Vec<String>, String> {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let records: Vec<_> = paths.iter().map(|l| record_of(l)).collect();
+        let latest = records.iter().max().copied().flatten();
+        let on = |k: usize| paths[k].starts_with(DIVERGED) || records[k] == latest;
+        if latest.is_some() && (0..3).all(on) {
+            return Ok(paths);
+        }
+        assert!(Instant::now() < deadline, "not on one record: {paths:#?}");
+        for (k, (path, (child, lines))) in paths.iter_mut().zip(&mut engines.0).enumerate() {
+            if path.starts_with(DIVERGED) {
+                continue;
+            }
+            for line in lines.try_iter() {
+                if line.starts_with("mfdk: exit ") {
+                    return Err(stalled(k, child.wait().unwrap().code(), &line));
+                }
+                if line.starts_with(DIVERGED) || start_line(&line).is_some() {
+                    *path = line;
+                }
+                if path.starts_with(DIVERGED) {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Stops every engine for `stop` once one of them says a line starting
+/// with `line`, and hands each engine's lines read until then back ahead
+/// of the rest.
+fn stop_after(engines: &mut Engines, line: &str, stop: Duration) {
+    let deadline = Instant::now() + STUCK;
+    let mut said: Vec<Vec<String>> = vec![Vec::new(); 3];
+    'said: loop {
+        assert!(
+            Instant::now() < deadline,
+            "no engine said {line:?}: {said:#?}"
+        );
+        for (k, (_, lines)) in engines.0.iter().enumerate() {
+            for l in lines.try_iter() {
+                let seen = l.starts_with(line);
+                said[k].push(l);
+                if seen {
+                    break 'said;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    for signal in [libc::SIGSTOP, libc::SIGCONT] {
+        for (child, _) in &engines.0 {
+            // SAFETY: kill reads its two integer arguments.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        }
+        if signal == libc::SIGSTOP {
+            thread::sleep(stop);
+        }
+    }
+    for ((_, lines), said) in engines.0.iter_mut().zip(said) {
+        let (tx, rx) = mpsc::channel();
+        for l in said {
+            tx.send(l).unwrap();
+        }
+        let rest = std::mem::replace(lines, rx);
+        thread::spawn(move || rest.into_iter().try_for_each(|l| tx.send(l)));
+    }
+}
+
+/// Ends each engine with a SIGTERM: each exits 0, or exited past its
+/// catch-up budget before the SIGTERM reached it, a stall of the host
+/// once the test's checks passed. Any other exit fails.
+fn end(engines: &mut Engines) {
+    for (child, _) in &engines.0 {
+        // SAFETY: kill reads its two integer arguments.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    }
+    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
+        let code = process::wait(child, Duration::from_secs(25));
+        if code != Some(0) {
+            // The engine exited, so its stdout is at its end.
+            let said: String = lines.iter().map(|l| l + "\n").collect();
+            stalled(k, code, &said);
         }
     }
 }
@@ -697,28 +851,139 @@ fn an_engine_whose_build_fails_holds_opening_until_it_builds() {
 // line names the record's tick and the tick the lane starts from.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
-fn lanes_built_late_everywhere_start_at_the_restamped_tick() {
+fn lanes_built_late_everywhere_build_on_the_restamped_record() {
     let set = set("slow-all", [SOURCE; 3]);
     let mxl = set.dir.join("mxl");
-    let engines = set.engines.iter().map(|b| spawn_slow(b, 1500));
+    let engines = set.engines.iter().map(|b| spawn_slow(b, SLOW_MS));
     let mut engines = Engines(engines.collect());
     for (_, lines) in &engines.0 {
         listening(lines);
     }
     let _sources = Sources::start(&mxl);
-    let starts: Vec<_> = engines.0.iter().map(|(_, l)| starts_from(l)).collect();
-    let paths: Vec<&str> = starts.iter().map(|s| s.2.as_str()).collect();
-    let record = |line: &str| {
-        let (_, tick) = line.split_once(" tick ")?;
-        tick.split_once(", from tick ")?.0.parse::<u64>().ok()
-    };
-    let records: Vec<Option<u64>> = paths.iter().map(|l| record(l)).collect();
-    assert!(records[0].is_some(), "{paths:#?}");
-    assert!(records.iter().all(|r| *r == records[0]), "{paths:#?}");
-    assert!(starts.iter().all(|s| Some(s.0) >= records[0]), "{paths:#?}");
-    let last = (0..3).max_by_key(|&k| starts[k].0).unwrap();
-    same_grains(&mxl, last);
-    engines.end();
+    on_the_restamped_record(&set, &mut engines).unwrap();
+    end(&mut engines);
+}
+
+// As above, with every engine stopped once the leader restamps, for
+// longer than that restamp's lead of 2 s. An engine stopped before it
+// learned of the restamp's commit learns of it past its start; where
+// every engine did, the leader restamps it again, while an engine may
+// already have started on the first restamp at its next tick. The
+// second restamp moves that lane to its start tick, or diverges it
+// where the lane started. A diverged engine leaves to resync, is
+// started again as its StatefulSet would, and its fresh incarnation
+// joins: every engine then writes the same grains. An attempt a stall
+// of the host spoiled, an engine ended past its catch-up budget, proves
+// nothing: the test logs it and tries again on a new set, three
+// attempts at most.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn lanes_restamped_again_end_on_the_latest_record() {
+    let restamped = "mfdk: restamped the building flow of input 0: restamp 1,";
+    for attempt in 0..3 {
+        let set = set(&format!("slow-again-{attempt}"), [SOURCE; 3]);
+        let mxl = set.dir.join("mxl");
+        let engines = set.engines.iter().map(|b| spawn_slow(b, SLOW_MS));
+        let mut engines = Engines(engines.collect());
+        for (_, lines) in &engines.0 {
+            listening(lines);
+        }
+        let _sources = Sources::start(&mxl);
+        stop_after(&mut engines, restamped, Duration::from_millis(2500));
+        match on_the_restamped_record(&set, &mut engines) {
+            Ok(()) => return end(&mut engines),
+            Err(stall) => eprintln!("attempt {attempt} spoiled by a stall: {stall}"),
+        }
+    }
+    panic!("three attempts in a row saw a stall");
+}
+
+/// How long the state of the engines that build late takes to construct.
+const SLOW_MS: u64 = 1500;
+
+/// Asserts that every engine of `set`, its lane built late, ends on the
+/// latest record or diverged, each lane starting at or after its record's
+/// start tick, and that, once each diverged engine resynced and joined
+/// again, the lanes write the same grains from the start that came last.
+/// Err where an engine exited past its catch-up budget.
+fn on_the_restamped_record(set: &Set, engines: &mut Engines) -> Result<(), String> {
+    let mut paths = Vec::new();
+    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
+        match starts_from(lines) {
+            Ok(start) => paths.push(start.2),
+            Err(exit) => return Err(stalled(k, child.wait().unwrap().code(), &exit)),
+        }
+    }
+    let paths = on_one_record(engines, paths)?;
+    let records: Vec<_> = paths.iter().map(|l| record_of(l)).collect();
+    let starts: Vec<_> = paths.iter().map(|l| start_line(l)).collect();
+    assert!(
+        records.iter().zip(&starts).all(|(r, s)| s >= r),
+        "{paths:#?}"
+    );
+    let diverged: Vec<usize> = (0..3).filter(|&k| paths[k].starts_with(DIVERGED)).collect();
+    let mut starts = starts;
+    for (k, start) in resynced(set, engines, &diverged)? {
+        starts[k] = Some(start);
+    }
+    let last = (0..3).max_by_key(|&k| starts[k]).unwrap();
+    same_grains(&set.dir.join("mxl"), last, engines)
+}
+
+/// Starts each engine of `diverged` again once it exits to resync, as its
+/// StatefulSet would, and waits until its fresh incarnation joined: each
+/// one's ordinal and the tick its lane then starts from. Resyncs pass the
+/// departure gate one at a time, each once the engine before joined
+/// again, so every diverged engine is tended at once. Err where an engine
+/// exited past its catch-up budget.
+fn resynced(
+    set: &Set,
+    engines: &mut Engines,
+    diverged: &[usize],
+) -> Result<Vec<(usize, u64)>, String> {
+    let deadline = Instant::now() + STUCK;
+    let mut said = vec![String::new(); 3];
+    let mut left = diverged.to_vec();
+    while !left.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "no resync of {left:?}: {said:#?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+        for k in left.clone() {
+            let (child, lines) = &mut engines.0[k];
+            let status = child.try_wait().unwrap();
+            // An exited engine's stdout is at its end, so this returns.
+            let now: Vec<String> = match status {
+                Some(_) => lines.iter().collect(),
+                None => lines.try_iter().collect(),
+            };
+            now.iter().for_each(|l| said[k] += &format!("{l}\n"));
+            let Some(status) = status else {
+                continue;
+            };
+            let (code, said) = (status.code(), &said[k]);
+            if !process::past_budget(code, said, false, true)
+                || process::past_budget(code, said, false, false)
+            {
+                return Err(stalled(k, code, said));
+            }
+            // Without the slow build: a fresh incarnation that builds slowly
+            // exits past its catch-up budget at its start tick, a known bug.
+            engines.0[k] = spawn_slow(&set.engines[k], 0);
+            left.retain(|&j| j != k);
+        }
+    }
+    let mut starts = Vec::new();
+    for &k in diverged {
+        let (child, lines) = &mut engines.0[k];
+        match starts_from(lines) {
+            Ok((_, _, path)) if path.starts_with(DIVERGED) => panic!("engine {k} diverged again"),
+            Ok((start, _, _)) => starts.push((k, start)),
+            Err(exit) => return Err(stalled(k, child.wait().unwrap().code(), &exit)),
+        }
+    }
+    Ok(starts)
 }
 
 // One engine whose state takes 1.5 s to construct builds its lane past
@@ -739,11 +1004,11 @@ fn a_lane_built_late_on_one_engine_joins_the_others() {
     let starts: Vec<u64> = engines
         .0
         .iter()
-        .map(|(_, lines)| starts_from(lines).0)
+        .map(|(_, lines)| starts_from(lines).unwrap().0)
         .collect();
     assert!(starts[2] >= starts[0], "{starts:?}");
-    same_grains(&mxl, 2);
-    engines.end();
+    same_grains(&mxl, 2, &mut engines).unwrap();
+    end(&mut engines);
 }
 
 // Engines whose state takes 5 s to construct miss the building entry's
@@ -811,7 +1076,7 @@ fn a_flow_entered_while_lanes_build_meets_the_started_lanes() {
                 "{def}"
             );
         }
-        engines.end();
+        end(&mut engines);
         return;
     }
     panic!("three attempts in a row saw a stall");
