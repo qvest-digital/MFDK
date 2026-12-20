@@ -94,6 +94,10 @@ component!(Pinned, |d: &mut Describe| {
 component!(Lockstep, |d: &mut Describe| {
     d.profile(Profile::lockstep());
 });
+component!(Ahead, |d: &mut Describe| {
+    d.domain(TICK).ahead_ms(40);
+    d.profile(Profile::per_booking(Mode::Lockstep));
+});
 component!(TwoW, |d: &mut Describe| {
     d.profile(Profile::per_booking(Mode::TwoPlusWitness));
 });
@@ -367,6 +371,37 @@ fn the_timing_keys_enter_the_config_hash_and_only_offered_ones_start() {
     let default = booked(json!({"raiseMs": 1})).unwrap();
     assert_eq!(default.replica.unwrap().config_hash, hash);
     refused(booked(json!({"aheadMs": 5})), "parameters.json: timing");
+}
+
+// A set writes no earlier than the clock in this version: an engine
+// configured to write ahead is refused by the start check, before it
+// starts its control plane, reaches a peer or reads the bootstrap marker,
+// while a singleton takes the write-ahead and an engine at the clock
+// starts.
+#[test]
+fn an_engine_configured_to_write_ahead_is_refused_before_its_set() {
+    let engine = |ahead: u64| {
+        let mut pod = Pod::of::<Ahead>().engine("n", 3, "1");
+        let redundancy = json!({"enabled": true, "witness": false});
+        let timing = json!({"aheadMs": ahead});
+        pod.write(
+            "parameters.json",
+            json!({"redundancy": redundancy, "timing": timing}),
+        );
+        pod.check::<Ahead>()
+    };
+    let why = "a replicated set writes no earlier than the clock in this version";
+    refused(engine(20), why);
+    assert!(engine(0).unwrap().replica.is_some());
+    let mut singleton = Pod::of::<Ahead>();
+    let redundancy = json!({"enabled": false, "witness": false});
+    singleton.write(
+        "parameters.json",
+        json!({"redundancy": redundancy, "timing": {"aheadMs": 20}}),
+    );
+    let started = singleton.check::<Ahead>().unwrap();
+    assert_eq!(started.timing["aheadMs"], 20);
+    assert!(started.replica.is_none());
 }
 
 // The input lateness histogram is off unless the parameters turn it on,

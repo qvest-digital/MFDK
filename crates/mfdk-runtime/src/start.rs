@@ -197,6 +197,11 @@ pub fn check<F: Component>(
     let hash = config_hash(&descriptor, &values, &redundancy, &timing, &families);
     let replica = match selected {
         "singleton" => None,
+        _ if timing["aheadMs"].as_u64().is_some_and(|ms| ms > 0) => {
+            return Err(Exit::refused(
+                "timing.aheadMs: a replicated set writes no earlier than the clock in this version",
+            ));
+        }
         _ => Some(replica(
             &var,
             &descriptor,

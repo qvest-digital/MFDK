@@ -409,18 +409,19 @@ declares `ahead: {maxMs}` with `.ahead_ms(ms)`, in C
 | Key | Offered | Change | Default |
 |---|---|---|---|
 | `raiseMs` | a component with an output | `breaking` | 1: the raise allowance in ms an output's member flows publish beside its starting write lateness; 0 allows no raise |
-| `aheadMs` | a domain declaring `ahead` | `breaking` | 0: how far ahead of the clock the domain writes, at most `ahead.maxMs` |
+| `aheadMs` | a domain declaring `ahead` | `breaking` | 0: how far ahead of the clock the domain writes, at most `ahead.maxMs`; a singleton only ([writing ahead](../concepts/scheduler.md#writing-ahead)) |
 | `inputs.<entry>.offset` | every input | `breaking` | the declared `offset.initial`, in input grains, at least 0 |
 | `inputs.<entry>.floorMs` | every input | `roll` | the declared `margin.floorMs`, else none |
 
 `<entry>` is an input's name, or a family's name for every member of the
 family; no key names one member. `aheadMs` above the declared
 `ahead.maxMs` is refused. A component has one clock domain, so it has
-at most one `ahead.maxMs`. The config hash takes the `breaking` keys and
-the declared `ahead.maxMs`, each only where it differs from its
-baseline: `raiseMs` 1, `aheadMs` 0, no `ahead.maxMs`, each offset 0. A
-change of any of them, or of a declared offset, books the function
-again rather than rolling it, and a booking at the baseline hashes as
+at most one `ahead.maxMs`. The config hash takes the `breaking` keys,
+each only where it differs from its baseline: `raiseMs` 1, `aheadMs` 0,
+each offset 0. The declared `ahead.maxMs` only bounds `aheadMs`, so a
+domain that newly declares `ahead`, configured at 0, keeps its hash. A
+change of a key, or of a declared offset, starts a new instance of the
+function rather than rolling it, and timing at the baseline hashes as
 one made before the timing keys existed. A set booked before them whose
 component declares a non-zero initial offset hashes anew once: its
 upgrade halts at exit 78 on the first restarted pod, and the operator

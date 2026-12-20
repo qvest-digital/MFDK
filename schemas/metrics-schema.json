@@ -351,6 +351,16 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_output_write_ahead_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "How far ahead of the clock the domain writes, fixed at the start",
+      "labels": {},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_raise_refused_total",
       "type": "counter",
       "unit": "",
@@ -404,8 +414,8 @@
       "name": "mfdk_replica_start_held",
       "type": "gauge",
       "unit": "",
-      "help": "1 while the start is held for the reason, 0 otherwise",
-      "labels": {"reason": ["inputs_pending", "lane_building"]},
+      "help": "1 while the start is held for the reason, 0 otherwise; ring_short: an output's ring bound is below the domain's write-ahead",
+      "labels": {"reason": ["inputs_pending", "lane_building", "ring_short"]},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
       "since": "0.1.0"

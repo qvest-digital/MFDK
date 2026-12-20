@@ -2051,6 +2051,25 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         self.overlong
     }
 
+    /// Each output's readable history in indices of its flow, as a reader
+    /// reaches it ([`Reader::depth`]) in the ring the flow was created or
+    /// opened with, which its writer holds from then on. Off RT, before a
+    /// host runs the lane.
+    pub fn depths(&mut self) -> Vec<u64> {
+        self.outputs
+            .iter()
+            .map(|output| {
+                // SAFETY: no thread runs the lane yet: `&mut self` is an
+                // exclusive borrow, and the outputs are shared with no
+                // other thread before a host runs.
+                match &unsafe { output.writing() }.writer {
+                    Writer::Grains(w) => w.depth(),
+                    Writer::Samples(w) => w.depth(),
+                }
+            })
+            .collect()
+    }
+
     /// Writes every page of the lane's own slots and fills once, off RT,
     /// before the memory lock, so their first use on the tick thread takes
     /// no page fault: each input's constant, each output's scratch slots,

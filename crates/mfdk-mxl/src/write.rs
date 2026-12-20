@@ -103,6 +103,17 @@ impl<'d, 'l> GrainWriter<'d, 'l> {
         &self.config
     }
 
+    /// The indices of the flow's readable history up to its head,
+    /// `grainCount - 1` grains, as [`Reader::depth`](crate::read::Reader::depth)
+    /// reaches it: known from the config the flow was created or opened
+    /// with.
+    pub fn depth(&self) -> u64 {
+        // SAFETY: both variants of the union are plain integers, so any
+        // bytes are a valid value; a grain flow's hold the discrete one.
+        let grains = unsafe { self.config.__bindgen_anon_1.discrete }.grainCount;
+        u64::from(grains).saturating_sub(1)
+    }
+
     /// The last index committed, valid or INVALID.
     pub fn last(&self) -> Option<u64> {
         self.last
@@ -356,6 +367,13 @@ impl<'d, 'l> SampleWriter<'d, 'l> {
 
     pub fn config(&self) -> &mxlFlowConfigInfo {
         &self.config
+    }
+
+    /// The indices of the flow's readable history up to its head,
+    /// `bufferLength / 2` samples, as [`Reader::depth`](crate::read::Reader::depth)
+    /// reaches it.
+    pub fn depth(&self) -> u64 {
+        self.ring / 2
     }
 
     /// The exclusive end of the last range committed.

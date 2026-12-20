@@ -4269,3 +4269,47 @@ fn after_a_backward_step_the_tick_thread_idles_a_period_at_a_time() {
         "a singleton's scheduler counts its steps"
     );
 }
+
+// An output's ring depth is known once its lane is built, from the
+// config its writer created the flow with, and is what a reader of the
+// flow reaches: a grain flow's and a sample flow's alike. The write-ahead
+// check reads it once, so an unknown depth would hold a start for good.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn an_output_ring_depth_is_known_once_its_lane_is_built() {
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let hz = Rate::new(48000, 1).unwrap();
+    let video = (
+        rate(),
+        1,
+        false,
+        output(Fill::None),
+        Format::Video,
+        "depth-video",
+    );
+    let audio = (hz, 480, true, audio_output(), Format::Audio, "depth-audio");
+    for (rate, block, continuous, out, format, name) in [video, audio] {
+        let dir = domain_dir(&libmxl, name);
+        let domain = Domain::open(&libmxl, &dir.0).unwrap();
+        let probe = Domain::open(&libmxl, &dir.0).unwrap();
+        let schedule = Schedule::new(
+            math,
+            rate,
+            block,
+            1,
+            continuous,
+            Profile::Singleton,
+            timing(),
+        )
+        .unwrap();
+        let first = schedule.first_tick(math.now(), 20 * MS).unwrap();
+        let (_feeder, taker) = params(&schedule, first, u64::MAX, math.now());
+        let id = out.def.id.clone();
+        let (mut lane, _reports, _end) =
+            Lane::new(&domain, schedule, 1, first, taker, vec![], vec![out], None).unwrap();
+        let reader = probe.reader(&id, format, rate).unwrap();
+        assert_eq!(lane.depths(), vec![reader.depth().unwrap()], "{name}");
+        assert!(lane.depths()[0] > 0, "{name}");
+    }
+}

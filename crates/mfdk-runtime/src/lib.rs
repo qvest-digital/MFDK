@@ -551,10 +551,32 @@ fn record(
     raise: u64,
     inputs: &[InputSpec],
 ) -> Option<TimingRecord> {
-    let write = i64::try_from(lateness.write.checked_add(raise)?).ok()?;
-    let earliest = i64::try_from(lateness.earliest).ok()?;
+    let write = lateness.write.checked_add(i64::try_from(raise).ok()?)?;
     let shifts = inputs.iter().map(|i| (i.name.clone(), i.offset)).collect();
-    Some(((write, earliest), shifts))
+    Some(((write, lateness.earliest), shifts))
+}
+
+/// The first output, of `histories` ns readable each, whose ring bound is
+/// below the write-ahead of `schedule`, and that bound: a reference reader
+/// at the domain's tick period, with the table's w, the clock guard
+/// `guard` and the writer jitter J_w, reads further behind the clock than
+/// the ring holds.
+fn ring_short<M: IndexMath>(
+    schedule: &Schedule<M>,
+    guard: u64,
+    histories: &[u64],
+) -> Option<(usize, u64)> {
+    histories.iter().enumerate().find_map(|(o, history)| {
+        let bound = mfdk_rt::schedule::ring_bound(
+            *history,
+            schedule.tick_ns(),
+            replica::W_NS,
+            guard,
+            replica::J_W,
+            schedule.catch_up_ns(),
+        );
+        (schedule.ahead() > bound).then_some((o, bound))
+    })
 }
 
 /// The end of a tick `report` says was committed, T(i+1), and how long
@@ -573,13 +595,14 @@ fn commit_lateness<M: IndexMath>(schedule: &Schedule<M>, report: &Report) -> Opt
     Some((end, written as i64 - end as i64))
 }
 
-/// The earliest commit at margin `m` less one tick period, in ns: `M + K
-/// - tau`, K read from the schedule's tick at `now`.
+/// The earliest commit at margin `m` less one tick period, in ns:
+/// `M + K - X - tau`, K read from the schedule's tick at `now` and X the
+/// write-ahead in force.
 fn commit_edge<M: IndexMath>(schedule: &Schedule<M>, m: u64, now: u64) -> i64 {
     let k = schedule
         .times(schedule.tick_from(now))
         .map_or(0, |t| t.earliest - t.due);
-    m as i64 + k as i64 - schedule.tick_ns() as i64
+    m as i64 + k as i64 - schedule.ahead() as i64 - schedule.tick_ns() as i64
 }
 
 /// The lane of a booking from tick `first`, at `depth`, of `block`
@@ -1142,6 +1165,14 @@ where
         let in_force = r.commands.get().observed().timing_at(math.now());
         let _ = schedule.raise_margin(in_force.map_or(m, |t| t.m));
     }
+    // A singleton writes ahead of the clock by the configured aheadMs, within
+    // the declared maximum and fixed for its life; the start check refused
+    // one for a replica.
+    let ahead = ahead_ns(&booking.timing);
+    schedule
+        .write_ahead(ahead)
+        .map_err(|_| Exit::refused(format!("domain {name}: write-ahead past the timeline")))?;
+    obs.write_ahead(ahead);
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
     let discrete: Vec<bool> = declared.iter().map(|out| !audio(out)).collect();
@@ -1650,6 +1681,32 @@ where
     let replay_schedule = schedule;
     let (lane, mut reports, opener_end) = built_lane;
     let mut lane = lane.with_members(booking.members.clone());
+    // Written ahead, every output's ring must hold what a reference reader
+    // reads behind the clock; where one does not, nothing is written.
+    if ahead > 0 {
+        // Every output runs at the domain's rate.
+        let histories: Vec<u64> = (lane.depths().into_iter())
+            .map(|n| math.time_of(rate, n) - math.time_of(rate, 0))
+            .collect();
+        let guard = replica::guard(&booking.descriptor);
+        if let Some((o, bound)) = ring_short(&replay_schedule, guard, &histories) {
+            let name = &booking.outputs[o].name;
+            obs.set_lifecycle("starting");
+            obs.ring_short();
+            log(
+                events::REPLICA_START_HELD,
+                &format!(
+                    "output {name}: ring bound {} us below the write-ahead {} us: \
+                     not writing until stopped",
+                    bound / 1000,
+                    ahead / 1000
+                ),
+                json!({"reason": "ring_short", "output": name, "ring_ns": bound, "ahead_ns": ahead}),
+            );
+            while wait_signal(signals, POLL).is_none() {}
+            return Ok(Exit::clean());
+        }
+    }
     // The lane's own buffers are written, then locked. The inputs open
     // after the lock, so it holds none of their flows' mappings, and each
     // input's readable history is mapped as it opens.
@@ -3794,6 +3851,39 @@ mod tests {
             );
             assert_eq!(floor_source(false, configured, None), None);
         }
+    }
+
+    // A domain written X ahead commits each tick X earlier against its
+    // end, and the edge the commit margin is taken above moves with it: a
+    // commit at the earliest instant sits one tick period above the edge
+    // at any X.
+    #[test]
+    fn the_commit_edge_follows_the_write_ahead() {
+        const MS: u64 = 1_000_000;
+        let mut s = singleton(0);
+        for x in [0, 30 * MS] {
+            s.write_ahead(x).unwrap();
+            let t = s.times(50).unwrap();
+            let edge = commit_edge(&s, s.timing().margin, t.start);
+            let earliest = t.earliest as i64 - t.end as i64;
+            assert_eq!(earliest - edge, s.tick_ns() as i64, "X {x}");
+        }
+    }
+
+    // At 50p, 180 ms readable leaves 47.8 ms to write ahead: 47.8 ms
+    // starts, 48 ms holds on the first output too short, and a 1 ms guard
+    // leaves 10 ms more.
+    #[test]
+    fn a_start_holds_on_the_first_ring_too_short_for_its_write_ahead() {
+        const MS: u64 = 1_000_000;
+        let mut s = singleton(0);
+        let us = 1000;
+        let rings = [200 * MS, 180 * MS];
+        s.write_ahead(47_800 * us).unwrap();
+        assert_eq!(ring_short(&s, 6 * MS, &rings), None);
+        s.write_ahead(48 * MS).unwrap();
+        assert_eq!(ring_short(&s, 6 * MS, &rings), Some((1, 47_800 * us)));
+        assert_eq!(ring_short(&s, MS, &rings), None);
     }
 
     // A singleton's margin is its largest input floor less the input's
