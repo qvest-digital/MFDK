@@ -314,6 +314,11 @@ pub struct Replica {
     /// start, and for slot 0 the bootstrap marker created by it. Only a
     /// first start waits for its followed inputs before it is ready.
     pub(crate) first_start: bool,
+    /// Whether this start is the set's first: slot 0 on an empty store
+    /// that created the bootstrap marker. Every other start joins a set
+    /// that may run already, a replaced pod's included, as nothing it
+    /// holds tells it otherwise.
+    pub starts: bool,
     /// Slot 0 on an empty store that found the bootstrap marker or holds
     /// a restart ballot: the set started before, so it does not start it
     /// again and waits, in no
@@ -654,6 +659,7 @@ impl Replica {
             seen: Mutex::default(),
             built,
             first_start: fresh && !emptied,
+            starts,
             departure: Set {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,

@@ -1045,9 +1045,10 @@ where
     };
     let passes = |input: u16, digest: u64, def: &str| refusal(input, digest, def).is_none();
     // The set's first start refuses an input whose flow holds less history
-    // than its reader needs at the starting M; a later start refuses it
-    // from the log, as `Absent`.
-    if replica.as_ref().is_none_or(|(r, _)| r.first_start) {
+    // than its reader needs at the starting M; any other start, a joiner
+    // on an empty store included, refuses it from the log, as `Absent`:
+    // exiting, a joiner would only start again into the same refusal.
+    if replica.as_ref().is_none_or(|(r, _)| r.starts) {
         let m = replica.as_ref().map_or(m, |(_, t)| t.m);
         inputs::history_short(&inputs, inputs::Fit::new(&schedule, m), |spec| {
             let (reader, at, def) = mfdk_rt::lane::reader(&domain, spec, rate, block).ok()?;
