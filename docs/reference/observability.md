@@ -317,7 +317,7 @@ itself, so the scrape renames none.
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
-| `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait, it keeps that floor for the instance's life, whether its flow arrives later or never; start the function fresh once the upstream runs |
+| `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
 

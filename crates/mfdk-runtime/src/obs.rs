@@ -649,7 +649,7 @@ impl Obs {
         self.lifecycle.get()
     }
 
-    /// Sets each input's floor source, in the instance's order: where its
+    /// Sets each input's floor source, in the order of the inputs: where its
     /// margin floor comes from. `None` leaves an input's unset, as for one
     /// whose flow is not known yet.
     pub fn set_floor_sources(&self, sources: &[Option<&str>]) {
@@ -1690,9 +1690,9 @@ mod tests {
             let series = |s| format!("mfdk_input_floor_source{{input=\"in\",source=\"{s}\"}}");
             assert_eq!(value(&text, &series("default")), 1.0);
             assert_eq!(value(&text, &series("flow")), 0.0);
-            let mut configured = status.clone();
-            configured["inputs"][0]["floorSource"] = "unknown".into();
-            assert!(!schema.is_valid(&configured));
+            let mut other = status.clone();
+            other["inputs"][0]["floorSource"] = "configured".into();
+            assert!(!schema.is_valid(&other));
             // A replica names its sign-in mode, one the schema lists.
             let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
             assert_eq!(status.get("auth").cloned(), auth, "{status:#}");

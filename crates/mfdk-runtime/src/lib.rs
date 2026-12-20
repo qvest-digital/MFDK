@@ -464,8 +464,7 @@ fn recorded(observed: &Observed) -> Option<Record> {
 /// later start, and a replica only while in majority `contact`, so that
 /// an install completes.
 fn held_ready(waits: Option<Instant>, now: Instant, contact: bool) -> bool {
-    const START_WAIT: Duration = Duration::from_secs(120);
-    waits.is_none_or(|started| now.duration_since(started) >= START_WAIT) && contact
+    waits.is_none_or(|started| now.duration_since(started) >= INPUTS_WAIT) && contact
 }
 
 /// The record a replica's lane is handed over on, `live` its command
@@ -934,6 +933,8 @@ where
                 let absent = absent.iter().map(|n| json!({"name": n, "cause": "absent"}));
                 obs.hold_start(Some(obs::Hold::InputsPending(absent.collect())));
                 obs.set_lifecycle("held");
+                let clock = ClockStatus::read(&math).ok();
+                obs.publish_status(false, clock, 0, (threads.strict, threads.require_fifo));
                 signalled = wait_signal(signals, PUBLISH);
                 signalled.is_none() && Instant::now() < deadline
             },
@@ -2615,7 +2616,8 @@ fn inputs(
         .collect()
 }
 
-/// How long a first read waits for the inputs' flows.
+/// The first start's wait: how long a first read waits for the inputs'
+/// flows, and a followed input holds readiness.
 const INPUTS_WAIT: Duration = Duration::from_secs(120);
 
 /// The starting margin: the largest floor of the inputs at clock guard `g`
@@ -2623,8 +2625,8 @@ const INPUTS_WAIT: Duration = Duration::from_secs(120);
 /// gives it, and the names of the inputs on the default floor. While some
 /// are not there, `wait` waits with their names and returns false once the
 /// wait is over; a followed input still absent then takes no floor, as the
-/// lane waits for it, and any other the default floor, its configured one or
-/// `max(2 periods, 12 ms)`.
+/// lane waits for it, and any other the default floor, its configured one
+/// or `max(2 periods, 12 ms)`.
 fn starting_margin(
     inputs: &[InputSpec],
     followed: &[u16],
@@ -3671,11 +3673,6 @@ mod tests {
         assert_eq!(record(lateness, u64::MAX, &specs), None);
     }
 
-    // A singleton's margin is its largest input floor less the input's
-    // offset: floorMs as declared, auto two periods and at least 12 ms,
-    // each period one index at the input's rate, an audio input's its
-    // flow's. An audio input whose flow is absent at start adds nothing:
-    // at the domain's 50/1 it would add two 20 ms periods.
     // The first read takes each input's floor from its flow: it reads
     // again while one is absent, and once the wait is over a followed
     // input still absent takes no floor and any other its default, two
@@ -3714,8 +3711,10 @@ mod tests {
         let g = replica::G_NS;
         for (n, w, followed, want) in [
             (5, 30, true, 64_200_000),
+            (5, -50, true, 0),
             (5, -50, false, 400 * MS),
             (120, 30, true, 64_200_000),
+            (120, -50, true, 0),
             (120, -50, false, 16_666_666),
         ] {
             let rate = Rate::new(n, 1).unwrap();
@@ -3763,6 +3762,11 @@ mod tests {
         assert_eq!(floor_source(false, None), None);
     }
 
+    // A singleton's margin is its largest input floor less the input's
+    // offset: floorMs as declared, auto two periods and at least 12 ms,
+    // each period one index at the input's rate, an audio input's its
+    // flow's. An audio input whose flow is absent at start adds nothing:
+    // at the domain's 50/1 it would add two 20 ms periods.
     #[test]
     fn the_margin_is_the_largest_input_floor_past_its_offset() {
         let mut d = ported();
