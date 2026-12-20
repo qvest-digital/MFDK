@@ -17,7 +17,7 @@ on:
         type: string
         default: ""
       image:
-        description: The image repository; empty, ghcr.io/<owner>/<repository> in lower case.
+        description: The image repository on ghcr.io, which the workflow signs in to with the run's token; empty, ghcr.io/<owner>/<repository> in lower case.
         type: string
         default: ""
       builder:
@@ -86,6 +86,7 @@ jobs:
           IMAGE: ${{ inputs.image }}
           BUILDER: ${{ inputs.builder }}
           VERSION: ${{ inputs.version }}
+          LOCAL: ${{ inputs.local-registry }}
         run: |
           set -eu
           platforms=$(jq -c '.platforms.values' mfdk.descriptor.json)
@@ -105,6 +106,10 @@ jobs:
           fi
           function=$(jq -r '.function.name' mfdk.descriptor.json)
           image=${IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}
+          if [ "$LOCAL" != true ] && [[ "$image" != ghcr.io/* ]]; then
+            echo "::error::$image is not on ghcr.io, the only registry the workflow signs in to"
+            exit 1
+          fi
           builder=${BUILDER:-$(sed -n 's/^ARG BUILDER=//p' Dockerfile)}
           if [ -z "$builder" ]; then
             echo "::error::no builder image: the Dockerfile has no ARG BUILDER default"
@@ -249,6 +254,12 @@ jobs:
             fi
             digest=$(crane digest --tarball "$archive")
             crane push "$archive" "$IMAGE@$digest"
+            # Before the tag names an index over it.
+            got=$(crane config "$IMAGE@$digest" | jq -r '"\(.os)/\(.architecture)"')
+            if [ "$got" != "$platform" ]; then
+              echo "::error::the image for $platform is $got"
+              exit 1
+            fi
             refs+=(-m "$IMAGE@$digest")
           done
           index=$(crane index append "${refs[@]}" -t "$IMAGE:$VERSION" | tail -n 1)
