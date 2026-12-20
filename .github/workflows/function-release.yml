@@ -205,8 +205,9 @@ jobs:
       change: ${{ steps.change.outputs.change }}
       attested: ${{ steps.attest-chart.outcome == 'success' }}
     env:
-      # Attestations need a public repository on every GitHub plan, and an
-      # OIDC token, which a pull request from a fork does not get.
+      # A private repository on a GitHub plan without attestations, and a
+      # pull request from a fork, which gets no OIDC token, skip them; the
+      # run does not tell the plan, so every private repository skips.
       ATTEST: ${{ github.event.repository.visibility == 'public' && !github.event.pull_request.head.repo.fork }}
       CRANE_VERSION: v0.22.1
       IMAGE: ${{ inputs.local-registry && format('localhost:5000/{0}', needs.setup.outputs.image) || needs.setup.outputs.image }}
@@ -261,8 +262,8 @@ jobs:
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
       # Before anything is pushed. The previous release is the highest v*
-      # tag below the one released; a dropped command needs a major
-      # version.
+      # tag below the one released; a changed or dropped command needs a
+      # major version.
       - id: change
         name: Compare with the previous release
         working-directory: ${{ inputs.directory }}

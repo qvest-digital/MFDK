@@ -705,18 +705,10 @@ pub fn lock(
     pins: &BTreeMap<String, ExtensionPin>,
 ) -> Result<Value, serde_json::Error> {
     let parsed: Value = serde_json::from_slice(descriptor)?;
-    let commands: Map<String, Value> = parsed["components"][0]["commands"]
-        .as_object()
-        .map(|c| {
-            c.iter()
-                .map(|(name, entry)| (name.clone(), entry["digest"].clone()))
-                .collect()
-        })
-        .unwrap_or_default();
     let mut lock = json!({
         "format": LOCK_FORMAT,
         "descriptor": sha256(descriptor),
-        "commands": commands,
+        "commands": command_digests(&parsed),
         "key": key::key_components(&parsed),
     });
     if !pins.is_empty() {
@@ -730,6 +722,87 @@ pub fn lock(
         lock["extensions"] = pins.into();
     }
     Ok(lock)
+}
+
+/// Each command's digest by name, the `commands` of a descriptor's lock.
+pub fn command_digests(descriptor: &Value) -> Value {
+    let commands = descriptor["components"][0]["commands"].as_object();
+    let digests: Map<String, Value> = commands
+        .into_iter()
+        .flatten()
+        .map(|(name, entry)| (name.clone(), entry["digest"].clone()))
+        .collect();
+    Value::Object(digests)
+}
+
+/// The step of a function's commands from one release to the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandStep {
+    /// Each command of the earlier release that the later one changed or
+    /// dropped, one line each. A new command is none.
+    pub changes: Vec<String>,
+    /// Whether the later version is a major version over the earlier: a
+    /// higher major version, or below 1.0.0 a higher minor version.
+    pub major: bool,
+}
+
+impl CommandStep {
+    /// A command changed or dropped without a major version.
+    pub fn refused(&self) -> bool {
+        !self.changes.is_empty() && !self.major
+    }
+}
+
+/// The step from the command digests `old`, by name as
+/// [`command_digests`] gives them, at `old_version` to `new` at
+/// `new_version`. `None` when a version is no `MAJOR.MINOR.PATCH`, with
+/// an optional pre-release or build suffix.
+///
+/// ```
+/// use mfdk_describe::descriptor::command_step;
+/// use serde_json::json;
+///
+/// let old = json!({"hold": "sha256:1", "reset": "sha256:2"});
+/// let new = json!({"hold": "sha256:9", "start": "sha256:3"});
+/// let step = command_step(&old, "1.2.0", &new, "1.3.0").unwrap();
+/// assert_eq!(step.changes, ["the command hold changed", "the command reset was removed"]);
+/// assert!(step.refused());
+/// assert!(!command_step(&old, "1.2.0", &new, "2.0.0").unwrap().refused());
+/// // Below 1.0.0 a minor version is a major one, and a new command needs none.
+/// assert!(!command_step(&old, "0.2.1", &new, "0.3.0-rc.1").unwrap().refused());
+/// assert!(command_step(&old, "0.2.1", &new, "0.2.2").unwrap().refused());
+/// let added = json!({"hold": "sha256:1", "reset": "sha256:2", "start": "sha256:3"});
+/// assert!(!command_step(&old, "1.2.0", &added, "1.2.1").unwrap().refused());
+/// assert_eq!(command_step(&old, "1.2", &new, "2.0.0"), None);
+/// ```
+pub fn command_step(
+    old: &Value,
+    old_version: &str,
+    new: &Value,
+    new_version: &str,
+) -> Option<CommandStep> {
+    let version = |v: &str| -> Option<(u64, u64)> {
+        let core = v.split(['-', '+']).next()?;
+        let parts: Vec<u64> = core
+            .split('.')
+            .map(|p| p.parse().ok())
+            .collect::<Option<_>>()?;
+        match parts[..] {
+            [major, minor, _] => Some((major, minor)),
+            _ => None,
+        }
+    };
+    let (o, n) = (version(old_version)?, version(new_version)?);
+    let mut changes = Vec::new();
+    for (name, digest) in old.as_object().into_iter().flatten() {
+        match new.get(name) {
+            Some(d) if d == digest => {}
+            Some(_) => changes.push(format!("the command {name} changed")),
+            None => changes.push(format!("the command {name} was removed")),
+        }
+    }
+    let major = n.0 > o.0 || (o.0 == 0 && n.0 == 0 && n.1 > o.1);
+    Some(CommandStep { changes, major })
 }
 
 /// A lock that is not the lock of the descriptor it ships with.

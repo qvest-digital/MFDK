@@ -342,6 +342,8 @@ pub(crate) struct Function {
     /// The workspace's root, where its `Cargo.lock` is.
     pub(crate) root: PathBuf,
     pub(crate) package: String,
+    /// The package's version, which a release tags.
+    pub(crate) version: String,
     bin: String,
     pub(crate) target: PathBuf,
 }
@@ -368,6 +370,7 @@ impl Function {
             .find(|p| p["manifest_path"].as_str() == manifest.to_str())
             .ok_or_else(|| Fail(2, format!("{}: no package", manifest.display())))?;
         let name = package["name"].as_str().unwrap_or_default().to_owned();
+        let version = package["version"].as_str().unwrap_or_default().to_owned();
         let bin = package["targets"]
             .as_array()
             .into_iter()
@@ -401,6 +404,7 @@ impl Function {
             dir,
             root,
             package: name,
+            version,
             bin,
             target,
         })

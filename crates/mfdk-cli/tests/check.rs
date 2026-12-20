@@ -213,7 +213,7 @@ fn a_provisional_mark_fails_only_where_decisions_are_required() {
 // and a released command whose entry changed, each fail. The golden step
 // names the same output change as an unintended change.
 #[test]
-fn a_change_since_the_release_without_a_version_bump_fails_the_keys() {
+fn a_change_since_the_release_without_a_version_bump_fails_the_keys_until_a_major_version() {
     let tmp = repository();
     let dir = tmp.path();
     git(dir, &["tag", "v0.1.0"]);
@@ -232,11 +232,35 @@ fn a_change_since_the_release_without_a_version_bump_fails_the_keys() {
     assert_eq!(result(&report, "keys", Some("MFDK-KEY-002")).0, "pass");
     assert_eq!(
         result(&report, "keys", Some("MFDK-KEY-003")),
-        ("fail", "the command a changed against v0.1.0")
+        (
+            "fail",
+            "the command a changed against v0.1.0 without a major version: 0.0.0 over 0.1.0"
+        )
     );
     let (status, reason) = result(&report, "golden", Some("MFDK-GLD-001"));
     assert_eq!(status, "fail");
     assert!(reason.starts_with("unintended change"), "{reason}");
+
+    // Below 1.0.0 a minor version is a major one.
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    write(
+        dir,
+        "Cargo.toml",
+        &manifest.replacen("version = \"0.0.0\"", "version = \"0.2.0\"", 1),
+    );
+    let lock = fs::read_to_string(dir.join("Cargo.lock")).unwrap();
+    let bumped = lock.replace(
+        "name = \"f\"\nversion = \"0.0.0\"",
+        "name = \"f\"\nversion = \"0.2.0\"",
+    );
+    assert_ne!(bumped, lock, "Cargo.lock holds the package f");
+    write(dir, "Cargo.lock", &bumped);
+    git(dir, &["commit", "-qam", "major"]);
+    let (_, report) = check(dir, &[]);
+    assert_eq!(
+        result(&report, "keys", Some("MFDK-KEY-003")),
+        ("pass", "against v0.1.0")
+    );
 }
 
 // With no remote, the merged rows are the local main's, and a review

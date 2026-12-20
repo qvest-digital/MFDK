@@ -94,7 +94,7 @@ echo "ok: the first release compares with nothing"
 
 release "$t/minor" v1.0.0 '"hold":{},"reset":{}'
 release "$t/minor" v1.1.0 '"reset":{}'
-(cd "$t/minor" && refuses "a dropped command without a major version" "1.1.0 drops a command of 1.0.0" "$change" \
+(cd "$t/minor" && refuses "a dropped command without a major version" "1.1.0: the command hold was removed since 1.0.0" "$change" \
   "${compare_env[@]}" VERSION=1.1.0)
 
 release "$t/major" v1.0.0 '"hold":{},"reset":{}'

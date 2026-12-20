@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 fn descriptor(commands: &[&str], gain_default: i64) -> Value {
     let commands: serde_json::Map<String, Value> = commands
         .iter()
-        .map(|c| (c.to_string(), json!({"digest": "sha256:0"})))
+        .map(|c| (c.to_string(), json!({"digest": format!("sha256:{c}")})))
         .collect();
     json!({
         "function": {"name": "gain", "computeVersion": 1},
@@ -77,10 +77,13 @@ fn a_dropped_command_needs_a_major_version() {
     let new = descriptor(&["reset"], 0);
     let refused = compare("minor", &old, "1.2.0", &new, "1.3.0");
     assert_eq!(refused.status.code(), Some(1));
-    assert_eq!(stdout(&refused), "change: roll\ndropped command: hold\n");
+    assert_eq!(
+        stdout(&refused),
+        "change: roll\nthe command hold was removed\n"
+    );
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        stderr.contains("1.3.0 drops a command of 1.2.0"),
+        stderr.contains("1.3.0: the command hold was removed since 1.2.0 without a major version"),
         "{stderr}"
     );
     assert_eq!(
@@ -120,4 +123,19 @@ fn it_refuses_a_version_that_is_no_release() {
         compare("usage", &old, "1.2", &old, "1.3.0").status.code(),
         Some(2)
     );
+}
+
+#[test]
+fn a_changed_command_needs_a_major_version() {
+    let old = descriptor(&["reset"], 0);
+    let mut new = old.clone();
+    new["components"][0]["commands"]["reset"]["digest"] = json!("sha256:other");
+    let refused = compare("changed", &old, "1.2.0", &new, "1.3.0");
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(
+        stdout(&refused),
+        "change: roll\nthe command reset changed\n"
+    );
+    let major = compare("changed-major", &old, "1.2.0", &new, "2.0.0");
+    assert_eq!(major.status.code(), Some(0));
 }

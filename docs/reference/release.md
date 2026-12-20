@@ -66,20 +66,22 @@ released that does not point at it. `publish` reads that tag's
 mfdk-compare --descriptor FILE --version VERSION --previous FILE --previous-version VERSION
 ```
 
-It prints `change: <class>` and a line `dropped command: <name>` for
-each command of the previous release the descriptor no longer declares.
-The class is the highest the step reaches at the default values
+It prints `change: <class>` and a line for each command of the previous
+release the descriptor changed or dropped. The class is the highest the
+step reaches at the default values
 ([Change classes](../concepts/change-classes.md)): `breaking` when the
 config hash of the defaults in the default mode differs, `key` when the
 key components or the `key` values of the defaults differ, else `roll`.
 An instance's own values and the extension pins of the lock are not
 compared.
 
-A dropped command needs a major version: a higher major version, or
-below 1.0.0 a higher minor version. Without one `mfdk-compare` exits 1
-and the release stops before anything is pushed. A new command needs
-none. Without a previous release, or without a descriptor at its tag,
-nothing is compared and `change` is empty.
+A changed or dropped command needs a major version: a higher major
+version, or below 1.0.0 a higher minor version. Without one
+`mfdk-compare` exits 1 and the release stops before anything is pushed.
+A new command needs none. [`mfdk check`](check.md) holds a branch to
+the same rule against its package version. Without a previous release,
+or without a descriptor at its tag, nothing is compared and `change` is
+empty.
 
 The class goes into the job summary and the output `change`. A
 scaffold's `release.yml` appends it to the GitHub release's notes in a
@@ -87,13 +89,13 @@ job of its own, the one granted `contents: write`.
 
 ## Attestations
 
-In a public repository, outside a pull request from a fork, `publish`
-attests the index and the chart with `actions/attest`: a SLSA build
-provenance attestation per subject, signed through Sigstore and stored
-with the repository's attestations. The output `attested` says whether
-it did. GitHub offers attestations to a private repository only on
-GitHub Enterprise Cloud, so a private function's release has none. The
-signer is the reusable workflow:
+`publish` attests the index and the chart with `actions/attest`: a SLSA
+build provenance attestation per subject, signed through Sigstore and
+stored with the repository's attestations. A private repository on a
+GitHub plan without attestations, and a pull request from a fork, skip
+them; the run does not tell the plan, so every private repository
+skips. The output `attested` says whether they were made. The signer is
+the reusable workflow:
 
 ```sh
 gh attestation verify oci://<image>@<digest> --repo <owner>/<repository> \
