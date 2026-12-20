@@ -127,6 +127,9 @@ pub struct Reducer<'a, F: Component> {
     next: Option<Slot<F::Params>>,
     /// The params pushed last were derived from the state as it is.
     derived: bool,
+    /// The params [`Reducer::prepare`] derived of the state as loaded,
+    /// until a step takes them or the state changes.
+    prepared: Option<F::Params>,
     /// The slot pushed last halts processing.
     halted: bool,
     /// The commands each tick applies, to the tick thread.
@@ -253,7 +256,8 @@ where
     /// state the store's newest snapshot recorded, or `Default` when it is
     /// empty, for ticks of `block` samples at `rate`. A stored state that
     /// does not decode refuses the start, exit 78. Its first step derives
-    /// the params of its first tick. The commands each tick applies go on
+    /// the params of its first tick, or takes those [`Reducer::prepare`]
+    /// derived when the state has not changed since. The commands each tick applies go on
     /// `applied`; a tick whose push finds it full is told with the next.
     pub fn new(
         commands: &Commands,
@@ -269,6 +273,7 @@ where
             feeder,
             next: None,
             derived: false,
+            prepared: None,
             halted: false,
             applied,
             told: None,
@@ -279,6 +284,29 @@ where
         Ok(reducer)
     }
 
+    /// [`Reducer::new`] with the params of the loaded state prepared
+    /// ([`Reducer::prepare`]), and then the start tick: `now` is read once
+    /// both are done, and the tick is the first of `schedule` due at least
+    /// `lead` after that time ([`Schedule::first_tick`]), so a state slow
+    /// to construct or derive delays the start rather than leave the first
+    /// tick uncovered. Returns the reducer and that tick.
+    pub fn start<M: IndexMath>(
+        commands: &Commands,
+        config: &'a F::Config,
+        at: (usize, Domain, Rate, u64),
+        math: &'a (dyn IndexMath + Sync),
+        ring: (Feeder<F::Params>, Producer<Applied>),
+        (schedule, lead): (&Schedule<M>, u64),
+        now: impl Fn() -> u64,
+    ) -> Result<(Self, u64), Exit> {
+        let mut reducer = Reducer::new(commands, config, at, math, ring)?;
+        reducer.prepare();
+        let first = schedule
+            .first_tick(now(), lead)
+            .ok_or_else(|| Exit::error("no tick on the timeline"))?;
+        Ok((reducer, first))
+    }
+
     /// Loads the live state from `commands`' product.
     fn load(&mut self, commands: &Commands) -> Result<(), Exit> {
         let (through, product) = commands.product();
@@ -286,7 +314,17 @@ where
             .load(product)
             .map_err(|e| Exit::refused(format!("the stored state does not decode: {e}")))?;
         (self.resets, self.loaded_at, self.derived) = (commands.resets(), through, false);
+        self.prepared = None;
         Ok(())
+    }
+
+    /// Derives the params of the state as loaded, before the lane's start
+    /// tick is chosen: the first step takes them unless a command, a reset
+    /// or a restore changed the state since, so a slow `derive` delays the
+    /// start rather than leaving the first tick uncovered. A `derive` that
+    /// faults prepares nothing; the step derives again.
+    pub fn prepare(&mut self) {
+        self.prepared = self.reduction.derive().ok();
     }
 
     /// Reduces through tick `k`, which starts at TAI `start`: takes the
@@ -324,6 +362,7 @@ where
             let reduced = self.reduction.reduce(&due, entered);
             if reduced.state.is_some() {
                 self.derived = false;
+                self.prepared = None;
             }
             let mut c = lock(commands);
             if let Some(applied) = c.record(reduced) {
@@ -346,12 +385,13 @@ where
                 plans.offer(k, fresh());
             }
         }
+        let prepared = self.prepared.take();
         let params = if halts || i.is_some_and(|i| k < i) {
             None
         } else if self.derived && !self.halted && !reset {
             return Ok(());
         } else {
-            match self.reduction.derive() {
+            match prepared.map_or_else(|| self.reduction.derive(), Ok) {
                 Ok(params) => Some(Box::new(params)),
                 Err(_) => {
                     let mut c = lock(commands);
@@ -466,6 +506,9 @@ where
             };
             let entered = armed.as_deref_mut().map(|a| (a, at, last.map(|id| id.0)));
             let reduced = self.reduction.reduce(&due, entered);
+            if reduced.state.is_some() {
+                self.prepared = None;
+            }
             let mut c = lock(commands);
             if c.record(reduced).is_some() && c.product().0 < at {
                 return Ok(());

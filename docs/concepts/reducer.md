@@ -78,6 +78,10 @@ chosen, and holds that state for its life: a state loaded from an empty
 product, at the start or on a reset, is a copy of it, so a reset never
 constructs one on a running lane. A large `Default` state takes its
 memory once more.
+It derives the params of the state it loaded then as well, and the
+first tick takes them unless a command, a reset or a restore changed
+the state since: a slow first `derive` delays the start, not the first
+tick.
 
 A snapshot install on a running engine, and the restore after a fault
 Void, replace the timeline's state and pending commands. The reducer

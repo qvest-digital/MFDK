@@ -95,6 +95,7 @@ pub struct St {
 
 thread_local! {
     static CONSTRUCTED: Cell<u32> = const { Cell::new(0) };
+    static DERIVED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Counts a `Default` [`St`] constructed on this thread.
@@ -107,6 +108,12 @@ fn constructed() -> u64 {
 #[allow(dead_code)]
 pub fn defaults() -> u32 {
     CONSTRUCTED.get()
+}
+
+/// The `derive` calls made on this thread so far.
+#[allow(dead_code)]
+pub fn derives() -> u32 {
+    DERIVED.get()
 }
 
 /// Its params are its state's value; `derive` faults on `u32::MAX`.
@@ -144,6 +151,7 @@ impl Component for Counter {
     }
 
     fn derive(s: &St, _: &Config) -> u64 {
+        DERIVED.set(DERIVED.get() + 1);
         assert_ne!(s.value, u64::from(u32::MAX), "derive faults on u32::MAX");
         if s.value == PARKED {
             DERIVE.wait();

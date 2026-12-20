@@ -1496,25 +1496,25 @@ where
         let (told, applied) = ring(PENDING);
         // The reducer pushes the params of each tick from the live state of
         // the timeline: a replica's, which its set's log applies to, or a
-        // singleton's, which its journal does. Constructed before the start
-        // tick is chosen, a state that takes long to construct delays the
-        // start rather than making the ticks then due late.
-        let reducer = {
+        // singleton's, which its journal does. Constructed, and the params of
+        // its state derived, before the start tick is chosen, a state that
+        // takes long to construct or derive delays the start rather than
+        // making the ticks then due late.
+        let (reducer, fresh) = {
             let commands = match (&replica, &single) {
                 (Some((r, _)), _) => r.commands.get(),
                 (None, Some(s)) => s.commands.get(),
                 (None, None) => return Err(Exit::error("no log of one")),
             };
-            let mut reducer =
-                Reducer::<F>::new(&commands, &booking.config, at, &math, (feeder, told))?;
+            let ring = (feeder, told);
+            let ticks = (&schedule, LEAD_NS);
+            let now = || math.now();
+            let (mut reducer, fresh) =
+                Reducer::<F>::start(&commands, &booking.config, at, &math, ring, ticks, now)?;
             reducer.inputs = inputs::InputChanges::new(watched.clone());
             reducer.inputs.follow(essences);
-            reducer
+            (reducer, fresh)
         };
-        let now = math.now();
-        let fresh = schedule
-            .first_tick(now, LEAD_NS)
-            .ok_or_else(|| Exit::error("no tick on the timeline"))?;
         // A built lane starts at the tick its build point starts; one that
         // learns of it too late, at its next tick.
         let first = match &built {
