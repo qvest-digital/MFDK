@@ -848,9 +848,10 @@ fn margins(r: &Replica) -> Vec<u64> {
 }
 
 // A committed input flow whose definition publishes the upstream's write
-// lateness W = 30 ms raises M to W + 2g + J_w + 2 ms, 34.2 ms at g = 1
-// ms: the leader enters it as a timing entry, which every engine
-// applies. A second flow publishing 100 ms needs 104.2 ms, past the
+// lateness W = 20 ms raises M to W + 2g + J_w + 2 ms plus an ordered
+// merge's 20 ms, 44.2 ms at g = 1 ms: the leader enters it as a timing
+// entry, which every engine applies. A second flow publishing 100 ms
+// needs 124.2 ms, past the
 // allowance: W stays within the starting value plus 50 ms, so M enters
 // up to 50 ms and the rest is refused and counted once.
 #[test]
@@ -894,7 +895,7 @@ fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    for (w, m) in [(30, 34_200_000), (100, 50 * MS)] {
+    for (w, m) in [(20, 44_200_000), (100, 50 * MS)] {
         let entry = flow(w);
         let deadline = Instant::now() + STUCK;
         while !replicas

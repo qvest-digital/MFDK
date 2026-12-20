@@ -131,9 +131,12 @@ pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing
 
 /// The margin input `spec` requires reading a committed flow of
 /// definition `def`. Where the definition carries the upstream's write
-/// lateness W_U, the floor is `W_U + 2g + J_w + 2 ms` at the clock guard
-/// `g`: the mirror and merge latencies and an ordered upstream's
-/// tolerance are unknown to the reader and left out. Otherwise it is the
+/// lateness W_U, the floor is `W_U + 2g + J_w + 2 ms + Tol` at the clock
+/// guard `g`. The definition does not say whether the upstream merges
+/// ordered, so the floor counts the tolerance an ordered merge has at
+/// the default skew budget, `Tol = max(skew / 2, 2 ms)`, 20 ms. The
+/// mirror and merge publish latencies are the upstream's to cover in
+/// the raise allowance its W carries. Otherwise it is the
 /// declared or booked floor, else the default. Either is less the input's
 /// content offset. A continuous input is read at its flow's rate, so
 /// without a definition it requires none; the set's starting margin
@@ -155,6 +158,7 @@ pub fn input_floor(
         Some((w, _)) => {
             let upstream = Upstream {
                 w,
+                ordered_tolerance: Some((SKEW / 2).max(2 * MS)),
                 ..Upstream::default()
             };
             let m = margin_floor(&upstream, g, J_W).unwrap_or(u64::MAX);
@@ -1386,7 +1390,7 @@ impl Form {
             let commands = self.commands.get();
             let observed = commands.observed();
             let latest = observed.timing.last().map(|(_, t)| *t);
-            (latest, observed.floors(&self.floor))
+            (latest, observed.floors(now, &self.floor))
         };
         let required = self.exchange.with(|c, now| c.requirements(now));
         let seen = (self.timings).observe(latest, &required, floors, |_| true, now);
@@ -2011,8 +2015,8 @@ mod tests {
     use mfdk_time::Harness;
     use serde_json::json;
 
-    // An upstream's published W of 30 ms requires W + 2g + J_w + 2 ms at
-    // g 6 ms, 44.2 ms, less the content offset at the input's rate: one
+    // An upstream's published W of 30 ms requires W + 2g + J_w + 2 ms
+    // plus an ordered merge's 20 ms at g 6 ms, 64.2 ms, less the content offset at the input's rate: one
     // grain at 5/1 is 200 ms, so nothing is left; two at 120/1 are 16.7
     // ms; 480 samples at 48 kHz are 10 ms. A negative W, an upstream
     // written ahead, lowers it. Without the tag the booked floor holds,
@@ -2060,7 +2064,7 @@ mod tests {
         let (r5, w5, none5) = data(5);
         assert_eq!(
             floor(&spec(Format::Data, r5, 0, None), Some(&w5)),
-            tagged(44_200_000)
+            tagged(64_200_000)
         );
         assert_eq!(
             floor(&spec(Format::Data, r5, 1, None), Some(&w5)),
@@ -2072,7 +2076,7 @@ mod tests {
         );
         let (r120, w120, none120) = data(120);
         let two = spec(Format::Data, r120, 2, None);
-        assert_eq!(floor(&two, Some(&w120)), tagged(44_200_000 - 16_666_666));
+        assert_eq!(floor(&two, Some(&w120)), tagged(64_200_000 - 16_666_666));
         let default = spec(Format::Data, r120, 0, None);
         assert_eq!(floor(&default, Some(&none120)), untagged(16_666_666));
         assert_eq!(floor(&default, None), untagged(16_666_666));
@@ -2086,7 +2090,7 @@ mod tests {
         );
         assert_eq!(
             floor(&spec(Format::Data, r50, 0, None), Some(&ahead)),
-            tagged(4_200_000)
+            tagged(24_200_000)
         );
         let khz48 = Rate::new(48_000, 1).unwrap();
         let audio = def(
@@ -2096,7 +2100,7 @@ mod tests {
         );
         let mic = spec(Format::Audio, r50, 480, None);
         let floor = |def| input_floor(&mic, def, (r50, 960), G_NS);
-        assert_eq!(floor(Some(&audio)), tagged(34_200_000));
+        assert_eq!(floor(Some(&audio)), tagged(54_200_000));
         assert_eq!(floor(None), Floor::default());
     }
 

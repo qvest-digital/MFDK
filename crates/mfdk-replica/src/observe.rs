@@ -597,13 +597,15 @@ impl Observed {
     }
 
     /// The largest margin `floor` gives an input's committed flow, of
-    /// every flow kept: the one in force and those scheduled after it.
-    /// `floor` reads the flow's definition where the entry carried one,
-    /// so every replica computes it alike from the log.
-    pub fn floors(&self, floor: impl Fn(u16, Option<&str>) -> Floor) -> Floors {
+    /// the flow in force at `t` and those scheduled after it: a flow
+    /// another replaced by `t` counts no more. `floor` reads the flow's
+    /// definition where the entry carried one, so every replica computes
+    /// it alike from the log.
+    pub fn floors(&self, t: u64, floor: impl Fn(u16, Option<&str>) -> Floor) -> Floors {
         let mut floors = Floors::default();
         for (&input, schedule) in &self.flow {
-            for (_, flow) in schedule {
+            let from = schedule.partition_point(|(a, _)| *a <= t).saturating_sub(1);
+            for (_, flow) in &schedule[from..] {
                 let f = floor(input, flow.definition.as_deref());
                 let to = match f.tagged {
                     true => &mut floors.tagged,
@@ -1116,11 +1118,14 @@ mod tests {
         assert_eq!(lower(13 * MS, 2 * MS + STABLE_NS), None, "cancelled");
     }
 
-    // Every flow kept counts, the one in force and one scheduled after it,
-    // and a flow entered with its digest alone reaches the rule without a
-    // definition.
+    // The flow in force and one scheduled after it count, and a flow
+    // entered with its digest alone reaches the rule without a
+    // definition. A switch to a flow publishing a lower write lateness
+    // drops the floor from its apply point on, and with it the bound a
+    // lowering stops at: M raised to 50 ms for the first flow is lowered
+    // to the new flow's 20 ms once the requirement stayed below for 300 s.
     #[test]
-    fn the_floors_are_the_largest_of_every_committed_flow() {
+    fn a_switch_to_a_lower_flow_drops_the_floor_from_its_apply_point() {
         let mut o = Observed::default();
         let flow = |input, definition: Option<&str>, apply_ns| Body::InputFlow {
             input,
@@ -1128,8 +1133,8 @@ mod tests {
             definition: definition.map(str::to_owned),
             apply_ns,
         };
-        o.apply(&flow(0, Some("30"), 0));
-        o.apply(&flow(0, Some("50"), 10 * MS));
+        o.apply(&flow(0, Some("50"), 0));
+        o.apply(&flow(0, Some("20"), 10 * MS));
         o.apply(&flow(1, None, 0));
         o.apply(&flow(2, Some("untagged"), 0));
         let rule = |input: u16, def: Option<&str>| match def.map(str::parse::<u64>) {
@@ -1146,17 +1151,45 @@ mod tests {
                 tagged: false,
             },
         };
-        assert_eq!(
-            o.floors(rule),
-            Floors {
-                tagged: 50 * MS,
-                untagged: 7 * MS,
-            }
-        );
-        o.prune(10 * MS);
-        o.apply(&flow(0, Some("20"), 20 * MS));
-        o.prune(20 * MS);
-        assert_eq!(o.floors(rule).tagged, 20 * MS, "pruned");
+        let before = Floors {
+            tagged: 50 * MS,
+            untagged: 7 * MS,
+        };
+        assert_eq!(o.floors(0, rule), before);
+        assert_eq!(o.floors(10 * MS - 1, rule), before, "scheduled");
+        assert_eq!(o.floors(10 * MS, rule).tagged, 20 * MS, "switched");
+
+        let tau = 120 * MS;
+        let mut t = Timings::new(FLOOR, tau, true, 100 * MS);
+        let current = derive(FLOOR, tau, true).unwrap();
+        let mut seen = |at, now| {
+            t.observe(
+                Some(current),
+                &[(1, FLOOR)],
+                o.floors(at, rule),
+                |_| true,
+                now,
+            )
+            .to
+        };
+        let raised = seen(0, 0).unwrap();
+        assert_eq!(raised.m, 50 * MS);
+        let mut t = Timings::new(FLOOR, tau, true, 100 * MS);
+        let mut lower = |at, now| {
+            t.observe(
+                Some(raised),
+                &[(1, FLOOR)],
+                o.floors(at, rule),
+                |_| true,
+                now,
+            )
+            .to
+        };
+        assert_eq!(lower(5 * MS, 5 * MS), None);
+        assert_eq!(lower(5 * MS, 5 * MS + STABLE_NS), None, "held by 50 ms");
+        assert_eq!(lower(10 * MS, 10 * MS), None);
+        let lowered = lower(10 * MS, 10 * MS + STABLE_NS).map(|t| t.m);
+        assert_eq!(lowered, Some(20 * MS));
     }
 
     // W_U 50 + m 1 + q 2 + 2g 4 + J_w 0.2 + 2 = 59.2 ms; an ordered merge

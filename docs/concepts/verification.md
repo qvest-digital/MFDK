@@ -297,14 +297,19 @@ cross-node hop and q the merge publish latency.
 The leader computes each input's floor from the definition its
 committed `InputFlow` entry carries, so every replica reads one value:
 W_U is that definition's `urn:x-mfdk:write-lateness-ns` tag, signed.
-m, q and U's tolerance are unknown to the reader and count 0, and the
-skew term is not applied. Where the entry carries its digest alone, or
-the definition no tag, the floor is the input's `floorMs`, else two
-input periods and at least 12 ms. Either is less the input's content
-offset in input periods.
+The definition does not say whether U merges ordered, so the floor
+counts the tolerance an ordered merge has at the default skew budget,
+20 ms. m and q are U's to cover in the raise allowance its W carries,
+and the skew term applies to no input: the descriptor has no key that
+marks one as an input that must not degrade. Where the entry carries
+its digest alone, or the definition no tag, the floor is the input's
+`floorMs`, else two input periods and at least 12 ms. Either is less
+the input's content offset in input periods.
 
 When an `InputFlow` commits, the leader enters a timing that raises M
-to the largest floor of the committed flows, up to the raise allowance.
+to the largest floor of the flow each input reads and those scheduled
+after it, up to the raise allowance. A flow another replaced counts no
+more from the replacement's apply point.
 The rest is refused, and counted in
 `mfdk_replica_raise_refused_total{field="margin_ceiling"}` and
 `mfdk_replica_raise_capped` only for a floor from the tag. A lowering
