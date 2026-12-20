@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use mfdk_describe::tick::Records;
+use mfdk_describe::tick::{InputState, Records};
 use mfdk_obs::health::{Beat, Health};
 use mfdk_obs::log::{self, Record, events};
 use mfdk_obs::metrics::{self, Counter, Function, Gauge, Histogram, Kind, OneOf, Registry};
@@ -151,6 +151,8 @@ pub struct Obs {
     supervisor_beat: Counter,
     outputs: Vec<Output>,
     reopens: Vec<Counter>,
+    /// Per input, its state at the newest tick the params cover.
+    input_states: Vec<OneOf>,
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
@@ -238,6 +240,15 @@ impl Obs {
             .inputs
             .iter()
             .map(|i| r.counter("mfdk_input_reopens_total", &[("input", i)]))
+            .collect();
+        let input_states = b
+            .inputs
+            .iter()
+            .map(|i| {
+                let state = r.one_of("mfdk_input_state", &[("input", i)], "state");
+                state.set("live");
+                state
+            })
             .collect();
         let replica = replicated.then(|| Replica {
             role: r.one_of("mfdk_replica_role", &[], "role"),
@@ -343,6 +354,7 @@ impl Obs {
             supervisor_beat: beat("supervisor"),
             outputs,
             reopens,
+            input_states,
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
@@ -516,6 +528,18 @@ impl Obs {
             Some(Hold::Opening(error)) => json!({"reason": "opening", "error": error}),
         };
         *self.start_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
+    }
+
+    /// Input `input`'s state from the tick its change applies to.
+    pub fn input_state(&self, input: usize, state: InputState) {
+        if let Some(s) = self.input_states.get(input) {
+            s.set(match state {
+                InputState::Live => "live",
+                InputState::Filled(_) => "filled",
+                InputState::Absent => "refused",
+                InputState::Unbooked => "unbooked",
+            });
+        }
     }
 
     /// Takes one of the lane's reports.
@@ -969,7 +993,7 @@ mod tests {
     // Every label takes values from a closed set or the booking's ports,
     // so a process's series grow by a fixed count per input and per
     // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
-    // stays within 242 series and 66 per output and 11 per input.
+    // stays within 242 series and 66 per output and 15 per input.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
         let count = |profile: &str, inputs: usize, outputs: usize| {
@@ -996,7 +1020,7 @@ mod tests {
                 let n = count(profile, i, o);
                 assert_eq!(n, base + i * per_input + o * per_output);
                 assert!(
-                    n <= 242 + 66 * o + 11 * i,
+                    n <= 242 + 66 * o + 15 * i,
                     "{profile}, {i} in, {o} out: {n}"
                 );
             }

@@ -518,6 +518,18 @@ input that is not video. It logs `output.build_failed` and builds again,
 as [the lane](#the-lane) shows. Any other build failure exits with its
 code.
 
+At the set's first start an input whose flow holds less readable
+history than its reader needs exits 78 `history_short`, naming the
+input, its history, the need and the upstream's earliest commit E_up.
+The need is `M + d + C + catch-up + 50 ms - E_up`: the starting margin,
+the content offset, the declared compute, the catch-up budget and the
+resync budget, less E_up from the flow definition's
+`urn:x-mfdk:earliest-commit-ns` tag, 0 without one. A later start, and
+an input whose flow, history or margin changes later, does not exit:
+the input is refused from the committed history and flow at the M in
+force, reads its fill alike on every replica, and `mfdk_input_state`
+shows it `refused`. Every start of a singleton is a first start.
+
 The message of every exit but a clean one is logged as `exit.failed`
 and written to `/dev/termination-log`, which Kubernetes shows as the
 container's last termination reason. The log, the metrics and the ops

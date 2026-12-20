@@ -196,7 +196,7 @@ runtime leaves it as the environment gives it.
 | `replica.roll_passed`, `replica.roll_refused` | info, error | the roll gate lets the upgrade roll, or refuses it; `code` |
 | `input.margin` | info | a singleton raised its margin for an input |
 | `input.unopened` | warn | an input's flow was not opened |
-| `input.refused` | warn | the input does not take its committed flow, or a followed input's flow is refused while it holds the lane unbuilt, once per flow; `input` and `reason` |
+| `input.refused` | warn | the input does not take its committed flow, or a followed input's flow is refused while it holds the lane unbuilt, once per flow; or its committed history became short of its reader's need, reason `history_short` with `history_ns` and `need_ns`; `input` and `reason` |
 | `output.write_failed` | warn | the first failed write of a run |
 | `tick.gap` | warn | ticks not computed |
 | `clock.stepped` | warn | the clock stepped |
@@ -292,6 +292,7 @@ itself, so the scrape renames none.
 | `MfdkRestartWaiting` | critical | slot 0 waited 5 min for a restart empty or to be added |
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
+| `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |

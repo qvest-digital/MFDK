@@ -154,6 +154,19 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_input_state",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 for the input's state: live, filled, refused or unbooked",
+      "labels": {
+        "input": "input",
+        "state": ["live", "filled", "refused", "unbooked"]
+      },
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_input_lateness_ratio",
       "type": "histogram",
       "unit": "ratio",

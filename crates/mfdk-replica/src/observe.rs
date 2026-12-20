@@ -590,6 +590,12 @@ impl Observed {
             .is_none_or(|l| *l)
     }
 
+    /// The readable history of `input`'s flow, in ns, for a tick that
+    /// starts at `t`, once one was committed.
+    pub fn history_at(&self, input: u16, t: u64) -> Option<u64> {
+        self.history.get(&input).and_then(|s| at(s, t)).copied()
+    }
+
     /// The flow `input` reads for a tick that starts at `t`, once one was
     /// committed.
     pub fn flow_at(&self, input: u16, t: u64) -> Option<&Flow> {
@@ -695,7 +701,7 @@ impl Observed {
     ) -> Result<u64, HistoryShort> {
         let mut least = u64::MAX;
         for (input, window) in windows {
-            let Some(&have) = self.history.get(&input).and_then(|s| at(s, t)) else {
+            let Some(have) = self.history_at(input, t) else {
                 continue;
             };
             // A window too large to add the budget to needs more than any

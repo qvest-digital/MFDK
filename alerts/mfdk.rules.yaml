@@ -133,6 +133,12 @@ groups:
         expr: max by (namespace, release, reason) (mfdk_replica_start_held{reason!="inputs_pending"}) == 1
         for: 1m
         labels: {severity: warning}
+      # An input the set refused: it reads its fill, and the function's
+      # other inputs and outputs run on.
+      - alert: MfdkInputRefused
+        expr: max by (namespace, release, input) (mfdk_input_state{state="refused"}) == 1
+        for: 1m
+        labels: {severity: warning}
       - alert: MfdkWitnessLate
         expr: max by (namespace, release) (mfdk_witness_late) == 1
         for: 5s
