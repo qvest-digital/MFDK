@@ -123,16 +123,22 @@ impl Booking {
             ("MFDK_POD_NAME", format!("{NAME}-0")),
             ("MFDK_REVISION", format!("{NAME}-1")),
             ("MFDK_MARKER", "marker".to_owned()),
+            ("MFDK_CONFIG_MAP", "config".to_owned()),
         ] {
             self.set(n, &v);
         }
     }
 }
 
-/// A bootstrap marker ConfigMap carrying `timing` and no default-floor
-/// input, as the API server answers a read of it.
-pub fn bootstrap(timing: &Timing) -> String {
+/// The UID [`api`] answers for the release's config ConfigMap `config`:
+/// the instance's identity.
+pub const INSTANCE: &str = "instance";
+
+/// A bootstrap marker ConfigMap of the instance `uid`, carrying `timing`
+/// and no default-floor input, as the API server answers a read of it.
+pub fn bootstrap(timing: &Timing, uid: &str) -> String {
     serde_json::json!({"data": {
+        "uid": uid,
         "timing": serde_json::to_string(timing).unwrap(),
         "defaultFloor": "[]",
     }})
@@ -400,6 +406,7 @@ impl Set {
             b.set("MFDK_NAMESPACE", "ns");
             b.set("MFDK_REVISION", &format!("{NAME}-1"));
             b.set("MFDK_MARKER", "marker");
+            b.set("MFDK_CONFIG_MAP", "config");
         }
     }
 
@@ -895,8 +902,9 @@ const WITNESS_START: Timing = Timing {
 
 /// An API server on loopback, under the set's CA in `dir`, run on
 /// `runtime`: it answers a GET of the set's StatefulSet in namespace `ns`
-/// with `answer`, a GET of the bootstrap marker ConfigMap `marker` with
-/// `bootstrap` where given, the first POST of a ConfigMap there, the
+/// with `answer`, a GET of the release's config ConfigMap `config` with
+/// the UID [`INSTANCE`], a GET of the bootstrap marker ConfigMap `marker`
+/// with `bootstrap` where given, the first POST of a ConfigMap there, the
 /// bootstrap marker, with 201 and every later one with 409, and every
 /// other request with 404. Returns its port.
 pub fn api(
@@ -953,6 +961,7 @@ pub fn api(
                     format!("GET /apis/apps/v1/namespaces/ns/statefulsets/{NAME} HTTP/1.1\r\n");
                 let marker = b"POST /api/v1/namespaces/ns/configmaps HTTP/1.1\r\n";
                 let read = b"GET /api/v1/namespaces/ns/configmaps/marker HTTP/1.1\r\n";
+                let config = b"GET /api/v1/namespaces/ns/configmaps/config HTTP/1.1\r\n";
                 let ok = |body: &str| {
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -961,6 +970,8 @@ pub fn api(
                 };
                 let reply = if request.starts_with(path.as_bytes()) {
                     ok(&answer)
+                } else if request.starts_with(config) {
+                    ok(&format!(r#"{{"metadata":{{"uid":"{INSTANCE}"}}}}"#))
                 } else if let Some(b) = bootstrap.filter(|_| request.starts_with(read)) {
                     ok(&b)
                 } else if !request.starts_with(marker) {

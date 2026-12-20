@@ -232,6 +232,7 @@ The engine's environment:
 | `MFDK_CHART_CONTRACT` | `mfdk.chartContract` |
 | `MFDK_STATEFULSET`, `MFDK_WITNESS_STATEFULSET` | its set, and the witness set at 2w |
 | `MFDK_MARKER` | the bootstrap marker ConfigMap |
+| `MFDK_CONFIG_MAP` | the release's config ConfigMap, whose UID the marker records and whose object owns it |
 | `MFDK_MODE`, `MFDK_ENGINES` | the mode and its engine count |
 | `MFDK_API_LISTEN` | `0.0.0.0:8080`, the `api` port |
 | `MFDK_AUTH_MODE`, `MFDK_OIDC_*`, `MFDK_API_TOKEN` | from `auth` and `oidc`, the token with `token`, and with `oidc` and `auth.token` ([Command HTTP API](http-api.md#identity-and-roles)) |
@@ -258,7 +259,8 @@ for server and client authentication; a leaf a previous render signed
 with the same CA is kept.
 
 The engines' Role grants `get` on their StatefulSet, and the witness's
-at 2w; `get` on the bootstrap marker and `create` on ConfigMaps; at 2w
+at 2w; `get` and `delete` on the bootstrap marker, `get` on the
+release's config ConfigMap and `create` on ConfigMaps; at 2w
 `get` and `delete` on the three voters' pods. The
 witness's Role grants `get` on its own StatefulSet only.
 

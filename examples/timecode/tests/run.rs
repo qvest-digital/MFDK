@@ -296,7 +296,9 @@ fn a_producing_singleton_serves_its_metrics() {
 // A singleton in a cluster reads its inputs at its first start, here
 // none, so M is 0, and creates the bootstrap marker. A replacement takes
 // the marker's values instead: with a marker carrying M 30 ms, its flow
-// publishes the earliest commit E = M + K 30 ms later.
+// publishes the earliest commit E = M + K 30 ms later. A reinstall under
+// the same name meets the earlier instance's marker, of another UID, and
+// starts as a first start does, at M 0.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_replaced_singleton_starts_at_the_markers_margin() {
@@ -332,8 +334,16 @@ fn a_replaced_singleton_starts_at_the_markers_margin() {
         m: 30_000_000,
         cap: 100_000_000,
     };
-    let replaced = earliest("marker-replaced", Some(process::bootstrap(&timing)));
+    let replaced = earliest(
+        "marker-replaced",
+        Some(process::bootstrap(&timing, process::INSTANCE)),
+    );
     assert_eq!(replaced - first, 30_000_000);
+    let reinstalled = earliest(
+        "marker-reinstalled",
+        Some(process::bootstrap(&timing, "earlier")),
+    );
+    assert_eq!(reinstalled, first, "a reinstall took the earlier marker");
 }
 
 #[test]

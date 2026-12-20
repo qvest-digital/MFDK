@@ -171,7 +171,8 @@ tests:
           path: rules
           value:
             - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen, r-tcgen-w]}
-            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get, delete], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-config]}
             - {apiGroups: [""], resources: [configmaps], verbs: [create]}
             - {apiGroups: [""], resources: [pods], verbs: [get, delete], resourceNames: [r-tcgen-0, r-tcgen-1, r-tcgen-w-0]}
   - it: monitors the witness beside the engines

@@ -50,13 +50,25 @@ tests:
       - notExists: {path: spec.template.spec.affinity}
         documentSelector: *engine
   # The singleton reads the bootstrap marker at every start and creates it
-  # at its first; nothing updates or deletes it.
-  - it: lets the engine read the marker and create ConfigMaps, nothing more
+  # at its first, after deleting one an earlier instance under the same
+  # name left; it reads the UID of the release's config ConfigMap, the
+  # identity the marker records and its owner.
+  - it: names the marker and the release's config ConfigMap to the engine
+    documentSelector: *engine
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_MARKER, value: r-tcgen-bootstrap}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: MFDK_CONFIG_MAP, value: r-config}
+  - it: lets the engine read and delete the marker, read the config and create ConfigMaps, nothing more
     documentSelector: {path: kind, value: Role}
     asserts:
       - equal:
           path: rules
           value:
             - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen]}
-            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get, delete], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-config]}
             - {apiGroups: [""], resources: [configmaps], verbs: [create]}

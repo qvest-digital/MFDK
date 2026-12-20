@@ -102,7 +102,7 @@ tests:
             name: r-tcgen
             namespace: ns1
             labels: {mfdk.qvest-digital.com/mode: n}
-            annotations: {mfdk.qvest-digital.com/template: 29612cb78c0845ecfd2a3bbcaee4e1a6b727c8bffe2a1be126aa3c2002454617}
+            annotations: {mfdk.qvest-digital.com/template: ac4b6bfc58d062a2da588eecca67547de286cf9f61ee3e08619988bbc502f4a8}
           spec: {replicas: "3"}
     asserts:
       - hasDocuments: {count: 14}
@@ -194,7 +194,7 @@ tests:
             name: r-tcgen
             namespace: ns1
             labels: {mfdk.qvest-digital.com/mode: 2w}
-            annotations: {mfdk.qvest-digital.com/template: d06c2e56f71682af3176a4a98d81c47dce9e817d031ccb2103519aa268e697c3}
+            annotations: {mfdk.qvest-digital.com/template: e908c22b559f883d7d0c5ec5fe5d1ec98a66efcebf22080dc1a25bbbdd12231d}
           spec: {replicas: "2"}
         - apiVersion: apps/v1
           kind: StatefulSet

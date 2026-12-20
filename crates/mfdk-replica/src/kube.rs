@@ -22,13 +22,22 @@
 //! DELETE /api/v1/namespaces/<ns>/pods/<set>-<ordinal>
 //!   preconditions.uid: the pod judged; the pod's own grace
 //!
+//! the instance's identity, read once before the marker:
+//! GET /api/v1/namespaces/<ns>/configmaps/<MFDK_CONFIG_MAP>
+//!   metadata.uid, new at every install, kept by an upgrade
+//!
 //! the bootstrap marker, read by every engine at its start:
 //! GET /api/v1/namespaces/<ns>/configmaps/<MFDK_MARKER>
 //!   data.timing: the set's starting timing, JSON   404: absent
+//!   data.uid other than the identity: an earlier instance's, absent
 //! and created by slot 0 on an empty store, or a singleton, that found
 //! none:
-//! POST /api/v1/namespaces/<ns>/configmaps  name: MFDK_MARKER, data.timing
+//! POST /api/v1/namespaces/<ns>/configmaps  name: MFDK_MARKER, data.uid,
+//!   data.timing, an owner reference to MFDK_CONFIG_MAP
 //!   201: created, the first start   409: present, a restart
+//! where the marker present is an earlier instance's:
+//! DELETE /api/v1/namespaces/<ns>/configmaps/<MFDK_MARKER>
+//!   preconditions.uid: the marker read; then the POST once more
 //! ```
 
 use std::io;
@@ -78,6 +87,10 @@ pub struct Kube {
     ordinal: u32,
     /// The bootstrap marker ConfigMap's name, `MFDK_MARKER`.
     marker: Option<String>,
+    /// The release's config ConfigMap, `MFDK_CONFIG_MAP`, whose UID is
+    /// the instance's identity, and that UID once read.
+    config: Option<String>,
+    identity: tokio::sync::OnceCell<String>,
 }
 
 impl Kube {
@@ -135,6 +148,8 @@ impl Kube {
             revision: need("MFDK_REVISION")?,
             ordinal,
             marker: var("MFDK_MARKER"),
+            config: var("MFDK_CONFIG_MAP"),
+            identity: tokio::sync::OnceCell::new(),
         }))
     }
 
@@ -186,11 +201,12 @@ impl Kube {
         }))
     }
 
-    /// Deletes the pod `name` with its own grace, only while its uid is
-    /// `uid`. Whether it deleted it: a pod gone or replaced is not.
-    async fn delete(&self, name: &str, uid: &str) -> io::Result<bool> {
+    /// Deletes the object at `path`, a pod with its own grace, only while
+    /// its uid is `uid`. Whether it deleted it: an object gone or replaced
+    /// is not.
+    async fn delete(&self, path: &str, uid: &str) -> io::Result<bool> {
         let body = serde_json::json!({"preconditions": {"uid": uid}}).to_string();
-        let (status, answer) = self.request("DELETE", &self.pod_path(name), &body).await?;
+        let (status, answer) = self.request("DELETE", path, &body).await?;
         match status {
             200 | 202 => Ok(true),
             404 | 409 => Ok(false),
@@ -277,8 +293,8 @@ pub enum Found {
     /// No marker: the set has not started.
     #[default]
     Absent,
-    /// The marker, and the values it carries; `None` for one without, as
-    /// a build before the starting timing wrote.
+    /// The marker of this instance, and the values it carries; `None` for
+    /// one without.
     Present(Option<Starting>),
 }
 
@@ -297,29 +313,74 @@ pub struct Starting {
 const TIMING_KEY: &str = "timing";
 const DEFAULT_FLOOR_KEY: &str = "defaultFloor";
 
+/// The marker's data key holding the UID of the instance that created it.
+const UID_KEY: &str = "uid";
+
 impl Kube {
     fn marker_name(&self) -> io::Result<&str> {
         self.marker
             .as_deref()
             .ok_or_else(|| io::Error::other("MFDK_MARKER is not set"))
     }
+
+    fn config_name(&self) -> io::Result<&str> {
+        self.config
+            .as_deref()
+            .ok_or_else(|| io::Error::other("MFDK_CONFIG_MAP is not set"))
+    }
+
+    fn marker_path(&self) -> io::Result<String> {
+        let name = self.marker_name()?;
+        Ok(format!(
+            "/api/v1/namespaces/{}/configmaps/{name}",
+            self.namespace
+        ))
+    }
+
+    /// The instance's identity: the UID of the release's config
+    /// ConfigMap, which every install creates anew and an upgrade keeps.
+    async fn identity(&self) -> io::Result<&str> {
+        let read = || async {
+            let path = format!(
+                "/api/v1/namespaces/{}/configmaps/{}",
+                self.namespace,
+                self.config_name()?
+            );
+            let map = self.get(&path).await?;
+            let uid = map["metadata"]["uid"].as_str();
+            let uid = uid.ok_or_else(|| io::Error::other(format!("{path}: no metadata.uid")));
+            uid.map(str::to_owned)
+        };
+        self.identity
+            .get_or_try_init(read)
+            .await
+            .map(String::as_str)
+    }
+
+    /// The marker ConfigMap, `None` where none exists.
+    async fn marker_map(&self) -> io::Result<Option<Value>> {
+        let (status, answer) = self.request("GET", &self.marker_path()?, "").await?;
+        match status {
+            404 => Ok(None),
+            _ => json(ok(status, answer)?).map(Some),
+        }
+    }
 }
 
 impl Marker for Kube {
     /// Reads the ConfigMap `MFDK_MARKER` names in the pod's namespace; a
-    /// value it carries that does not decode is an error.
+    /// value it carries that does not decode is an error. A marker an
+    /// earlier instance under the same name created, of another identity,
+    /// is absent.
     async fn read(&self) -> io::Result<Found> {
-        let path = format!(
-            "/api/v1/namespaces/{}/configmaps/{}",
-            self.namespace,
-            self.marker_name()?
-        );
-        let (status, answer) = self.request("GET", &path, "").await?;
-        if status == 404 {
+        let identity = self.identity().await?;
+        let Some(map) = self.marker_map().await? else {
+            return Ok(Found::Absent);
+        };
+        let data = &map["data"];
+        if data[UID_KEY] != identity {
             return Ok(Found::Absent);
         }
-        let map = json(ok(status, answer)?)?;
-        let data = &map["data"];
         let Some(timing) = data[TIMING_KEY].as_str() else {
             return Ok(Found::Present(None));
         };
@@ -333,21 +394,44 @@ impl Marker for Kube {
         })))
     }
 
-    /// Creates the ConfigMap `MFDK_MARKER` names in the pod's namespace;
-    /// that variable unset is an error.
+    /// Creates the ConfigMap `MFDK_MARKER` names in the pod's namespace,
+    /// owned by the release's config ConfigMap so that the garbage
+    /// collector deletes it with the release; either variable unset is an
+    /// error. A marker present of an earlier instance is deleted on its
+    /// own UID first, so that a create conflicts only with this
+    /// instance's.
     async fn claim(&self, starting: &Starting) -> io::Result<bool> {
+        let identity = self.identity().await?;
         let body = serde_json::json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
-            "metadata": {"name": self.marker_name()?},
+            "metadata": {
+                "name": self.marker_name()?,
+                "ownerReferences": [{
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "name": self.config_name()?,
+                    "uid": identity,
+                }],
+            },
             "data": {
+                UID_KEY: identity,
                 TIMING_KEY: serde_json::to_string(&starting.timing)?,
                 DEFAULT_FLOOR_KEY: serde_json::to_string(&starting.default_floor)?,
             },
         })
         .to_string();
         let path = format!("/api/v1/namespaces/{}/configmaps", self.namespace);
-        let (status, answer) = self.request("POST", &path, &body).await?;
+        let mut answer = self.request("POST", &path, &body).await?;
+        if answer.0 == 409
+            && let Some(earlier) = self.marker_map().await?
+            && earlier["data"][UID_KEY] != identity
+        {
+            let uid = earlier["metadata"]["uid"].as_str().unwrap_or_default();
+            self.delete(&self.marker_path()?, uid).await?;
+            answer = self.request("POST", &path, &body).await?;
+        }
+        let (status, answer) = answer;
         match status {
             201 => Ok(true),
             409 => Ok(false),
@@ -491,7 +575,7 @@ impl Remedy {
             let (current, update, _) = kube.revisions(set).await?;
             let again = kube.pod(&name).await?;
             if again.is_some_and(|p| p.uid == pod.uid && left_behind(&current, &update, &p))
-                && kube.delete(&name, &pod.uid).await?
+                && kube.delete(&kube.pod_path(&name), &pod.uid).await?
             {
                 deleted.push(name);
             }
@@ -595,9 +679,10 @@ mod tests {
 
     /// An API server on loopback under a CA of its own, the service account
     /// directory `dir` holding that CA and the token `secret`: it answers
-    /// each request with what `answer` returns for its method and path,
-    /// chunked. Returns the variables a pod of StatefulSet `tc` in
-    /// namespace `ns` has, and the requests.
+    /// a read of the release's config ConfigMap `tc-config` with the UID
+    /// [`IDENTITY`], and each other request with what `answer` returns for
+    /// its method and path, chunked. Returns the variables a pod of
+    /// StatefulSet `tc` in namespace `ns` has, and the requests.
     async fn api(
         dir: &std::path::Path,
         answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
@@ -655,7 +740,12 @@ mod tests {
                 let request = String::from_utf8(request).unwrap();
                 let line = request.split(" HTTP/1.1").next().unwrap().to_owned();
                 took.lock().unwrap().push(request);
-                let (status, body) = answer(&line);
+                let (status, body) = match line.as_str() {
+                    "GET /api/v1/namespaces/ns/configmaps/tc-config" => {
+                        (200, format!(r#"{{"metadata":{{"uid":"{IDENTITY}"}}}}"#))
+                    }
+                    line => answer(line),
+                };
                 let chunked = format!(
                     "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
                     body.len()
@@ -675,6 +765,7 @@ mod tests {
                 "MFDK_POD_NAME" => "tc-2".into(),
                 "MFDK_REVISION" => "tc-1".into(),
                 "MFDK_MARKER" => "tc-bootstrap".into(),
+                "MFDK_CONFIG_MAP" => "tc-config".into(),
                 _ => return None,
             })
         };
@@ -730,16 +821,21 @@ mod tests {
         assert_eq!(requests.len(), 2);
     }
 
-    // Slot 0 creates the marker once, carrying the starting timing: the
-    // API server's 201 is a first start, its 409 a marker another start
-    // created, and anything else an error, never taken for either.
+    // Slot 0 creates the marker once, carrying the starting timing and the
+    // instance's identity, owned by the release's config ConfigMap: the
+    // API server's 201 is a first start, its 409 a marker of this
+    // instance another start created, and anything else an error, never
+    // taken for either. The identity is read once.
     #[tokio::test]
     async fn the_marker_is_created_once_and_found_present_after() {
         let dir = tempfile::tempdir().unwrap();
         let answers = Mutex::new(vec![(500, "{}"), (409, "{}"), (201, "{}")]);
-        let answer = move |_: &str| {
-            let (status, body) = answers.lock().unwrap().pop().unwrap();
-            (status, body.to_owned())
+        let answer = move |line: &str| match line {
+            "POST /api/v1/namespaces/ns/configmaps" => {
+                let (status, body) = answers.lock().unwrap().pop().unwrap();
+                (status, body.to_owned())
+            }
+            _ => (200, format!(r#"{{"data":{{"uid":"{IDENTITY}"}}}}"#)),
         };
         let (var, requests) = api(dir.path(), answer).await;
         let kube = Kube::from_env(var, provider()).unwrap().unwrap();
@@ -748,20 +844,32 @@ mod tests {
         assert!(!kube.claim(&starting).await.unwrap(), "present");
         assert!(kube.claim(&starting).await.is_err(), "a server error");
         let requests = requests.lock().unwrap();
-        let request = &requests[0];
-        assert!(
-            request.starts_with("POST /api/v1/namespaces/ns/configmaps HTTP/1.1\r\n"),
-            "{request}"
-        );
+        let lines: Vec<_> = requests
+            .iter()
+            .map(|r| r.split("\r\n").next().unwrap())
+            .collect();
+        let config = "GET /api/v1/namespaces/ns/configmaps/tc-config HTTP/1.1";
+        let post = "POST /api/v1/namespaces/ns/configmaps HTTP/1.1";
+        let marker = "GET /api/v1/namespaces/ns/configmaps/tc-bootstrap HTTP/1.1";
+        assert_eq!(lines, [config, post, post, marker, post]);
+        let request = &requests[1];
         let body = &request[request.find("\r\n\r\n").unwrap() + 4..];
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["kind"], "ConfigMap");
         assert_eq!(body["metadata"]["name"], "tc-bootstrap");
+        let owner = serde_json::json!([
+            {"apiVersion": "v1", "kind": "ConfigMap", "name": "tc-config", "uid": IDENTITY}
+        ]);
+        assert_eq!(body["metadata"]["ownerReferences"], owner);
         let data = &body["data"];
+        assert_eq!(data["uid"], IDENTITY);
         let timing = data["timing"].as_str().unwrap();
         assert_eq!(serde_json::from_str::<Timing>(timing).unwrap(), TIMING);
         assert_eq!(data["defaultFloor"], r#"["key"]"#);
     }
+
+    /// The UID of the release's config ConfigMap the API server answers.
+    const IDENTITY: &str = "4c3f0a52-instance";
 
     const TIMING: Timing = Timing {
         w: 8_000_000,
@@ -779,15 +887,23 @@ mod tests {
     }
 
     // Every engine reads the marker at its start: 404 is a set not
-    // started, a marker of an earlier build carries no timing, one
-    // without the default-floor key no input on it, and a value that
-    // does not decode, or a server error, is an error.
+    // started, as is a marker of an earlier instance, another identity or
+    // none; a marker of this instance may carry no timing, one without
+    // the default-floor key no input on it, and a value that does not
+    // decode, or a server error, is an error.
     #[tokio::test]
     async fn the_marker_read_gives_its_starting_values() {
         let dir = tempfile::tempdir().unwrap();
         let timing = serde_json::to_string(&TIMING).unwrap();
-        let carried = |default: Option<&str>| {
+        let earlier = |uid: Option<&str>| {
             let mut data = serde_json::json!({"timing": timing});
+            if let Some(uid) = uid {
+                data["uid"] = uid.into();
+            }
+            (200, serde_json::json!({ "data": data }).to_string())
+        };
+        let carried = |default: Option<&str>| {
+            let mut data = serde_json::json!({"timing": timing, "uid": IDENTITY});
             if let Some(names) = default {
                 data["defaultFloor"] = names.into();
             }
@@ -796,16 +912,27 @@ mod tests {
         let answers = Mutex::new(vec![
             (500, "{}".to_owned()),
             carried(Some("key")),
-            (200, r#"{"data":{"timing":"{}"}}"#.to_owned()),
-            (200, "{}".to_owned()),
+            (
+                200,
+                format!(r#"{{"data":{{"timing":"{{}}","uid":"{IDENTITY}"}}}}"#),
+            ),
+            (200, format!(r#"{{"data":{{"uid":"{IDENTITY}"}}}}"#)),
             carried(None),
             carried(Some(r#"["key"]"#)),
+            earlier(None),
+            earlier(Some("4c3f0a52-earlier")),
             (404, "{}".to_owned()),
         ]);
         let answer = move |_: &str| answers.lock().unwrap().pop().unwrap();
         let (var, requests) = api(dir.path(), answer).await;
         let kube = Kube::from_env(var, provider()).unwrap().unwrap();
         assert_eq!(kube.read().await.unwrap(), Found::Absent);
+        assert_eq!(
+            kube.read().await.unwrap(),
+            Found::Absent,
+            "another identity"
+        );
+        assert_eq!(kube.read().await.unwrap(), Found::Absent, "no identity");
         assert_eq!(kube.read().await.unwrap(), Found::Present(Some(starting())));
         let none = Starting {
             timing: TIMING,
@@ -818,10 +945,62 @@ mod tests {
         assert!(kube.read().await.is_err(), "a server error");
         let requests = requests.lock().unwrap();
         assert!(
-            requests[0]
+            requests[1]
                 .starts_with("GET /api/v1/namespaces/ns/configmaps/tc-bootstrap HTTP/1.1\r\n"),
             "{}",
-            requests[0]
+            requests[1]
+        );
+    }
+
+    // A reinstall under the same name meets the marker of the instance
+    // before it until the garbage collector removes it. That marker is
+    // absent to the read, and the create deletes it on its own UID, so
+    // that it removes no marker created meanwhile, then creates this
+    // instance's: a first start, never the earlier instance's values.
+    #[tokio::test]
+    async fn a_marker_of_an_earlier_instance_is_absent_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let timing = serde_json::to_string(&TIMING).unwrap();
+        let earlier = serde_json::json!({
+            "metadata": {"uid": "9d1e-marker"},
+            "data": {"uid": "4c3f0a52-earlier", "timing": timing},
+        })
+        .to_string();
+        let posts = Mutex::new(vec![201, 409]);
+        let answer = move |line: &str| match line {
+            "POST /api/v1/namespaces/ns/configmaps" => {
+                (posts.lock().unwrap().pop().unwrap(), "{}".to_owned())
+            }
+            "DELETE /api/v1/namespaces/ns/configmaps/tc-bootstrap" => (200, "{}".to_owned()),
+            _ => (200, earlier.clone()),
+        };
+        let (var, requests) = api(dir.path(), answer).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        assert_eq!(kube.read().await.unwrap(), Found::Absent);
+        assert!(kube.claim(&starting()).await.unwrap(), "created");
+        let requests = requests.lock().unwrap();
+        let lines: Vec<_> = requests
+            .iter()
+            .map(|r| r.split("\r\n").next().unwrap())
+            .collect();
+        let marker = "/api/v1/namespaces/ns/configmaps/tc-bootstrap HTTP/1.1";
+        let post = "POST /api/v1/namespaces/ns/configmaps HTTP/1.1";
+        assert_eq!(
+            lines[1..],
+            [
+                format!("GET {marker}"),
+                post.into(),
+                format!("GET {marker}"),
+                format!("DELETE {marker}"),
+                post.into()
+            ]
+        );
+        let delete = &requests[4];
+        let body: Value =
+            serde_json::from_str(&delete[delete.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"preconditions": {"uid": "9d1e-marker"}})
         );
     }
 
