@@ -225,7 +225,7 @@ runtime leaves it as the environment gives it.
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |
 | `replica.restart_wait` | warn | slot 0 waits for restart empty |
-| `replica.marker_unread` | warn | an engine other than an initialising slot 0 could not read the bootstrap marker at its start, or a `Restart` it leads did not form because the marker gives no starting timing, with the reason; the marker is read again every 2 s |
+| `replica.marker_unread` | warn | an engine other than an initialising slot 0 could not read the bootstrap marker at its start, or a `Restart` it leads, or slot 0's first timing entry, did not form because the marker gives no starting timing, with the reason; the marker is read again 2 s after each read, which ends at the 10 s request timeout where the API does not answer, so up to 12 s apart |
 | `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule, or the divergence a donor resyncs, and the restart record counts a rule's rejoin under `fresh` (rule 5), `leave` (rule 6) or `form` (rule 4), which `mfdk_replica_rejoins_total{cause}` exports from the next start |
 | `replica.rebuilt` | warn | a diverged replica with no donor committing on its key took its own state as the set's: withdrawn from tick 0 and a naming candidate again |
 | `replica.diverged` | warn | a replica diverged and withholds every tick from `tick` on until a resync, logged at that first tick; `unit` and `log_index` name the committed verdict that diverged it, null for another cause |
