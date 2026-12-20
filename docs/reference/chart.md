@@ -368,9 +368,18 @@ in `crates/mfdk-chart/tests/fixtures.rs` and from the timecode example;
 helm-unittest suites from `chart/tests/unit`, renders it in each mode in
 `chart/tests/modes` and validates the objects with kubeconform, custom
 resources included, and checks the contract refusal and the peer CA's
-key type and validity. It needs helm with
-the unittest plugin, kubeconform, go and curl; `KUBERNETES_VERSION`,
-`KUBERNETES_SCHEMA_REF`, `CRDS_CATALOG_REF` and `MXL_K8S_REF` pin the
-schemas. The readiness vectors
+key type and validity. It needs helm with the unittest plugin,
+kubeconform, go, curl and openssl, and `KUBERNETES_VERSION`,
+`KUBERNETES_SCHEMA_REF`, `CRDS_CATALOG_REF` and `MXL_K8S_REF`, which pin
+the schemas. The `chart` job's env in `.github/workflows/ci.yml` holds
+the four, and `HELM_UNITTEST_VERSION` and `KUBECONFORM_VERSION` there
+name the plugin and kubeconform it installs. From the checkout's root:
+
+```sh
+eval "$(yq -r '.jobs.chart.env | to_entries | .[] | select(.key | test("^(KUBERNETES_|CRDS_|MXL_K8S_)")) | "export " + .key + "=" + .value' .github/workflows/ci.yml)"
+chart/tests/check.sh
+```
+
+The readiness vectors
 run with `go test -count=1 ./...` in `chart/tests`; the count keeps go
 from reusing a cached result when only `chart/readiness.json` changed.

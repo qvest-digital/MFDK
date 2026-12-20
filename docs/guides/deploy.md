@@ -88,6 +88,11 @@ the line with `"event":"readiness"` says `"ready":true`:
 kubectl logs timecode-tcgen-0 | grep '"event":"readiness"'
 ```
 
+The log also holds `rt.degraded` warnings: a kind pod lacks what the
+real-time set-up asks for, such as CAP_SYS_NICE, and none of its steps
+stops the start. [RT set-up](../concepts/rt-setup.md#steps) lists each
+step and when it is degraded.
+
 ## 6. Look at it
 
 The pod serves its probes and metrics on the `ops` port, 9090;

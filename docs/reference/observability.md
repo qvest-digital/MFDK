@@ -297,3 +297,23 @@ itself, so the scrape renames none.
 
 A test checks that the rules and the dashboard name only series of the
 schema; CI runs `promtool check rules` and `promtool test rules`.
+promtool comes with Prometheus, and the `alerts` job takes it from the
+release `PROMETHEUS_VERSION` names. From the checkout's root:
+
+```sh
+version=$(yq -r '.jobs.alerts.env.PROMETHEUS_VERSION' .github/workflows/ci.yml)
+name=prometheus-$version.linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+mkdir -p target
+curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v$version/$name.tar.gz" \
+  | tar -xz -C target --strip-components=1 "$name/promtool"
+(cd alerts && ../target/promtool check rules mfdk.rules.yaml && ../target/promtool test rules mfdk.rules.test.yaml)
+```
+
+`check rules` prints `SUCCESS: 22 rules found` and `test rules`
+`SUCCESS`.
+
+`alerts/mfdk.rules.yaml` is a Prometheus rule file, which Prometheus
+loads from a path its configuration lists under `rule_files`.
+`dashboards/mfdk-function.json` is a Grafana dashboard whose `datasource`
+variable picks the Prometheus data source; Grafana takes it through its
+dashboard import.

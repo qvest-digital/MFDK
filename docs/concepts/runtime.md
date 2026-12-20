@@ -385,8 +385,8 @@ descriptor's raised one where it declares one. It reports the versions
 it is built under, the core's content version, the function's compute
 version and the state's derivation version, beside it.
 
-Until the contact exchange is keyed by slot, the peers come from the
-environment, keyed by node id:
+The peers and the rest of a replica's set-up come from the
+environment:
 
 | variable | |
 |---|---|
@@ -403,10 +403,10 @@ incarnation running a slot is the one its `Hello` names, so a slot that
 restarts on an empty store and draws a new incarnation keeps its entry.
 
 A variable unset or a value it cannot read refuses the start, exit 78.
-The chart renders none of them but `MFDK_PEERS`, which it sets to the
-peer Service, `MFDK_API_LISTEN`, which it sets to the `api` port, and
-those of `auth.mode` ([Chart](../reference/chart.md)), so an engine it
-deploys refuses the start.
+The chart renders every one of them for a lockstep or 2 + W instance,
+and `MFDK_AUTH_MODE` with its mode's variables only where `auth.mode`
+is set ([Chart](../reference/chart.md)); without it an engine starts
+and answers every command API request 401.
 
 ## Threads
 

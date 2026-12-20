@@ -95,8 +95,9 @@ commit, so one thread at a time uses the libmxl writer.
 Every ring is single-producer single-consumer, of fixed capacity,
 allocated before the first tick. Push and pop never allocate, lock or
 block. The ring indices, the covered horizon, the leak counter and each
-writer token sit on 128-byte lines of their own. CI runs the ring,
-the params feed and the token under loom on amd64 and arm64:
+writer token sit on 128-byte lines of their own. CI runs the loom
+tests of `mfdk-rt` on amd64 and arm64: the ring, the params feed, the
+writer token, the state handoff, the lane's start and the halt:
 
 ```sh
 RUSTFLAGS="--cfg loom" cargo test -p mfdk-rt --lib --release loom

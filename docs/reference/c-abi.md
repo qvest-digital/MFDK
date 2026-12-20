@@ -238,7 +238,22 @@ cmake -S crates/mfdk-c/tests/c -B target/c-build -DCMAKE_PREFIX_PATH="$PWD/targe
 cmake --build target/c-build && ctest --test-dir target/c-build
 ```
 
+ctest runs 16 tests and all pass. They need cmake 3.25 or later,
+pkg-config and a C compiler.
+
 With `-DMFDK_C_GOLDEN=ON` they also run the timecode generator built for
 hard-rt through golden mode on each scenario of `examples/timecode`, and
 check that each row it writes is one of the Rust function's. Golden mode
-needs a release build and libmxl at `/opt/mxl/lib/libmxl.so.1`.
+needs a release build and libmxl at `/opt/mxl/lib/libmxl.so.1`, which
+the builder of [Start a function](../guides/install.md#5-start-a-function)
+holds, with cmake and pkg-config:
+
+```sh
+docker run --rm -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target mfdk-builder:host sh -euc '
+  cargo build --locked --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
+  crates/mfdk-c/install.sh /tmp/target/release /tmp/prefix
+  cmake -S crates/mfdk-c/tests/c -B /tmp/c-build -DMFDK_C_GOLDEN=ON -DCMAKE_PREFIX_PATH=/tmp/prefix
+  cmake --build /tmp/c-build && ctest --test-dir /tmp/c-build'
+```
+
+ctest runs 18 tests, the 16 above and the golden cases, and all pass.

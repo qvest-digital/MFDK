@@ -23,7 +23,9 @@ a part works; reference pages list what it holds.
 - [Descriptor](reference/descriptor.md): the canonical JSON a function's
   declarations produce, its type vocabulary and the lock beside it.
 - [MXL I/O](concepts/mxl-io.md): how a tick reads inputs and writes
-  outputs by index, input state and fills, and member flows.
+  outputs by index, input state and fills, and member flows; an author
+  needs its [Reading by index](concepts/mxl-io.md#reading-by-index) and
+  [Input state and source](concepts/mxl-io.md#input-state-and-source).
 - [Extensions and devices](concepts/extensions.md): hooks around the
   function's start and stop, metric families, and devices.
 - [Change classes](concepts/change-classes.md): what a change of each
