@@ -305,7 +305,7 @@ period. At the set's first start slot 0 reads every input's flow
 first, waiting up to 120 s for one not there yet, its start held
 `inputs_pending` meanwhile: M is the largest floor of the inputs
 ([Margin floor](verification.md#margin-floor)), a followed input still
-absent then taking none and any other absent input its booked or
+absent then taking none and any other absent input its configured or
 default floor. Slot 0 creates the bootstrap marker carrying that
 timing, enters it as the first timing entry and adds no learner before
 it is in the log. Every other start takes the starting timing from the

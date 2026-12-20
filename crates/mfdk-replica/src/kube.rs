@@ -286,7 +286,7 @@ pub enum Found {
 pub struct Starting {
     pub timing: Timing,
     /// The inputs absent at the end of the first read's wait, which keep
-    /// the default floor for the booking's life.
+    /// the default floor for the instance's life.
     pub default_floor: Vec<String>,
 }
 
