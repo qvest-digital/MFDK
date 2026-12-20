@@ -1043,6 +1043,11 @@ where
                         if let Some(t) = r.commands.get().observed().starting {
                             break t;
                         }
+                        // A log stopped meanwhile never gives it.
+                        if let Some(exit) = r.stopped() {
+                            r.stop();
+                            return Ok(exit);
+                        }
                         obs.health.beat(Beat::Supervisor);
                         let clock = ClockStatus::read(&math).ok();
                         let rt = (threads.strict, threads.require_fifo);

@@ -314,10 +314,12 @@ timing, enters it as the first timing entry and adds no learner before
 it is in the log. Every other start takes the starting timing from the
 log, and waits for it, before its schedule and member flows exist: its
 member flows publish W and E from it, its lane starts at the margin in
-force, and the leader's raises and lowerings are bounded by it. A
-`Restart` enters the marker's timing again: none forms while the marker
-gives none. Slot 0 restarted before its first turn enters the marker's
-timing as the first timing entry, and none while the marker is unread.
+force, and the leader's raises and lowerings are bounded by it. Its
+log stopping meanwhile, for a refused write or by the restart rules,
+ends the start with the log's exit. A `Restart` enters the marker's
+timing again: none forms while the marker gives none. Slot 0
+restarted before its first turn enters the marker's timing as the
+first timing entry, and none while the marker is unread.
 An engine that could not read the marker at its start reads it again
 2 s after each read; a read the API does not answer ends at the 10 s
 request timeout, so reads are up to 12 s apart. A tick's hold is D and
