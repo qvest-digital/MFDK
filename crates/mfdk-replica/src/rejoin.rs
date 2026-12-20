@@ -139,6 +139,17 @@ impl Rejoin {
                 (slot, heard)
             })
             .collect();
+        // An instance configured otherwise never joins: until its newest
+        // configuration names it a voter, a group led under another config
+        // hash refuses it.
+        let voter = newest.halves.iter().flatten().any(|n| n.node == self.id);
+        let other = |h: &Heard| h.leader && exchange.with(|c, _| c.other_config(h.node));
+        if !voter && heard.values().any(other) {
+            let _ = raft.shutdown().await;
+            return Err(Error::ConfigHash {
+                of: "group it would join",
+            });
+        }
         let refused = exchange.take_refused().into_values();
         let refused = refused.filter_map(|e| self.restart.refused(&me, e)).last();
         let turn = self.restart.turn(tai_now(), &me, &heard, crate::draw);
@@ -209,7 +220,7 @@ impl Rejoin {
         }
         match refused.or(turn.act) {
             None if me.leads && !turn.empty => {
-                self.swap(raft, &newest, &heard);
+                self.swap(raft, exchange, &newest, &heard);
                 Ok(())
             }
             None => Ok(()),
@@ -274,14 +285,25 @@ impl Rejoin {
     /// configuration holds its majority: a slot its committed
     /// configuration names, heard running a later incarnation, has the
     /// old one replaced by the new, one slot at a time, on a task of its
-    /// own so the rules' periods go on meanwhile.
-    fn swap(&self, raft: &Raft, newest: &Newest, heard: &BTreeMap<String, Heard>) {
+    /// own so the rules' periods go on meanwhile. A later incarnation is
+    /// swapped in only once heard, and not when it reports another config
+    /// hash than the leader's: an instance configured otherwise never votes.
+    fn swap(
+        &self,
+        raft: &Raft,
+        exchange: &Exchange,
+        newest: &Newest,
+        heard: &BTreeMap<String, Heard>,
+    ) {
         if self.swapping.load(Ordering::Acquire) {
             return;
         }
         let Some((node, member, to)) = self.swap_of(newest, heard) else {
             return;
         };
+        if !exchange.with(|c, _| c.swappable(node)) {
+            return;
+        }
         let (raft, swapping) = (raft.clone(), self.swapping.clone());
         swapping.store(true, Ordering::Release);
         tokio::spawn(async move {

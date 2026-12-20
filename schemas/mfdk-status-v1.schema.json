@@ -30,6 +30,7 @@
         "function": {"type": "string"},
         "computeVersion": {"type": "integer", "minimum": 0},
         "compatKey": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "configHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "profile": {"enum": ["singleton", "lockstep", "2w", "witness"]},
         "slot": {"type": "integer", "minimum": 0},
         "domainRuntime": {"type": "string"},

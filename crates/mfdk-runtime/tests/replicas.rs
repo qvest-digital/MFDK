@@ -205,37 +205,94 @@ fn a_formed_set_holds_one_half_on_a_majority() {
     }
 }
 
-// A learner that reports another config hash, a replica of another
-// booking, is never promoted: the leader stays the one voter while both
-// learners are in its configuration, the one of its own hash caught up.
+// A learner that reports another config hash, an instance configured
+// otherwise, never votes: it refuses the group slot 0 leads, exit 78, and
+// the learner of the leader's hash runs on.
 #[test]
-fn a_learner_of_another_config_hash_is_not_promoted() {
+fn a_learner_of_another_config_hash_is_refused() {
     let set = Set::new(3, false);
     let replicas: Vec<Replica> = [[7; 32], [7; 32], [8; 32]]
         .into_iter()
         .zip(0..)
         .map(|(hash, k)| set.engine(k, hash).unwrap())
         .collect();
-    let ids: Vec<NodeId> = replicas.iter().map(|r| r.id).collect();
-    let leader = &replicas[0];
+    let e = refused(&replicas[2]);
+    assert_eq!(e.code, REFUSED, "{}", e.message);
+    let m = replicas[0].raft.metrics().borrow().clone();
+    let voters: BTreeSet<NodeId> = m.membership_config.membership().voter_ids().collect();
+    assert_eq!(voters, BTreeSet::from([replicas[0].id]));
+    assert!(replicas[1].stopped().is_none());
+    for r in replicas {
+        r.stop();
+    }
+}
+
+/// How `r` stopped, once it did.
+fn refused(r: &Replica) -> mfdk_runtime::exit::Exit {
     let deadline = Instant::now() + STUCK;
     loop {
-        let m = leader.raft.metrics().borrow().clone();
-        let learners: BTreeSet<NodeId> = m.membership_config.membership().learner_ids().collect();
-        let heard = leader
-            .exchange
-            .with(|c, _| c.same_config(ids[1]) && c.heard(ids[2]).is_some());
-        if learners == BTreeSet::from([ids[1], ids[2]]) && heard {
-            break;
+        if let Some(e) = r.stopped() {
+            return e;
         }
-        assert!(Instant::now() < deadline, "the learners were not heard");
+        assert!(Instant::now() < deadline, "{} ran on", r.id);
         std::thread::sleep(Duration::from_millis(50));
     }
-    // Ten of the leader's turns.
-    std::thread::sleep(Duration::from_secs(1));
-    let m = leader.raft.metrics().borrow().clone();
-    let voters: BTreeSet<NodeId> = m.membership_config.membership().voter_ids().collect();
-    assert_eq!(voters, BTreeSet::from([ids[0]]));
+}
+
+/// A lockstep set of three engines of config hash `[7; 32]` whose engine
+/// 2 is then replaced, as a roll recreates its pod: a fresh incarnation
+/// of config hash `hash` on an emptied store, last of the replicas.
+fn replaced(set: &Set, hash: [u8; 32]) -> Vec<Replica> {
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    replicas.pop().unwrap().stop();
+    std::fs::remove_dir_all(set.path("2")).unwrap();
+    let deadline = Instant::now() + STUCK;
+    let fresh = loop {
+        match set.engine(2, hash) {
+            Ok(r) => break r,
+            // The stopped engine's listeners close behind it.
+            Err(e) if e.message.contains("in use") && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{}", e.message),
+        }
+    };
+    replicas.push(fresh);
+    replicas
+}
+
+// A roll that changes a `breaking` value restarts each engine under
+// another config hash. The first it restarts refuses the group, exit 78,
+// before it votes, and the others run on as the set, so the roll stops
+// there.
+#[test]
+fn an_engine_restarted_under_another_config_hash_is_refused() {
+    let set = Set::new(3, false);
+    let replicas = replaced(&set, [8; 32]);
+    let fresh = &replicas[2];
+    let e = refused(fresh);
+    assert_eq!(e.code, REFUSED, "{}", e.message);
+    for r in &replicas[..2] {
+        let m = r.raft.metrics().borrow().clone();
+        let mut voters = m.membership_config.membership().voter_ids();
+        assert!(!voters.any(|v| v == fresh.id), "{} votes", fresh.id);
+        assert!(r.stopped().is_none());
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Restarted under the set's config hash, the engine's later incarnation
+// is swapped in for its earlier one.
+#[test]
+fn an_engine_restarted_under_its_config_hash_is_swapped_in() {
+    let set = Set::new(3, false);
+    let replicas = replaced(&set, [7; 32]);
+    let ids: BTreeSet<NodeId> = replicas.iter().map(|r| r.id).collect();
+    formed(&replicas, &ids);
+    assert!(replicas[2].stopped().is_none());
     for r in replicas {
         r.stop();
     }
