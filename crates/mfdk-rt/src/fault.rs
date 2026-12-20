@@ -49,12 +49,15 @@
 //! 38   16 * 64   the first APPLIED of them
 //! 1062 1         the signal, 0 for a panic
 //! 1063 1         cause: 1 panic, 2 signal, 3 stack overflow
-//! 1064 8         FNV-1a 64 over bytes 0 to 1064
+//! 1064 1         format: FORMAT
+//! 1065 8         FNV-1a 64 over bytes 0 to 1065
 //! ```
 //!
 //! A fault of no call holds zeros in bytes 9 to 1062, and is not written
 //! over a call's fault the record holds. A record that is empty, cut
-//! short or fails its checksum reads as none.
+//! short or fails its checksum reads as none. A sound record of another
+//! format, or with a flag bit this build does not know, is refused
+//! ([`io::ErrorKind::Unsupported`]): a build reads only its own.
 
 use std::cell::UnsafeCell;
 use std::fs::{File, OpenOptions};
@@ -86,7 +89,12 @@ const MAGIC: &[u8; 8] = b"mfdk-flt";
 const IDS: usize = 38;
 /// The bytes a call fills.
 const BODY: usize = IDS + 16 * APPLIED;
-const SUM: usize = BODY + 2;
+const SUM: usize = BODY + 3;
+/// The one record format of this build.
+pub const FORMAT: u8 = 1;
+/// The flag bits of byte 9 this build knows: a command applied before
+/// the tick, and a replay's call.
+const FLAGS: u8 = 0b11;
 
 /// The body of a fault of no call.
 static NO_CALL: [u8; BODY] = {
@@ -237,7 +245,9 @@ impl Record {
     /// Opens the record at `path`, creating it empty, and reads the fault
     /// an earlier run recorded there. The record is kept until a fault
     /// overwrites it, which a fault of no call does only while it holds no
-    /// call's fault, or [`Record::clear`] empties it.
+    /// call's fault, or [`Record::clear`] empties it. A sound record of
+    /// another format, or with an unknown flag bit, is
+    /// [`io::ErrorKind::Unsupported`].
     pub fn open(path: &Path) -> io::Result<(Record, Option<Recorded>)> {
         let file = OpenOptions::new()
             .read(true)
@@ -254,7 +264,7 @@ impl Record {
             }
         }
         let fault = if read == LEN {
-            decode(&buf[..LEN])
+            decode(&buf[..LEN]).map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?
         } else {
             None
         };
@@ -388,8 +398,9 @@ impl Record {
         let mut tail = [0; LEN - BODY];
         tail[0] = u8::try_from(signal).unwrap_or(u8::MAX);
         tail[1] = code;
-        let sum = fnv(fnv(FNV, body), &tail[..2]);
-        tail[2..].copy_from_slice(&sum.to_le_bytes());
+        tail[2] = FORMAT;
+        let sum = fnv(fnv(FNV, body), &tail[..3]);
+        tail[3..].copy_from_slice(&sum.to_le_bytes());
         let iov = [
             libc::iovec {
                 iov_base: body.as_ptr().cast_mut().cast(),
@@ -664,11 +675,33 @@ fn encode(buf: &mut [u8; BODY], at: (Stage, bool), tick: u64, last: Option<Id>, 
     }
 }
 
-fn decode(buf: &[u8]) -> Option<Recorded> {
+#[expect(
+    clippy::disallowed_macros,
+    reason = "the record is read at start, off RT"
+)]
+fn decode(buf: &[u8]) -> Result<Option<Recorded>, String> {
     let word = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().expect("8 bytes"));
     if &buf[..8] != MAGIC || word(SUM) != fnv(FNV, &buf[..SUM]) {
-        return None;
+        return Ok(None);
     }
+    if buf[BODY + 2] != FORMAT {
+        let found = buf[BODY + 2];
+        return Err(format!(
+            "fault record format {found} is not readable; this build reads {FORMAT}"
+        ));
+    }
+    if buf[9] & !FLAGS != 0 {
+        return Err(format!(
+            "fault record flags {:#04x} hold a bit this build does not know",
+            buf[9]
+        ));
+    }
+    Ok(decode_known(buf))
+}
+
+/// Decodes a sound record of this build's format.
+fn decode_known(buf: &[u8]) -> Option<Recorded> {
+    let word = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().expect("8 bytes"));
     let cause = match (buf[BODY + 1], buf[BODY]) {
         (1, 0) => Cause::Panic,
         (2, signal) if signal != 0 => Cause::Signal(i32::from(signal)),
@@ -1101,6 +1134,30 @@ mod tests {
 
     fn reopen(path: &Path) -> Option<Recorded> {
         Record::open(path).unwrap().1
+    }
+
+    // A sound record of another format or with a flag bit this build does
+    // not know is refused, not read as none or with the bit ignored: an
+    // older build rolled back to must not misread a newer record.
+    #[test]
+    fn a_record_of_another_format_or_an_unknown_flag_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fault");
+        let (record, _) = Record::open(&path).unwrap();
+        let mut armed = record.arm().unwrap();
+        armed.enter(Stage::Process, 77, None, &[]).write().unwrap();
+        let written = std::fs::read(&path).unwrap();
+        for (at, value) in [(BODY + 2, FORMAT + 1), (9, 0b100)] {
+            let mut bytes = written.clone();
+            bytes[at] = value;
+            let sum = fnv(FNV, &bytes[..SUM]);
+            bytes[SUM..].copy_from_slice(&sum.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            let refused = Record::open(&path).err().expect("refused");
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "{refused}");
+        }
+        std::fs::write(&path, &written).unwrap();
+        assert!(reopen(&path).is_some(), "the record as written reads");
     }
 
     // A replay thread's call reads back flagged, beside its `last`, and so
