@@ -3344,7 +3344,28 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     let dirs = [(); 5].map(|_| TempDir::new().unwrap());
     let known = BTreeMap::from([("cut".to_string(), [1; 32])]);
     let commands = || Shared::new(Commands::new(known.clone(), [0; 32], Default::default()));
-    let mut v = voters_with(&ca, &dirs, commands).await;
+    let mut v = started(&ca, &dirs, commands).await;
+    // Advertise only the relay for 3. Joining the server alone would
+    // leave a connection already polling free to read another append.
+    let relay = listener().await;
+    let target = std::mem::replace(&mut v[2].addr, relay.local_addr().unwrap().to_string());
+    let (cut, mut stop) = tokio::sync::oneshot::channel();
+    let forwarding = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (mut peer, _) = tokio::select! {
+                _ = &mut stop => break,
+                accepted = relay.accept() => accepted.unwrap(),
+            };
+            let target = target.clone();
+            connections.spawn(async move {
+                let mut voter = TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut peer, &mut voter).await;
+            });
+        }
+        connections.shutdown().await;
+    });
+    form(&v).await;
     let addrs: Vec<_> = v.iter().map(|x| x.addr.clone()).collect();
     let contacts = Contacts::start(&ca, &v[..3], false).await;
     for x in &v[..3] {
@@ -3443,7 +3464,11 @@ async fn a_fault_void_learned_late_across_a_failover_is_restamped() {
     for x in v.drain(3..) {
         x.stop().await;
     }
+    // No listener or forwarding task can carry the Void to 3.
+    cut.send(()).unwrap();
+    forwarding.await.unwrap();
     v[2].server.abort();
+    let _ = (&mut v[2].server).await;
     let index = v[0].raft.metrics().borrow().last_log_index.unwrap() + 1;
     tokio::spawn({
         let (leader, body) = (v[0].raft.clone(), void.encode().unwrap());
