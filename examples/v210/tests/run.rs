@@ -7,7 +7,9 @@
 #[path = "../../timecode/tests/process/mod.rs"]
 mod process;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
 use mfdk_mxl::member_flow_id;
+use mfdk_mxl::read::Failure;
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_time::{IndexMath, Mxl, Rate};
@@ -58,8 +61,9 @@ fn rate() -> Rate {
 const SECOND: u64 = 25;
 
 /// Writes `SOURCE` and `OTHER` in the domain at `dir`, a few grains ahead
-/// of the clock until dropped: the same picture, until `OTHER` changes
-/// one line from the grain [`Sources::diverge`] names on. Both flows
+/// of the clock until dropped: the same picture, but for one line `OTHER`
+/// changes in the second of grains from the one [`Sources::diverge`]
+/// names on. Both flows
 /// exist once [`Sources::start`] returns: the output's geometry follows
 /// the input's flow, which an engine reads at start.
 /// The definition of source flow `id`.
@@ -84,6 +88,7 @@ fn source(id: &str) -> FlowDef {
 struct Sources {
     stop: Arc<AtomicBool>,
     from: Arc<AtomicU64>,
+    until: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -91,7 +96,9 @@ impl Sources {
     fn start(dir: &Path) -> Sources {
         let stop = Arc::new(AtomicBool::new(false));
         let from = Arc::new(AtomicU64::new(u64::MAX));
-        let (dir, stopped, diverging) = (dir.to_owned(), stop.clone(), from.clone());
+        let until = Arc::new(AtomicU64::new(u64::MAX));
+        let (dir, stopped) = (dir.to_owned(), stop.clone());
+        let (diverging, converging) = (from.clone(), until.clone());
         let (created, made) = mpsc::channel();
         let thread = thread::spawn(move || {
             // SAFETY: the path holds the domain runtime's libmxl.
@@ -111,8 +118,11 @@ impl Sources {
                         let payload = grain.payload();
                         let stride = payload.len() / HEIGHT as usize;
                         for (l, line) in payload.chunks_mut(stride).enumerate() {
-                            let differs =
-                                w == 1 && l == LINE && k >= diverging.load(Ordering::Relaxed);
+                            let differs = w == 1
+                                && l == LINE
+                                && (diverging.load(Ordering::Relaxed)
+                                    ..converging.load(Ordering::Relaxed))
+                                    .contains(&k);
                             line.fill(if differs {
                                 0x40
                             } else {
@@ -130,19 +140,26 @@ impl Sources {
         Sources {
             stop,
             from,
+            until,
             thread: Some(thread),
         }
     }
 
     /// Makes `OTHER` differ from `SOURCE` from a second ahead of the clock
-    /// on; the grain it differs from.
+    /// on, until [`Sources::converge`]; the grain it differs from.
     fn diverge(&self) -> u64 {
         // SAFETY: the path holds the domain runtime's libmxl.
         let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
         let mxl = Mxl::new(&libmxl);
         let from = mxl.index_at(rate(), mxl.now()) + SECOND;
+        self.until.store(u64::MAX, Ordering::Relaxed);
         self.from.store(from, Ordering::Relaxed);
         from
+    }
+
+    /// Makes `OTHER` equal `SOURCE` again from the next grain written.
+    fn converge(&self) {
+        self.until.store(0, Ordering::Relaxed);
     }
 }
 
@@ -172,6 +189,29 @@ fn set(name: &str, inputs: [&str; 3]) -> Set {
         );
     }
     set
+}
+
+/// Reads into `grains` whether engine `k`'s member flow holds a valid
+/// grain at each index of `range` it holds one at: `false` for a grain
+/// written INVALID.
+fn member_grains(dir: &Path, k: u32, range: RangeInclusive<u64>, grains: &mut BTreeMap<u64, bool>) {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &dir.join("mxl")).unwrap();
+    let Ok(reader) = domain.reader(&member_flow_id(FLOW, k), Format::Video, rate()) else {
+        return;
+    };
+    for i in range {
+        match reader.grain(i) {
+            Ok(_) => {
+                grains.insert(i, true);
+            }
+            Err(Failure::Invalid) => {
+                grains.insert(i, false);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Waits until every engine's member flow holds grain `index`, tending
@@ -204,8 +244,9 @@ fn written(run: &mut Restarting<'_>, dir: &Path, index: u64) {
     }
 }
 
-/// Every unit verdict in the log of engine `k`.
-fn verdicts(set: &Set, k: usize) -> Vec<(u64, Vec<u64>)> {
+/// Every unit verdict in the log of engine `k` that names a replica: the
+/// unit, the replicas named and the leader's stamp E, TAI ns.
+fn verdicts(set: &Set, k: usize) -> Vec<(u64, Vec<u64>, u64)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -222,10 +263,26 @@ fn verdicts(set: &Set, k: usize) -> Vec<(u64, Vec<u64>)> {
             _ => None,
         })
         .filter_map(|e| match e.body {
-            Body::UnitVerdict { unit, diverged, .. } => Some((unit, diverged)),
+            Body::UnitVerdict { unit, diverged, .. } if !diverged.is_empty() => {
+                Some((unit, diverged, e.e_ns))
+            }
             _ => None,
         })
         .collect()
+}
+
+/// The last instant of tick `tick` of the output: its end plus the write
+/// lateness W, M + K + D + w, that engine 0's member flow publishes.
+fn hold_end(dir: &Path, tick: u64) -> u64 {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, &dir.join("mxl")).unwrap();
+    let def = domain.flow_def(&member_flow_id(FLOW, 0)).unwrap();
+    let def: serde_json::Value = serde_json::from_str(&def).unwrap();
+    let w = def["tags"]["urn:x-mfdk:write-lateness-ns"][0]
+        .as_str()
+        .unwrap();
+    Mxl::new(&libmxl).time_of(rate(), tick + 1) + w.parse::<u64>().unwrap()
 }
 
 /// The grain index of the clock now.
@@ -582,6 +639,15 @@ fn said_line(lines: &mpsc::Receiver<String>, prefix: &str) -> String {
     }
 }
 
+/// The tick an engine's first `replica.diverged` withholds from.
+fn withholds(said: &str) -> Option<u64> {
+    let line = said.lines().find_map(|l| {
+        l.strip_prefix("mfdk: diverged: withholds every tick from tick ")?
+            .strip_suffix(" until a resync")
+    })?;
+    line.parse().ok()
+}
+
 /// The start tick an engine's first `output.built` reads, never after the
 /// tick it starts at.
 fn built(said: &str) -> Option<u64> {
@@ -596,23 +662,28 @@ fn built(said: &str) -> Option<u64> {
 
 // One line that differs on engine 2's input from grain K on, a line the
 // unit hash may not draw, is judged on the first whole grain at the
-// latest: within a second of grains from K, engine 2 alone diverged. The
-// leader judges a unit only while no engine is withdrawn, and a stall of
-// the host delays every engine's ticks, so an attempt proves nothing when
-// a stall shows on its own in the detection window: an engine withdrew,
-// ended, or counted a late or overrun tick, or the test's own clock saw a
-// gap above the bound. The test then tries again on a new set, three
-// attempts at most; with no such stall the bound stands.
+// latest: within a second of grains from K, engine 2 alone diverged.
+// Beside two engines that commit, engine 2 then leaves to resync, and on
+// its input restored once it diverged a fresh incarnation joins and stays
+// in the set. The leader judges a unit only while no engine is withdrawn,
+// and a stall of the host delays every engine's ticks, so an attempt
+// proves nothing when a stall shows on its own in the detection window:
+// engine 0 or 1 withdrew, ended, or counted a late or overrun tick, or
+// the test's own clock saw a gap above the bound. The test then tries
+// again on a new set, three attempts at most; with no such stall the
+// bound stands.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
-fn one_line_that_differs_on_one_engine_is_found_within_a_second() {
+fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
     let deadline = Instant::now() + STUCK;
     for attempt in 0..3 {
         let set = set(&format!("diverge-{attempt}"), [SOURCE, SOURCE, OTHER]);
         let sources = Sources::start(&set.dir.join("mxl"));
-        let mut run = Restarting::new(&set);
+        let mut run = Restarting::new(&set).resyncs();
         written(&mut run, &set.dir, now_index());
-        while !run.said.iter().all(|s| settled(s)) {
+        // An engine says nothing until it first turns ready.
+        let ready = |s: &str| s.lines().any(|l| l == "mfdk: ready") && settled(s);
+        while !run.said.iter().all(|s| ready(s)) {
             assert!(Instant::now() < deadline, "engines never settled");
             thread::sleep(Duration::from_millis(20));
             run.tend();
@@ -621,7 +692,8 @@ fn one_line_that_differs_on_one_engine_is_found_within_a_second() {
             run.exits.len(),
             run.said.iter().map(String::len).collect::<Vec<_>>(),
         );
-        let ops: Vec<String> = run.said.iter().map(|s| listener(s)).collect();
+        // Engine 2 leaves by design, so engines 0 and 1 count the stalls.
+        let ops: Vec<String> = run.said[..2].iter().map(|s| listener(s)).collect();
         let counted = |ops: &[String]| -> u64 {
             ops.iter()
                 .map(|a| late_ticks(&ops_get(a, "/metrics")))
@@ -642,37 +714,106 @@ fn one_line_that_differs_on_one_engine_is_found_within_a_second() {
             })
         };
         let from = sources.diverge();
+        // Engine 2's member flow from the divergence on, read while the
+        // ring holds it, until engine 2 leaves: its next incarnation writes
+        // the flow anew. Its input is restored once it says it diverged,
+        // so that incarnation, which computes from its join on, reads no
+        // grain that differs. A change of another engine's state is a
+        // stall.
+        let mut grains = BTreeMap::new();
+        let changed = |run: &Restarting<'_>| {
+            run.exits[exits..].iter().any(|&(k, _)| k != 2)
+                || (0..2).any(|k| run.said[k][marks[k]..].lines().any(|l| STATES.contains(&l)))
+        };
+        while run.exits[exits..].iter().all(|&(k, _)| k != 2) && !changed(&run) {
+            assert!(Instant::now() < deadline, "engine 2 never left");
+            member_grains(&set.dir, 2, from..=now_index() + 1, &mut grains);
+            thread::sleep(Duration::from_millis(20));
+            run.tend();
+            if withholds(&run.said[2][marks[2]..]).is_some() {
+                sources.converge();
+            }
+        }
+        if run.exits[exits..].iter().any(|&(k, _)| k == 2) {
+            // The grains engine 2 wrote since the last read, up to its exit.
+            member_grains(&set.dir, 2, from..=now_index() + 1, &mut grains);
+        }
+        sources.converge();
         written(&mut run, &set.dir, from + 2 * SECOND);
         let found = verdicts(&set, 0);
         watching.store(false, Ordering::Relaxed);
         let gap = gap.join().unwrap();
         run.tend();
-        // Engine 2 withdraws and turns not ready once it diverges; any
-        // other change of an engine's state is a stall.
+        // Engine 2 withdraws first once it diverges, then leaves, and its
+        // next incarnation joins; any change of another engine's state is
+        // a stall.
         let said: Vec<Vec<&str>> = (run.said.iter().zip(&marks))
             .map(|(s, &m)| s[m..].lines().filter(|l| STATES.contains(l)).collect())
             .collect();
-        let diverged = ["mfdk: withdrawn", "mfdk: not ready"];
-        let exited = run.exits.len() > exits;
+        let exited = run.exits[exits..].iter().any(|&(k, _)| k != 2);
         let late = if exited { 0 } else { counted(&ops) - before };
         let stalled = exited
             || !said[0].is_empty()
             || !said[1].is_empty()
-            || !diverged.starts_with(&said[2])
+            || said[2].first() != Some(&"mfdk: withdrawn")
             || late > 0
             || gap > bound();
-        let why = format!(
-            "exited {exited}, states {said:?}, {late} late or overrun ticks, a gap of {gap:?}"
-        );
-        run.end();
         if stalled {
-            eprintln!("attempt {attempt} spoiled by a stall: {why}");
+            let exits = &run.exits[exits..];
+            eprintln!(
+                "attempt {attempt} spoiled by a stall: exits {exits:?}, states {said:?}, \
+                 {late} late or overrun ticks, a gap of {gap:?}"
+            );
+            run.end();
             continue;
         }
-        let engine_2 = set.voters[2].0;
+        // A verdict with a majority diverges engine 2 at its commit, and it
+        // logs the first tick it withholds diverged: one after the unit
+        // judged, a grain it committed, and one still undecided when the
+        // verdict stamped at E applied, so its last instant is not before
+        // E. From that tick until it leaves it withholds every tick, so
+        // each grain is INVALID.
         let first = found
             .first()
             .unwrap_or_else(|| panic!("no verdict from {from} on"));
+        let diverged = withholds(&run.said[2][marks[2]..]).expect("engine 2 diverged");
+        assert!(
+            diverged > first.0,
+            "withholds from {diverged}, unit {}",
+            first.0
+        );
+        assert!(
+            hold_end(&set.dir, diverged) >= first.2,
+            "tick {diverged} ended its hold before the verdict's stamp {}",
+            first.2
+        );
+        let after: Vec<_> = grains.range(diverged..).collect();
+        assert!(!after.is_empty(), "no grain of engine 2 from {diverged} on");
+        let valid: Vec<_> = (after.iter()).filter(|(_, g)| **g).collect();
+        assert!(
+            valid.is_empty(),
+            "engine 2 wrote {valid:?} from {diverged} on"
+        );
+        let resync = "mfdk: exit 75: rejoin: diverged: ";
+        let rejoined = |said: &str| {
+            let after = &said[said.rfind(resync)?..];
+            (after.lines().any(|l| l == "mfdk: ready") && settled(after)).then_some(())
+        };
+        while rejoined(&run.said[2]).is_none() {
+            assert!(Instant::now() < deadline, "engine 2 never rejoined");
+            thread::sleep(Duration::from_millis(20));
+            run.tend();
+        }
+        written(&mut run, &set.dir, now_index() + SECOND);
+        assert!(rejoined(&run.said[2]).is_some(), "engine 2 left again");
+        let said_2 = &run.said[2][marks[2]..];
+        let left = said_2.find(resync).expect("the resync exit");
+        assert!(
+            said_2[..left].lines().any(|l| l == "mfdk: withdrawn"),
+            "engine 2 left without withdrawing"
+        );
+        run.end();
+        let engine_2 = set.voters[2].0;
         assert_eq!(first.1, [engine_2], "the first verdict {first:?}");
         assert!(
             (from..=from + SECOND).contains(&first.0),

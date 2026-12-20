@@ -272,6 +272,13 @@ pub struct Contact {
     /// The function state differs from what the log decided: every tick
     /// is withheld until a resync.
     diverged: bool,
+    /// The unit and the log index of the committed verdict that diverged
+    /// this voter, while it is diverged and a verdict did.
+    diverged_by: Option<(u64, u64)>,
+    /// The engines a committed verdict agreed with, since the last that
+    /// named them diverged or they reported their state unbuilt or
+    /// diverged.
+    verified: Ids,
     /// The committed rank orders, oldest first.
     baselines: Fixed<Order, 4>,
     /// Slack records the other voters reported, for the leader's lead.
@@ -375,6 +382,8 @@ impl Contact {
             jitter: Window::new(BUCKET, 0),
             ticks: Vec::with_capacity(TICKS),
             diverged: false,
+            diverged_by: None,
+            verified: Ids::new(),
             slack_in: Fixed::new(),
             baselines: Fixed::new(),
             units: Fixed::new(),
@@ -568,16 +577,16 @@ impl Contact {
     }
 
     /// Whether `voter` may take the leadership over by silence: an engine
-    /// voter of the newest configuration, not held silent, that does not
-    /// depart.
+    /// voter of the newest configuration, not held silent, that neither
+    /// departs nor reports itself diverged.
     pub fn successor(&self, voter: NodeId, now: u64) -> bool {
         voter != self.me
             && self.config.contains(voter)
             && !self.silent(voter, now)
             && self.peer(voter).is_some_and(|p| {
-                p.last
-                    .as_ref()
-                    .is_some_and(|r| r.own.role == Role::Engine && r.departing.is_none())
+                p.last.as_ref().is_some_and(|r| {
+                    r.own.role == Role::Engine && r.departing.is_none() && !r.own.diverged
+                })
             })
     }
 
@@ -615,10 +624,13 @@ impl Contact {
     /// yet. Every voter of the newest configuration that asks for one,
     /// itself included, and is not held silent gets it at once when it
     /// is not gated. A gated one waits at the departure gate: it passes
-    /// only while every voter of the newest configuration is in contact
-    /// and no gated `Departure` is outstanding, one the log holds or a
-    /// voter reports committed for a voter the configuration still names.
-    /// Of several waiting, the witness passes first, else the lowest id;
+    /// only while no gated `Departure` is outstanding, one the log holds or
+    /// a voter reports committed for a voter the configuration still
+    /// names, and, for a roll or an unknown one, every voter of the newest
+    /// configuration is in contact, for a resync the voters it leaves keep
+    /// a quorum beside a donor (`Contact::resync_passes`) and no voter
+    /// reports departing for another cause, so a roll goes first. Of several
+    /// waiting that pass, the witness passes first, else the lowest id;
     /// the others wait behind it. The leader's own request waits while
     /// another voter's is pending, so it departs last: it keeps the log
     /// going for the others' replacements, and the first of them to join
@@ -626,8 +638,10 @@ impl Contact {
     ///
     /// ```text
     /// ungated ------------------------------------------> granted
-    /// gated --(all in contact, none outstanding)--> one: witness first,
-    ///                                                    then lowest id
+    /// gated --(none outstanding; roll, unknown: all in contact;
+    ///          resync: a quorum without it, a donor)--> one: witness
+    ///                                                    first, then
+    ///                                                    lowest id
     /// its own, while another asks ----------------------> waits
     /// ```
     pub fn grant(&self, now: u64, granted: &[(NodeId, Class)]) -> Vec<(NodeId, Class)> {
@@ -635,6 +649,12 @@ impl Contact {
         let logged = |v: NodeId| {
             self.departures.iter().any(|(_, d, _)| d.voter == v) || granted.iter().any(|g| g.0 == v)
         };
+        // A voter departing for another cause goes first: a resync waits
+        // until its slot is swapped in or removed.
+        let departs = voters.iter().any(|&v| {
+            self.departing_of(v)
+                .is_some_and(|(d, _)| d.class != Some(Class::Resync))
+        });
         let mut asking = Vec::new();
         for &v in &voters {
             if v != self.me && self.silent(v, now) {
@@ -650,6 +670,7 @@ impl Contact {
             )) = self.departing_of(v)
                 && class.requests()
                 && !logged(v)
+                && !(departs && class == Class::Resync)
             {
                 asking.push((v, class, gated, role));
             }
@@ -669,12 +690,17 @@ impl Contact {
             .chain(granted.iter().copied())
             .any(|(v, c)| c.gated() && voters.contains(&v))
             || voters.iter().any(|&v| reported(v));
-        let open = !outstanding && voters.iter().all(|&v| self.in_contact(v, now));
-        let next = asking
-            .iter()
-            .filter(|a| a.2)
-            .min_by_key(|a| (a.3 != Role::Witness, a.0));
-        if let (true, Some(a)) = (open, next) {
+        let passes = |&(v, class, gated, _): &(NodeId, Class, bool, Role)| {
+            gated
+                && !outstanding
+                && match class {
+                    Class::Resync => self.resync_passes(v, now),
+                    _ => voters.iter().all(|&v| self.in_contact(v, now)),
+                }
+        };
+        let next =
+            (asking.iter().filter(|a| passes(a))).min_by_key(|a| (a.3 != Role::Witness, a.0));
+        if let Some(a) = next {
             out.push((a.0, a.1));
         }
         out
@@ -1023,6 +1049,17 @@ impl Contact {
 
     /// [`Contact::unit_resume`] on the records of `committers`.
     fn resume_on(&self, output: u16, unit: Unit, committers: &[NodeId]) -> crate::verify::Resume {
+        match self.compare_on(output, unit, committers) {
+            crate::verify::Resume::Diverged if !self.outvoted(output, unit, committers) => {
+                crate::verify::Resume::Wait
+            }
+            r => r,
+        }
+    }
+
+    /// [`crate::verify::resume`] of this voter's record of `unit` against
+    /// the records of `committers`, before [`Contact::outvoted`].
+    fn compare_on(&self, output: u16, unit: Unit, committers: &[NodeId]) -> crate::verify::Resume {
         match self.own_unit(output, unit.index) {
             Some(own)
                 if self
@@ -1032,6 +1069,39 @@ impl Contact {
                 crate::verify::resume(own, self.records_of(committers, output, unit.index))
             }
             _ => crate::verify::Resume::Wait,
+        }
+    }
+
+    /// Whether the peers in `committers` that recorded `unit` whole outvote
+    /// this voter: they agree with each other and are a strict majority of
+    /// the configured engines, or, in a set of two engines, the one is the
+    /// baseline in force at the unit and a committed verdict agreed with
+    /// it. Short of that a mismatch leaves the voter withdrawn.
+    fn outvoted(&self, output: u16, unit: Unit, committers: &[NodeId]) -> bool {
+        let peers: std::vec::Vec<(NodeId, u64)> = (self.peers.iter())
+            .filter(|p| committers.contains(&p.id))
+            .filter_map(|p| {
+                let r = p
+                    .last
+                    .as_ref()?
+                    .units
+                    .iter()
+                    .find(|u| u.output == output && u.unit == unit.index && u.whole)?;
+                Some((p.id, r.hash))
+            })
+            .collect();
+        let Some(&(first, hash)) = peers.first() else {
+            return false;
+        };
+        if peers.iter().any(|&(_, h)| h != hash) {
+            return false;
+        }
+        match self.engines() {
+            e if e <= 2 => {
+                self.verified(first)
+                    && self.baseline_at(unit.start).and_then(|o| o.ids.first()) == Some(&first)
+            }
+            e => 2 * peers.len() > e,
         }
     }
 
@@ -1078,7 +1148,9 @@ impl Contact {
                 .any(|r| r.output == o && r.unit == u.index && !r.whole)
         };
         self.awaited.retain(|a| !sampled(a));
-        let (mut resume, mut diverged) = (false, false);
+        // A unit that differs short of a majority neither diverges the
+        // voter nor lets an equal one resume it.
+        let (mut resume, mut diverged, mut held) = (false, false, false);
         for i in 0..self.awaited.len() {
             let (output, tick, unit) = (self.awaited[i].0, self.awaited[i].1, self.awaited[i].2);
             for id in self.committers(output, tick) {
@@ -1087,15 +1159,17 @@ impl Contact {
                     let _ = seen.push(id);
                 }
             }
-            match self.resume_on(output, unit, &self.awaited[i].3) {
+            let seen = &self.awaited[i].3;
+            match self.compare_on(output, unit, seen) {
                 Resume::Resume => resume = true,
-                Resume::Diverged => diverged = true,
+                Resume::Diverged if self.outvoted(output, unit, seen) => diverged = true,
+                Resume::Diverged => held = true,
                 Resume::Wait => {}
             }
         }
         if diverged {
             self.diverge();
-        } else if resume {
+        } else if resume && !held {
             self.resume();
         }
     }
@@ -1564,10 +1638,31 @@ impl Contact {
                     Some(crate::entry::Body::Decide { index, .. }) => {
                         self.known.retain(|k| k.log_id.index != *index);
                     }
-                    Some(crate::entry::Body::UnitVerdict { diverged, .. })
-                        if diverged.contains(&self.me) =>
-                    {
-                        self.diverge();
+                    Some(crate::entry::Body::UnitVerdict {
+                        unit,
+                        diverged,
+                        agreed,
+                        majority,
+                        ..
+                    }) => {
+                        let config = &self.config;
+                        self.verified
+                            .retain(|v| !diverged.contains(v) && config.contains(*v));
+                        for &a in agreed {
+                            if !self.verified.contains(&a) {
+                                let _ = self.verified.push(a);
+                            }
+                        }
+                        if diverged.contains(&self.me) {
+                            match majority {
+                                true if !self.diverged => {
+                                    self.diverge();
+                                    self.diverged_by = Some((*unit, entry.log_id.index));
+                                }
+                                true => {}
+                                false => self.withdraw(0),
+                            }
+                        }
                     }
                     Some(crate::entry::Body::ClockVerdict { voter, out }) => {
                         self.clock_out.retain(|v| v != voter);
@@ -1754,6 +1849,7 @@ impl Contact {
 
     fn undiverge(&mut self) {
         self.diverged = false;
+        self.diverged_by = None;
         self.own.diverged = false;
         self.awaited.clear();
     }
@@ -1824,6 +1920,9 @@ impl Contact {
         }
         peer.rx_at = received_at;
         peer.last = Some(report.clone());
+        if !report.own.built || report.own.diverged {
+            self.verified.retain(|v| *v != report.from);
+        }
 
         self.floor = self.floor.max(report.floor);
         let own = self.committed.map(|c| c.index);
@@ -2148,6 +2247,12 @@ impl Contact {
         self.diverged
     }
 
+    /// The unit and the log index of the committed verdict that diverged
+    /// this voter, if it is diverged and a verdict did.
+    pub fn diverged_by(&self) -> Option<(u64, u64)> {
+        self.diverged_by
+    }
+
     pub fn withdrawn(&self) -> Option<u64> {
         self.own.withdrawn
     }
@@ -2366,6 +2471,23 @@ impl Contact {
                 .is_some_and(|o| o.at >= w && !o.late && o.ids.first() == Some(&self.me))
     }
 
+    /// Whether a committed verdict agreed with `voter` since the last that
+    /// named it diverged or it reported its state unbuilt or diverged.
+    pub fn verified(&self, voter: NodeId) -> bool {
+        self.verified.contains(&voter)
+    }
+
+    /// This voter's id.
+    pub fn me(&self) -> NodeId {
+        self.me
+    }
+
+    /// Whether the naming in force at `now` names no baseline: one left
+    /// while no other engine agreed with it.
+    pub fn unnamed(&self, now: u64) -> bool {
+        self.baseline_at(now).is_some_and(|o| o.ids.is_empty())
+    }
+
     /// The baseline of the naming in force at `now`, its first voter.
     pub fn baseline(&self, now: u64) -> Option<NodeId> {
         self.baseline_at(now)?.ids.first().copied()
@@ -2408,6 +2530,8 @@ impl Contact {
                 filling: own.filling,
                 ready: own.ready,
                 diverged: own.diverged,
+                verified: self.verified(v),
+                off_base: false,
                 committing: self.committing(&own, now),
                 key: own.key,
                 versions: own.versions,
@@ -2436,6 +2560,97 @@ impl Contact {
             })
             .min_by_key(|(id, o)| (!self.committing(o, now), *id))
             .map(|(id, _)| id)
+    }
+
+    /// Whether a [`Contact::donor`] commits and does not depart: a donor
+    /// of this voter's key a diverged voter resyncs from.
+    pub fn committing_donor(&self, now: u64) -> bool {
+        self.donor(now)
+            .and_then(|d| self.peer(d)?.last.as_ref())
+            .is_some_and(|r| r.departing.is_none() && self.committing(&r.own, now))
+    }
+
+    /// Whether this diverged, built engine asks to leave and join again as
+    /// a fresh incarnation, which takes the set's state from a donor: one
+    /// commits on its key ([`Contact::committing_donor`]). It leaves at the
+    /// apply of its resync `Departure` ([`Contact::resynced`]), which the
+    /// leader commits through the departure gate ([`Contact::grant`]).
+    pub fn resync(&self, now: u64) -> bool {
+        self.diverged && self.own.built && self.committing_donor(now)
+    }
+
+    /// Whether the leader commits a resync `Departure` of `voter` at `now`:
+    /// the voters of the newest configuration other than it that the
+    /// leader hears, itself, the witness and diverged voters included,
+    /// are a majority of every set, since a diverged voter keeps its store
+    /// and its vote; another engine voter of its key commits; and every
+    /// other engine voter is heard, built and committing, or diverged and
+    /// so waiting for its own resync. An engine down, filling or withdrawn
+    /// holds the resync, so a resync never takes a second engine out of a
+    /// set already short of one.
+    fn resync_passes(&self, voter: NodeId, now: u64) -> bool {
+        let heard = |v: NodeId| v != voter && (v == self.me || self.in_contact(v, now));
+        let own = |v: NodeId| match v == self.me {
+            true => Some(self.own),
+            false => self.peer(v)?.last.as_ref().map(|r| r.own),
+        };
+        let key = own(voter).and_then(|o| o.key);
+        let donor = self.voters().iter().any(|&v| {
+            heard(v)
+                && own(v).is_some_and(|o| {
+                    o.role == Role::Engine
+                        && key.is_some()
+                        && o.key == key
+                        && self.committing(&o, now)
+                })
+        });
+        let runs = |v: NodeId| {
+            own(v).is_some_and(|o| {
+                o.role == Role::Witness
+                    || (heard(v) && o.built && (o.diverged || self.committing(&o, now)))
+            })
+        };
+        donor
+            && self.voters().iter().all(|&v| v == voter || runs(v))
+            && !self.config.sets.is_empty()
+            && (self.config.sets.iter())
+                .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
+    }
+
+    /// Asks for a resync `Departure` at `now` while [`Contact::resync`]
+    /// holds and the voter departs for no other cause. Whether it asked.
+    pub fn ask_resync(&mut self, now: u64) -> bool {
+        let asks = self.departing.is_none() && self.resync(now);
+        if asks {
+            self.depart(Some(Class::Resync), true);
+        }
+        asks
+    }
+
+    /// Whether this voter's own resync `Departure` committed and applies
+    /// at `now`: it leaves to join again as a fresh incarnation, diverged
+    /// or not by then.
+    pub fn resynced(&self, now: u64) -> bool {
+        self.departures.iter().any(|(_, d, committed)| {
+            *committed && d.voter == self.me && d.class == Class::Resync && now >= d.apply_ns
+        })
+    }
+
+    /// Rebuilds this diverged, built engine in place while no donor
+    /// commits on its key ([`Contact::committing_donor`]): it takes its own
+    /// state as the set's ([`Contact::took_state`]), withdrawn from tick 0
+    /// and a naming candidate again, so where every engine is diverged the
+    /// set names a baseline again. An unbuilt one joins as it does, and one
+    /// that departs leaves. Whether it rebuilt.
+    pub fn rebuild(&mut self, now: u64) -> bool {
+        let rebuilds = self.diverged
+            && self.own.built
+            && self.departing.is_none()
+            && !self.committing_donor(now);
+        if rebuilds {
+            self.took_state();
+        }
+        rebuilds
     }
 
     /// The naming in force at `now`, whether its baseline is silent or
@@ -2897,6 +3112,19 @@ mod tests {
     }
 
     /// Voters 1..=n in one configuration.
+    /// Names `v` the baseline from 0 in `c`'s view and records a committed
+    /// verdict that agreed with it: in a set of two engines, a mismatch
+    /// with it diverges a resuming voter.
+    fn trust(c: &mut Contact, v: NodeId) {
+        let named = crate::baseline::Named {
+            order: vec![v],
+            key: c.own.key.unwrap_or_default(),
+            versions: c.own.versions.unwrap_or_default(),
+        };
+        let _ = c.baselines.push(Order::new(0, &named, false));
+        let _ = c.verified.push(v);
+    }
+
     fn mesh(n: u64) -> Vec<Contact> {
         let ids: std::vec::Vec<_> = (1..=n).collect();
         (1..=n)
@@ -2930,6 +3158,179 @@ mod tests {
         for now in (from..=to).step_by(PERIOD as usize) {
             round(cs, now, cut);
         }
+    }
+
+    // A diverged, built engine asks to resync while a donor commits on its
+    // key. The leader commits the resync while the voters it hears other
+    // than that engine are a majority of every set, another engine of its
+    // key commits, and every other engine is heard, built and committing,
+    // or diverged and waiting for its own: one withdrawn, down or unbuilt
+    // holds it, so a resync never takes a second engine out at once.
+    #[test]
+    fn a_resync_needs_a_quorum_without_the_engine_and_a_donor() {
+        let mut cs = mesh(5);
+        let versions = crate::report::Versions::default();
+        for c in cs.iter_mut() {
+            c.set_identity([0; 32], versions, [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(!cs[3].ask_resync(20 * MS), "not diverged");
+        cs[3].diverge();
+        cs[1].diverge();
+        cs[2].withdraw(0);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(cs[3].ask_resync(40 * MS));
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        assert_eq!(cs[0].grant(60 * MS, &[]), [], "3 is withdrawn");
+        cs[2].resume();
+        rounds(&mut cs, 62 * MS, 80 * MS, &[]);
+        assert_eq!(
+            cs[0].grant(80 * MS, &[]),
+            [(4, Class::Resync)],
+            "2 is diverged"
+        );
+        let five: std::vec::Vec<_> = (1..=4).map(|v| (5, v)).collect();
+        rounds(&mut cs, 82 * MS, 100 * MS, &five);
+        assert_eq!(cs[0].grant(100 * MS, &[]), [], "5 is down");
+        cs[4].set_built(false, false);
+        rounds(&mut cs, 102 * MS, 120 * MS, &[]);
+        assert_eq!(cs[0].grant(120 * MS, &[]), [], "5 is unbuilt");
+        for k in [0, 2, 4] {
+            cs[k].set_built(true, false);
+            cs[k].diverge();
+        }
+        rounds(&mut cs, 122 * MS, 140 * MS, &[]);
+        assert_eq!(cs[0].grant(140 * MS, &[]), [], "no donor commits");
+        cs[3].set_built(false, false);
+        assert!(!cs[3].resync(140 * MS), "an unbuilt one joins as it does");
+    }
+
+    // 1 and 2 are withdrawn while 3, whose input differs, still commits,
+    // as when 3 diverged and the others fell behind. Each compares its
+    // unit with 3's alone and finds it different: one peer is no majority
+    // of three engines, so neither diverges, resumes or asks a resync, and
+    // the divergence does not cascade into the engines that are right.
+    #[test]
+    fn two_withdrawn_engines_never_resync_on_a_lone_committer_that_differs() {
+        let mut cs = mesh(3);
+        let versions = crate::report::Versions::default();
+        for c in cs.iter_mut() {
+            c.set_identity([0; 32], versions, [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+        cs[0].withdraw(0);
+        cs[1].withdraw(0);
+        cs[2].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+        cs[2].record_unit(unit(TICK.index, 6));
+        for c in &mut cs[..2] {
+            c.await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+        }
+        round(&mut cs, 0, &[]);
+        for c in &mut cs[..2] {
+            c.record_unit(unit(TICK.index, 5));
+        }
+        rounds(&mut cs, 2 * MS, 20 * MS, &[]);
+        for c in &mut cs[..2] {
+            assert!(!c.diverged());
+            assert_eq!(c.withdrawn(), Some(0));
+            assert!(!c.ask_resync(20 * MS));
+        }
+    }
+
+    // In a set of two engines the one committing peer outvotes a resuming
+    // engine only as the baseline in force and once a committed verdict
+    // agreed with it: a fresh or rebuilt baseline leaves it withdrawn.
+    #[test]
+    fn a_two_engine_mismatch_diverges_only_against_a_verified_baseline() {
+        for (verified, diverged) in [(false, false), (true, true)] {
+            let mut cs = mesh(2);
+            trust(&mut cs[0], 2);
+            if !verified {
+                cs[0].verified.clear();
+            }
+            cs[1].set_built(true, false);
+            cs[0].withdraw(0);
+            cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
+            cs[1].record_unit(unit(TICK.index, 5));
+            cs[0].await_unit(&TICK, Unit::at(TICK.index, TICK.start));
+            round(&mut cs, 0, &[]);
+            cs[0].record_unit(unit(TICK.index, 6));
+            assert_eq!(cs[0].diverged(), diverged, "{verified}");
+            assert_eq!(cs[0].withdrawn(), Some(0), "{verified}");
+            let compared = cs[0].unit_resume(&TICK, Unit::at(TICK.index, TICK.start));
+            let expect = match diverged {
+                true => crate::verify::Resume::Diverged,
+                false => crate::verify::Resume::Wait,
+            };
+            assert_eq!(compared, expect, "{verified}");
+        }
+    }
+
+    #[test]
+    fn a_naming_with_no_baseline_leaves_the_set_unnamed() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        assert!(!c.unnamed(0), "nothing named yet");
+        let none = crate::baseline::Named::default();
+        let _ = c.baselines.push(Order::new(0, &none, false));
+        assert!(c.unnamed(0) && c.baseline(0).is_none());
+        let one = crate::baseline::Named {
+            order: vec![2],
+            ..none
+        };
+        let _ = c.baselines.push(Order::new(5, &one, false));
+        assert!(!c.unnamed(5));
+    }
+
+    // An engine that reports its state unbuilt, as while it rebuilds, or
+    // diverged is verified again only by a later verdict.
+    #[test]
+    fn an_unbuilt_or_diverged_report_clears_verified() {
+        for diverge in [false, true] {
+            let mut cs = mesh(2);
+            cs[1].set_built(true, false);
+            let _ = cs[0].verified.push(2);
+            round(&mut cs, 0, &[]);
+            assert!(cs[0].verified(2));
+            match diverge {
+                true => cs[1].diverge(),
+                false => cs[1].set_built(false, false),
+            }
+            round(&mut cs, 2 * MS, &[]);
+            assert!(!cs[0].verified(2), "{diverge}");
+        }
+    }
+
+    // A diverged engine with no donor committing on its key rebuilds in
+    // place: built, withdrawn from tick 0 and no longer diverged, so a
+    // naming may pick it. Beside a donor it rebuilds nothing, an unbuilt
+    // one joins as it does, and one that departs leaves.
+    #[test]
+    fn a_diverged_engine_without_a_donor_rebuilds_in_place() {
+        let mut cs = mesh(3);
+        let versions = crate::report::Versions::default();
+        for c in cs.iter_mut() {
+            c.set_identity([0; 32], versions, [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+        cs[0].diverge();
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(!cs[0].rebuild(20 * MS), "beside a donor");
+        cs[1].diverge();
+        cs[2].diverge();
+        cs[0].set_built(false, false);
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(!cs[0].rebuild(40 * MS), "unbuilt");
+        cs[0].set_built(true, false);
+        assert!(cs[0].rebuild(40 * MS));
+        assert!(!cs[0].diverged() && cs[0].withdrawn() == Some(0));
+        assert!(!cs[0].rebuild(40 * MS), "once");
+        cs[1].depart(Some(Class::Resync), true);
+        assert!(!cs[1].rebuild(40 * MS), "it leaves");
+        assert!(cs[2].rebuild(40 * MS));
     }
 
     // A core comes from a built engine of the joiner's key and config
@@ -3869,28 +4270,66 @@ mod tests {
         assert_eq!(c.units_by(1, 0)[0].unit, 1);
     }
 
+    // A verdict short of a majority of the configured engines, as when
+    // two of three were compared, withdraws the engine it names instead:
+    // it may resume on a later unit and never resyncs on it. The engines
+    // it agreed with are verified, the one it named is not.
+    #[test]
+    fn a_verdict_without_a_majority_withdraws_the_engine_it_names() {
+        let entry = crate::entry::Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body: crate::entry::Body::UnitVerdict {
+                output: 0,
+                unit: 40,
+                diverged: vec![1],
+                agreed: vec![2],
+                majority: false,
+            },
+        };
+        let entry = openraft::Entry {
+            log_id: id(1, 5),
+            payload: EntryPayload::Normal(entry.encode().unwrap()),
+        };
+        let mut cs = mesh(3);
+        let _ = cs[0].verified.push(1);
+        cs[0].follow(Change::Committed(&entry), MS);
+        assert!(!cs[0].diverged());
+        assert_eq!(cs[0].withdrawn(), Some(0));
+        assert!(cs[0].verified(2) && !cs[0].verified(1));
+    }
+
     #[test]
     fn a_committed_unit_verdict_naming_this_voter_diverges_it() {
-        let verdict = |diverged: std::vec::Vec<NodeId>| {
+        let verdict = |unit, index, diverged: std::vec::Vec<NodeId>| {
             let entry = crate::entry::Entry {
                 e_ns: 0,
                 floor_ns: 0,
                 body: crate::entry::Body::UnitVerdict {
                     output: 0,
-                    unit: 40,
+                    unit,
                     diverged,
+                    agreed: vec![],
+                    majority: true,
                 },
             };
             openraft::Entry {
-                log_id: id(1, 5),
+                log_id: id(1, index),
                 payload: EntryPayload::Normal(entry.encode().unwrap()),
             }
         };
         let mut c = Contact::new(1, Role::Engine, T);
-        c.follow(Change::Committed(&verdict(vec![2])), MS);
+        c.follow(Change::Committed(&verdict(40, 5, vec![2])), MS);
         assert!(!c.diverged());
-        c.follow(Change::Committed(&verdict(vec![1, 3])), MS);
+        c.follow(Change::Committed(&verdict(41, 6, vec![1, 3])), MS);
         assert!(c.diverged() && c.withdrawn() == Some(0));
+        // The verdict that diverged it is the one its log line names, and
+        // a later one names the same divergence.
+        assert_eq!(c.diverged_by(), Some((41, 6)));
+        c.follow(Change::Committed(&verdict(42, 7, vec![1])), MS);
+        assert_eq!(c.diverged_by(), Some((41, 6)));
+        c.took_state();
+        assert!(!c.diverged() && c.diverged_by().is_none());
     }
 
     // Each engine declares g = 2 ms; 3's clock drifted 8 ms off the
@@ -4346,6 +4785,8 @@ mod tests {
     fn a_shadow_voter_waits_on_a_unit_begun_before_its_first_tick() {
         use crate::verify::Resume;
         let mut cs = mesh(2);
+        trust(&mut cs[0], 2);
+        cs[1].set_built(true, false);
         status(&mut cs[1], Kind::Committed, 0, 0, &[]);
         cs[1].record_unit(unit(TICK.index, 5));
         cs[0].set_shadow(true);
@@ -4378,6 +4819,8 @@ mod tests {
     fn a_tick_that_completes_two_pages_compares_each_on_its_own() {
         use crate::verify::Resume;
         let mut cs = mesh(2);
+        trust(&mut cs[0], 2);
+        cs[1].set_built(true, false);
         let tick = Tick { index: 3, ..TICK };
         cs[0].withdraw(0);
         cs[1].set_status(&tick, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
@@ -4426,6 +4869,8 @@ mod tests {
     fn a_shadow_voter_waits_on_each_outputs_own_first_tick() {
         use crate::verify::Resume;
         let mut cs = mesh(2);
+        trust(&mut cs[0], 2);
+        cs[1].set_built(true, false);
         let audio = |t: Tick| Tick { output: 1, ..t };
         status(&mut cs[1], Kind::Committed, 0, 0, &[]);
         cs[1].set_status(&audio(TICK), Kind::Committed, 0, 0, Ids::new(), u64::MAX);
@@ -4475,6 +4920,8 @@ mod tests {
     fn an_awaited_unit_that_differs_outweighs_an_equal_one_in_one_report() {
         for (hashes, diverged) in [([5, 6], true), ([6, 5], true), ([5, 5], false)] {
             let mut cs = mesh(2);
+            trust(&mut cs[0], 2);
+            cs[1].set_built(true, false);
             cs[0].withdraw(0);
             for (tick, hash) in [TICK, SECOND].iter().zip(hashes) {
                 cs[1].set_status(tick, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
@@ -4497,6 +4944,8 @@ mod tests {
     fn a_unit_recorded_after_its_tick_is_decided_resumes_the_voter() {
         for (hash, diverged) in [(5, false), (6, true)] {
             let mut cs = mesh(2);
+            trust(&mut cs[0], 2);
+            cs[1].set_built(true, false);
             cs[0].withdraw(0);
             cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), u64::MAX);
             cs[1].record_unit(unit(TICK.index, 5));
@@ -4527,6 +4976,8 @@ mod tests {
         let until = 10 * MS;
         for (hash, diverged) in [(5, false), (6, true)] {
             let mut cs = mesh(2);
+            trust(&mut cs[0], 2);
+            cs[1].set_built(true, false);
             cs[0].withdraw(0);
             cs[1].set_status(&TICK, Kind::Committed, 0, 0, Ids::new(), until);
             round(&mut cs, 0, &[]);
@@ -5247,6 +5698,114 @@ mod departures {
         }
     }
 
+    fn built(cs: &mut [Contact]) {
+        let versions = crate::report::Versions::default();
+        for c in cs.iter_mut() {
+            c.set_identity([0; 32], versions, [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+    }
+
+    // At 2 + W a diverged engine beside an engine that commits resyncs: the
+    // witness commits nothing but votes, so with it the set keeps its
+    // quorum while the engine is gone.
+    #[test]
+    fn a_diverged_engine_resyncs_at_2_plus_w() {
+        let mut cs = mesh(Some(3));
+        built(&mut cs);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        cs[1].diverge();
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(cs[1].ask_resync(40 * MS));
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+    }
+
+    // At 2 + W with engine 2 diverged and engine 1 departing for a roll,
+    // the roll's Departure commits first, on the leader's view and the
+    // witness's alike, and the resync waits until that slot's new
+    // incarnation is swapped in: past the gate's bound the roll would
+    // leave ungated while the resyncing slot was out.
+    #[test]
+    fn a_roll_goes_before_a_resync() {
+        let mut cs = mesh(Some(3));
+        built(&mut cs);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        cs[1].diverge();
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(cs[1].ask_resync(40 * MS));
+        cs[0].depart(Some(Class::Roll), true);
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        assert_eq!(cs[0].grant(60 * MS, &[]), [(1, Class::Roll)]);
+        assert_eq!(cs[2].grant(60 * MS, &[]), [(1, Class::Roll)]);
+        for c in cs.iter_mut() {
+            c.note_departure(id(4), departure(1, Class::Roll), true);
+        }
+        rounds(&mut cs, 62 * MS, 80 * MS, &[1]);
+        assert_eq!(cs[2].grant(80 * MS, &[]), [], "1 is out, not swapped");
+        let mut swapped = Config::default();
+        swapped
+            .sets
+            .push(Fixed::from_slice(&[2, 3, 4]).unwrap())
+            .unwrap();
+        cs.push(Contact::new(4, Role::Engine, T));
+        for c in cs.iter_mut() {
+            c.set_config(swapped.clone(), &[]);
+        }
+        built(&mut cs);
+        rounds(&mut cs, 82 * MS, 100 * MS, &[1]);
+        assert_eq!(cs[2].grant(100 * MS, &[]), [(2, Class::Resync)]);
+    }
+
+    // At N = 3 with two engines diverged, both ask to resync and the gate
+    // passes one: only that one leaves, at its Departure's apply. The
+    // other's waits until the first slot's new incarnation is swapped in
+    // for the old one.
+    #[test]
+    fn two_diverged_engines_resync_one_at_a_time() {
+        let mut cs = mesh(None);
+        built(&mut cs);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        cs[1].diverge();
+        cs[2].diverge();
+        rounds(&mut cs, 22 * MS, 40 * MS, &[]);
+        assert!(cs[1].ask_resync(40 * MS) && cs[2].ask_resync(40 * MS));
+        assert!(!cs[1].ask_resync(40 * MS), "once");
+        rounds(&mut cs, 42 * MS, 60 * MS, &[]);
+        assert_eq!(cs[0].grant(60 * MS, &[]), [(2, Class::Resync)]);
+        assert_eq!(cs[0].grant(60 * MS, &[(2, Class::Resync)]), []);
+        let resync = Departure {
+            voter: 2,
+            class: Class::Resync,
+            apply_ns: 70 * MS,
+        };
+        for c in cs.iter_mut() {
+            c.note_departure(id(4), resync, false);
+        }
+        assert_eq!(cs[0].grant(60 * MS, &[]), [], "2's is outstanding");
+        assert!(!cs[1].resynced(70 * MS), "not committed");
+        for c in cs.iter_mut() {
+            c.note_departure(id(4), resync, true);
+        }
+        assert!(!cs[1].resynced(70 * MS - 1), "before its apply");
+        assert!(cs[1].resynced(70 * MS) && !cs[2].resynced(70 * MS));
+        rounds(&mut cs, 62 * MS, 80 * MS, &[2]);
+        assert_eq!(cs[0].grant(80 * MS, &[]), [], "2 is gone, not swapped");
+        let mut swapped = Config::default();
+        swapped
+            .sets
+            .push(Fixed::from_slice(&[1, 3, 4]).unwrap())
+            .unwrap();
+        cs.push(Contact::new(4, Role::Engine, T));
+        for c in cs.iter_mut() {
+            c.set_config(swapped.clone(), &[]);
+        }
+        built(&mut cs);
+        rounds(&mut cs, 82 * MS, 100 * MS, &[2]);
+        assert_eq!(cs[0].grant(100 * MS, &[]), [(3, Class::Resync)]);
+    }
+
     // Two roll departures at once: the lower id passes, the other waits
     // behind it while the leader's grant, its log or the departing voter's
     // report holds it outstanding. An eviction takes no gate.
@@ -5360,6 +5919,31 @@ mod departures {
         assert_eq!(c.leaving(), [1, 6]);
     }
 
+    // A diverged engine takes the leadership over from nobody: it commits
+    // nothing, so a set it led would stall.
+    #[test]
+    fn a_diverged_engine_is_no_successor() {
+        let mut cs = mesh(None);
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].successor(2, 20 * MS));
+        cs[1].diverge();
+        rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+        assert!(!cs[0].successor(2, 30 * MS));
+        assert!(cs[0].successor(3, 30 * MS));
+        // At 2 + W the one test serves a departing engine's hand-over and
+        // the witness's alike: neither hands over to a diverged engine.
+        let mut cs = mesh(Some(3));
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].has_successor(20 * MS) && cs[2].has_successor(20 * MS));
+        cs[1].diverge();
+        rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+        assert!(!cs[0].has_successor(30 * MS), "a departing engine leads on");
+        assert!(cs[2].has_successor(30 * MS), "the witness has engine 1");
+        cs[0].diverge();
+        rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+        assert!(!cs[2].has_successor(40 * MS), "the witness leads on");
+    }
+
     #[test]
     fn all_departing_successor_and_a_producing_peer_read_the_reports() {
         let mut cs = mesh(None);
@@ -5420,5 +6004,29 @@ mod departures {
         cs[2].depart(Some(Class::Unknown), true);
         rounds(&mut cs, 22 * MS, 30 * MS, &[]);
         assert!(!cs[0].peer_produces(30 * MS));
+    }
+
+    // A diverged voter resyncs from a peer committing on its own key: one
+    // of another key holds a state of another build.
+    #[test]
+    fn a_committing_donor_commits_on_this_voters_key() {
+        let mut cs = mesh(None);
+        let versions = crate::report::Versions::default();
+        for c in &mut cs {
+            c.set_identity([0; 32], versions, [0; 32]);
+            c.set_built(true, false);
+            c.set_processed(Some(MS), None);
+        }
+        rounds(&mut cs, 0, 20 * MS, &[]);
+        assert!(cs[0].committing_donor(20 * MS));
+        cs[0].set_identity([1; 32], versions, [0; 32]);
+        rounds(&mut cs, 22 * MS, 30 * MS, &[]);
+        assert!(!cs[0].committing_donor(30 * MS), "another key");
+        cs[1].set_identity([1; 32], versions, [0; 32]);
+        rounds(&mut cs, 32 * MS, 40 * MS, &[]);
+        assert!(cs[0].committing_donor(40 * MS));
+        cs[1].withdraw(0);
+        rounds(&mut cs, 42 * MS, 50 * MS, &[]);
+        assert!(!cs[0].committing_donor(50 * MS), "built, not committing");
     }
 }

@@ -2140,6 +2140,7 @@ fn class_name(class: Class) -> &'static str {
         Class::Stop => "stop",
         Class::AllDeparting => "all departing",
         Class::Unknown => "unknown",
+        Class::Resync => "resync",
     }
 }
 

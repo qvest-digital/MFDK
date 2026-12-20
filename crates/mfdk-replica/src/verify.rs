@@ -150,6 +150,8 @@ pub struct Verdict {
     pub hash: u64,
     /// The replicas whose hash differs from the winning one.
     pub diverged: Vec<NodeId>,
+    /// The replicas whose hash is the winning one.
+    pub agreed: Vec<NodeId>,
     /// No strict majority: the baseline's hash won. The disagreement is
     /// alarmed.
     pub disagreement: bool,
@@ -175,10 +177,47 @@ pub fn verdict(records: &[(NodeId, UnitRecord)], baseline: NodeId) -> Option<Ver
         .map(|(v, _)| *v)
         .collect();
     diverged.sort_unstable();
+    let mut agreed: Vec<NodeId> = compared
+        .iter()
+        .filter(|(_, r)| r.hash == hash)
+        .map(|(v, _)| *v)
+        .collect();
+    agreed.sort_unstable();
     Some(Verdict {
         hash,
+        agreed,
         disagreement: majority.is_none() && !diverged.is_empty(),
         diverged,
+    })
+}
+
+/// The verdict on one unit while the set has no baseline: a hash that a
+/// strict majority of the `engines` configured engines of one entry
+/// fingerprint computed wins, and the others of that fingerprint are
+/// diverged; `None` without such a hash.
+pub fn majority(records: &[(NodeId, UnitRecord)], engines: usize) -> Option<Verdict> {
+    let (_, won) = records.iter().find(|(_, r)| {
+        let same = |o: &UnitRecord| o.fingerprint == r.fingerprint && o.hash == r.hash;
+        2 * records.iter().filter(|(_, o)| same(o)).count() > engines
+    })?;
+    let mut diverged = Vec::new();
+    let mut agreed = Vec::new();
+    for (v, r) in records
+        .iter()
+        .filter(|(_, r)| r.fingerprint == won.fingerprint)
+    {
+        match r.hash == won.hash {
+            true => agreed.push(*v),
+            false => diverged.push(*v),
+        }
+    }
+    diverged.sort_unstable();
+    agreed.sort_unstable();
+    Some(Verdict {
+        hash: won.hash,
+        diverged,
+        agreed,
+        disagreement: false,
     })
 }
 
@@ -218,6 +257,22 @@ pub fn resume<'a>(own: &UnitRecord, committed: impl IntoIterator<Item = &'a Unit
 #[cfg(test)]
 mod tests {
     use mfdk_time::Harness;
+
+    #[test]
+    fn without_a_baseline_only_a_strict_majority_of_the_engines_decides() {
+        use super::majority;
+        let r = |hash| UnitRecord {
+            output: 0,
+            unit: 1,
+            hash,
+            fingerprint: 1,
+            whole: true,
+        };
+        let v = majority(&[(1, r(5)), (2, r(5)), (3, r(6))], 3).unwrap();
+        assert_eq!((v.agreed, v.diverged), (vec![1, 2], vec![3]));
+        assert_eq!(majority(&[(1, r(5)), (3, r(6))], 3), None, "two of three");
+        assert_eq!(majority(&[(1, r(5))], 2), None, "one of two engines");
+    }
 
     use super::*;
 

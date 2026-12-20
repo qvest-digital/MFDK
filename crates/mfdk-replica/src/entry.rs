@@ -319,12 +319,16 @@ pub enum Body {
         apply_ns: u64,
     },
     /// The leader's verdict on unit `unit` of output `output`: the
-    /// replicas named computed other content, and withhold until a
-    /// resync.
+    /// replicas in `diverged` computed other content, those in `agreed`
+    /// the winning hash. With `majority`, the winning hash is a strict
+    /// majority of the configured engines, or the set has two, and a
+    /// replica named withholds until a resync; without, it withdraws.
     UnitVerdict {
         output: u16,
         unit: u64,
         diverged: Vec<NodeId>,
+        agreed: Vec<NodeId>,
+        majority: bool,
     },
     /// An observation: the set's timing from `apply_ns` on.
     Timing {

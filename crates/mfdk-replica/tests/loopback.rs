@@ -90,6 +90,21 @@ impl<S: State + Clone> Voter<S> {
         listener: TcpListener,
         log: S,
     ) -> Voter<S> {
+        Voter::start_timed(ca, id, dir, wire, start, listener, log, config()).await
+    }
+
+    /// [`Voter::start_with`] at the timing `config` gives.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_timed(
+        ca: &Ca,
+        id: NodeId,
+        dir: &Path,
+        wire: Wire,
+        start: Start,
+        listener: TcpListener,
+        log: S,
+        config: openraft::Config,
+    ) -> Voter<S> {
         let addr = listener.local_addr().unwrap().to_string();
         let store = Store::open(dir, store_bound(DEFAULT_MAX_STATE)).unwrap();
         let identity = || Identity {
@@ -112,7 +127,7 @@ impl<S: State + Clone> Voter<S> {
         let endpoint = endpoint.with_epochs(Epochs::of(&store));
         let (acceptor, connector) = ca.tls();
         let network = Network::new(connector, endpoint.clone());
-        let raft = Raft::new(id, Arc::new(config()), network, store.clone(), state)
+        let raft = Raft::new(id, Arc::new(config), network, store.clone(), state)
             .await
             .unwrap();
         let server = tokio::spawn(serve(listener, acceptor, raft.clone(), endpoint.clone()));
@@ -2521,7 +2536,7 @@ mod two_plus_w {
     }
 
     async fn set(ca: &Ca, dirs: &[TempDir; 3]) -> Set {
-        set_with(ca, dirs, Log::default).await
+        set_with(ca, dirs, Log::default, config).await
     }
 
     /// A state that keeps nothing, so a long log costs no snapshot bytes.
@@ -2542,18 +2557,22 @@ mod two_plus_w {
         }
     }
 
+    /// The set of [`set`], each engine's state from `state`, its timing from
+    /// `timing`; the witness runs at the shared default timing.
     async fn set_with<S: State + Clone>(
         ca: &Ca,
         dirs: &[TempDir; 3],
         state: impl Fn() -> S,
+        timing: fn() -> openraft::Config,
     ) -> Set<S> {
         let listeners = [bind(), bind(), bind()];
         let contact = listeners.each_ref().map(|(_, a)| a.clone());
         let [(c1, _), (c2, _), (cw, _)] = listeners;
         drop(cw);
         let (l1, l2) = (listener().await, listener().await);
-        let e1 = Voter::start_with(ca, 1, dirs[0].path(), WIRE, Start::Member, l1, state()).await;
-        let e2 = Voter::start_with(ca, 2, dirs[1].path(), WIRE, Start::Joining, l2, state()).await;
+        let (d1, d2) = (dirs[0].path(), dirs[1].path());
+        let e1 = Voter::start_timed(ca, 1, d1, WIRE, Start::Member, l1, state(), timing()).await;
+        let e2 = Voter::start_timed(ca, 2, d2, WIRE, Start::Joining, l2, state(), timing()).await;
         let (w, waddr) = witness(ca, &dirs[2], &contact).await;
         e1.raft
             .initialize(BTreeMap::from([(1, e1.node())]))
@@ -2660,12 +2679,14 @@ mod two_plus_w {
     // The witness leads once engine 1 is gone and engine 2 does not
     // campaign. It hands over by silence: with engine 2 caught up, its
     // heartbeats stop, so engine 2 wins the next election. Without the
-    // silence the witness's heartbeats hold engine 2 off.
+    // silence the witness's heartbeats hold engine 2 off. The engines run
+    // at the witness's timing, as every voter does in a set, so the
+    // silence's bound covers engine 2's campaign.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_witness_leads_and_hands_over_by_silence() {
         let ca = Ca::new();
         let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-        let mut s = set(&ca, &dirs).await;
+        let mut s = set_with(&ca, &dirs, Log::default, mfdk_replica::config).await;
         write(
             &s.engines[0].raft,
             &s.engines.iter().collect::<Vec<_>>(),
@@ -2727,7 +2748,7 @@ mod two_plus_w {
 
         let ca = Ca::new();
         let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
-        let set = within("the set forms", set_with(&ca, &dirs, || Nothing)).await;
+        let set = within("the set forms", set_with(&ca, &dirs, || Nothing, config)).await;
         let mut s = Detached::new(set);
         let e1 = &s.engines[0];
         s.of(1).follow(&e1.store);

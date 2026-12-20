@@ -521,14 +521,16 @@ impl Engines {
 
 /// Whether an engine that exited with `code` after saying `said` ended past
 /// its catch-up budget or, where a test lets the restart rules act
-/// (`rejoins`), for them, to start again and join: the exits
-/// [`Restarting`] starts again.
-pub fn past_budget(code: Option<i32>, said: &str, rejoins: bool) -> bool {
+/// (`rejoins`) or a diverged engine resync (`resyncs`), for them, to
+/// start again and join: the exits [`Restarting`] starts again.
+pub fn past_budget(code: Option<i32>, said: &str, rejoins: bool, resyncs: bool) -> bool {
     let last = said.lines().last().unwrap_or_default();
     let budget =
         last.starts_with("mfdk: exit 1: tick ") && last.contains("beyond the catch-up budget");
-    let rejoin = last.starts_with("mfdk: exit 75: rejoin: rule ");
-    code == Some(1) && budget || rejoins && code == Some(75) && rejoin
+    let rejoin = |cause: &str| {
+        code == Some(75) && last.starts_with(&format!("mfdk: exit 75: rejoin: {cause}"))
+    };
+    code == Some(1) && budget || rejoins && rejoin("rule ") || resyncs && rejoin("diverged: ")
 }
 
 // A set that loses no majority restarts nothing: an exit for the restart
@@ -536,18 +538,22 @@ pub fn past_budget(code: Option<i32>, said: &str, rejoins: bool) -> bool {
 #[test]
 fn only_a_test_letting_the_rules_act_starts_a_rejoin_again() {
     let rejoin = "mfdk: exit 75: rejoin: rule 5: its vote's floor lapsed\n";
-    assert!(!past_budget(Some(75), rejoin, false));
-    assert!(past_budget(Some(75), rejoin, true));
+    assert!(!past_budget(Some(75), rejoin, false, true));
+    assert!(past_budget(Some(75), rejoin, true, false));
+    let resync = "mfdk: exit 75: rejoin: diverged: a donor commits on its key\n";
+    assert!(!past_budget(Some(75), resync, true, false));
+    assert!(past_budget(Some(75), resync, false, true));
     let budget = "mfdk: exit 1: tick 9 beyond the catch-up budget\n";
-    assert!(past_budget(Some(1), budget, false));
+    assert!(past_budget(Some(1), budget, false, false));
 }
 
 /// The most times [`Restarting`] starts an engine again, over all of them.
 const RESTARTS: usize = 20;
 
 /// A set's engines run as a StatefulSet runs its pods: one that exits past
-/// its catch-up budget, or for the restart rules where the test lets them
-/// act ([`Restarting::rejoins`]), is started again with its ordinal,
+/// its catch-up budget, or for the restart rules or a resync where the test
+/// lets them act ([`Restarting::rejoins`], [`Restarting::resyncs`]), is
+/// started again with its ordinal,
 /// arguments and store, up to [`RESTARTS`] times in all. A stall
 /// of the host can end a hard-rt engine that way; the StatefulSet answers
 /// it with a restart. Any other exit fails the test.
@@ -560,6 +566,8 @@ pub struct Restarting<'s> {
     pub said: Vec<String>,
     /// Whether an exit for the restart rules is started again.
     rejoins: bool,
+    /// Whether a diverged engine's exit to resync is started again.
+    resyncs: bool,
 }
 
 impl<'s> Restarting<'s> {
@@ -572,6 +580,7 @@ impl<'s> Restarting<'s> {
             exits: Vec::new(),
             said: vec![String::new(); set.engines.len()],
             rejoins: false,
+            resyncs: false,
         }
     }
 
@@ -579,6 +588,13 @@ impl<'s> Restarting<'s> {
     /// set that loses its majority.
     pub fn rejoins(mut self) -> Restarting<'s> {
         self.rejoins = true;
+        self
+    }
+
+    /// Starts a diverged engine that exits to resync again too, for a set
+    /// in which an engine diverges.
+    pub fn resyncs(mut self) -> Restarting<'s> {
+        self.resyncs = true;
         self
     }
 
@@ -598,7 +614,7 @@ impl<'s> Restarting<'s> {
             };
             self.exits.push((k, status.code()));
             assert!(
-                past_budget(status.code(), &self.said[k], self.rejoins),
+                past_budget(status.code(), &self.said[k], self.rejoins, self.resyncs),
                 "engine {k} exited {status}; it said:\n{}",
                 self.said[k]
             );
@@ -639,7 +655,7 @@ impl<'s> Restarting<'s> {
                 // The engine exited, so its stdout is at its end.
                 said.iter().for_each(|l| self.said[k] += &(l + "\n"));
                 assert!(
-                    past_budget(code, &self.said[k], self.rejoins),
+                    past_budget(code, &self.said[k], self.rejoins, self.resyncs),
                     "engine {k} ended {code:?}; it said:\n{}",
                     self.said[k]
                 );
