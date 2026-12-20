@@ -4378,7 +4378,13 @@ mod tests {
         let required = c.requirements(now);
         assert_eq!(required[0].1.m, 32 * MS);
         let current = crate::observe::derive(Requirement::default(), 20 * MS, true);
-        let seen = margin_timings().observe(current, &required, |_| true, now);
+        let seen = margin_timings().observe(
+            current,
+            &required,
+            crate::observe::Floors::default(),
+            |_| true,
+            now,
+        );
         assert_eq!(seen.to.map(|t| t.m), Some(32 * MS));
 
         for i in 0..mfdk_time::window::MEASURED {
@@ -4387,7 +4393,13 @@ mod tests {
         }
         c.period(now + MS, |_, _| {});
         let required = c.requirements(now + MS);
-        let seen = margin_timings().observe(current, &required, |_| true, now);
+        let seen = margin_timings().observe(
+            current,
+            &required,
+            crate::observe::Floors::default(),
+            |_| true,
+            now,
+        );
         assert_eq!(seen.exceeds, [1]);
     }
 

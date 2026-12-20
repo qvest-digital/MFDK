@@ -49,6 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mfdk_mxl::flow::lateness;
 use mfdk_obs::log::{self, events};
 use mfdk_replica::admission::to_enable;
 use mfdk_replica::baseline::{PAGE, Splice};
@@ -62,7 +63,9 @@ use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
 use mfdk_replica::leader::{Forward, Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
-use mfdk_replica::observe::{Requirement, Timings, derive as timing_for};
+use mfdk_replica::observe::{
+    Floor, Requirement, Timings, Upstream, derive as timing_for, margin_floor,
+};
 use mfdk_replica::rejoin::Rejoin;
 use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::stamp::Lead;
@@ -76,7 +79,7 @@ use mfdk_replica::{Error, Member, NodeId, Raft, node_id};
 use mfdk_rt::clock::ClockSteps;
 use mfdk_rt::fault::{self, Record, Recorded};
 use mfdk_rt::halt::{HaltView, Halts};
-use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
+use mfdk_rt::lane::{Content, Fence, Held, InputSpec, continuous_rate};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
@@ -124,6 +127,51 @@ const IN_FLIGHT: usize = 64;
 pub fn floor(descriptor: &Value, m: u64, tau: u64, video: bool) -> Option<Timing> {
     let g = guard(descriptor);
     timing_for(Requirement { w: W_NS, g, m }, tau, video)
+}
+
+/// The margin input `spec` requires reading a committed flow of
+/// definition `def`. Where the definition carries the upstream's write
+/// lateness W_U, the floor is `W_U + 2g + J_w + 2 ms + Tol` at the clock
+/// guard `g`. The definition does not say whether the upstream merges
+/// ordered, so the floor counts the tolerance an ordered merge has at
+/// the default skew budget, `Tol = max(skew / 2, 2 ms)`, 20 ms. The
+/// mirror and merge publish latencies are the upstream's to cover in
+/// the raise allowance its W carries. Otherwise it is the
+/// declared or booked floor, else the default. Either is less the input's
+/// content offset. A continuous input is read at its flow's rate, so
+/// without a definition it requires none; the set's starting margin
+/// counts it where its flow was there.
+pub fn input_floor(
+    spec: &InputSpec,
+    def: Option<&str>,
+    (rate, block): (Rate, u64),
+    g: u64,
+) -> Floor {
+    let at = match spec.format.discrete() {
+        true => Some(spec.rate),
+        false => def.and_then(|d| continuous_rate(d, rate, block).ok()),
+    };
+    let Some(at) = at else {
+        return Floor::default();
+    };
+    match def.and_then(lateness) {
+        Some((w, _)) => {
+            let upstream = Upstream {
+                w,
+                ordered_tolerance: Some((SKEW / 2).max(2 * MS)),
+                ..Upstream::default()
+            };
+            let m = margin_floor(&upstream, g, J_W).unwrap_or(u64::MAX);
+            Floor {
+                m: m.saturating_sub(crate::arrivals::span_ns(spec.offset, at)),
+                tagged: true,
+            }
+        }
+        None => Floor {
+            m: spec.margin(at),
+            tagged: false,
+        },
+    }
 }
 
 /// The clock guard g the descriptor declares, in ns, [`G_NS`] where it
@@ -231,7 +279,15 @@ pub struct Setup<'a> {
     /// The leader's observer of raises, from that timing and the
     /// booking's raise allowance.
     pub timings: Timings,
+    /// The margin an input's committed flow requires, from the flow's
+    /// definition where the entry carried one: the leader raises M to it
+    /// and lowers M no further.
+    pub floor: InputFloor,
 }
+
+/// The margin input `input` requires reading a committed flow of
+/// definition `def`, `None` for an entry that carried its digest alone.
+pub type InputFloor = Box<dyn Fn(u16, Option<&str>) -> Floor + Send + Sync>;
 
 /// The exit of a replica error: its own code and message.
 fn exit(e: Error) -> Exit {
@@ -576,6 +632,7 @@ impl Replica {
             restamps: 0,
             first_heard: BTreeMap::new(),
             timings: s.timings,
+            floor: s.floor,
             raise_refused: raise_refused.clone(),
             raise_capped: raise_capped.clone(),
         };
@@ -1161,6 +1218,7 @@ struct Form {
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
     timings: Timings,
+    floor: InputFloor,
     raise_refused: Arc<AtomicU64>,
     raise_capped: Arc<AtomicBool>,
 }
@@ -1321,21 +1379,21 @@ impl Form {
 }
 
 impl Form {
-    /// Enters the timing the engines' requirements raise to, up to the
-    /// allowance: the latest timing entered is the one raised from, so a
-    /// raise not yet in force is not entered again. The set's start checks
-    /// are not run again here; the allowance bounds the write lateness.
+    /// Enters the timing the engines' requirements and the committed
+    /// input flows' floors raise to, up to the allowance: the latest
+    /// timing entered is the one raised from, so a raise not yet in force
+    /// is not entered again. The set's start checks are not run again
+    /// here; the allowance bounds the write lateness.
     async fn raise(&mut self) {
         let now = tai_now();
-        let latest = self
-            .commands
-            .get()
-            .observed()
-            .timing
-            .last()
-            .map(|(_, t)| *t);
+        let (latest, floors) = {
+            let commands = self.commands.get();
+            let observed = commands.observed();
+            let latest = observed.timing.last().map(|(_, t)| *t);
+            (latest, observed.floors(now, &self.floor))
+        };
         let required = self.exchange.with(|c, now| c.requirements(now));
-        let seen = self.timings.observe(latest, &required, |_| true, now);
+        let seen = (self.timings).observe(latest, &required, floors, |_| true, now);
         if seen.capped != self.raise_capped.swap(seen.capped, Ordering::Relaxed) && seen.capped {
             self.raise_refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -1956,6 +2014,95 @@ mod tests {
     use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    // An upstream's published W of 30 ms requires W + 2g + J_w + 2 ms
+    // plus an ordered merge's 20 ms at g 6 ms, 64.2 ms, less the content offset at the input's rate: one
+    // grain at 5/1 is 200 ms, so nothing is left; two at 120/1 are 16.7
+    // ms; 480 samples at 48 kHz are 10 ms. A negative W, an upstream
+    // written ahead, lowers it. Without the tag the booked floor holds,
+    // else two periods and at least 12 ms, and an audio input with no
+    // definition, its rate unknown, requires none.
+    #[test]
+    fn an_input_floor_takes_the_upstreams_published_write_lateness() {
+        use mfdk_mxl::flow::{Essence, FlowDef, Format};
+        let def = |rate: Rate, essence, lateness| {
+            FlowDef {
+                id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                label: "up".into(),
+                group_hint: "up:out".into(),
+                lateness,
+                its_shift: vec![],
+                rate,
+                essence,
+            }
+            .to_json()
+        };
+        let spec = |format, rate: Rate, offset, floor| InputSpec {
+            name: "in".into(),
+            flow: "flow".into(),
+            format,
+            events: false,
+            rate,
+            offset,
+            floor,
+            fill: mfdk_describe::describe::Fill::Repeat,
+            constant: vec![],
+            channels: 1,
+            frame: None,
+        };
+        let floor =
+            |spec: &InputSpec, def: Option<&str>| input_floor(spec, def, (spec.rate, 1), G_NS);
+        let (tagged, untagged) = (
+            |m| Floor { m, tagged: true },
+            |m| Floor { m, tagged: false },
+        );
+        let data = |n| {
+            let rate = Rate::new(n, 1).unwrap();
+            let up = |w| def(rate, Essence::Data { max_bytes: 64 }, w);
+            (rate, up(Some((30 * MS as i64, 0))), up(None))
+        };
+        let (r5, w5, none5) = data(5);
+        assert_eq!(
+            floor(&spec(Format::Data, r5, 0, None), Some(&w5)),
+            tagged(64_200_000)
+        );
+        assert_eq!(
+            floor(&spec(Format::Data, r5, 1, None), Some(&w5)),
+            tagged(0)
+        );
+        assert_eq!(
+            floor(&spec(Format::Data, r5, 0, None), Some(&none5)),
+            untagged(400 * MS)
+        );
+        let (r120, w120, none120) = data(120);
+        let two = spec(Format::Data, r120, 2, None);
+        assert_eq!(floor(&two, Some(&w120)), tagged(64_200_000 - 16_666_666));
+        let default = spec(Format::Data, r120, 0, None);
+        assert_eq!(floor(&default, Some(&none120)), untagged(16_666_666));
+        assert_eq!(floor(&default, None), untagged(16_666_666));
+        let (r50, _, none50) = data(50);
+        let booked = spec(Format::Data, r50, 1, Some(25 * MS));
+        assert_eq!(floor(&booked, Some(&none50)), untagged(5 * MS));
+        let ahead = def(
+            r50,
+            Essence::Data { max_bytes: 64 },
+            Some((-10 * MS as i64, 0)),
+        );
+        assert_eq!(
+            floor(&spec(Format::Data, r50, 0, None), Some(&ahead)),
+            tagged(24_200_000)
+        );
+        let khz48 = Rate::new(48_000, 1).unwrap();
+        let audio = def(
+            khz48,
+            Essence::Audio { channels: 1 },
+            Some((30 * MS as i64, 0)),
+        );
+        let mic = spec(Format::Audio, r50, 480, None);
+        let floor = |def| input_floor(&mic, def, (r50, 960), G_NS);
+        assert_eq!(floor(Some(&audio)), tagged(54_200_000));
+        assert_eq!(floor(None), Floor::default());
+    }
 
     // A leader writes the `Restart` once the group formed. A reducer steps
     // the start tick up to `w + 2g` before it starts, within the arming

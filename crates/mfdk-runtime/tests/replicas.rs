@@ -835,6 +835,85 @@ fn a_turn_straddling_the_hand_off_leaves_the_joiner_undiverged() {
     }
 }
 
+/// The margins of the timing entries in `r`'s log, in log order.
+fn margins(r: &Replica) -> Vec<u64> {
+    let timing = |e: &LogEntry| match &e.payload {
+        EntryPayload::Normal(bytes) => match Entry::decode(bytes).ok()?.body {
+            Body::Timing { timing, .. } => Some(timing.m),
+            _ => None,
+        },
+        _ => None,
+    };
+    log(r).iter().filter_map(timing).collect()
+}
+
+// A committed input flow whose definition publishes the upstream's write
+// lateness W = 20 ms raises M to W + 2g + J_w + 2 ms plus an ordered
+// merge's 20 ms, 44.2 ms at g = 1 ms: the leader enters it as a timing
+// entry, which every engine applies. A second flow publishing 100 ms
+// needs 124.2 ms, past the
+// allowance: W stays within the starting value plus 50 ms, so M enters
+// up to 50 ms and the rest is refused and counted once.
+#[test]
+fn a_committed_input_flow_raises_the_margin_to_its_upstreams_floor() {
+    let mut set = Set::new(3, false);
+    set.raise = Some(50 * MS);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let flow = |w_ms: i64| {
+        let def = mfdk_mxl::flow::FlowDef {
+            id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+            label: "up".into(),
+            group_hint: "up:out".into(),
+            lateness: Some((w_ms * 1_000_000, 0)),
+            its_shift: vec![],
+            rate: common::rate(),
+            essence: mfdk_mxl::flow::Essence::Data { max_bytes: 64 },
+        };
+        let body = Body::InputFlow {
+            input: 0,
+            digest: w_ms as u64,
+            definition: Some(def.to_json()),
+            apply_ns: tai_now(),
+        };
+        Entry {
+            e_ns: 0,
+            floor_ns: 0,
+            body,
+        }
+        .encode()
+        .unwrap()
+    };
+    let raised_to = |m: u64| {
+        let deadline = Instant::now() + STUCK;
+        while !replicas.iter().all(|r| margins(r).last() == Some(&m)) {
+            assert!(Instant::now() < deadline, "M never raised to {m}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for (w, m) in [(20, 44_200_000), (100, 50 * MS)] {
+        let entry = flow(w);
+        let deadline = Instant::now() + STUCK;
+        while !replicas
+            .iter()
+            .any(|r| runtime.block_on(r.raft.client_write(entry.clone())).is_ok())
+        {
+            assert!(Instant::now() < deadline, "the flow never committed");
+        }
+        raised_to(m);
+    }
+    let leader = &replicas[leader(&replicas)];
+    assert!(leader.raise_capped.load(Ordering::Relaxed));
+    assert_eq!(leader.raise_refused.load(Ordering::Relaxed), 1);
+    for r in replicas {
+        r.stop();
+    }
+}
+
 /// Runs `f` with each replica's leader thread taking its turns.
 fn leading<R>(replicas: &[Replica], f: impl FnOnce() -> R) -> R {
     let rate = mfdk_time::Rate::new(50, 1).unwrap();

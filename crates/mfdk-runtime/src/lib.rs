@@ -905,6 +905,15 @@ where
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
                 timings: mfdk_replica::observe::Timings::new(floor, tau, !continuous, raise),
+                floor: {
+                    let (specs, g) = (inputs.clone(), timing.g);
+                    Box::new(move |input, def| {
+                        let spec = specs.get(usize::from(input));
+                        spec.map_or_else(Default::default, |spec| {
+                            replica::input_floor(spec, def, (rate, block), g)
+                        })
+                    })
+                },
             };
             let mode = env::var("MFDK_AUTH_MODE").unwrap_or_default();
             obs.set_auth_mode(if mode.is_empty() { "none" } else { &mode });
