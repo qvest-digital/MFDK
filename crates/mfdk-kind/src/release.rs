@@ -177,6 +177,57 @@ impl Release {
         }
     }
 
+    /// Upgrades the release to `chart` with `values`, without waiting.
+    /// `Ok(Err)` is the chart's fault, as for [`Release::install`].
+    pub fn upgrade(
+        &self,
+        cluster: &Cluster,
+        chart: &Path,
+        values: &Value,
+        dir: &Path,
+    ) -> Result<Result<(), String>, Infra> {
+        let file = dir.join(format!("{}.upgrade.json", self.namespace));
+        let text = serde_json::to_string_pretty(values).expect("a JSON value");
+        std::fs::write(&file, text).map_err(|e| Infra(format!("{}: {e}", file.display())))?;
+        let (chart, file) = (chart.to_string_lossy(), file.to_string_lossy());
+        let args = [
+            "upgrade",
+            &self.name,
+            &chart,
+            "--namespace",
+            &self.namespace,
+            "--values",
+            &file,
+        ];
+        match cluster.helm(&args) {
+            Ok(_) => Ok(Ok(())),
+            Err(e) if refused(&e.0) => Ok(Err(format!("the API server refuses the upgrade: {e}"))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes the release and its namespace, whichever of them exists.
+    /// Its pods go at once rather than after their grace period, so the
+    /// next install finds the nodes' CPU free.
+    pub fn uninstall(&self, cluster: &Cluster) -> Result<(), Infra> {
+        let ns = self.namespace.as_str();
+        let gone = "--ignore-not-found";
+        cluster.helm(&["uninstall", &self.name, "--namespace", ns, gone])?;
+        let pods = [
+            "delete",
+            "pods",
+            "--all",
+            "-n",
+            ns,
+            "--grace-period=0",
+            "--force",
+            gone,
+        ];
+        cluster.kubectl(&pods)?;
+        cluster.kubectl(&["delete", "namespace", ns, "--wait=false", gone])?;
+        Ok(())
+    }
+
     /// The release's StatefulSets.
     pub fn sets(&self, cluster: &Cluster) -> Result<Vec<Value>, Infra> {
         let selector = format!("app.kubernetes.io/instance={}", self.name);

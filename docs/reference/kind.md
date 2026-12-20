@@ -122,12 +122,27 @@ list indexing, `has()`, `int()`, `string()`, `!`, `&&`, `||`,
 comparisons and `?:`. Any other construct is an error, which reads as
 not ready.
 
+The cases that install the function run in the order MFDK-RED-009,
+MFDK-CFG-004, MFDK-RED-001, MFDK-RED-007, MFDK-CFG-003, each release in
+a namespace `<case>-<mode>` of its own. After its case, also when its
+install failed or was refused, the release, its pods and the namespace
+are removed, whichever of them exists, the pods without their grace
+period, so the next install finds the nodes' CPU free. An engine
+commits when, within 60 s, every output of its `/status` has ticks past
+an earlier read and its member is `committing`. MFDK-CFG-004 installs
+the chart rendered from the descriptor with its first description
+changed, which configures the same values under another digest.
+
 ## Cases
 
 | id | checks |
 |---|---|
 | MFDK-KND-001 | every node is Ready within 300 s, the evidence of an empty namespace is written, and kind lists no cluster of the name after teardown |
 | MFDK-RED-009 | a cold install in each mode the profile offers turns its handle ready within 300 s; in a set, one engine StatefulSet runs the mode's N engines (the default replica count at N, two at 2 + W), and each declared output has one MxlFlowRedundancySet listing, slot by slot, the N member flow ids the runtime derives from the booked output id (`mfdk_mxl::member_flow_id`); at 2 + W, one witness StatefulSet runs, and each of its pods' `/status` holds a committed timing with w, g and D |
+| MFDK-RED-001 | in each replicated mode the profile offers, an engine pod is deleted: the other engines keep committing, the StatefulSet's replacement turns Ready within 300 s and commits, and the release is ready |
+| MFDK-RED-007 | at 2 + W, the witness pod is deleted: both engines keep committing, the replacement turns Ready within 300 s with a committed timing, and the release is ready |
+| MFDK-CFG-003 | in a running set, at N if offered or else at 2 + W, once every engine commits and is available, an upgrade changes a `breaking` parameter, a rational one to another allowed rate before a flag: the first engine the roll replaces, the highest ordinal, exits 78 within 300 s while every other engine stays on the old revision; 30 s later every other engine still runs the old revision and commits, and the release is ready |
+| MFDK-CFG-004 | the function's image under a chart rendered from another build's descriptor: the engine exits 78 within 300 s, and the release is not ready |
 
 ## Report
 

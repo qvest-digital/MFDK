@@ -4,7 +4,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::cluster::{self, Cluster, Infra};
 use crate::release::{self, Mode, Release};
@@ -16,15 +16,27 @@ pub struct Run<'a> {
     pub cluster: &'a Cluster,
     pub descriptor: &'a Value,
     pub chart: &'a Path,
+    /// The function's chart rendered from another build's descriptor.
+    pub other: &'a Path,
     pub out: &'a Path,
     pub workers: usize,
 }
 
 const KND_001: &str = "MFDK-KND-001";
 const RED_009: &str = "MFDK-RED-009";
+const RED_001: &str = "MFDK-RED-001";
+const RED_007: &str = "MFDK-RED-007";
+const CFG_003: &str = "MFDK-CFG-003";
+const CFG_004: &str = "MFDK-CFG-004";
 
 /// How long the nodes have to turn Ready, and a cold install its handle.
 const READY_WITHIN: Duration = Duration::from_secs(300);
+
+/// How long each engine of a set has to commit a tick.
+const ADVANCE_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long a roll stopped at its first pod is watched not to go on.
+const HOLD: Duration = Duration::from_secs(30);
 
 /// MFDK-KND-001 up to teardown: every node is Ready within 300 s, and the
 /// evidence of an empty namespace is written. [`torn_down`] completes it.
@@ -110,64 +122,523 @@ pub fn red_009(run: &Run) -> Outcome {
         READY_WITHIN.as_secs()
     );
     for mode in modes {
-        let namespace = format!("mfdk-red-009-{}", mode.name());
-        let checked = install_cold(run, mode, &namespace);
-        let observed = match checked {
-            Ok(Ok(())) => continue,
-            Ok(Err(why)) => format!("mode {}: {why}", mode.name()),
-            Err(e) => {
-                let mut o = Outcome::error(RED_009, &e);
-                o.evidence = report::evidence(run.cluster, &namespace, &run.out.join(RED_009));
-                return o;
-            }
-        };
-        let mut o = Outcome::fail(RED_009, expected, observed);
-        o.evidence = report::evidence(run.cluster, &namespace, &run.out.join(RED_009));
-        return o;
+        let o = installed(run, RED_009, &expected, mode, run.chart, |rel| {
+            cold(run, mode, rel)
+        });
+        if o.status != Status::Pass {
+            return o;
+        }
     }
     Outcome::pass(RED_009, expected)
 }
 
-fn install_cold(run: &Run, mode: Mode, namespace: &str) -> Result<Result<(), String>, Infra> {
-    let values = release::values(run.descriptor, mode, namespace);
+/// MFDK-RED-001: in each replicated mode the profile offers, an engine
+/// pod is deleted. The other engines keep committing, the StatefulSet's
+/// replacement turns Ready and commits again, and the release is ready.
+pub fn red_001(run: &Run) -> Outcome {
+    let modes: Vec<Mode> = Mode::offered(run.descriptor)
+        .into_iter()
+        .filter(|m| *m != Mode::Singleton)
+        .collect();
+    let expected = format!(
+        "in modes {:?}: with an engine deleted the others keep committing, its replacement commits, the release ready",
+        modes.iter().map(|m| m.name()).collect::<Vec<_>>()
+    );
+    if modes.is_empty() {
+        return Outcome::fail(RED_001, expected, "the profile offers no replicated mode");
+    }
+    for mode in modes {
+        let o = installed(run, RED_001, &expected, mode, run.chart, |rel| {
+            let ns = &rel.namespace;
+            if let Err(why) = ready(run, rel)? {
+                return Ok(Err(why));
+            }
+            let (engines, _) = pods(run.cluster, rel)?;
+            let [victim, survivors @ ..] = &engines[..] else {
+                return Ok(Err("the release runs no engine".into()));
+            };
+            if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                return Ok(Err(why));
+            }
+            let uid = delete(run.cluster, ns, victim)?;
+            if let Err(why) = advancing(run.cluster, ns, survivors)? {
+                return Ok(Err(format!("with {victim} deleted: {why}")));
+            }
+            if let Err(why) = replaced(run.cluster, ns, victim, &uid)? {
+                return Ok(Err(why));
+            }
+            if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                return Ok(Err(format!("after {victim} came back: {why}")));
+            }
+            ready(run, rel)
+        });
+        if o.status != Status::Pass {
+            return o;
+        }
+    }
+    Outcome::pass(RED_001, expected)
+}
+
+/// MFDK-RED-007: at 2 + W the witness pod is deleted. Both engines keep
+/// committing, the replacement turns Ready with a committed timing, and
+/// the release is ready.
+pub fn red_007(run: &Run) -> Outcome {
+    let expected = "at 2w: with the witness deleted both engines keep committing, its replacement holds a committed timing, the release ready";
+    if !Mode::offered(run.descriptor).contains(&Mode::TwoPlusWitness) {
+        return Outcome::fail(RED_007, expected, "the profile offers no 2w");
+    }
+    installed(
+        run,
+        RED_007,
+        expected,
+        Mode::TwoPlusWitness,
+        run.chart,
+        |rel| {
+            let ns = &rel.namespace;
+            if let Err(why) = ready(run, rel)? {
+                return Ok(Err(why));
+            }
+            let (engines, witnesses) = pods(run.cluster, rel)?;
+            let [witness] = &witnesses[..] else {
+                return Ok(Err(format!("{} witness pods, not one", witnesses.len())));
+            };
+            if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                return Ok(Err(why));
+            }
+            let uid = delete(run.cluster, ns, witness)?;
+            if let Err(why) = advancing(run.cluster, ns, &engines)? {
+                return Ok(Err(format!("with {witness} deleted: {why}")));
+            }
+            if let Err(why) = replaced(run.cluster, ns, witness, &uid)? {
+                return Ok(Err(why));
+            }
+            if let Err(why) = timed(run.cluster, ns, witness)? {
+                return Ok(Err(why));
+            }
+            ready(run, rel)
+        },
+    )
+}
+
+/// MFDK-CFG-003: an upgrade that changes a `breaking` parameter of a
+/// running set stops at the first pod it rolls: that engine exits 78,
+/// the others stay on the old revision and keep committing, and the
+/// release stays ready.
+pub fn cfg_003(run: &Run) -> Outcome {
+    let offered = Mode::offered(run.descriptor);
+    let mode = [Mode::Lockstep, Mode::TwoPlusWitness]
+        .into_iter()
+        .find(|m| offered.contains(m));
+    let change = breaking_change(run.descriptor);
+    let expected = "an upgrade changing a breaking parameter: the first rolled engine exits 78, the others stay on the old revision and keep committing, the release ready";
+    let (Some(mode), Some((param, value))) = (mode, change) else {
+        return Outcome::fail(
+            CFG_003,
+            expected,
+            "the profile offers no replicated mode, or the component no breaking parameter",
+        );
+    };
+    installed(run, CFG_003, expected, mode, run.chart, |rel| {
+        let ns = &rel.namespace;
+        if let Err(why) = ready(run, rel)? {
+            return Ok(Err(why));
+        }
+        let (engines, _) = pods(run.cluster, rel)?;
+        let Some((first, rest)) = engines.split_last() else {
+            return Ok(Err("the release runs no engine".into()));
+        };
+        // The roll is to replace one engine of a settled set, which the
+        // others then refuse: every engine commits and is available first.
+        // A roll started while the engines were Ready for less than the
+        // StatefulSet's minReadySeconds replaced every engine at once.
+        if let Err(why) = advancing(run.cluster, ns, &engines)? {
+            return Ok(Err(why));
+        }
+        let start = Instant::now();
+        let engine = loop {
+            let set = engine_set(run.cluster, rel)?;
+            if set["status"]["availableReplicas"].as_u64() == Some(engines.len() as u64) {
+                break set;
+            }
+            if start.elapsed() >= READY_WITHIN {
+                return Ok(Err(format!(
+                    "not every engine available within {} s",
+                    READY_WITHIN.as_secs()
+                )));
+            }
+            thread::sleep(Duration::from_secs(2));
+        };
+        let old = engine["status"]["currentRevision"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut values = release::values(run.descriptor, mode, ns);
+        values["config"] = json!({ param.as_str(): value });
+        if let Err(why) = rel.upgrade(run.cluster, run.chart, &values, &run.out.join("work"))? {
+            return Ok(Err(why));
+        }
+        let start = Instant::now();
+        loop {
+            // The roll deletes and recreates it, so it may be missing a while.
+            match run.cluster.get(&["get", "pod", first, "-n", ns]) {
+                Ok(pod) if exited(&pod, 78) && revision(&pod) != old => break,
+                Err(e) if !e.0.contains("NotFound") => return Err(e),
+                _ => {}
+            }
+            for other in rest {
+                if moved(run.cluster.get(&["get", "pod", other, "-n", ns]), &old)? {
+                    return Ok(Err(format!(
+                        "the upgrade replaced {other} as well as {first}"
+                    )));
+                }
+            }
+            if start.elapsed() >= READY_WITHIN {
+                return Ok(Err(format!(
+                    "{first} did not exit 78 on the new revision within {} s",
+                    READY_WITHIN.as_secs()
+                )));
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+        thread::sleep(HOLD);
+        for pod in rest {
+            if moved(run.cluster.get(&["get", "pod", pod, "-n", ns]), &old)? {
+                return Ok(Err(format!("the roll went on past {first} to {pod}")));
+            }
+        }
+        if let Err(why) = advancing(run.cluster, ns, rest)? {
+            return Ok(Err(format!("with {first} refused: {why}")));
+        }
+        ready(run, rel)
+    })
+}
+
+/// MFDK-CFG-004: the function's image under a chart rendered from
+/// another build's descriptor. The engine exits 78 and the release does
+/// not turn ready.
+pub fn cfg_004(run: &Run) -> Outcome {
+    let expected = "under another build's chart: the engine exits 78, the release not ready";
+    let mode = Mode::offered(run.descriptor)[0];
+    installed(run, CFG_004, expected, mode, run.other, |rel| {
+        let (engines, _) = pods(run.cluster, rel)?;
+        let Some(engine) = engines.first() else {
+            return Ok(Err("the release runs no engine".into()));
+        };
+        let start = Instant::now();
+        loop {
+            match run
+                .cluster
+                .get(&["get", "pod", engine, "-n", &rel.namespace])
+            {
+                Ok(pod) if exited(&pod, 78) => break,
+                Ok(_) => {}
+                Err(e) if e.0.contains("NotFound") => {}
+                Err(e) => return Err(e),
+            }
+            if start.elapsed() >= READY_WITHIN {
+                return Ok(Err(format!(
+                    "{engine} did not exit 78 within {} s",
+                    READY_WITHIN.as_secs()
+                )));
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+        Ok(match rel.handle(run.cluster)? {
+            Ok(()) => Err("the release is ready".into()),
+            Err(_) => Ok(()),
+        })
+    })
+}
+
+/// Runs `check` on a release of `chart` installed in `mode` in a namespace
+/// of its own, keeps the namespace's evidence unless it passes, and
+/// removes the release and the namespace, also after an install that
+/// failed or was refused, so the next install finds the nodes free.
+fn installed(
+    run: &Run,
+    id: &'static str,
+    expected: &str,
+    mode: Mode,
+    chart: &Path,
+    check: impl FnOnce(&Release) -> Result<Result<(), String>, Infra>,
+) -> Outcome {
+    let namespace = format!("{}-{}", id.to_lowercase(), mode.name());
+    let values = release::values(run.descriptor, mode, &namespace);
     let work = run.out.join("work");
-    let rel = match Release::install(run.cluster, run.chart, "fn", namespace, &values, &work)? {
-        Ok(rel) => rel,
+    let checked = match Release::install(run.cluster, chart, "fn", &namespace, &values, &work) {
+        Ok(Ok(rel)) => check(&rel),
+        Ok(Err(why)) => Ok(Err(why)),
+        Err(e) => Err(e),
+    };
+    let mut o = match checked {
+        Ok(Ok(())) => Outcome::pass(id, expected),
+        Ok(Err(why)) => Outcome::fail(id, expected, format!("mode {}: {why}", mode.name())),
+        Err(e) => Outcome::error(id, &e),
+    };
+    if o.status != Status::Pass {
+        o.evidence = report::evidence(run.cluster, &namespace, &run.out.join(id));
+    }
+    let rel = Release {
+        name: "fn".into(),
+        namespace,
+    };
+    if let Err(e) = rel.uninstall(run.cluster)
+        && o.status == Status::Pass
+    {
+        o = Outcome::error(id, &e);
+    }
+    o
+}
+
+/// A cold install's checks once the release is ready: the sets the mode
+/// runs, and at 2 + W the witness's committed timing.
+fn cold(run: &Run, mode: Mode, rel: &Release) -> Result<Result<(), String>, Infra> {
+    if let Err(why) = ready(run, rel)? {
+        return Ok(Err(why));
+    }
+    if mode == Mode::Singleton {
+        return Ok(Ok(()));
+    }
+    let sets = rel.sets(run.cluster)?;
+    let members = members(run.cluster, rel)?;
+    let witnesses = match held(run.descriptor, mode, &rel.namespace, &sets, &members) {
+        Ok(witnesses) => witnesses,
         Err(why) => return Ok(Err(why)),
     };
+    for pod in witnesses {
+        if let Err(why) = timed(run.cluster, &rel.namespace, &pod)? {
+            return Ok(Err(why));
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Waits up to [`READY_WITHIN`] for the release to turn ready.
+fn ready(run: &Run, rel: &Release) -> Result<Result<(), String>, Infra> {
     let start = Instant::now();
     loop {
         match rel.handle(run.cluster)? {
-            Ok(()) => break,
+            Ok(()) => return Ok(Ok(())),
             Err(why) if start.elapsed() >= READY_WITHIN => {
                 return Ok(Err(format!("the handle not ready: {why}")));
             }
             Err(_) => thread::sleep(Duration::from_secs(2)),
         }
     }
-    if mode == Mode::Singleton {
-        return Ok(Ok(()));
-    }
-    let sets = rel.sets(run.cluster)?;
-    let members = members(run.cluster, &rel)?;
-    let witnesses = match held(run.descriptor, mode, namespace, &sets, &members) {
-        Ok(witnesses) => witnesses,
+}
+
+/// Whether the witness `pod` holds a committed timing.
+fn timed(cluster: &Cluster, namespace: &str, pod: &str) -> Result<Result<(), String>, Infra> {
+    let status = match page(cluster, namespace, pod, "status")? {
+        Ok(status) => status,
         Err(why) => return Ok(Err(why)),
     };
-    for pod in witnesses {
-        let status = match page(run.cluster, namespace, &pod, "status")? {
-            Ok(status) => status,
-            Err(why) => return Ok(Err(why)),
-        };
-        let t = &status["witness"]["timing"];
-        let committed = ["wNs", "gNs", "dNs"]
-            .iter()
-            .all(|f| t[f].as_u64().is_some_and(|v| v > 0));
-        if !committed {
-            return Ok(Err(format!("{pod} holds no committed timing: {t}")));
+    let t = &status["witness"]["timing"];
+    let committed = ["wNs", "gNs", "dNs"]
+        .iter()
+        .all(|f| t[f].as_u64().is_some_and(|v| v > 0));
+    Ok(if committed {
+        Ok(())
+    } else {
+        Err(format!("{pod} holds no committed timing: {t}"))
+    })
+}
+
+/// The release's engine StatefulSet.
+fn engine_set(cluster: &Cluster, rel: &Release) -> Result<Value, Infra> {
+    rel.sets(cluster)?
+        .into_iter()
+        .find(|s| !name(s).ends_with("-w"))
+        .ok_or_else(|| Infra(format!("{} has no engine StatefulSet", rel.name)))
+}
+
+/// The pods of the release's engine StatefulSet and of its witness
+/// StatefulSet, by ordinal.
+fn pods(cluster: &Cluster, rel: &Release) -> Result<(Vec<String>, Vec<String>), Infra> {
+    let (mut engines, mut witnesses) = (Vec::new(), Vec::new());
+    for set in rel.sets(cluster)? {
+        let n = set["spec"]["replicas"].as_u64().unwrap_or(0);
+        let pods = (0..n).map(|k| format!("{}-{k}", name(&set)));
+        if name(&set).ends_with("-w") {
+            witnesses.extend(pods);
+        } else {
+            engines.extend(pods);
         }
     }
-    Ok(Ok(()))
+    Ok((engines, witnesses))
+}
+
+fn name(object: &Value) -> String {
+    object["metadata"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Waits up to [`ADVANCE_WITHIN`] until every output of each of `pods`
+/// has committed ticks past the ones its `/status` shows first.
+fn advancing(
+    cluster: &Cluster,
+    namespace: &str,
+    pods: &[String],
+) -> Result<Result<(), String>, Infra> {
+    let mut first = Vec::new();
+    for pod in pods {
+        match page(cluster, namespace, pod, "status")? {
+            Ok(status) => first.push(status),
+            Err(why) => return Ok(Err(why)),
+        }
+    }
+    let start = Instant::now();
+    loop {
+        thread::sleep(Duration::from_secs(2));
+        let mut lagging = None;
+        for (pod, before) in pods.iter().zip(&first) {
+            let why = match page(cluster, namespace, pod, "status")? {
+                Ok(now) => behind(before, &now),
+                Err(why) => Some(why),
+            };
+            if let Some(why) = why {
+                lagging = Some(format!("{pod}: {why}"));
+                break;
+            }
+        }
+        match lagging {
+            None => return Ok(Ok(())),
+            Some(why) if start.elapsed() >= ADVANCE_WITHIN => return Ok(Err(why)),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Why `now`, a `/status`, has not committed past `before`: an output
+/// without ticks past its earlier count, or whose member is not
+/// committing. A status with no output has committed nothing.
+fn behind(before: &Value, now: &Value) -> Option<String> {
+    let outputs = now["outputs"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if outputs.is_empty() {
+        return Some("no output".into());
+    }
+    let ticks = |status: &Value, port: &str| {
+        status["outputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["name"] == port)
+            .and_then(|o| o["ticks"].as_u64())
+    };
+    for o in outputs {
+        let port = o["name"].as_str().unwrap_or_default();
+        if o["member"] != "committing" {
+            return Some(format!("{port}'s member is {}", o["member"]));
+        }
+        let (was, is) = (
+            ticks(before, port).unwrap_or(0),
+            ticks(now, port).unwrap_or(0),
+        );
+        if is <= was {
+            return Some(format!("{port} has {is} ticks, {was} before"));
+        }
+    }
+    None
+}
+
+/// Deletes `pod` without waiting, and returns its uid.
+fn delete(cluster: &Cluster, namespace: &str, pod: &str) -> Result<String, Infra> {
+    let uid = cluster.get(&["get", "pod", pod, "-n", namespace])?["metadata"]["uid"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    cluster.kubectl(&["delete", "pod", pod, "-n", namespace, "--wait=false"])?;
+    Ok(uid)
+}
+
+/// Waits up to [`READY_WITHIN`] until `pod` is a Ready pod other than
+/// the one with `uid`: the StatefulSet's replacement.
+fn replaced(
+    cluster: &Cluster,
+    namespace: &str,
+    pod: &str,
+    uid: &str,
+) -> Result<Result<(), String>, Infra> {
+    let start = Instant::now();
+    loop {
+        match cluster.get(&["get", "pod", pod, "-n", namespace]) {
+            Ok(p) if p["metadata"]["uid"] != uid && condition(&p, "Ready") => return Ok(Ok(())),
+            Ok(_) => {}
+            Err(e) if e.0.contains("NotFound") => {}
+            Err(e) => return Err(e),
+        }
+        if start.elapsed() >= READY_WITHIN {
+            return Ok(Err(format!(
+                "{pod} not replaced by a Ready pod within {} s",
+                READY_WITHIN.as_secs()
+            )));
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Whether a container of `pod` exited with `code`, now or before its
+/// last restart.
+fn exited(pod: &Value, code: i64) -> bool {
+    pod["status"]["containerStatuses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| {
+            ["state", "lastState"]
+                .iter()
+                .any(|s| c[s]["terminated"]["exitCode"].as_i64() == Some(code))
+        })
+}
+
+/// The StatefulSet revision `pod` runs.
+/// Whether a pod read as `got` has left revision `old`: replaced, or gone
+/// while the roll replaces it.
+fn moved(got: Result<Value, Infra>, old: &str) -> Result<bool, Infra> {
+    match got {
+        Ok(pod) => Ok(revision(&pod) != old),
+        Err(e) if e.0.contains("NotFound") => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+fn revision(pod: &Value) -> String {
+    pod["metadata"]["labels"]["controller-revision-hash"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A `breaking` parameter of the first component and a value other than
+/// its default: a rational one's first other allowed rate, else a
+/// boolean one's other value.
+fn breaking_change(descriptor: &Value) -> Option<(String, Value)> {
+    let params = descriptor["parameters"].as_object()?;
+    let breaking = || params.iter().filter(|(_, p)| p["change"] == "breaking");
+    let rational = breaking().find_map(|(name, p)| {
+        let rates = p["rational"]["rates"].as_array()?;
+        let other = rates.iter().find(|r| **r != p["default"])?;
+        Some((name.clone(), other.clone()))
+    });
+    rational.or_else(|| {
+        breaking().find_map(|(name, p)| {
+            let flag = p.get("bool").and(p["default"].as_bool())?;
+            Some((name.clone(), json!(!flag)))
+        })
+    })
+}
+
+/// The descriptor of another build: `bytes` with the first description
+/// changed, so its digest differs and every key stays as it was.
+pub fn other_build(bytes: &[u8]) -> Option<Vec<u8>> {
+    let key = b"\"description\":\"";
+    let at = bytes.windows(key.len()).position(|w| w == key)? + key.len();
+    Some([&bytes[..at], b"another build: ", &bytes[at..]].concat())
 }
 
 /// Whether a set's StatefulSets and MxlFlowRedundancySets are the ones
@@ -393,5 +864,102 @@ mod tests {
         assert!(condition(&node("True"), "Ready"));
         assert!(!condition(&node("False"), "Ready"));
         assert!(!condition(&json!({}), "Ready"));
+    }
+
+    fn status(outputs: Value) -> Value {
+        json!({ "outputs": outputs })
+    }
+
+    // An engine commits when every output has ticks past its earlier
+    // count with its member committing; a stalled, withheld or empty
+    // status has not.
+    #[test]
+    fn an_engine_commits_only_with_every_output_past_its_count() {
+        let out = |ticks: u64, member: &str| json!({"name": "timecode", "ticks": ticks, "member": member});
+        let before = status(json!([out(10, "committing")]));
+        assert_eq!(
+            behind(&before, &status(json!([out(11, "committing")]))),
+            None
+        );
+        assert!(behind(&before, &status(json!([out(10, "committing")]))).is_some());
+        assert!(behind(&before, &status(json!([out(12, "withheld")]))).is_some());
+        assert!(behind(&before, &status(json!([]))).is_some());
+        assert!(behind(&before, &json!({})).is_some());
+        let two = |a: u64, b: u64| {
+            status(
+                json!([out(a, "committing"), {"name": "ltc", "ticks": b, "member": "committing"}]),
+            )
+        };
+        assert!(behind(&two(1, 1), &two(2, 1)).is_some());
+        assert_eq!(behind(&two(1, 1), &two(2, 2)), None);
+    }
+
+    // A pod the roll is replacing is briefly missing: that is the roll
+    // having reached it, a fail of the case and not an error of the run.
+    #[test]
+    fn a_missing_pod_has_left_the_old_revision() {
+        let pod = |rev: &str| json!({"metadata": {"labels": {"controller-revision-hash": rev}}});
+        let missing = || {
+            Err(Infra(
+                "Error from server (NotFound): pods \"fn-tcgen-0\" not found".into(),
+            ))
+        };
+        assert_eq!(moved(Ok(pod("a")), "a"), Ok(false));
+        assert_eq!(moved(Ok(pod("b")), "a"), Ok(true));
+        assert_eq!(moved(missing(), "a"), Ok(true));
+        let down = Infra("connection refused".into());
+        assert_eq!(moved(Err(down.clone()), "a"), Err(down));
+    }
+
+    #[test]
+    fn an_exit_code_counts_now_or_before_the_last_restart() {
+        let pod = |state: &str, code: i64| json!({"status": {"containerStatuses": [{state: {"terminated": {"exitCode": code}}}]}});
+        assert!(exited(&pod("state", 78), 78));
+        assert!(exited(&pod("lastState", 78), 78));
+        assert!(!exited(&pod("lastState", 1), 78));
+        assert!(!exited(
+            &json!({"status": {"containerStatuses": [{"state": {"running": {}}}]}}),
+            78
+        ));
+        assert!(!exited(&json!({}), 78));
+    }
+
+    // A rational parameter changes to another allowed rate first, since
+    // a flag may be valid only at some rates; a flag is the fallback.
+    #[test]
+    fn a_breaking_change_takes_another_allowed_value() {
+        let (name, value) = breaking_change(&descriptor()).unwrap();
+        assert_eq!(name, "grain_rate");
+        assert_eq!(value, json!({"denominator": 1, "numerator": 25}));
+        let flag = json!({"parameters": {"a": {"change": "key", "bool": {}, "default": false}, "b": {"change": "breaking", "bool": {}, "default": false}}});
+        assert_eq!(breaking_change(&flag), Some(("b".into(), json!(true))));
+        let none = json!({"parameters": {"a": {"change": "key", "i32": {}, "default": 0}}});
+        assert_eq!(breaking_change(&none), None);
+    }
+
+    // Another build's descriptor configures the same values under another
+    // digest, so only the runtime's digest check can refuse it.
+    #[test]
+    fn another_builds_descriptor_configures_the_same_values_under_another_digest() {
+        use sha2::Digest;
+        let bytes = include_bytes!("../../../examples/timecode/mfdk.descriptor.json");
+        let other = other_build(bytes).unwrap();
+        let hex = |b: &[u8]| format!("{:x}", sha2::Sha256::digest(b));
+        let options = mfdk_chart::Options {
+            version: "0.0.0".into(),
+            image: "x".into(),
+        };
+        let a = &mfdk_chart::render(bytes, &options).unwrap().files["values.yaml"];
+        let b = &mfdk_chart::render(&other, &options).unwrap().files["values.yaml"];
+        assert_eq!(a.lines().count(), b.lines().count());
+        let changed: Vec<_> = a.lines().zip(b.lines()).filter(|(x, y)| x != y).collect();
+        assert!(!changed.is_empty());
+        for (x, y) in changed {
+            assert!(
+                x.contains(&hex(bytes)) && y.contains(&hex(&other)),
+                "{x} / {y}"
+            );
+        }
+        assert_eq!(other_build(b"{}"), None);
     }
 }

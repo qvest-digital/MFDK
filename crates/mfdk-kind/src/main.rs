@@ -21,7 +21,26 @@ use mfdk_kind::release;
 use mfdk_kind::report::{self, Outcome, Status};
 use serde_json::Value;
 
-const CASES: [&str; 2] = ["MFDK-KND-001", "MFDK-RED-009"];
+const CASES: [&str; 6] = [
+    "MFDK-KND-001",
+    "MFDK-RED-009",
+    "MFDK-RED-001",
+    "MFDK-RED-007",
+    "MFDK-CFG-003",
+    "MFDK-CFG-004",
+];
+
+/// A case that installs the function.
+type Case = fn(&Run) -> Outcome;
+
+/// The cases that install the function, in the order they run.
+const INSTALLED: [(&str, Case); 5] = [
+    ("MFDK-RED-009", cases::red_009),
+    ("MFDK-CFG-004", cases::cfg_004),
+    ("MFDK-RED-001", cases::red_001),
+    ("MFDK-RED-007", cases::red_007),
+    ("MFDK-CFG-003", cases::cfg_003),
+];
 
 #[derive(Default)]
 struct Args {
@@ -133,22 +152,30 @@ fn run(
         Ok(c) => c,
         Err(e) => return all_error(&e),
     };
-    let chart = wanted("MFDK-RED-009").then(|| setup(a, &cluster, bytes, out));
+    let charts = INSTALLED
+        .iter()
+        .any(|(c, _)| wanted(c))
+        .then(|| setup(a, &cluster, bytes, out));
     let mut outcomes = Vec::new();
-    let ctx = |chart| Run {
+    let ctx = |chart, other| Run {
         cluster: &cluster,
         descriptor,
         chart,
+        other,
         out,
         workers,
     };
     if wanted("MFDK-KND-001") {
-        outcomes.push(cases::knd_001(&ctx(std::path::Path::new(""))));
+        let none = std::path::Path::new("");
+        outcomes.push(cases::knd_001(&ctx(none, none)));
     }
-    match &chart {
-        Some(Ok(chart)) => outcomes.push(cases::red_009(&ctx(chart))),
-        Some(Err(e)) => outcomes.push(Outcome::error("MFDK-RED-009", e)),
-        None => {}
+    if let Some(charts) = &charts {
+        for (id, case) in INSTALLED.iter().filter(|(c, _)| wanted(c)) {
+            outcomes.push(match charts {
+                Ok((chart, other)) => case(&ctx(chart, other)),
+                Err(e) => Outcome::error(id, e),
+            });
+        }
     }
     // Teardown is MFDK-KND-001's to check; it fails no other case.
     match cluster.down() {
@@ -166,13 +193,14 @@ fn run(
     outcomes
 }
 
-/// Loads the images, applies the CRDs and writes the function's chart.
+/// Loads the images, applies the CRDs and writes the function's chart,
+/// and its chart from another build's descriptor.
 fn setup(
     a: &Args,
     cluster: &Cluster,
     bytes: &[u8],
     out: &std::path::Path,
-) -> Result<PathBuf, Infra> {
+) -> Result<(PathBuf, PathBuf), Infra> {
     let image = a
         .image
         .as_ref()
@@ -187,5 +215,10 @@ fn setup(
     for crd in &a.crd {
         cluster.kubectl(&["apply", "--server-side", "-f", crd])?;
     }
-    release::chart(bytes, image, library, &out.join("work"))
+    let other = cases::other_build(bytes)
+        .ok_or_else(|| Infra("the descriptor has no description to change".into()))?;
+    Ok((
+        release::chart(bytes, image, library, &out.join("work"))?,
+        release::chart(&other, image, library, &out.join("work/other"))?,
+    ))
 }
