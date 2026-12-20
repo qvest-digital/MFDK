@@ -9,10 +9,19 @@ tests:
       - equal: {path: metadata.name, value: r-config}
       - equal:
           path: 'data["parameters.json"]'
-          value: '{"drop_frame":false,"grain_rate":{"denominator":1,"numerator":50},"redundancy":{"enabled":true,"witness":false},"tai_utc_s":37,"timing":{"raiseMs":1},"utc_offset_s":0}'
+          value: '{"drop_frame":false,"grain_rate":{"denominator":1,"numerator":50},"redundancy":{"enabled":true,"witness":false},"tai_utc_s":37,"timing":{"aheadMs":0,"raiseMs":1},"utc_offset_s":0}'
       - matchRegex: {path: 'data["io.json"]', pattern: '"port":"timecode"'}
   - it: refuses a timing key the function does not offer
+    set: {timing: {holdMs: 5}}
+    asserts:
+      - failedTemplate: {errorPattern: "holdMs"}
+  - it: takes a write-ahead up to the domain's declared maximum
     set: {timing: {aheadMs: 5}}
+    documentSelector: {path: kind, value: ConfigMap}
+    asserts:
+      - matchRegex: {path: 'data["parameters.json"]', pattern: '"aheadMs":5'}
+  - it: refuses a write-ahead past the domain's declared maximum
+    set: {timing: {aheadMs: 41}}
     asserts:
       - failedTemplate: {errorPattern: "aheadMs"}
   # The two tests below share one checksum: the configuration is part of
@@ -22,7 +31,7 @@ tests:
     asserts:
       - equal: &staticConfig
           path: 'spec.template.metadata.annotations["mfdk.qvest-digital.com/static-config"]'
-          value: 2eb33049970433c31f2562d93389252e2e83d5d72fc705246e2cae10e63176e1
+          value: 1f293997aaca467e44d1b38ce4cac956b9451ac65a5bef97fd40b804a7764241
   - it: restarts the engines when the configuration changes
     set: {config: {utc_offset_s: 3600}}
     documentSelector: {path: "$[?(@.kind == 'StatefulSet' && @.metadata.name == 'r-tcgen')].kind"}
@@ -45,7 +54,7 @@ tests:
           value: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
       - contains:
           path: spec.template.spec.containers[0].env
-          content: {name: MFDK_DESCRIPTOR_DIGEST, value: "sha256:6fe9b84afcd2005eaaf9e0c09b4a5359788192d62a608a33ebb6b6f744e5713b"}
+          content: {name: MFDK_DESCRIPTOR_DIGEST, value: "sha256:f49bc5b773ef3542620a824ae459b8f9235559d6f6faa5927af737f3e1b11062"}
       - contains:
           path: spec.template.spec.containers[0].env
           content: {name: MFDK_CHART_CONTRACT, value: "0.0.0"}

@@ -27,7 +27,7 @@ mfdk:
   component:
     name: "tcgen"
     replicas: 3
-  descriptorDigest: "sha256:6fe9b84afcd2005eaaf9e0c09b4a5359788192d62a608a33ebb6b6f744e5713b"
+  descriptorDigest: "sha256:f49bc5b773ef3542620a824ae459b8f9235559d6f6faa5927af737f3e1b11062"
   devices: []
   function: "tcgen"
   hardRtDomains: 0
@@ -93,6 +93,7 @@ runtimeClassName: ""
 startup:
   maxSeconds: 60
 timing:
+  aheadMs: 0
   raiseMs: 1
 tolerations: []
 witness:

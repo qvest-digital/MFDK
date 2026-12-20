@@ -82,6 +82,7 @@ static mfdk_status describe(void* user, mfdk_describer* d) {
     mfdk_d_domain(d, &(mfdk_domain_desc){.struct_size = sizeof(mfdk_domain_desc), .name = "tc",
                                          .rate_param = "grain_rate", .exec = TCGEN_EXEC,
                                          .compute_us = 1000});
+    mfdk_d_domain_ahead_ms(d, "tc", 40);
     mfdk_d_output(d,
                   &(mfdk_output_desc){.struct_size = sizeof(mfdk_output_desc), .kind = MFDK_KIND_DATA,
                                       .name = "timecode", .domain = "tc", .format = "video/smpte291",

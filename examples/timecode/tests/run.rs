@@ -31,7 +31,7 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Set, lines, ops_code, past_budget, refused, wait, wait_for};
+use process::{Booking, Set, lines, ops_code, ops_get, past_budget, refused, wait, wait_for};
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
 // one, with no environment at all.
@@ -716,4 +716,108 @@ fn an_engine_rolled_departs_while_the_set_commits_on() {
         starts.iter().any(|&s| s >= a),
         "no tick committed from A on"
     );
+}
+
+/// The ops listener a process logged, from what it said up to now.
+fn ops_addr(said: &str) -> String {
+    said.lines()
+        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+        .unwrap_or_else(|| panic!("no ops listener in:\n{said}"))
+        .to_owned()
+}
+
+// A singleton configured to write ahead by aheadMs publishes a write lateness
+// and earliest commit that much lower than one written at the clock,
+// exports the write-ahead, and turns ready.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_singleton_written_ahead_publishes_its_timing_that_much_lower() {
+    let run = |name: &str, ahead_ms: u32| {
+        let mut b = Booking::new(name);
+        b.write(
+            "parameters.json",
+            &format!(
+                r#"{{"redundancy":{{"enabled":false,"witness":false}},"timing":{{"aheadMs":{ahead_ms}}}}}"#
+            ),
+        );
+        let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+        let lines = lines(&mut child);
+        let ops = ops_addr(&wait_for(&lines, "mfdk: ready"));
+        let def = fs::read_to_string(flow_dir(&b, FLOW).join("flow_def.json")).unwrap();
+        let metrics = ops_get(&ops, "/metrics");
+        // SAFETY: kill reads its two integer arguments.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
+        (mfdk_mxl::flow::lateness(&def).unwrap(), metrics)
+    };
+    let ((w, e), _) = run("at-clock", 0);
+    let ((w_ahead, e_ahead), metrics) = run("ahead", 20);
+    let x = 20_000_000;
+    assert_eq!((w_ahead, e_ahead), (w - x, e - x));
+    assert!(
+        metrics.contains("mfdk_output_write_ahead_seconds 0.02\n"),
+        "{metrics}"
+    );
+}
+
+// A set writes no earlier than the clock in this version: an engine of
+// a lockstep set configured with a write-ahead within the declared
+// maximum is refused before it writes.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn an_engine_of_a_set_configured_to_write_ahead_is_refused() {
+    let mut set = Set::new("ahead-set", 3, false);
+    let b = &mut set.engines[0];
+    b.write(
+        "parameters.json",
+        r#"{"redundancy":{"enabled":true,"witness":false},"timing":{"aheadMs":20}}"#,
+    );
+    refused(
+        &b.run(),
+        "a replicated set writes no earlier than the clock in this version",
+    );
+}
+
+// At 25p libmxl's default 200 ms ring, not the 280 ms the other tests
+// take, leaves a reference reader no room ahead of the clock, so a
+// configured write-ahead holds the start: the process writes nothing,
+// says why, shows the hold and ends clean on SIGTERM.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_ring_too_short_for_the_write_ahead_holds_the_start() {
+    let mut b = Booking::new("ring-short");
+    fs::remove_file(b.dir.join("mxl/options.json")).unwrap();
+    b.write(
+        "parameters.json",
+        r#"{"redundancy":{"enabled":false,"witness":false},"grain_rate":{"numerator":25,"denominator":1},"timing":{"aheadMs":40}}"#,
+    );
+    let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    let lines = lines(&mut child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut said = String::new();
+    let held = loop {
+        let line = lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|e| panic!("no hold, {e}, in:\n{said}"));
+        assert_ne!(line, "mfdk: ready", "{said}");
+        said.push_str(&line);
+        said.push('\n');
+        if line.starts_with("mfdk: output timecode: ring bound ") {
+            break line;
+        }
+    };
+    assert!(
+        held.ends_with("below the write-ahead 40000 us: not writing until stopped"),
+        "{held}"
+    );
+    let metrics = ops_get(&ops_addr(&said), "/metrics");
+    for series in [
+        "mfdk_replica_start_held{reason=\"ring_short\"} 1\n",
+        "mfdk_lifecycle_state{state=\"starting\"} 1\n",
+    ] {
+        assert!(metrics.contains(series), "{series}: {metrics}");
+    }
+    // SAFETY: kill reads its two integer arguments.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
 }
