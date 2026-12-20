@@ -824,6 +824,8 @@ where
             profile,
             slot: booking.replica.as_ref().map_or(0, |r| r.slot),
             key: key.iter().map(|b| format!("{b:02x}")).collect(),
+            config_hash: (booking.replica.as_ref())
+                .map(|r| r.config_hash.iter().map(|b| format!("{b:02x}")).collect()),
             inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
             outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
         },

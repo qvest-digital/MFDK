@@ -43,7 +43,8 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 The chart's startup, readiness and liveness probes read `/startupz`,
 `/readyz` and `/livez`. The supervisor publishes the JSON pages every
 100 ms, the witness after each turn. A reader of `/status` ignores a
-field it does not know. An engine's page carries its build, RT set-up,
+field it does not know. An engine's page carries its build, in a set
+with the config hash it joins under, `build.configHash`, its RT set-up,
 clock, outputs and, in a set, its replica state, and while a followed
 input holds its lane unbuilt or the lane builds the start hold,
 `startHold`, its reason `inputs_pending`, `lane_building` or, for an

@@ -375,9 +375,13 @@ never had; no join hands it the set's state in this version, so it
 withholds every tick and never commits, and reports its state not
 built.
 
-Each engine reports its config hash, and the leader promotes a learner
-only while it reports the leader's; a witness, which reports none, by
-its role. Each engine reports the compatibility key it computes under:
+Each engine reports its config hash, and the leader promotes a learner,
+or swaps a slot's later incarnation in for its earlier one, only while
+it reports the leader's; a witness, which reports none, by its role. An
+engine its newest configuration does not name a voter, which hears its
+group's Raft leader report another config hash, exits 78 before it
+joins, so a roll that changes a `breaking` value stops at the first
+engine it restarts. Each engine reports the compatibility key it computes under:
 the descriptor's key components and the booking's `key` values, with
 this core's content and NMOS projection versions, its admission bounds,
 the binary's target triple and the CPU baseline of its arch, the

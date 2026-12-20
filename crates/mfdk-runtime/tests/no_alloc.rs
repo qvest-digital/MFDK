@@ -156,6 +156,7 @@ fn the_functions_records_take_no_allocation() {
         profile: "singleton",
         slot: 0,
         key: String::new(),
+        config_hash: None,
         inputs: vec![],
         outputs: vec!["out"],
     };
