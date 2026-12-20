@@ -351,16 +351,17 @@ async fn read_again(marker: impl Marker, marked: Marked) {
     }
 }
 
-/// A singleton's starting values. A replacement takes those of the
-/// bootstrap marker the first start created and reads no input; the
-/// first start runs `first_read` and creates the marker carrying its
-/// values. A marker that does not answer ends the start with exit 1, as
+/// A singleton's starting values, and whether this is its first start.
+/// A replacement takes those of the bootstrap marker the first start
+/// created and reads no input; the first start, the one that found no
+/// marker carrying values, runs `first_read` and creates the marker
+/// carrying its values. A marker that does not answer ends the start with exit 1, as
 /// a read of the inputs in its place could take other values. Outside a
 /// cluster no marker survives the process, so every start reads.
 pub fn singleton_starting(
     first_read: impl FnOnce() -> Result<Starting, Exit>,
     var: impl Fn(&str) -> Option<String>,
-) -> Result<Starting, Exit> {
+) -> Result<(Starting, bool), Exit> {
     #[expect(
         deprecated,
         reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
@@ -368,7 +369,7 @@ pub fn singleton_starting(
     let provider = Arc::new(ring::default_provider());
     match Kube::from_env(&var, provider).map_err(Exit::refused)? {
         Some(kube) => singleton_starting_on(kube, first_read),
-        None => first_read(),
+        None => Ok((first_read()?, true)),
     }
 }
 
@@ -376,7 +377,7 @@ pub fn singleton_starting(
 fn singleton_starting_on(
     marker: impl Marker,
     first_read: impl FnOnce() -> Result<Starting, Exit>,
-) -> Result<Starting, Exit> {
+) -> Result<(Starting, bool), Exit> {
     let marked = |e: String| Exit::error(format!("bootstrap marker: {e}"));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -386,14 +387,17 @@ fn singleton_starting_on(
         .block_on(marker.read())
         .map_err(|e| marked(e.to_string()))?;
     if let Found::Present(Some(s)) = found {
-        return Ok(s);
+        return Ok((s, false));
     }
     let s = first_read()?;
     let claim = || runtime.block_on(marker.claim(&s));
     match found == Found::Absent && !claim().map_err(|e| marked(e.to_string()))? {
         // Another start created it meanwhile: its values hold.
-        true => given(runtime.block_on(marker.read())).map_err(marked),
-        false => Ok(s),
+        true => Ok((
+            given(runtime.block_on(marker.read())).map_err(|e| marked(e.to_string()))?,
+            true,
+        )),
+        false => Ok((s, true)),
     }
 }
 
@@ -2640,11 +2644,11 @@ mod tests {
         };
         let marker = Memory::default();
         let first = singleton_starting_on(marker.clone(), || Ok(at(40 * MS)));
-        assert_eq!(first, Ok(at(40 * MS)));
+        assert_eq!(first, Ok((at(40 * MS), true)));
         let unread = || -> Result<Starting, Exit> { panic!("the replacement read its inputs") };
         assert_eq!(
             singleton_starting_on(marker.clone(), unread),
-            Ok(at(40 * MS))
+            Ok((at(40 * MS), false))
         );
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -2656,7 +2660,7 @@ mod tests {
         let raced = Raced(at(30 * MS), Memory::default());
         assert_eq!(
             singleton_starting_on(raced, || Ok(at(40 * MS))),
-            Ok(at(30 * MS))
+            Ok((at(30 * MS), true))
         );
         let failed = singleton_starting_on(Unanswered, unread).unwrap_err();
         assert_eq!(failed.code, crate::exit::ERROR, "{failed:?}");
