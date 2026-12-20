@@ -2145,20 +2145,14 @@ impl Contact {
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
     }
 
-    /// Whether the booked slots this voter heard directly within w of
-    /// `now`, its own included, are a majority of the booked voters. A
-    /// voter turns ready only then: a group's first configuration holds
-    /// slot 0 alone, in majority contact of itself. A learner of its
-    /// configuration counts for no slot, as slot 0 hears the engines it
-    /// adds before it promotes them. Each peer's slot is the one its own
-    /// `Hello` names, and a slot counts once, so two incarnations of one
-    /// heard during a swap count as one.
+    /// Initial readiness requires direct contact within w of `now` with
+    /// a majority of the configured slots. Only current voters count,
+    /// including this node if it votes. Reports can arrive before a
+    /// peer joins or while it is a learner. Each peer names its slot
+    /// in `Hello`, so two voting incarnations of one slot count once.
     pub fn booked_majority(&self, now: u64) -> bool {
         let heard = |p: &Peer| {
-            p.slot.is_some()
-                && p.id != self.me
-                && !self.learners.contains(&p.id)
-                && self.in_contact(p.id, now)
+            p.slot.is_some() && p.id != self.me && self.member(p.id) && self.in_contact(p.id, now)
         };
         let first = |(i, p): &(usize, &Peer)| {
             heard(p)
@@ -2166,7 +2160,8 @@ impl Contact {
                     .iter()
                     .any(|q| heard(q) && q.slot == p.slot)
         };
-        2 * (1 + self.peers.iter().enumerate().filter(first).count()) > self.booked
+        let own = usize::from(self.member(self.me));
+        2 * (own + self.peers.iter().enumerate().filter(first).count()) > self.booked
     }
 
     /// Whether this voter heard `voter` directly within w of `now`; itself
@@ -3593,19 +3588,20 @@ mod tests {
         }
     }
 
-    // Slot 0 hears the engines it adds as learners before it promotes
-    // them. Every slot heard is not enough while they are learners of its
-    // group of one, so it is not ready alone where the learners stop
-    // before promotion; promoted, they make three of three.
+    // Reports can arrive before admission. Only promotion changes
+    // whether those same reports count toward initial readiness.
     #[test]
     fn a_group_of_one_is_not_ready_on_the_learners_it_hears() {
         let mut cs = mesh(3);
         cs.iter_mut().for_each(|c| c.set_booked(3));
-        cs[0].set_config(config(&[&[1]]), &[2, 3]);
+        cs[0].set_booking(&[2, 3]);
+        cs[0].set_config(config(&[&[1]]), &[]);
         rounds(&mut cs, 0, 20 * MS, &[]);
         (2..=3).for_each(|id| cs[0].name(id, &(id - 1).to_string()));
         assert!(cs[0].majority_contact(20 * MS) && cs[0].in_contact(3, 20 * MS));
-        assert!(!cs[0].booked_majority(20 * MS), "a group of one");
+        assert!(!cs[0].booked_majority(20 * MS), "before admission");
+        cs[0].set_config(config(&[&[1]]), &[2, 3]);
+        assert!(!cs[0].booked_majority(20 * MS), "before promotion");
         cs[0].set_config(config(&[&[1, 2, 3]]), &[]);
         assert!(cs[0].booked_majority(20 * MS));
     }
@@ -3618,6 +3614,7 @@ mod tests {
     fn a_slot_heard_in_two_incarnations_counts_once() {
         let mut c = Contact::new(1, Role::Engine, T);
         c.set_booked(5);
+        c.set_config(config(&[&[1, 2, 3, 4, 5], &[1, 12, 3, 4, 5]]), &[]);
         c.fold(&report(2, 1, &[], None), MS, MS);
         c.fold(&report(12, 1, &[], None), 2 * MS, 2 * MS);
         c.name(12, "1");
@@ -3636,6 +3633,7 @@ mod tests {
     fn a_new_incarnation_counts_after_the_old_one_is_accepted_again() {
         let mut c = Contact::new(1, Role::Engine, T);
         c.set_booked(5);
+        c.set_config(config(&[&[1, 2, 3, 4, 5], &[1, 12, 3, 4, 5]]), &[]);
         c.fold(&report(12, 1, &[], None), MS, MS);
         c.name(12, "1");
         c.fold(&report(2, 1, &[], None), MS, MS);
