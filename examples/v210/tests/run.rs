@@ -1282,6 +1282,8 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
             run.exits.len(),
             run.said.iter().map(String::len).collect::<Vec<_>>(),
         );
+        let resyncs_of = |said: &str| resyncs(&ops_get(&listener(said), "/metrics"));
+        let resyncs_before = resyncs_of(&run.said[2]);
         // Engine 2 leaves by design, so engines 0 and 1 count the stalls.
         let ops: Vec<String> = run.said[..2].iter().map(|s| listener(s)).collect();
         let counted = |ops: &[String]| -> u64 {
@@ -1396,6 +1398,12 @@ fn one_line_that_differs_on_one_engine_is_found_and_resynced() {
         }
         written(&mut run, &set.dir, now_index() + SECOND);
         assert!(rejoined(&run.said[2]).is_some(), "engine 2 left again");
+        // The resync exit counted in the restart record, which the fresh
+        // incarnation exports from its start.
+        assert_eq!(
+            (resyncs_before, resyncs_of(&run.said[2])),
+            (Some(0), Some(1))
+        );
         let said_2 = &run.said[2][marks[2]..];
         let left = said_2.find(resync).expect("the resync exit");
         assert!(
@@ -1442,6 +1450,13 @@ fn late_ticks(metrics: &str) -> u64 {
         .filter_map(|l| l.rsplit_once(' ')?.1.parse::<f64>().ok())
         .map(|v| v as u64)
         .sum()
+}
+
+/// The rejoins by a resync an engine's metrics count.
+fn resyncs(metrics: &str) -> Option<u64> {
+    let line = (metrics.lines())
+        .find_map(|l| l.strip_prefix("mfdk_replica_rejoins_total{cause=\"diverged\"} "))?;
+    line.parse::<f64>().ok().map(|v| v as u64)
 }
 
 /// The lines an engine says when it turns ready or not, or withdraws or

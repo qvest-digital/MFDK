@@ -752,6 +752,9 @@ fn a_diverged_leader_hands_over_and_leaves_to_join_fresh() {
         };
         assert_eq!(exit.code, 75, "{}", exit.message);
         assert!(exit.message.contains("diverged"), "{}", exit.message);
+        // The restart record, which the next start exports, counts it.
+        let rejoins = replicas[k].store.record().unwrap_or_default().rejoins;
+        assert_eq!(rejoins, BTreeMap::from([("diverged".into(), 1)]));
         let led = replicas
             .iter()
             .position(|r| r.raft.metrics().borrow().current_leader == Some(r.id));
