@@ -3717,8 +3717,14 @@ fn pull_crash(dir: &str) {
             Some(fates)
         },
     );
+    // Withheld unrun: `process` aborts, so a tick it ran would end the
+    // child. One the puller was late for reads `Late` on a loaded host.
     if let Some(fates) = fates {
-        assert_eq!(fates, [Fate::Filled(Reason::Halted); 3]);
+        let unrun = |f: &Fate| matches!(f, Fate::Filled(Reason::Halted | Reason::Late));
+        assert!(fates.iter().all(unrun), "{fates:?}");
+        // Late alone would leave the halt untested.
+        let halted = Fate::Filled(Reason::Halted);
+        assert!(fates.contains(&halted), "no tick was halted: {fates:?}");
     }
 }
 
