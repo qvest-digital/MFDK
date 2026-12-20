@@ -1997,7 +1997,7 @@ fn admits(
 /// the tick thread swaps in at the start tick. That state is the set's,
 /// since every engine resets to the start values there, so the replica
 /// takes it as a joiner takes the set's state: built, no longer diverged
-/// for the ticks it decided without a state, and withdrawn from tick 0
+/// for the ticks it decided without a state, and withdrawn in shadow
 /// until it resumes ([`Contact::took_state`]).
 fn reset(contact: &mut Contact) {
     if !contact.built() {

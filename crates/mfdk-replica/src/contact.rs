@@ -311,8 +311,9 @@ pub struct Contact {
     awaited: Fixed<(u16, u64, Unit, Ids), UNITS>,
     /// Computing and hashing, committing nothing, until a unit's hash
     /// equals a committed one or a rank order names this voter first. Set
-    /// by the caller, or by a naming of this voter's key that ends its
-    /// version mismatch and names another first.
+    /// by the caller, by a hand-off of the set's state
+    /// ([`Contact::took_state`]), or by a naming of this voter's key that
+    /// ends its version mismatch and names another first.
     shadow: bool,
     /// This voter's view of each input, for its reports.
     inputs: Fixed<InputRecord, INPUTS>,
@@ -1828,15 +1829,17 @@ impl Contact {
     /// This engine took a signal state replayed to the set's state and
     /// reports it built. Missing its state, the voter diverged on every
     /// tick it decided; with the set's state it no longer is. Its
-    /// divergence ends as on an install, and it is withdrawn from tick 0:
-    /// it commits again only once it resumes on a unit that matches the
-    /// set's ([`Contact::resume`]). Its join counts again from the next
+    /// divergence ends as on an install, and it is withdrawn from tick 0
+    /// and in shadow: it commits again once a unit it computed there
+    /// equals a committed one, or a rank order names it first
+    /// ([`Contact::set_shadow`]). Its join counts again from the next
     /// [`Contact::set_joined`]: a unit begun before the hand-off holds
     /// samples computed without the state.
     pub fn took_state(&mut self) {
         self.set_built(true, false);
         self.undiverge();
         self.withdraw(0);
+        self.shadow = true;
         self.joined = None;
     }
 
@@ -4764,6 +4767,29 @@ mod tests {
         assert!(c.established(first.start));
         c.set_built(false, false);
         assert!(!c.established(first.start));
+    }
+
+    // A joiner whose outputs are all L2 hashes nothing, so it leaves the
+    // shadow its hand-off put it in unverified: at its first unit that
+    // started past the last tick it withheld before the hand-off, once
+    // its join is done again since. Not at a unit begun before, and not
+    // before that join.
+    #[test]
+    fn an_unverified_joiner_leaves_shadow_at_its_first_whole_unit_once_joined() {
+        let mut cs = mesh(1);
+        let c = &mut cs[0];
+        let at = |start| [(0, Some(Unit::at(0, start)))].into_iter();
+        c.set_built(false, false);
+        c.diverge();
+        c.set_status(&TICK, Kind::Withheld, 0, 1, Ids::new(), u64::MAX);
+        c.took_state();
+        assert!(c.shadow(), "a hand-off puts it in shadow");
+        c.set_joined(TICK.end + MS);
+        assert!(!c.leave_shadow_unverified(at(TICK.start)), "begun before");
+        assert!(!c.leave_shadow_unverified(at(TICK.end)), "before the join");
+        assert!(c.leave_shadow_unverified(at(TICK.end + MS)));
+        assert!(!c.shadow());
+        assert_eq!(c.withdrawn(), None);
     }
 
     // A hash of a tick withheld in shadow is compared to resume the voter
