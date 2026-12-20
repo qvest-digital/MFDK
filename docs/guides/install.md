@@ -102,7 +102,7 @@ docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mx
 ```
 
 It builds inside the container, so nothing it writes stays behind, and it
-ends with `test result: ok. 5 passed; 0 failed; 0 ignored`. Without
+ends with `test result: ok. 6 passed; 0 failed; 0 ignored`. Without
 libmxl at that path the tests panic with `DlOpen { desc:
 "/opt/mxl/lib/libmxl.so.1: cannot open ..." }`. A machine with the tree
 copied to `/opt/mxl`, which needs root, runs the same `cargo` command

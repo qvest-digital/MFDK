@@ -13,6 +13,9 @@ a part works; reference pages list what it holds.
   build and test them.
 - [Your first function](guides/first-function.md): the function `mfdk
   new` writes, through a change, its tests and its golden rows.
+- [Upgrade the MFDK](guides/upgrade.md): a function from the MFDK
+  commit it pins to a newer one, its descriptor, lock, golden rows,
+  checks and image.
 - [`mfdk new`](reference/new.md): the scaffold of a function, its
   refusals, the MFDK it pins and the files it writes.
 
