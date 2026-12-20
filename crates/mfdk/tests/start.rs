@@ -369,6 +369,35 @@ fn the_timing_keys_enter_the_config_hash_and_only_offered_ones_start() {
     refused(booked(json!({"aheadMs": 5})), "parameters.json: timing");
 }
 
+// The input lateness histogram is off unless the parameters turn it on,
+// a key only a function with inputs takes.
+#[test]
+fn the_input_lateness_histogram_is_off_unless_configured() {
+    let configured = |metrics: serde_json::Value| {
+        let mut pod = Pod::of::<WithInput>();
+        pod.write(
+            "io.json",
+            json!([port("Output", "out"), port("Input", "in")]),
+        );
+        pod.write("parameters.json", json!({"metrics": metrics}));
+        pod.check::<WithInput>()
+    };
+    let off = configured(serde_json::Value::Null).unwrap();
+    assert!(!off.input_histogram);
+    let on = configured(json!({"inputLatenessHistogram": true})).unwrap();
+    assert!(on.input_histogram);
+    refused(
+        configured(json!({"other": true})),
+        "parameters.json: metrics",
+    );
+    let mut pod = Pod::of::<Lockstep>().engine("n", 3, "0");
+    pod.write(
+        "parameters.json",
+        json!({"redundancy": {"enabled": true, "witness": false}, "metrics": {"inputLatenessHistogram": true}}),
+    );
+    refused(pod.check::<Lockstep>(), "parameters.json: metrics");
+}
+
 // The mode is the one the booking's parameters select: a chart that
 // passes another never starts.
 #[test]

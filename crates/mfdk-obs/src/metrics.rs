@@ -228,8 +228,14 @@ impl Registry {
     }
 
     pub fn histogram(&self, name: &str, labels: &[(&str, &str)]) -> Histogram {
-        let spec = spec(name);
-        let h = Histogram::new(&spec.buckets);
+        self.histogram_scaled(name, labels, 1.0)
+    }
+
+    /// A histogram whose bounds are the schema's times `scale`: a ladder
+    /// the schema gives in multiples of a period the process fixes.
+    pub fn histogram_scaled(&self, name: &str, labels: &[(&str, &str)], scale: f64) -> Histogram {
+        let bounds: Vec<f64> = spec(name).buckets.iter().map(|b| b * scale).collect();
+        let h = Histogram::new(&bounds);
         self.add(name, Kind::Histogram, labels, Cell::Histogram(h.clone()));
         h
     }

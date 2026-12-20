@@ -178,6 +178,7 @@
       ],
       "type": "object"
     },
+    "metrics": false,
     "mfdk": {
       "additionalProperties": false,
       "properties": {

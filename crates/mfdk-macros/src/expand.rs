@@ -189,6 +189,12 @@ pub fn parameters(input: &DeriveInput) -> Result<TokenStream> {
                 "the parameter `timing` is the MFDK's: it holds the booking's timing keys",
             ));
         }
+        if wire == "metrics" {
+            return Err(Error::new(
+                f.ident.span(),
+                "the parameter `metrics` is the MFDK's: it holds the instance's metrics keys",
+            ));
+        }
         let Some(default) = declared_default(f) else {
             return Err(Error::new(
                 f.ident.span(),

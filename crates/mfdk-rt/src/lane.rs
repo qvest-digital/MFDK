@@ -117,6 +117,9 @@ pub enum Report {
         /// The digest of the inputs whose read failed; 0 when none did or
         /// the tick was not computed by then.
         digest: u64,
+        /// The clock's reading once the tick's outputs were written, in
+        /// ns: the commit instant of a committed tick.
+        written: u64,
     },
     /// A singleton beyond its catch-up budget resumed at tick `to`; the
     /// ticks from `from` were not computed. The newest of them, as many as

@@ -568,6 +568,31 @@ fn record(
     Some(((write, earliest), shifts))
 }
 
+/// The end of a tick `report` says was committed, T(i+1), and how long
+/// after it the tick's outputs were written, in ns.
+fn commit_lateness<M: IndexMath>(schedule: &Schedule<M>, report: &Report) -> Option<(u64, i64)> {
+    let Report::Tick {
+        tick,
+        fate: Fate::Committed | Fate::Late | Fate::Invalid,
+        written,
+        ..
+    } = *report
+    else {
+        return None;
+    };
+    let end = schedule.times(tick)?.end;
+    Some((end, written as i64 - end as i64))
+}
+
+/// The earliest commit at margin `m` less one tick period, in ns: `M + K
+/// - tau`, K read from the schedule's tick at `now`.
+fn commit_edge<M: IndexMath>(schedule: &Schedule<M>, m: u64, now: u64) -> i64 {
+    let k = schedule
+        .times(schedule.tick_from(now))
+        .map_or(0, |t| t.earliest - t.due);
+    m as i64 + k as i64 - schedule.tick_ns() as i64
+}
+
 /// The lane of a booking from tick `first`, at `depth`, of `block`
 /// indices a tick, or the refusal of the booking where it cannot run:
 /// one [`lane_refused`] maps, or an audio output whose block is longer
@@ -836,6 +861,8 @@ where
                 .map(|r| r.config_hash.iter().map(|b| format!("{b:02x}")).collect()),
             inputs: booking.inputs.iter().map(|b| b.name.as_str()).collect(),
             outputs: booking.outputs.iter().map(|b| b.name.as_str()).collect(),
+            input_histogram: booking.input_histogram,
+            tick_ns: tick_ns(rate, block),
         },
         env::var("MFDK_OPS_LISTEN").ok().as_deref(),
     )
@@ -1777,6 +1804,10 @@ where
         let late = replica.as_ref().map(|(r, _)| r.committed_late.clone());
         let mut told_late = 0;
         let mut told_steps = 0;
+        // A commit's margin is taken above the earliest commit in force
+        // less one tick period, set anew, with its least, at each change of
+        // the timing.
+        let mut in_force = None;
         let mut draining: Option<(Drain, Instant)> = None;
         let (mut unready, mut told, mut unfinished) = (false, String::new(), None);
         let mut published: Option<Instant> = None;
@@ -1911,6 +1942,9 @@ where
                 {
                     unhashed.queue(c, tick);
                 }
+                if let Some((end, lateness)) = commit_lateness(&schedule, &report) {
+                    obs.committed(end, lateness);
+                }
                 if let Report::Foreign { output, .. } = report {
                     verified[output].foreign.store(true, Ordering::Release);
                 }
@@ -1966,6 +2000,18 @@ where
             }
             // The lane raised it, and the report saying so may be dropped.
             let _ = schedule.raise_margin(margin_in_force.load(Ordering::Acquire));
+            let timing = (
+                schedule.timing(),
+                replica
+                    .as_ref()
+                    .map(|(r, _)| r.exchange.with(|c, at| c.timing(at))),
+            );
+            if in_force != Some(timing) {
+                // A replica's margin is the replicated one in force.
+                let m = timing.1.map_or(timing.0.margin, |t| t.m);
+                obs.timing_changed(commit_edge(&schedule, m, math.now()));
+            }
+            in_force = Some(timing);
             let mut verified = true;
             let mut voters = Vec::new();
             if let Some((r, _)) = &replica {
@@ -2095,10 +2141,11 @@ where
     Ok(ended)
 }
 
-/// The arrival observer until `stop`. On a replica it measures how late
-/// each input becomes readable, for the margin the replica reports it
-/// needs, and reports each flow's digest and history and which inputs it
-/// reads; on any process it keeps what it sees of its inputs in `seen`.
+/// The arrival observer until `stop`. It measures how late each input
+/// becomes readable, for each input's commit window and, on a replica,
+/// for the margin the replica reports it needs; a replica also reports
+/// each flow's digest and history and which inputs it reads; on any
+/// process it keeps what it sees of its inputs in `seen`.
 #[allow(clippy::too_many_arguments)]
 fn observe(
     libmxl: &Libmxl,
@@ -2110,8 +2157,12 @@ fn observe(
     seen: &std::sync::Mutex<Vec<arrivals::Seen>>,
     stop: &AtomicBool,
 ) {
-    let arrival = |input: u16, late| {
+    let arrival = |input: u16, end, late: i64| {
+        obs.input_committed(usize::from(input), end, late);
         if let Some(r) = replica {
+            // A margin covers lateness only: an index readable before its
+            // end needs none.
+            let late = late.max(0) as u64;
             obs.arrival(usize::from(input), late as f64 / tau as f64);
             r.exchange.with(|c, now| c.record_arrival(input, late, now));
         }
@@ -2667,6 +2718,7 @@ mod tests {
             tick,
             fate: mfdk_rt::lane::Fate::Committed,
             digest: 0,
+            written: 0,
         };
         let failed = |tick| Report::WriteFailed { output: 0, tick };
         assert_eq!(settled.take(tick(5), &outputs), None);
@@ -2911,6 +2963,7 @@ mod tests {
                 tick,
                 fate: mfdk_rt::lane::Fate::Committed,
                 digest: 0,
+                written: 0,
             };
             assert_eq!(settled.take(report, &outputs), None);
         }
@@ -3587,6 +3640,7 @@ mod tests {
             tick,
             fate,
             digest: 0,
+            written: 0,
         };
         settled.take(tick(4, Fate::Committed), &outputs);
         let withheld = Fate::Withheld(mfdk_rt::lane::Reason::Fence);

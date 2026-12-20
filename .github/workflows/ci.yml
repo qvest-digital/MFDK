@@ -404,7 +404,8 @@ jobs:
       - name: Process tests
         run: >-
           cargo test --locked -p mfdk-example-timecode -p mfdk-example-count
-          -p mfdk-example-stubdev -p mfdk-example-gain -p mfdk-example-v210 --test run
+          -p mfdk-example-stubdev -p mfdk-example-gain -p mfdk-example-v210
+          -p mfdk-example-probe --test run
           -- --include-ignored --test-threads=1
 
       - name: Dry run

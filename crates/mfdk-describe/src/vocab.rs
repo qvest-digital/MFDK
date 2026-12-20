@@ -44,7 +44,11 @@ pub const RESERVED_PARAMETER: &str = "redundancy";
 
 /// The top-level parameter names the MFDK keeps for its own groups: the
 /// mode keys and the timing keys ([`crate::timing`]).
-pub const RESERVED_PARAMETERS: [&str; 2] = [RESERVED_PARAMETER, crate::timing::GROUP];
+pub const RESERVED_PARAMETERS: [&str; 3] = [
+    RESERVED_PARAMETER,
+    crate::timing::GROUP,
+    crate::metrics::GROUP,
+];
 
 /// The form flow and source ids take: IS-04's resource id pattern, a
 /// lowercase hyphenated UUID of version 1 to 5 and the RFC 4122 variant.

@@ -70,3 +70,16 @@ tests:
     asserts:
       - equal: {path: spec.preference, value: Ordered}
       - notExists: {path: spec.skewBudget}
+  - it: leaves the input lateness histogram off unless the values turn it on
+    documentSelector: &config {path: kind, value: ConfigMap}
+    asserts:
+      - matchRegex: {path: 'data["parameters.json"]', pattern: '"metrics":\{"inputLatenessHistogram":false\}'}
+  - it: hands a configured input lateness histogram to the runtime
+    set: {metrics: {inputLatenessHistogram: true}}
+    documentSelector: *config
+    asserts:
+      - matchRegex: {path: 'data["parameters.json"]', pattern: '"metrics":\{"inputLatenessHistogram":true\}'}
+  - it: refuses a metrics key the function does not offer
+    set: {metrics: {other: true}}
+    asserts:
+      - failedTemplate: {errorPattern: "other"}

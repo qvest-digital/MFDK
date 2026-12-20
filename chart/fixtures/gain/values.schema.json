@@ -122,6 +122,17 @@
       ],
       "type": "object"
     },
+    "metrics": {
+      "additionalProperties": false,
+      "properties": {
+        "inputLatenessHistogram": {
+          "default": false,
+          "description": "Whether each input exports mfdk_input_commit_lateness_seconds, a histogram of 19 series, beside its least lateness per window.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "mfdk": {
       "additionalProperties": false,
       "properties": {
@@ -544,6 +555,7 @@
     "image",
     "imagePullSecrets",
     "ingress",
+    "metrics",
     "mfdk",
     "monitoring",
     "mxl",

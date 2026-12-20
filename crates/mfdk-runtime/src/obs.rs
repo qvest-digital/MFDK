@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,12 @@ pub struct Booking<'a> {
     pub config_hash: Option<String>,
     pub inputs: Vec<&'a str>,
     pub outputs: Vec<&'a str>,
+    /// Whether each input exports its commit lateness histogram, configured in
+    /// `metrics.inputLatenessHistogram`.
+    pub input_histogram: bool,
+    /// The lane's tick period, in ns: the unit of the output commit
+    /// lateness ladder.
+    pub tick_ns: u64,
 }
 
 struct Output {
@@ -63,6 +69,84 @@ struct Output {
     member: OneOf,
     write_failures: Counter,
     withheld: Option<OneCounter>,
+    commit: CommitWindow,
+}
+
+/// A commit lateness histogram, and the least commit lateness of the last
+/// completed window.
+struct CommitWindow {
+    histogram: Option<Histogram>,
+    least: Gauge,
+    window: Mutex<Least>,
+}
+
+impl CommitWindow {
+    /// The series `<series>_min_seconds`, and `<series>_seconds` where
+    /// `histogram` asks for it.
+    /// `scale` multiplies the schema's bounds.
+    fn new(
+        r: &Registry,
+        series: &str,
+        labels: &[(&str, &str)],
+        histogram: bool,
+        scale: f64,
+    ) -> Self {
+        let least = r.gauge(&format!("{series}_min_seconds"), labels);
+        least.set(f64::NAN);
+        CommitWindow {
+            histogram: histogram
+                .then(|| r.histogram_scaled(&format!("{series}_seconds"), labels, scale)),
+            least,
+            window: Mutex::default(),
+        }
+    }
+
+    /// An index ending at `end` committed `lateness` ns after it, which
+    /// the histogram takes as `observed` ns.
+    fn take(&self, end: u64, lateness: i64, observed: i64) {
+        if let Some(h) = &self.histogram {
+            h.observe(observed as f64 / 1e9);
+        }
+        let done = self
+            .window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(end, lateness);
+        if let Some(least) = done {
+            self.least.set(least as f64 / 1e9);
+        }
+    }
+
+    fn reset(&self) {
+        *self.window.lock().unwrap_or_else(|e| e.into_inner()) = Least::default();
+        self.least.set(f64::NAN);
+    }
+}
+
+/// The span of tick time over which the least commit lateness is taken.
+const WINDOW_NS: u64 = 60_000_000_000;
+
+/// The least commit lateness of the current window of tick time, in ns.
+#[derive(Default)]
+struct Least {
+    window: u64,
+    least: Option<i64>,
+}
+
+impl Least {
+    /// Takes `lateness` of a tick ending at `end`, and returns the least of
+    /// the window before once `end` is past it.
+    fn take(&mut self, end: u64, lateness: i64) -> Option<i64> {
+        let window = end / WINDOW_NS;
+        let done = if window == self.window {
+            None
+        } else {
+            self.window = window;
+            self.least.take()
+        };
+        self.least = Some(self.least.map_or(lateness, |l| l.min(lateness)));
+        done
+    }
 }
 
 struct Input {
@@ -164,6 +248,10 @@ pub struct Obs {
     /// Input changes not yet in force, in the order queued: input, state
     /// and the tick they apply from.
     changes: Mutex<VecDeque<(usize, InputState, u64)>>,
+    committed: Vec<CommitWindow>,
+    /// What an output's commit margin is taken above, in ns: the earliest
+    /// commit in force less one tick period.
+    edge: AtomicI64,
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
@@ -244,6 +332,13 @@ impl Obs {
                     withheld: replicated.then(|| {
                         OneCounter::new(&r, "mfdk_replica_withheld_ticks_total", &l, "reason")
                     }),
+                    commit: CommitWindow::new(
+                        &r,
+                        "mfdk_output_commit_lateness",
+                        &l,
+                        true,
+                        b.tick_ns as f64 / 1e9,
+                    ),
                 }
             })
             .collect();
@@ -263,6 +358,17 @@ impl Obs {
                     state,
                     history: Mutex::default(),
                 }
+            })
+            .collect();
+        let committed = (b.inputs.iter())
+            .map(|i| {
+                CommitWindow::new(
+                    &r,
+                    "mfdk_input_commit_lateness",
+                    &[("input", i)],
+                    b.input_histogram,
+                    1.0,
+                )
             })
             .collect();
         let replica = replicated.then(|| Replica {
@@ -371,6 +477,8 @@ impl Obs {
             reopens,
             inputs,
             changes: Mutex::default(),
+            committed,
+            edge: AtomicI64::new(0),
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
@@ -782,6 +890,37 @@ impl Obs {
         self.raise_capped.set(f64::from(u8::from(capped)));
     }
 
+    /// A tick ending at `end`, T(i+1), committed `lateness` ns after it on
+    /// every output: the histogram takes its margin above the edge of the
+    /// timing in force ([`Obs::timing_changed`]), and the gauge the least
+    /// lateness of the last completed window, all in ns.
+    pub fn committed(&self, end: u64, lateness: i64) {
+        let edge = self.edge.load(Ordering::Relaxed);
+        for o in &self.outputs {
+            o.commit.take(end, lateness, lateness.saturating_sub(edge));
+        }
+    }
+
+    /// Index of input `input` ending at `end` became readable `lateness` ns
+    /// after it, below 0 when written ahead of the clock: the histogram
+    /// and the least of the window take it as it is.
+    pub fn input_committed(&self, input: usize, end: u64, lateness: i64) {
+        if let Some(c) = self.committed.get(input) {
+            c.take(end, lateness, lateness);
+        }
+    }
+
+    /// The timing in force changed, and with it the earliest commit: the
+    /// histogram takes each commit's margin above `edge` from the next tick
+    /// on, the earliest commit in force less one tick period in ns, and
+    /// the least commit lateness is taken anew.
+    pub fn timing_changed(&self, edge: i64) {
+        self.edge.store(edge, Ordering::Relaxed);
+        for o in &self.outputs {
+            o.commit.reset();
+        }
+    }
+
     /// How late input `input` became readable, in ticks.
     pub fn arrival(&self, input: usize, ticks: f64) {
         if let Some(h) = self.replica.as_ref().and_then(|r| r.lateness.get(input)) {
@@ -1011,6 +1150,8 @@ mod tests {
             config_hash: None,
             inputs: vec!["in"],
             outputs: vec!["out"],
+            input_histogram: true,
+            tick_ns: 20_000_000,
         };
         Obs::new(&b, ("5e".into(), "dr-1".into()))
     }
@@ -1022,6 +1163,161 @@ mod tests {
             .unwrap_or_else(|| panic!("no {series} in:\n{text}"))
             .parse()
             .unwrap()
+    }
+
+    // The gauge holds the least commit lateness of the last completed 10 s
+    // window of tick time at every tick period, and a change of timing
+    // drops what was taken under the timing before.
+    #[test]
+    fn the_least_commit_lateness_is_that_of_the_last_completed_window() {
+        const MS: i64 = 1_000_000;
+        let least = "mfdk_output_commit_lateness_min_seconds{output=\"out\"}";
+        for period in [
+            40_000_000, 33_366_667, 20_000_000, 16_683_334, 8_341_667, MS as u64,
+        ] {
+            let o = obs("singleton");
+            let least = || value(&o.registry.render(), least);
+            let start = 1000 * WINDOW_NS;
+            // Every tick of a window at `lateness`, one in its middle at
+            // `low`; the window's first tick follows the window before.
+            let window = |w: u64, lateness: i64, low: i64| {
+                let ends =
+                    (start + w * WINDOW_NS..start + (w + 1) * WINDOW_NS).step_by(period as usize);
+                let middle = start + w * WINDOW_NS + WINDOW_NS / 2;
+                for end in ends {
+                    let at = if end.abs_diff(middle) < period / 2 + 1 {
+                        low
+                    } else {
+                        lateness
+                    };
+                    o.committed(end, at);
+                }
+            };
+            window(0, 5 * MS, 2 * MS);
+            assert!(least().is_nan(), "{period}");
+            window(1, 7 * MS, 4 * MS);
+            assert_eq!(least(), 0.002, "{period}");
+            o.committed(start + 2 * WINDOW_NS, MS);
+            assert_eq!(least(), 0.004, "{period}");
+            o.timing_changed(0);
+            assert!(least().is_nan(), "{period}");
+            window(2, 9 * MS, 9 * MS);
+            o.committed(start + 3 * WINDOW_NS, 9 * MS);
+            assert_eq!(least(), 0.009, "{period}");
+        }
+    }
+
+    // The histogram takes the margin of a commit above the record's
+    // earliest less one tick period, signed: a commit before that edge,
+    // which breaks a reader's window, counts below 0, one more than 8 ms
+    // before it in the lowest bucket.
+    #[test]
+    fn a_commit_below_the_records_lower_edge_counts_below_zero() {
+        const MS: i64 = 1_000_000;
+        let o = obs("2w");
+        o.timing_changed(3 * MS);
+        o.committed(WINDOW_NS, 2 * MS);
+        o.committed(WINDOW_NS + 20 * MS as u64, 4 * MS);
+        o.committed(WINDOW_NS + 40 * MS as u64, -6 * MS);
+        let text = o.registry.render();
+        let bucket = |le| {
+            value(
+                &text,
+                &format!(
+                    "mfdk_output_commit_lateness_seconds_bucket{{output=\"out\",le=\"{le}\"}}"
+                ),
+            )
+        };
+        assert_eq!(bucket("-0.008"), 1.0);
+        assert_eq!(bucket("0"), 2.0);
+        assert_eq!(bucket("0.002"), 3.0);
+    }
+
+    /// The output histogram's buckets in `text`: each bound, in s, and
+    /// its count.
+    fn commit_buckets(text: &str) -> Vec<(f64, f64)> {
+        let prefix = "mfdk_output_commit_lateness_seconds_bucket{output=\"out\",le=\"";
+        let bound = |l: &str| -> Option<(f64, f64)> {
+            let (le, count) = l.strip_prefix(prefix)?.split_once("\"} ")?;
+            Some((le.parse().unwrap_or(f64::INFINITY), count.parse().ok()?))
+        };
+        text.lines().filter_map(bound).collect()
+    }
+
+    // The output ladder is fixed in ticks of the lane: an on-time commit,
+    // a little past the earliest, lands in a finite bucket from 1 to 1.2
+    // ticks above the edge at 1 frame per second and at 120p alike.
+    #[test]
+    fn an_on_time_commit_lands_in_a_finite_bucket_at_every_rate() {
+        for tick_ns in [1_000_000_000u64, 8_333_334] {
+            let d = descriptor();
+            let b = Booking {
+                descriptor: &d,
+                profile: "lockstep",
+                slot: 1,
+                key: "ab".into(),
+                config_hash: None,
+                inputs: vec![],
+                outputs: vec!["out"],
+                input_histogram: false,
+                tick_ns,
+            };
+            let o = Obs::new(&b, Default::default());
+            let (tau, earliest) = (tick_ns as i64, 2 * tick_ns as i64);
+            o.timing_changed(earliest - tau);
+            o.committed(WINDOW_NS, earliest + tau / 20);
+            let first = commit_buckets(&o.registry.render())
+                .into_iter()
+                .find(|(_, n)| *n == 1.0)
+                .map(|(le, _)| le * 1e9 / tick_ns as f64);
+            assert!(
+                first.is_some_and(|ticks| (1.19..1.21).contains(&ticks)),
+                "{tick_ns}: {first:?}"
+            );
+        }
+    }
+
+    // A change of the timing in force moves the earliest commit, and the
+    // margin is taken above the new edge: the same commit lateness that
+    // sat 1 ms above the old edge lies 29 ms below the new one.
+    #[test]
+    fn a_timing_change_recentres_the_commit_margin() {
+        const MS: i64 = 1_000_000;
+        let o = obs("lockstep");
+        let below = |o: &Obs| commit_buckets(&o.registry.render())[0].1;
+        o.timing_changed(0);
+        o.committed(WINDOW_NS, MS);
+        assert_eq!(below(&o), 0.0);
+        o.timing_changed(30 * MS);
+        o.committed(WINDOW_NS + 20 * MS as u64, MS);
+        assert_eq!(below(&o), 1.0);
+    }
+
+    // The two commit lateness ladders are the contract dashboards read
+    // quantiles from: the output's in tenths of a tick period, so every
+    // rate reads alike, 2 ms steps to 8 ms at 50p; the input's reaches
+    // 64 ms below 0 for a writer ahead.
+    #[test]
+    fn the_commit_lateness_ladders_are_pinned() {
+        let ms = |v: &[f64]| {
+            v.iter()
+                .map(|b| (b * 1e3).round() as i64)
+                .collect::<Vec<_>>()
+        };
+        let ladder = |name| ms(&metrics::spec(name).buckets);
+        assert_eq!(
+            ladder("mfdk_output_commit_lateness_seconds"),
+            [
+                -400, 0, 100, 200, 300, 400, 600, 800, 1000, 1200, 1600, 2000, 2400, 2800, 3200,
+                4800
+            ]
+        );
+        assert_eq!(
+            ladder("mfdk_input_commit_lateness_seconds"),
+            [
+                -64, -48, -32, -24, -16, -8, 0, 4, 8, 12, 16, 24, 32, 64, 96, 128
+            ]
+        );
     }
 
     // Every series the schema gives a profile is exported by a process of
@@ -1042,10 +1338,11 @@ mod tests {
     // Every label takes values from a closed set or the booking's ports,
     // so a process's series grow by a fixed count per input and per
     // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
-    // stays within 242 series and 66 per output and 15 per input.
+    // stays within 242 series and 66 per output and 16 per input, 35 with
+    // the input lateness histogram on.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
-        let count = |profile: &str, inputs: usize, outputs: usize| {
+        let series = |profile: &str, inputs: usize, outputs: usize, histogram: bool| {
             let names = |p: &str, n: usize| (0..n).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
             let (ins, outs) = (names("in", inputs), names("out", outputs));
             let d = descriptor();
@@ -1057,20 +1354,33 @@ mod tests {
                 config_hash: None,
                 inputs: ins.iter().map(String::as_str).collect(),
                 outputs: outs.iter().map(String::as_str).collect(),
+                input_histogram: histogram,
+                tick_ns: 20_000_000,
             };
             let text = Obs::new(&b, Default::default()).registry.render();
             text.lines().filter(|l| !l.starts_with('#')).count()
         };
         for profile in ["singleton", "lockstep", "2w"] {
-            let base = count(profile, 0, 0);
-            let per_input = count(profile, 1, 0) - base;
-            let per_output = count(profile, 0, 1) - base;
-            for (i, o) in [(64, 4), (24, 9)] {
-                let n = count(profile, i, o);
-                assert_eq!(n, base + i * per_input + o * per_output);
-                assert!(
-                    n <= 242 + 66 * o + 15 * i,
-                    "{profile}, {i} in, {o} out: {n}"
+            for (histogram, most) in [(false, 16), (true, 35)] {
+                let count = |i, o| series(profile, i, o, histogram);
+                let base = count(0, 0);
+                let per_input = count(1, 0) - base;
+                let per_output = count(0, 1) - base;
+                for (i, o) in [(64, 4), (24, 9)] {
+                    let n = count(i, o);
+                    assert_eq!(n, base + i * per_input + o * per_output);
+                    assert!(
+                        n <= 242 + 66 * o + most * i,
+                        "{profile}, {i} in, {o} out: {n}, {base} + {per_input}/in + {per_output}/out"
+                    );
+                }
+                // The histogram, 16 buckets, +Inf, sum and count, only
+                // where the parameters ask for it.
+                let without = series(profile, 1, 0, false) - series(profile, 0, 0, false);
+                assert_eq!(
+                    per_input,
+                    without + if histogram { 19 } else { 0 },
+                    "{profile}"
                 );
             }
         }
@@ -1105,6 +1415,7 @@ mod tests {
             tick: 0,
             fate,
             digest: 0,
+            written: 0,
         };
         o.report(&tick(Fate::Committed));
         o.report(&tick(Fate::Late));
@@ -1300,6 +1611,8 @@ mod tests {
                 config_hash: (profile != "singleton").then(|| "cd".repeat(32)),
                 inputs: vec!["in"],
                 outputs: vec!["out"],
+                input_histogram: false,
+                tick_ns: 20_000_000,
             };
             let o = Obs::new(&b, Default::default());
             o.setup(&setup::Report {
@@ -1336,6 +1649,7 @@ mod tests {
                 tick,
                 fate: Fate::Committed,
                 digest: 0,
+                written: 0,
             };
             o.input_change(0, InputState::Absent, 5);
             o.report(&at(4));

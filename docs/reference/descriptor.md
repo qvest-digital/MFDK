@@ -80,8 +80,12 @@ compared.
 
 Every field of a state type, at any depth, carries a default. Every
 parameter carries a default and a change class. The parameter names
-`redundancy` and `timing` are the MFDK's, for the
-[mode keys](#profile-and-mode-keys) and the [timing keys](#timing-keys).
+`redundancy`, `timing` and `metrics` are the MFDK's, for the
+[mode keys](#profile-and-mode-keys), the [timing keys](#timing-keys)
+and the metrics keys: `metrics.inputLatenessHistogram`, offered to a
+component with inputs, class `roll`, default `false`, turns on each
+input's commit lateness histogram
+([observability](observability.md)).
 
 ## Canonical encoding
 

@@ -81,7 +81,7 @@ pub fn run_step<P, M: IndexMath>(
         // the clock the loop idles a period at a time, settling what is
         // pending, until the next tick is due again.
         let period = lane.schedule.tick_ns();
-        settle(lane, now);
+        settle(lane, now, clock);
         if let Some(stop) = lane.foreign {
             return stop;
         }
@@ -144,7 +144,7 @@ pub fn run_step<P, M: IndexMath>(
 
 /// Commits or withholds every pending tick whose verdict is in, in order,
 /// hands the rest to the fence, and checks each output for another writer.
-pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
+pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64, clock: &impl Clock) {
     while let Some(p) = lane.pending.front().copied() {
         let Some(verdict) = lane.verdict(&p, now) else {
             break;
@@ -156,6 +156,7 @@ pub(crate) fn settle<P, M: IndexMath>(lane: &mut Lane<'_, '_, P, M>, now: u64) {
             tick: p.tick,
             fate,
             digest: p.digest,
+            written: clock.now(),
         });
     }
     lane.ask(now);

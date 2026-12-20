@@ -178,6 +178,27 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_input_commit_lateness_seconds",
+      "type": "histogram",
+      "unit": "seconds",
+      "help": "How late each index of the input became readable after its end, below 0 when written ahead of the clock; exported where metrics.inputLatenessHistogram is set",
+      "labels": {"input": "input"},
+      "buckets": [-0.064, -0.048, -0.032, -0.024, -0.016, -0.008, 0, 0.004, 0.008, 0.012, 0.016, 0.024, 0.032, 0.064, 0.096, 0.128],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_input_commit_lateness_min_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The least lateness of the input over the last completed 60 s window of its indices' ends; NaN until one completes",
+      "labels": {"input": "input"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_output_ticks_total",
       "type": "counter",
       "unit": "",
@@ -208,6 +229,27 @@
       "type": "counter",
       "unit": "",
       "help": "Writes of the output libmxl refused",
+      "labels": {"output": "output"},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_output_commit_lateness_seconds",
+      "type": "histogram",
+      "unit": "seconds",
+      "help": "Per committed tick, how far its commit came after the earliest commit in force less one tick period; the bounds are these multiples of the lane's tick period, fixed at its start",
+      "labels": {"output": "output"},
+      "buckets": [-0.4, 0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 1, 1.2, 1.6, 2, 2.4, 2.8, 3.2, 4.8],
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_output_commit_lateness_min_seconds",
+      "type": "gauge",
+      "unit": "seconds",
+      "help": "The least commit lateness, the commit instant less the tick's end, over the last completed 60 s window of tick time, the measured earliest commit; NaN until one completes under the timing in force",
       "labels": {"output": "output"},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",

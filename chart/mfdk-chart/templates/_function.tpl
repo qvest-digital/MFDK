@@ -3,6 +3,7 @@
 {{- $parameters := deepCopy .Values.config -}}
 {{- with .Values.redundancy }}{{ $_ := set $parameters "redundancy" . }}{{ end -}}
 {{- with .Values.timing }}{{ $_ := set $parameters "timing" . }}{{ end -}}
+{{- with .Values.metrics }}{{ $_ := set $parameters "metrics" . }}{{ end -}}
 parameters.json: {{ toJson $parameters | quote }}
 io.json: {{ toJson .Values.mfdk.io | quote }}
 {{- end -}}
