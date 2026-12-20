@@ -144,6 +144,8 @@ struct Exchange {
 
 struct Peer {
     id: NodeId,
+    /// The booked slot its `Hello` names.
+    slot: Option<String>,
     last: Option<Report>,
     /// When `last` arrived.
     rx_at: u64,
@@ -256,6 +258,8 @@ pub struct Contact {
     /// The seq and send time of each report sent, by seq modulo the length.
     sent: Box<[(u64, u64); SENT]>,
     peers: Vec<Peer>,
+    /// How many voters the booking holds, this one included.
+    booked: usize,
     /// In (apply point, log index) order.
     known: Vec<Known>,
     committed: Option<LogId<NodeId>>,
@@ -373,6 +377,7 @@ impl Contact {
             stepped_seq: 0,
             sent: Box::new([(0, 0); SENT]),
             peers: Vec::with_capacity(crate::report::HEARD),
+            booked: 1,
             known: Vec::with_capacity(KNOWN),
             committed: None,
             floor: None,
@@ -713,6 +718,21 @@ impl Contact {
 
     pub fn set_ready(&mut self, ready: bool) {
         self.own.ready = ready;
+    }
+
+    /// How many voters the booking holds, this one included: engines and
+    /// the witness.
+    pub fn set_booked(&mut self, voters: usize) {
+        self.booked = voters;
+    }
+
+    /// Names the booked slot `slot` that peer `node`'s own `Hello` names.
+    pub fn name(&mut self, node: NodeId, slot: &str) {
+        if let Some(p) = self.peer_mut(node)
+            && p.slot.as_deref() != Some(slot)
+        {
+            p.slot = Some(slot.to_owned());
+        }
     }
 
     /// This engine's compatibility key, the versions it is built under and
@@ -1981,6 +2001,7 @@ impl Contact {
             None if self.peers.len() < self.peers.capacity() => {
                 self.peers.push(Peer {
                     id,
+                    slot: None,
                     last: None,
                     rx_at: 0,
                     silent_until: None,
@@ -2075,6 +2096,23 @@ impl Contact {
         !self.config.sets.is_empty()
             && (self.config.sets.iter())
                 .all(|set| 2 * set.iter().filter(|&&v| heard(v)).count() > set.len())
+    }
+
+    /// Whether the booked slots this voter heard directly within w of
+    /// `now`, its own included, are a majority of the booked voters. A
+    /// voter turns ready only then: a group's first configuration holds
+    /// slot 0 alone, in majority contact of itself. Each peer's slot is
+    /// the one its own `Hello` names, and a slot counts once, so two
+    /// incarnations of one heard during a swap count as one.
+    pub fn booked_majority(&self, now: u64) -> bool {
+        let heard = |p: &Peer| p.slot.is_some() && p.id != self.me && self.in_contact(p.id, now);
+        let first = |(i, p): &(usize, &Peer)| {
+            heard(p)
+                && !self.peers[..*i]
+                    .iter()
+                    .any(|q| heard(q) && q.slot == p.slot)
+        };
+        2 * (1 + self.peers.iter().enumerate().filter(first).count()) > self.booked
     }
 
     /// Whether this voter heard `voter` directly within w of `now`; itself
@@ -3355,6 +3393,72 @@ mod tests {
         cs[1].depart(Some(Class::Resync), true);
         assert!(!cs[1].rebuild(40 * MS), "it leaves");
         assert!(cs[2].rebuild(40 * MS));
+    }
+
+    // A voter turns ready only in contact with a majority of the booked
+    // voters. Slot 0 in a group of one is in majority contact of that
+    // configuration and short of the booking's, at three voters (N = 3 or
+    // 2 + W) and at five; a second voter heard makes two of three, and
+    // five need three.
+    #[test]
+    fn a_lone_first_voter_is_short_of_a_booked_majority() {
+        for booked in [3, 5] {
+            for heard in 1..=booked {
+                let mut cs = mesh(booked);
+                cs.iter_mut().for_each(|c| c.set_booked(booked as usize));
+                if heard == 1 {
+                    cs[0].set_config(config(&[&[1]]), &[]);
+                }
+                rounds(&mut cs[..heard as usize], 0, 20 * MS, &[]);
+                (2..=booked).for_each(|id| cs[0].name(id, &(id - 1).to_string()));
+                if heard == 1 {
+                    assert!(cs[0].majority_contact(20 * MS));
+                }
+                assert_eq!(
+                    cs[0].booked_majority(20 * MS),
+                    2 * heard > booked,
+                    "{heard} of {booked} heard"
+                );
+            }
+        }
+    }
+
+    // Two incarnations of one slot, both heard within w during a swap,
+    // count as that slot once: of five booked voters, slot 0 hearing slot 1
+    // before and after its restart is two, short of a majority, and a
+    // third slot heard makes it.
+    #[test]
+    fn a_slot_heard_in_two_incarnations_counts_once() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_booked(5);
+        c.fold(&report(2, 1, &[], None), MS, MS);
+        c.fold(&report(12, 1, &[], None), 2 * MS, 2 * MS);
+        c.name(12, "1");
+        c.name(2, "1");
+        assert!(c.in_contact(2, 2 * MS) && c.in_contact(12, 2 * MS));
+        assert!(!c.booked_majority(2 * MS), "slot 1 twice");
+        c.fold(&report(3, 1, &[], None), 3 * MS, 3 * MS);
+        c.name(3, "2");
+        assert!(c.booked_majority(3 * MS));
+    }
+
+    // Each peer's slot is the one its own `Hello` names: the old
+    // incarnation of slot 1 accepted after the new one leaves the new one
+    // counted once the old one falls silent.
+    #[test]
+    fn a_new_incarnation_counts_after_the_old_one_is_accepted_again() {
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_booked(5);
+        c.fold(&report(12, 1, &[], None), MS, MS);
+        c.name(12, "1");
+        c.fold(&report(2, 1, &[], None), MS, MS);
+        c.name(2, "1");
+        let later = 2 * MS + T.w;
+        c.fold(&report(12, 2, &[], None), later, later);
+        c.fold(&report(3, 1, &[], None), later, later);
+        c.name(3, "2");
+        assert!(!c.in_contact(2, later) && c.in_contact(12, later));
+        assert!(c.booked_majority(later), "slots 0, 1 and 2 of five");
     }
 
     // A core comes from a built engine of the joiner's key and config

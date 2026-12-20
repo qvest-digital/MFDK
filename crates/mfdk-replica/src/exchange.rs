@@ -542,6 +542,7 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
                 && let Ok(report) = decode(&frame[..len])
                 && report.from == node
             {
+                contact.name(report.from, &slot.name);
                 contact.fold(&report, at, now);
                 *latest = Some(Latest {
                     node: report.from,
