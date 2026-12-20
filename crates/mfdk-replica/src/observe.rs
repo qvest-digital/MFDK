@@ -155,8 +155,9 @@ pub struct Timings {
     ceiling: u64,
     /// The most one lowering takes off M, in ns.
     step: u64,
-    /// Since when the requirement has been below the timing in force.
-    lower_since: Option<u64>,
+    /// Since when the requirement has been below the timing in force, for
+    /// w, g and M each.
+    lower_since: [Option<u64>; 3],
 }
 
 impl Timings {
@@ -179,7 +180,7 @@ impl Timings {
             // behind they stay within the budget at `budget - 1` whole
             // ticks; at a budget of one tick M is never lowered.
             step: budget.saturating_sub(1).saturating_mul(tau),
-            lower_since: None,
+            lower_since: [None; 3],
         }
     }
 
@@ -287,24 +288,30 @@ impl Timings {
         let (raised, capped) = self.within(held, held.max(target));
         let counted = capped && self.within(held, held.max(counted)).1;
         let to = if raised != held {
-            self.lower_since = None;
+            self.lower_since = [None; 3];
             derive(raised)
         } else if target == held || capped {
-            self.lower_since = None;
+            self.lower_since = [None; 3];
             None
         } else {
-            // M falls by at most `step`; w and g move no tick's due.
+            // M falls by at most `step`; w and g move no tick's due. Each
+            // value falls once it stayed below for 300 s, M again after
+            // each step; one that cannot fall keeps no wait.
             let m = target.m.max(held.m.saturating_sub(self.step));
-            let lowered = Requirement { m, ..target };
+            let below = [(held.w, target.w), (held.g, target.g), (held.m, m)];
+            let mut to = [held.w, held.g, held.m];
+            for ((since, (high, low)), to) in self.lower_since.iter_mut().zip(below).zip(&mut to) {
+                *since = (low < high).then(|| since.unwrap_or(now));
+                if since.is_some_and(|s| now.saturating_sub(s) >= STABLE_NS) {
+                    *since = None;
+                    *to = low;
+                }
+            }
+            let [w, g, m] = to;
+            let lowered = Requirement { w, g, m };
             if lowered == held {
-                // Only an M that cannot fall is below: no wait runs, so a
-                // later fall of w or g waits its own 300 s.
-                self.lower_since = None;
-                None
-            } else if now.saturating_sub(*self.lower_since.get_or_insert(now)) < STABLE_NS {
                 None
             } else {
-                self.lower_since = None;
                 derive(lowered)
             }
         };
@@ -1140,6 +1147,61 @@ mod tests {
             lowered.w < current.w && lowered.m == current.m,
             "{lowered:?}"
         );
+    }
+
+    // Each value waits its own 300 s below the timing in force: one that
+    // fell later, or came back to it meanwhile, falls no sooner on the
+    // time another spent below.
+    #[test]
+    fn each_value_waits_its_own_300_s() {
+        let floor = Requirement { w: 0, g: 0, m: MS };
+        let (tau, s) = (20 * MS, STABLE_NS);
+        let mut t = Timings::new(floor, tau, true, 2, 1_000_000 * MS);
+        let start = derive(floor, tau, true).unwrap();
+        let high = Requirement {
+            w: 5 * MS,
+            g: 0,
+            m: MS + 3 * tau,
+        };
+        let current = t
+            .observe(Some(start), &[(1, high)], Floors::default(), |_| true, 0)
+            .to
+            .unwrap();
+        let mut at = |r: Requirement, now| {
+            t.observe(Some(current), &[(1, r)], Floors::default(), |_| true, now)
+                .to
+                .map(|to| (to.w < current.w, to.m < current.m))
+        };
+        let held = Requirement {
+            w: current.w,
+            g: current.g,
+            m: current.m,
+        };
+        let (m_low, w_low) = (Requirement { m: MS, ..held }, Requirement { w: 0, ..held });
+        // M below first, w 299 s later: M falls alone, w 300 s after.
+        assert_eq!(at(m_low, 1), None);
+        assert_eq!(at(floor, s), None);
+        assert_eq!(at(floor, 1 + s), Some((false, true)));
+        assert_eq!(at(floor, 2 * s - 1), None);
+        assert_eq!(at(floor, 2 * s), Some((true, false)));
+        // w below first, M 299 s later: w falls alone, M 300 s after.
+        let t0 = 3 * s;
+        assert_eq!(at(held, t0 - 1), None);
+        assert_eq!(at(w_low, t0), None);
+        assert_eq!(at(floor, t0 + s - 1), None);
+        assert_eq!(at(floor, t0 + s), Some((true, false)));
+        assert_eq!(at(floor, t0 + 2 * s - 2), None);
+        assert_eq!(at(floor, t0 + 2 * s - 1), Some((false, true)));
+        // w comes back while M waits: M falls on its own wait, w only 300 s
+        // after it fell again.
+        let t0 = 6 * s;
+        assert_eq!(at(held, t0 - 1), None);
+        assert_eq!(at(floor, t0), None);
+        assert_eq!(at(m_low, t0 + s / 3), None);
+        assert_eq!(at(floor, t0 + s / 2), None);
+        assert_eq!(at(floor, t0 + s), Some((false, true)));
+        assert_eq!(at(floor, t0 + s / 2 + s - 1), None);
+        assert_eq!(at(floor, t0 + s / 2 + s), Some((true, false)));
     }
 
     #[test]
