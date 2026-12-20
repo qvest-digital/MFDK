@@ -71,9 +71,10 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["name", "state"],
+        "required": ["name", "state", "floorSource"],
         "properties": {
           "name": {"type": "string"},
+          "floorSource": {"enum": ["flow", "untagged", "configured", "default", null]},
           "state": {"enum": ["live", "filled", "refused", "unconfigured"]},
           "historyNs": {"type": "integer", "minimum": 0},
           "earliestCommitNs": {"type": "integer"}

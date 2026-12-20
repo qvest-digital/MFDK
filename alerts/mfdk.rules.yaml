@@ -139,6 +139,14 @@ groups:
         expr: max by (namespace, release, input) (mfdk_input_state{state="refused"}) == 1
         for: 1m
         labels: {severity: warning}
+      # An input absent at the end of the first start's wait with no floor
+      # configured keeps the default floor for the instance's life,
+      # whether its flow arrives later or never: an instance started fresh
+      # once the upstream runs takes the floor its flow requires.
+      - alert: MfdkInputDefaultFloor
+        expr: max by (namespace, release, input) (mfdk_input_floor_source{source="default"}) == 1
+        for: 10m
+        labels: {severity: warning}
       - alert: MfdkWitnessLate
         expr: max by (namespace, release) (mfdk_witness_late) == 1
         for: 5s

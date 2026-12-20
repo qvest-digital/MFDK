@@ -59,7 +59,7 @@ use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
-use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
+use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy, Starting};
 use mfdk_replica::leader::{Forward, Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
@@ -68,6 +68,7 @@ use mfdk_replica::observe::{
 };
 use mfdk_replica::rejoin::Rejoin;
 use mfdk_replica::report::{Role, UnitRecord};
+use mfdk_replica::restart::Cause;
 use mfdk_replica::stamp::Lead;
 use mfdk_replica::state::{State, StateMachine};
 use mfdk_replica::store::{Store, store_bound};
@@ -264,8 +265,12 @@ pub fn peers(list: &str, own: &str) -> Result<Vec<Peer>, Exit> {
 pub struct Setup<'a> {
     pub replica: &'a start::Replica,
     pub descriptor: &'a Value,
-    /// The timing the contact core holds until the log gives one.
+    /// The timing the contact core holds until the log gives one, where
+    /// this start does not initialise the set.
     pub timing: Timing,
+    /// The set's starting values, from a read of its inputs: run once,
+    /// where this start initialises the set ([`Replica::start`]).
+    pub first_read: Box<dyn FnOnce() -> Result<Starting, Exit> + 'a>,
     /// The booking's write-ahead, ns: how far ahead of the clock its
     /// domains may write.
     pub ahead_ns: u64,
@@ -276,9 +281,9 @@ pub struct Setup<'a> {
     pub authenticate: mfdk_api::Authenticate,
     /// What the API's view holds beside the state.
     pub fixed: api::Fixed,
-    /// The leader's observer of raises, from that timing and the
-    /// booking's raise allowance.
-    pub timings: Timings,
+    /// The leader's observer of raises from the set's starting
+    /// requirement and the configured raise allowance.
+    pub timings: Observer,
     /// The margin an input's committed flow requires, from the flow's
     /// definition where the entry carried one: the leader raises M to it
     /// and lowers M no further.
@@ -288,6 +293,72 @@ pub struct Setup<'a> {
 /// The margin input `input` requires reading a committed flow of
 /// definition `def`, `None` for an entry that carried its digest alone.
 pub type InputFloor = Box<dyn Fn(u16, Option<&str>) -> Floor + Send + Sync>;
+
+/// The set's starting values as the bootstrap marker gave them, or why
+/// it gave none: read at start, and again by [`read_again`] until it
+/// gives them.
+type Marked = Arc<Mutex<Result<Starting, Unmarked>>>;
+
+/// A read of the inputs that a `Restart` this replica leads asks for
+/// where it finds no bootstrap marker: `None` until it asks, then the
+/// read once the supervisor gave one ([`Replica::read_inputs`]).
+type Asked = Arc<Mutex<Option<Option<Starting>>>>;
+
+/// Why a read of the bootstrap marker gave no starting values.
+#[derive(Clone, Debug, PartialEq)]
+enum Unmarked {
+    /// The API did not answer the read, or refused it.
+    Unread(String),
+    /// The marker is absent.
+    Absent,
+    /// The marker carries none.
+    Without,
+}
+
+impl std::fmt::Display for Unmarked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unmarked::Unread(e) => f.write_str(e),
+            Unmarked::Absent => f.write_str("it is absent"),
+            Unmarked::Without => f.write_str("it carries no starting timing"),
+        }
+    }
+}
+
+/// The leader's observer of raises from a set's starting requirement.
+pub type Observer = Box<dyn Fn(Requirement) -> Timings + Send + Sync>;
+
+/// How often the bootstrap marker is read again while it gives no
+/// starting values.
+const MARKER_RETRY: Duration = Duration::from_secs(2);
+
+/// The set's starting values a read of the bootstrap marker gave, or why
+/// it gave none.
+fn given(read: std::io::Result<Found>) -> Result<Starting, Unmarked> {
+    match read {
+        Ok(Found::Present(Some(s))) => Ok(s),
+        Ok(Found::Present(None)) => Err(Unmarked::Without),
+        Ok(Found::Absent) => Err(Unmarked::Absent),
+        Err(e) => Err(Unmarked::Unread(e.to_string())),
+    }
+}
+
+/// Reads the bootstrap marker again [`MARKER_RETRY`] after each read until
+/// it gives the set's starting values, on the replica's runtime: a read
+/// the API does not answer, which ends at the request timeout, holds
+/// neither the supervisor nor the leader's turn, which take what it last
+/// found.
+async fn read_again(marker: Arc<impl Marker>, marked: Marked) {
+    loop {
+        tokio::time::sleep(MARKER_RETRY).await;
+        let read = given(marker.read().await);
+        let done = read.is_ok();
+        *marked.lock().unwrap_or_else(|e| e.into_inner()) = read;
+        if done {
+            return;
+        }
+    }
+}
 
 /// The exit of a replica error: its own code and message.
 fn exit(e: Error) -> Exit {
@@ -319,6 +390,14 @@ pub struct Replica {
     /// that may run already, a replaced pod's included, as nothing it
     /// holds tells it otherwise.
     pub starts: bool,
+    /// The set's starting timing where this start initialised the set,
+    /// from its first read of the inputs. Every other start takes it from
+    /// the log ([`mfdk_replica::observe::Observed::starting`]).
+    pub starting: Option<Timing>,
+    /// The set's starting values: from its first read, else the
+    /// bootstrap marker.
+    marked: Marked,
+    asked: Asked,
     /// Slot 0 on an empty store that found the bootstrap marker or holds
     /// a restart ballot: the set started before, so it does not start it
     /// again and waits, in no
@@ -375,11 +454,14 @@ impl Replica {
     /// takes or draws its incarnation, and starts the log, the peer
     /// channels, the contact exchange and the leader's turn. Slot 0 on an
     /// empty store holding no restart ballot claims the set's bootstrap
-    /// marker through the API ([`Kube`]); creating it, it initialises the
-    /// set alone under a fresh group epoch. Every other voter, slot 0
-    /// finding the marker present or holding a ballot included, waits to
-    /// be added. Outside a cluster no marker survives
-    /// the process, so slot 0 on an empty store always initialises.
+    /// marker through the API ([`Kube`]): finding none, it runs the first
+    /// read of the inputs and creates the marker carrying the starting
+    /// timing; creating it, it initialises the set alone under a fresh
+    /// group epoch. Every other voter, slot 0 finding the marker present
+    /// or holding a ballot included, waits to be added, and takes the
+    /// marker's timing for a `Restart` it leads. Outside a cluster no
+    /// marker survives the process, so slot 0 on an empty store always
+    /// initialises, and a `Restart` reads the inputs as a first start.
     pub fn start(s: Setup<'_>, var: impl Fn(&str) -> Option<String>) -> Result<Replica, Exit> {
         #[expect(
             deprecated,
@@ -387,8 +469,8 @@ impl Replica {
         )]
         let provider = Arc::new(ring::default_provider());
         match Kube::from_env(&var, provider).map_err(Exit::refused)? {
-            Some(kube) => Replica::start_on(tai_now, s, var, &kube),
-            None => Replica::start_on(tai_now, s, var, &Memory::default()),
+            Some(kube) => Replica::start_on(tai_now, s, var, kube),
+            None => Replica::start_on(tai_now, s, var, Memory::default()),
         }
     }
 
@@ -400,7 +482,7 @@ impl Replica {
         tai: fn() -> u64,
         s: Setup<'_>,
         var: impl Fn(&str) -> Option<String>,
-        marker: &impl Marker,
+        marker: impl Marker + Send + Sync + 'static,
     ) -> Result<Replica, Exit> {
         let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
         let component = &s.descriptor["components"][0];
@@ -472,12 +554,48 @@ impl Replica {
         // A slot 0 whose restart record holds a ballot voted in restart
         // empty, so the set started before: it neither claims the marker
         // nor starts the set again.
-        let starts = fresh
-            && s.replica.slot == 0
-            && store.record().is_none_or(|r| r.vote.is_none())
-            && runtime
-                .block_on(marker.claim())
-                .map_err(|e| Exit::error(format!("bootstrap marker: {e}")))?;
+        let claims =
+            fresh && s.replica.slot == 0 && store.record().is_none_or(|r| r.vote.is_none());
+        let marked = |e: std::io::Error| Exit::error(format!("bootstrap marker: {e}"));
+        let read = runtime.block_on(marker.read());
+        let found = match read {
+            Ok(ref found) => found.clone(),
+            Err(e) if claims => return Err(marked(e)),
+            // Read again off the supervisor; no `Restart` this replica
+            // leads forms until it gives the starting timing.
+            Err(ref e) => {
+                log::log(
+                    events::REPLICA_MARKER_UNREAD,
+                    &format!("bootstrap marker unread: {e}"),
+                    Value::Null,
+                );
+                Found::Present(None)
+            }
+        };
+        let starting = match claims && found == Found::Absent {
+            true => Some((s.first_read)()?),
+            false => None,
+        };
+        let starts = match &starting {
+            Some(t) => runtime.block_on(marker.claim(t)).map_err(marked)?,
+            None => false,
+        };
+        let starting = starting.filter(|_| starts);
+        let values = match &starting {
+            Some(s) => Ok(s.clone()),
+            None => given(read),
+        };
+        // A replica on a store whose log holds no timing entry yet, slot 0
+        // restarted before its first turn included, holds the set's.
+        let timing = values.as_ref().map_or(s.timing, |s| s.timing);
+        let unknown = values.is_err();
+        let marked: Marked = Arc::new(Mutex::new(values));
+        let asked = Asked::default();
+        let marker = Arc::new(marker);
+        if unknown {
+            runtime.spawn(read_again(marker.clone(), marked.clone()));
+        }
+        let starting = starting.map(|s| s.timing);
         let emptied = fresh && s.replica.slot == 0 && !starts;
         if starts {
             let record = store.record().unwrap_or_default();
@@ -527,7 +645,7 @@ impl Replica {
         let unbounded = component["state"]["class"] == "unbounded";
         let built = Arc::new(AtomicBool::new(!(unbounded && !starts)));
         let target = s.replica.engines as usize + usize::from(s.replica.witness);
-        let mut contact = Contact::new(id, Role::Engine, s.timing);
+        let mut contact = Contact::new(id, Role::Engine, timing);
         contact.set_booked(target);
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
@@ -622,7 +740,11 @@ impl Replica {
             commands: commands.clone(),
             peers: peers.clone(),
             target,
-            timing: s.timing,
+            timing,
+            marker,
+            marked: marked.clone(),
+            asked: asked.clone(),
+            unformed: String::new(),
             ahead: s.ahead_ns,
             rejoin: Rejoin::new(
                 booking,
@@ -639,7 +761,8 @@ impl Replica {
             built: built.clone(),
             restamps: 0,
             first_heard: BTreeMap::new(),
-            timings: s.timings,
+            observer: s.timings,
+            timings: None,
             floor: s.floor,
             raise_refused: raise_refused.clone(),
             raise_capped: raise_capped.clone(),
@@ -668,11 +791,14 @@ impl Replica {
             built,
             first_start: fresh && !emptied,
             starts,
+            starting,
+            marked,
+            asked,
             departure: Set {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,
                 grace: depart::grace(s.replica.witness),
-                skew: skew(&s.timing),
+                skew: skew(&timing),
             },
             committed_late: Arc::default(),
             raise_refused: raise_refused.clone(),
@@ -1050,6 +1176,25 @@ impl Replica {
         self.endpoint.donate(cores, max);
     }
 
+    /// Reads the inputs with `read`, the set's starting values from a read
+    /// that waits for no flow, where a `Restart` this replica leads found
+    /// no bootstrap marker and asked for them. The supervisor calls it
+    /// each round, as only it reads the domain.
+    pub fn read_inputs(&self, read: impl FnOnce() -> Option<Starting>) {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if *asked == Some(None) {
+            *asked = Some(read());
+        }
+    }
+
+    /// The inputs the set started on the default floor, `None` while this
+    /// replica does not know them: a start that found no bootstrap marker,
+    /// or could not read it, knows them once a later read gives them.
+    pub fn default_floor(&self) -> Option<Vec<String>> {
+        let marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+        marked.as_ref().ok().map(|s| s.default_floor.clone())
+    }
+
     /// The exit the replica's log stopped with, if it did: an act of the
     /// restart rules, a write the store refused, a full store emptied
     /// first, or no wire version in common with a peer while joining.
@@ -1209,7 +1354,7 @@ pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
 }
 
 /// The replica's turn, and the leader's: what forms the set.
-struct Form {
+struct Form<M> {
     raft: Raft,
     /// The log, read for an entry of the turn's not yet applied.
     store: Store,
@@ -1223,6 +1368,14 @@ struct Form {
     /// The voter count of the booking: the engines, and the witness.
     target: usize,
     timing: Timing,
+    /// The bootstrap marker a `Restart` that finds none creates.
+    marker: Arc<M>,
+    /// The set's starting values as the bootstrap marker carries them:
+    /// what a `Restart` it leads enters.
+    marked: Marked,
+    asked: Asked,
+    /// The last reason logged for an entry not formed.
+    unformed: String,
     /// The booking's write-ahead, ns.
     ahead: u64,
     rejoin: Rejoin,
@@ -1236,7 +1389,10 @@ struct Form {
     /// For each peer slot, the incarnation this leader has yet to add and
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
-    timings: Timings,
+    observer: Observer,
+    /// The observer of raises from the set's starting timing, made once
+    /// the log holds it.
+    timings: Option<(Timing, Timings)>,
     floor: InputFloor,
     raise_refused: Arc<AtomicU64>,
     raise_capped: Arc<AtomicBool>,
@@ -1249,7 +1405,7 @@ struct Form {
     told: String,
 }
 
-impl Form {
+impl<M: Marker + Send + Sync> Form<M> {
     /// A joiner has joined once its log holds the known commit and it
     /// knows the timing in force: a peer of no common wire version is
     /// then declined, no longer a refusal it exits on. Every replica's
@@ -1270,10 +1426,14 @@ impl Form {
             return;
         }
         let m = self.raft.metrics().borrow().clone();
-        let (timing_known, restarted) = {
+        let (timing_known, restarted, logged) = {
             let commands = self.commands.get();
             let observed = commands.observed();
-            (!observed.timing.is_empty(), observed.restarted)
+            (
+                !observed.timing.is_empty(),
+                observed.restarted,
+                observed.starting,
+            )
         };
         if self.built.load(Ordering::Acquire) {
             self.exchange.with(|c, _| reset(c));
@@ -1335,16 +1495,38 @@ impl Form {
                 // Stamped one lead cap ahead, so every voter knows it by
                 // its apply deadline.
                 body: match missed.or(self.rejoin.formed()) {
-                    Some((cause, formed_ns)) => Body::Restart {
-                        timing: self.timing,
-                        // g and w are the Restart's own, the maxima while
-                        // no Timing entry raises them.
-                        start_ns: restart_at(formed_ns, now, &self.timing, restamps, self.ahead),
-                        formed_ns,
-                        cause,
-                    },
+                    Some((cause, formed_ns)) => {
+                        // A restamp enters the starting timing its
+                        // `Restart` entered, whichever leader formed it.
+                        let entered = match missed {
+                            Some(_) => logged.map(|timing| (timing, cause)),
+                            None => self.restart_values(cause).await,
+                        };
+                        let Some((timing, cause)) = entered else {
+                            return;
+                        };
+                        Body::Restart {
+                            timing,
+                            // g and w are the Restart's own, the maxima
+                            // while no Timing entry raises them.
+                            start_ns: restart_at(
+                                formed_ns,
+                                now,
+                                &self.timing,
+                                restamps,
+                                self.ahead,
+                            ),
+                            formed_ns,
+                            cause,
+                        }
+                    }
+                    // The marker's, once read, on a slot 0 restarted
+                    // before its first turn.
                     None => Body::Timing {
-                        timing: self.timing,
+                        timing: match self.starting("first timing entry", Some(self.timing)) {
+                            Some(timing) => timing,
+                            None => return,
+                        },
                         apply_ns: now + self.timing.cap,
                     },
                 },
@@ -1413,7 +1595,73 @@ impl Form {
     }
 }
 
-impl Form {
+impl<M: Marker + Send + Sync> Form<M> {
+    /// The set's starting timing as the bootstrap marker carries it, for
+    /// the entry `what` names. `local` stands in for a marker read that
+    /// found none, absent or without values, never for one unread. While
+    /// there is none, each new reason why is logged.
+    fn starting(&mut self, what: &str, local: Option<Timing>) -> Option<Timing> {
+        let marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+        let why = match &*marked {
+            Ok(s) => return Some(s.timing),
+            Err(Unmarked::Absent | Unmarked::Without) if local.is_some() => return local,
+            Err(why) => why.to_string(),
+        };
+        drop(marked);
+        self.unformed(what, why);
+        None
+    }
+
+    /// Logs why no entry `what` names formed, once for each new reason.
+    fn unformed(&mut self, what: &str, why: String) {
+        if why != self.unformed {
+            log::log(
+                events::REPLICA_MARKER_UNREAD,
+                &format!("no {what} formed: bootstrap marker: {why}"),
+                Value::Null,
+            );
+            self.unformed = why;
+        }
+    }
+
+    /// The starting timing a `Restart` this leader forms enters, and its
+    /// cause: the bootstrap marker's. Where the marker is absent, the
+    /// leader takes the set's starting values from a read of the inputs,
+    /// asked of the supervisor, and creates the marker carrying them, as
+    /// a first start does; the `Restart` carries the cause `first_start`.
+    async fn restart_values(&mut self, cause: Cause) -> Option<(Timing, Cause)> {
+        let absent = matches!(
+            *self.marked.lock().unwrap_or_else(|e| e.into_inner()),
+            Err(Unmarked::Absent)
+        );
+        if !absent {
+            return self.starting("restart", None).map(|t| (t, cause));
+        }
+        let read = {
+            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            match asked.take() {
+                Some(Some(read)) => read,
+                _ => {
+                    *asked = Some(None);
+                    return None;
+                }
+            }
+        };
+        match self.marker.claim(&read).await {
+            Ok(true) => {
+                let timing = read.timing;
+                *self.marked.lock().unwrap_or_else(|e| e.into_inner()) = Ok(read);
+                Some((timing, Cause::FirstStart))
+            }
+            // Created meanwhile: `read_again` reads it.
+            Ok(false) => None,
+            Err(e) => {
+                self.unformed("restart", e.to_string());
+                None
+            }
+        }
+    }
+
     /// Enters the timing the engines' requirements and the committed
     /// input flows' floors raise to, up to the allowance: the latest
     /// timing entered is the one raised from, so a raise not yet in force
@@ -1421,14 +1669,22 @@ impl Form {
     /// here; the allowance bounds the write lateness.
     async fn raise(&mut self) {
         let now = tai_now();
-        let (latest, floors) = {
+        let (latest, floors, starting) = {
             let commands = self.commands.get();
             let observed = commands.observed();
             let latest = observed.timing.last().map(|(_, t)| *t);
-            (latest, observed.floors(now, &self.floor))
+            (latest, observed.floors(now, &self.floor), observed.starting)
+        };
+        let Some(starting) = starting else {
+            return;
+        };
+        // Bounded by the set's starting values, whichever replica leads.
+        let timings = match &mut self.timings {
+            Some((s, timings)) if *s == starting => timings,
+            slot => &mut slot.insert((starting, (self.observer)(starting.into()))).1,
         };
         let required = self.exchange.with(|c, now| c.requirements(now));
-        let seen = (self.timings).observe(latest, &required, floors, |_| true, now);
+        let seen = timings.observe(latest, &required, floors, |_| true, now);
         if seen.capped != self.raise_capped.swap(seen.capped, Ordering::Relaxed) && seen.capped {
             self.raise_refused.fetch_add(1, Ordering::Relaxed);
         }

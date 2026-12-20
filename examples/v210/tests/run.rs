@@ -329,14 +329,16 @@ fn a_lockstep_set_of_three_on_one_picture_raises_no_verdict() {
     }
 }
 
-// A followed input that is absent holds the lane: each engine has
-// started, live on its supervisor's heartbeat, and its /status names the
-// input pending, its /delivering each output pending and its start hold
-// series reads 1. Each turns ready only once the first start's wait has
-// passed. With one engine stopped the other two stay ready; a lone one
-// is not. Engines started again with their stores do not wait again;
-// once the input's flow runs the lane builds, the hold ends, and no
-// engine turns unready while its lane starts.
+// A followed input that is absent holds the set's start: slot 0's first
+// read waits for it, its /status naming the input pending and its start
+// hold series reading 1, while the others wait for the set's starting
+// timing. Each engine has started, live on its supervisor's heartbeat,
+// and its /delivering names each output pending. Each turns ready only
+// once the first start's wait has passed. With one engine stopped the
+// other two stay ready; a lone one is not. Engines started again with
+// their stores do not wait again; once the input's flow runs the lane
+// builds, the hold ends, and no engine turns unready while its lane
+// starts.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_pending_followed_input_holds_the_lane() {
@@ -348,23 +350,23 @@ fn a_pending_followed_input_holds_the_lane() {
         .iter()
         .map(|(_, lines)| listening(lines))
         .collect();
+    let absent = |s: &serde_json::Value| s["startHold"]["inputs"][0]["cause"] == "absent";
+    let status = page(&ops[0], "/status", absent);
+    assert_eq!(
+        status["startHold"]["reason"], "inputs_pending",
+        "{status:#}"
+    );
+    assert_eq!(
+        status["startHold"]["inputs"][0]["name"], "src",
+        "{status:#}"
+    );
+    page(&ops[0], "/status", |s| s["lifecycle"] == "held");
+    let metrics = ops_get(&ops[0], "/metrics");
+    assert!(metrics.contains(&format!("{START_HELD} 1\n")), "{metrics}");
     for addr in &ops {
-        let absent = |s: &serde_json::Value| s["startHold"]["inputs"][0]["cause"] == "absent";
-        let status = page(addr, "/status", absent);
-        assert_eq!(
-            status["startHold"]["reason"], "inputs_pending",
-            "{status:#}"
-        );
-        assert_eq!(
-            status["startHold"]["inputs"][0]["name"], "src",
-            "{status:#}"
-        );
-        page(addr, "/status", |s| s["lifecycle"] == "held");
         let delivering = page(addr, "/delivering", |d| d["outputs"][0]["pending"] == true);
         assert_eq!(delivering["outputs"][0]["name"], PORT, "{delivering:#}");
-        let metrics = ops_get(addr, "/metrics");
-        assert!(metrics.contains(&format!("{START_HELD} 1\n")), "{metrics}");
-        assert_eq!(ops_code(addr, "/startupz"), Some(200));
+        page_code(addr, "/startupz", 200);
         assert_eq!(ops_code(addr, "/readyz"), Some(503));
     }
     // Not before the wait has passed.

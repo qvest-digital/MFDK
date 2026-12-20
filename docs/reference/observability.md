@@ -36,7 +36,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/startupz` | 200 once the supervisor runs, else 503 |
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
-| `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock, or `pending` while a followed input holds the lane unbuilt; an engine only |
+| `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
 | `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
@@ -45,8 +45,9 @@ The chart's startup, readiness and liveness probes read `/startupz`,
 100 ms, the witness after each turn. A reader of `/status` ignores a
 field it does not know. An engine's page carries its build, in a set
 with the config hash it joins under, `build.configHash`, its RT set-up,
-clock, outputs, inputs and, in a set, its replica state, and while a followed
-input holds its lane unbuilt or the lane builds the start hold,
+clock, outputs, inputs and, in a set, its replica state, and while the first
+read waits for an input's flow, a followed input holds its lane
+unbuilt or the lane builds the start hold,
 `startHold`, its reason `inputs_pending`, `lane_building` or, for an
 engine whose build failed after the lane started on the others,
 `opening`. Each input names its state, `live`, `filled`, `refused` or
@@ -58,6 +59,16 @@ against the cap, whether it is late or still measuring w, and per engine
 its snapshot index and whether it is in contact. `/delivering` and
 `/replicas` have no schema yet, and
 their fields may change.
+
+An input's floor source, `floorSource` in `/status` and
+`mfdk_input_floor_source`, says where the margin floor it requires comes
+from: `flow` where the definition of the flow it reads carries the
+upstream's write lateness, and `untagged` where it carries none. An
+input absent at the end of the first start's wait keeps the floor it
+took then for the instance's life: `configured` where its floor is
+configured, else `default`. The bootstrap marker carries the inputs
+absent then, so every replica of a set names them; an input whose flow
+is not known yet has none.
 
 ## Health
 
@@ -102,12 +113,18 @@ series it does not list, a label it does not give the series, or a value
 outside a label's closed set. A label whose schema entry is a source,
 such as `output`, takes the booking's port names.
 
+Each input adds 10 series on a singleton and 23 on a replica. The
+replica's `mfdk_input_lateness_ratio` adds 11 buckets, a sum and a
+count. With the optional commit lateness histogram the totals are 29
+and 42. The overall series budget allows 242 per process, 66 per
+output and 20 per input, or 39 per input with that option enabled.
+
 | group | series |
 |---|---|
-| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while a followed input holds the lane unbuilt (`inputs_pending`) or from the recorded build until every output wrote its first tick (`lane_building`) |
+| build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while the first read waits for an input's flow or a followed input holds the lane unbuilt (`inputs_pending`) or from the recorded build until every output wrote its first tick (`lane_building`) |
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
-| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state |
+| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_state` by state, `mfdk_input_floor_source` by source |
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | timing | `mfdk_replica_raise_refused_total{field="margin_ceiling"}`, raises entered only up to the raise allowance, and `mfdk_replica_raise_capped`, 1 while the requirement exceeds it, in every profile ([scheduler](../concepts/scheduler.md)) |
 | commit window | `mfdk_output_commit_lateness_seconds`, per committed tick the margin of its commit above `E - tau`, the earliest commit in force less one tick period, on one ladder of 16 bounds from -0.4 to 4.8 tick periods, fixed in seconds at the lane's start, -8 to 96 ms at 50p; the edge moves with the timing in force; `mfdk_output_commit_lateness_min_seconds`, the least commit lateness, commit instant less T(i+1), over the last completed 60 s window of tick time, the measured E, NaN until one completes and again from a change of the timing in force |
@@ -226,6 +243,7 @@ runtime leaves it as the environment gives it.
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |
 | `replica.committed_late` | warn | ticks committed after the lane withheld them |
 | `replica.restart_wait` | warn | slot 0 waits for restart empty |
+| `replica.marker_unread` | warn | an engine other than an initialising slot 0 could not read the bootstrap marker at its start, or a `Restart` it leads, or slot 0's first timing entry, did not form because the marker gives no starting timing or its create failed, with the reason; the marker is read again 2 s after each read, which ends at the 10 s request timeout where the API does not answer, so up to 12 s apart |
 | `replica.rejoin` | warn | the restart rules stop the replica, exit 75, to start again and join fresh; `cause` names the rule, or the divergence a donor resyncs, and the restart record counts the rejoin under `fresh` (rule 5), `leave` (rule 6), `form` (rule 4) or `diverged` (a resync), which `mfdk_replica_rejoins_total{cause}` exports from the next start |
 | `replica.rebuilt` | warn | a diverged replica with no donor committing on its key took its own state as the set's: withdrawn from tick 0 and a naming candidate again |
 | `replica.diverged` | warn | a replica diverged and withholds every tick from `tick` on until a resync, logged at that first tick; `unit` and `log_index` name the committed verdict that diverged it, null for another cause |
@@ -306,6 +324,7 @@ itself, so the scrape renames none.
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkInputRefused` | warning | an input is refused for 1 min: `mfdk_input_state{state="refused"}`, its flow refused or its readable history short of its reader's need |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
+| `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait with no floor configured, it keeps that floor for the instance's life, whether its flow arrives later or never; start the instance fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
 

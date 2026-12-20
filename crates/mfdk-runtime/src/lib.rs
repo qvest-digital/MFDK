@@ -55,12 +55,13 @@ use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Unresolved, geometry, media};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Unresolved, geometry, lateness, media};
 use mfdk_mxl::member_flow_id;
 use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
+use mfdk_replica::kube::Starting;
 use mfdk_replica::leader::{Passes, building_lead};
 use mfdk_replica::observe::Observed;
 use mfdk_replica::report::UNITS;
@@ -463,8 +464,7 @@ fn recorded(observed: &Observed) -> Option<Record> {
 /// later start, and a replica only while in majority `contact`, so that
 /// an install completes.
 fn held_ready(waits: Option<Instant>, now: Instant, contact: bool) -> bool {
-    const START_WAIT: Duration = Duration::from_secs(120);
-    waits.is_none_or(|started| now.duration_since(started) >= START_WAIT) && contact
+    waits.is_none_or(|started| now.duration_since(started) >= INPUTS_WAIT) && contact
 }
 
 /// The record a replica's lane is handed over on, `live` its command
@@ -915,33 +915,120 @@ where
         .collect();
     let audio = |out: &&Value| out["geometry"].get("channels").is_some();
     let continuous = declared.iter().any(audio);
-    let m = margin(&inputs, |flow| {
-        let def = domain.flow_def(flow).ok()?;
-        continuous_rate(&def, rate, block).ok()
-    });
     let tau = tick_ns(rate, block);
+    let guard = replica::guard(&booking.descriptor);
+    // Every output is pending until the lane runs, from before the first
+    // read and the wait for the log's starting timing on.
+    let undelivered: Vec<Value> = booking
+        .outputs
+        .iter()
+        .map(|o| json!({"name": o.name, "pending": true}))
+        .collect();
+    let undelivered = json!({ "outputs": undelivered });
+    obs.health.publish("/delivering", undelivered.clone());
+    // The first read of every input, held `inputs_pending` while it waits
+    // for a flow: a set's first start, or a singleton's start.
+    let first_read = || {
+        let deadline = Instant::now() + INPUTS_WAIT;
+        let mut signalled = None;
+        obs.health.start(0);
+        let read = starting_margin(
+            &inputs,
+            &followed,
+            (rate, block, guard),
+            |flow| domain.flow_def(flow).ok(),
+            |absent| {
+                obs.health.beat(Beat::Supervisor);
+                let absent = absent.iter().map(|n| json!({"name": n, "cause": "absent"}));
+                obs.hold_start(Some(obs::Hold::InputsPending(absent.collect())));
+                obs.set_lifecycle("held");
+                let clock = ClockStatus::read(&math).ok();
+                obs.publish_status(false, clock, 0, (threads.strict, threads.require_fifo));
+                signalled = wait_signal(signals, PUBLISH);
+                signalled.is_none() && Instant::now() < deadline
+            },
+        );
+        obs.hold_start(None);
+        match signalled {
+            Some(signal) => {
+                let line = format!("signal {signal} in the first read of the inputs");
+                log(events::SIGNAL, &line, json!({"signal": signal}));
+                Err(Exit::clean())
+            }
+            None => Ok(read),
+        }
+    };
+    // A read of every input that waits for no flow, for a `Restart` that
+    // finds no bootstrap marker: an absent input takes the default floor.
+    let read_inputs = || {
+        let read = |flow: &str| domain.flow_def(flow).ok();
+        let (rbg, wait) = ((rate, block, guard), |_: &[&str]| false);
+        let (m, default_floor) = starting_margin(&inputs, &followed, rbg, read, wait);
+        let timing = replica::floor(&booking.descriptor, m, tau, !continuous)?;
+        Some(Starting {
+            timing,
+            default_floor,
+        })
+    };
+    // Each input's floor source in `/status`, from the default-floor
+    // inputs and the definition of the flow it reads: a replica's from
+    // its log, a singleton's from the domain.
+    let floor_sources = |r: Option<&replica::Replica>, singleton: &[String]| {
+        let default = match r {
+            Some(r) => r.default_floor(),
+            None => Some(singleton.to_vec()),
+        };
+        let now = math.now();
+        let sources: Vec<Option<&str>> = (0..)
+            .zip(&inputs)
+            .map(|(i, spec)| {
+                let def = match r {
+                    Some(r) => (r.commands.get().observed().flow_at(i, now))
+                        .and_then(|f| f.definition.clone()),
+                    None => domain.flow_def(&spec.flow).ok(),
+                };
+                let absent = default.as_ref().is_some_and(|d| d.contains(&spec.name));
+                floor_source(absent, spec.floor.is_some(), def.as_deref())
+            })
+            .collect();
+        obs.set_floor_sources(&sources);
+    };
     // The booking's raise allowance Y.
     let raise = booking.timing["raiseMs"].as_u64().unwrap_or(0) * 1_000_000;
     // The replica's control plane, before the lane: its timing is the
     // schedule's hold and window.
+    let no_timing = || Exit::refused(format!("domain {name}: no contact timing"));
     let replica = match &booking.replica {
         Some(r) => {
-            let timing = replica::floor(&booking.descriptor, m, tau, !continuous)
-                .ok_or_else(|| Exit::refused(format!("domain {name}: no contact timing")))?;
-            let floor = mfdk_replica::observe::Requirement {
-                w: timing.w,
-                g: timing.g,
-                m: timing.m,
-            };
+            // Until the log gives one, where this start does not
+            // initialise the set.
+            let local = margin(&inputs, |flow| {
+                let def = domain.flow_def(flow).ok()?;
+                continuous_rate(&def, rate, block).ok()
+            });
+            let timing = replica::floor(&booking.descriptor, local, tau, !continuous)
+                .ok_or_else(no_timing)?;
+            let video = !continuous;
             let setup = replica::Setup {
                 replica: r,
                 descriptor: &booking.descriptor,
                 timing,
+                first_read: Box::new(|| {
+                    let (m, default_floor) = first_read()?;
+                    let timing =
+                        replica::floor(&booking.descriptor, m, tau, video).ok_or_else(no_timing)?;
+                    Ok(Starting {
+                        timing,
+                        default_floor,
+                    })
+                }),
                 ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
-                timings: mfdk_replica::observe::Timings::new(floor, tau, !continuous, raise),
+                timings: Box::new(move |floor| {
+                    mfdk_replica::observe::Timings::new(floor, tau, video, raise)
+                }),
                 floor: {
                     let (specs, g) = (inputs.clone(), timing.g);
                     Box::new(move |input, def| {
@@ -967,9 +1054,44 @@ where
                     Value::Null,
                 );
             }
-            Some((r, timing))
+            // Every later start takes the set's starting timing from the
+            // log before its schedule and member flows exist.
+            let starting = match r.starting {
+                Some(t) => t,
+                None => {
+                    obs.health.start(0);
+                    loop {
+                        r.read_inputs(read_inputs);
+                        if let Some(t) = r.commands.get().observed().starting {
+                            break t;
+                        }
+                        // A log stopped meanwhile never gives it.
+                        if let Some(exit) = r.stopped() {
+                            r.stop();
+                            return Ok(exit);
+                        }
+                        obs.health.beat(Beat::Supervisor);
+                        let clock = ClockStatus::read(&math).ok();
+                        let rt = (threads.strict, threads.require_fifo);
+                        floor_sources(Some(&r), &[]);
+                        obs.publish_status(false, clock, 0, rt);
+                        if let Some(signal) = wait_signal(signals, PUBLISH) {
+                            let line = format!("signal {signal} before the log gave the timing");
+                            log(events::SIGNAL, &line, json!({"signal": signal}));
+                            r.stop();
+                            return Ok(Exit::clean());
+                        }
+                    }
+                }
+            };
+            Some((r, starting))
         }
         None => None,
+    };
+    // A singleton reads its inputs at every start, as it has no marker.
+    let (m, singleton_default) = match &replica {
+        Some((_, t)) => (t.m, Vec::new()),
+        None => first_read()?,
     };
     // A class-3 replica copies its state for a peer's core request, a
     // joiner takes the set's state over, and a reset plan swaps the
@@ -1026,6 +1148,11 @@ where
         })
     })?;
     schedule.allow_raise(raise);
+    // A replica starts at the margin in force, which the log raised.
+    if let Some((r, _)) = &replica {
+        let in_force = r.commands.get().observed().timing_at(math.now());
+        let _ = schedule.raise_margin(in_force.map_or(m, |t| t.m));
+    }
     let tick_rate = Rate::new(rate.numerator(), rate.denominator() * block as i64)
         .ok_or_else(|| Exit::refused(format!("domain {name}: no tick rate at block {block}")))?;
     let discrete: Vec<bool> = declared.iter().map(|out| !audio(out)).collect();
@@ -1228,13 +1355,7 @@ where
                         Some((_, _, why, _)) if opening => obs::Hold::Opening(why.clone()),
                         failed => obs::Hold::LaneBuilding(failed.as_ref().map(|f| f.2.clone())),
                     }));
-                    let outputs: Vec<Value> = booking
-                        .outputs
-                        .iter()
-                        .map(|o| json!({"name": o.name, "pending": true}))
-                        .collect();
-                    obs.health
-                        .publish("/delivering", json!({ "outputs": outputs }));
+                    obs.health.publish("/delivering", undelivered.clone());
                     let (majority, booked) = r.map_or((true, true), |(r, _)| {
                         r.exchange
                             .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))
@@ -1252,6 +1373,7 @@ where
                     }
                     let clock = ClockStatus::read(&math).ok();
                     let rt = (threads.strict, threads.require_fifo);
+                    floor_sources(r.map(|(r, _)| r), &singleton_default);
                     obs.publish_status(obs.health.ready(), clock, 0, rt);
                 };
                 wait.store(true, Ordering::Release);
@@ -2015,6 +2137,7 @@ where
             let mut verified = true;
             let mut voters = Vec::new();
             if let Some((r, _)) = &replica {
+                r.read_inputs(read_inputs);
                 let withdrawn = r.exchange.with(|c, _| c.withdrawn().is_some());
                 if withdrawn != was_withdrawn {
                     let msg = if withdrawn { "withdrawn" } else { "resumed" };
@@ -2086,6 +2209,7 @@ where
             if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
                 published = Some(Instant::now());
                 let rt = (threads.strict, threads.require_fifo);
+                floor_sources(replica.as_ref().map(|(r, _)| r), &singleton_default);
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
                 let outputs: Vec<Value> = booking
                     .outputs
@@ -2514,11 +2638,65 @@ fn inputs(
         .collect()
 }
 
-/// A singleton's margin M at start: the largest margin its inputs need
-/// ([`InputSpec::margin`]), a discrete input at the domain's rate and a
-/// continuous one at the rate `flow_rate` gives its flow, there at start;
-/// 0 without inputs. A continuous input whose flow is absent then counts
-/// from when the lane opens it, which raises M as far as it needs.
+/// The first start's wait: how long a first read waits for the inputs'
+/// flows, and a followed input holds readiness.
+const INPUTS_WAIT: Duration = Duration::from_secs(120);
+
+/// The starting margin: the largest floor of the inputs at clock guard `g`
+/// ([`replica::input_floor`]), each from its flow's definition as `read`
+/// gives it, and the names of the inputs on the default floor. While some
+/// are not there, `wait` waits with their names and returns false once the
+/// wait is over; a followed input still absent then takes no floor, as the
+/// lane waits for it, and any other the default floor, its configured one
+/// or `max(2 periods, 12 ms)`.
+fn starting_margin(
+    inputs: &[InputSpec],
+    followed: &[u16],
+    (rate, block, g): (Rate, u64, u64),
+    read: impl Fn(&str) -> Option<String>,
+    mut wait: impl FnMut(&[&str]) -> bool,
+) -> (u64, Vec<String>) {
+    loop {
+        let defs: Vec<Option<String>> = inputs.iter().map(|spec| read(&spec.flow)).collect();
+        let absent: Vec<&str> = (inputs.iter().zip(&defs))
+            .filter(|(_, def)| def.is_none())
+            .map(|(spec, _)| spec.name.as_str())
+            .collect();
+        if absent.is_empty() || !wait(&absent) {
+            let floored = (0..)
+                .zip(inputs.iter().zip(&defs))
+                .filter(|(i, (_, def))| def.is_some() || !followed.contains(i));
+            let m = (floored.clone())
+                .map(|(_, (spec, def))| {
+                    replica::input_floor(spec, def.as_deref(), (rate, block), g).m
+                })
+                .max()
+                .unwrap_or(0);
+            let default = floored.filter(|(_, (_, def))| def.is_none());
+            return (m, default.map(|(_, (spec, _))| spec.name.clone()).collect());
+        }
+    }
+}
+
+/// An input's floor source: for one `absent` at the end of the set's
+/// first read, `configured` where its floor is `configured`, else
+/// `default`; for any other `flow` or `untagged` as the definition `def`
+/// of the flow it reads carries the upstream's write lateness or not, and
+/// none while no flow is known.
+fn floor_source(absent: bool, configured: bool, def: Option<&str>) -> Option<&'static str> {
+    match (absent, def.map(lateness)) {
+        (true, _) if configured => Some("configured"),
+        (true, _) => Some("default"),
+        (false, Some(Some(_))) => Some("flow"),
+        (false, Some(None)) => Some("untagged"),
+        (false, None) => None,
+    }
+}
+
+/// The margin a replica's contact core holds until its log gives the
+/// set's: the largest margin its inputs need ([`InputSpec::margin`]), a
+/// discrete input at the domain's rate and a continuous one at the rate
+/// `flow_rate` gives its flow, there at start; 0 without inputs.
 fn margin(inputs: &[InputSpec], flow_rate: impl Fn(&str) -> Option<Rate>) -> u64 {
     inputs
         .iter()
@@ -3517,6 +3695,103 @@ mod tests {
         assert_eq!(tags, (31_000_000, 10_000_000));
         assert_eq!(shifts, [("src".to_owned(), 3), ("mic-1".to_owned(), 0)]);
         assert_eq!(record(lateness, u64::MAX, &specs), None);
+    }
+
+    // The first read takes each input's floor from its flow: it reads
+    // again while one is absent, and once the wait is over a followed
+    // input still absent takes no floor and any other its default, two
+    // periods of its rate and at least 12 ms, named among the inputs on
+    // the default floor. A tagged flow counts the
+    // upstream's write lateness, here 30 ms plus 2g + J_w + 2 ms and the
+    // ordered-merge tolerance, and a flow written 50 ms ahead none.
+    #[test]
+    fn the_first_read_waits_for_each_flow_and_takes_its_floor() {
+        const MS: u64 = 1_000_000;
+        let spec = |name: &str, rate| InputSpec {
+            name: name.into(),
+            flow: name.into(),
+            format: Format::Data,
+            events: false,
+            rate,
+            offset: 0,
+            floor: None,
+            fill: Fill::Repeat,
+            constant: vec![],
+            channels: 1,
+            frame: None,
+        };
+        let def = |rate, w: i64| {
+            FlowDef {
+                id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                label: "up".into(),
+                group_hint: "up:out".into(),
+                lateness: Some((w, 0)),
+                its_shift: vec![],
+                rate,
+                essence: Essence::Data { max_bytes: 64 },
+            }
+            .to_json()
+        };
+        let g = replica::G_NS;
+        for (n, w, followed, want) in [
+            (5, 30, true, 64_200_000),
+            (5, -50, true, 0),
+            (5, -50, false, 400 * MS),
+            (120, 30, true, 64_200_000),
+            (120, -50, true, 0),
+            (120, -50, false, 16_666_666),
+        ] {
+            let rate = Rate::new(n, 1).unwrap();
+            let specs = [spec("a", rate), spec("b", rate)];
+            let followed: &[u16] = if followed { &[1] } else { &[] };
+            let (reads, mut waited) = (std::cell::Cell::new(0), Vec::new());
+            let read =
+                |flow: &str| (flow == "a" && reads.get() >= 2).then(|| def(rate, w * MS as i64));
+            let (m, default) = starting_margin(&specs, followed, (rate, 1, g), read, |absent| {
+                waited.push(absent.join(","));
+                reads.set(reads.get() + 1);
+                reads.get() < 4
+            });
+            assert_eq!(m, want, "{n}/1, W {w} ms");
+            // `b` is absent at the end: on the default floor unless followed.
+            let want: &[&str] = if followed.is_empty() { &["b"] } else { &[] };
+            assert_eq!(default, want, "{n}/1");
+            assert_eq!(waited, ["a,b", "a,b", "b", "b"], "{n}/1");
+        }
+    }
+
+    // An input absent at the end of the first read names the floor it took
+    // then for the instance's life, whatever flow it reads later: the
+    // configured one, which raises no alert, or the default; any other
+    // names whether its flow carries the upstream's write lateness, and
+    // none before a flow is known.
+    #[test]
+    fn an_input_names_where_its_floor_comes_from() {
+        let def = |lateness| {
+            FlowDef {
+                id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                label: "up".into(),
+                group_hint: "up:out".into(),
+                lateness,
+                its_shift: vec![],
+                rate: Rate::new(50, 1).unwrap(),
+                essence: Essence::Data { max_bytes: 64 },
+            }
+            .to_json()
+        };
+        let (tagged, untagged) = (def(Some((30_000_000, 0))), def(None));
+        assert_eq!(floor_source(true, false, Some(&tagged)), Some("default"));
+        assert_eq!(floor_source(true, false, None), Some("default"));
+        assert_eq!(floor_source(true, true, Some(&tagged)), Some("configured"));
+        assert_eq!(floor_source(true, true, None), Some("configured"));
+        for configured in [false, true] {
+            assert_eq!(floor_source(false, configured, Some(&tagged)), Some("flow"));
+            assert_eq!(
+                floor_source(false, configured, Some(&untagged)),
+                Some("untagged")
+            );
+            assert_eq!(floor_source(false, configured, None), None);
+        }
     }
 
     // A singleton's margin is its largest input floor less the input's

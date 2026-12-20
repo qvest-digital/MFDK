@@ -388,8 +388,9 @@ diverged | observations | changed
   each at its apply point A_v with its restamp count. A replica restored
   from the snapshot takes each at its A_v, which a later restamp moves
   ([Common-mode faults](faults.md)).
-- **Observations.** The timings from each apply point, input liveness,
-  history and flow, the clock verdicts and the committed rank orders.
+- **Observations.** The timings from each apply point, the timing the
+  set started with, input liveness, history and flow, the clock verdicts
+  and the committed rank orders. The starting timing is never dropped.
   The rank order in force at the snapshot's boundary and every later one
   stay; older ones are dropped with the boundary.
 

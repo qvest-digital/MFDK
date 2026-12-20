@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
-use mfdk_replica::kube::Memory;
+use mfdk_replica::kube::{Marker, Memory};
 use mfdk_replica::observe::{Requirement, Timings};
 use mfdk_replica::report::UnitRecord;
 use mfdk_replica::store::{Identity, Store, store_bound};
@@ -27,7 +27,9 @@ use mfdk_replica::{NodeId, node_id};
 use mfdk_rt::gate::rt;
 use mfdk_rt::lane::{Content, Fence, Held, InputSpec};
 use mfdk_rt::schedule::Times;
-use mfdk_runtime::replica::{ContactFence, Decider, InputFloor, Replica, Setup, input_floor};
+use mfdk_runtime::replica::{
+    ContactFence, Decider, InputFloor, Observer, Replica, Setup, input_floor,
+};
 use mfdk_runtime::start;
 use mfdk_runtime::verifier::{Hashed, Shadow};
 use mfdk_time::Harness;
@@ -114,6 +116,14 @@ pub struct Set {
     /// leader enters no raise over the timings the tests enter by hand,
     /// some below [`TIMING`].
     pub raise: Option<u64>,
+    /// The timing slot 0's first read of the inputs gives at a first
+    /// start, and the inputs it finds on the default floor.
+    pub starting: Timing,
+    pub default_floor: Vec<String>,
+    /// The timing slot `k`'s inputs give it: what its contact core holds
+    /// until the log gives one, and what a read of them gives a `Restart`
+    /// it leads that finds no marker ([`Set::inputs`]).
+    pub local: fn(u32) -> Timing,
 }
 
 impl Set {
@@ -150,6 +160,18 @@ impl Set {
             voters,
             marker: Memory::default(),
             raise: None,
+            starting: TIMING,
+            default_floor: Vec::new(),
+            local: |_| TIMING,
+        }
+    }
+
+    /// What a read of slot `k`'s inputs gives, as the supervisor gives it
+    /// to [`Replica::read_inputs`].
+    pub fn inputs(&self, k: u32) -> mfdk_replica::kube::Starting {
+        mfdk_replica::kube::Starting {
+            timing: (self.local)(k),
+            default_floor: self.default_floor.clone(),
         }
     }
 
@@ -185,6 +207,17 @@ impl Set {
         config_hash: [u8; 32],
         tai: fn() -> u64,
     ) -> Result<Replica, mfdk_runtime::exit::Exit> {
+        self.engine_with(k, config_hash, tai, self.marker.clone())
+    }
+
+    /// As [`Set::engine_on`], reading `marker` as its bootstrap marker.
+    pub fn engine_with(
+        &self,
+        k: u32,
+        config_hash: [u8; 32],
+        tai: fn() -> u64,
+        marker: impl Marker + Send + Sync + 'static,
+    ) -> Result<Replica, mfdk_runtime::exit::Exit> {
         let replica = start::Replica {
             witness: self.witness,
             engines: self.engines,
@@ -210,9 +243,11 @@ impl Set {
             })
         };
         let descriptor = descriptor(self.class);
-        let (timings, floor): (Timings, InputFloor) = match self.raise {
+        // The observer keeps the floor the tests set, whatever the set
+        // started with.
+        let (timings, floor): (Observer, InputFloor) = match self.raise {
             None => (
-                Timings::new(Requirement::default(), 20 * MS, true, 0),
+                Box::new(|_| Timings::new(Requirement::default(), 20 * MS, true, 0)),
                 Box::new(|_, _| Default::default()),
             ),
             Some(raise) => {
@@ -223,13 +258,20 @@ impl Set {
                 };
                 let spec = data_input();
                 let at = move |_, def: Option<&str>| input_floor(&spec, def, (rate(), 1), MS);
-                (Timings::new(floor, 20 * MS, true, raise), Box::new(at))
+                let observer = move |_| Timings::new(floor, 20 * MS, true, raise);
+                (Box::new(observer), Box::new(at))
             }
         };
         let setup = Setup {
             replica: &replica,
             descriptor: &descriptor,
-            timing: TIMING,
+            timing: (self.local)(k),
+            first_read: Box::new(|| {
+                Ok(mfdk_replica::kube::Starting {
+                    timing: self.starting,
+                    default_floor: self.default_floor.clone(),
+                })
+            }),
             ahead_ns: 0,
             followed: Vec::new(),
             fixed: mfdk_runtime::replica::api::Fixed {
@@ -250,7 +292,7 @@ impl Set {
             timings,
             floor,
         };
-        Replica::start_on(tai, setup, var, &self.marker)
+        Replica::start_on(tai, setup, var, marker)
     }
 
     /// Starts the witness on `runtime`.

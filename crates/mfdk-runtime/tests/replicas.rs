@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
@@ -17,7 +17,7 @@ use mfdk_replica::contact::PERIOD;
 use mfdk_replica::depart::{Api, Class, Step};
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
-use mfdk_replica::kube::Marker;
+use mfdk_replica::kube::{Found, Marker, Memory};
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::Ballot;
 use mfdk_replica::restart::Cause;
@@ -561,6 +561,91 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
     again.stop();
 }
 
+// Slot 0 at a set's first start enters the timing its first read of the
+// inputs gives, not the one the others' contact cores hold until the log
+// gives one, and creates the bootstrap marker carrying it, which a
+// `Restart` enters again. The slots it adds take it from the log, so
+// every member publishes one write lateness, and the inputs on the
+// default floor from the marker, read again by a slot that started
+// before slot 0 created it, so every replica names the same.
+#[test]
+fn a_first_start_enters_its_first_read_and_every_slot_takes_it_from_the_log() {
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
+    set.default_floor = vec!["in".into()];
+    // Slot 2 starts before the marker exists.
+    let early = set.engine(2, [7; 32]).unwrap();
+    let mut replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    replicas.push(early);
+    formed(&replicas, &set.ids());
+    assert_eq!(replicas[0].starting, Some(read));
+    assert!(replicas[1..].iter().all(|r| r.starting.is_none()));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let found = runtime.block_on(set.marker.read()).unwrap();
+    let marked = mfdk_replica::kube::Starting {
+        timing: read,
+        default_floor: vec!["in".into()],
+    };
+    assert_eq!(found, mfdk_replica::kube::Found::Present(Some(marked)));
+    let deadline = Instant::now() + STUCK;
+    let starting = |r: &Replica| r.commands.timeline().lock().unwrap().observed().starting;
+    let floor = |r: &Replica| r.default_floor() == Some(vec!["in".to_owned()]);
+    while !replicas
+        .iter()
+        .all(|r| starting(r) == Some(read) && floor(r))
+    {
+        assert!(Instant::now() < deadline, "a slot took no starting values");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Two of three engines restarted on emptied stores restart the set
+// empty. The `Restart` the new group appends enters the timing the set
+// started with, as the bootstrap marker or the log left carries it, not
+// the timing the proposer's contact core holds, so every member
+// publishes again what the first ones did.
+#[test]
+fn a_restart_empty_enters_the_timing_the_set_started_with() {
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let left = replicas.remove(1);
+    for r in replicas {
+        r.stop();
+    }
+    for k in ["0", "2"] {
+        std::fs::remove_dir_all(set.path(k)).unwrap();
+    }
+    let mut replicas = vec![again(&set, 0), left, again(&set, 2)];
+    restart_empty(&set, &mut replicas);
+    for r in &replicas {
+        assert_eq!(restarted(r), Some(Some(read)), "slot {}", r.id);
+        let entered = log(r).iter().find_map(|e| match &e.payload {
+            EntryPayload::Normal(bytes) => match Entry::decode(bytes).ok()?.body {
+                Body::Restart { timing, .. } => Some(timing),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(entered, Some(read));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
 /// The timings `entries` enter, in log order.
 fn timings(entries: &[LogEntry]) -> Vec<mfdk_replica::contact::Timing> {
     let timing = |e: &LogEntry| {
@@ -588,36 +673,73 @@ fn again(set: &Set, k: u32) -> Replica {
     }
 }
 
-/// Whether `r`'s log applied a `Restart`.
-fn restarted(r: &Replica) -> bool {
-    r.commands
-        .timeline()
-        .lock()
-        .unwrap()
-        .observed()
-        .restarted
-        .is_some()
+/// Whether `r`'s log applied a `Restart`, and the starting timing then.
+fn restarted(r: &Replica) -> Option<Option<mfdk_replica::contact::Timing>> {
+    let commands = r.commands.timeline().lock().unwrap();
+    let observed = commands.observed();
+    observed.restarted.map(|_| observed.starting)
 }
 
-/// Starts again on its store each of `replicas` the restart rules
-/// stopped, as its pod restarts.
-fn restart_stopped(set: &Set, replicas: &mut Vec<Replica>) {
+/// As [`again`], reading `marker` as its bootstrap marker.
+fn again_with(set: &Set, k: u32, marker: Memory) -> Replica {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        match set.engine_with(k, [7; 32], tai_now, marker.clone()) {
+            Ok(r) => return r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Gives each of `replicas`, slot `k` at index `k`, what a read of its
+/// inputs gives where it asked, as the supervisor does, and starts again
+/// with `start` each the restart rules stopped, as its pod restarts.
+fn tend(set: &Set, replicas: &mut Vec<Replica>, start: impl Fn(u32) -> Replica) {
     for k in 0..replicas.len() {
+        replicas[k].read_inputs(|| Some(set.inputs(k as u32)));
         if replicas[k].stopped().is_some() {
             replicas.remove(k).stop();
-            replicas.insert(k, again(set, k as u32));
+            replicas.insert(k, start(k as u32));
         }
     }
 }
 
-/// Restarts the replicas the restart rules stop until every one of
-/// `replicas` applied a `Restart`.
+/// Tends `replicas` until every one applied a `Restart`.
 fn restart_empty(set: &Set, replicas: &mut Vec<Replica>) {
+    restart_empty_by(set, replicas, |k| again(set, k));
+}
+
+/// As [`restart_empty`], starting stopped replicas with `start`.
+fn restart_empty_by(set: &Set, replicas: &mut Vec<Replica>, start: impl Fn(u32) -> Replica) {
     let deadline = Instant::now() + STUCK;
-    while !replicas.iter().all(restarted) {
+    while !replicas.iter().all(|r| restarted(r).is_some()) {
         assert!(Instant::now() < deadline, "no restart empty applied");
-        restart_stopped(set, replicas);
+        tend(set, replicas, &start);
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The starting timing and cause of each `Restart` in `r`'s log, in log
+/// order.
+fn restarts(r: &Replica) -> Vec<(mfdk_replica::contact::Timing, Cause)> {
+    let restart = |e: &LogEntry| {
+        let EntryPayload::Normal(bytes) = &e.payload else {
+            return None;
+        };
+        match Entry::decode(bytes).ok()?.body {
+            Body::Restart { timing, cause, .. } => Some((timing, cause)),
+            _ => None,
+        }
+    };
+    log(r).iter().filter_map(restart).collect()
+}
+
+/// A timing for slot `k` that no other slot's inputs give.
+fn of_slot(k: u32) -> mfdk_replica::contact::Timing {
+    mfdk_replica::contact::Timing {
+        m: (20 + u64::from(k)) * MS,
+        ..TIMING
     }
 }
 
@@ -628,7 +750,12 @@ fn restart_empty(set: &Set, replicas: &mut Vec<Replica>) {
 // and the set restarts empty.
 #[test]
 fn the_leader_on_its_store_beside_two_emptied_ones_restarts_the_set() {
-    let set = Set::new(3, false);
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
     formed(&replicas, &set.ids());
     let leads = replicas[0].raft.metrics().borrow().state;
@@ -642,6 +769,7 @@ fn the_leader_on_its_store_beside_two_emptied_ones_restarts_the_set() {
     let mut replicas: Vec<Replica> = (0..3).map(|k| again(&set, k)).collect();
     restart_empty(&set, &mut replicas);
     for r in replicas {
+        assert_eq!(restarted(&r), Some(Some(read)), "slot {}", r.id);
         r.stop();
     }
 }
@@ -673,6 +801,221 @@ fn a_leader_without_its_quorum_enters_the_timing_once() {
     zero.stop();
 }
 
+// Slots 1 and 2 restarted on emptied stores restart the set empty while
+// slot 0 keeps its store, and no marker is there. The leader reads its
+// inputs as a first start does, creates the marker carrying what they
+// gave and enters that in a `Restart` of cause `first_start`, which
+// every slot takes from the log, though each slot's inputs give another.
+#[test]
+fn a_restart_that_finds_no_marker_reads_the_inputs_and_creates_it() {
+    let mut set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    for r in replicas {
+        r.stop();
+    }
+    for k in ["1", "2"] {
+        std::fs::remove_dir_all(set.path(k)).unwrap();
+    }
+    set.marker = Default::default();
+    set.local = of_slot;
+    let mut replicas: Vec<Replica> = (0..3).map(|k| again(&set, k)).collect();
+    restart_empty(&set, &mut replicas);
+    let read = restarted(&replicas[0]).flatten().unwrap();
+    assert!((0..3).any(|k| of_slot(k) == read), "{read:?}");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let found = runtime.block_on(set.marker.read()).unwrap();
+    let starting = mfdk_replica::kube::Starting {
+        timing: read,
+        default_floor: Vec::new(),
+    };
+    assert_eq!(found, Found::Present(Some(starting)));
+    for r in replicas {
+        assert_eq!(restarted(&r), Some(Some(read)), "slot {}", r.id);
+        assert_eq!(restarts(&r), [(read, Cause::FirstStart)], "slot {}", r.id);
+        r.stop();
+    }
+}
+
+// The same outside a cluster, where each process holds a marker of its
+// own that no other reads, for an unbounded set: no engine builds after
+// the restart empty, so the leader restamps the `Restart`. The leader
+// stops once every slot applied it, and its successor, whose own marker
+// is absent and whose inputs give another timing, restamps it with the
+// starting timing the log holds.
+#[test]
+fn a_restamp_enters_the_starting_timing_its_restart_entered() {
+    let mut set = Set::of("unbounded", 3, false);
+    let own = |set: &Set, k| again_with(set, k, Memory::default());
+    let replicas: Vec<Replica> = (0..3).map(|k| own(&set, k)).collect();
+    formed(&replicas, &set.ids());
+    for r in replicas {
+        r.stop();
+    }
+    for k in ["1", "2"] {
+        std::fs::remove_dir_all(set.path(k)).unwrap();
+    }
+    set.local = of_slot;
+    let mut replicas: Vec<Replica> = (0..3).map(|k| own(&set, k)).collect();
+    restart_empty_by(&set, &mut replicas, |k| own(&set, k));
+    let read = restarted(&replicas[0]).flatten().unwrap();
+    let led = leader(&replicas) as u32;
+    replicas.remove(led as usize).stop();
+    let slots: Vec<u32> = (0..3).filter(|&k| k != led).collect();
+    let deadline = Instant::now() + STUCK;
+    while !replicas.iter().all(|r| restarts(r).len() > 1) {
+        assert!(Instant::now() < deadline, "no restamp");
+        for (r, &k) in replicas.iter().zip(&slots) {
+            r.read_inputs(|| Some(set.inputs(k)));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for r in replicas {
+        assert_eq!(restarted(&r), Some(Some(read)), "slot {}", r.id);
+        assert!(
+            restarts(&r).iter().all(|&(t, _)| t == read),
+            "slot {}",
+            r.id
+        );
+        r.stop();
+    }
+}
+
+// Slot 0 stopped after it initialised the set and before its first turn
+// entered the timing starts again on that store: it does not start the
+// set again, and the first `Timing` it enters is the starting timing the
+// bootstrap marker carries, not the one its contact core would hold from
+// its inputs now.
+#[test]
+fn slot_0_restarted_before_its_first_timing_enters_the_marker_s() {
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
+    untimed(&mut set);
+    let zero = again(&set, 0);
+    assert!(zero.starting.is_none(), "started the set again");
+    assert_eq!(first_timings(&zero), [read]);
+    zero.stop();
+}
+
+// As above, where the API does not answer slot 0's read of the marker at
+// that start: it enters no `Timing` while the marker is unread, read
+// again 2 s on, and then the marker's.
+#[test]
+fn slot_0_restarted_before_its_first_timing_waits_for_the_marker() {
+    /// Refuses the start's read, then reads `0`.
+    #[derive(Clone)]
+    struct Unread(mfdk_replica::kube::Memory, std::sync::Arc<AtomicU64>);
+    impl Marker for Unread {
+        async fn read(&self) -> std::io::Result<mfdk_replica::kube::Found> {
+            match self.1.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(std::io::Error::other("timed out")),
+                _ => self.0.read().await,
+            }
+        }
+        async fn claim(&self, s: &mfdk_replica::kube::Starting) -> std::io::Result<bool> {
+            self.0.claim(s).await
+        }
+    }
+    let mut set = Set::new(3, false);
+    let read = mfdk_replica::contact::Timing {
+        m: 20 * MS,
+        ..TIMING
+    };
+    set.starting = read;
+    untimed(&mut set);
+    let unread = Unread(set.marker.clone(), Default::default());
+    let zero = set.engine_with(0, [7; 32], tai_now, unread).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(timings(&log(&zero)).is_empty(), "entered while unread");
+    assert_eq!(first_timings(&zero), [read]);
+    zero.stop();
+}
+
+/// Starts slot 0 of `set` until it stops after it initialised the set
+/// and before its first turn entered the timing: stopped at once, it has
+/// mostly not led a turn yet, and a start whose turn entered the timing
+/// is tried again from an empty store and marker.
+fn untimed(set: &mut Set) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let deadline = Instant::now() + STUCK;
+    loop {
+        again(set, 0).stop();
+        let mut store = Store::open(&set.path("0"), store_bound(MAX_STATE)).unwrap();
+        let entries = runtime.block_on(store.try_get_log_entries(0..)).unwrap();
+        if !entries.is_empty() && timings(&entries).is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "slot 0 always entered its timing"
+        );
+        drop(store);
+        std::fs::remove_dir_all(set.path("0")).unwrap();
+        set.marker = Default::default();
+    }
+}
+
+/// The timings `r`'s log holds once it holds one.
+fn first_timings(r: &Replica) -> Vec<mfdk_replica::contact::Timing> {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let entered = timings(&log(r));
+        if !entered.is_empty() {
+            return entered;
+        }
+        assert!(Instant::now() < deadline, "no timing entered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// The supervisor reads the default-floor inputs for `/status` at every
+// publish, each 100 ms, and beats `/livez` between: a bootstrap marker
+// the API takes a read of and never answers holds none of those reads
+// up, and it is read again only 2 s after each read, not at each of them.
+#[test]
+fn a_marker_read_that_never_answers_holds_up_no_default_floor_read() {
+    /// Answers the start's read, absent, and none after it.
+    #[derive(Clone, Default)]
+    struct Unanswered(std::sync::Arc<std::sync::atomic::AtomicU64>);
+    impl Marker for Unanswered {
+        async fn read(&self) -> std::io::Result<mfdk_replica::kube::Found> {
+            if self.0.fetch_add(1, Ordering::Relaxed) > 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(mfdk_replica::kube::Found::Absent)
+        }
+        async fn claim(&self, _: &mfdk_replica::kube::Starting) -> std::io::Result<bool> {
+            Ok(false)
+        }
+    }
+    let set = Set::new(3, false);
+    let marker = Unanswered::default();
+    let r = set
+        .engine_with(2, [7; 32], tai_now, marker.clone())
+        .unwrap();
+    let (read, floor) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let supervisor = std::thread::spawn(move || {
+        for _ in 0..30 {
+            read.send(r.default_floor()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        r
+    });
+    let window = Duration::from_nanos(mfdk_obs::health::SUPERVISOR_WINDOW_NS);
+    for _ in 0..30 {
+        assert_eq!(floor.recv_timeout(window), Ok(None));
+    }
+    let reads = marker.0.load(Ordering::Relaxed);
+    let due = 1 + started.elapsed().as_secs() / 2;
+    assert!(reads <= due, "{reads} reads, {due} due");
+    supervisor.join().unwrap().stop();
+}
+
 // A slot 0 whose restart record holds a ballot voted in restart empty,
 // so the set started before: on an empty store it neither starts the set
 // alone nor claims the bootstrap marker, which stays for no one.
@@ -692,7 +1035,8 @@ fn slot_0_holding_a_restart_ballot_never_starts_a_set_alone() {
     assert_eq!(m.membership_config.membership().voter_ids().count(), 0);
     zero.stop();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    assert!(runtime.block_on(set.marker.claim()).unwrap(), "unclaimed");
+    let found = runtime.block_on(set.marker.read()).unwrap();
+    assert_eq!(found, mfdk_replica::kube::Found::Absent, "unclaimed");
 }
 
 // Every engine of a set replaced at once on an empty store, with the
@@ -704,7 +1048,7 @@ fn every_engine_restarted_on_an_empty_store_forms_a_fresh_group() {
     let set = Set::new(3, false);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     assert!(
-        runtime.block_on(set.marker.claim()).unwrap(),
+        runtime.block_on(set.marker.claim(&set.inputs(0))).unwrap(),
         "the set started"
     );
     let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
