@@ -14,8 +14,10 @@ use common::function::{
     entry, timeline,
 };
 use common::{MS, STUCK, Set, TIMING, fences, formed};
-use mfdk_describe::describe::Domain;
+use mfdk_describe::describe::{Domain, Fill};
+use mfdk_describe::tick::InputState;
 use mfdk_describe::tick::Outcome;
+use mfdk_mxl::flow::Format;
 use mfdk_replica::admission::Admitted;
 use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{Body, CommandId, Entry, Verdict};
@@ -24,10 +26,12 @@ use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
 use mfdk_rt::host::Class3;
+use mfdk_rt::lane::InputSpec;
 use mfdk_rt::params::{Take, Taker, W_ARM_NS, feed};
 use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_rt::{donor, handoff};
 use mfdk_runtime::class3::Reducing;
+use mfdk_runtime::inputs::{Fit, InputChanges};
 use mfdk_runtime::reducer::{self, Reducer, Reduction};
 use mfdk_runtime::replica::Replica;
 use mfdk_time::{Harness, IndexMath, Rate};
@@ -609,10 +613,21 @@ fn start<'s>(
     first: u64,
     stop: &'s AtomicBool,
 ) -> Taker<u64> {
+    reading(s, replica, first, stop, Vec::new())
+}
+
+/// [`start`] with the lane's inputs `specs`.
+fn reading<'s>(
+    s: &'s std::thread::Scope<'s, '_>,
+    replica: &'s Replica,
+    first: u64,
+    stop: &'s AtomicBool,
+    specs: Vec<InputSpec>,
+) -> Taker<u64> {
     let (feeder, taker) = feed();
     let at = (1 << 20, Domain::new("tick"), rate(), 1);
     // A set just formed: its timeline holds no state yet.
-    let r = Reducer::<Counter>::new(
+    let mut r = Reducer::<Counter>::new(
         &timeline(),
         &CONFIG,
         at,
@@ -620,6 +635,14 @@ fn start<'s>(
         (feeder, mfdk_rt::ring::ring(1).0),
     )
     .unwrap();
+    r.inputs = InputChanges::new(specs);
+    let schedule = schedule();
+    s.spawn(move || reducer::run(r, replica, &schedule, first, stop).unwrap());
+    taker
+}
+
+/// The schedule each engine's lane runs in [`start`].
+fn schedule() -> Schedule<Harness> {
     let timing = Timing {
         margin: 0,
         hold: TIMING.d,
@@ -627,10 +650,7 @@ fn start<'s>(
         compute: 0,
         jitter: 0,
     };
-    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Replicated, timing);
-    let schedule = schedule.unwrap();
-    s.spawn(move || reducer::run(r, replica, &schedule, first, stop).unwrap());
-    taker
+    Schedule::new(Harness, rate(), 1, 1, false, Profile::Replicated, timing).unwrap()
 }
 
 /// A three-engine set, formed, its leader and the leader's term.
@@ -1042,6 +1062,101 @@ fn an_engine_hands_its_lane_the_margin_in_force_at_each_tick() {
     // A joiner's read window takes the M in force once it applies.
     wait("the raise applies", || tai_now() >= t(apply));
     assert!(replicas.iter().all(|r| r.margin_now() == raised.m));
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A raise every engine learns past its apply deadline stays unresolved:
+// each lane keeps the M it ran at, while the committed timing, alike on
+// every engine, judges the inputs, so an input whose history fits the old
+// M but not the raised one is absent from the raise's apply point on. The
+// same raise committed in time reaches the lanes from its apply point.
+#[test]
+fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
+    let (_set, replicas, leader, _) = set();
+    let runtime = current_thread();
+    let raised = mfdk_replica::contact::Timing {
+        m: TIMING.m + 20 * MS,
+        ..TIMING
+    };
+    let spec = InputSpec {
+        name: "in".into(),
+        flow: "flow".into(),
+        format: Format::Video,
+        events: false,
+        rate: rate(),
+        offset: 0,
+        floor: None,
+        fill: Fill::Black,
+        constant: vec![],
+        channels: 0,
+        frame: None,
+    };
+    let need = |m| Fit::new(&schedule(), m).need(&spec, None);
+    let history_ns = need(TIMING.m) + 10 * MS;
+    assert!(history_ns < need(raised.m));
+    let now = tai_now();
+    let history = Body::InputHistory {
+        input: 0,
+        history_ns,
+        apply_ns: 0,
+    };
+    // Its apply deadline, w + 2g before it, passed before it commits.
+    let late = Harness.first_index_from(rate(), now + 1000 * MS);
+    assert!(t(late) < now + raised.guard());
+    let in_time = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard());
+    let raise = |k| Body::Timing {
+        timing: raised,
+        apply_ns: t(k),
+    };
+    for body in [history, raise(late), raise(in_time)] {
+        write(&runtime, &replicas[leader], &entry(now, body));
+    }
+    wait("every engine applies both raises", || {
+        replicas.iter().all(|r| {
+            let applied = r.commands.timeline().lock().unwrap();
+            applied.observed().timing_at(t(late)) == Some(raised)
+                && r.exchange.with(|c, _| c.timing(t(in_time))) == raised
+        })
+    });
+    assert!(
+        replicas
+            .iter()
+            .all(|r| r.exchange.with(|c, _| c.timing(t(late))) == TIMING)
+    );
+    let first = late - 3;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut takers: Vec<_> = replicas
+            .iter()
+            .map(|r| reading(s, r, first, &stop, vec![spec.clone()]))
+            .collect();
+        let mut absent = vec![false; takers.len()];
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for k in first..in_time + 3 {
+            for (e, rx) in takers.iter_mut().enumerate() {
+                while matches!(rx.take(k), Take::Uncovered) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "engine {e}: tick {k} not covered"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                while let Some(c) = rx.change(k) {
+                    absent[e] = c.state == InputState::Absent;
+                }
+                // The set's leader enters timings of its own in between, so
+                // the input is read only around the two apply points.
+                if k < late + 3 || k >= in_time {
+                    assert_eq!(absent[e], k >= late, "engine {e} tick {k} absent");
+                }
+                let m = if k < in_time { TIMING.m } else { raised.m };
+                assert_eq!(rx.margin(k), Some(m), "engine {e} tick {k}");
+            }
+        }
+    });
     for r in replicas {
         r.stop();
     }
