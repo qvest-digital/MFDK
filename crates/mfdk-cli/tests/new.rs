@@ -428,6 +428,7 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
         .env("MFDK_LOCK", dir.join("mfdk.lock.json"))
         .env("MFDK_CONFIG", booking.join("config"))
         .env("MFDK_MXL_DOMAIN", booking.join("mxl"))
+        .env("MFDK_STORE", booking.join("store"))
         .env("MFDK_OPS_LISTEN", "127.0.0.1:0")
         .stdout(Stdio::piped())
         .spawn()

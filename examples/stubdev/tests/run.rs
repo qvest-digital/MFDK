@@ -48,6 +48,7 @@ impl Booking {
             .env("MFDK_LOCK", format!("{DIR}/mfdk.lock.json"))
             .env("MFDK_CONFIG", self.0.join("config"))
             .env("MFDK_MXL_DOMAIN", self.0.join("mxl"))
+            .env("MFDK_STORE", self.0.join("store"))
             .env("STUBDEV", stubdev);
         c
     }
