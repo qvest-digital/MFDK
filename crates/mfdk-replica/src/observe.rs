@@ -293,11 +293,15 @@ impl Timings {
             self.lower_since = None;
             None
         } else {
-            let since = *self.lower_since.get_or_insert(now);
             // M falls by at most `step`; w and g move no tick's due.
             let m = target.m.max(held.m.saturating_sub(self.step));
             let lowered = Requirement { m, ..target };
-            if now.saturating_sub(since) < STABLE_NS || lowered == held {
+            if lowered == held {
+                // Only an M that cannot fall is below: no wait runs, so a
+                // later fall of w or g waits its own 300 s.
+                self.lower_since = None;
+                None
+            } else if now.saturating_sub(*self.lower_since.get_or_insert(now)) < STABLE_NS {
                 None
             } else {
                 self.lower_since = None;
@@ -1093,6 +1097,49 @@ mod tests {
             }
             assert_eq!(fell, steps, "{n}/{d}, budget {budget}");
         }
+    }
+
+    // With a budget of one tick M never falls, so an M below the timing
+    // in force alone keeps no wait: once w is back, a later fall of w
+    // enters 300 s after it, not at once on the time M spent below.
+    #[test]
+    fn a_margin_that_cannot_fall_keeps_no_wait_for_w() {
+        let floor = Requirement { w: 0, g: 0, m: MS };
+        let tau = 20 * MS;
+        let mut t = Timings::new(floor, tau, true, 1, 1_000_000 * MS);
+        let start = derive(floor, tau, true).unwrap();
+        let high = [(
+            1,
+            Requirement {
+                w: 5 * MS,
+                g: 0,
+                m: MS + 3 * tau,
+            },
+        )];
+        let current = t
+            .observe(Some(start), &high, Floors::default(), |_| true, 0)
+            .to
+            .unwrap();
+        let mut at = |r: Requirement, now| {
+            t.observe(Some(current), &[(1, r)], Floors::default(), |_| true, now)
+                .to
+        };
+        let m_only = Requirement {
+            w: current.w,
+            g: current.g,
+            m: MS,
+        };
+        assert_eq!(at(floor, 1), None);
+        assert_eq!(at(m_only, 2), None);
+        assert_eq!(at(m_only, 2 + 2 * STABLE_NS), None);
+        let dropped = 3 + 2 * STABLE_NS;
+        assert_eq!(at(floor, dropped), None, "w fell at once");
+        assert_eq!(at(floor, dropped + STABLE_NS - 1), None);
+        let lowered = at(floor, dropped + STABLE_NS).expect("w falls after 300 s");
+        assert!(
+            lowered.w < current.w && lowered.m == current.m,
+            "{lowered:?}"
+        );
     }
 
     #[test]

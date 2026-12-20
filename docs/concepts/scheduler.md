@@ -139,8 +139,8 @@ tick at an M the others did not run it at.
 A lowering of M by n ticks brings up to n ticks due at once. The leader
 lowers M by at most the catch-up budget less one tick an entry, in
 whole ticks, so a replica already one tick behind stays within its
-budget; where the budget is one tick, video at 100 fps and below, M is
-not lowered at all. A raise moves no tick earlier and enters whole.
+budget; where the budget is one tick, video and data at 100 ticks a
+second and below, M is not lowered at all. A raise moves no tick earlier and enters whole.
 
 The writer token of an output names a tick and its holder, the thread
 that runs `process` or the clock thread. Each claims the tick by

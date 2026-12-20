@@ -121,7 +121,9 @@ impl Shared {
             let (from, margin) = &self.margins[j as usize % MARGINS];
             let (from, margin) = (from.load(Ordering::Acquire), margin.load(Ordering::Acquire));
             // Read after both, it tells whether the reducer began to
-            // overwrite them meanwhile.
+            // overwrite them meanwhile. Then the clock thread times the
+            // tick at the replica's starting M; reaching that takes
+            // MARGINS newer changes, each past the tick timed.
             if self.begun.0.load(Ordering::Acquire) > j + MARGINS as u64 {
                 return None;
             }
