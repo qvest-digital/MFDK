@@ -56,6 +56,11 @@ exports. It writes the in-image BOM, `/opt/mfdk/share/mfdk/bom.json`:
 `libmxlSha256`, the sha256 of the domain runtime's libmxl.
 The runtime image carries the label
 `org.qvest-digital.mfdk.domain-runtime` with that key.
+Every build into a shared `/target` cache mount touches its sources
+first: cargo judges a local crate fresh by its files' times, which
+`COPY` keeps from the context, so a checkout older than the cached
+output would reuse it. `images/cache_test.sh` checks both in CI's
+`builder` job.
 
 ## SBOM and notices
 

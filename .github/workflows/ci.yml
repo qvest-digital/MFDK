@@ -831,6 +831,11 @@ jobs:
             --cache-from type=gha,scope=builder-${{ runner.arch }} \
             --cache-to type=gha,mode=max,ignore-error=true,scope=builder-${{ runner.arch }}
 
+      # A tree older than the output in a shared /target cache mount is
+      # rebuilt, not handed that output.
+      - name: Build cache
+        run: images/cache_test.sh
+
       # A builder of both arches is refused when the domain runtime of
       # one holds no libmxl, rather than built for the other alone.
       - name: Missing domain runtime
