@@ -102,6 +102,10 @@ pub struct Schedule<M> {
     /// The durations in force: the floor, or what [`Schedule::adapt`] set.
     timing: Timing,
     budget: u64,
+    /// The most a singleton's margin may rise to: its floor plus the raise
+    /// allowance Y, so its write lateness stays within the `W_0 + Y` its
+    /// member flows publish.
+    ceiling: u64,
 }
 
 /// Why a schedule cannot be made.
@@ -145,6 +149,7 @@ impl<M: IndexMath> Schedule<M> {
             profile,
             floor,
             timing: floor,
+            ceiling: u64::MAX,
             budget: CATCH_UP_FLOOR_NS
                 .div_ceil(tick_ns)
                 .max(if continuous { 2 } else { 1 }),
@@ -165,6 +170,17 @@ impl<M: IndexMath> Schedule<M> {
         };
         self.span(&timing).ok_or(Error::Overflow)?;
         Ok(Schedule { timing, ..self })
+    }
+
+    /// Lets the margin rise by at most `raise` ns past its floor, the
+    /// booking's raise allowance.
+    pub fn allow_raise(&mut self, raise: u64) {
+        self.ceiling = self.floor.margin.saturating_add(raise);
+    }
+
+    /// The most the margin may rise to.
+    pub fn margin_ceiling(&self) -> u64 {
+        self.ceiling
     }
 
     /// The durations in force.

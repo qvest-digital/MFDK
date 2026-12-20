@@ -93,7 +93,8 @@ fn a_c_pull_loop_commits_a_rendered_tick_and_withholds_an_unrun_one() {
         id,
         label: "test".into(),
         group_hint: "test:audio".into(),
-        lateness: Some((48 * MS, 30 * MS)),
+        lateness: Some((48 * MS as i64, 30 * MS as i64)),
+        its_shift: Vec::new(),
         rate,
         essence: Essence::Audio { channels: 1 },
     };

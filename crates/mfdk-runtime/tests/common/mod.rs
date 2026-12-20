@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::kube::Memory;
+use mfdk_replica::observe::{Requirement, Timings};
 use mfdk_replica::report::UnitRecord;
 use mfdk_replica::store::{Identity, Store, store_bound};
 use mfdk_replica::witness::{self, Params, Witness};
@@ -202,6 +203,8 @@ impl Set {
             })
         };
         let descriptor = descriptor(self.class);
+        // From zero with no allowance: the leader enters no raise over the
+        // timings the tests enter by hand, some below TIMING.
         let setup = Setup {
             replica: &replica,
             descriptor: &descriptor,
@@ -223,6 +226,7 @@ impl Set {
                     ..Default::default()
                 })
             }),
+            timings: Timings::new(Requirement::default(), 20 * MS, true, 0),
         };
         Replica::start_on(tai, setup, var, &self.marker)
     }

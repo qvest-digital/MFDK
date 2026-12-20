@@ -490,6 +490,7 @@ mod tests {
             label: "in".into(),
             group_hint: "test:in".into(),
             lateness: None,
+            its_shift: Vec::new(),
             rate,
             essence,
         }

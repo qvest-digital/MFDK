@@ -300,7 +300,8 @@ fn def(id: String, essence: Essence, rate: Rate) -> FlowDef {
         id,
         label: "test".into(),
         group_hint: "test:out".into(),
-        lateness: Some((48 * MS, 30 * MS)),
+        lateness: Some((48 * MS as i64, 30 * MS as i64)),
+        its_shift: Vec::new(),
         rate,
         essence,
     }

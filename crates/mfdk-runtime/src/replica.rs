@@ -62,7 +62,7 @@ use mfdk_replica::kube::{Kube, Marker, Memory, Remedy};
 use mfdk_replica::leader::{Forward, Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
-use mfdk_replica::observe::{Requirement, derive as timing_for};
+use mfdk_replica::observe::{Requirement, Timings, derive as timing_for};
 use mfdk_replica::rejoin::Rejoin;
 use mfdk_replica::report::{Role, UnitRecord};
 use mfdk_replica::stamp::Lead;
@@ -228,6 +228,9 @@ pub struct Setup<'a> {
     pub authenticate: mfdk_api::Authenticate,
     /// What the API's view holds beside the state.
     pub fixed: api::Fixed,
+    /// The leader's observer of raises, from that timing and the
+    /// booking's raise allowance.
+    pub timings: Timings,
 }
 
 /// The exit of a replica error: its own code and message.
@@ -269,6 +272,12 @@ pub struct Replica {
     /// had moved on to a later tick, or the decider dropped the tick at its
     /// last instant with an output committed.
     pub committed_late: Arc<AtomicU64>,
+    /// Raises the leader entered only up to the allowance, `margin_ceiling`:
+    /// counted once each time the requirement first exceeds it.
+    pub raise_refused: Arc<AtomicU64>,
+    /// Whether the requirement the leader last observed exceeds the
+    /// allowance.
+    pub raise_capped: Arc<AtomicBool>,
     /// The fault record beside the store, which a fatal signal in the
     /// function's code writes before the process exits.
     pub record: &'static Record,
@@ -540,6 +549,8 @@ impl Replica {
         let rejoined = Arc::new(Mutex::new(None));
         let others = peers.iter().map(|p| (p.slot.clone(), p.log.clone()));
         let logs = others.chain([(slot.clone(), own_log.clone())]).collect();
+        let (raise_refused, raise_capped) =
+            (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
         let mut lead = Form {
             raft: raft.clone(),
             endpoint: joining.then(|| endpoint.clone()),
@@ -564,6 +575,9 @@ impl Replica {
             built: built.clone(),
             restamps: 0,
             first_heard: BTreeMap::new(),
+            timings: s.timings,
+            raise_refused: raise_refused.clone(),
+            raise_capped: raise_capped.clone(),
         };
         runtime.spawn(async move {
             loop {
@@ -588,6 +602,8 @@ impl Replica {
                 skew: skew(&s.timing),
             },
             committed_late: Arc::default(),
+            raise_refused: raise_refused.clone(),
+            raise_capped: raise_capped.clone(),
             record,
             recorded,
             keys,
@@ -1144,6 +1160,9 @@ struct Form {
     /// For each peer slot, the incarnation this leader has yet to add and
     /// when it first heard it, on its own clock: one entry per slot.
     first_heard: BTreeMap<String, (NodeId, u64)>,
+    timings: Timings,
+    raise_refused: Arc<AtomicU64>,
+    raise_capped: Arc<AtomicBool>,
 }
 
 impl Form {
@@ -1243,6 +1262,7 @@ impl Form {
             }
             return;
         }
+        self.raise().await;
         let membership = m.membership_config.membership().clone();
         let nodes: BTreeSet<NodeId> = membership.nodes().map(|(id, _)| *id).collect();
         let scaled_in: Vec<NodeId> = self.exchange.with(|c, _| c.leaving());
@@ -1296,6 +1316,44 @@ impl Form {
         let to = next_voters(&voters, &learners, &scaled_in, self.target, timing_known);
         if let Some(to) = to {
             let _ = self.raft.change_membership(to, false).await;
+        }
+    }
+}
+
+impl Form {
+    /// Enters the timing the engines' requirements raise to, up to the
+    /// allowance: the latest timing entered is the one raised from, so a
+    /// raise not yet in force is not entered again. The set's start checks
+    /// are not run again here; the allowance bounds the write lateness.
+    async fn raise(&mut self) {
+        let now = tai_now();
+        let latest = self
+            .commands
+            .get()
+            .observed()
+            .timing
+            .last()
+            .map(|(_, t)| *t);
+        let required = self.exchange.with(|c, now| c.requirements(now));
+        let seen = self.timings.observe(latest, &required, |_| true, now);
+        if seen.capped != self.raise_capped.swap(seen.capped, Ordering::Relaxed) && seen.capped {
+            self.raise_refused.fetch_add(1, Ordering::Relaxed);
+        }
+        let (Some(from), Some(to)) = (latest, seen.to) else {
+            return;
+        };
+        let entry = Entry {
+            e_ns: now,
+            floor_ns: now,
+            // One lead cap ahead, the longer of the two, so every voter
+            // knows it by its apply deadline.
+            body: Body::Timing {
+                timing: to,
+                apply_ns: now + from.cap.max(to.cap),
+            },
+        };
+        if let Ok(bytes) = entry.encode() {
+            let _ = self.raft.client_write(bytes).await;
         }
     }
 }

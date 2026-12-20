@@ -33,13 +33,21 @@ covers them, the newest the pending queue takes on the hard-rt host and
 every one the clock thread withholds on the pull host. A fresh start
 runs first the first tick due at least the build lead after now.
 
-Each output publishes its write lateness in its flow's IS-04 tags: W,
-`M + K + D + w` for a replica and `M + K + C + J` for a singleton, and E,
-`M + K`, the earliest an on-time member commits. Both are built from the
-declared floor the schedule is made with: M at its floor, the declared
-C, and the declared J or 0. A measured jitter or an adapted margin moves
-the instants of the ticks, never W or E, so every replica writes the same
-tags, and the tags are not compared when a writer finds its flow exists.
+Each output publishes its write lateness in its member flow's
+definition: W, `M + K + D + w` for a replica and `M + K + C + J` for a
+singleton, and E, `M + K`, the earliest an on-time member commits. Both
+are built from the declared floor the schedule is made with: M at its
+floor, the declared C, and the declared J or 0. The definition is
+written once, so the W it carries is that starting W plus the booking's
+raise allowance Y (`timing.raiseMs`), which stays true for the booking's
+life. A raise of the timing in force enters only as far as W stays
+within it: a replica's leader raises w first, then M, and a singleton's
+margin rises at most Y past its floor. The rest is refused and counted
+in `mfdk_replica_raise_refused_total{field="margin_ceiling"}`;
+`mfdk_replica_raise_capped` is 1 while the requirement exceeds the
+allowance. The set runs on at the values in force, and an input that
+arrives later than they allow fills. The tags are not compared when a
+writer finds its flow exists.
 
 ## Threads and rings
 

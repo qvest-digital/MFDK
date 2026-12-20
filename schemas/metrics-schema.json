@@ -286,6 +286,26 @@
       "since": "0.1.0"
     },
     {
+      "name": "mfdk_replica_raise_refused_total",
+      "type": "counter",
+      "unit": "",
+      "help": "Raises of the timing the leader entered only up to the raise allowance, each time the requirement first exceeds it",
+      "labels": {"field": ["margin_ceiling"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
+      "name": "mfdk_replica_raise_capped",
+      "type": "gauge",
+      "unit": "",
+      "help": "1 while the timing the leader last observed the engines require exceeds the raise allowance",
+      "labels": {"field": ["margin_ceiling"]},
+      "profiles": ["singleton", "lockstep", "2w"],
+      "stability": "stable",
+      "since": "0.1.0"
+    },
+    {
       "name": "mfdk_replica_departure_gate_timeouts_total",
       "type": "counter",
       "unit": "",

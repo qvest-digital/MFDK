@@ -136,6 +136,10 @@ pub enum Report {
     /// A singleton's margin rose to `margin` ns for input `input`, opened
     /// at its flow's rate ([`InputSpec::margin`]).
     Margin { input: usize, margin: u64 },
+    /// Input `input` needs a singleton margin of `margin` ns, past its
+    /// floor plus the raise allowance: the margin rose only to there, and
+    /// the input fills while late (`margin_ceiling`).
+    MarginCeiling { input: usize, margin: u64 },
 }
 
 /// Why a lane stopped.
@@ -1983,9 +1987,9 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
 
     /// Takes the flow input `i` opened at `now` and hands back what it
     /// replaces. A continuous input raises a singleton's margin to the one
-    /// it needs at the flow's rate, which the ticks from the next on are
-    /// due by; a discrete input's rate, the domain's, was known when the
-    /// schedule was made.
+    /// it needs at the flow's rate, up to the schedule's ceiling, which the
+    /// ticks from the next on are due by; a discrete input's rate, the
+    /// domain's, was known when the schedule was made.
     fn attach(&mut self, i: usize, opened: Opened<'d, 'l>, now: u64) {
         let need = opened.margin;
         let continuous = !self.inputs[i].spec.format.discrete();
@@ -1994,8 +1998,15 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
                 self.links.hand_back(Spent::Slot(spent));
             }
         }
-        if continuous
-            && self.schedule.profile() == Profile::Singleton
+        let singleton = continuous && self.schedule.profile() == Profile::Singleton;
+        if singleton && need > self.schedule.margin_ceiling() {
+            self.report(Report::MarginCeiling {
+                input: i,
+                margin: need,
+            });
+        }
+        let need = need.min(self.schedule.margin_ceiling());
+        if singleton
             && need > self.schedule.timing().margin
             && self.schedule.raise_margin(need).is_ok()
         {
