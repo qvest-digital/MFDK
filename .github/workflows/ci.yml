@@ -928,8 +928,8 @@ jobs:
       local-registry: true
 
   # The refusals of function-release.yml's setup and publish scripts: a
-  # platform without a runner, a missing image, an image of another
-  # platform. None tags anything.
+  # platform without a runner, an image outside ghcr.io, a missing image,
+  # an image of another platform. None tags anything.
   release-refusals:
     needs: changes
     if: needs.changes.outputs.builder == 'true'
@@ -938,7 +938,7 @@ jobs:
     env:
       CRANE_VERSION: v0.22.1
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: crane
         run: |
           set -eu
@@ -952,7 +952,7 @@ jobs:
         run: |
           docker run -d --name release-registry -p 127.0.0.1:5000:5000 \
             registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
-          REGISTRY=localhost:5000 images/release-test.sh
+          REGISTRY=localhost:5000 images/release_test.sh
 
   # A plain helm install of the chart release-test pushed, pulled with its
   # image from the registry it pushed to: ready when its StatefulSets have

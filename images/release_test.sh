@@ -31,6 +31,11 @@ echo 'ARG BUILDER=b' > "$t/fn/Dockerfile"
 (cd "$t/fn" && refuses "a platform without a runner" "no runner for linux/riscv64" "$plan" \
   IMAGE= BUILDER= VERSION=1 LOCAL=true GITHUB_REPOSITORY=o/r GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main)
 
+# An image repository the workflow does not sign in to.
+echo '{"function":{"name":"x"},"platforms":{"values":["linux/amd64"]}}' > "$t/fn/mfdk.descriptor.json"
+(cd "$t/fn" && refuses "an image outside ghcr.io" "registry.example.com/x is not on ghcr.io" "$plan" \
+  IMAGE=registry.example.com/x BUILDER= VERSION=1 LOCAL=false GITHUB_REPOSITORY=o/r GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main)
+
 # One image per arch, built by crane.
 tar -cf "$t/empty.tar" -T /dev/null
 for arch in amd64 arm64; do

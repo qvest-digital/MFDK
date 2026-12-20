@@ -43,10 +43,10 @@ are `index`, the index as `<image>@<digest>`, `chart`,
   checksum, builds the index over those digests and checks it, and only
   then tags it `<image>:<version>`. It fails, before any tag, when an
   image is missing, an image's platform is not the one it was built for,
-  or the index does not list exactly the declared platforms. It then runs `mfdk-render` in the builder with
-  the index as the image and the builder's library chart, packages the
-  chart with `helm package` and pushes it with `helm push` to
-  `oci://<image>/charts`.
+  or the index does not list exactly the declared platforms. It then
+  runs `mfdk-render` in the builder with the index as the image and the
+  builder's library chart, packages the chart with `helm package` and
+  pushes it with `helm push` to `oci://<image>/charts`.
 
 ```sh
 helm install <release> oci://<image>/charts/<function> --version <version>
@@ -77,5 +77,14 @@ and the chart to a registry on `localhost:5000` and uploads its storage.
 containerd at it for `localhost:5000`, and runs `helm install` of the
 pushed chart with its default mode, an MXL volume and a flow per output.
 It passes when the release's StatefulSets have rolled out and its pods
-are ready. Both run where the `builder` job runs, and on every
-release-please PR.
+are ready.
+
+`release-refusals` runs `images/release_test.sh`, which runs the
+workflow's own `setup` and `publish` scripts against a registry on
+`localhost:5000`: a platform without a runner, an image outside
+ghcr.io, a missing image and an image of another platform, none of
+which tags anything, and the index of both platforms, tagged with the
+version only.
+
+All three run where the `builder` job runs, and on every release-please
+PR.
