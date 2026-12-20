@@ -514,6 +514,9 @@ no version                          -> no pin: a content-affecting
 `#[mfdk::function]` emits the test `mfdk_descriptor_is_current`. It runs
 `describe` twice and refuses a declaration that differs between the two
 calls, then compares the descriptor and the lock with the files in the
-crate's directory, byte for byte. A stale file fails with one line per
-differing entry: `+` only in the new descriptor, `-` only in the old,
-`~` in both. `MFDK_BLESS=1 cargo test` writes both files.
+crate's directory, byte for byte. A stale descriptor fails with
+`<path> is stale; MFDK_BLESS=1 cargo test rewrites the descriptor and
+the lock:` and one line per differing entry: `+` only in the new
+descriptor, `-` only in the old, `~` in both. A stale lock beside a
+current descriptor fails with the same message for the lock, and no
+entry lines. `MFDK_BLESS=1 cargo test` writes both files.

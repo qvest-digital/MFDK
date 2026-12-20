@@ -47,7 +47,8 @@ builder the CI runs in: [A builder for CI](#a-builder-for-ci).
 The builder image carries `mfdk`, built from the commit the image is
 built from, so `mfdk new` run there pins that commit. Cargo fetches the
 MFDK from GitHub at that commit wherever the scaffold builds, so the
-commit is one GitHub holds.
+commit is one GitHub holds. [Upgrade the MFDK](../guides/upgrade.md) moves
+a scaffold to a newer commit.
 
 The identity is git's configuration where `mfdk new` runs; the new
 repository has no configuration of its own, so its commit takes the
