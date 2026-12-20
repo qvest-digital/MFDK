@@ -309,6 +309,7 @@ type Marked = Arc<Mutex<Result<Starting, Unmarked>>>;
 /// where it finds no bootstrap marker: `None` until it asks, then the
 /// read once the supervisor gave one ([`Replica::read_inputs`]).
 type Asked = Arc<Mutex<Option<Option<Starting>>>>;
+
 /// The bootstrap marker's create, carrying the set's starting values:
 /// whether it created it.
 type Claim = std::pin::Pin<Box<dyn Future<Output = std::io::Result<bool>> + Send>>;
@@ -318,6 +319,37 @@ type Claim = std::pin::Pin<Box<dyn Future<Output = std::io::Result<bool>> + Send
 struct Boot {
     claim: Claim,
     alone: BTreeMap<NodeId, Member>,
+}
+
+#[derive(Debug, PartialEq)]
+enum FirstStart {
+    Wait,
+    Initialise,
+    Rejoin(&'static str, &'static str),
+}
+
+// Only poll the marker create once every slot has ruled out a live set.
+async fn first_start(
+    record: &mfdk_replica::store::RestartRecord,
+    epoch: Option<u64>,
+    grouped: bool,
+    all_heard: bool,
+    claim: &mut Claim,
+) -> std::io::Result<FirstStart> {
+    use FirstStart::*;
+    Ok(if record.heard_group > 0 || epoch.is_some() {
+        Rejoin("group", "slot 0 heard a group epoch at its first start")
+    } else if record.vote.is_some() {
+        Rejoin("vote", "slot 0 holds a vote and waits for a proposal")
+    } else if grouped || !all_heard {
+        // A report may arrive after the restart rules ran. Give the
+        // next period a turn to persist the group epoch before exit.
+        Wait
+    } else if claim.await? {
+        Initialise
+    } else {
+        Rejoin("marker", "slot 0 found the bootstrap marker present")
+    })
 }
 
 /// Why a read of the bootstrap marker gave no starting values.
@@ -1508,41 +1540,42 @@ impl<M: Marker + Send + Sync> Form<M> {
     /// set whose marker is gone never gets a second group beside the one
     /// that lives. Returns the boot while some slot is unheard, or heard
     /// in a group the record does not hold yet.
-    async fn boot(&mut self, boot: Boot) -> Option<Boot> {
+    async fn boot(&mut self, mut boot: Boot) -> Option<Boot> {
         let record = self.store.record().unwrap_or_default();
-        let held =
-            record.heard_group > 0 || record.vote.is_some() || self.store.group_epoch().is_some();
-        // A report that arrived after the rules' period: the next period
-        // folds its group epoch into the record, which the start after an
-        // exit reads.
         let latest = self.exchange.latest();
         let grouped = latest.values().any(|l| l.standing.group_epoch.is_some());
-        if !held && (grouped || latest.len() + 1 < self.target) {
-            return Some(boot);
-        }
-        let why = match held {
-            true => "slot 0 heard a group epoch at its first start: it joins that group",
-            false => match boot.claim.await {
-                Ok(true) => match self.initialise(record.heard, boot.alone).await {
-                    Ok(()) => return None,
-                    Err(e) => {
-                        self.stop(e);
-                        return None;
-                    }
-                },
-                Ok(false) => "slot 0 found the bootstrap marker present: it joins the set",
-                Err(e) => {
-                    self.stop(Exit::error(format!("bootstrap marker: {e}")));
+        let decision = first_start(
+            &record,
+            self.store.group_epoch(),
+            grouped,
+            latest.len() + 1 >= self.target,
+            &mut boot.claim,
+        )
+        .await;
+        match decision {
+            Ok(FirstStart::Wait) => return Some(boot),
+            Ok(FirstStart::Initialise) => {
+                if let Err(e) = self.initialise(record.heard, boot.alone).await {
+                    self.stop(e);
+                }
+            }
+            Ok(FirstStart::Rejoin(cause, why)) => {
+                if let Err(e) = self
+                    .store
+                    .update(|r| *r.rejoins.entry(cause.into()).or_default() += 1)
+                {
+                    self.stop(exit(e));
                     return None;
                 }
-            },
-        };
-        log::log(
-            events::REPLICA_REJOIN,
-            &format!("rejoin: {why}"),
-            json!({"cause": why}),
-        );
-        self.stop(exit(Error::Restarted(why)));
+                log::log(
+                    events::REPLICA_REJOIN,
+                    &format!("rejoin: {why}"),
+                    json!({"cause": cause}),
+                );
+                self.stop(exit(Error::Restarted(why)));
+            }
+            Err(e) => self.stop(Exit::error(format!("bootstrap marker: {e}"))),
+        }
         None
     }
 
@@ -1554,10 +1587,10 @@ impl<M: Marker + Send + Sync> Form<M> {
         alone: BTreeMap<NodeId, Member>,
     ) -> Result<(), Exit> {
         let epoch = mfdk_replica::epoch_above(heard, mfdk_replica::draw());
-        self.store.take_epoch(epoch).map_err(exit)?;
         // The guard passed: no group epoch heard and no vote, so no bar
-        // and no floor.
+        // and no floor. Fence incoming calls before changing the store.
         self.epochs.set(Some(epoch), 0, 0);
+        self.store.take_epoch(epoch).map_err(exit)?;
         if !self.built.load(Ordering::Acquire) {
             self.exchange.with(|c, _| c.set_built(true, false));
             self.built.store(true, Ordering::Release);
@@ -2649,6 +2682,65 @@ mod tests {
     use mfdk_rt::schedule::Profile;
     use mfdk_time::Harness;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn first_start_waits_for_reports_before_creating_the_marker() {
+        use FirstStart::*;
+        let record = Default::default();
+        let mut claim: Claim = Box::pin(async { Ok(true) });
+        assert_eq!(
+            first_start(&record, None, false, false, &mut claim)
+                .await
+                .unwrap(),
+            Wait
+        );
+        assert_eq!(
+            first_start(&record, None, true, true, &mut claim)
+                .await
+                .unwrap(),
+            Wait
+        );
+        assert_eq!(
+            first_start(&record, None, false, true, &mut claim)
+                .await
+                .unwrap(),
+            Initialise
+        );
+    }
+
+    #[tokio::test]
+    async fn first_start_rejoins_on_a_vote_without_reporting_a_group() {
+        let record = mfdk_replica::store::RestartRecord {
+            vote: Some(mfdk_replica::report::Ballot {
+                epoch: 1,
+                proposer: 2,
+            }),
+            ..Default::default()
+        };
+        let mut claim: Claim = Box::pin(async { panic!("created a marker") });
+        assert!(
+            matches!(first_start(&record, None, false, true, &mut claim).await.unwrap(),
+            FirstStart::Rejoin("vote", why) if why.contains("vote"))
+        );
+    }
+
+    #[tokio::test]
+    async fn first_start_rejoins_on_an_admitted_epoch_or_a_lost_marker_race() {
+        let record = Default::default();
+        let mut claim: Claim = Box::pin(async { Ok(false) });
+        assert!(matches!(
+            first_start(&record, Some(1), false, true, &mut claim)
+                .await
+                .unwrap(),
+            FirstStart::Rejoin("group", _)
+        ));
+        assert!(matches!(
+            first_start(&record, None, false, true, &mut claim)
+                .await
+                .unwrap(),
+            FirstStart::Rejoin("marker", _)
+        ));
+    }
 
     // An upstream's published W of 30 ms requires W + 2g + J_w + 2 ms
     // plus an ordered merge's 20 ms at g 6 ms, 64.2 ms, less the content offset at the input's rate: one

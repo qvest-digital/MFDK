@@ -319,7 +319,7 @@ first, waiting up to 120 s for one not there yet, its start held
 absent then taking none and any other absent input its configured or
 default floor. Slot 0 creates the bootstrap marker carrying that
 timing, enters it as the first timing entry and adds no learner before
-it is in the log. Every other start takes the starting timing from the
+it is in the log. Every start takes the starting timing from the
 log, and waits for it, before its schedule and member flows exist: its
 member flows publish W and E from it, its lane starts at the margin in
 force, and the leader's raises and lowerings are bounded by it. Its
@@ -382,27 +382,22 @@ write, and each write waits at most 100 ms, so it holds a SIGTERM up by
 one write at most. A draining engine reports itself not ready to its
 peers.
 
-Slot 0 on an empty store reads the bootstrap marker, the ConfigMap
-`MFDK_MARKER` names. Finding none, it waits in no configuration until
-it has heard every other slot since that slot's contact last broke,
-then creates the marker and starts the set only if it created it.
-Hearing a slot in a group, or finding the marker created meanwhile, it
-starts nothing and exits 75; its restart record keeps the group epoch
-heard, so started again on that store it waits as below. A set whose
-marker was deleted while it runs so never gets a second group beside
-it. Finding the marker present, as on a store emptied in place when
-full before the exit 70, on a store a rejoin emptied before the exit
-75, or on a new volume, it does not start a second set of its own. Nor
-does slot 0 whose restart record holds a ballot, which it cast in
-restart empty after the set started, or a group epoch heard: it does
-not request the marker. Either way it logs `replica.restart_wait`,
-withholds every tick, and waits in no configuration until the set adds
-it, as it adds any fresh slot, or restart empty forms a new group
-([replication](replication.md#restart-empty)). Outside a cluster no
-marker outlives the process, so slot 0 on an empty store holding no
-ballot and no group epoch heard always starts the set once it heard
-every other slot. A failed request for the marker ends the start with
-exit 1.
+Slot 0 on an empty store checks the bootstrap marker named by
+`MFDK_MARKER`. If the marker is absent, slot 0 waits for a report from
+every other slot since contact with that slot last broke. Only when
+none reports a group epoch can slot 0 create the marker and start the
+set. Without all the reports it stays unready and writes no member flow.
+
+If slot 0 hears a group epoch, casts a vote or loses the race to create
+the marker during that wait, it exits 75 with its store intact. On the
+next start a vote keeps it waiting for a proposal and a group epoch lets
+it join the live set even if the marker is gone. A marker already present
+at startup also prevents a second start of the set. In each case slot 0
+logs `replica.restart_wait` and withholds every tick until the set adds
+it or restart empty forms a new group
+([replication](replication.md#restart-empty)). Outside a cluster no marker
+outlives the process. A failed request for the marker at first start
+ends the start with exit 1.
 
 The marker belongs to one instance of the function. It records the UID
 of the release's config ConfigMap, `MFDK_CONFIG_MAP`, which every

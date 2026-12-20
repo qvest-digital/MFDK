@@ -393,8 +393,10 @@ fn read(group: Option<u64>, logged: bool) -> (Option<u64>, bool) {
 
 /// The causes the restart record counts a rejoin by exit 75 under: rule
 /// 5's fresh incarnation, rule 6's newer group epoch, rule 4's formed
-/// proposal and a diverged engine's resync.
-pub const CAUSES: [&str; 4] = ["fresh", "leave", "form", "diverged"];
+/// proposal, a diverged engine's resync and first-start decisions.
+pub const CAUSES: [&str; 7] = [
+    "fresh", "leave", "form", "diverged", "group", "vote", "marker",
+];
 
 /// A designed rejoin: logged with its rule before the voter exits 75 and
 /// starts again on its emptied store.

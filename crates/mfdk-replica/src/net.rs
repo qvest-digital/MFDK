@@ -299,9 +299,8 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// Returns the endpoint and the receiving end of its refusals. `joining`
-    /// says whether this replica is joining the set, as a new pod does, or
-    /// runs in it, as the voter that formed the set and a restarted
-    /// container do. A peer's refusal is reported once, and again only
+    /// stays true for a fresh replica until it joins or initialises the
+    /// set. A peer's refusal is reported once, and again only
     /// after a connection to it succeeded.
     ///
     /// ```

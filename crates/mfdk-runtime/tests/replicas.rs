@@ -451,6 +451,19 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
     let started = Instant::now();
     let first = set.engine(0, [7; 32]).unwrap();
     let others: Vec<Replica> = (1..3).map(|k| set.engine(k, [8; 32]).unwrap()).collect();
+    // As at startup, keep the lane closed until the log gives its timing.
+    while first
+        .commands
+        .timeline()
+        .lock()
+        .unwrap()
+        .observed()
+        .starting
+        .is_none()
+    {
+        assert!(started.elapsed() < STUCK, "no starting timing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut lane = fences(std::slice::from_ref(&first));
     let mut tick = 0;
     leading(std::slice::from_ref(&first), || {
@@ -459,6 +472,19 @@ fn slot_0_restarted_on_its_emptied_store_never_starts_a_set_alone() {
             tick += 1;
         }
     });
+    let metrics = first.raft.metrics().borrow().clone();
+    assert_eq!(
+        metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect::<Vec<_>>(),
+        [first.id]
+    );
+    assert!(
+        !first.exchange.with(|c, at| c.booked_majority(at)),
+        "ready before promotion"
+    );
     let took = started.elapsed();
     drop(lane);
 
@@ -1142,6 +1168,7 @@ fn slot_0_hearing_a_group_at_a_first_start_joins_it() {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(exit.code, UNREACHABLE, "{}", exit.message);
+    assert_eq!(zero.store.record().unwrap().rejoins.get("group"), Some(&1));
     assert_eq!(zero.store.group_epoch(), None);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let found = runtime.block_on(set.marker.read()).unwrap();

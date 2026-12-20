@@ -570,117 +570,77 @@ fn a_two_plus_witness_set_runs() {
     set.run();
 }
 
-// Slot 0 forms a group of one, leads it and commits alone, in majority
-// contact of that configuration. Started without the other booked
-// voters, at N = 3 and at 2 + W, it stays unready while it commits: a
-// voter turns ready only in contact with a majority of the booked voters.
+// Without reports from the other slots, slot 0 cannot rule out a live set.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
-fn a_lone_first_engine_stays_unready_while_it_commits() {
-    // SAFETY: the path holds the domain runtime's libmxl.
-    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+fn slot_0_alone_stays_unready_and_writes_no_member_flow() {
     for (name, engines, witness) in [("lone-n3", 3, false), ("lone-2w", 2, true)] {
-        // A stall past the catch-up budget ends the replica. Only that
-        // exit warrants another attempt, with a fresh group of one.
-        assert!(
-            (0..3).any(|attempt| {
-                let set = Set::new(&format!("{name}-{attempt}"), engines, witness);
-                lone_engine_produces(&libmxl, &set, name)
-            }),
-            "{name}: three exits past the catch-up budget"
-        );
+        let set = Set::new(name, engines, witness);
+        let mut child = set.engines[0]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = lines(&mut child);
+        let mut children = process::Engines(vec![(child, said)]);
+        let (child, said) = &mut children.0[0];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ops = loop {
+            let line = said
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("no ops listener line");
+            assert_ne!(line, "mfdk: ready", "{name}");
+            if let Some(addr) = line.strip_prefix("mfdk: ops listener on ") {
+                break addr.to_owned();
+            }
+        };
+        let member = member_flow_id(FLOW, 0);
+        let flow = set.dir.join("mxl").join(format!("{member}.mxl-flow"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            assert_eq!(
+                process::ops_response(&ops, "/readyz").unwrap().0,
+                503,
+                "{name}"
+            );
+            assert!(!flow.try_exists().unwrap(), "{name}: member flow published");
+            thread::sleep(Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!said.iter().any(|line| line == "mfdk: ready"), "{name}");
     }
 }
 
-fn lone_engine_produces(libmxl: &Libmxl, set: &Set, name: &str) -> bool {
-    let mut child = set.engines[0]
-        .command()
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let lines = lines(&mut child);
-    let mut engines = process::Engines(vec![(child, lines)]);
-    let (child, lines) = &mut engines.0[0];
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let ops = loop {
-        let l = lines.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        let l = l.expect("no ops listener line");
-        assert_ne!(l, "mfdk: ready", "{name}");
-        if let Some(addr) = l.strip_prefix("mfdk: ops listener on ") {
-            break addr.to_owned();
-        }
+// A replacement with no marker or store learns the epoch from the live
+// set. The restart must keep that record so the next start can join.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn slot_0_restarts_to_join_the_group_it_heard() {
+    let set = Set::new("rejoin-zero", 3, false);
+    let (mut engines, _) = set.start();
+    let (child, said) = &mut engines.0[0];
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::remove_dir_all(set.dir.join("0")).unwrap();
+    let spawn = || {
+        set.engines[0]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
     };
-    let domain = Domain::open(libmxl, &set.dir.join("mxl")).unwrap();
-    let member = member_flow_id(FLOW, 0);
-    let mut reader = None;
-    let mut first = None;
-    let failure = loop {
-        if child.try_wait().unwrap().is_some() {
-            break Some("engine exited".to_owned());
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{name}: no progress while producing, first commit {first:?}"
-        );
-        thread::sleep(Duration::from_millis(10));
-        if reader.is_none() {
-            reader = domain
-                .reader(&member, Format::Data, Rate::new(50, 1).unwrap())
-                .ok();
-        }
-        let Some(r) = &reader else { continue };
-        let head = r.head().unwrap();
-        // A withheld tick is INVALID. Require two distinct commits and
-        // a readiness evaluation on a producing lane, irrespective of rate.
-        if r.grain(head).is_err() || head <= *first.get_or_insert(head) {
-            continue;
-        }
-        let body = match process::ops_response(&ops, "/status") {
-            Ok((200, body)) => body,
-            Ok((code, _)) => panic!("{name}: /status returned {code}"),
-            Err(e) => break Some(format!("/status: {e}")),
-        };
-        let status: serde_json::Value = serde_json::from_str(&body).unwrap();
-        if status["lifecycle"] != "producing" {
-            continue;
-        }
-        match process::ops_response(&ops, "/readyz") {
-            Ok((503, _)) => break None,
-            Ok((code, _)) => panic!("{name}: /readyz returned {code}"),
-            Err(e) => break Some(format!("/readyz: {e}")),
-        }
-    };
-    if let Some(error) = &failure {
-        // The listener can close just before a catch-up exit. Wait for
-        // that exit without issuing another request.
-        let until = Instant::now() + Duration::from_millis(100);
-        while child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < until, "{name}: {error}");
-            thread::sleep(Duration::from_millis(10));
-        }
-    } else {
-        child.kill().unwrap();
-    }
-    let status = child.wait().unwrap();
-    let said = lines.iter().collect::<Vec<_>>().join("\n");
+    *child = spawn();
+    *said = lines(child);
+    assert_eq!(wait(child, Duration::from_secs(10)), Some(75));
+    let text = said.iter().collect::<Vec<_>>().join("\n");
     assert!(
-        !said.lines().any(|l| l == "mfdk: ready"),
-        "{name}: {failure:?}\n{said}"
+        text.contains("mfdk: exit 75: rejoin: slot 0 heard a group epoch"),
+        "{text}"
     );
-    let Some(failure) = failure else {
-        assert_eq!(
-            std::os::unix::process::ExitStatusExt::signal(&status),
-            Some(libc::SIGKILL),
-            "{name}: {status}: {said}"
-        );
-        return true;
-    };
-    assert!(
-        past_budget(status.code(), &said, false, false),
-        "{name}: {failure}: {status}: {said}"
-    );
-    eprintln!("{name}: {failure}: {said}");
-    false
+    *child = spawn();
+    *said = lines(child);
+    wait_for(said, "mfdk: ready");
 }
 
 // An engine whose store belongs to a booking of another config hash, the
