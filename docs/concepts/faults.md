@@ -35,8 +35,9 @@ mfdk-describe refuses to build with `panic = "abort"`, which CI checks.
 The offline harness and golden mode take a panic in `reduce` as a fault
 too: the run ends with `Error::Fault`, naming the command's index
 ([Golden rows](goldens.md#golden-mode)). The replay thread of a join
-catches a panic in `process` and halts the copy's commands at that
-tick, as the decider halts the set's for a panic on the tick thread
+catches a fault in `reduce`, `derive` or `process` of its copy, and
+fails the join attempt at that tick: the set may not share the fault,
+so the next attempt takes a core past it
 ([Joins](joins.md#the-replay-thread-and-the-hand-off)).
 
 ## The fault record
@@ -57,15 +58,13 @@ so the reducer can halt on the record before deriving again.
 | start thread | a replica or a singleton | first `derive` of the loaded state |
 | reducer thread | a replica or a singleton | `reduce`, `derive` |
 | tick thread | a hard-rt domain | `process` |
-| pull thread | a soft-rt pull domain | each tick it holds, from `Puller::next_tick` to its commit |
+| pull thread | a soft-rt pull domain | each `PullTick::run` call, the function's work on a tick |
 | replay thread | a class-3 join | `reduce` and `derive` of its copy of the commands, `process`, each flagged `replay` |
 
-The pull thread's entry covers all of the function's work on a tick, a
-device's submit and finish as well as `process`, and a panic
-`PullTick::run` catches is written to the record before the host exits.
-`next_tick` hands out no tick the reducer halted, so a restart halted at
-a tick runs none of the function's code on it. Code on the pull thread
-while it holds no tick, its set-up among it, and threads a function or a
+A panic `PullTick::run` catches is written to the record before the
+host exits, as a fatal signal is, so a restart halts there; a failed
+write is said once on stderr. Code on the pull thread outside `run`, its
+set-up and the code between ticks among it, and threads a function or a
 library starts are not recorded.
 
 The caller takes these steps:
@@ -220,11 +219,15 @@ ran that call, or voided a crash it shared. Its record halts nothing, the
 joiner's live reducer included. The next join attempt asks for a core
 past the record's tick (`class3::core_request`), so its copy starts after
 that tick, does not run the call again, and takes its halts from the log
-and the core, as its donor does:
+and the core, as its donor does. A fault the replay thread catches, in
+`reduce`, `derive` or `process`, fails the attempt the same
+way (`join::Failed::Fault`). Where the set shared the fault, its donors
+halt there, so the core past it carries the set's outcome:
 
 ```text
 replay thread dies in a call for tick k -> record: the call at k, replay
 restart -> Recorded::halts is None: nothing halts
+replay thread catches a fault at tick k -> the attempt fails: Fault { at: k }
 next attempt -> CoreRequest { horizon: max(the seed's, k + 1) }
              -> the core covers tick k, the copy replays from the tick after
 ```

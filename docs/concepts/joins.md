@@ -231,9 +231,10 @@ sequenceDiagram
     end
 ```
 
-- **Faults.** A panic in `process` is taken as the tick thread takes
-  it: the copy's commands halt at that tick, as the decider halts the
-  set's (`Replay::ran`), and the state goes on as the panic left it.
+- **Faults.** A panic in `process` fails the attempt at that tick
+  (`replay::End::Fault`): the set may not share it, so the copy does not
+  go on with the state the panic left, and the next attempt takes a core
+  past the tick ([Faults](faults.md#the-fault-record)).
 - **Halts.** A tick the commands halt is not processed on the tick
   thread, so the replay reads its inputs but runs no `process` on it
   either (`replay::Log::halts`), and hands on the state the set holds.
@@ -330,8 +331,8 @@ flowchart LR
   copy of the command log (`class3::Reducing`) reduces the seed's state
   with the commands it takes and derives each tick's params from it,
   with the live reducer's `reducer::Reduction`, and takes no tick the
-  live reducer has not reduced through. A fault in `derive` halts the
-  copy's commands at its tick, as it halts the set's, and a fault Void
+  live reducer has not reduced through. A fault in `reduce` or `derive`
+  fails the attempt at its tick, as a panic in `process` does, and a fault Void
   that restores the state from before the fault is loaded into the copy
   as into the live reducer. The history reads the inputs through a
   libmxl instance of the replay's own, since an instance holds one
