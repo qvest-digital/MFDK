@@ -206,6 +206,7 @@ impl Set {
             replica: &replica,
             descriptor: &descriptor,
             timing: TIMING,
+            ahead_ns: 0,
             followed: Vec::new(),
             fixed: mfdk_runtime::replica::api::Fixed {
                 config: serde_json::json!({"level": 3}),

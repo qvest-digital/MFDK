@@ -263,19 +263,31 @@ each start exports from it, rises across the container's restarts, and
 
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.
-Its apply point is `2g + w` past that instant, and no earlier than one
-lead cap after the leader writes the entry, so the entry commits before
-any reducer steps the tick it names. Its start tick is the first tick
+Its apply point is `2g + w` past that instant, and no earlier than the
+booking's write-ahead (`timing.aheadMs`) plus the larger of one lead cap
+and `2g + w` after the leader writes the entry: the lead cap so the
+entry commits before any reducer steps the tick it names, ahead of the
+clock by the write-ahead, and `2g + w` so no index the old group wrote
+ahead lies at or past the start tick. Its start tick is the first tick
 that starts at or after that apply point. An engine whose reducer knows
 the entry by its step for the start tick withholds every tick before it
 and resets its lane there to the function's default state, since no
-member holds another to hand over
-([reducer](reducer.md#restart-empty)). One whose reducer knows it later
-resets nothing and joins like any joiner. A leader that finds the start
-tick `2g + w` past, itself unbuilt and no built peer to join from,
-writes the entry again with a new apply point, its lead doubled per
-restamp up to 64 lead caps. While the entry is pending, a command the
-leader stamps applies at its start tick or later, after the reset there.
+member holds another to hand over ([reducer](reducer.md#restart-empty)).
+One whose reducer knows it later resets nothing and joins like any
+joiner. A leader that finds the start tick `2g + w` past, itself unbuilt
+and no built peer to join from, writes the entry again with a new apply
+point, its lead doubled per restamp up to 64 lead caps. While the entry
+is pending, a command the leader stamps applies at its start tick or
+later, after the reset there. From the entry's append until the leader
+or an engine peer it hears reports itself built at or after the start
+tick, the leader stamps no command: one stamped before could apply
+before the reset an entry written again brings, which drops it after it
+was answered. A command waits so as long as in a leaderless window: past
+that bound its receiving replica answers it `not_applied`, and the
+client sends it again with the same key. Until a joiner takes the set's
+state, every engine of a function whose state is not unbounded reports
+itself built from its own start, so for such a function the hold ends at
+the start tick.
 
 An engine that knows the entry late is withheld until it joins when its
 function is class 3, as it is unbuilt until then. A class-1 engine runs

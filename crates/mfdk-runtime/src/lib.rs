@@ -607,6 +607,15 @@ struct ClockDomain {
 
 /// The descriptor's one clock domain at the booking's `values`, refused
 /// unless its execution is the entry point's `execution`.
+/// The booking's write-ahead, ns, from its resolved `timing`: `aheadMs`,
+/// none where the booking sets it 0 or not at all.
+fn ahead_ns(timing: &Value) -> u64 {
+    timing["aheadMs"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_mul(1_000_000)
+}
+
 fn clock_domain(descriptor: &Value, values: &Value, execution: &str) -> Result<ClockDomain, Exit> {
     let domains = descriptor["components"][0]["domains"]
         .as_object()
@@ -865,6 +874,7 @@ where
                 replica: r,
                 descriptor: &booking.descriptor,
                 timing,
+                ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
@@ -2416,6 +2426,19 @@ fn probed(probe: &mut Readiness, ready: bool, majority: bool, now: u64) -> bool 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // A Restart's start lies past the booking's write-ahead, which the
+    // resolved timing gives in ms: 5 s of it is past what a u32 of ns
+    // holds, and the largest a u32 of ms allows still converts.
+    #[test]
+    fn the_booked_write_ahead_reaches_the_replica_in_ns() {
+        assert_eq!(ahead_ns(&json!({"raiseMs": 1})), 0);
+        assert_eq!(ahead_ns(&json!({"aheadMs": 0})), 0);
+        assert_eq!(ahead_ns(&json!({"aheadMs": 40})), 40_000_000);
+        assert_eq!(ahead_ns(&json!({"aheadMs": 5000})), 5_000_000_000);
+        let most = u64::from(u32::MAX);
+        assert_eq!(ahead_ns(&json!({"aheadMs": most})), most * 1_000_000);
+    }
 
     use mfdk_rt::fault::Record;
     use mfdk_rt::halt::{HaltView, Halts};

@@ -260,6 +260,10 @@ pub struct Contact {
     known: Vec<Known>,
     committed: Option<LogId<NodeId>>,
     floor: Option<u64>,
+    /// The start of a `Restart` that holds commands: from when this voter
+    /// stores one until it or an engine peer it hears reports itself
+    /// built at or after that start.
+    restart: Option<u64>,
     estimate: Option<u64>,
     slack: Fixed<Slack, SLACK>,
     slack_dropped: u64,
@@ -364,6 +368,7 @@ impl Contact {
             known: Vec::with_capacity(KNOWN),
             committed: None,
             floor: None,
+            restart: None,
             estimate: None,
             slack: Fixed::new(),
             slack_dropped: 0,
@@ -824,6 +829,34 @@ impl Contact {
 
     pub fn floor(&self) -> Option<u64> {
         self.floor
+    }
+
+    /// Whether a `Restart` this voter stored holds commands at `now`: no
+    /// engine reported itself built at or after its start, neither this
+    /// voter nor an engine peer it hears, not held silent. A built report
+    /// from before the start is the old group's. A command stamped from
+    /// the `Restart`'s append on, before one is built, could apply before
+    /// the reset a `Restart` stamped again brings, which drops it after it
+    /// was answered, so the leader stamps none until one is built. Once
+    /// one is, the `Restart` holds nothing again.
+    pub fn restart_unbuilt(&mut self, now: u64) -> bool {
+        let Some(start) = self.restart else {
+            return false;
+        };
+        let built = (now >= start && self.own.built)
+            || self
+                .peers
+                .iter()
+                .filter(|p| p.rx_at >= start && !self.silent(p.id, now))
+                .any(|p| {
+                    p.last
+                        .as_ref()
+                        .is_some_and(|r| r.own.role == Role::Engine && r.own.built)
+                });
+        if built {
+            self.restart = None;
+        }
+        !built
     }
 
     /// Queues a slack record for the next period's reports. One that finds
@@ -1608,6 +1641,7 @@ impl Contact {
         self.raise_floor(e.floor_ns);
         if let crate::entry::Body::Restart { start_ns, .. } = e.body {
             self.raise_floor(start_ns);
+            self.restart = self.restart.max(Some(start_ns));
         }
         Some(e)
     }
@@ -1638,6 +1672,7 @@ impl Contact {
     pub fn restore(&mut self, observed: &crate::observe::Observed) {
         if let Some((_, _, start)) = observed.restarted {
             self.raise_floor(start);
+            self.restart = self.restart.max(Some(start));
         }
         for &(at, timing) in &observed.timing {
             let key = (at, 0);
@@ -4827,6 +4862,35 @@ mod tests {
         let mut c = Contact::new(1, Role::Engine, T);
         c.restore(&observed);
         assert_eq!(c.floor(), Some(500 * MS));
+    }
+
+    // A restored `Restart` holds the leader's commands, before its start
+    // and after it, until an engine peer it hears reports itself built.
+    #[test]
+    fn a_restored_restart_holds_until_an_engine_peer_reports_itself_built() {
+        let observed = crate::observe::Observed {
+            restarted: Some((crate::restart::Cause::MajorityLost, 0, 500 * MS)),
+            ..Default::default()
+        };
+        let mut c = Contact::new(1, Role::Engine, T);
+        c.set_config(config(&[&[1, 2, 3]]), &[]);
+        c.restore(&observed);
+        assert!(c.restart_unbuilt(400 * MS), "before its start");
+        assert!(c.restart_unbuilt(600 * MS), "after it");
+        let built = |seq| {
+            let mut r = report(2, seq, &[], None);
+            r.own.role = Role::Engine;
+            r.own.built = true;
+            r
+        };
+        // The old group's engine, built before the start.
+        c.fold(&built(1), 400 * MS, 400 * MS);
+        assert!(c.restart_unbuilt(400 * MS), "built before the start");
+        c.set_built(true, false);
+        assert!(c.restart_unbuilt(450 * MS), "this voter, before the start");
+        c.set_built(false, false);
+        c.fold(&built(2), 600 * MS, 600 * MS);
+        assert!(!c.restart_unbuilt(600 * MS), "an engine peer built since");
     }
 
     // An order committed above the snapshot reaches the core before the
