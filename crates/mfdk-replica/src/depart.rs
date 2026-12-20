@@ -470,6 +470,22 @@ pub struct Silence {
     lapsed: bool,
 }
 
+/// The length of a hand-over by silence in ns, for an
+/// `election_timeout_max` of `election_timeout_max_ms`: six of them. A
+/// follower campaigns at most two after the last message from a leader,
+/// the leader lease and an election timeout, and two later again once it
+/// saw a greater log in a lost campaign, so a successor's first campaign
+/// comes within four; a fifth covers a second campaign after one lost to
+/// a lease or a split vote, and a sixth the vote's round trip and a late
+/// timer.
+///
+/// ```
+/// assert_eq!(mfdk_replica::depart::hand_over(600), 3_600_000_000);
+/// ```
+pub fn hand_over(election_timeout_max_ms: u64) -> u64 {
+    6 * election_timeout_max_ms * 1_000_000
+}
+
 impl Silence {
     pub fn new(witness: bool) -> Silence {
         Silence {
@@ -903,7 +919,8 @@ mod tests {
     // it leads on, appending, for as long before it hands over anew.
     #[test]
     fn a_diverged_leaders_silence_lapses_after_a_hand_over() {
-        let h = 1_200 * MS;
+        let h = hand_over(crate::config().election_timeout_max);
+        assert_eq!(h, 3_600 * MS);
         let mut s = Silence::new(false);
         s.diverge(true);
         assert_eq!(s.lapse(0, h), None);
@@ -927,7 +944,7 @@ mod tests {
     // hand-over, the election on, and hand over anew after as long.
     #[test]
     fn a_departing_or_witness_leaders_silence_lapses_after_a_hand_over() {
-        let h = 1_200 * MS;
+        let h = hand_over(crate::config().election_timeout_max);
         let mut departing = Silence::new(false);
         departing.depart();
         for s in [&mut departing, &mut Silence::new(true)] {

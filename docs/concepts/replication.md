@@ -268,10 +268,16 @@ asks for a resync `Departure`, and the leader commits one through the
 departure gate ([departures](departures.md)) while the voters it hears
 other than that engine, itself, the witness and diverged voters
 included, are a majority of every set, since a diverged voter keeps its
-store and its vote, another engine of its key commits, and every other
-engine is heard, built and committing, or diverged and waiting for its
-own resync. An engine down, filling or withdrawn holds the resync, and
-so does one that departs for another cause: a pending roll goes first.
+store and its vote, another engine of its key commits, every other
+engine is heard, built and not filling, and committing, withdrawn, or
+diverged and waiting for its own resync, and every engine that reports
+its pod's revision reports the same one, the witness left out. A
+withdrawn engine keeps its store and its vote too, and resumes once the
+fresh incarnation commits beside the others, on the first unit equal to
+every committing peer's. An engine down, unbuilt or filling holds the
+resync, and so does one that departs for another cause: a pending roll
+goes first, and between a roll's steps, whose replaced pods report the
+new revision, no resync lands.
 The gate holds every other gated `Departure`, a roll's included, until
 the configuration swaps that slot's new incarnation in or removes the
 slot, so voters leave one at a time on every view. At the apply of its own

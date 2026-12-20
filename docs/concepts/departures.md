@@ -56,7 +56,12 @@ none, so it never scales in. A committed scale-in `Departure` puts its
 voter in `Contact::leaving`, which the leader passes to
 `membership::next` to remove voters in pairs. The voter stays there once
 removed, for as long as the voter holding the list runs, so no leader
-adds it back as a learner though `MFDK_PEERS` still names it.
+adds it back as a learner though `MFDK_PEERS` still names it. Once an
+unknown `Departure` committed, the leader reads `spec.replicas` as the
+classifier does, again each turn while the API does not answer, and puts
+the voter there too when its slot is at or above it: otherwise a
+scale-in the API missed at SIGTERM would stay outstanding and hold every
+later gated `Departure`.
 
 ## The gate
 
@@ -72,7 +77,9 @@ gated request --(none outstanding; a roll or unknown:
                  in contact; a resync: the voters heard
                  without it a majority of every set, a
                  donor commits, every other engine heard,
-                 built and committing or diverged)------> one Departure:
+                 built, not filling, and committing,
+                 withdrawn or diverged, every engine on
+                 one revision)--------------------------> one Departure:
                                                           witness first,
                                                           then lowest id
 the leader's own, while another voter asks -------------> waits
@@ -130,11 +137,14 @@ sequenceDiagram
 leaves the heartbeats to it while a hand-over runs. Its heartbeats come
 back on once another voter leads, or once no successor is left, one held
 silent counting as gone, until one catches up again. A silence that no
-other leader ended within three election timeouts at their longest (3 x
-`election_timeout_max`, 1.8 s) ends too, the election on again: a
-successor's first campaign can fall inside the leader lease, openraft's
-`election_timeout_max`, and be refused, so it wins on its next, and the
-third leaves the vote's round trip room. Then the leader leads on,
+other leader ended within six election timeouts at their longest (6 x
+`election_timeout_max`, 3.6 s) ends too, the election on again: a
+follower campaigns at most two after the last message from a leader,
+openraft's leader lease and an election timeout, and two later again
+once it saw a greater log in a lost campaign, so a successor's first
+campaign comes within four; the fifth covers a second campaign after one
+lost to a lease or a split vote, and the sixth the vote's round trip and
+a late timer. Then the leader leads on,
 appending, for as long before it hands over anew, so a successor that
 never campaigns leaves the set led.
 
