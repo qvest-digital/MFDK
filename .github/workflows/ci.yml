@@ -922,6 +922,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/function-release.yml
     with:
       version: 0.0.0-ci
@@ -935,8 +937,9 @@ jobs:
   # The refusals of function-release.yml's setup and publish scripts: a
   # platform without a runner, an image outside ghcr.io, a missing image,
   # an image of another platform. None tags anything.
+  # Also check a dropped command against the builder.
   release-refusals:
-    needs: changes
+    needs: [changes, builder]
     if: needs.changes.outputs.builder == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -953,7 +956,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           tar -xzf "$RUNNER_TEMP/crane.tgz" -C "$RUNNER_TEMP/bin" crane
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-images-amd64
+          path: ${{ runner.temp }}/mfdk-images
+      - name: Load the builder
+        run: for f in "$RUNNER_TEMP"/mfdk-images/*.tar; do docker load -i "$f"; done
       - name: Refusals
+        env:
+          BUILDER: mfdk-builder:host
         run: |
           docker run -d --name release-registry -p 127.0.0.1:5000:5000 \
             registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
@@ -966,6 +977,9 @@ jobs:
     needs: [release-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: read
     env:
       HELM_VERSION: v4.2.2
       KIND_VERSION: v0.33.0
@@ -1025,6 +1039,23 @@ jobs:
           done
           kubectl apply --server-side -f \
             "https://raw.githubusercontent.com/qvest-digital/mxl-k8s/$MXL_K8S_REF/config/crd/mxl.qvest-digital.com_mxlflowredundancysets.yaml"
+
+      # The attestations function-release.yml signed, read back for what
+      # the registry serves.
+      - if: needs.release-test.outputs.attested == 'true'
+        name: Verify the attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INDEX: ${{ needs.release-test.outputs.index }}
+          CHART: ${{ needs.release-test.outputs.chart }}@${{ needs.release-test.outputs.chart-digest }}
+        run: |
+          set -eu
+          for subject in "oci://$INDEX" "$CHART"; do
+            gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/function-release.yml"
+          done
+      - if: needs.release-test.outputs.attested != 'true'
+        run: echo "::notice::no attestations to verify, as in a pull request from a fork"
 
       - name: Install
         env:

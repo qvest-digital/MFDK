@@ -23,7 +23,7 @@ use crate::declare::Command;
 use crate::descriptor::sha256;
 use crate::family::Families;
 use crate::jcs;
-use crate::vocab::{Docs, VocabError};
+use crate::vocab::{Change, Docs, VocabError};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -369,6 +369,48 @@ fn output_depths(descriptor: &Value) -> Option<Value> {
         .map(|(name, d)| (name.clone(), d["depth"].clone()))
         .collect();
     (!depths.is_empty()).then(|| depths.into())
+}
+
+/// The highest change class the step from descriptor `old` to `new`
+/// reaches at the default values: `breaking` when the config hash of the
+/// defaults in the default mode differs, `key` when the key components
+/// or the `key` values of the defaults differ, else `roll`. An
+/// instance's own values, the members of its families and the extension
+/// pins of the lock are not compared.
+///
+/// ```
+/// use mfdk_describe::key::release_change;
+/// use mfdk_describe::vocab::Change;
+/// use serde_json::json;
+///
+/// let v1 = json!({
+///     "function": {"name": "gain", "computeVersion": 1},
+///     "parameters": {
+///         "gain": {"change": "key", "default": 0},
+///         "label": {"change": "roll", "default": ""},
+///     },
+///     "components": [{"profile": {"values": ["singleton"], "default": "singleton"}}],
+/// });
+/// let mut v2 = v1.clone();
+/// v2["parameters"]["label"]["default"] = json!("studio");
+/// assert_eq!(release_change(&v1, &v2), Change::Roll);
+/// v2["parameters"]["gain"]["default"] = json!(1);
+/// assert_eq!(release_change(&v1, &v2), Change::Key);
+/// v2["parameters"]["channels"] = json!({"change": "breaking", "default": 2});
+/// assert_eq!(release_change(&v1, &v2), Change::Breaking);
+/// ```
+pub fn release_change(old: &Value, new: &Value) -> Change {
+    let none = Families::default();
+    let defaults = json!({});
+    let hash = |d: &Value| config_hash(d, &defaults, &defaults, &Value::Null, &none);
+    let key = |d: &Value| (key_components(d), of_class(d, &defaults, "key"));
+    if hash(old) != hash(new) {
+        Change::Breaking
+    } else if key(old) != key(new) {
+        Change::Key
+    } else {
+        Change::Roll
+    }
 }
 
 #[cfg(test)]

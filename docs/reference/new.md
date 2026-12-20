@@ -103,7 +103,7 @@ the variable, which both cells and the `ci` job then run in.
 | `Dockerfile`, `.dockerignore` | the function's image: built in the builder image of the MFDK version for the target platform, its binary given `cap_ipc_lock` and `cap_sys_nice`, on the runtime image of that version; the build arguments `BUILDER` and `RUNTIME` name other images |
 | `.github/workflows/ci.yml` | a native cell per arch in the builder image running fmt and [`mfdk check`](check.md), uploading its report and native golden rows, and a job merging the cells' reports |
 | `.github/workflows/release-please.yml` | release-please on each push to `main`, with the token in the secret `RELEASE_PLEASE_TOKEN`, else `GITHUB_TOKEN`, whose release PR and tag start no workflow, so neither the PR's CI nor `release.yml` runs |
-| `.github/workflows/release.yml` | on a `v*` tag, the [function release](release.md) of the MFDK at the pin: the images, their index and the OCI chart; the variables `MFDK_BUILDER` and `MFDK_RUNTIME` override the default image tags for other commits |
+| `.github/workflows/release.yml` | on a `v*` tag, the [function release](release.md) of the MFDK at the pin: the images, their index and the OCI chart; the variables `MFDK_BUILDER` and `MFDK_RUNTIME` override the default image tags for other commits. The `notes` job appends the change class to the release notes |
 | `.github/release-please-*.json`, `renovate.json` | release-please, tags `v<version>`, and Renovate |
 | `rust-toolchain.toml` | the MFDK's toolchain |
 

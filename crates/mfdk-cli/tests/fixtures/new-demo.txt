@@ -158,10 +158,30 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     uses: qvest-digital/MFDK/.github/workflows/function-release.yml@0123456789abcdef0123456789abcdef01234567
     with:
       builder: ${{ vars.MFDK_BUILDER }}
       runtime: ${{ vars.MFDK_RUNTIME }}
+
+  # The change class from the previous release, in the release's notes.
+  notes:
+    needs: release
+    if: needs.release.outputs.change != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGE: ${{ needs.release.outputs.change }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body > "$RUNNER_TEMP/notes.md"
+          printf '\nChange class from the previous release: `%s`\n' "$CHANGE" >> "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
 ==> .dockerignore <==
 /.git
 /target

@@ -300,9 +300,10 @@ RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
     find . -type f -exec touch {} + \
  && test -n "$MFDK_SOURCE_REV" \
  && MFDK_SOURCE_REV=$MFDK_SOURCE_REV CARGO_TARGET_DIR=/target \
-      cargo +1.100.1 build --release --locked -p mfdk-cli --bin mfdk -p mfdk-chart --bin mfdk-render \
+      cargo +1.100.1 build --release --locked -p mfdk-cli --bin mfdk -p mfdk-chart --bin mfdk-render --bin mfdk-compare \
  && install -D -m 0755 /target/release/mfdk /out/bin/mfdk \
  && install -D -m 0755 /target/release/mfdk-render /out/bin/mfdk-render \
+ && install -D -m 0755 /target/release/mfdk-compare /out/bin/mfdk-compare \
  && mkdir -p /out/share \
  && cp -r chart/mfdk-chart /out/share/mfdk-chart
 RUN --mount=type=cache,id=mfdk-cargo-registry,target=/usr/local/cargo/registry \
@@ -345,6 +346,7 @@ RUN host=$(uname -m) \
  && ln -s "/opt/mfdk/sysroot/$host-unknown-linux-gnu/opt/mxl" /opt/mxl \
  && ln -s /opt/mfdk/bin/mfdk /usr/local/bin/mfdk \
  && ln -s /opt/mfdk/bin/mfdk-render /usr/local/bin/mfdk-render \
+ && ln -s /opt/mfdk/bin/mfdk-compare /usr/local/bin/mfdk-compare \
  && if [ "$TRIPLES" != "$host-unknown-linux-gnu" ]; then \
       ln -s "$other-unknown-linux-gnu" /opt/mfdk/sysroot/emulated; \
     else \
