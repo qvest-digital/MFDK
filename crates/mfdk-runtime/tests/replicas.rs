@@ -107,8 +107,13 @@ fn three_lockstep_engines_form_a_set() {
     // every other commits, and an engine between them commits on the
     // first's digest, so only while it holds the same entries unresolved
     // at the tick. Where every engine ranks the same, as when each learned
-    // the naming late and so ranks itself last, none gives evidence to
-    // another and every engine withholds. Ranks and holds are read at the
+    // the naming late and so ranks itself last, none holds at a lower rank
+    // than another, so none has evidence before the hold end and the first
+    // to step there withholds. A withheld engine is evidence: one that has
+    // evidence from every other when it steps at the hold end commits
+    // through. Which engines have it depends on the order they step in,
+    // so an engine withholds, and each that withholds does so at the hold
+    // end, never on another's content. Ranks and holds are read at the
     // tick's start before and after its decide; a tick across which they
     // changed is decided again. The engines hash the tick's grain alike,
     // so the leader diverges none of them for it.
@@ -151,13 +156,33 @@ fn three_lockstep_engines_form_a_set() {
             if held(start) != before {
                 continue;
             }
-            let expected: Vec<bool> = match before.iter().position(|h| h.0 == low) {
-                Some(first) if low < top => (0..3)
-                    .map(|k| k == first || k != odd && before[k].1 == before[first].1)
-                    .collect(),
-                _ => vec![false; 3],
-            };
-            assert_eq!(decided, expected, "ranks and holds {before:?}");
+            // Lockstep holds only while every engine that commits a tick
+            // commits the same digest.
+            let committed: BTreeSet<_> = (0..3)
+                .filter(|&k| decided[k])
+                .map(|k| (digests[k], before[k].1))
+                .collect();
+            assert!(
+                committed.len() <= 1,
+                "two digests committed: {decided:?}, ranks and holds {before:?}"
+            );
+            match before.iter().position(|h| h.0 == low) {
+                Some(first) if low < top => {
+                    let expected: Vec<bool> = (0..3)
+                        .map(|k| k == first || k != odd && before[k].1 == before[first].1)
+                        .collect();
+                    assert_eq!(decided, expected, "ranks and holds {before:?}");
+                }
+                _ => {
+                    let branches: Vec<_> = fences.iter().map(|l| l.1.branch(0)).collect();
+                    let expired =
+                        |(&d, b): (&bool, &Option<Branch>)| d || *b == Some(Branch::Expired);
+                    assert!(
+                        decided.contains(&false) && decided.iter().zip(&branches).all(expired),
+                        "ranks and holds {before:?}: {decided:?} {branches:?}"
+                    );
+                }
+            }
             break;
         }
     });
