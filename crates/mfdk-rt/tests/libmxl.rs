@@ -3734,6 +3734,64 @@ impl<'l> Holder<'l> {
     }
 }
 
+impl Holder<'_> {
+    /// Commits the `count` samples that end at `end`, exclusive.
+    fn commit_samples(&self, end: u64, count: usize) {
+        let mut slices = mxl_sys::mxlMutableWrappedMultiBufferSlice::default();
+        // SAFETY: the writer is live and the out-pointer is valid; the
+        // samples it opens are the ones committed.
+        unsafe {
+            let status = self
+                .libmxl
+                .mxlFlowWriterOpenSamples(self.writer, end, count, &mut slices);
+            assert_eq!(status, MXL_STATUS_OK);
+            assert_eq!(
+                self.libmxl.mxlFlowWriterCommitSamples(self.writer),
+                MXL_STATUS_OK
+            );
+        }
+    }
+}
+
+// A lane taking over a flow another writer committed past the lane's
+// first tick starts past that writer's head: a grain flow's after its last
+// grain, a sample flow's at the first tick whose block starts at or after
+// the end of the last write. A head behind the first tick, a flow's head 0
+// at its creation included, leaves the first tick.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_lane_taking_over_a_flow_starts_past_its_head() {
+    let libmxl = libmxl();
+    let dir = domain_dir(&libmxl, "past-heads");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let math = Mxl::new(&libmxl);
+    let start = math.now();
+    // The first tick a lane taking over the flow of `out` starts at.
+    let past = |schedule, out: OutputSpec, first: u64, from: u64| {
+        let (_feeder, taker) = params(&schedule, first, first + 1, start);
+        let lane = Lane::new(&domain, schedule, 1, first, taker, vec![], vec![out], None);
+        lane.unwrap().0.past_heads(from)
+    };
+    let video = schedule(math);
+    let first = video.first_tick(start, 20 * MS).unwrap();
+    let grains = Holder::new(&libmxl, &dir.0, &output(Fill::None).def);
+    assert_eq!(past(video, output(Fill::None), first, first), first);
+    grains.commit(first + 5);
+    assert_eq!(past(video, output(Fill::None), first, first), first + 6);
+    assert_eq!(past(video, output(Fill::None), first, first + 9), first + 9);
+    // The audio output's flow takes the same id.
+    drop(grains);
+    let rate = Rate::new(48000, 1).unwrap();
+    let audio = Schedule::new(math, rate, 16, 1, true, Profile::Singleton, timing()).unwrap();
+    let first = audio.first_tick(start, 20 * MS).unwrap();
+    let samples = Holder::new(&libmxl, &dir.0, &audio_output().def);
+    assert_eq!(past(audio, audio_output(), first, first), first);
+    samples.commit_samples(16 * (first + 4) + 1, 16);
+    assert_eq!(past(audio, audio_output(), first, first), first + 5);
+    samples.commit_samples(16 * (first + 6), 16);
+    assert_eq!(past(audio, audio_output(), first, first), first + 6);
+}
+
 impl Drop for Holder<'_> {
     fn drop(&mut self) {
         // SAFETY: the writer and the instance are live and released once.

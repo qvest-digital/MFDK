@@ -229,6 +229,11 @@ impl<M: IndexMath> Schedule<M> {
         self.rate
     }
 
+    /// The indices a tick spans.
+    pub fn block(&self) -> u64 {
+        self.block
+    }
+
     /// The index math the instants come from.
     pub fn math(&self) -> &M {
         &self.math

@@ -359,6 +359,106 @@ fn another_producer_of_the_flow_ends_the_process_with_73() {
     }
 }
 
+// A process that takes over the flow of a writer still ahead of the clock
+// starts past that writer's head, so it writes no grain the other
+// committed and the head never steps back. The other writer leads the
+// clock by the 50 ms build lead and 2 s more, counted in grains of each
+// rate, ahead of any start-up time of the process.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_flow_taken_over_from_a_writer_ahead_is_written_past_its_head() {
+    for (num, den) in [(25, 1), (50, 1), (60000, 1001)] {
+        taken_over_ahead(num, den);
+    }
+}
+
+fn taken_over_ahead(num: i64, den: i64) {
+    let mut b = Booking::new(&format!("ahead-{num}"));
+    b.write(
+        "parameters.json",
+        &format!(r#"{{"grain_rate":{{"numerator":{num},"denominator":{den}}}}}"#),
+    );
+    let mut old = b.command().stdout(Stdio::piped()).spawn().unwrap();
+    wait_for(&lines(&mut old), "mfdk: ready");
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let dir = b.dir.join("mxl");
+    let domain = Domain::open(&libmxl, &dir).unwrap();
+    let rate = Rate::new(num, den).unwrap();
+    let reader = domain.reader(FLOW, Format::Data, rate).unwrap();
+    let path = CString::new(dir.to_str().unwrap()).unwrap();
+    let json = CString::new(domain.flow_def(FLOW).unwrap()).unwrap();
+    let mxl = Mxl::new(&libmxl);
+    let mut writer = ptr::null_mut();
+    let mut config = mxlFlowConfigInfo::default();
+    let mut created = false;
+    let mut info = mxlGrainInfo::default();
+    let mut payload = ptr::null_mut();
+    // SAFETY: the strings are NUL-terminated and outlive the calls, the
+    // out-pointers are valid, each grain opened is committed before the
+    // next opens, and the writer and the instance are released once.
+    unsafe {
+        let instance = libmxl.mxlCreateInstance(path.as_ptr(), c"".as_ptr());
+        assert!(!instance.is_null());
+        let status = libmxl.mxlCreateFlowWriter(
+            instance,
+            json.as_ptr(),
+            ptr::null(),
+            &mut writer,
+            &mut config,
+            &mut created,
+        );
+        assert_eq!((status, created), (MXL_STATUS_OK, false));
+        // The process ends; the flow stays, held by the writer here.
+        assert_eq!(libc::kill(old.id() as i32, libc::SIGTERM), 0);
+        assert_eq!(wait(&mut old, Duration::from_secs(5)), Some(0));
+        let now = mxl.now();
+        let ahead = mxl.index_at(rate, now + 2_050_000_000);
+        for i in mxl.index_at(rate, now) + 1..=ahead {
+            let status = libmxl.mxlFlowWriterOpenGrain(writer, i, &mut info, &mut payload);
+            assert_eq!(status, MXL_STATUS_OK);
+            info.validSlices = info.totalSlices;
+            assert_eq!(
+                libmxl.mxlFlowWriterCommitGrain(writer, &info),
+                MXL_STATUS_OK
+            );
+        }
+        assert_eq!(reader.head(), Ok(ahead));
+        let mut new = b.command().stdout(Stdio::piped()).spawn().unwrap();
+        let said = lines(&mut new);
+        // The process's first commit moves the head; the writer here and
+        // the process end before anything is asserted.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let head = loop {
+            match reader.head() {
+                Ok(h) if h == ahead && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                h => break h,
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let taken = |l: &String| l.starts_with("mfdk: an output's flow holds commits from another");
+        let mut logged = false;
+        while !logged && Instant::now() < deadline {
+            logged = said
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok_and(|l| taken(&l));
+        }
+        libmxl.mxlReleaseFlowWriter(instance, writer);
+        libmxl.mxlDestroyInstance(instance);
+        assert_eq!(libc::kill(new.id() as i32, libc::SIGTERM), 0);
+        let code = wait(&mut new, Duration::from_secs(5));
+        let head = head.unwrap();
+        assert!(
+            head > ahead,
+            "{num}/{den}: the head went from {ahead} to {head}, not past it"
+        );
+        assert!(logged, "{num}/{den}: no output.taken_over line");
+        assert_eq!(code, Some(0));
+    }
+}
+
 // Three lockstep engines form a set: slot 0 initialises it, adds the
 // other two and promotes them; each engine commits ticks to the member
 // flow of its slot, the same grains as every other engine, and ends clean

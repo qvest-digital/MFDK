@@ -233,6 +233,7 @@ runtime leaves it as the environment gives it.
 | `arrivals.failed` | warn | the arrival observer's domain did not open |
 | `output.built` | info | a lane whose outputs follow inputs builds: `tick`, its start tick from the committed flows, and `first`, the tick it starts at |
 | `output.build_failed` | warn | such a lane's build was refused for the definitions its followed inputs give, and runs again: `tick`, the start tick it was built for, and `error` |
+| `output.taken_over` | warn | an output's flow, taken over from another writer, holds that writer's commits at or past the lane's first tick: the lane starts past them; `tick`, the first tick it would have started at, and `first`, the tick it starts at |
 | `rt.records_dropped` | warn | the tick thread's ring was full |
 | `function.records_dropped` | warn | once, the first metric write or log record of the function that names nothing it declared |
 | `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |

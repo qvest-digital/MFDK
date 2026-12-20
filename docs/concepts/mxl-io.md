@@ -231,7 +231,11 @@ rewriting it.
 | exit | releasing the last writer of a flow deletes it |
 
 A flow taken over is opened by libmxl as a second writer, and the
-process writes it from its first commit. The other writer's commits
+process writes it from its first commit. Where the other writer's head
+is at or past the lane's first tick, as for a writer ahead of the clock,
+the lane starts at the first tick past that head and logs
+`output.taken_over`: an index rewritten in place keeps its slot index,
+so a reader's index guard could not see it. The other writer's commits
 before that commit are not counted as another writer's. When the other
 writer releases the flow, libmxl keeps it, since the process still
 holds it.

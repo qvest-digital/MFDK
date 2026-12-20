@@ -1902,6 +1902,25 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
         ))
     }
 
+    /// The first tick from `first` on that writes no index at or below
+    /// the head of an output's flow: a flow taken over from a writer still
+    /// ahead of `first` is not written again where that writer committed,
+    /// in place, where a reader's index guard could not see it. A grain
+    /// flow's head is its last grain, a sample flow's the end of its last
+    /// write; a flow created by this process is at head 0.
+    pub fn past_heads(&mut self, first: u64) -> u64 {
+        let block = self.schedule.block();
+        let outputs = Arc::get_mut(&mut self.outputs).expect("a lane that has not run");
+        outputs.iter_mut().fold(first, |first, output| {
+            let w = output.cell.get_mut();
+            match (&w.writer, w.own.head()) {
+                (Writer::Grains(_), Ok(head)) => first.max(head.saturating_add(1)),
+                (Writer::Samples(_), Ok(head)) => first.max(head.div_ceil(block)),
+                (_, Err(_)) => first,
+            }
+        })
+    }
+
     /// Moves the first tick of a lane that has not run to `first`, so a
     /// lane built for one start tick starts at another.
     pub fn start_at(&mut self, first: u64) {

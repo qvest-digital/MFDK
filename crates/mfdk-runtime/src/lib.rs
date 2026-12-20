@@ -1672,6 +1672,20 @@ where
     drop(live);
     // A kept lane can cross a timing change before the record settles.
     built_lane.0.set_margin(schedule.timing().margin);
+    // A flow taken over from a writer still ahead of the first tick is
+    // written from past that writer's head.
+    let past = built_lane.0.past_heads(first);
+    if past > first {
+        log(
+            events::OUTPUT_TAKEN_OVER,
+            &format!(
+                "an output's flow holds commits from another writer up to before tick {past}: \
+                 the lane starts there, not at tick {first}"
+            ),
+            json!({"tick": first, "first": past}),
+        );
+    }
+    let first = past;
     built_lane.0.start_at(first);
     let start = built_lane.0.start();
     reducer.plans = plans.map(|g| (g, class3::fresh::<F> as fn() -> Box<F>));
@@ -1992,7 +2006,7 @@ where
                 let to = (now.as_ref().filter(|r| same(r)))
                     .map(|(at, _)| start_tick(&math, rate, block, *at))
                     .filter(|&i| {
-                        r.first_tick(&mut candidate, math.now(), i) == Some(i) && start.moved(i)
+                        r.first_tick(&mut candidate, math.now(), i) == Some(i) && i >= past && start.moved(i)
                     });
                 if let Some(i) = to {
                     log(
