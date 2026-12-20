@@ -226,13 +226,16 @@ fn the_start_derives_before_it_chooses_the_start_tick() {
         compute: 0,
         jitter: 0,
     };
-    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
+    let mut schedule =
+        Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
+    schedule.write_ahead(60 * MS).unwrap();
+    schedule.set_margin(20 * MS).unwrap();
     let ring = (feeder, mfdk_rt::ring::ring(1).0);
     let before = derives();
     let at_clock = std::cell::Cell::new(None);
     let now = || {
         at_clock.set(Some(derives() - before));
-        t(0)
+        t(100)
     };
     let (mut r, first) = Reducer::<Counter>::start(
         &c.lock().unwrap(),
@@ -245,11 +248,14 @@ fn the_start_derives_before_it_chooses_the_start_tick() {
     )
     .unwrap();
     assert_eq!(at_clock.get(), Some(1), "derives before the clock read");
-    assert_eq!(Some(first), schedule.first_tick(t(0), 10 * MS));
+    // With a 10 ms lead and 40 ms net advance, the first eligible
+    // tick ends 60 ms after the clock read.
+    assert_eq!(first, 102);
+    assert_eq!(schedule.times(first).unwrap().due, t(101));
     let start = schedule.times(first).unwrap().start;
     r.step(&c, first, start, |_| false, None).unwrap();
     assert_eq!(derives() - before, 1, "the first step derived again");
-    assert!(r.push(first, start, start));
+    assert!(r.push(first, start, t(100)));
     assert!(matches!(rx.take(first), Take::Params(p) if *p == 0));
 }
 

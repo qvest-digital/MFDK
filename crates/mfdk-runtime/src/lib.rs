@@ -3872,10 +3872,26 @@ mod tests {
     #[test]
     fn the_commit_edge_follows_the_write_ahead() {
         const MS: u64 = 1_000_000;
-        let mut s = singleton(0);
         for x in [0, 30 * MS] {
+            let mut s = singleton(0);
             s.write_ahead(x).unwrap();
+            let published = s.lateness();
+            let before = s.times(50).unwrap();
+            s.set_margin(20 * MS).unwrap();
             let t = s.times(50).unwrap();
+            assert_eq!(t.due, t.end + 20 * MS - x);
+            assert_eq!(t.earliest, before.earliest + 20 * MS);
+            assert_eq!(t.bound, before.bound + 20 * MS);
+            assert_eq!(t.withhold, before.withhold + 20 * MS);
+            assert_eq!(s.lateness(), published);
+            assert_eq!(
+                select_first(None, &mut s, t.start, 0).unwrap(),
+                if x == 0 { 51 } else { 52 }
+            );
+            assert!(matches!(
+                s.next(50, t.due + 20 * MS),
+                Some(mfdk_rt::schedule::Next::Run { behind: 1, .. })
+            ));
             let edge = commit_edge(&s, s.timing().margin, t.start);
             let earliest = t.earliest as i64 - t.end as i64;
             assert_eq!(earliest - edge, s.tick_ns() as i64, "X {x}");
