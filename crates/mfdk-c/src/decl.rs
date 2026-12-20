@@ -526,6 +526,8 @@ pub struct Describer {
     /// The state's bound, if declared.
     pub state_max: Option<u64>,
     pub domains: Vec<&'static str>,
+    /// The domains last declared MFDK_EXEC_SOFT_RT_PULL.
+    pub pull: Vec<&'static str>,
     pub error: Option<String>,
 }
 
@@ -547,7 +549,10 @@ impl Describer {
 /// `describe` called once.
 pub fn declare(table: mfdk_function) -> Result<Decl, String> {
     let describe = table.describe.ok_or("the function has no describe")?;
-    if table.process.is_none() || table.reduce.is_none() || table.derive.is_none() {
+    if table.process.or(table.process_pull).is_none()
+        || table.reduce.is_none()
+        || table.derive.is_none()
+    {
         return Err("the function needs describe, reduce, derive and process".into());
     }
     let mut d = Describer::default();
@@ -559,6 +564,9 @@ pub fn declare(table: mfdk_function) -> Result<Decl, String> {
     }
     if status != MFDK_OK as mfdk_status {
         return Err(format!("describe returned {status}"));
+    }
+    if table.process_pull.is_some() && d.domains.iter().any(|n| !d.pull.contains(n)) {
+        return Err("process_pull runs a soft-rt pull domain only".into());
     }
     let (name, compute_version) = d.name.ok_or("describe calls mfdk_d_function")?;
     let (state_version, state) = d.state.ok_or("describe calls mfdk_d_state")?;
@@ -733,6 +741,10 @@ pub unsafe extern "C" fn mfdk_d_domain(
             other => return Err(format!("no execution class {other}")),
         }
         .map(|e| decl.execution(e));
+        b.pull.retain(|&n| n != name);
+        if x.exec == MFDK_EXEC_SOFT_RT_PULL {
+            b.pull.push(name);
+        }
         if x.depth != 0 {
             decl.depth(u8::try_from(x.depth).map_err(|_| "depth is 1 or 2")?);
         }

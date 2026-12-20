@@ -155,7 +155,7 @@ if(MFDK_C_GOLDEN)
 endif()
 
 # clang 20 and later check MFDK_NONBLOCKING: a process that allocates
-# does not compile.
+# does not compile, a process_pull that waits does.
 if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
   get_target_property(mfdk_include mfdk::mfdk INTERFACE_INCLUDE_DIRECTORIES)
   add_test(NAME nonblocking
@@ -165,4 +165,8 @@ if(CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_C_COMPILER_VERSION VERSION_GRE
   # error: CTest takes this diagnostic in place of the exit code.
   set_tests_properties(nonblocking PROPERTIES
     PASS_REGULAR_EXPRESSION "must not call non-'nonblocking' function 'malloc'")
+  # process_pull carries no MFDK_NONBLOCKING: one that waits compiles.
+  add_test(NAME pull_process_waits
+    COMMAND ${CMAKE_C_COMPILER} -fsyntax-only -Werror -Wfunction-effects -I${mfdk_include}
+      ${CMAKE_CURRENT_SOURCE_DIR}/pull_waits.c)
 endif()

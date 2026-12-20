@@ -11,7 +11,7 @@ flowchart LR
     main["C main"] -->|mfdk_runtime_create| decl["describe -> declaration"]
     decl --> rt["mfdk_runtime_run: the Rust runtime"]
     rt -->|reduce, derive| apply["C reduce / derive on C structs"]
-    rt -->|process| tick["C process: mfdk_tick_* calls"]
+    rt -->|process or process_pull| tick["C process: mfdk_tick_* calls"]
 ```
 
 ## Declaring
@@ -117,7 +117,13 @@ static storage duration.
 
 A function whose domain is soft-rt pull runs its own loop:
 `mfdk_runtime_run_pull` calls `body` on the pull thread, and `body`
-drives each tick.
+drives each tick. From minor 6 such a function may set `process_pull`,
+which `mfdk_pull_run`, golden mode and the offline harness then call in
+place of `process`. `MFDK_NONBLOCKING` does not mark it, so it may wait,
+such as for a device; the tick calls it makes stay nonblocking.
+A function with `process_pull` and a domain not declared
+`MFDK_EXEC_SOFT_RT_PULL`, the default class included, is refused with
+`MFDK_ERR_DESCRIBE`.
 
 ```mermaid
 sequenceDiagram
@@ -155,9 +161,9 @@ declares has the effect `set` and the grid `tick`.
   members their types and offsets. It also checks that the SONAME is
   `libmfdk.so.<MFDK_ABI_MAJOR>` and that every function of the header
   is defined with the header's type.
-- `MFDK_NONBLOCKING` marks `process` and the tick calls. clang 20 and
-  later with `-Wfunction-effects` refuse a `process` that calls a
-  function without it, such as `malloc`.
+- `MFDK_NONBLOCKING` marks `process` and the tick calls, not
+  `process_pull`. clang 20 and later with `-Wfunction-effects` refuse a
+  `process` that calls a function without it, such as `malloc`.
 
 ## Floating point
 

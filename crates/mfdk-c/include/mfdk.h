@@ -24,9 +24,9 @@
  *   thread exists; [main] on the main thread; [pull] on the thread a pull
  *   body runs on, with the mfdk_pull it was given, while it runs; [any]
  *   anywhere; [signal-safe] also from a signal handler; [apply] in reduce
- *   or derive; [tick] in process. A [tick]
+ *   or derive; [tick] in process or process_pull. A [tick]
  *   call never blocks, allocates or locks, and is declared
- *   MFDK_NONBLOCKING.
+ *   MFDK_NONBLOCKING, as process is; process_pull is not.
  * - A negative mfdk_status is an error, a positive one an outcome.
  */
 #ifndef MFDK_H
@@ -50,7 +50,7 @@ extern "C" {
 /* The ABI this header declares. mfdk_runtime_create refuses another major
  * and a newer minor than the library's. */
 #define MFDK_ABI_MAJOR 0
-#define MFDK_ABI_MINOR 5
+#define MFDK_ABI_MINOR 6
 
 /* Clang's nonblocking function effect where the compiler has it. With
  * -Wfunction-effects, clang warns where a function declared with it
@@ -361,6 +361,11 @@ typedef struct mfdk_function {
     /* [any] Refuses a configuration that cannot run with a reason, or
      * returns MFDK_OK; NULL accepts every one. Pure. */
     mfdk_status (*plan)(void* user, const void* config, mfdk_buf* reason);
+    /* [tick] From minor 6: one tick of a domain declared
+     * MFDK_EXEC_SOFT_RT_PULL, run in place of process, which may wait,
+     * such as for a device. Refused on a function with any other
+     * domain. */
+    mfdk_outcome (*process_pull)(void* user, mfdk_tick* t, const void* params);
 } mfdk_function;
 
 /* [any] The descriptor of fn, canonical JSON, the bytes a Rust function
