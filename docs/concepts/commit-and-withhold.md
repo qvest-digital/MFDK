@@ -252,7 +252,11 @@ An entry an engine voter holds unresolved stays out of that voter's
 timeline. The leader decides each such entry once, in a `Decide` entry
 with a verdict per command, once each command is decidable: some voter
 applied it, its apply point is at or after the point a restamp gets, or
-every engine voter in contact processed past its apply point.
+every engine voter in contact processed past its apply point. The log
+holds at most one `Decide` per entry: the leader counts an entry decided
+once its `Decide` is in the leader's log, committed or not, or handed to
+it in the current term, since a second one would find the commands the
+first moved as taken out and diverge every replica.
 
 ```text
 applied by a voter that held it in time  -> stands

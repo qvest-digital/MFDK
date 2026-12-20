@@ -126,9 +126,9 @@ pub struct Leader {
     queue: VecDeque<Envelope>,
     term: u64,
     build: u64,
-    /// Entries this leader decided that some voter still reports
-    /// unresolved.
-    decided: BTreeSet<u64>,
+    /// Entries whose decision the caller handed to the log and the log
+    /// read does not hold yet: a write past its wait may still append it.
+    handed: BTreeSet<u64>,
     /// Commands this leader decided for a fault, by log index and
     /// position, while a fault still falls on them.
     faulted: BTreeSet<(u64, u32)>,
@@ -177,8 +177,8 @@ impl Leader {
             queue: VecDeque::new(),
             term: 0,
             build: 0,
-            decided: BTreeSet::new(),
             faulted: BTreeSet::new(),
+            handed: BTreeSet::new(),
             judged: BTreeSet::new(),
             with_base: None,
             majority_base: false,
@@ -225,6 +225,7 @@ impl Leader {
             self.granted.clear();
             self.restamped = None;
             self.followed_at = None;
+            self.handed.clear();
         }
     }
 
@@ -339,7 +340,8 @@ impl Leader {
     /// Decides, at `now`, every entry an engine voter in contact reports
     /// unresolved that this leader has not decided yet: one
     /// [`Body::Decide`] entry each, for the caller to append. `log` holds
-    /// this leader's log in order, at least from the lowest index decided;
+    /// this leader's log in order, at least from the lowest index decided,
+    /// and an entry whose decision it holds is not decided again;
     /// `keys` names the JSON Pointers a command sets.
     ///
     /// A command this leader has taken out applied here, and one some
@@ -378,7 +380,6 @@ impl Leader {
     ) -> Vec<Entry> {
         self.enter(term);
         let unresolved = contact.unresolved_anywhere(now);
-        self.decided.retain(|i| unresolved.contains(i));
         if contact
             .last_committed()
             .is_none_or(|c| c.leader_id.term != term)
@@ -402,7 +403,19 @@ impl Leader {
         let faults = contact.faults(now);
         let placed = placed(log);
         let mut entries = Vec::new();
-        'entries: for &index in unresolved.difference(&self.decided) {
+        // A decision in this leader's log, committed or not, or handed to
+        // it, is not made again; one never handed is. A second decision on
+        // one entry would read its moved commands as taken out here.
+        let mut decided: BTreeSet<u64> = log
+            .iter()
+            .filter_map(|(_, e)| match e.body {
+                Body::Decide { index, .. } => Some(index),
+                _ => None,
+            })
+            .collect();
+        self.handed.retain(|i| !decided.contains(i));
+        decided.extend(&self.handed);
+        'entries: for &index in unresolved.difference(&decided) {
             // A fault Void stands where some voter took it in time, or at or
             // past the restamp point, and is restamped once none can take
             // it in time. It has no envelope and nothing supersedes it, so
@@ -507,11 +520,6 @@ impl Leader {
                 floor_ns: floor,
                 body: Body::Decide { index, verdicts },
             });
-        }
-        for entry in &entries {
-            if let Body::Decide { index, .. } = entry.body {
-                self.decided.insert(index);
-            }
         }
         entries
     }
@@ -922,6 +930,14 @@ impl Leader {
     fn armed(&self, math: &impl IndexMath, floor: u64, lead: u64, term: u64) -> u64 {
         let armed = (self.lead).stamp(math, floor, lead, When::Immediate, false, term);
         armed.apply_at
+    }
+
+    /// The caller hands `entry` to the log: a decision in it is not made
+    /// again in this term, whether or not the write returns in time.
+    pub fn handing(&mut self, entry: &Entry) {
+        if let Body::Decide { index, .. } = entry.body {
+            self.handed.insert(index);
+        }
     }
 
     /// The caller appended `entry` at log index `index`: its commands'
@@ -2101,7 +2117,40 @@ mod tests {
             panic!("{verdicts:?}");
         };
         assert!(apply_ns >= decision.floor_ns + crate::stamp::EXTRA_LEAD);
-        assert!(decide(&mut c, &commands).is_empty(), "decided once");
+        // A decision the log does not hold, as one whose write stopped or
+        // failed, is made again; one it holds is not.
+        assert_eq!(decide(&mut c, &commands), decided, "not written");
+        l.handing(decision);
+        let held = l.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
+        assert!(held.is_empty(), "handed, its write still out");
+        let log = [log[0].clone(), log[1].clone(), (3, decision.clone())];
+        let again = l.decide(&Harness, &mut c, &commands, &log, |_| vec![], 1, NOW);
+        assert!(again.is_empty(), "decided once");
+        // A handed write that fails leaves its entry handed for the rest of
+        // its term, in which this replica no longer leads: a write fails
+        // only once it does not. A later term decides the entry again,
+        // unless that leader's log holds the decision, committed or not.
+        let mut c2 = contact();
+        c2.follow(Change::Committed(&raft(2, &command)), NOW + 20 * MS);
+        c2.set_processed(Some(NOW + 20 * MS), None);
+        let unwritten = &log[..2];
+        l.handing(decision);
+        let held = l.decide(&Harness, &mut c2, &commands, unwritten, |_| vec![], 1, NOW);
+        assert!(held.is_empty(), "handed for its term");
+        c2.note_commit(LogId::new(CommittedLeaderId::new(2, 1), 4));
+        let next = leader().decide(&Harness, &mut c2, &commands, &log, |_| vec![], 2, NOW);
+        assert!(next.is_empty(), "an earlier term's decision in the log");
+        let again = l.decide(&Harness, &mut c2, &commands, unwritten, |_| vec![], 2, NOW);
+        assert!(
+            matches!(
+                &again[..],
+                [Entry {
+                    body: Body::Decide { index: 2, .. },
+                    ..
+                }]
+            ),
+            "{again:?}"
+        );
 
         commands
             .apply(id(3), Some(&decision.encode().unwrap()))
@@ -2440,12 +2489,16 @@ mod tests {
         c.fold(&peer(1, NOW - 40 * MS, &[]), NOW, NOW);
         assert!(decide(&mut c).is_empty(), "2 may still take it in time");
         c.fold(&peer(2, NOW - 40 * MS, &[3]), NOW, NOW);
-        let restamped = verdicts(decide(&mut c));
+        let decided = decide(&mut c);
+        let restamped = verdicts(decided.clone());
         assert!(
             matches!(restamped[..], [Verdict::Restamp { apply_ns, count: 1 }] if apply_ns > a_v),
             "{restamped:?}"
         );
-        assert!(decide(&mut c).is_empty(), "decided once");
+        assert_eq!(decide(&mut c), decided, "not written");
+        let written = [log[0].clone(), (4, decided[0].clone())];
+        let again = l.decide(&Harness, &mut c, &commands, &written, |_| vec![], 1, NOW);
+        assert!(again.is_empty(), "decided once");
 
         let mut c = holding();
         c.fold(&peer(1, NOW, &[]), NOW, NOW);
