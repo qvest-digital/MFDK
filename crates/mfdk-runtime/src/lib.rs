@@ -467,6 +467,14 @@ fn held_ready(waits: Option<Instant>, now: Instant, contact: bool) -> bool {
     waits.is_none_or(|started| now.duration_since(started) >= START_WAIT) && contact
 }
 
+/// The record a replica's lane is handed over on, `live` its command
+/// state: `taken`, the one the build loop took the lane's start tick
+/// from, not the record as it stands by now. A decision applied since may
+/// have moved it, and the supervisor reads a move against this one.
+fn handed_on(live: Option<&Observed>, taken: &Option<Record>) -> Option<Option<Record>> {
+    live.map(|_| taken.clone())
+}
+
 /// Whether a replica keeps the lane it built `on`, waiting for the record
 /// to settle: the record moved meanwhile, or the replica holds the entry
 /// that builds it `unresolved`, built past its deadline.
@@ -1218,8 +1226,7 @@ where
                 .as_ref()
                 .and_then(|record| kept_start(&defs, record, start))
         {
-            let (lane, built, _, single, reducer, verified, decider, catch, halted, steps, rt) =
-                bundle;
+            let (lane, _, _, single, reducer, verified, decider, catch, halted, steps, rt) = bundle;
             let fresh = schedule
                 .first_tick(math.now(), LEAD_NS)
                 .ok_or_else(|| Exit::error("no tick on the timeline"))?;
@@ -1399,7 +1406,7 @@ where
             (Ok(lane), built) => {
                 let bundle = (
                     lane,
-                    built.is_some(),
+                    built.clone(),
                     first,
                     single,
                     reducer,
@@ -1460,11 +1467,9 @@ where
     if let Some((r, _)) = &replica {
         r.exchange.with(|c, now| c.set_building(Vec::new(), now));
     }
-    // The record the lane is handed over on: one that moves after names a
-    // start tick the lane does not start at.
-    let mut handed = replica
-        .as_ref()
-        .map(|(r, _)| recorded(r.commands.get().observed()));
+    let live = replica.as_ref().map(|(r, _)| r.commands.get());
+    let mut handed = handed_on(live.as_deref().map(|c| c.observed()), &built);
+    drop(live);
     // A kept lane starts at the record's start tick.
     built_lane.0.start_at(first);
     let start = built_lane.0.start();
@@ -1714,7 +1719,7 @@ where
             ended
         });
         let mut settled = Settled::default();
-        let mut building = built;
+        let mut building = built.is_some();
         // Ready past the first start's wait while the lane waited.
         let (mut was_ready, mut lane_ready) = (obs.health.ready(), obs.health.ready());
         // What /readyz answers is logged on a change; the lane's own
@@ -3064,6 +3069,34 @@ mod tests {
             kept_start(&on.1, &record(30, &["1080p", "720p"]), start),
             None
         );
+    }
+
+    // A restamp applied after the build loop took the lane's start tick
+    // moves the live record; the lane is handed over on the record its
+    // start tick came from, so the supervisor sees the move.
+    #[test]
+    fn a_lane_is_handed_over_on_the_record_its_start_tick_came_from() {
+        use mfdk_replica::entry::{Body, Verdict};
+        let followed = [0];
+        let mut live = Observed::default();
+        live.apply(&Body::InputFlow {
+            input: 0,
+            digest: 7,
+            definition: Some("1080p".into()),
+            apply_ns: 10,
+        });
+        live.entered(1, 0, 10, 7);
+        live.record_build(&followed);
+        let taken = recorded(&live);
+        assert_eq!(taken.as_ref().map(|r| r.0), Some(10));
+        let restamp = Verdict::Restamp {
+            apply_ns: 20,
+            count: 2,
+        };
+        assert!(live.decide_flow(1, 2, Some(&restamp), &followed));
+        assert_eq!(recorded(&live).map(|r| r.0), Some(20), "restamped");
+        assert_eq!(handed_on(Some(&live), &taken), Some(taken.clone()));
+        assert_eq!(handed_on(None, &taken), None);
     }
 
     // A followed build refused for the definitions its inputs give builds

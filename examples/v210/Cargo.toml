@@ -5,6 +5,15 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+default-run = "mfdk-example-v210"
+
+# The pass-through with a state slow to construct, on which the process
+# tests make an engine's lane build late.
+[[bin]]
+name = "v210-slow-build"
+path = "tests/fixture/bin.rs"
+test = false
+doc = false
 
 [dependencies]
 mfdk = { path = "../../crates/mfdk" }

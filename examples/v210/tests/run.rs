@@ -18,7 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mfdk_mxl::domain::Domain;
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan, media};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Failure;
 use mfdk_replica::entry::{Body, Entry};
@@ -95,6 +95,12 @@ struct Sources {
 
 impl Sources {
     fn start(dir: &Path) -> Sources {
+        Sources::tall(dir, HEIGHT)
+    }
+
+    /// The sources at `height` lines a frame: at another height, another
+    /// definition of the same flows.
+    fn tall(dir: &Path, height: u32) -> Sources {
         let stop = Arc::new(AtomicBool::new(false));
         let from = Arc::new(AtomicU64::new(u64::MAX));
         let until = Arc::new(AtomicU64::new(u64::MAX));
@@ -105,7 +111,14 @@ impl Sources {
             // SAFETY: the path holds the domain runtime's libmxl.
             let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
             let domain = Domain::open(&libmxl, &dir).unwrap();
-            let mut writers = [SOURCE, OTHER].map(|id| domain.grain_writer(&source(id)).unwrap());
+            let def = |id: &str| {
+                let mut def = source(id);
+                if let Essence::Video { height: h, .. } = &mut def.essence {
+                    *h = height;
+                }
+                def
+            };
+            let mut writers = [SOURCE, OTHER].map(|id| domain.grain_writer(&def(id)).unwrap());
             created.send(()).unwrap();
             let mxl = Mxl::new(&libmxl);
             let mut next = mxl.index_at(rate(), mxl.now());
@@ -117,7 +130,7 @@ impl Sources {
                     for (w, writer) in writers.iter_mut().enumerate() {
                         let mut grain = writer.open(k).unwrap();
                         let payload = grain.payload();
-                        let stride = payload.len() / HEIGHT as usize;
+                        let stride = payload.len() / height as usize;
                         for (l, line) in payload.chunks_mut(stride).enumerate() {
                             let differs = w == 1
                                 && l == LINE
@@ -421,6 +434,305 @@ fn spawn(b: &process::Booking) -> (std::process::Child, mpsc::Receiver<String>) 
     (child, lines)
 }
 
+/// Spawns engine `b` on the pass-through whose state takes `ms` to
+/// construct, as [`spawn`] does.
+fn spawn_slow(b: &process::Booking, ms: u64) -> (std::process::Child, mpsc::Receiver<String>) {
+    // The fixture's own descriptor and lock, as blessing writes them.
+    let fixture = env!("CARGO_BIN_EXE_v210-slow-build");
+    let path = b.dir.join("slow.lock.json");
+    let out = std::process::Command::new(fixture)
+        .arg("--lock")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let digest = String::from_utf8(out.stdout).unwrap();
+    let mut command = std::process::Command::new(fixture);
+    command.env_clear().envs(b.env.iter().map(|(n, v)| (n, v)));
+    command.env("MFDK_DESCRIPTOR_DIGEST", digest.trim());
+    command.env("MFDK_LOCK", &path);
+    command.env("SLOW_BUILD_MS", ms.to_string());
+    command.env("MXL_LOG_LEVEL", "off");
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let lines = lines(&mut child);
+    (child, lines)
+}
+
+/// The tick the lane of the engine whose `lines` these are starts from:
+/// that of the last lane it says it built or kept before it is ready and
+/// not withdrawn, writing what the set writes, with its builds and the
+/// line that gave the tick, or before a decision diverges the lane, with
+/// the line that says so. A diverged lane withholds until a resync
+/// replaces its state, so it is not ready before then. Err with its exit
+/// line where the engine exits first.
+fn starts_from(lines: &mpsc::Receiver<String>) -> Result<(u64, usize, String), String> {
+    let (mut first, mut ready, mut withdrawn, mut builds) = (None, false, false, 0);
+    let (mut path, mut said) = (String::new(), String::new());
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let line = match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if line.starts_with("mfdk: ") => line,
+            Ok(_) => continue,
+            Err(e) => panic!("no start, {e}; it said:\n{said}"),
+        };
+        said.push_str(&format!("{line}\n"));
+        if line.starts_with("mfdk: exit ") {
+            return Err(line);
+        }
+        match line.as_str() {
+            "mfdk: ready" | "mfdk: not ready" => ready = line == "mfdk: ready",
+            "mfdk: withdrawn" | "mfdk: resumed" => withdrawn = line == "mfdk: withdrawn",
+            _ => {}
+        }
+        builds += usize::from(line.starts_with(BUILDS));
+        first = start_line(&line).or(first);
+        let diverged = line.starts_with(DIVERGED);
+        if start_line(&line).is_some() || diverged {
+            path = line;
+        }
+        if ready && !withdrawn || diverged {
+            return Ok((first.expect("no lane built"), builds, path));
+        }
+    }
+}
+
+/// The line an engine logs as each build of its lane starts.
+const BUILDS: &str = "mfdk: the lane builds on its followed inputs at tick ";
+
+/// The start tick `line` gives the lane, if it names one: a build, a
+/// lane kept, or a lane handed over that a decision moved.
+fn start_line(line: &str) -> Option<u64> {
+    let built = [BUILDS, "mfdk: the lane built is kept for tick "];
+    let from = built.iter().find_map(|prefix| {
+        let (_, from) = line.strip_prefix(prefix)?.split_once(", from tick ")?;
+        Some(from)
+    });
+    let handed = line.strip_prefix("mfdk: the lane handed over starts at tick ");
+    from.or(handed).map(|i| i.parse().unwrap())
+}
+
+/// Each engine's start tick and build count, read up to its refusal of
+/// the flow entered while the lanes built, or the stall of the host that
+/// spoiled the attempt before: an engine withdrew, or exited past its
+/// catch-up budget. Any other exit fails.
+fn refused_after_start(
+    engines: &mut Engines,
+    deadline: Instant,
+) -> Result<Vec<(u64, usize)>, String> {
+    let refused = "mfdk: input 0 does not take its committed flow: shape_change_breaking";
+    let mut starts = Vec::new();
+    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
+        let (mut said, mut first, mut builds) = (String::new(), None, 0);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = match lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let code = child.wait().unwrap().code();
+                    let stalled = process::past_budget(code, &said, false, false);
+                    assert!(stalled, "engine {k} exited {code:?}; it said:\n{said}");
+                    return Err(format!("engine {k} exited past its catch-up budget"));
+                }
+                Err(e) => panic!("engine {k}: no refusal: {e}; it said:\n{said}"),
+            };
+            said.push_str(&line);
+            said.push('\n');
+            if line == "mfdk: withdrawn" {
+                return Err(format!("engine {k} withdrew"));
+            }
+            if line == refused {
+                break;
+            }
+            builds += usize::from(line.starts_with(BUILDS));
+            first = start_line(&line).or(first);
+        }
+        starts.push((first.expect("no lane built"), builds));
+    }
+    Ok(starts)
+}
+
+/// Asserts that every engine's member flow holds the same grain at each of
+/// a second of grains, from the newest one engine `k` wrote, that every
+/// engine wrote valid: an engine whose read of the input missed a grain
+/// writes that grain invalid. Err where an engine exited past its
+/// catch-up budget.
+fn same_grains(mxl: &Path, k: usize, engines: &mut Engines) -> Result<(), String> {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&libmxl, mxl).unwrap();
+    let deadline = Instant::now() + STUCK;
+    // An engine's member flow goes when it exits.
+    let readers = loop {
+        let readers: Result<Vec<_>, _> = (0..3)
+            .map(|k| domain.reader(&member_flow_id(FLOW, k), Format::Video, rate()))
+            .collect();
+        match readers {
+            Ok(readers) => break readers,
+            Err(e) => {
+                exited(engines)?;
+                assert!(Instant::now() < deadline, "no member flow: {e:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    let from = readers[k].head().unwrap();
+    let mut compared = 0;
+    for k in from.. {
+        if compared == SECOND {
+            break;
+        }
+        while !readers.iter().all(|r| r.head().is_ok_and(|h| h >= k)) {
+            exited(engines)?;
+            assert!(
+                Instant::now() < deadline,
+                "{compared} grains valid on every engine"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let grains: Option<Vec<_>> = (readers.iter())
+            .map(|r| Some(r.grain(k).ok()?.payload.to_vec()))
+            .collect();
+        if let Some(grains) = grains {
+            assert!(grains.iter().all(|g| *g == grains[0]), "grain {k}");
+            compared += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Err where an engine exited past its catch-up budget, a stall of the
+/// host; any other exit fails.
+fn exited(engines: &mut Engines) -> Result<(), String> {
+    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let said: String = lines.iter().map(|l| l + "\n").collect();
+            return Err(stalled(k, status.code(), &said));
+        }
+    }
+    Ok(())
+}
+
+/// What a stall of the host that ended engine `k` past its catch-up
+/// budget, its exit `code` after it said `said`, is reported as; any
+/// other exit fails.
+fn stalled(k: usize, code: Option<i32>, said: &str) -> String {
+    let stalled = process::past_budget(code, said, false, false);
+    assert!(stalled, "engine {k} exited {code:?}; it said last:\n{said}");
+    format!("engine {k} exited past its catch-up budget")
+}
+
+/// The start tick of the record a start line names: the record a lane
+/// built or kept is for, or the one a decision moved the lane to.
+fn record_of(line: &str) -> Option<u64> {
+    let handed = line.strip_prefix("mfdk: the lane handed over starts at tick ");
+    let built = line
+        .split_once(" tick ")
+        .and_then(|(_, t)| t.split_once(", from tick "));
+    handed.or(built.map(|b| b.0)).and_then(|t| t.parse().ok())
+}
+
+/// The line an engine logs as a decision moves the record past its lane.
+const DIVERGED: &str = "mfdk: the record moved after the lane started";
+
+/// Each engine's start line from `paths` on, read until every engine's
+/// names the latest record or says its lane diverged: a decision that
+/// moves the record moves a lane yet to start to the record's start tick
+/// and diverges one that started (docs/concepts/runtime.md, the lane).
+/// A diverged engine's later lines, up to its resync, are left unread.
+/// Err where an engine exited past its catch-up budget.
+fn on_one_record(engines: &mut Engines, mut paths: Vec<String>) -> Result<Vec<String>, String> {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        let records: Vec<_> = paths.iter().map(|l| record_of(l)).collect();
+        let latest = records.iter().max().copied().flatten();
+        let on = |k: usize| paths[k].starts_with(DIVERGED) || records[k] == latest;
+        if latest.is_some() && (0..3).all(on) {
+            return Ok(paths);
+        }
+        assert!(Instant::now() < deadline, "not on one record: {paths:#?}");
+        for (k, (path, (child, lines))) in paths.iter_mut().zip(&mut engines.0).enumerate() {
+            if path.starts_with(DIVERGED) {
+                continue;
+            }
+            for line in lines.try_iter() {
+                if line.starts_with("mfdk: exit ") {
+                    return Err(stalled(k, child.wait().unwrap().code(), &line));
+                }
+                if line.starts_with(DIVERGED) || start_line(&line).is_some() {
+                    *path = line;
+                }
+                if path.starts_with(DIVERGED) {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Stops every engine for `stop` once one of them says a line starting
+/// with `line`, and hands each engine's lines read until then back ahead
+/// of the rest.
+fn stop_after(engines: &mut Engines, line: &str, stop: Duration) {
+    let deadline = Instant::now() + STUCK;
+    let mut said: Vec<Vec<String>> = vec![Vec::new(); 3];
+    'said: loop {
+        assert!(
+            Instant::now() < deadline,
+            "no engine said {line:?}: {said:#?}"
+        );
+        for (k, (_, lines)) in engines.0.iter().enumerate() {
+            for l in lines.try_iter() {
+                let seen = l.starts_with(line);
+                said[k].push(l);
+                if seen {
+                    break 'said;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    for signal in [libc::SIGSTOP, libc::SIGCONT] {
+        for (child, _) in &engines.0 {
+            // SAFETY: kill reads its two integer arguments.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        }
+        if signal == libc::SIGSTOP {
+            thread::sleep(stop);
+        }
+    }
+    for ((_, lines), said) in engines.0.iter_mut().zip(said) {
+        let (tx, rx) = mpsc::channel();
+        for l in said {
+            tx.send(l).unwrap();
+        }
+        let rest = std::mem::replace(lines, rx);
+        thread::spawn(move || rest.into_iter().try_for_each(|l| tx.send(l)));
+    }
+}
+
+/// Ends each engine with a SIGTERM: each exits 0, or exited past its
+/// catch-up budget before the SIGTERM reached it, a stall of the host
+/// once the test's checks passed. Any other exit fails.
+fn end(engines: &mut Engines) {
+    for (child, _) in &engines.0 {
+        // SAFETY: kill reads its two integer arguments.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    }
+    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
+        let code = process::wait(child, Duration::from_secs(25));
+        if code != Some(0) {
+            // The engine exited, so its stdout is at its end.
+            let said: String = lines.iter().map(|l| l + "\n").collect();
+            stalled(k, code, &said);
+        }
+    }
+}
+
 /// The address of the ops listener an engine's `lines` say it bound.
 fn listening(lines: &mpsc::Receiver<String>) -> String {
     let listener = "mfdk: ops listener on ";
@@ -529,6 +841,283 @@ fn an_engine_whose_build_fails_holds_opening_until_it_builds() {
     page(&ops[2], "/status", |s| s.get("startHold").is_none());
     said_line(&engines.0[2].1, "mfdk: ready");
     engines.end();
+}
+
+// Engines whose state takes 1.5 s to construct build their lanes past
+// the building entry's deadline, so no engine applies it: the leader
+// restamps it, every engine keeps the lane it built for the restamped
+// record, and the lanes write the same grains. A lane starts at the
+// record's start tick, or, built after it, as a stall of the host makes
+// it, at its next tick (docs/concepts/runtime.md, the lane): each start
+// line names the record's tick and the tick the lane starts from.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn lanes_built_late_everywhere_build_on_the_restamped_record() {
+    let set = set("slow-all", [SOURCE; 3]);
+    let mxl = set.dir.join("mxl");
+    let engines = set.engines.iter().map(|b| spawn_slow(b, SLOW_MS));
+    let mut engines = Engines(engines.collect());
+    for (_, lines) in &engines.0 {
+        listening(lines);
+    }
+    let _sources = Sources::start(&mxl);
+    on_the_restamped_record(&set, &mut engines).unwrap();
+    end(&mut engines);
+}
+
+// As above, with every engine stopped once the leader restamps, for
+// longer than that restamp's lead of 2 s. An engine stopped before it
+// learned of the restamp's commit learns of it past its start; where
+// every engine did, the leader restamps it again, while an engine may
+// already have started on the first restamp at its next tick. The
+// second restamp moves that lane to its start tick, or diverges it
+// where the lane started. A diverged engine leaves to resync, is
+// started again as its StatefulSet would, and its fresh incarnation
+// joins: every engine then writes the same grains. An attempt a stall
+// of the host spoiled, an engine ended past its catch-up budget, proves
+// nothing: the test logs it and tries again on a new set, three
+// attempts at most.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn lanes_restamped_again_end_on_the_latest_record() {
+    let restamped = "mfdk: restamped the building flow of input 0: restamp 1,";
+    for attempt in 0..3 {
+        let set = set(&format!("slow-again-{attempt}"), [SOURCE; 3]);
+        let mxl = set.dir.join("mxl");
+        let engines = set.engines.iter().map(|b| spawn_slow(b, SLOW_MS));
+        let mut engines = Engines(engines.collect());
+        for (_, lines) in &engines.0 {
+            listening(lines);
+        }
+        let _sources = Sources::start(&mxl);
+        stop_after(&mut engines, restamped, Duration::from_millis(2500));
+        match on_the_restamped_record(&set, &mut engines) {
+            Ok(()) => return end(&mut engines),
+            Err(stall) => eprintln!("attempt {attempt} spoiled by a stall: {stall}"),
+        }
+    }
+    panic!("three attempts in a row saw a stall");
+}
+
+/// How long the state of the engines that build late takes to construct.
+const SLOW_MS: u64 = 1500;
+
+/// Asserts that every engine of `set`, its lane built late, ends on the
+/// latest record or diverged, each lane starting at or after its record's
+/// start tick, and that, once each diverged engine resynced and joined
+/// again, the lanes write the same grains from the start that came last.
+/// Err where an engine exited past its catch-up budget.
+fn on_the_restamped_record(set: &Set, engines: &mut Engines) -> Result<(), String> {
+    let mut paths = Vec::new();
+    for (k, (child, lines)) in engines.0.iter_mut().enumerate() {
+        match starts_from(lines) {
+            Ok(start) => paths.push(start.2),
+            Err(exit) => return Err(stalled(k, child.wait().unwrap().code(), &exit)),
+        }
+    }
+    let paths = on_one_record(engines, paths)?;
+    let records: Vec<_> = paths.iter().map(|l| record_of(l)).collect();
+    let starts: Vec<_> = paths.iter().map(|l| start_line(l)).collect();
+    assert!(
+        records.iter().zip(&starts).all(|(r, s)| s >= r),
+        "{paths:#?}"
+    );
+    let diverged: Vec<usize> = (0..3).filter(|&k| paths[k].starts_with(DIVERGED)).collect();
+    let mut starts = starts;
+    for (k, start) in resynced(set, engines, &diverged)? {
+        starts[k] = Some(start);
+    }
+    let last = (0..3).max_by_key(|&k| starts[k]).unwrap();
+    same_grains(&set.dir.join("mxl"), last, engines)
+}
+
+/// Starts each engine of `diverged` again once it exits to resync, as its
+/// StatefulSet would, and waits until its fresh incarnation joined: each
+/// one's ordinal and the tick its lane then starts from. Resyncs pass the
+/// departure gate one at a time, each once the engine before joined
+/// again, so every diverged engine is tended at once. Err where an engine
+/// exited past its catch-up budget.
+fn resynced(
+    set: &Set,
+    engines: &mut Engines,
+    diverged: &[usize],
+) -> Result<Vec<(usize, u64)>, String> {
+    let deadline = Instant::now() + STUCK;
+    let mut said = vec![String::new(); 3];
+    let mut left = diverged.to_vec();
+    while !left.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "no resync of {left:?}: {said:#?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+        for k in left.clone() {
+            let (child, lines) = &mut engines.0[k];
+            let status = child.try_wait().unwrap();
+            // An exited engine's stdout is at its end, so this returns.
+            let now: Vec<String> = match status {
+                Some(_) => lines.iter().collect(),
+                None => lines.try_iter().collect(),
+            };
+            now.iter().for_each(|l| said[k] += &format!("{l}\n"));
+            let Some(status) = status else {
+                continue;
+            };
+            let (code, said) = (status.code(), &said[k]);
+            if !process::past_budget(code, said, false, true)
+                || process::past_budget(code, said, false, false)
+            {
+                return Err(stalled(k, code, said));
+            }
+            // Without the slow build: a fresh incarnation that builds slowly
+            // exits past its catch-up budget at its start tick, a known bug.
+            engines.0[k] = spawn_slow(&set.engines[k], 0);
+            left.retain(|&j| j != k);
+        }
+    }
+    let mut starts = Vec::new();
+    for &k in diverged {
+        let (child, lines) = &mut engines.0[k];
+        match starts_from(lines) {
+            Ok((_, _, path)) if path.starts_with(DIVERGED) => panic!("engine {k} diverged again"),
+            Ok((start, _, _)) => starts.push((k, start)),
+            Err(exit) => return Err(stalled(k, child.wait().unwrap().code(), &exit)),
+        }
+    }
+    Ok(starts)
+}
+
+// One engine whose state takes 1.5 s to construct builds its lane past
+// the building entry's deadline, which the other two met: the entry
+// stands, the late engine starts its lane at a tick to come as a joiner,
+// turns ready, and writes the grains the others write.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_lane_built_late_on_one_engine_joins_the_others() {
+    let set = set("slow-one", [SOURCE; 3]);
+    let mxl = set.dir.join("mxl");
+    let engines = (set.engines.iter().zip([0, 0, 1500])).map(|(b, ms)| spawn_slow(b, ms));
+    let mut engines = Engines(engines.collect());
+    for (_, lines) in &engines.0 {
+        listening(lines);
+    }
+    let _sources = Sources::start(&mxl);
+    let starts: Vec<u64> = engines
+        .0
+        .iter()
+        .map(|(_, lines)| starts_from(lines).unwrap().0)
+        .collect();
+    assert!(starts[2] >= starts[0], "{starts:?}");
+    same_grains(&mxl, 2, &mut engines).unwrap();
+    end(&mut engines);
+}
+
+// Engines whose state takes 5 s to construct miss the building entry's
+// deadline, and the leader restamps it while they build. Their input's
+// flow is created again at another height meanwhile, a field the record
+// compares where a label is not. The leader stamps that flow after the
+// restamp's apply point, so every engine keeps the lane it built and
+// starts it from the restamped tick on the old definition. The flow then
+// meets the running lanes, which refuse it as `shape_change_breaking`
+// (docs/concepts/runtime.md: "a flow entered later meets the running
+// lane, which refuses one that changes an output's geometry as
+// `shape_change_breaking`"), and an output that follows the input keeps
+// the geometry of the flow it was created from (docs/concepts/mxl-io.md).
+// Every engine takes that path from the same committed entry and stays
+// running, ready and undiverged. An attempt that a stall of the host
+// spoiled before the flow was entered, an engine withdrawn or ended past
+// its catch-up budget, proves nothing: the test logs it and tries again
+// on a new set, three attempts at most.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_flow_entered_while_lanes_build_meets_the_started_lanes() {
+    let deadline = Instant::now() + STUCK;
+    for attempt in 0..3 {
+        let set = set(&format!("slow-entered-{attempt}"), [SOURCE; 3]);
+        let mxl = set.dir.join("mxl");
+        let engines = set.engines.iter().map(|b| spawn_slow(b, 5000));
+        let mut engines = Engines(engines.collect());
+        let ops: Vec<String> = engines
+            .0
+            .iter()
+            .map(|(_, lines)| listening(lines))
+            .collect();
+        let sources = Sources::start(&mxl);
+        page(&ops[0], "/status", |s| {
+            s["startHold"]["reason"] == "lane_building"
+        });
+        drop(sources);
+        let _sources = Sources::tall(&mxl, HEIGHT / 2);
+        let starts = match refused_after_start(&mut engines, deadline) {
+            Ok(starts) => starts,
+            Err(stall) => {
+                eprintln!("attempt {attempt} spoiled by a stall: {stall}");
+                continue;
+            }
+        };
+        assert!(starts.iter().all(|&s| s == (starts[0].0, 1)), "{starts:?}");
+        let entered: Vec<_> = (0..3).map(|k| entered(&set, k)).collect();
+        assert!(entered.iter().all(|e| *e == entered[0]), "{entered:?}");
+        let (restamp, flow) = entered[0];
+        assert!(flow > restamp, "{entered:?}");
+        for addr in &ops {
+            let status = page(addr, "/status", |s| s["ready"] == true);
+            assert_eq!(status["replica"]["diverged"], false, "{status:#}");
+        }
+        for (child, _) in &mut engines.0 {
+            assert!(child.try_wait().unwrap().is_none());
+        }
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&libmxl, &mxl).unwrap();
+        for k in 0..3 {
+            let def = domain.flow_def(&member_flow_id(FLOW, k)).unwrap();
+            assert!(
+                media(&def).contains(&format!(r#""frame_height":{HEIGHT}"#)),
+                "{def}"
+            );
+        }
+        end(&mut engines);
+        return;
+    }
+    panic!("three attempts in a row saw a stall");
+}
+
+/// The apply points of the last restamp and of the second input flow in
+/// engine `k`'s log, once it holds both.
+fn entered(set: &Set, k: usize) -> (u64, u64) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let deadline = Instant::now() + STUCK;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "engine {k}: no second input flow"
+        );
+        // The engine may be writing its log: a read that fails is retried.
+        if let Ok(mut store) = Store::open(&set.dir.join(k.to_string()), store_bound(1 << 20)) {
+            let log = runtime
+                .block_on(store.try_get_log_entries(0..))
+                .unwrap_or_default();
+            let bodies = log.iter().filter_map(|e| match &e.payload {
+                EntryPayload::Normal(body) => Entry::decode(body).ok().map(|e| e.body),
+                _ => None,
+            });
+            let (mut restamp, mut flows) = (None, Vec::new());
+            for body in bodies {
+                match body {
+                    Body::Decide { .. } => restamp = body.apply_min().or(restamp),
+                    Body::InputFlow { apply_ns, .. } => flows.push(apply_ns),
+                    _ => {}
+                }
+            }
+            if let (Some(restamp), Some(&flow)) = (restamp, flows.get(1)) {
+                return (restamp, flow);
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 // A singleton, its own leader, restamps a build the MXL domain refused
