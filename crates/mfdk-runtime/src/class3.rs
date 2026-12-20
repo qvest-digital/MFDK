@@ -16,7 +16,6 @@ use mfdk_describe::tick::{Entry, Tick};
 use mfdk_mxl::domain::Domain;
 use mfdk_replica::Error;
 use mfdk_replica::admission::Admitted;
-use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::CommandId;
 use mfdk_replica::join::{
     Attempts, Budget, Core, CoreRefused, CoreRequest, Failed, Pace, Replay, Retry,
@@ -183,10 +182,11 @@ where
     /// reduces the state with them and derives the params: false while
     /// the tick cannot be taken yet. As on the live reducer, the state is
     /// loaded again once the copy's product was replaced, a halted tick
-    /// gets no params, the next one not halted derives them again, and a
-    /// fault in `derive` halts the tick it derives. Each `reduce` and
-    /// `derive` call is entered on `armed`, if given. Fails on a replaced
-    /// product that does not decode.
+    /// gets no params, and the next one not halted derives them again.
+    /// Each `reduce` and `derive` call is entered on `armed`, if given.
+    /// Fails on a replaced product that does not decode ([`Failed::Exit`])
+    /// and on a fault in `reduce` or an error in `derive`, which the set
+    /// may not share ([`Failed::Fault`]).
     pub fn advance(
         &mut self,
         start: u64,
@@ -194,23 +194,27 @@ where
         unresolved: impl Fn(u64) -> bool,
         committed: impl FnOnce() -> u64,
         mut armed: Option<&mut Armed<'_>>,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, Failed> {
         if self.replay.resets() != self.resets {
-            self.load()?;
+            self.load().map_err(Failed::Exit)?;
         }
         let last = self.replay.last().map(|id| id.0);
-        let (reduction, mut changed) = (&mut *self.reduction, false);
+        let (reduction, mut changed, mut faulted) = (&mut *self.reduction, false, false);
         let entered = armed.as_deref_mut().map(|a| (a, start, last));
         let taken = self
             .replay
             .advance(start, live, unresolved, committed, |due| {
                 let reduced = reduction.reduce(due, entered);
                 changed = reduced.state.is_some();
+                faulted = reduced.fault.is_some();
                 reduced
             });
         let Some(applied) = taken else {
             return Ok(false);
         };
+        if faulted {
+            return Err(Failed::Fault { at: start });
+        }
         self.last = last;
         self.ids.clear();
         self.ids.extend(applied.iter().map(|(_, e)| e.id.0));
@@ -223,10 +227,7 @@ where
             let _call = armed.map(|a| a.enter(fault::Stage::Derive, start, last, &self.ids));
             match self.reduction.derive() {
                 Ok(params) => (self.params, self.derived) = (Some(params), true),
-                Err(_) => {
-                    let command = applied.first().map(|(_, e)| e.id);
-                    self.replay.halt(Stage::Derive, start, command);
-                }
+                Err(_) => return Err(Failed::Fault { at: start }),
             }
         }
         self.halts = halts(&self.replay);
@@ -267,8 +268,7 @@ where
         let (live, applied) = r.horizon();
         self.commands.catch_up(&r.store, applied)?;
         let unresolved = |index| unresolved.contains(&index);
-        let advanced = (self.commands).advance(start, live, unresolved, || applied, armed);
-        advanced.map_err(Failed::Exit)
+        (self.commands).advance(start, live, unresolved, || applied, armed)
     }
 
     fn params(&self) -> &F::Params {
@@ -285,9 +285,9 @@ where
         self.commands.halts
     }
 
-    fn ran(&mut self, faulted: bool) {
+    fn ran(&mut self) {
         let c = &mut self.commands;
-        c.replay.ran(c.start, faulted);
+        c.replay.ran(c.start);
     }
 
     fn change(&mut self, _: u64) -> Option<Change> {
@@ -349,6 +349,8 @@ where
     armed.replaying();
     let mut wait = Duration::ZERO;
     let mut too_slow = false;
+    // The boundary of the tick the last attempt's copy faulted in.
+    let mut faulted = None;
     loop {
         if !pause(wait, stop) || j.giver.closed() {
             return Ok(());
@@ -356,7 +358,7 @@ where
         wait = POLL;
         let requested = clock.now();
         let kept = Cell::new(false);
-        let failed = match attempt(j, requested, &kept, &mut armed, clock, stop) {
+        let failed = match attempt(j, requested, faulted, &kept, &mut armed, clock, stop) {
             Ok(Attempted::Handed(at)) => {
                 j.replica.exchange.with(|c, _| c.took_state());
                 log::log(
@@ -371,6 +373,9 @@ where
             Ok(Attempted::Timeline) => return Err(Exit::error("no replayed tick on the timeline")),
             Err(failed) => failed,
         };
+        if let Failed::Fault { at } = failed {
+            faulted = Some(at);
+        }
         if kept.get() {
             attempts.kept();
         }
@@ -452,14 +457,20 @@ fn history(replayed: &mut Replayed<'_, '_, '_, '_>, schedule: &Schedule<Mxl<'_>>
 }
 
 /// The core `replay` asks a donor for. After a crash an earlier run's
-/// replay thread recorded, `recorded`, the horizon is past the crashed
-/// call's tick, so the copy starts after it and does not run that call
-/// again; it takes its halts from the log and the core, as its donor does.
-pub fn core_request(replay: &Replay, recorded: Option<&Recorded>) -> CoreRequest {
+/// replay thread recorded, `recorded`, or a fault an earlier attempt's
+/// copy caught at boundary `faulted`, the horizon is past that tick, so
+/// the copy starts after it and does not run it again; it takes its halts
+/// from the log and the core, as its donor does.
+pub fn core_request(
+    replay: &Replay,
+    recorded: Option<&Recorded>,
+    faulted: Option<u64>,
+) -> CoreRequest {
     let mut request = replay.request();
     let call = recorded.and_then(|f| f.call.as_ref());
-    if let Some(call) = call.filter(|c| c.replay) {
-        request.horizon = request.horizon.max(call.tick + 1);
+    let crashed = call.filter(|c| c.replay).map(|c| c.tick);
+    for at in [crashed, faulted].into_iter().flatten() {
+        request.horizon = request.horizon.max(at + 1);
     }
     request
 }
@@ -470,6 +481,7 @@ pub fn core_request(replay: &Replay, recorded: Option<&Recorded>) -> CoreRequest
 fn attempt<F>(
     j: &mut Joiner<'_, '_, '_, F>,
     requested: u64,
+    faulted: Option<u64>,
     kept: &Cell<bool>,
     armed: &mut Armed<'static>,
     clock: &impl Clock,
@@ -483,7 +495,7 @@ where
         return Ok(Attempted::Unseeded);
     };
     // A seed whose state does not decode fails before a donor copies.
-    let request = core_request(&replay, j.replica.recorded.as_ref());
+    let request = core_request(&replay, j.replica.recorded.as_ref(), faulted);
     let commands = Reducing::new(replay, &mut j.reduction).map_err(Failed::Exit)?;
     let core = j.replica.core(request, j.max, stop)?;
     core.check(F::COMPUTE_VERSION)?;
@@ -564,6 +576,7 @@ fn ended(end: End<Failed>) -> Result<Attempted, Failed> {
         End::Failed(failed) => Err(failed),
         End::Apart { tick, input } => Err(Failed::Apart { tick, input }),
         End::Fpenv { tick } => Err(Failed::Fpenv { tick }),
+        End::Fault { at } => Err(Failed::Fault { at }),
         End::Timeline => Ok(Attempted::Timeline),
     }
 }

@@ -87,11 +87,10 @@ pub trait Log {
     /// tick thread does not process such a tick, so the replay does not
     /// either.
     fn halts(&self) -> bool;
-    /// Takes how `process` ended the tick the copy advanced to last, one
-    /// it does not halt: `faulted` if it panicked. As on the tick thread,
-    /// a fault halts the copy's commands there, and the state goes on as
-    /// the panic left it.
-    fn ran(&mut self, faulted: bool);
+    /// Takes that `process` ran the tick the copy advanced to last, one it
+    /// does not halt. A panic there ends the attempt instead
+    /// ([`End::Fault`]).
+    fn ran(&mut self);
     /// The next change of an input's committed state in force at tick `k`
     /// that the copy holds, in the order the reducer pushes them
     /// ([`crate::params::Taker::change`]): before the first `advance`,
@@ -163,6 +162,10 @@ pub enum End<F> {
     Apart { tick: u64, input: usize },
     /// Tick `tick` ran without the denormal mode, or `process` changed it.
     Fpenv { tick: u64 },
+    /// `process` panicked in the tick at boundary `at`. The set may not
+    /// share the fault, so the copy does not go on past it: the attempt
+    /// fails and the next one takes a core past it.
+    Fault { at: u64 },
     /// Asked to. An offer for tick `out` may still be out: the tick thread
     /// may take it, so before another attempt runs on the same giver the
     /// caller waits for its answer ([`Giver::answer`]), and counts a
@@ -260,13 +263,14 @@ where
             let (last, ids) = a.log.applied();
             let call = (a.armed.as_deref_mut())
                 .map(|armed| armed.enter(Stage::Process, times.start, last, ids));
-            // A panic leaves the state as it leaves the tick thread's, which
-            // goes on with it once its commands no longer halt.
             let ran = catch_unwind(AssertUnwindSafe(|| {
                 process(&mut *state, &mut tick, params);
             }));
             drop(call);
-            a.log.ran(ran.is_err());
+            if ran.is_err() {
+                return End::Fault { at: times.start };
+            }
+            a.log.ran();
             if !(mode && fpenv::is_set()) {
                 return End::Fpenv { tick: k };
             }
@@ -473,17 +477,15 @@ mod tests {
     }
 
     /// A copy that cannot take each tick in `waits` once per entry, fails
-    /// at tick `fails`, halts the ticks in `halts`, and after a fault the
-    /// ticks up to `retry`, and judges the replay too slow from `slow`
-    /// ticks. It records the ticks `process` ran and faulted in.
+    /// at tick `fails`, halts the ticks in `halts`, and judges the replay
+    /// too slow from `slow` ticks. It records the ticks `process` ran.
     #[derive(Default)]
     struct Script {
         advanced: Vec<u64>,
         waits: Vec<u64>,
         fails: Option<u64>,
         halts: Vec<u64>,
-        retry: Option<u64>,
-        ran: Vec<(u64, bool)>,
+        ran: Vec<u64>,
         slow: Option<u64>,
         judged: RefCell<Vec<(u64, u64, u64)>>,
         params: u64,
@@ -521,13 +523,11 @@ mod tests {
 
         fn halts(&self) -> bool {
             let k = self.params;
-            let faulted = self.ran.iter().find(|r| r.1).map(|r| r.0);
-            let held = faulted.is_some_and(|f| f < k && self.retry.is_none_or(|r| k < r));
-            self.halts.contains(&k) || held
+            self.halts.contains(&k)
         }
 
-        fn ran(&mut self, faulted: bool) {
-            self.ran.push((self.params, faulted));
+        fn ran(&mut self) {
+            self.ran.push(self.params);
         }
 
         fn change(&mut self, k: u64) -> Option<Change> {
@@ -1052,12 +1052,11 @@ mod tests {
         assert_eq!(end, End::Fpenv { tick: 13 });
     }
 
-    // A panic in `process` on the replay thread is taken as the tick
-    // thread takes it: the copy's commands halt at that tick, the state
-    // goes on as the panic left it, and the ticks the commands halt are
-    // not processed until they resume. The state handed on is the set's.
+    // A panic in `process` on the replay thread fails the attempt at that
+    // tick: the set may not share the fault, so the copy does not go on
+    // with the state the panic left, and the next attempt starts past it.
     #[test]
-    fn a_panic_in_process_halts_the_copy_until_its_commands_resume() {
+    fn a_panic_in_a_replayed_process_fails_the_attempt() {
         fpenv::set();
         let s = schedule();
         let clock = clocked(due(100), true);
@@ -1065,10 +1064,7 @@ mod tests {
         let mut a = Attempt {
             schedule: &s,
             inputs: &inputs,
-            log: Script {
-                retry: Some(15),
-                ..fails(17)
-            },
+            log: fails(17),
             history: ring(0, 100),
             started: 0,
             armed: None,
@@ -1081,22 +1077,16 @@ mod tests {
         let mut seen = Vec::new();
         let counts = |n: &mut u64, t: &mut Tick<'_>, _: &u64| {
             *n += 1;
-            seen.push((t.index(), *n));
+            seen.push(t.index());
             assert_ne!(t.index(), 13, "process faults at 13");
             Outcome::Write
         };
         let stop = AtomicBool::new(false);
         let end = run(&mut a, core, counts, |_| {}, &mut giver, &clock, &stop);
-        assert_eq!(end, End::Failed(17));
-        assert_eq!(seen, [(11, 1), (12, 2), (13, 3), (15, 4), (16, 5)]);
-        let ran = [
-            (11, false),
-            (12, false),
-            (13, true),
-            (15, false),
-            (16, false),
-        ];
-        assert_eq!(a.log.ran, ran);
+        let at = s.times(13).unwrap().start;
+        assert_eq!(end, End::Fault { at });
+        assert_eq!(seen, [11, 12, 13]);
+        assert_eq!(a.log.ran, [11, 12]);
     }
 
     // The replay runs off the tick thread, which takes the state after the

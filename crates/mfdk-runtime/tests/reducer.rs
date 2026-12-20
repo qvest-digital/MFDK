@@ -24,6 +24,7 @@ use mfdk_replica::admission::Admitted;
 use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::{Body, CommandId, Entry, Verdict};
 use mfdk_replica::exchange::tai_now;
+use mfdk_replica::join::Failed;
 use mfdk_replica::restart::Cause;
 use mfdk_replica::state::State;
 use mfdk_replica::timeline::Commands;
@@ -768,13 +769,15 @@ type Made = (Vec<Option<u64>>, Vec<(u64, CommandId, Admitted)>);
 /// seeded from the leader's store, which takes each tick once the live
 /// reducer reduced through it, and not before. Both hold `entries` of the
 /// set's term at the log indices the set gave them; `verdict`, made from
-/// the index of the last of them, is committed once both took tick `at`.
-/// Returns what the live reducer and the copy made.
+/// the index of the last of them, is committed once both took tick `at`
+/// or the copy faulted there.
+/// Returns what the live reducer and the copy made, and the boundary of
+/// the tick a fault failed the copy's attempt at, where it took no more.
 fn live_and_replayed(
     entries: impl Fn(u64) -> Vec<Entry>,
     verdict: Option<(u64, &dyn Fn(u64) -> Entry)>,
     end: u64,
-) -> (Made, Made) {
+) -> (Made, Made, Option<u64>) {
     let (_set, replicas, leader, term) = set();
     let runtime = current_thread();
     let r = &replicas[leader];
@@ -796,6 +799,7 @@ fn live_and_replayed(
     let mut copy = Reducing::new(seed, &mut reduction).unwrap();
     let through = || live.lock().unwrap().product().0;
     let mut params = (Vec::new(), Vec::new());
+    let mut faulted = None;
     // The live reducer records no tick its commands halt, so the copy may
     // take a tick only some ticks after the live reducer reduced it: the
     // live reducer runs on past `end` until the copy took every tick.
@@ -804,7 +808,7 @@ fn live_and_replayed(
         if next == end {
             break;
         }
-        if t(next) > through() {
+        if faulted.is_none() && t(next) > through() {
             let early = copy
                 .advance(t(next), through(), |_| false, || 0, None)
                 .unwrap();
@@ -812,7 +816,7 @@ fn live_and_replayed(
         }
         let reduced = run(&mut reducer, &mut rx, &live, k..k + 1, |_| false);
         params.0.extend(reduced.into_iter().filter(|_| k < end));
-        while (params.1.len() as u64) < end.min(k + 1) {
+        while faulted.is_none() && (params.1.len() as u64) < end.min(k + 1) {
             let j = params.1.len() as u64;
             if t(j) > through() {
                 break;
@@ -822,25 +826,36 @@ fn live_and_replayed(
             // only ends a stuck test.
             let applied = || live.lock().unwrap().applied();
             let deadline = Instant::now() + STUCK;
-            while !copy
-                .advance(t(j), through(), |_| false, applied, None)
-                .unwrap()
-            {
-                assert!(Instant::now() < deadline, "tick {j} not taken");
-                copy.catch_up(&r.store, applied()).unwrap();
+            loop {
+                match copy.advance(t(j), through(), |_| false, applied, None) {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        assert!(Instant::now() < deadline, "tick {j} not taken");
+                        copy.catch_up(&r.store, applied()).unwrap();
+                    }
+                    Err(Failed::Fault { at }) => {
+                        faulted = Some(at);
+                        break;
+                    }
+                    Err(e) => panic!("{e:?}"),
+                }
             }
-            params.1.push(copy.params().copied());
+            if faulted.is_none() {
+                params.1.push(copy.params().copied());
+            }
             if let Some((_, verdict)) = verdict.filter(|(at, _)| *at == j) {
                 both(&verdict(last));
             }
         }
     }
-    assert_eq!(params.1.len() as u64, end, "the copy took every tick");
+    if faulted.is_none() {
+        assert_eq!(params.1.len() as u64, end, "the copy took every tick");
+    }
     let outcomes = (live.lock().unwrap().take_outcomes(), copy.take_outcomes());
     for r in replicas {
         r.stop();
     }
-    ((params.0, outcomes.0), (params.1, outcomes.1))
+    ((params.0, outcomes.0), (params.1, outcomes.1), faulted)
 }
 
 // A replay holds every entry the live reducer took commands from before
@@ -877,9 +892,11 @@ fn a_replicas_horizon_is_the_entry_its_live_timeline_applied_last() {
 // the state it was seeded with, and each tick's params derive from it as
 // on the live reducer. A command changes them from its apply point on, a
 // command that fails, here on arguments that do not decode, changes
-// nothing and is recorded as the live reducer records it, the valid
-// command after it applies at its apply point, and a fault in `derive`
-// halts the ticks from its tick until the next command applies.
+// nothing and is recorded as the live reducer records it, and the valid
+// command after it applies at its apply point. A fault in `derive` halts
+// the live reducer's ticks from its tick until the next command applies,
+// and fails the copy's attempt there: its next core lies past the tick,
+// with the set's outcome.
 #[test]
 fn a_replay_derives_each_ticks_params_as_the_live_reducer_does() {
     let entries = |term| {
@@ -899,7 +916,7 @@ fn a_replay_derives_each_ticks_params_as_the_live_reducer_does() {
         }
         vec![e]
     };
-    let (live, replayed) = live_and_replayed(entries, None, 10);
+    let (live, replayed, faulted) = live_and_replayed(entries, None, 10);
     let (n, five, seven) = (None, Some(5), Some(7));
     let params = [
         Some(0),
@@ -922,15 +939,16 @@ fn a_replay_derives_each_ticks_params_as_the_live_reducer_does() {
         failed,
         [(CommandId([2; 16]), Admitted::Refused("args_invalid"))]
     );
-    assert_eq!(replayed, live);
+    assert_eq!(faulted, Some(t(6)));
+    assert_eq!(replayed.0, live.0[..6]);
 }
 
-// A fault in `derive` that the set voids restores the state from before
-// the faulted tick: from the Void's apply point on, the replay derives
-// the params from that state, as the live reducer does, and no longer
-// from the voided command's.
+// A fault in `derive` that the set voids restores the live reducer's state
+// from before the faulted tick: from the Void's apply point on, it derives
+// the params from that state, no longer from the voided command's. The
+// copy fails its attempt at the fault, so the next core carries the Void.
 #[test]
-fn a_replay_derives_from_the_state_a_fault_void_restores() {
+fn a_fault_void_restores_the_state_and_a_replay_copy_fails_at_the_fault() {
     let entries = |term| {
         let cmds = [
             (Cmd::Set { to: 5 }, t(2)),
@@ -948,28 +966,29 @@ fn a_replay_derives_from_the_state_a_fault_void_restores() {
             },
         )
     };
-    let (live, replayed) = live_and_replayed(entries, Some((4, &void)), 9);
+    let (live, replayed, faulted) = live_and_replayed(entries, Some((4, &void)), 9);
     let (n, five) = (None, Some(5));
     assert_eq!(
         live.0,
         [Some(0), Some(0), five, five, n, n, five, five, five]
     );
-    assert_eq!(replayed, live);
+    assert_eq!(faulted, Some(t(4)));
+    assert_eq!(replayed.0, live.0[..4]);
 }
 
-// A fault in `reduce` reaches the replay's copy as it reaches the set's:
-// the copy holds the command and halts from its tick, as the live
-// reducer does.
+// A fault in `reduce` halts the live reducer from its tick and fails the
+// replay copy's attempt there, as a fault in `derive` does.
 #[test]
-fn a_fault_in_reduce_halts_a_replay_as_it_halts_the_live_reducer() {
+fn a_fault_in_reduce_fails_a_replay_copy_where_it_halts_the_live_reducer() {
     let entries = |term| {
         let cmds = [(Cmd::Set { to: 5 }, t(2)), (Cmd::Park { at: 3 }, t(4))];
         vec![commands(0, term, &cmds)]
     };
-    let (live, replayed) = live_and_replayed(entries, None, 7);
+    let (live, replayed, faulted) = live_and_replayed(entries, None, 7);
     let (n, five) = (None, Some(5));
     assert_eq!(live.0, [Some(0), Some(0), five, five, n, n, n]);
-    assert_eq!(replayed, live);
+    assert_eq!(faulted, Some(t(4)));
+    assert_eq!(replayed.0, live.0[..4]);
 }
 
 // Under a timing whose apply guard w + 2g is shorter than the arming
@@ -1412,6 +1431,45 @@ fn a_crash_in_reduce_on_a_replay_copy_is_recorded() {
     assert_eq!(recorded.halts(call.last), Some(t(4)));
 }
 
+// An error in `derive` on a joiner's copy fails the attempt at that tick
+// instead of halting the copy there: the set may not share the fault, and
+// a copy that held the command back would hand off a state the set never
+// had. The next attempt asks for a core past the faulted tick.
+#[test]
+fn a_derive_fault_in_a_replay_copy_fails_the_attempt_and_the_next_core_is_past_it() {
+    let (_set, replicas, leader, term) = set();
+    let runtime = current_thread();
+    let cmds = [
+        (Cmd::Set { to: u32::MAX }, t(2)),
+        (Cmd::Set { to: 5 }, t(4)),
+    ];
+    let mut last = 0;
+    for e in [enable(), commands(0, term, &cmds)] {
+        last = write(&runtime, &replicas[leader], &e);
+    }
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let mut reduction = Reduction::<Counter>::new(&CONFIG, at, &Harness);
+    let r = &replicas[leader];
+    let seed = r
+        .seed()
+        .unwrap()
+        .expect("a store that purged nothing seeds");
+    let mut copy = Reducing::new(seed, &mut reduction).unwrap();
+    copy.catch_up(&r.store, last).unwrap();
+    for k in 0..2 {
+        let taken = copy.advance(t(k), u64::MAX, |_| false, || last, None);
+        assert!(taken.unwrap(), "tick {k} taken");
+    }
+    let faulted = copy.advance(t(2), u64::MAX, |_| false, || last, None);
+    assert!(
+        matches!(faulted, Err(Failed::Fault { at }) if at == t(2)),
+        "{faulted:?}"
+    );
+    let seed = r.seed().unwrap().unwrap();
+    let request = class3::core_request(&seed, None, Some(t(2)));
+    assert!(request.horizon > t(2), "the next core is past the fault");
+}
+
 /// Set in the child processes of
 /// [`a_joiner_restarted_on_a_replayed_crash_takes_a_core_past_it`]: the
 /// path of the record a restarted run starts from, empty in the first run.
@@ -1461,7 +1519,7 @@ fn a_joiner_restarted_on_a_replayed_crash_takes_a_core_past_it() {
             .seed()
             .unwrap()
             .expect("a store that purged nothing seeds");
-        let request = class3::core_request(&seed, recorded.as_ref());
+        let request = class3::core_request(&seed, recorded.as_ref(), None);
         let mut copy = Reducing::new(seed, &mut reduction).unwrap();
         copy.catch_up(&r.store, last).unwrap();
         for k in 0..8 {

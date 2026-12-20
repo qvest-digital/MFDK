@@ -39,7 +39,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::admission::Admitted;
-use crate::decide::Stage;
 use crate::entry::{CommandId, Envelope};
 use crate::state::State;
 use crate::store::{PurgeHold, Store};
@@ -174,6 +173,10 @@ pub enum Failed {
     /// The replay computed tick `tick` without the denormal mode, or its
     /// `process` changed the mode: the state would differ from the set's.
     Fpenv { tick: u64 },
+    /// The copy faulted in the tick at boundary `at`: `reduce` or
+    /// `process` panicked there, or `derive` erred. The set may not share the fault, so the
+    /// next attempt takes a core past it.
+    Fault { at: u64 },
     /// Tick `tick` reads input `input` apart from the set: the replica
     /// cannot judge the input's committed flow, or reads a flow of
     /// another digest. The replay did not run the tick.
@@ -550,23 +553,12 @@ impl Replay {
         Some(self.commands.advance(start, |_| false, reduce))
     }
 
-    /// Takes how `process` ended the tick at boundary `start` on the
+    /// Takes that `process` ran the tick at boundary `start` on the
     /// replay, one the copy does not halt, as the decider takes it from
-    /// the tick thread: processed, or `faulted`, which halts the commands
-    /// there ([`Commands::halt`]).
-    pub fn ran(&mut self, start: u64, faulted: bool) {
-        if faulted {
-            self.commands.halt(Stage::Process, start, None);
-        } else {
-            self.commands.processed(start);
-        }
-    }
-
-    /// A fault raised in `stage` for the tick at boundary `at`: the copy's
-    /// commands halt there, as the live reducer halts the set's on a fault
-    /// in `derive` ([`Commands::halt`]).
-    pub fn halt(&mut self, stage: Stage, at: u64, command: Option<CommandId>) {
-        self.commands.halt(stage, at, command);
+    /// the tick thread. A fault there fails the attempt instead
+    /// ([`Failed::Fault`]).
+    pub fn ran(&mut self, start: u64) {
+        self.commands.processed(start);
     }
 
     /// What became of each command in the copy since the last call, in
@@ -736,31 +728,6 @@ mod tests {
         }
         assert_eq!(taken, [vec![], vec![2], vec![], vec![1], vec![3]]);
         assert_eq!(replay.product(), (5 * S, &[5u8][..]));
-    }
-
-    // A panic on the replay halts the copy's commands where it faulted,
-    // as the decider halts the set's: open until the copy takes a command
-    // applying after it, at whose boundary processing retries. The copy
-    // reports the span through the intervals a tick thread reads.
-    #[tokio::test]
-    async fn a_fault_on_the_replay_halts_the_copy_until_a_command_applies() {
-        let seed = enabled();
-        let later = body(Body::Commands(vec![command(1, None, 3 * S)]));
-        let (_d, s) = store(vec![normal(1, vec![]), normal(2, later)], Some((&seed, 1)));
-        let mut replay = Replay::seed(&s, known()).unwrap().unwrap();
-        replay.catch_up(&s, 2).unwrap();
-        let advance = |replay: &mut Replay, t: u64| {
-            replay
-                .advance(t * S, u64::MAX, |_| false, || 2, |_| vec![])
-                .unwrap();
-        };
-        advance(&mut replay, 1);
-        replay.ran(S, true);
-        assert_eq!(replay.halt_intervals()[0], Some((S, u64::MAX)));
-        advance(&mut replay, 2);
-        assert_eq!(replay.halt_intervals()[0], Some((S, u64::MAX)));
-        advance(&mut replay, 3);
-        assert_eq!(replay.halt_intervals()[0], Some((S, 3 * S)));
     }
 
     // The replay never runs ahead of the live reducer, and waits on an
@@ -965,6 +932,7 @@ mod tests {
             Failed::MissingEntry(7),
             Failed::Diverged,
             Failed::Fpenv { tick: 3 },
+            Failed::Fault { at: 3 },
             Failed::Apart { tick: 3, input: 0 },
         ];
         for (n, failed) in others.into_iter().enumerate() {
