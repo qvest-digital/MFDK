@@ -319,8 +319,8 @@
       "name": "mfdk_replica_rejoins_total",
       "type": "counter",
       "unit": "",
-      "help": "Rejoins by exit 75 this slot's store counted, by the rule's cause",
-      "labels": {"cause": ["fresh", "leave", "form"]},
+      "help": "Rejoins by exit 75 this slot's store counted, by cause",
+      "labels": {"cause": ["fresh", "leave", "form", "diverged"]},
       "profiles": ["lockstep", "2w", "witness"],
       "stability": "stable",
       "since": "0.1.0"

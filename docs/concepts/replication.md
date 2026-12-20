@@ -255,9 +255,9 @@ diverged, a donor commits    -> empty the store, incarnation dropped    -> exit 
 rule 4, forming, fresh       -> take the epoch, initialise every slot
 ```
 
-Each exit 75 of the restart rules counts its cause in the restart
-record before the store empties: `fresh` for rule 5, `leave` for rule
-6, `form` for rule 4. The record outlives the exit, so
+Each exit 75 counts its cause in the restart record before the store
+empties: `fresh` for rule 5, `leave` for rule 6, `form` for rule 4 and
+`diverged` for a resync. The record outlives the exit, so
 `mfdk_replica_rejoins_total{cause}`, which each start exports from it,
 rises across the container's restarts, and `MfdkReplicaRejoining` fires
 on a pod that rejoins more than twice in 30 min.

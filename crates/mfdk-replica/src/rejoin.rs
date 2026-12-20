@@ -202,6 +202,7 @@ impl Rejoin {
         // leader hands over by silence first.
         if !me.leader && exchange.with(|c, now| c.resynced(now)) {
             let _ = raft.shutdown().await;
+            self.count("diverged")?;
             self.store.empty()?;
             return Err(rejoin(
                 "diverged: a donor commits on its key, a fresh incarnation joins",
@@ -363,9 +364,9 @@ fn read(group: Option<u64>, logged: bool) -> (Option<u64>, bool) {
 }
 
 /// The causes the restart record counts a rejoin by exit 75 under: rule
-/// 5's fresh incarnation, rule 6's newer group epoch and rule 4's formed
-/// proposal.
-pub const CAUSES: [&str; 3] = ["fresh", "leave", "form"];
+/// 5's fresh incarnation, rule 6's newer group epoch, rule 4's formed
+/// proposal and a diverged engine's resync.
+pub const CAUSES: [&str; 4] = ["fresh", "leave", "form", "diverged"];
 
 /// A designed rejoin: logged with its rule before the voter exits 75 and
 /// starts again on its emptied store.
