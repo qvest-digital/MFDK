@@ -1155,53 +1155,74 @@ mod tests {
     #[test]
     fn each_value_waits_its_own_300_s() {
         let floor = Requirement { w: 0, g: 0, m: MS };
-        let (tau, s) = (20 * MS, STABLE_NS);
+        let (tau, s, sec) = (20 * MS, STABLE_NS, 1000 * MS);
         let mut t = Timings::new(floor, tau, true, 2, 1_000_000 * MS);
         let start = derive(floor, tau, true).unwrap();
         let high = Requirement {
             w: 5 * MS,
-            g: 0,
+            g: 2 * MS,
             m: MS + 3 * tau,
         };
         let current = t
             .observe(Some(start), &[(1, high)], Floors::default(), |_| true, 0)
             .to
             .unwrap();
+        assert!(current.w > 0 && current.g > 0 && current.m > MS + tau);
+        // Which of w, g and M an entry lowers.
         let mut at = |r: Requirement, now| {
             t.observe(Some(current), &[(1, r)], Floors::default(), |_| true, now)
                 .to
-                .map(|to| (to.w < current.w, to.m < current.m))
+                .map(|to| (to.w < current.w, to.g < current.g, to.m < current.m))
         };
         let held = Requirement {
             w: current.w,
             g: current.g,
             m: current.m,
         };
-        let (m_low, w_low) = (Requirement { m: MS, ..held }, Requirement { w: 0, ..held });
-        // M below first, w 299 s later: M falls alone, w 300 s after.
-        assert_eq!(at(m_low, 1), None);
-        assert_eq!(at(floor, s), None);
-        assert_eq!(at(floor, 1 + s), Some((false, true)));
-        assert_eq!(at(floor, 2 * s - 1), None);
-        assert_eq!(at(floor, 2 * s), Some((true, false)));
-        // w below first, M 299 s later: w falls alone, M 300 s after.
+        let (w, g, m) = (
+            Some((true, false, false)),
+            Some((false, true, false)),
+            Some((false, false, true)),
+        );
+        // M below first, w 1 s later, g 2 s later: each falls 300 s after
+        // it dropped, alone.
+        assert_eq!(at(Requirement { m: MS, ..held }, 0), None);
+        assert_eq!(
+            at(
+                Requirement {
+                    w: 0,
+                    m: MS,
+                    ..held
+                },
+                sec
+            ),
+            None
+        );
+        assert_eq!(at(floor, 2 * sec), None);
+        assert_eq!(at(floor, s - 1), None);
+        assert_eq!(at(floor, s), m);
+        assert_eq!(at(floor, sec + s - 1), None);
+        assert_eq!(at(floor, sec + s), w);
+        assert_eq!(at(floor, 2 * sec + s), g);
+        // The other way round: g, then w 1 s later, then M 2 s later.
         let t0 = 3 * s;
         assert_eq!(at(held, t0 - 1), None);
-        assert_eq!(at(w_low, t0), None);
-        assert_eq!(at(floor, t0 + s - 1), None);
-        assert_eq!(at(floor, t0 + s), Some((true, false)));
-        assert_eq!(at(floor, t0 + 2 * s - 2), None);
-        assert_eq!(at(floor, t0 + 2 * s - 1), Some((false, true)));
-        // w comes back while M waits: M falls on its own wait, w only 300 s
-        // after it fell again.
+        assert_eq!(at(Requirement { g: 0, ..held }, t0), None);
+        assert_eq!(at(Requirement { g: 0, w: 0, ..held }, t0 + sec), None);
+        assert_eq!(at(floor, t0 + 2 * sec), None);
+        assert_eq!(at(floor, t0 + s), g);
+        assert_eq!(at(floor, t0 + sec + s), w);
+        assert_eq!(at(floor, t0 + 2 * sec + s), m);
+        // w and g come back while M waits: M falls on its own wait, w and g
+        // only 300 s after they fell again.
         let t0 = 6 * s;
         assert_eq!(at(held, t0 - 1), None);
         assert_eq!(at(floor, t0), None);
-        assert_eq!(at(m_low, t0 + s / 3), None);
+        assert_eq!(at(Requirement { m: MS, ..held }, t0 + s / 3), None);
         assert_eq!(at(floor, t0 + s / 2), None);
-        assert_eq!(at(floor, t0 + s), Some((false, true)));
+        assert_eq!(at(floor, t0 + s), m);
         assert_eq!(at(floor, t0 + s / 2 + s - 1), None);
-        assert_eq!(at(floor, t0 + s / 2 + s), Some((true, false)));
+        assert_eq!(at(floor, t0 + s / 2 + s), Some((true, true, false)));
     }
 
     #[test]

@@ -1070,7 +1070,7 @@ fn an_engine_hands_its_lane_the_margin_in_force_at_each_tick() {
 // A raise every engine learns past its apply deadline stays unresolved:
 // each lane keeps the M it ran at, while the committed timing, alike on
 // every engine, judges the inputs, so an input whose history fits the old
-// M but not the raised one is absent from the raise's apply point on. The
+// M but not the raised one is absent from the raise's apply point. The
 // same raise committed in time reaches the lanes from its apply point.
 #[test]
 fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
@@ -1147,8 +1147,10 @@ fn a_late_raise_judges_the_inputs_and_leaves_the_lanes_their_margin() {
                 while let Some(c) = rx.change(k) {
                     absent[e] = c.state == InputState::Absent;
                 }
-                // The set's leader enters timings of its own in between, so
-                // the input is read only around the two apply points.
+                // The set's initial timing, M 0, which the leader entered at
+                // formation, can apply between the two raises: the input is
+                // then live again until the second one, as expected, so it
+                // is read only around the two apply points.
                 if k < late + 3 || k >= in_time {
                     assert_eq!(absent[e], k >= late, "engine {e} tick {k} absent");
                 }
