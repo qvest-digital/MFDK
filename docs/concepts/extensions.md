@@ -63,8 +63,8 @@ configuration source fills it.
   The name is snake case, once per extension. Extensions export no
   series in this version, and C has no call for it.
 - `staging(alloc)` installs the staging-pool allocation hook. Every grain
-  writer of the process takes its staging buffers from it, one per tick
-  in flight, at the length of the output's grain. A process has one hook:
+  writer of a domain above depth 1 takes one staging buffer from it, at
+  the length of the output's grain. A process has one hook:
   a second, from the same extension or another, exits 78.
 
 ## Content

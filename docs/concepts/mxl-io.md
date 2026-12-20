@@ -201,8 +201,8 @@ its own slot's id from `MFDK_POD_NAME`.
 
 | step | depth 1 | depth > 1 |
 |---|---|---|
-| step writes | the open grain, in place | a staging buffer per tick in flight |
-| commit | the open grain | the buffer copied into the grain, in index order |
+| step writes | the open grain, in place | one staging buffer |
+| commit | the open grain | the buffer copied into the grain, at the fence's answer |
 
 A data grain is zeroed before the step writes it, since libmxl resets only
 the header of a reused slot, and commits its declared length as its

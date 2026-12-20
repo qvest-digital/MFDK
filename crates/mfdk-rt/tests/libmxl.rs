@@ -2150,12 +2150,13 @@ fn two_outputs_lent_at_once_are_written_to_their_flows() {
     }
 }
 
-// Tick k + 1 runs before tick k commits at depth 2 when a replica's fence
-// passes a tick after the next one is due. Each committed grain is the one
-// `process` staged for its own tick, not INVALID.
+// A depth-2 tick's grain is staged and committed at its fence's answer,
+// before the next tick computes, though the fence passes the tick after
+// the next one is due. Each committed grain is the one `process` staged
+// for its own tick, not INVALID.
 #[test]
 #[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
-fn a_staged_grain_is_committed_after_later_ticks_ran() {
+fn a_staged_grain_is_committed_for_its_own_tick() {
     let libmxl = libmxl();
     let math = Mxl::new(&libmxl);
     let fenced = Timing {
@@ -2212,6 +2213,73 @@ fn a_staged_grain_is_committed_after_later_ticks_ran() {
             .grain(k)
             .map(|g| g.payload.iter().all(|&x| x == byte(k)));
         assert_eq!(grain, Ok(true), "depth {depth}, tick {k}");
+    }
+}
+
+// A depth-2 hard-rt replica holds one tick: its fence passes each tick
+// 1 ms after the earliest commit, so the answer comes before the next
+// tick computes, and each commit lands by its withhold instant though a
+// tick takes 25 of its 40 ms. Were the next tick computed first, the
+// answer would wait for that compute and come 7 ms past the withhold.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_depth_2_hard_replica_commits_each_tick_by_its_withhold_instant() {
+    struct Answered(Arc<Mutex<Vec<(u64, u64, u64)>>>);
+    impl Fence for Answered {
+        fn decide(&mut self, held: &Held, now: u64) -> Option<bool> {
+            let pass = now >= held.times.earliest + MS;
+            if pass {
+                let answer = (held.tick, now, held.times.withhold);
+                self.0.lock().unwrap().push(answer);
+            }
+            pass.then_some(true)
+        }
+    }
+    let libmxl = libmxl();
+    let math = Mxl::new(&libmxl);
+    let dir = domain_dir(&libmxl, "hard-depth-2");
+    let domain = Domain::open(&libmxl, &dir.0).unwrap();
+    let rate = Rate::new(25, 1).unwrap();
+    let schedule = Schedule::new(math, rate, 1, 2, false, Profile::Replicated, timing()).unwrap();
+    let start = math.now();
+    let first = schedule.first_tick(start, 20 * MS).unwrap();
+    let (_feeder, taker) = params(&schedule, first, u64::MAX, start);
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let fence = Some(Box::new(Answered(answers.clone())) as Box<dyn Fence + Send>);
+    let mut out = output(Fill::None);
+    out.def.rate = rate;
+    let (mut lane, mut reports, _opener) =
+        Lane::new(&domain, schedule, 2, first, taker, vec![], vec![out], fence).unwrap();
+    let end = schedule.times(first + 12).unwrap().due;
+    let stop = AtomicBool::new(false);
+    let clock = Virtual::new(start, |now| stop.store(now >= end, Ordering::Release));
+    assert!(mfdk_rt::fpenv::set());
+    let stopped = hard::run(
+        &mut lane,
+        |_, t, _| {
+            clock.sleep(25 * MS);
+            let (_, mut outs) = t.split();
+            outs.get_mut(OUT).fill(0x5a);
+            Outcome::Write
+        },
+        &clock,
+        &stop,
+    );
+    let fates = fates(&mut reports);
+    assert_eq!(stopped, Stop::Stopped);
+    assert!(fates.len() >= 8, "{fates:?}");
+    assert!(
+        fates.iter().all(|(_, f)| *f == Fate::Committed),
+        "{fates:?}"
+    );
+    let answers = answers.lock().unwrap();
+    assert!(answers.len() >= fates.len(), "{answers:?}");
+    for &(tick, at, withhold) in answers.iter() {
+        assert!(
+            at <= withhold,
+            "tick {tick} answered {} ns past its withhold",
+            at - withhold
+        );
     }
 }
 
