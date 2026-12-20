@@ -2760,6 +2760,10 @@ mod two_plus_w {
         within("the first write", write(&e1.raft, &engines, b"a")).await;
         let e2_addr = within("engine 2 stops", s.stop(2)).await;
 
+        // Engine 1 leads every write past the cap: the witness, which a
+        // loaded runner can leave without a heartbeat past its election
+        // timeout, calls no election until engine 1 is gone.
+        s.witness.raft.runtime_config().elect(false);
         let purge = async {
             let body = vec![7; 100 << 10];
             let mut i = 0;
@@ -2778,6 +2782,8 @@ mod two_plus_w {
         let old = s.witness.id;
 
         within("engine 1 stops", s.stop(1)).await;
+        // The witness leads once engine 1 is gone.
+        s.witness.raft.runtime_config().elect(true);
         let l2 = within("engine 2 binds", TcpListener::bind(&e2_addr))
             .await
             .unwrap();
