@@ -31,7 +31,7 @@ const FLOW: &str = "3f2d1c6a-5b4e-4d7f-8a9b-0c1d2e3f4a5b";
 const PORT: &str = "timecode";
 const NAME: &str = "tc";
 
-use process::{Booking, Set, lines, ops_code, refused, wait, wait_for};
+use process::{Booking, Set, lines, ops_code, past_budget, refused, wait, wait_for};
 
 // `--mfdk-describe` prints the descriptor the binary links, the committed
 // one, with no environment at all.
@@ -446,37 +446,61 @@ fn the_roll_gate_lets_a_whole_set_roll() {
 
 // A replica that loses its majority stays ready through T_unready, so a
 // short partition takes no engine out of the Service, and then answers
-// unready while it still runs.
+// unready while it still runs. A stall of the host can end engine 2 past
+// its catch-up budget once the others are gone, and its listener then
+// answers nothing, which proves nothing either way: the test tries again
+// on a new set, three attempts at most. Any other exit fails it.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_replica_without_its_majority_turns_unready_after_t_unready() {
-    let set = Set::new("majority", 3, false);
-    let (mut children, said) = set.start();
-    let ops = said[2]
-        .lines()
-        .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
-        .unwrap();
-    assert_eq!(ops_code(ops, "/readyz"), Some(200));
-    for (child, _) in &mut children.0[..2] {
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-    let lost = Instant::now();
-    let unready = loop {
-        if ops_code(ops, "/readyz") == Some(503) {
-            break lost.elapsed();
+    for attempt in 0..3 {
+        let set = Set::new(&format!("majority-{attempt}"), 3, false);
+        let (mut children, said) = set.start();
+        let ops = said[2]
+            .lines()
+            .find_map(|l| l.strip_prefix("mfdk: ops listener on "))
+            .unwrap();
+        assert_eq!(ops_code(ops, "/readyz"), Some(200));
+        for (child, _) in &mut children.0[..2] {
+            child.kill().unwrap();
+            child.wait().unwrap();
         }
+        let lost = Instant::now();
+        let unready = loop {
+            if ops_code(ops, "/readyz") == Some(503) {
+                break Some(lost.elapsed());
+            }
+            let (child, lines) = &mut children.0[2];
+            if let Some(status) = child.try_wait().unwrap() {
+                // The engine exited, so its stdout ends within the wait.
+                let mut said = String::new();
+                while let Ok(l) = lines.recv_timeout(Duration::from_secs(5)) {
+                    said += &(l + "\n");
+                }
+                let stalled = past_budget(status.code(), &said, false);
+                assert!(stalled, "engine 2 exited {status}; it said:\n{said}");
+                break None;
+            }
+            assert!(
+                lost.elapsed() < Duration::from_secs(60),
+                "engine 2 stayed ready"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        let Some(unready) = unready else {
+            eprintln!(
+                "attempt {attempt} spoiled by a stall: engine 2 ended past its catch-up budget"
+            );
+            continue;
+        };
+        let hold = Duration::from_nanos(mfdk_replica::witness::T_UNREADY_NS);
         assert!(
-            lost.elapsed() < Duration::from_secs(60),
-            "engine 2 stayed ready"
+            unready >= hold - Duration::from_secs(1),
+            "unready after {unready:?}"
         );
-        thread::sleep(Duration::from_millis(50));
-    };
-    let hold = Duration::from_nanos(mfdk_replica::witness::T_UNREADY_NS);
-    assert!(
-        unready >= hold - Duration::from_secs(1),
-        "unready after {unready:?}"
-    );
+        return;
+    }
+    panic!("three attempts in a row saw a stall");
 }
 
 // A roll SIGTERMs one engine of three. The API says its pod does not run

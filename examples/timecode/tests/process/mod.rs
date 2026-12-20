@@ -523,7 +523,7 @@ impl Engines {
 /// its catch-up budget or, where a test lets the restart rules act
 /// (`rejoins`), for them, to start again and join: the exits
 /// [`Restarting`] starts again.
-fn past_budget(code: Option<i32>, said: &str, rejoins: bool) -> bool {
+pub fn past_budget(code: Option<i32>, said: &str, rejoins: bool) -> bool {
     let last = said.lines().last().unwrap_or_default();
     let budget =
         last.starts_with("mfdk: exit 1: tick ") && last.contains("beyond the catch-up budget");
