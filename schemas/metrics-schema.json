@@ -170,7 +170,7 @@
       "name": "mfdk_input_floor_source",
       "type": "gauge",
       "unit": "",
-      "help": "1 for where the input's margin floor comes from: the upstream's published write lateness, a flow without one, or the default floor of an input absent at the end of the first start's wait",
+      "help": "1 for where the input's margin floor comes from: the upstream's published write lateness, a flow without one, or, for an input still absent after the first start's wait, its configured floor if set or the default floor otherwise",
       "labels": {"input": "input", "source": ["flow", "untagged", "configured", "default"]},
       "profiles": ["singleton", "lockstep", "2w"],
       "stability": "stable",
