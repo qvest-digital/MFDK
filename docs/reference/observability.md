@@ -213,6 +213,7 @@ runtime leaves it as the environment gives it.
 | `ops.accept_failed` | warn | the ops listener could not accept a connection; it retries after 100 ms |
 | `build_info.incomplete` | warn | the libmxl hash or the domain runtime key could not be read |
 | `replica.withdrawal` | info | the replica withdrew or resumed |
+| `replica.withhold_branch` | info | the branch of the withhold step that decided an output's tick differs from the one last logged for it, `committed` and `through` counting as one: `departed`, `named` (committed through on its silence), `diverged`, `shadow`, `unproven` (clock unverified or tick halted), `late` (past its commit bound), `committed`, `through` (on evidence), `evidence` (withheld on evidence), `expired` (no evidence by the hold end) or `mismatch` (key or version); `output` and `branch` |
 | `replica.joined` | info | a class-3 replica joined from a replayed state |
 | `replica.replay_too_slow` | warn | a class-3 join's `replay_too_slow` flag changed; `too_slow` |
 | `replica.core_refused` | error | a class-3 replica's donated core was refused for good |

@@ -21,6 +21,7 @@ use mfdk_replica::kube::Marker;
 use mfdk_replica::observe::COMMIT_NS;
 use mfdk_replica::report::Ballot;
 use mfdk_replica::store::{Store, store_bound};
+use mfdk_replica::withhold::Branch;
 use mfdk_rt::lane::{Fence, Held, POLL_NS};
 use mfdk_rt::schedule::{Profile, Schedule, Times};
 use mfdk_runtime::catch::HALTED;
@@ -106,8 +107,13 @@ fn three_lockstep_engines_form_a_set() {
     // every other commits, and an engine between them commits on the
     // first's digest, so only while it holds the same entries unresolved
     // at the tick. Where every engine ranks the same, as when each learned
-    // the naming late and so ranks itself last, none gives evidence to
-    // another and every engine withholds. Ranks and holds are read at the
+    // the naming late and so ranks itself last, none holds at a lower rank
+    // than another, so none has evidence before the hold end and the first
+    // to step there withholds. A withheld engine is evidence: one that has
+    // evidence from every other when it steps at the hold end commits
+    // through. Which engines have it depends on the order they step in,
+    // so an engine withholds, and each that withholds does so at the hold
+    // end, never on another's content. Ranks and holds are read at the
     // tick's start before and after its decide; a tick across which they
     // changed is decided again. The engines hash the tick's grain alike,
     // so the leader diverges none of them for it.
@@ -150,13 +156,33 @@ fn three_lockstep_engines_form_a_set() {
             if held(start) != before {
                 continue;
             }
-            let expected: Vec<bool> = match before.iter().position(|h| h.0 == low) {
-                Some(first) if low < top => (0..3)
-                    .map(|k| k == first || k != odd && before[k].1 == before[first].1)
-                    .collect(),
-                _ => vec![false; 3],
-            };
-            assert_eq!(decided, expected, "ranks and holds {before:?}");
+            // Lockstep holds only while every engine that commits a tick
+            // commits the same digest.
+            let committed: BTreeSet<_> = (0..3)
+                .filter(|&k| decided[k])
+                .map(|k| (digests[k], before[k].1))
+                .collect();
+            assert!(
+                committed.len() <= 1,
+                "two digests committed: {decided:?}, ranks and holds {before:?}"
+            );
+            match before.iter().position(|h| h.0 == low) {
+                Some(first) if low < top => {
+                    let expected: Vec<bool> = (0..3)
+                        .map(|k| k == first || k != odd && before[k].1 == before[first].1)
+                        .collect();
+                    assert_eq!(decided, expected, "ranks and holds {before:?}");
+                }
+                _ => {
+                    let branches: Vec<_> = fences.iter().map(|l| l.1.branch(0)).collect();
+                    let expired =
+                        |(&d, b): (&bool, &Option<Branch>)| d || *b == Some(Branch::Expired);
+                    assert!(
+                        decided.contains(&false) && decided.iter().zip(&branches).all(expired),
+                        "ranks and holds {before:?}: {decided:?} {branches:?}"
+                    );
+                }
+            }
             break;
         }
     });
@@ -232,6 +258,53 @@ fn a_formed_set_holds_one_half_on_a_majority() {
         .filter(|r| log(r).iter().any(|e| Some(e.log_id) == at))
         .count();
     assert!(2 * holding > replicas.len(), "{holding} of 3 hold {at:?}");
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// Once a formed set commits, each engine has logged the withhold branch
+// of its output and logs it no more while the set commits: neither over
+// ticks committed alike nor over ticks between them that commit through
+// on evidence, as a tick does with an entry unresolved at its start or
+// an input read that failed alike on every engine.
+#[test]
+fn a_committing_set_logs_its_withhold_branch_once() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let mut fences = fences(&replicas);
+    leading(&replicas, || {
+        let deadline = Instant::now() + STUCK;
+        let mut tick = all_commit(&mut fences, 0);
+        // Under a naming the engines rank apart, so a tick held with a
+        // digest commits through.
+        let named = || {
+            let baseline = |r: &Replica| r.exchange.with(|c, now| c.baseline(now));
+            replicas.iter().all(|r| baseline(r).is_some())
+        };
+        while decide(&mut fences, tick, [5; 3]).0 != [true; 3] || !named() {
+            assert!(Instant::now() < deadline, "nothing committed through");
+            tick += 1;
+        }
+        let logged = |fences: &[Lane]| -> Vec<Option<Branch>> {
+            fences.iter().map(|l| l.1.branch(0)).collect()
+        };
+        let first = logged(&fences);
+        assert!(
+            first
+                .iter()
+                .all(|b| matches!(b, Some(Branch::Committed | Branch::Through))),
+            "{first:?}"
+        );
+        for k in 1..=300 {
+            let digests = if k % 3 == 0 { [5; 3] } else { [0; 3] };
+            let t = tick + k;
+            assert_eq!(decide(&mut fences, t, digests).0, [true; 3], "tick {t}");
+            assert_eq!(logged(&fences), first, "tick {t}");
+        }
+    });
+    drop(fences);
     for r in replicas {
         r.stop();
     }
