@@ -95,7 +95,7 @@ pins on every run, so it needs the network. This runs the gain example's
 process tests:
 
 ```sh
-image=$(yq '.jobs.golden.container' .github/workflows/ci.yml)
+image=$(yq -r '.jobs.golden.container' .github/workflows/ci.yml)
 docker run --rm -v "$PWD:/src:ro" -v "$PWD/target/domain-runtime/opt/mxl:/opt/mxl:ro" \
   -e CARGO_TARGET_DIR=/tmp/target -w /src "$image" \
   cargo test --locked -p mfdk-example-gain --test run -- --include-ignored

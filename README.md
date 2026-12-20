@@ -116,11 +116,13 @@ amd64 and arm64. The `mfdk` command line has three verbs, `bless`,
 
 ## Where to start
 
-1. [Examples](examples/README.md): five small functions, from a tick
+1. [Install](docs/guides/install.md): the source, the `mfdk` command
+   line and the domain runtime, which the examples and `mfdk new` use.
+2. [Examples](examples/README.md): five small functions, from a tick
    counter to a function on a device, with the commands that test them.
-2. [Documentation](docs/README.md): every page, in learning order.
-3. [`mfdk new`](docs/reference/new.md): the scaffold of a new function.
-4. For contributors only: [AGENTS.md](AGENTS.md), the rules for changing
+3. [Documentation](docs/README.md): every page, in learning order.
+4. [`mfdk new`](docs/reference/new.md): the scaffold of a new function.
+5. For contributors only: [AGENTS.md](AGENTS.md), the rules for changing
    this repository.
 
 ## Licence

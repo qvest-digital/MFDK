@@ -96,3 +96,5 @@ From the repository's root:
 python3 .agents/skills/docs-upkeep/scripts/docs_check.py
 python3 -m unittest discover -s .agents/skills/docs-upkeep/scripts
 ```
+
+`docs_check.py` prints nothing and exits 0 when the docs pass.

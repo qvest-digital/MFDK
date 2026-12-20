@@ -304,19 +304,24 @@ itself, so the scrape renames none.
 A test checks that the rules and the dashboard name only series of the
 schema; CI runs `promtool check rules` and `promtool test rules`.
 promtool comes with Prometheus, and the `alerts` job takes it from the
-release `PROMETHEUS_VERSION` names. From the checkout's root:
+release `PROMETHEUS_VERSION` names and checks the download against
+`PROMETHEUS_SHA256`, the sha256 of the linux-amd64 tarball. So does
+this, on amd64, from the checkout's root:
 
 ```sh
 version=$(yq -r '.jobs.alerts.env.PROMETHEUS_VERSION' .github/workflows/ci.yml)
-name=prometheus-$version.linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+sha=$(yq -r '.jobs.alerts.env.PROMETHEUS_SHA256' .github/workflows/ci.yml)
+name=prometheus-$version.linux-amd64
 mkdir -p target
-curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v$version/$name.tar.gz" \
-  | tar -xz -C target --strip-components=1 "$name/promtool"
+curl -fsSL -o target/prometheus.tgz \
+  "https://github.com/prometheus/prometheus/releases/download/v$version/$name.tar.gz"
+echo "$sha  target/prometheus.tgz" | sha256sum -c -
+tar -xzf target/prometheus.tgz -C target --strip-components=1 "$name/promtool"
 (cd alerts && ../target/promtool check rules mfdk.rules.yaml && ../target/promtool test rules mfdk.rules.test.yaml)
 ```
 
-`check rules` prints `SUCCESS: 22 rules found` and `test rules`
-`SUCCESS`.
+`sha256sum` prints `target/prometheus.tgz: OK`, `check rules`
+`SUCCESS: 22 rules found` and `test rules` `SUCCESS`.
 
 `alerts/mfdk.rules.yaml` is a Prometheus rule file, which Prometheus
 loads from a path its configuration lists under `rule_files`.

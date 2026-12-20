@@ -94,12 +94,16 @@ image self-check as for a Rust function.
 `mfdk_runtime_request_stop` sends the process SIGTERM, which the runtime
 takes as its stop. One runtime exists per process.
 
+A domain's execution is the `exec` of its `mfdk_domain_desc`:
+`MFDK_EXEC_HARD_RT`, `MFDK_EXEC_SOFT_RT_PULL`, `MFDK_EXEC_CONTROL`, or
+`MFDK_EXEC_DEFAULT`, which is soft-rt pull for a tick of 10 ms or more
+and hard-rt below ([Defaults](descriptor.md#defaults)).
 `mfdk_runtime_run` runs a hard-rt domain and `mfdk_runtime_run_pull`
-a soft-rt-pull one. Each refuses another class before anything runs,
-naming the call that runs it, unless it prints the descriptor or runs
-golden mode, which every class does. `mfdk_runtime_create` refuses a
-control domain, which no runtime call runs. Each reason is logged as
-`c_abi.refused`.
+a soft-rt-pull one. Each refuses the other execution before anything
+runs, naming the call that runs it, unless it prints the descriptor or
+runs golden mode. `mfdk_runtime_create` refuses a control domain, one
+declared `MFDK_EXEC_CONTROL`, which no runtime call runs. Each reason is
+logged as `c_abi.refused`.
 
 `process` reaches each port by the call for its kind; a port of another
 kind is `MFDK_ERR_PORT`.
@@ -122,7 +126,7 @@ which `mfdk_pull_run`, golden mode and the offline harness then call in
 place of `process`. `MFDK_NONBLOCKING` does not mark it, so it may wait,
 such as for a device; the tick calls it makes stay nonblocking.
 A function with `process_pull` and a domain not declared
-`MFDK_EXEC_SOFT_RT_PULL`, the default class included, is refused with
+`MFDK_EXEC_SOFT_RT_PULL`, `MFDK_EXEC_DEFAULT` included, is refused with
 `MFDK_ERR_DESCRIBE`.
 
 ```mermaid
@@ -216,8 +220,10 @@ cargo build --release -p mfdk-c -p mfdk-libm -p mfdk-c-harness
 crates/mfdk-c/install.sh target/release target/mfdk-prefix
 ```
 
-`install.sh` installs into the directory its second argument names,
-here `target/mfdk-prefix`, which git ignores.
+`install.sh` takes cargo's release output directory as its first
+argument, `target/release` unless `CARGO_TARGET_DIR` is set, and
+installs into the directory its second argument names, here
+`target/mfdk-prefix`, which git ignores.
 
 | Installed | pkg-config | CMake target |
 |---|---|---|

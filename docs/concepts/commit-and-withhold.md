@@ -9,8 +9,10 @@ and its decisions), and `answer` (the client's answer).
 
 ## One tick
 
-A tick of an output has a start, an end and a due time. K is the compute
-allowance, D and w come from the timing in force at the tick's start.
+A tick of an output has a start, an end and a due time. K, D and w are
+the durations of [A tick's instants](scheduler.md#a-ticks-instants);
+D and w are those of the [timing](verification.md#timing) in force at
+the tick's start.
 
 ```text
 commit no earlier than   due + K

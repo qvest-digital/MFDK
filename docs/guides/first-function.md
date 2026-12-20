@@ -33,9 +33,12 @@ every file.
 
 The scenario is the only place `set_offset` takes effect in this
 version. A singleton takes no commands yet:
-[The live reducer](../concepts/reducer.md#not-done-yet). A lockstep
-booking needs mxl-k8s, and a 2 + W booking also the unpublished witness
-image, neither of which the guides set up.
+[The live reducer](../concepts/reducer.md#not-done-yet). At lockstep N
+and 2 + W the chart renders an `MxlFlowRedundancySet` per output, a
+custom resource of [mxl-k8s](https://github.com/qvest-digital/mxl-k8s),
+and 2 + W also runs a witness image;
+[Customize](customize.md#run-lockstep-and-send-a-command) sets up both
+for the timecode example.
 
 ## 1. Test on the host
 

@@ -380,6 +380,20 @@ eval "$(yq -r '.jobs.chart.env | to_entries | .[] | select(.key | test("^(KUBERN
 chart/tests/check.sh
 ```
 
+Each helm-unittest suite prints `Charts: 1 passed, 1 total` and each
+kubeconform run a `Summary:` line with `Invalid: 0, Errors: 0`. A
+passing run exits 0 and ends with:
+
+```text
+contract mismatch refused
+Certificate will not expire
+Certificate will expire
+peer CA is P-256 for five years
+voter leaves are signed by the peer CA for their names
+```
+
 The readiness vectors
 run with `go test -count=1 ./...` in `chart/tests`; the count keeps go
 from reusing a cached result when only `chart/readiness.json` changed.
+It prints an `ok` line for `github.com/qvest-digital/MFDK/chart/tests/readiness`
+and `[no test files]` for `crd2schema`.
