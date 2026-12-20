@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use mfdk_replica::contact::Timing;
 use mfdk_replica::exchange::{Exchange, tai_now};
-use mfdk_replica::kube::Memory;
+use mfdk_replica::kube::{Marker, Memory};
 use mfdk_replica::observe::{Requirement, Timings};
 use mfdk_replica::report::UnitRecord;
 use mfdk_replica::store::{Identity, Store, store_bound};
@@ -193,6 +193,17 @@ impl Set {
         config_hash: [u8; 32],
         tai: fn() -> u64,
     ) -> Result<Replica, mfdk_runtime::exit::Exit> {
+        self.engine_with(k, config_hash, tai, self.marker.clone())
+    }
+
+    /// As [`Set::engine_on`], reading `marker` as its bootstrap marker.
+    pub fn engine_with(
+        &self,
+        k: u32,
+        config_hash: [u8; 32],
+        tai: fn() -> u64,
+        marker: impl Marker + Send + Sync + 'static,
+    ) -> Result<Replica, mfdk_runtime::exit::Exit> {
         let replica = start::Replica {
             witness: self.witness,
             engines: self.engines,
@@ -267,7 +278,7 @@ impl Set {
             timings,
             floor,
         };
-        Replica::start_on(tai, setup, var, self.marker.clone())
+        Replica::start_on(tai, setup, var, marker)
     }
 
     /// Starts the witness on `runtime`.
