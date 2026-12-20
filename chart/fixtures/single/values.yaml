@@ -1,31 +1,56 @@
 # Generated from mfdk.descriptor.json; do not edit.
+# The engine pods' affinity.
 affinity: {}
+# Who may use the command API at lockstep and 2w.
 auth:
+  # oidc, token or off; empty, nobody.
   mode: ""
+  # With oidc, the instance token is an operator beside the issuer's tokens.
   token: false
+# The function's parameters.
 config:
+  # Audio channels.
   channels: 2
+  # Gain in 1/256 dB.
   gain: 0
+# The pods' user and group.
 identity:
+  # The pods' group id.
   gid: 65532
+  # The pods' user id.
   uid: 65532
+# The engine image.
 image: "ghcr.io/qvest-digital/mfdk-example-single:1.0.0"
+# The engine pods' image pull secrets.
 imagePullSecrets: []
+# An HTTPRoute to the api port.
 ingress:
+  # The domain of the route host, without hostname.
   clusterDomain: ""
+  # The route host; empty, <release>-<namespace><hostnameSuffix>.<clusterDomain>.
   hostname: ""
+  # The suffix of the route host's first label, without hostname.
   hostnameSuffix: ""
+  # The HTTPRoute.
   httproute:
+    # Whether the chart renders the HTTPRoute.
     enabled: false
+    # The HTTPRoute's parentRefs.
     parentRefs: []
+# What the library reads from the descriptor. The schema pins every key to
+# its generated value but component.replicas, io and rollGate.
 mfdk:
   chartContract: "0.0.0"
+  # The component the chart runs.
   component:
     name: "single"
   descriptorDigest: "sha256:32078c83a782709af436e69cacaa1f82128879f879e802a8b5e9ee361c6e79a3"
   devices: []
   function: "single"
   hardRtDomains: 0
+  # Binds the declared ports to flows: per port its direction, Input or
+  # Output, its name as port, its type, MxlFlow or Stream, and the flow id,
+  # with an optional domain and mediaType.
   io: []
   memory:
     heapMiB: 10
@@ -41,45 +66,91 @@ mfdk:
     persistent: false
     singleton: true
     witness: false
+  # At lockstep and 2w, an upgrade that changes a running set's pods first
+  # runs the Job <release>-<component>-mfdk-gate as a pre-upgrade hook, and
+  # fails when the Job fails.
   rollGate:
+    # The chart version whose upgrade renders no roll gate Job.
     skipOnce: ""
+# Monitoring objects.
 monitoring:
+  # ServiceMonitors on the ops port.
   serviceMonitor:
+    # Whether the chart renders the ServiceMonitors.
     enabled: false
+    # The labels of each ServiceMonitor.
     labels: {}
+# The MXL domain: from the CSI driver, or a volume source.
 mxl:
+  # The MXL domain from the CSI driver.
   csi:
+    # Whether the CSI driver provides the MXL domain.
     enabled: false
+  # The MXL domain's name; an output on another domain is refused.
   domainName: ""
+  # The file system types, as statfs gives them in f_type, that the engine
+  # counts as holding the MXL domain in memory beside tmpfs, ramfs and
+  # hugetlbfs.
   memoryFsTypes: []
+  # The volume source of the MXL domain without the CSI driver.
   volume: {}
+# A NetworkPolicy and the namespaces each port admits.
 networkPolicy:
+  # The namespaces the api port admits.
   apiFrom: []
+  # Whether the chart renders the NetworkPolicy.
   enabled: false
+  # The namespaces the ops port admits.
   opsFrom: []
+# The engine pods' node selector.
 nodeSelector: {}
+# The issuer and clients auth.mode oidc trusts.
 oidc:
+  # The aggregators' audience.
   aggregatorAudience: ""
+  # Further clients.
   allowedClients: []
+  # An audience every other token holds.
   audience: ""
+  # This function's client.
   clientId: ""
+  # The client's secret, for browser sign-in.
   clientSecret: ""
+  # The role of a token without one.
   defaultRole: "none"
+  # The issuer.
   issuer: ""
+  # The claim the roles come from.
   roleClaim: "roles"
+  # Each claim value's role.
   roleMap: {}
+  # The scopes asked for at sign-in.
   scopes: "openid"
+  # PEM CA certificates trusted beside the public roots.
   trustBundle: ""
+# 0 parks the instance, 1 runs it.
 replicaCount: 1
+# The engine's resources.
 resources:
+  # The CPU request without hard-rt capabilities; empty, 1.
   cpu: ""
+  # The engine's memory beside rings, log and store, in MiB.
   memoryBaseMiB: 256
+# The engines' real-time set-up.
 rt:
+  # capabilities or none; capabilities only with a hard-rt domain.
   mode: "none"
+  # Whether hard-rt cores have an SMT sibling.
   smt: true
+# The engines' RuntimeClass; never the witness's.
 runtimeClassName: ""
+# The engines' startup probe.
 startup:
+  # How long the startup probe waits, in seconds.
   maxSeconds: 60
+# The timing keys.
 timing:
+  # The raise allowance Y in ms: how far a raise of the margin or the contact window may take an output's write lateness past its starting value, which its member flows publish as W_0 + Y. 0 allows no raise.
   raiseMs: 1
+# The engine pods' tolerations.
 tolerations: []

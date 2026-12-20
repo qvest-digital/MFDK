@@ -191,6 +191,6 @@ The self-check prints nothing and exits 0. The image is for this
 machine's arch; [Builder](../reference/images.md#builder) says what the
 other arch's needs.
 
-Deploying a function from outside this repository is not on main yet:
-no command renders its chart. [Deploy](deploy.md) installs the timecode
-example's chart on kind instead.
+[`mfdk-render`](../reference/chart.md#rendering-a-chart) renders the
+chart of a function outside this repository from its descriptor.
+[Deploy](deploy.md) installs the timecode example's chart on kind.

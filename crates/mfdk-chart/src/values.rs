@@ -220,6 +220,233 @@ fn merge(
     Ok(entry)
 }
 
+/// The description of each key the chart reads that does not depend on
+/// the descriptor, by its dotted path in the schema.
+const DESCRIPTIONS: &[(&str, &str)] = &[
+    ("global", "Helm's global values; the chart reads none."),
+    (
+        "mfdk-chart",
+        "The library chart's values as a subchart; the chart reads none.",
+    ),
+    (
+        "mfdk",
+        "What the library reads from the descriptor. The schema pins every key to\nits generated value but component.replicas, io and rollGate.",
+    ),
+    ("mfdk.component", "The component the chart runs."),
+    (
+        "mfdk.rollGate",
+        "At lockstep and 2w, an upgrade that changes a running set's pods first\nruns the Job <release>-<component>-mfdk-gate as a pre-upgrade hook, and\nfails when the Job fails.",
+    ),
+    (
+        "mfdk.rollGate.skipOnce",
+        "The chart version whose upgrade renders no roll gate Job.",
+    ),
+    ("config", "The function's parameters."),
+    ("image", "The engine image."),
+    ("imagePullSecrets", "The engine pods' image pull secrets."),
+    ("nodeSelector", "The engine pods' node selector."),
+    ("tolerations", "The engine pods' tolerations."),
+    ("affinity", "The engine pods' affinity."),
+    (
+        "runtimeClassName",
+        "The engines' RuntimeClass; never the witness's.",
+    ),
+    ("rt", "The engines' real-time set-up."),
+    (
+        "rt.mode",
+        "capabilities or none; capabilities only with a hard-rt domain.",
+    ),
+    ("rt.smt", "Whether hard-rt cores have an SMT sibling."),
+    ("resources", "The engine's resources."),
+    (
+        "resources.cpu",
+        "The CPU request without hard-rt capabilities; empty, 1.",
+    ),
+    (
+        "resources.memoryBaseMiB",
+        "The engine's memory beside rings, log and store, in MiB.",
+    ),
+    ("startup", "The engines' startup probe."),
+    (
+        "startup.maxSeconds",
+        "How long the startup probe waits, in seconds.",
+    ),
+    ("identity", "The pods' user and group."),
+    ("identity.uid", "The pods' user id."),
+    ("identity.gid", "The pods' group id."),
+    (
+        "mxl",
+        "The MXL domain: from the CSI driver, or a volume source.",
+    ),
+    (
+        "mxl.domainName",
+        "The MXL domain's name; an output on another domain is refused.",
+    ),
+    ("mxl.csi", "The MXL domain from the CSI driver."),
+    (
+        "mxl.csi.enabled",
+        "Whether the CSI driver provides the MXL domain.",
+    ),
+    (
+        "mxl.volume",
+        "The volume source of the MXL domain without the CSI driver.",
+    ),
+    (
+        "mxl.memoryFsTypes",
+        "The file system types, as statfs gives them in f_type, that the engine\ncounts as holding the MXL domain in memory beside tmpfs, ramfs and\nhugetlbfs.",
+    ),
+    ("ingress", "An HTTPRoute to the api port."),
+    ("ingress.httproute", "The HTTPRoute."),
+    (
+        "ingress.httproute.enabled",
+        "Whether the chart renders the HTTPRoute.",
+    ),
+    (
+        "ingress.httproute.parentRefs",
+        "The HTTPRoute's parentRefs.",
+    ),
+    (
+        "ingress.hostname",
+        "The route host; empty, <release>-<namespace><hostnameSuffix>.<clusterDomain>.",
+    ),
+    (
+        "ingress.hostnameSuffix",
+        "The suffix of the route host's first label, without hostname.",
+    ),
+    (
+        "ingress.clusterDomain",
+        "The domain of the route host, without hostname.",
+    ),
+    (
+        "networkPolicy",
+        "A NetworkPolicy and the namespaces each port admits.",
+    ),
+    (
+        "networkPolicy.enabled",
+        "Whether the chart renders the NetworkPolicy.",
+    ),
+    (
+        "networkPolicy.apiFrom",
+        "The namespaces the api port admits.",
+    ),
+    (
+        "networkPolicy.opsFrom",
+        "The namespaces the ops port admits.",
+    ),
+    (
+        "networkPolicy.nmosFrom",
+        "The namespaces the nmos port admits.",
+    ),
+    ("monitoring", "Monitoring objects."),
+    (
+        "monitoring.serviceMonitor",
+        "ServiceMonitors on the ops port.",
+    ),
+    (
+        "monitoring.serviceMonitor.enabled",
+        "Whether the chart renders the ServiceMonitors.",
+    ),
+    (
+        "monitoring.serviceMonitor.labels",
+        "The labels of each ServiceMonitor.",
+    ),
+    ("auth", "Who may use the command API at lockstep and 2w."),
+    ("auth.mode", "oidc, token or off; empty, nobody."),
+    (
+        "auth.token",
+        "With oidc, the instance token is an operator beside the issuer's tokens.",
+    ),
+    ("oidc", "The issuer and clients auth.mode oidc trusts."),
+    ("oidc.issuer", "The issuer."),
+    ("oidc.clientId", "This function's client."),
+    (
+        "oidc.clientSecret",
+        "The client's secret, for browser sign-in.",
+    ),
+    ("oidc.scopes", "The scopes asked for at sign-in."),
+    ("oidc.roleClaim", "The claim the roles come from."),
+    ("oidc.roleMap", "Each claim value's role."),
+    ("oidc.defaultRole", "The role of a token without one."),
+    ("oidc.allowedClients", "Further clients."),
+    ("oidc.aggregatorAudience", "The aggregators' audience."),
+    ("oidc.audience", "An audience every other token holds."),
+    (
+        "oidc.trustBundle",
+        "PEM CA certificates trusted beside the public roots.",
+    ),
+    ("witness", "The witness of 2w."),
+    ("witness.nodeSelector", "The witness pod's node selector."),
+    ("witness.tolerations", "The witness pod's tolerations."),
+    ("witness.identity", "The witness's user and group."),
+    ("witness.identity.uid", "The witness's user id."),
+    ("witness.identity.gid", "The witness's group id."),
+    ("witness.startup", "The witness's startup probe."),
+    (
+        "witness.startup.maxSeconds",
+        "How long the witness's startup probe waits, in seconds.",
+    ),
+    ("witness.liveness", "The witness's liveness probe."),
+    (
+        "witness.liveness.maxSeconds",
+        "How long the witness may not answer its liveness probe, in seconds.",
+    ),
+    ("nmos", "NMOS IS-04 settings."),
+    (
+        "nmos.registry",
+        "Passed to the engines as MFDK_NMOS_REGISTRY.",
+    ),
+    (
+        "nmos.clusterSeed",
+        "Passed to the engines as MFDK_NMOS_SEED.",
+    ),
+    ("timing", "The timing keys."),
+    (
+        "metrics",
+        "What the runtime exports beyond its fixed series.",
+    ),
+];
+
+/// Sets the description of the key at the dotted `path`, where the schema
+/// has that key.
+fn describe(schema: &mut Map<String, Value>, path: &str, text: &str) {
+    let mut at = schema;
+    let mut keys = path.split('.').peekable();
+    while let Some(k) = keys.next() {
+        let Some(node) = at.get_mut(k).and_then(Value::as_object_mut) else {
+            return;
+        };
+        if keys.peek().is_none() {
+            node.insert("description".into(), text.into());
+            return;
+        }
+        let Some(inner) = node.get_mut("properties").and_then(Value::as_object_mut) else {
+            return;
+        };
+        at = inner;
+    }
+}
+
+/// The values that select `mode` under the profile's mode keys: `enabled`
+/// off for a singleton, `witness` on for 2w. A singleton ignores `witness`.
+fn mode_keys(group: &Map<String, Value>, mode: Mode) -> String {
+    let mut keys = Vec::new();
+    if group.contains_key("enabled") {
+        keys.push(format!("enabled: {}", mode != Mode::Singleton));
+    }
+    if group.contains_key("witness") && mode != Mode::Singleton {
+        keys.push(format!("witness: {}", mode == Mode::TwoPlusWitness));
+    }
+    keys.join(", ")
+}
+
+fn counted(counts: &[u64]) -> String {
+    counts
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn closed(properties: Map<String, Value>) -> Value {
     let required: Vec<&String> = properties.keys().collect();
     json!({"type": "object", "additionalProperties": false, "required": required, "properties": properties})
@@ -334,6 +561,7 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     );
 
     let mut replica_counts = vec![json!(0), json!(1)];
+    let mut counts = Vec::new();
     if lockstep {
         let r = &component["replicas"];
         let (lo, hi) = (
@@ -347,8 +575,9 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         component_values.insert("replicas".into(), r["default"].clone());
         component_schema.insert("replicas".into(), json!({"enum": n}));
         if modes == [Mode::Lockstep] {
-            replica_counts.extend(n.into_iter().map(Value::from));
+            replica_counts.extend(n.iter().copied().map(Value::from));
         }
+        counts = n;
     }
     mfdk.insert("component".into(), Value::Object(component_values));
     mfdk_schema.insert("component".into(), closed(component_schema));
@@ -558,6 +787,55 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
     ] {
         schema.entry(key).or_insert(Value::Bool(false));
     }
+    for (path, text) in DESCRIPTIONS {
+        describe(&mut schema, path, text);
+    }
+    for (side, what) in [("inputs", "input"), ("outputs", "output")] {
+        let names: Vec<String> = schema
+            .get(timing::GROUP)
+            .and_then(|t| t["properties"][side]["properties"].as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for name in names {
+            let text = format!("The declared {what} or family {name}.");
+            describe(
+                &mut schema,
+                &format!("{}.{side}.{name}", timing::GROUP),
+                &text,
+            );
+        }
+    }
+    if let Some(group) = p.redundancy() {
+        let group = group.default.unwrap_or_default();
+        let group = group.as_object().cloned().unwrap_or_default();
+        let each: Vec<String> = modes
+            .iter()
+            .map(|&m| format!("{}: {}", m.name(), mode_keys(&group, m)))
+            .collect();
+        let text = format!(
+            "Selects the mode, {} by default:\n{}",
+            p.default_mode().name(),
+            each.join("\n")
+        );
+        describe(&mut schema, vocab::RESERVED_PARAMETER, &text);
+    }
+    let parked = "0 parks the instance, 1 runs it";
+    let text = if modes == [Mode::Lockstep] {
+        format!("{parked}, and {} run that many engines.", counted(&counts))
+    } else {
+        format!("{parked}.")
+    };
+    describe(&mut schema, "replicaCount", &text);
+    describe(
+        &mut schema,
+        "mfdk.component.replicas",
+        &format!("The engine count of lockstep: {}.", counted(&counts)),
+    );
+    describe(
+        &mut schema,
+        "mfdk.io",
+        "Binds the declared ports to flows: per port its direction, Input or\nOutput, its name as port, its type, MxlFlow or Stream, and the flow id,\nwith an optional domain and mediaType.",
+    );
     let schema = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",

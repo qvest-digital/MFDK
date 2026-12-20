@@ -125,7 +125,8 @@ kind delete cluster --name mfdk
 
 ## Limits
 
-- A chart for a function outside this repository has no command to
-  generate it yet; `chart/fixtures` holds the examples' charts.
+- `chart/fixtures` holds the examples' charts;
+  [`mfdk-render`](../reference/chart.md#rendering-a-chart) renders the
+  chart of a function outside this repository.
 - [Customize](customize.md) changes the instance: parameters, mode and
   replicas, and the image base.

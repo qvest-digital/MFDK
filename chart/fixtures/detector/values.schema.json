@@ -2,12 +2,15 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "affinity": {
+      "description": "The engine pods' affinity.",
       "type": "object"
     },
     "auth": {
       "additionalProperties": false,
+      "description": "Who may use the command API at lockstep and 2w.",
       "properties": {
         "mode": {
+          "description": "oidc, token or off; empty, nobody.",
           "enum": [
             "",
             "oidc",
@@ -16,6 +19,7 @@
           ]
         },
         "token": {
+          "description": "With oidc, the instance token is an operator beside the issuer's tokens.",
           "type": "boolean"
         }
       },
@@ -27,6 +31,7 @@
     },
     "config": {
       "additionalProperties": false,
+      "description": "The function's parameters.",
       "properties": {
         "channels": {
           "default": 2,
@@ -46,16 +51,20 @@
       "type": "object"
     },
     "global": {
+      "description": "Helm's global values; the chart reads none.",
       "type": "object"
     },
     "identity": {
       "additionalProperties": false,
+      "description": "The pods' user and group.",
       "properties": {
         "gid": {
+          "description": "The pods' group id.",
           "minimum": 1,
           "type": "integer"
         },
         "uid": {
+          "description": "The pods' user id.",
           "minimum": 1,
           "type": "integer"
         }
@@ -67,10 +76,12 @@
       "type": "object"
     },
     "image": {
+      "description": "The engine image.",
       "minLength": 1,
       "type": "string"
     },
     "imagePullSecrets": {
+      "description": "The engine pods' image pull secrets.",
       "items": {
         "additionalProperties": false,
         "properties": {
@@ -87,23 +98,30 @@
     },
     "ingress": {
       "additionalProperties": false,
+      "description": "An HTTPRoute to the api port.",
       "properties": {
         "clusterDomain": {
+          "description": "The domain of the route host, without hostname.",
           "type": "string"
         },
         "hostname": {
+          "description": "The route host; empty, <release>-<namespace><hostnameSuffix>.<clusterDomain>.",
           "type": "string"
         },
         "hostnameSuffix": {
+          "description": "The suffix of the route host's first label, without hostname.",
           "type": "string"
         },
         "httproute": {
           "additionalProperties": false,
+          "description": "The HTTPRoute.",
           "properties": {
             "enabled": {
+              "description": "Whether the chart renders the HTTPRoute.",
               "type": "boolean"
             },
             "parentRefs": {
+              "description": "The HTTPRoute's parentRefs.",
               "type": "array"
             }
           },
@@ -125,6 +143,7 @@
     "metrics": false,
     "mfdk": {
       "additionalProperties": false,
+      "description": "What the library reads from the descriptor. The schema pins every key to\nits generated value but component.replicas, io and rollGate.",
       "properties": {
         "arch": {
           "const": "amd64"
@@ -134,6 +153,7 @@
         },
         "component": {
           "additionalProperties": false,
+          "description": "The component the chart runs.",
           "properties": {
             "name": {
               "const": "detector"
@@ -162,6 +182,7 @@
           "const": 0
         },
         "io": {
+          "description": "Binds the declared ports to flows: per port its direction, Input or\nOutput, its name as port, its type, MxlFlow or Stream, and the flow id,\nwith an optional domain and mediaType.",
           "items": {
             "additionalProperties": false,
             "properties": {
@@ -228,8 +249,10 @@
         },
         "rollGate": {
           "additionalProperties": false,
+          "description": "At lockstep and 2w, an upgrade that changes a running set's pods first\nruns the Job <release>-<component>-mfdk-gate as a pre-upgrade hook, and\nfails when the Job fails.",
           "properties": {
             "skipOnce": {
+              "description": "The chart version whose upgrade renders no roll gate Job.",
               "type": "string"
             }
           },
@@ -257,21 +280,26 @@
       "type": "object"
     },
     "mfdk-chart": {
+      "description": "The library chart's values as a subchart; the chart reads none.",
       "type": "object"
     },
     "monitoring": {
       "additionalProperties": false,
+      "description": "Monitoring objects.",
       "properties": {
         "serviceMonitor": {
           "additionalProperties": false,
+          "description": "ServiceMonitors on the ops port.",
           "properties": {
             "enabled": {
+              "description": "Whether the chart renders the ServiceMonitors.",
               "type": "boolean"
             },
             "labels": {
               "additionalProperties": {
                 "type": "string"
               },
+              "description": "The labels of each ServiceMonitor.",
               "type": "object"
             }
           },
@@ -289,11 +317,14 @@
     },
     "mxl": {
       "additionalProperties": false,
+      "description": "The MXL domain: from the CSI driver, or a volume source.",
       "properties": {
         "csi": {
           "additionalProperties": false,
+          "description": "The MXL domain from the CSI driver.",
           "properties": {
             "enabled": {
+              "description": "Whether the CSI driver provides the MXL domain.",
               "type": "boolean"
             }
           },
@@ -303,9 +334,11 @@
           "type": "object"
         },
         "domainName": {
+          "description": "The MXL domain's name; an output on another domain is refused.",
           "type": "string"
         },
         "memoryFsTypes": {
+          "description": "The file system types, as statfs gives them in f_type, that the engine\ncounts as holding the MXL domain in memory beside tmpfs, ramfs and\nhugetlbfs.",
           "items": {
             "maximum": 4294967295,
             "minimum": 1,
@@ -314,6 +347,7 @@
           "type": "array"
         },
         "volume": {
+          "description": "The volume source of the MXL domain without the CSI driver.",
           "type": "object"
         }
       },
@@ -327,17 +361,21 @@
     },
     "networkPolicy": {
       "additionalProperties": false,
+      "description": "A NetworkPolicy and the namespaces each port admits.",
       "properties": {
         "apiFrom": {
+          "description": "The namespaces the api port admits.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "enabled": {
+          "description": "Whether the chart renders the NetworkPolicy.",
           "type": "boolean"
         },
         "opsFrom": {
+          "description": "The namespaces the ops port admits.",
           "items": {
             "type": "string"
           },
@@ -356,48 +394,61 @@
       "additionalProperties": {
         "type": "string"
       },
+      "description": "The engine pods' node selector.",
       "type": "object"
     },
     "oidc": {
       "additionalProperties": false,
+      "description": "The issuer and clients auth.mode oidc trusts.",
       "properties": {
         "aggregatorAudience": {
+          "description": "The aggregators' audience.",
           "type": "string"
         },
         "allowedClients": {
+          "description": "Further clients.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "audience": {
+          "description": "An audience every other token holds.",
           "type": "string"
         },
         "clientId": {
+          "description": "This function's client.",
           "type": "string"
         },
         "clientSecret": {
+          "description": "The client's secret, for browser sign-in.",
           "type": "string"
         },
         "defaultRole": {
+          "description": "The role of a token without one.",
           "type": "string"
         },
         "issuer": {
+          "description": "The issuer.",
           "type": "string"
         },
         "roleClaim": {
+          "description": "The claim the roles come from.",
           "type": "string"
         },
         "roleMap": {
           "additionalProperties": {
             "type": "string"
           },
+          "description": "Each claim value's role.",
           "type": "object"
         },
         "scopes": {
+          "description": "The scopes asked for at sign-in.",
           "type": "string"
         },
         "trustBundle": {
+          "description": "PEM CA certificates trusted beside the public roots.",
           "type": "string"
         }
       },
@@ -418,6 +469,7 @@
     },
     "redundancy": {
       "additionalProperties": false,
+      "description": "Selects the mode, singleton by default:\nsingleton: enabled: false\n2w: enabled: true",
       "properties": {
         "enabled": {
           "default": false,
@@ -428,6 +480,7 @@
       "type": "object"
     },
     "replicaCount": {
+      "description": "0 parks the instance, 1 runs it.",
       "enum": [
         0,
         1
@@ -435,11 +488,14 @@
     },
     "resources": {
       "additionalProperties": false,
+      "description": "The engine's resources.",
       "properties": {
         "cpu": {
+          "description": "The CPU request without hard-rt capabilities; empty, 1.",
           "type": "string"
         },
         "memoryBaseMiB": {
+          "description": "The engine's memory beside rings, log and store, in MiB.",
           "minimum": 1,
           "type": "integer"
         }
@@ -452,13 +508,16 @@
     },
     "rt": {
       "additionalProperties": false,
+      "description": "The engines' real-time set-up.",
       "properties": {
         "mode": {
+          "description": "capabilities or none; capabilities only with a hard-rt domain.",
           "enum": [
             "none"
           ]
         },
         "smt": {
+          "description": "Whether hard-rt cores have an SMT sibling.",
           "type": "boolean"
         }
       },
@@ -469,12 +528,15 @@
       "type": "object"
     },
     "runtimeClassName": {
+      "description": "The engines' RuntimeClass; never the witness's.",
       "type": "string"
     },
     "startup": {
       "additionalProperties": false,
+      "description": "The engines' startup probe.",
       "properties": {
         "maxSeconds": {
+          "description": "How long the startup probe waits, in seconds.",
           "minimum": 2,
           "type": "integer"
         }
@@ -486,6 +548,7 @@
     },
     "timing": {
       "additionalProperties": false,
+      "description": "The timing keys.",
       "properties": {
         "raiseMs": {
           "default": 1,
@@ -498,19 +561,24 @@
       "type": "object"
     },
     "tolerations": {
+      "description": "The engine pods' tolerations.",
       "type": "array"
     },
     "witness": {
       "additionalProperties": false,
+      "description": "The witness of 2w.",
       "properties": {
         "identity": {
           "additionalProperties": false,
+          "description": "The witness's user and group.",
           "properties": {
             "gid": {
+              "description": "The witness's group id.",
               "minimum": 1,
               "type": "integer"
             },
             "uid": {
+              "description": "The witness's user id.",
               "minimum": 1,
               "type": "integer"
             }
@@ -523,8 +591,10 @@
         },
         "liveness": {
           "additionalProperties": false,
+          "description": "The witness's liveness probe.",
           "properties": {
             "maxSeconds": {
+              "description": "How long the witness may not answer its liveness probe, in seconds.",
               "minimum": 10,
               "type": "integer"
             }
@@ -538,12 +608,15 @@
           "additionalProperties": {
             "type": "string"
           },
+          "description": "The witness pod's node selector.",
           "type": "object"
         },
         "startup": {
           "additionalProperties": false,
+          "description": "The witness's startup probe.",
           "properties": {
             "maxSeconds": {
+              "description": "How long the witness's startup probe waits, in seconds.",
               "minimum": 2,
               "type": "integer"
             }
@@ -554,6 +627,7 @@
           "type": "object"
         },
         "tolerations": {
+          "description": "The witness pod's tolerations.",
           "type": "array"
         }
       },

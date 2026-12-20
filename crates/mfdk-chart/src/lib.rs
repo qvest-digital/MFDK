@@ -5,7 +5,10 @@
 //! what the library reads from the descriptor under `mfdk`, and the
 //! booking's keys with their defaults; `values.schema.json` refuses a key
 //! the chart does not read under any key it reads, and admits an unknown
-//! top-level key, which the chart ignores.
+//! top-level key, which the chart ignores. Every key the chart reads
+//! carries a description in the schema, which `values.yaml` repeats as a
+//! comment. [`write()`] writes the chart, as the `mfdk-render` binary
+//! does.
 //!
 //! ```mermaid
 //! flowchart LR
@@ -24,6 +27,8 @@ use mfdk_describe::jcs;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
+use std::process::Command;
 
 /// The library chart every function chart depends on.
 pub const LIBRARY: &str = "mfdk-chart";
@@ -96,7 +101,7 @@ pub fn render(descriptor: &[u8], options: &Options) -> Result<Chart, Error> {
         ("Chart.yaml", format!("{header}{}", yaml::to_string(&chart))),
         (
             "values.yaml",
-            format!("{header}{}", yaml::to_string(&values)),
+            format!("{header}{}", yaml::documented(&values, &schema)),
         ),
         (
             "values.schema.json",
@@ -108,6 +113,47 @@ pub fn render(descriptor: &[u8], options: &Options) -> Result<Chart, Error> {
         ),
     ]);
     Ok(Chart { files })
+}
+
+/// Writes the chart of a descriptor's bytes to `out`. With `library`, the
+/// library chart in that directory is packaged into the chart's `charts/`
+/// by `helm package`, so the chart installs without the library's
+/// repository.
+pub fn write(
+    descriptor: &[u8],
+    options: &Options,
+    library: Option<&Path>,
+    out: &Path,
+) -> Result<(), Error> {
+    let chart = render(descriptor, options)?;
+    let file = |path: &Path, text: &str| {
+        let parent = path.parent().expect("a file in a directory");
+        std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::write(path, text))
+            .map_err(|e| Error(format!("{}: {e}", path.display())))
+    };
+    for (path, text) in &chart.files {
+        file(&out.join(path), text)?;
+    }
+    if let Some(library) = library {
+        let charts = out.join("charts");
+        let packaged = Command::new("helm")
+            .arg("package")
+            .arg(library)
+            .arg("-d")
+            .arg(&charts)
+            .output()
+            .map_err(|e| Error(format!("helm: {e}")))?;
+        if !packaged.status.success() {
+            let stderr = String::from_utf8_lossy(&packaged.stderr);
+            return Err(Error(format!(
+                "helm package {}: {}",
+                library.display(),
+                stderr.trim()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The values [`render`] writes into `values.yaml`.

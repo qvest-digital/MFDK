@@ -4,6 +4,30 @@ A function's Helm chart is generated from its descriptor. The chart holds
 no templates of its own: it includes `mfdk.function` from the library
 chart `mfdk-chart` in `chart/mfdk-chart`, which renders every object.
 
+## Rendering a chart
+
+`mfdk-render` writes a function's chart from the function's descriptor:
+
+```sh
+cargo run --locked -p mfdk-chart --bin mfdk-render -- \
+  --descriptor mfdk.descriptor.json --image <repository>:<tag> \
+  --version <chart version> --out <dir> [--library chart/mfdk-chart]
+```
+
+```
+<dir>/
+  Chart.yaml, values.yaml, values.schema.json, templates/
+                  the four files below
+  charts/         with --library: the library chart, packaged by helm
+```
+
+Without `--library` the chart depends on `mfdk-chart` in its OCI
+repository, where no version is published before the MFDK's first
+release; with it, `helm package` puts the library chart from that
+directory into `charts/`, and the chart installs without the repository.
+`mfdk-render` exits 0 when the chart is written, 1 when the descriptor
+has no chart or a file cannot be written, and 2 on a usage error.
+
 ## Generating a chart
 
 `mfdk_chart::render(descriptor, options)` takes the descriptor's bytes and
@@ -12,8 +36,8 @@ returns four files:
 | file | content |
 |---|---|
 | `Chart.yaml` | the function's name, `options.version`, and a dependency on `mfdk-chart` at the MFDK version from `oci://ghcr.io/qvest-digital/charts` |
-| `values.yaml` | the values below, with their defaults |
-| `values.schema.json` | a JSON Schema (draft 7) of those values: closed below every top-level key, while an unknown top-level key is admitted and ignored |
+| `values.yaml` | the values below, with their defaults, each key the chart reads under a comment holding its description |
+| `values.schema.json` | a JSON Schema (draft 7) of those values: closed below every top-level key, while an unknown top-level key is admitted and ignored; every key the chart reads but those pinned to the descriptor carries a `description` |
 | `templates/function.yaml` | `{{- include "mfdk.function" . }}` |
 
 The schema refuses a key the chart does not read. The values under `mfdk`
@@ -62,6 +86,10 @@ descriptor's parameters.
 offer them, `timing` where the component takes no timing key, and
 `metrics` where it has no input. Any
 other top-level key is admitted and ignored.
+
+The description of `redundancy` lists each mode the profile offers, the
+values that select it and the default mode; those of `replicaCount` and
+`mfdk.component.replicas` list the engine counts lockstep takes.
 
 ## Modes
 

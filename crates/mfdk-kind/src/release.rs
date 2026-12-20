@@ -102,31 +102,16 @@ pub fn values(descriptor: &Value, mode: Mode, namespace: &str) -> Value {
 }
 
 /// Writes the function chart of `descriptor` to `dir`, with the library
-/// chart at `library` packaged into its `charts/`, and returns its path.
+/// chart at `library` packaged into its `charts/`, as `mfdk-render` does,
+/// and returns its path.
 pub fn chart(descriptor: &[u8], image: &str, library: &Path, dir: &Path) -> Result<PathBuf, Infra> {
     let options = mfdk_chart::Options {
         version: "0.0.0".into(),
         image: image.into(),
     };
-    let chart = mfdk_chart::render(descriptor, &options).map_err(|e| Infra(e.to_string()))?;
-    let at = dir.join("chart");
-    for (file, text) in &chart.files {
-        let path = at.join(file);
-        let parent = path.parent().expect("a file in the chart");
-        std::fs::create_dir_all(parent).map_err(|e| Infra(format!("{}: {e}", parent.display())))?;
-        std::fs::write(&path, text).map_err(|e| Infra(format!("{}: {e}", path.display())))?;
-    }
-    let charts = at.join("charts");
-    crate::cluster::run(
-        "helm",
-        &[
-            "package",
-            &library.to_string_lossy(),
-            "-d",
-            &charts.to_string_lossy(),
-        ],
-    )?;
-    Ok(at)
+    mfdk_chart::write(descriptor, &options, Some(library), dir)
+        .map_err(|e| Infra(e.to_string()))?;
+    Ok(dir.to_path_buf())
 }
 
 /// A release installed into a namespace of its own.
