@@ -93,6 +93,11 @@ const POLL: Duration = Duration::from_millis(5);
 /// from it: the live reducer's, and a class-3 replay's copy of it.
 pub struct Reduction<'a, F: Component> {
     state: F::State,
+    /// The `Default` state, constructed once, before the lane's start tick
+    /// is chosen, and held for the reducer's life: a state loaded from an
+    /// empty product is a copy of it, so a reset never constructs one on a
+    /// running lane. A large `Default` state takes its memory once more.
+    default: F::State,
     config: &'a F::Config,
     /// The state's declared `maxBytes`: a result encoded above it is
     /// refused with `state_too_large`.
@@ -154,8 +159,10 @@ where
             .into_iter()
             .map(|c| (c.name.clone(), c.args_type()))
             .collect();
+        let default = F::State::default();
         Reduction {
-            state: F::State::default(),
+            state: default.clone(),
+            default,
             config,
             max_bytes,
             rates: [(domain, rate)],
@@ -168,7 +175,7 @@ where
     /// Loads the state a product recorded, `Default` when it is empty.
     pub fn load(&mut self, product: &[u8]) -> Result<(), codec::Error> {
         self.state = if product.is_empty() {
-            F::State::default()
+            self.default.clone()
         } else {
             F::State::decode(product)?
         };

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::function::{
-    Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, enable, entry, timeline,
+    Cmd, Config, Counter, DERIVE, REDUCE, RETAKE, commands, commit, defaults, enable, entry,
+    timeline,
 };
 use common::{MS, STUCK, Set, TIMING, fences, formed};
 use mfdk_describe::describe::Domain;
@@ -187,6 +188,21 @@ fn an_install_resets_the_live_state_to_the_snapshot() {
     c.lock().unwrap().decode(&snapshot).unwrap();
     let params = run(&mut r, &mut rx, &c, 3..6, |_| false);
     assert_eq!(params, [5, 6, 6].map(Some));
+}
+
+// A state's `Default` can take long to construct. The reducer constructs
+// it once, before its first tick, and a reset to an empty product copies
+// it: constructed again there, it makes the ticks then due late.
+#[test]
+fn the_default_state_is_constructed_once() {
+    let c = holding(&[]);
+    let before = defaults();
+    let (mut r, mut rx) = reducer(&c);
+    assert_eq!(defaults() - before, 1, "constructed by the reducer");
+    assert_eq!(run(&mut r, &mut rx, &c, 0..2, |_| false), [0, 0].map(Some));
+    c.lock().unwrap().decode(&timeline().encode()).unwrap();
+    assert_eq!(run(&mut r, &mut rx, &c, 2..4, |_| false), [0, 0].map(Some));
+    assert_eq!(defaults() - before, 1, "constructed again at the reset");
 }
 
 // A snapshot from a replica that reduced further than this one holds a
