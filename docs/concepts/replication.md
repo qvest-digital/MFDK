@@ -254,6 +254,13 @@ rule 5, floor lapsed, fresh  -> empty the store, incarnation dropped    -> exit 
 rule 4, forming, fresh       -> take the epoch, initialise every slot
 ```
 
+Each exit 75 counts its cause in the restart record before the store
+empties: `fresh` for rule 5, `leave` for rule 6, `form` for rule 4. The
+record outlives the exit, so `mfdk_replica_rejoins_total{cause}`, which
+each start exports from it, rises across the container's restarts, and
+`MfdkReplicaRejoining` fires on a pod that rejoins more than twice in
+30 min.
+
 The first leader of a group formed in place enters a `Restart` entry
 first: the set's timing, the cause, and the instant the group formed.
 Its apply point is `2g + w` past that instant, and no earlier than one

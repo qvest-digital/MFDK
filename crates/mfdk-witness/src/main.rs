@@ -171,6 +171,7 @@ struct Series {
     late: Gauge,
     throttled: Arc<AtomicU64>,
     pressure: Gauge,
+    rejoins: Vec<(&'static str, Counter)>,
 }
 
 impl Series {
@@ -224,6 +225,18 @@ impl Series {
             late: r.gauge("mfdk_witness_late", &[]),
             throttled,
             pressure: r.gauge("mfdk_process_cpu_pressure_ratio", &[]),
+            rejoins: (mfdk_replica::rejoin::CAUSES.iter())
+                .map(|&c| (c, r.counter("mfdk_replica_rejoins_total", &[("cause", c)])))
+                .collect(),
+        }
+    }
+
+    /// The rejoins by exit 75 the witness's restart record counts, by
+    /// cause, read at its start.
+    fn rejoins(&self, w: &Witness) {
+        let counts = w.store.record().unwrap_or_default().rejoins;
+        for (cause, c) in &self.rejoins {
+            c.raise(counts.get(*cause).copied().unwrap_or(0));
         }
     }
 
@@ -381,6 +394,7 @@ fn main() -> ExitCode {
         Ok(w) => w,
         Err(e) => return exit(e),
     };
+    series.rejoins(&w);
     health.start(0);
     loop {
         let ready = match runtime.block_on(w.turn(tai_now())) {

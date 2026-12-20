@@ -8,6 +8,7 @@ mod port;
 #[path = "common/tls.rs"]
 mod tls;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,6 +89,8 @@ struct Set {
     voters: Vec<Option<Voter>>,
     /// How many times the rules stopped each slot's voter.
     stopped: Vec<usize>,
+    /// The rejoins by cause each slot's store made since it was last lost.
+    rejoins: Vec<BTreeMap<String, u64>>,
 }
 
 impl Set {
@@ -105,6 +108,7 @@ impl Set {
             slots: slots.collect(),
             voters: vec![],
             stopped: vec![],
+            rejoins: vec![],
         };
         // A first start through the bootstrap marker, as the runtime's
         // slot 0 begins one: it takes an epoch and initialises alone, then
@@ -113,6 +117,7 @@ impl Set {
             let voter = set.start(k).await;
             set.voters.push(Some(voter));
             set.stopped.push(0);
+            set.rejoins.push(BTreeMap::new());
         }
         set.bootstrap().await;
         set.until("slot 0's group holds every slot", |s| {
@@ -255,6 +260,7 @@ impl Set {
         within("the exchange stops", dropped).await.unwrap();
         if lost {
             self.slots[k].dir = TempDir::new().unwrap();
+            self.rejoins[k].clear();
         }
     }
 
@@ -275,6 +281,17 @@ impl Set {
                     assert!(matches!(e, Error::Restarted(_)), "{e}");
                     assert_eq!(e.exit_code(), 75, "a designed rejoin");
                     assert!(e.to_string().starts_with("rejoin: rule "), "{e}");
+                    // Each exit counts its cause in the record it keeps.
+                    let rule = e.to_string();
+                    let cause = match &rule["rejoin: rule ".len()..][..1] {
+                        "4" => "form",
+                        "5" => "fresh",
+                        "6" => "leave",
+                        other => panic!("rule {other}"),
+                    };
+                    *self.rejoins[k].entry(cause.into()).or_default() += 1;
+                    let record = self.voter(k).store.record().unwrap();
+                    assert_eq!(record.rejoins, self.rejoins[k], "{rule}");
                     self.stopped[k] += 1;
                     self.stop(k, false).await;
                     let voter = self.start(k).await;

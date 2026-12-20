@@ -300,3 +300,21 @@ tests:
       - {eval_time: 1m15s, alertname: MfdkForeignWriter, exp_alerts: []}
       - {eval_time: 3m15s, alertname: MfdkRestartWaiting, exp_alerts: []}
       - {eval_time: 3m15s, alertname: MfdkRestartedEmpty, exp_alerts: []}
+  # A third rejoin within 30 min fires, by any causes together; a second
+  # does not, nor does another pod's single one, and the alert clears once
+  # the rejoins are 30 min past.
+  - interval: 15s
+    input_series:
+      - series: 'mfdk_replica_rejoins_total{namespace="a", release="r", pod="r-1", cause="leave"}'
+        values: '0x4 1x4 1x4 2x160'
+      - series: 'mfdk_replica_rejoins_total{namespace="a", release="r", pod="r-1", cause="fresh"}'
+        values: '0x4 0x4 1x4 1x160'
+      - series: 'mfdk_replica_rejoins_total{namespace="a", release="q", pod="q-1", cause="leave"}'
+        values: '0x4 1x168'
+    alert_rule_test:
+      - {eval_time: 3m30s, alertname: MfdkReplicaRejoining, exp_alerts: []}
+      - eval_time: 4m
+        alertname: MfdkReplicaRejoining
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: a, release: r, pod: r-1}
+      - {eval_time: 40m, alertname: MfdkReplicaRejoining, exp_alerts: []}

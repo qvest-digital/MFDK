@@ -117,6 +117,12 @@ groups:
             mfdk_replica_restarted_empty_timestamp_seconds{cause="all_restarted"} > 0
           ) < 3600
         labels: {severity: warning}
+      # A slot rejoining by exit 75 again and again, every cause together.
+      # The count persists in the restart record, so it rises across the
+      # container's restarts.
+      - alert: MfdkReplicaRejoining
+        expr: sum by (namespace, release, pod) (increase(mfdk_replica_rejoins_total[30m])) > 2
+        labels: {severity: warning}
       # A followed input holds the lane unbuilt past the first start's
       # 120 s wait: the process is ready, and its outputs write nothing.
       - alert: MfdkStartHeld
