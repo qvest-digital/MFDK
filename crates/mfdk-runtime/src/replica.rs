@@ -417,8 +417,8 @@ fn singleton_starting_on(
             given(runtime.block_on(marker.read())).map_err(|e| marked(e.to_string()))?,
             true,
         )),
-        // A marker without values still makes this a later start, as for
-        // slot 0; it stays as it is.
+        // A marker without values, which only one written by hand is,
+        // still makes this a later start, as for slot 0; it stays as it is.
         false => Ok((s, found == Found::Absent)),
     }
 }
@@ -3054,8 +3054,9 @@ mod tests {
         assert!(failed.message.contains("bootstrap marker"), "{failed:?}");
     }
 
-    // A marker without values gives the start nothing to take: it reads its inputs and leaves the marker as
-    // it is. A marker is present, so this is not a first start, as for
+    // A marker without values, which only one written by hand is, gives
+    // the start nothing to take: it reads its inputs and leaves the marker
+    // as it is. A marker is present, so this is not a first start, as for
     // slot 0, and readiness does not wait for an absent followed input.
     #[test]
     fn a_singleton_reads_its_inputs_past_a_marker_without_values() {

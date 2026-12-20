@@ -37,7 +37,8 @@
 //!   201: created, the first start   409: present, a restart
 //! where the marker present is an earlier instance's:
 //! DELETE /api/v1/namespaces/<ns>/configmaps/<MFDK_MARKER>
-//!   preconditions.uid: the marker read; then the POST once more
+//!   preconditions.uid: the marker read; then the POST once more,
+//!   as where the marker is gone by the read after the 409
 //! ```
 
 use std::io;
@@ -399,7 +400,7 @@ impl Marker for Kube {
     /// collector deletes it with the release; either variable unset is an
     /// error. A marker present of an earlier instance is deleted on its
     /// own UID first, so that a create conflicts only with this
-    /// instance's.
+    /// instance's; one gone after the conflict is created once more.
     async fn claim(&self, starting: &Starting) -> io::Result<bool> {
         let identity = self.identity().await?;
         let body = serde_json::json!({
@@ -423,13 +424,19 @@ impl Marker for Kube {
         .to_string();
         let path = format!("/api/v1/namespaces/{}/configmaps", self.namespace);
         let mut answer = self.request("POST", &path, &body).await?;
-        if answer.0 == 409
-            && let Some(earlier) = self.marker_map().await?
-            && earlier["data"][UID_KEY] != identity
-        {
-            let uid = earlier["metadata"]["uid"].as_str().unwrap_or_default();
-            self.delete(&self.marker_path()?, uid).await?;
-            answer = self.request("POST", &path, &body).await?;
+        if answer.0 == 409 {
+            // The collector may delete an earlier instance's marker
+            // between the POST and this read.
+            match self.marker_map().await? {
+                Some(marker) if marker["data"][UID_KEY] == identity => {}
+                earlier => {
+                    if let Some(earlier) = earlier {
+                        let uid = earlier["metadata"]["uid"].as_str().unwrap_or_default();
+                        self.delete(&self.marker_path()?, uid).await?;
+                    }
+                    answer = self.request("POST", &path, &body).await?;
+                }
+            }
         }
         let (status, answer) = answer;
         match status {
@@ -1002,6 +1009,34 @@ mod tests {
             body,
             serde_json::json!({"preconditions": {"uid": "9d1e-marker"}})
         );
+    }
+
+    // The garbage collector removes an earlier instance's marker on a
+    // schedule of its own, so it can go between the create's 409 and the
+    // read after it. The create then runs once more: taking the conflict
+    // for this instance's marker would leave the set waiting for one
+    // nobody creates.
+    #[tokio::test]
+    async fn a_marker_gone_after_the_conflict_is_created_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let posts = Mutex::new(vec![201, 409]);
+        let answer = move |line: &str| match line {
+            "POST /api/v1/namespaces/ns/configmaps" => {
+                (posts.lock().unwrap().pop().unwrap(), "{}".to_owned())
+            }
+            _ => (404, "{}".to_owned()),
+        };
+        let (var, requests) = api(dir.path(), answer).await;
+        let kube = Kube::from_env(var, provider()).unwrap().unwrap();
+        assert!(kube.claim(&starting()).await.unwrap(), "created");
+        let requests = requests.lock().unwrap();
+        let lines: Vec<_> = requests
+            .iter()
+            .map(|r| r.split("\r\n").next().unwrap())
+            .collect();
+        let post = "POST /api/v1/namespaces/ns/configmaps HTTP/1.1";
+        let marker = "GET /api/v1/namespaces/ns/configmaps/tc-bootstrap HTTP/1.1";
+        assert_eq!(lines[1..], [post, marker, post]);
     }
 
     // A request the API server takes and never answers ends at
