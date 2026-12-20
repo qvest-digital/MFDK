@@ -7,4 +7,4 @@ ingress:
   hostnameSuffix: -fn
   clusterDomain: example.com
 networkPolicy: {enabled: true, apiFrom: [gateways], opsFrom: [monitoring]}
-monitoring: {serviceMonitor: {enabled: true}}
+monitoring: {serviceMonitor: {enabled: true}, prometheusRule: {enabled: true}, dashboard: {enabled: true}}

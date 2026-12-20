@@ -350,6 +350,30 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
         "monitoring.serviceMonitor.labels",
         "The labels of each ServiceMonitor.",
     ),
+    (
+        "monitoring.prometheusRule",
+        "A PrometheusRule with MFDK's alert rules. They cover the series of\nevery instance in the cluster.",
+    ),
+    (
+        "monitoring.prometheusRule.enabled",
+        "Whether the chart renders the PrometheusRule.",
+    ),
+    (
+        "monitoring.prometheusRule.labels",
+        "The labels of the PrometheusRule.",
+    ),
+    (
+        "monitoring.dashboard",
+        "A ConfigMap with MFDK's Grafana dashboard, which selects an instance\nby namespace and release.",
+    ),
+    (
+        "monitoring.dashboard.enabled",
+        "Whether the chart renders the dashboard ConfigMap.",
+    ),
+    (
+        "monitoring.dashboard.labels",
+        "The labels of the ConfigMap, such as the one a Grafana sidecar\nselects dashboards by.",
+    ),
     ("auth", "Who may use the command API."),
     ("auth.mode", "oidc, token or off; empty, nobody."),
     (
@@ -636,7 +660,11 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
             "clusterDomain": "",
         },
         "networkPolicy": {"enabled": false, "apiFrom": [], "opsFrom": []},
-        "monitoring": {"serviceMonitor": {"enabled": false, "labels": {}}},
+        "monitoring": {
+            "serviceMonitor": {"enabled": false, "labels": {}},
+            "prometheusRule": {"enabled": false, "labels": {}},
+            "dashboard": {"enabled": false, "labels": {}},
+        },
         "auth": {"mode": "", "token": false},
         "oidc": {
             "issuer": "",
@@ -703,6 +731,8 @@ pub(crate) fn render(d: &Value, digest: &str, image: &str) -> Result<(Value, Val
         }))),
         "monitoring": closed(object(json!({
             "serviceMonitor": closed(object(json!({"enabled": {"type": "boolean"}, "labels": string_map}))),
+            "prometheusRule": closed(object(json!({"enabled": {"type": "boolean"}, "labels": string_map}))),
+            "dashboard": closed(object(json!({"enabled": {"type": "boolean"}, "labels": string_map}))),
         }))),
         "auth": closed(object(json!({
             "mode": {"enum": ["", "oidc", "token", "off"]},

@@ -16,8 +16,8 @@ cargo run --locked -p mfdk-chart --bin mfdk-render -- \
 
 ```
 <dir>/
-  Chart.yaml, values.yaml, values.schema.json, templates/
-                  the four files below
+  Chart.yaml, values.yaml, values.schema.json, templates/, files/
+                  the six files below
   charts/         with --library: the library chart, packaged by helm
 ```
 
@@ -40,6 +40,7 @@ returns four files:
 | `values.yaml` | the values below, with their defaults, each key the chart reads under a comment holding its description |
 | `values.schema.json` | a JSON Schema (draft 7) of those values: closed below every top-level key, while an unknown top-level key is admitted and ignored; every key the chart reads but those pinned to the descriptor carries a `description` |
 | `templates/function.yaml` | `{{- include "mfdk.function" . }}` |
+| `files/mfdk.rules.yaml`, `files/mfdk-function.json` | MFDK's alert rules and dashboard, which `monitoring.prometheusRule` and `monitoring.dashboard` render |
 
 The schema refuses a key the chart does not read. The values under `mfdk`
 come from the descriptor and the schema pins each to its generated value,
@@ -75,6 +76,8 @@ descriptor's parameters.
 | `ingress.hostname`, `ingress.hostnameSuffix`, `ingress.clusterDomain` | `""` | the route host |
 | `networkPolicy.enabled`, `apiFrom`, `opsFrom`, `nmosFrom` | `false`, `[]` | a NetworkPolicy and the namespaces each port admits; `nmosFrom` only with NMOS |
 | `monitoring.serviceMonitor.enabled`, `labels` | `false`, `{}` | ServiceMonitors on the ops port |
+| `monitoring.prometheusRule.enabled`, `labels` | `false`, `{}` | the PrometheusRule `<release>-mfdk` with the rules of `alerts/mfdk.rules.yaml` |
+| `monitoring.dashboard.enabled`, `labels` | `false`, `{}` | the ConfigMap `<release>-mfdk-dashboard` with `dashboards/mfdk-function.json` under the key `mfdk-function.json` |
 | `nmos.registry`, `nmos.clusterSeed` | `""` | NMOS settings, only with IS-04 on |
 | `mfdk.rollGate.skipOnce` | `""` | the chart version whose upgrade renders no roll gate Job |
 | `auth.mode` | `""` | who may use the command API: `oidc`, `token`, `off`; empty, nobody |

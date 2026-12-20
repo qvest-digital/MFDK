@@ -1,6 +1,6 @@
 //! The Helm chart of a function, generated from its descriptor.
 //!
-//! A function chart is four files. Its one template includes the library
+//! A function chart is six files. Its one template includes the library
 //! chart `mfdk-chart`, which renders every object; `values.yaml` carries
 //! what the library reads from the descriptor under `mfdk`, and the
 //! booking's keys with their defaults; `values.schema.json` refuses a key
@@ -17,6 +17,7 @@
 //!   g --> v["values.yaml<br/>(mfdk.*, mode keys, config)"]
 //!   g --> s["values.schema.json"]
 //!   g --> t["templates/function.yaml<br/>(include mfdk.function)"]
+//!   g --> f["files/<br/>(MFDK's alert rules and dashboard)"]
 //! ```
 
 mod values;
@@ -39,6 +40,14 @@ pub const LIBRARY_REPOSITORY: &str = "oci://ghcr.io/qvest-digital/charts";
 /// function chart generated for another, and passes it to every pod as
 /// `MFDK_CHART_CONTRACT`.
 pub const CONTRACT: &str = env!("CARGO_PKG_VERSION");
+
+/// The alert rules the PrometheusRule of `monitoring.prometheusRule`
+/// carries, the chart's `files/mfdk.rules.yaml`.
+const RULES: &str = include_str!("../../../alerts/mfdk.rules.yaml");
+
+/// The dashboard the ConfigMap of `monitoring.dashboard` carries, the
+/// chart's `files/mfdk-function.json`.
+const DASHBOARD: &str = include_str!("../../../dashboards/mfdk-function.json");
 /// The StatefulSet annotation that holds how many ready pods the set needs.
 pub const READY_MIN: &str = "mfdk.qvest-digital.com/ready-min";
 /// The class readiness expression, true for a StatefulSet with at least
@@ -111,6 +120,8 @@ pub fn render(descriptor: &[u8], options: &Options) -> Result<Chart, Error> {
             "templates/function.yaml",
             "{{- include \"mfdk.function\" . }}\n".to_owned(),
         ),
+        ("files/mfdk.rules.yaml", RULES.to_owned()),
+        ("files/mfdk-function.json", DASHBOARD.to_owned()),
     ]);
     Ok(Chart { files })
 }

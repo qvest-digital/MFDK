@@ -302,6 +302,50 @@
       "additionalProperties": false,
       "description": "Monitoring objects.",
       "properties": {
+        "dashboard": {
+          "additionalProperties": false,
+          "description": "A ConfigMap with MFDK's Grafana dashboard, which selects an instance\nby namespace and release.",
+          "properties": {
+            "enabled": {
+              "description": "Whether the chart renders the dashboard ConfigMap.",
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The labels of the ConfigMap, such as the one a Grafana sidecar\nselects dashboards by.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "enabled",
+            "labels"
+          ],
+          "type": "object"
+        },
+        "prometheusRule": {
+          "additionalProperties": false,
+          "description": "A PrometheusRule with MFDK's alert rules. They cover the series of\nevery instance in the cluster.",
+          "properties": {
+            "enabled": {
+              "description": "Whether the chart renders the PrometheusRule.",
+              "type": "boolean"
+            },
+            "labels": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The labels of the PrometheusRule.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "enabled",
+            "labels"
+          ],
+          "type": "object"
+        },
         "serviceMonitor": {
           "additionalProperties": false,
           "description": "ServiceMonitors on the ops port.",
@@ -326,6 +370,8 @@
         }
       },
       "required": [
+        "dashboard",
+        "prometheusRule",
         "serviceMonitor"
       ],
       "type": "object"

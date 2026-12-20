@@ -81,6 +81,21 @@ mfdk:
     skipOnce: ""
 # Monitoring objects.
 monitoring:
+  # A ConfigMap with MFDK's Grafana dashboard, which selects an instance
+  # by namespace and release.
+  dashboard:
+    # Whether the chart renders the dashboard ConfigMap.
+    enabled: false
+    # The labels of the ConfigMap, such as the one a Grafana sidecar
+    # selects dashboards by.
+    labels: {}
+  # A PrometheusRule with MFDK's alert rules. They cover the series of
+  # every instance in the cluster.
+  prometheusRule:
+    # Whether the chart renders the PrometheusRule.
+    enabled: false
+    # The labels of the PrometheusRule.
+    labels: {}
   # ServiceMonitors on the ops port.
   serviceMonitor:
     # Whether the chart renders the ServiceMonitors.

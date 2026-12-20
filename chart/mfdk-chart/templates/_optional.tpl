@@ -91,4 +91,34 @@ spec:
         - {targetLabel: component, replacement: {{ ternary "engine" "witness" (eq $role "client") }}}
 {{- end }}
 {{- end }}
+{{- if .Values.monitoring.prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $.Release.Name }}-mfdk
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "mfdk.labels" $ | nindent 4 }}
+    {{- with $.Values.monitoring.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- $.Files.Get "files/mfdk.rules.yaml" | fromYaml | toYaml | nindent 2 }}
+{{- end }}
+{{- if .Values.monitoring.dashboard.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $.Release.Name }}-mfdk-dashboard
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "mfdk.labels" $ | nindent 4 }}
+    {{- with $.Values.monitoring.dashboard.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+data:
+  mfdk-function.json: {{ $.Files.Get "files/mfdk-function.json" | quote }}
+{{- end }}
 {{- end -}}

@@ -4,7 +4,7 @@ release: {name: r, namespace: ns1}
 values: [modes/cluster.yaml, modes/timecode/n.yaml]
 tests:
   - it: hands the parameters, the mode and timing keys and the io to the runtime
-    documentSelector: {path: kind, value: ConfigMap}
+    documentSelector: {path: metadata.name, value: r-config}
     asserts:
       - equal: {path: metadata.name, value: r-config}
       - equal:
@@ -108,11 +108,11 @@ tests:
       - equal: {path: 'spec.ingress[1].from[1].namespaceSelector.matchExpressions[0].values', value: [monitoring]}
       - equal: {path: 'spec.ingress[2].from[0].namespaceSelector.matchExpressions[0].values', value: [gateways]}
       - equal: {path: 'spec.ingress[3]', value: {ports: [{port: nmos}], from: [{namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [nmos]}]}}]}}
-  - it: renders no route, NetworkPolicy or ServiceMonitor unless asked
+  - it: renders no route, NetworkPolicy or monitoring object unless asked
     set:
       ingress: {httproute: {enabled: false}}
       networkPolicy: {enabled: false}
-      monitoring: {serviceMonitor: {enabled: false}}
+      monitoring: {serviceMonitor: {enabled: false}, prometheusRule: {enabled: false}, dashboard: {enabled: false}}
     asserts:
       - hasDocuments: {count: 10}
   - it: scrapes the client Service's ops port
@@ -121,6 +121,15 @@ tests:
       - equal: {path: metadata.name, value: r}
       - equal: {path: 'spec.endpoints[0].port', value: ops}
       - equal: {path: 'spec.selector.matchLabels["mfdk.qvest-digital.com/service"]', value: client}
+  - it: carries MFDK's alert rules in a PrometheusRule
+    documentSelector: {path: kind, value: PrometheusRule}
+    asserts:
+      - equal: {path: metadata.name, value: r-mfdk}
+      - equal: {path: 'spec.groups[0].name', value: mfdk}
+  - it: carries MFDK's dashboard in a ConfigMap
+    documentSelector: {path: metadata.name, value: r-mfdk-dashboard}
+    asserts:
+      - matchRegex: {path: 'data["mfdk-function.json"]', pattern: '"uid": "mfdk-function"'}
   - it: leaves a seam for the roll gate on every StatefulSet
     documentSelector: *engine
     asserts:
