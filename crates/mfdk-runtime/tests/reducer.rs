@@ -833,7 +833,7 @@ fn live_and_replayed(
                         assert!(Instant::now() < deadline, "tick {j} not taken");
                         copy.catch_up(&r.store, applied()).unwrap();
                     }
-                    Err(Failed::Fault { at }) => {
+                    Err(Failed::Fault { at, .. }) => {
                         faulted = Some(at);
                         break;
                     }
@@ -1462,7 +1462,7 @@ fn a_derive_fault_in_a_replay_copy_fails_the_attempt_and_the_next_core_is_past_i
     }
     let faulted = copy.advance(t(2), u64::MAX, |_| false, || last, None);
     assert!(
-        matches!(faulted, Err(Failed::Fault { at }) if at == t(2)),
+        matches!(faulted, Err(Failed::Fault { stage: Stage::Derive, at }) if at == t(2)),
         "{faulted:?}"
     );
     let seed = r.seed().unwrap().unwrap();

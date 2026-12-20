@@ -232,6 +232,12 @@ next attempt -> CoreRequest { horizon: max(the seed's, k + 1) }
              -> the core covers tick k, the copy replays from the tick after
 ```
 
+Each attempt a caught fault fails logs `replica.replay_fault` at warn,
+with the stage and the tick
+([Observability](../reference/observability.md)). The fault is in the
+function's own code: report it to the function's authors. If every
+joiner logs it, roll the function back to a version that joins.
+
 The record names the command applied last before the faulted tick: the
 reducer captures `Commands::last()` before it takes each tick's
 commands, and hands it to the tick thread with the commands the tick

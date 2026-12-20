@@ -89,6 +89,7 @@ pub mod events {
     pub const REPLICA_WITHHOLD_BRANCH: Event = event("replica.withhold_branch", Info);
     pub const REPLICA_JOINED: Event = event("replica.joined", Info);
     pub const REPLICA_REPLAY_TOO_SLOW: Event = event("replica.replay_too_slow", Warn);
+    pub const REPLICA_REPLAY_FAULT: Event = event("replica.replay_fault", Warn);
     pub const REPLICA_CORE_REFUSED: Event = event("replica.core_refused", Error);
     pub const REPLICA_COMMITTED_LATE: Event = event("replica.committed_late", Warn);
     pub const REPLICA_RESTART_WAIT: Event = event("replica.restart_wait", Warn);
@@ -155,6 +156,7 @@ pub mod events {
         REPLICA_WITHHOLD_BRANCH,
         REPLICA_JOINED,
         REPLICA_REPLAY_TOO_SLOW,
+        REPLICA_REPLAY_FAULT,
         REPLICA_CORE_REFUSED,
         REPLICA_COMMITTED_LATE,
         REPLICA_RESTART_WAIT,

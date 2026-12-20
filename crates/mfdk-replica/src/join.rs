@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::admission::Admitted;
+use crate::decide::Stage;
 use crate::entry::{CommandId, Envelope};
 use crate::state::State;
 use crate::store::{PurgeHold, Store};
@@ -173,10 +174,10 @@ pub enum Failed {
     /// The replay computed tick `tick` without the denormal mode, or its
     /// `process` changed the mode: the state would differ from the set's.
     Fpenv { tick: u64 },
-    /// The copy faulted in the tick at boundary `at`: `reduce` or
-    /// `process` panicked there, or `derive` erred. The set may not share the fault, so the
-    /// next attempt takes a core past it.
-    Fault { at: u64 },
+    /// The copy faulted in `stage` of the tick at boundary `at`: `reduce`
+    /// or `process` panicked there, or `derive` erred. The set may not
+    /// share the fault, so the next attempt takes a core past it.
+    Fault { stage: Stage, at: u64 },
     /// Tick `tick` reads input `input` apart from the set: the replica
     /// cannot judge the input's committed flow, or reads a flow of
     /// another digest. The replay did not run the tick.
@@ -932,7 +933,10 @@ mod tests {
             Failed::MissingEntry(7),
             Failed::Diverged,
             Failed::Fpenv { tick: 3 },
-            Failed::Fault { at: 3 },
+            Failed::Fault {
+                stage: Stage::Process,
+                at: 3,
+            },
             Failed::Apart { tick: 3, input: 0 },
         ];
         for (n, failed) in others.into_iter().enumerate() {

@@ -16,6 +16,7 @@ use mfdk_describe::tick::{Entry, Tick};
 use mfdk_mxl::domain::Domain;
 use mfdk_replica::Error;
 use mfdk_replica::admission::Admitted;
+use mfdk_replica::decide::Stage;
 use mfdk_replica::entry::CommandId;
 use mfdk_replica::join::{
     Attempts, Budget, Core, CoreRefused, CoreRequest, Failed, Pace, Replay, Retry,
@@ -213,7 +214,8 @@ where
             return Ok(false);
         };
         if faulted {
-            return Err(Failed::Fault { at: start });
+            let stage = Stage::Reduce;
+            return Err(Failed::Fault { stage, at: start });
         }
         self.last = last;
         self.ids.clear();
@@ -227,7 +229,10 @@ where
             let _call = armed.map(|a| a.enter(fault::Stage::Derive, start, last, &self.ids));
             match self.reduction.derive() {
                 Ok(params) => (self.params, self.derived) = (Some(params), true),
-                Err(_) => return Err(Failed::Fault { at: start }),
+                Err(_) => {
+                    let stage = Stage::Derive;
+                    return Err(Failed::Fault { stage, at: start });
+                }
             }
         }
         self.halts = halts(&self.replay);
@@ -373,8 +378,21 @@ where
             Ok(Attempted::Timeline) => return Err(Exit::error("no replayed tick on the timeline")),
             Err(failed) => failed,
         };
-        if let Failed::Fault { at } = failed {
+        if let Failed::Fault { stage, at } = failed {
             faulted = Some(at);
+            let stage = match stage {
+                Stage::Reduce => "reduce",
+                Stage::Derive => "derive",
+                Stage::Process => "process",
+            };
+            let tick = j.schedule.tick_from(at);
+            log::log(
+                events::REPLICA_REPLAY_FAULT,
+                &format!(
+                    "the replay faulted in {stage} at tick {tick}; the next attempt starts past it"
+                ),
+                json!({"stage": stage, "tick": tick}),
+            );
         }
         if kept.get() {
             attempts.kept();
@@ -576,7 +594,10 @@ fn ended(end: End<Failed>) -> Result<Attempted, Failed> {
         End::Failed(failed) => Err(failed),
         End::Apart { tick, input } => Err(Failed::Apart { tick, input }),
         End::Fpenv { tick } => Err(Failed::Fpenv { tick }),
-        End::Fault { at } => Err(Failed::Fault { at }),
+        End::Fault { at } => Err(Failed::Fault {
+            stage: Stage::Process,
+            at,
+        }),
         End::Timeline => Ok(Attempted::Timeline),
     }
 }
