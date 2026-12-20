@@ -1865,16 +1865,47 @@ fn retried(attempt: fn() -> Result<(), String>) {
 }
 
 /// Decides ticks past `tick` on every fence until every engine committed
-/// one.
+/// one. A lane that diverged commits again only once it installs a
+/// snapshot or takes the set's state, which no caller drives, so it
+/// fails at once, naming the entries it held unresolved: those whose
+/// commit it learned after their apply deadline.
 fn committing(fences: &mut [Lane], tick: &mut u64) {
     let deadline = Instant::now() + STUCK;
+    let mut late = vec![Vec::new(); fences.len()];
     while Instant::now() < deadline {
         *tick += 1;
         if !decide(fences, *tick, [0; 3]).0.contains(&false) {
             return;
         }
+        for (k, (_, _, exchange)) in fences.iter().enumerate() {
+            let held = &mut late[k];
+            let diverged = exchange.with(|c, _| {
+                for index in c.unresolved_here() {
+                    if !held.contains(&index) {
+                        held.push(index);
+                    }
+                }
+                c.diverged()
+            });
+            assert!(
+                !diverged,
+                "lane {k} diverged by tick {tick}, after holding unresolved {held:?}"
+            );
+        }
     }
-    panic!("no tick committed");
+    let lanes: Vec<_> = fences
+        .iter()
+        .enumerate()
+        .map(|(k, (_, _, exchange))| {
+            let (withdrawn, unresolved) =
+                exchange.with(|c, _| (c.withdrawn(), c.unresolved_here().collect::<Vec<_>>()));
+            format!("lane {k}: withdrawn {withdrawn:?}, unresolved {unresolved:?}")
+        })
+        .collect();
+    panic!(
+        "no tick committed on every lane by tick {tick}: {}",
+        lanes.join(", ")
+    );
 }
 
 /// Drives the departure of replica `k` of `replicas`, which have each a
@@ -3334,6 +3365,11 @@ fn every_replica_answers_one_view_under_one_cursor() {
             let mut c = r.commands.timeline().lock().unwrap();
             c.advance(at, |_| false, |_| changed.clone());
         }
+        // A command no engine applied in time is restamped, so its apply
+        // point is read once it applied.
+        let path = format!("/api/v1/commands/{}", record["id"].as_str().unwrap());
+        let (status, record) = http(api, "GET", &path, "");
+        assert_eq!(status, 200, "{record}");
         (at, record)
     });
     let (status, view) = read(&replicas[0], None);
