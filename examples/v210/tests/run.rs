@@ -21,6 +21,7 @@ use mfdk_mxl::domain::Domain;
 use mfdk_mxl::flow::{Essence, FlowDef, Format, Scan};
 use mfdk_mxl::member_flow_id;
 use mfdk_mxl::read::Failure;
+use mfdk_replica::contact::Timing;
 use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_time::{IndexMath, Mxl, Rate};
@@ -596,6 +597,48 @@ fn a_singleton_builds_a_failed_lane_again_on_doubling_leads() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(engines.0[0].0.try_wait().unwrap().is_none());
+    engines.end();
+}
+
+// A singleton's replacement takes its starting values from the
+// bootstrap marker and reads no input, so it does not wait for a
+// followed input as a first start does: with the input absent it turns
+// ready at once, its lane held until the input's flow exists. A first
+// start stays unready for the 120 s it waits for the input.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_replaced_singleton_turns_ready_without_its_followed_input() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut b = process::Booking::new("single-replaced");
+    let src = format!(r#"{{"direction":"Input","port":"src","type":"MxlFlow","id":"{SOURCE}"}}"#);
+    let clean =
+        format!(r#"{{"direction":"Output","port":"{PORT}","type":"MxlFlow","id":"{FLOW}"}}"#);
+    b.write("io.json", &format!("[{src},{clean}]"));
+    b.write(
+        "parameters.json",
+        r#"{"rate":{"numerator":25,"denominator":1},"redundancy":{"enabled":false,"witness":false}}"#,
+    );
+    let timing = Timing {
+        w: 8_000_000,
+        g: 6_000_000,
+        d: 10_000_000,
+        m: 0,
+        cap: 100_000_000,
+    };
+    b.in_cluster(&runtime, Some(process::bootstrap(&timing)));
+    let (child, lines) = spawn(&b);
+    let ops = listening(&lines);
+    let mut engines = Engines(vec![(child, lines)]);
+    // Half the first start's wait: a replacement that waits fails it.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ops_code(&ops, "/readyz") != Some(200) {
+        assert!(Instant::now() < deadline, "unready without its input");
+        thread::sleep(Duration::from_millis(50));
+    }
     engines.end();
 }
 

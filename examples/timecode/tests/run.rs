@@ -318,24 +318,7 @@ fn a_replaced_singleton_starts_at_the_markers_margin() {
         .unwrap();
     let earliest = |name: &str, bootstrap: Option<String>| {
         let mut b = Booking::new(name);
-        process::pki(&b.dir);
-        let sa = b.dir.join("sa");
-        fs::create_dir_all(&sa).unwrap();
-        fs::copy(b.dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
-        fs::write(sa.join("token"), "token").unwrap();
-        let port = process::api(&b.dir, &runtime, String::new(), bootstrap);
-        for (n, v) in [
-            ("KUBERNETES_SERVICE_HOST", "127.0.0.1".to_owned()),
-            ("KUBERNETES_SERVICE_PORT", port.to_string()),
-            ("MFDK_SERVICE_ACCOUNT", sa.display().to_string()),
-            ("MFDK_NAMESPACE", "ns".to_owned()),
-            ("MFDK_STATEFULSET", NAME.to_owned()),
-            ("MFDK_POD_NAME", format!("{NAME}-0")),
-            ("MFDK_REVISION", format!("{NAME}-1")),
-            ("MFDK_MARKER", "marker".to_owned()),
-        ] {
-            b.set(n, &v);
-        }
+        b.in_cluster(&runtime, bootstrap);
         let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
         let lines = lines(&mut child);
         wait_for(&lines, "mfdk: ready");
@@ -360,11 +343,7 @@ fn a_replaced_singleton_starts_at_the_markers_margin() {
         m: 30_000_000,
         cap: 100_000_000,
     };
-    let marker = serde_json::json!({"data": {
-        "timing": serde_json::to_string(&timing).unwrap(),
-        "defaultFloor": "[]",
-    }});
-    let replaced = earliest("marker-replaced", Some(marker.to_string()));
+    let replaced = earliest("marker-replaced", Some(process::bootstrap(&timing)));
     assert_eq!(replaced - first, 30_000_000);
 }
 

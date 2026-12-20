@@ -210,8 +210,9 @@ passed, and at once on a later start: a replica whose store held
 records at its start, slot 0 that found the bootstrap marker, or a
 singleton that found it. A singleton's first start creates the marker
 carrying its M and the inputs on the default floor, and a later start
-takes both from it and reads no input; a marker the API does not
-answer for ends the start with exit 1. Outside a cluster no marker
+takes both from it and reads no input, or reads its inputs where the
+marker carries neither, as one a build before them wrote; a marker the
+API does not answer for ends the start with exit 1. Outside a cluster no marker
 survives the process, so a singleton reads its inputs, and waits, at
 every start. A replica is ready
 only in majority contact. From its first ready on, a process keeps
