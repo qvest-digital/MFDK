@@ -537,9 +537,10 @@ a first start.
 
 The input reads again once its flow's history covers the need: a
 source whose upstream writes further ahead, a smaller margin or
-compute, or an MXL domain configured with a longer history. libmxl
-fixes a flow's history when the flow is created: a flow created before
-the domain changed keeps its history.
+compute, or an MXL domain configured with a longer history, in ns, as
+`urn:x-mxl:option:history_duration/v1.0` in the `options.json` at the
+domain's root. libmxl fixes a flow's history when the flow is created:
+a flow created before the domain changed keeps its history.
 
 The message of every exit but a clean one is logged as `exit.failed`
 and written to `/dev/termination-log`, which Kubernetes shows as the
