@@ -799,6 +799,7 @@ impl Replica {
                 let Ok(bytes) = entry.encode() else {
                     return true;
                 };
+                leader.handing(&entry);
                 // Bounded, so a set that lost its quorum, as at a SIGTERM of
                 // every engine, does not hold the thread past `stop`.
                 let write =
