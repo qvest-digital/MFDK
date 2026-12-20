@@ -398,6 +398,118 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
     again.stop();
 }
 
+/// The timings `entries` enter, in log order.
+fn timings(entries: &[LogEntry]) -> Vec<mfdk_replica::contact::Timing> {
+    let timing = |e: &LogEntry| {
+        let EntryPayload::Normal(bytes) = &e.payload else {
+            return None;
+        };
+        match Entry::decode(bytes).ok()?.body {
+            Body::Timing { timing, .. } => Some(timing),
+            _ => None,
+        }
+    };
+    entries.iter().filter_map(timing).collect()
+}
+
+/// Starts engine `k` of `set` again, once the listeners of its last
+/// start closed.
+fn again(set: &Set, k: u32) -> Replica {
+    let deadline = Instant::now() + STUCK;
+    loop {
+        match set.engine(k, [7; 32]) {
+            Ok(r) => return r,
+            Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether `r`'s log applied a `Restart`.
+fn restarted(r: &Replica) -> bool {
+    r.commands
+        .timeline()
+        .lock()
+        .unwrap()
+        .observed()
+        .restarted
+        .is_some()
+}
+
+/// Starts again on its store each of `replicas` the restart rules
+/// stopped, as its pod restarts.
+fn restart_stopped(set: &Set, replicas: &mut Vec<Replica>) {
+    for k in 0..replicas.len() {
+        if replicas[k].stopped().is_some() {
+            replicas.remove(k).stop();
+            replicas.insert(k, again(set, k as u32));
+        }
+    }
+}
+
+/// Restarts the replicas the restart rules stop until every one of
+/// `replicas` applied a `Restart`.
+fn restart_empty(set: &Set, replicas: &mut Vec<Replica>) {
+    let deadline = Instant::now() + STUCK;
+    while !replicas.iter().all(restarted) {
+        assert!(Instant::now() < deadline, "no restart empty applied");
+        restart_stopped(set, replicas);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Slot 0, the leader, keeps its store while the two others start again
+// on emptied ones. It takes its lead up again on its store, on a log it
+// has not applied, where no entry can commit: its turn proposes no second
+// `Timing` there and so waits on none, the restart rules go on running
+// and the set restarts empty.
+#[test]
+fn the_leader_on_its_store_beside_two_emptied_ones_restarts_the_set() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let leads = replicas[0].raft.metrics().borrow().state;
+    assert_eq!(leads, openraft::ServerState::Leader);
+    for r in replicas {
+        r.stop();
+    }
+    for k in ["1", "2"] {
+        std::fs::remove_dir_all(set.path(k)).unwrap();
+    }
+    let mut replicas: Vec<Replica> = (0..3).map(|k| again(&set, k)).collect();
+    restart_empty(&set, &mut replicas);
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A leader whose quorum is down waits for the entry its turn proposed
+// in the applied state and never proposes it again: slot 0, the leader,
+// started again on its store while the others stay stopped, leads on a
+// log it has not applied yet and enters no second `Timing` there.
+#[test]
+fn a_leader_without_its_quorum_enters_the_timing_once() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let leads = replicas[0].raft.metrics().borrow().state;
+    assert_eq!(leads, openraft::ServerState::Leader);
+    let entered = timings(&log(&replicas[0]));
+    for r in replicas {
+        r.stop();
+    }
+    let zero = again(&set, 0);
+    let deadline = Instant::now() + STUCK;
+    while zero.raft.metrics().borrow().state != openraft::ServerState::Leader {
+        assert!(Instant::now() < deadline, "slot 0 took no lead");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Ten turns.
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(timings(&log(&zero)), entered);
+    zero.stop();
+}
+
 // A slot 0 whose restart record holds a ballot voted in restart empty,
 // so the set started before: on an empty store it neither starts the set
 // alone nor claims the bootstrap marker, which stays for no one.
