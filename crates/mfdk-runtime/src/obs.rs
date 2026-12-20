@@ -149,6 +149,8 @@ pub struct Obs {
     supervisor_beat: Counter,
     outputs: Vec<Output>,
     reopens: Vec<Counter>,
+    /// Each input's name and floor source.
+    floor_sources: Vec<(String, OneOf)>,
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
@@ -236,6 +238,12 @@ impl Obs {
             .inputs
             .iter()
             .map(|i| r.counter("mfdk_input_reopens_total", &[("input", i)]))
+            .collect();
+        let floor_sources = (b.inputs.iter())
+            .map(|i| {
+                let source = r.one_of("mfdk_input_floor_source", &[("input", i)], "source");
+                ((*i).to_owned(), source)
+            })
             .collect();
         let replica = replicated.then(|| Replica {
             role: r.one_of("mfdk_replica_role", &[], "role"),
@@ -341,6 +349,7 @@ impl Obs {
             supervisor_beat: beat("supervisor"),
             outputs,
             reopens,
+            floor_sources,
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
@@ -461,6 +470,10 @@ impl Obs {
         m.insert("lifecycle".into(), self.lifecycle().into());
         m.insert("rtSteps".into(), steps.into());
         m.insert("outputs".into(), outputs.into());
+        let inputs: Vec<Value> = (self.floor_sources.iter())
+            .map(|(name, source)| json!({"name": name, "floorSource": source.get()}))
+            .collect();
+        m.insert("inputs".into(), inputs.into());
         m.insert("replica".into(), replica);
         let hold = self.start_hold.lock().unwrap_or_else(|e| e.into_inner());
         if !hold.is_null() {
@@ -485,6 +498,17 @@ impl Obs {
 
     pub fn lifecycle(&self) -> Option<&str> {
         self.lifecycle.get()
+    }
+
+    /// Sets each input's floor source, in the booking's order: where its
+    /// margin floor comes from. `None` leaves an input's unset, as for one
+    /// whose flow is not known yet.
+    pub fn set_floor_sources(&self, sources: &[Option<&str>]) {
+        for ((_, series), source) in self.floor_sources.iter().zip(sources) {
+            if let Some(source) = source {
+                series.set(source);
+            }
+        }
     }
 
     /// Holds the start for `hold`, or releases it with `None`.
@@ -960,7 +984,8 @@ mod tests {
     // Every label takes values from a closed set or the booking's ports,
     // so a process's series grow by a fixed count per input and per
     // output, and a booking of 64 inputs and 4 outputs, or of 24 and 9,
-    // stays within 242 series and 66 per output and 11 per input.
+    // stays within 242 series and 66 per output and 14 per input, three
+    // of them the input's floor source.
     #[test]
     fn the_series_grow_by_a_fixed_count_per_port() {
         let count = |profile: &str, inputs: usize, outputs: usize| {
@@ -986,7 +1011,7 @@ mod tests {
                 let n = count(profile, i, o);
                 assert_eq!(n, base + i * per_input + o * per_output);
                 assert!(
-                    n <= 242 + 66 * o + 11 * i,
+                    n <= 242 + 66 * o + 14 * i,
                     "{profile}, {i} in, {o} out: {n}"
                 );
             }
@@ -1241,11 +1266,22 @@ mod tests {
             let refused = json!({"name": "in", "cause": "refused", "reason": "width"});
             o.hold_start(Some(Hold::InputsPending(vec![refused])));
             o.set_auth_mode("oidc");
+            o.set_floor_sources(&[Some("default")]);
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();
             let errors: Vec<String> = schema.iter_errors(&status).map(|e| e.to_string()).collect();
             assert!(errors.is_empty(), "{profile}: {errors:#?}\n{status:#}");
+            // Each input names its floor source, as its series does.
+            let input = json!([{"name": "in", "floorSource": "default"}]);
+            assert_eq!(status["inputs"], input, "{status:#}");
+            let text = o.registry.render();
+            let series = |s| format!("mfdk_input_floor_source{{input=\"in\",source=\"{s}\"}}");
+            assert_eq!(value(&text, &series("default")), 1.0);
+            assert_eq!(value(&text, &series("flow")), 0.0);
+            let mut booked = status.clone();
+            booked["inputs"][0]["floorSource"] = "booked".into();
+            assert!(!schema.is_valid(&booked));
             // A replica names its sign-in mode, one the schema lists.
             let auth = (profile != "singleton").then(|| json!({"mode": "oidc"}));
             assert_eq!(status.get("auth").cloned(), auth, "{status:#}");

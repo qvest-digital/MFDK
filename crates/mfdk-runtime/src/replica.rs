@@ -59,7 +59,7 @@ use mfdk_replica::depart::{self, Drain, Set, Step};
 use mfdk_replica::entry::{Body, CommandDigest, Entry, Envelope};
 use mfdk_replica::exchange::{Exchange, tai_now};
 use mfdk_replica::join::{Core, CoreRequest, Failed, Replay};
-use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy};
+use mfdk_replica::kube::{Found, Kube, Marker, Memory, Remedy, Starting};
 use mfdk_replica::leader::{Forward, Leader, Passes};
 use mfdk_replica::membership::{self, Learner};
 use mfdk_replica::net::{CoreCall, Endpoint, Epochs, Network, Refusal, serve};
@@ -267,9 +267,9 @@ pub struct Setup<'a> {
     /// The timing the contact core holds until the log gives one, where
     /// this start does not initialise the set.
     pub timing: Timing,
-    /// The set's starting timing, from a read of its inputs: run once,
+    /// The set's starting values, from a read of its inputs: run once,
     /// where this start initialises the set ([`Replica::start`]).
-    pub first_read: Box<dyn FnOnce() -> Result<Timing, Exit> + 'a>,
+    pub first_read: Box<dyn FnOnce() -> Result<Starting, Exit> + 'a>,
     /// The booking's write-ahead, ns: how far ahead of the clock its
     /// domains may write.
     pub ahead_ns: u64,
@@ -325,6 +325,12 @@ pub struct Replica {
     /// from its first read of the inputs. Every other start takes it from
     /// the log ([`mfdk_replica::observe::Observed::starting`]).
     pub starting: Option<Timing>,
+    /// The inputs the set started on the default floor, once this replica
+    /// knows them: from its first read, else the bootstrap marker.
+    default_floor: Mutex<Option<Vec<String>>>,
+    /// Reads the bootstrap marker again, for a start that found none or
+    /// could not read it.
+    read_marker: Box<dyn Fn() -> std::io::Result<Found> + Send + Sync>,
     /// Slot 0 on an empty store that found the bootstrap marker or holds
     /// a restart ballot: the set started before, so it does not start it
     /// again and waits, in no
@@ -396,8 +402,8 @@ impl Replica {
         )]
         let provider = Arc::new(ring::default_provider());
         match Kube::from_env(&var, provider).map_err(Exit::refused)? {
-            Some(kube) => Replica::start_on(tai_now, s, var, &kube),
-            None => Replica::start_on(tai_now, s, var, &Memory::default()),
+            Some(kube) => Replica::start_on(tai_now, s, var, kube),
+            None => Replica::start_on(tai_now, s, var, Memory::default()),
         }
     }
 
@@ -409,7 +415,7 @@ impl Replica {
         tai: fn() -> u64,
         s: Setup<'_>,
         var: impl Fn(&str) -> Option<String>,
-        marker: &impl Marker,
+        marker: impl Marker + Send + Sync + 'static,
     ) -> Result<Replica, Exit> {
         let need = |n: &str| var(n).ok_or_else(|| Exit::refused(format!("{n} is not set")));
         let component = &s.descriptor["components"][0];
@@ -484,12 +490,13 @@ impl Replica {
         let claims =
             fresh && s.replica.slot == 0 && store.record().is_none_or(|r| r.vote.is_none());
         let marked = |e: std::io::Error| Exit::error(format!("bootstrap marker: {e}"));
-        let found = match runtime.block_on(marker.read()) {
-            Ok(found) => found,
+        let read = runtime.block_on(marker.read());
+        let found = match read {
+            Ok(ref found) => found.clone(),
             Err(e) if claims => return Err(marked(e)),
             // Only a `Restart` this replica leads reads it, and the log's
             // starting timing stands in.
-            Err(e) => {
+            Err(ref e) => {
                 log::log(
                     events::REPLICA_MARKER_UNREAD,
                     &format!("bootstrap marker unread: {e}"),
@@ -507,10 +514,23 @@ impl Replica {
             None => false,
         };
         let starting = starting.filter(|_| starts);
-        let timing = starting.unwrap_or(s.timing);
+        let timing = starting.as_ref().map_or(s.timing, |s| s.timing);
+        let default_floor = match (&starting, &read) {
+            (Some(s), _) => Some(s.default_floor.clone()),
+            (None, Ok(Found::Present(s))) => Some(
+                s.as_ref()
+                    .map_or_else(Vec::new, |s| s.default_floor.clone()),
+            ),
+            _ => None,
+        };
         let marked = match found {
-            Found::Present(t) => t,
-            Found::Absent => starting,
+            Found::Present(t) => t.map(|s| s.timing),
+            Found::Absent => starting.as_ref().map(|s| s.timing),
+        };
+        let starting = starting.map(|s| s.timing);
+        let read_marker = {
+            let (marker, runtime) = (Arc::new(marker), runtime.handle().clone());
+            Box::new(move || runtime.block_on(marker.read()))
         };
         let emptied = fresh && s.replica.slot == 0 && !starts;
         if starts {
@@ -694,6 +714,8 @@ impl Replica {
             built,
             first_start: fresh && !emptied,
             starting,
+            default_floor: Mutex::new(default_floor),
+            read_marker,
             departure: Set {
                 role: Role::Engine,
                 two_plus_w: s.replica.witness,
@@ -1073,6 +1095,19 @@ impl Replica {
     /// cores of at most `max` bytes.
     pub fn donate(&self, cores: mpsc::Sender<CoreCall>, max: usize) {
         self.endpoint.donate(cores, max);
+    }
+
+    /// The inputs the set started on the default floor, `None` while this
+    /// replica does not know them: a start that found no bootstrap marker,
+    /// or could not read it, reads it again here until it can.
+    pub fn default_floor(&self) -> Option<Vec<String>> {
+        let mut known = self.default_floor.lock().unwrap_or_else(|e| e.into_inner());
+        if known.is_none()
+            && let Ok(Found::Present(starting)) = (self.read_marker)()
+        {
+            *known = Some(starting.map_or_else(Vec::new, |s| s.default_floor));
+        }
+        known.clone()
     }
 
     /// The exit the replica's log stopped with, if it did: an act of the

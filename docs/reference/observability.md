@@ -44,7 +44,8 @@ The chart's startup, readiness and liveness probes read `/startupz`,
 `/readyz` and `/livez`. The supervisor publishes the JSON pages every
 100 ms, the witness after each turn. A reader of `/status` ignores a
 field it does not know. An engine's page carries its build, RT set-up,
-clock, outputs and, in a set, its replica state, and while the first
+clock, outputs, each input's floor source and, in a set, its replica
+state, and while the first
 read waits for an input's flow, a followed input holds its lane
 unbuilt or the lane builds the start hold,
 `startHold`, its reason `inputs_pending`, `lane_building` or, for an
@@ -54,6 +55,15 @@ against the cap, whether it is late or still measuring w, and per engine
 its snapshot index and whether it is in contact. `/delivering` and
 `/replicas` have no schema yet, and
 their fields may change.
+
+An input's floor source, `floorSource` in `/status` and
+`mfdk_input_floor_source`, says where the margin floor it requires comes
+from: `flow` where the definition of the flow it reads carries the
+upstream's write lateness, `untagged` where it carries none, and
+`default` for an input absent at the end of the first start's wait,
+which keeps the default floor for the booking's life. The bootstrap
+marker carries the inputs on the default floor, so every replica of a
+set names them; an input whose flow is not known yet has none.
 
 ## Health
 
@@ -98,7 +108,7 @@ such as `output`, takes the booking's port names.
 | build | `mfdk_build_info`, `mfdk_instance_info`, `mfdk_lifecycle_state`, `mfdk_replica_start_held` by reason, 1 while the first read waits for an input's flow or a followed input holds the lane unbuilt (`inputs_pending`) or from the recorded build until every output wrote its first tick (`lane_building`) |
 | process | `mfdk_process_cpu_throttled_seconds_total` and `mfdk_process_cpu_pressure_ratio`, read from the cgroup once a second |
 | RT | `mfdk_rt_setup` per set-up step, the worst outcome over the threads that ran it; `mfdk_rt_heartbeat_total`; `mfdk_rt_unlocked_buffers_total`, `mfdk_rt_leaked_buffers_total` |
-| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total` |
+| ticks | `mfdk_tick_total`, `mfdk_tick_deadline_misses_total`, `mfdk_tick_overrun_withheld_total`, `mfdk_output_ticks_total` by outcome, `mfdk_output_member_state`, `mfdk_output_write_failures_total`, `mfdk_input_reopens_total`, `mfdk_input_floor_source` by source |
 | replica | role, term, commit and applied index, `mfdk_replica_withheld_ticks_total` by reason, reversals, the unattributed-fault alarm, late commits, gate timeouts, divergence per output, committed ticks not hashed, units without a strict majority hash per output, `mfdk_input_lateness_ratio` |
 | timing | `mfdk_replica_raise_refused_total{field="margin_ceiling"}`, raises entered only up to the raise allowance, and `mfdk_replica_raise_capped`, 1 while the requirement exceeds it, in every profile ([scheduler](../concepts/scheduler.md)) |
 | clock | the kernel's TAI offset, steps, and for a replica whether its clock is verified and its guard |
@@ -294,6 +304,7 @@ itself, so the scrape renames none.
 | `MfdkRestartedEmpty` | critical | a restart empty formed the group in the last hour, its cause `majority_lost`: a majority of its voters lost their stores at once |
 | `MfdkRestartedEmpty` | warning | the same, its cause `all_restarted`: every slot's pod started on an empty store |
 | `MfdkStartHeld` | warning | a followed input held the lane unbuilt for 3 min, past the first start's 120 s wait, or the lane has been building for 1 min |
+| `MfdkInputDefaultFloor` | warning | an input has been on the default floor for 10 min: absent at the end of the first start's wait, it keeps that floor for the booking's life, whether its flow arrives later or never; book the function fresh once the upstream runs |
 | `MfdkWitnessLate` | warning | the witness's measured w is above the w in force, kept for 1 min after |
 | `MfdkWitnessLogNearCap` | warning | the witness's log is above 80 % of its cap for 10 min |
 

@@ -117,8 +117,9 @@ pub struct Set {
     /// some below [`TIMING`].
     pub raise: Option<u64>,
     /// The timing slot 0's first read of the inputs gives at a first
-    /// start.
+    /// start, and the inputs it finds on the default floor.
     pub starting: Timing,
+    pub default_floor: Vec<String>,
 }
 
 impl Set {
@@ -156,6 +157,7 @@ impl Set {
             marker: Memory::default(),
             raise: None,
             starting: TIMING,
+            default_floor: Vec::new(),
         }
     }
 
@@ -239,7 +241,12 @@ impl Set {
             replica: &replica,
             descriptor: &descriptor,
             timing: TIMING,
-            first_read: Box::new(|| Ok(self.starting)),
+            first_read: Box::new(|| {
+                Ok(mfdk_replica::kube::Starting {
+                    timing: self.starting,
+                    default_floor: self.default_floor.clone(),
+                })
+            }),
             ahead_ns: 0,
             followed: Vec::new(),
             fixed: mfdk_runtime::replica::api::Fixed {
@@ -260,7 +267,7 @@ impl Set {
             timings,
             floor,
         };
-        Replica::start_on(tai, setup, var, &self.marker)
+        Replica::start_on(tai, setup, var, self.marker.clone())
     }
 
     /// Starts the witness on `runtime`.

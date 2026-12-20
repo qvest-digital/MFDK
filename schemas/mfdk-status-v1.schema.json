@@ -10,7 +10,7 @@
       "if": {"properties": {"build": {"properties": {"profile": {"const": "witness"}}}}},
       "then": {"required": ["witness"]},
       "else": {
-        "required": ["rtSteps", "rt", "clock", "outputs", "replica"],
+        "required": ["rtSteps", "rt", "clock", "outputs", "inputs", "replica"],
         "properties": {
           "build": {"required": ["function", "computeVersion", "compatKey", "slot", "domainRuntime", "libmxlSha256"]}
         }
@@ -75,6 +75,17 @@
           "name": {"type": "string"},
           "member": {"enum": ["committing", "withheld", "fenced", "stopped"]},
           "ticks": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "floorSource"],
+        "properties": {
+          "name": {"type": "string"},
+          "floorSource": {"enum": ["flow", "untagged", "default", null]}
         }
       }
     },

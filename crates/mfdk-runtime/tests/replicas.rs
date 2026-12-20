@@ -402,7 +402,9 @@ fn slot_0_on_records_without_an_incarnation_takes_the_store_as_emptied() {
 // inputs gives, not the one the others' contact cores hold until the log
 // gives one, and creates the bootstrap marker carrying it, which a
 // `Restart` enters again. The slots it adds take it from the log, so
-// every member publishes one write lateness.
+// every member publishes one write lateness, and the inputs on the
+// default floor from the marker, read again by a slot that started
+// before slot 0 created it, so every replica names the same.
 #[test]
 fn a_first_start_enters_its_first_read_and_every_slot_takes_it_from_the_log() {
     let mut set = Set::new(3, false);
@@ -411,13 +413,29 @@ fn a_first_start_enters_its_first_read_and_every_slot_takes_it_from_the_log() {
         ..TIMING
     };
     set.starting = read;
-    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    set.default_floor = vec!["in".into()];
+    // Slot 2 starts before the marker exists.
+    let early = set.engine(2, [7; 32]).unwrap();
+    let mut replicas: Vec<Replica> = (0..2).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    replicas.push(early);
     formed(&replicas, &set.ids());
     assert_eq!(replicas[0].starting, Some(read));
     assert!(replicas[1..].iter().all(|r| r.starting.is_none()));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let found = runtime.block_on(set.marker.read()).unwrap();
-    assert_eq!(found, mfdk_replica::kube::Found::Present(Some(read)));
+    let marked = mfdk_replica::kube::Starting {
+        timing: read,
+        default_floor: vec!["in".into()],
+    };
+    assert_eq!(found, mfdk_replica::kube::Found::Present(Some(marked)));
+    for r in &replicas {
+        assert_eq!(
+            r.default_floor(),
+            Some(vec!["in".to_owned()]),
+            "slot {}",
+            r.id
+        );
+    }
     let deadline = Instant::now() + STUCK;
     let starting = |r: &Replica| r.commands.timeline().lock().unwrap().observed().starting;
     while !replicas.iter().all(|r| starting(r) == Some(read)) {

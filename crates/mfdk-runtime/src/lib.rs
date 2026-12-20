@@ -55,12 +55,13 @@ use mfdk_describe::descriptor::{compute_at, within_half_tick};
 use mfdk_describe::reduce::{EntryPoints, Fault, derive};
 use mfdk_describe::tick::{Entry, Outcome, Tick};
 use mfdk_mxl::domain::{Absent, Domain, Error as DomainError};
-use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Unresolved, geometry, media};
+use mfdk_mxl::flow::{Essence, FlowDef, Format, Mismatch, Unresolved, geometry, lateness, media};
 use mfdk_mxl::member_flow_id;
 use mfdk_obs::health::Beat;
 use mfdk_obs::log::{Event, events, log};
 use mfdk_replica::baseline::{PAGE, Splice};
 use mfdk_replica::depart::{Class, Drain, MARGIN, Step, Unfinished};
+use mfdk_replica::kube::Starting;
 use mfdk_replica::leader::{Passes, building_lead};
 use mfdk_replica::observe::Observed;
 use mfdk_replica::report::UNITS;
@@ -886,7 +887,7 @@ where
         let deadline = Instant::now() + INPUTS_WAIT;
         let mut signalled = None;
         obs.health.start(0);
-        let m = starting_margin(
+        let read = starting_margin(
             &inputs,
             &followed,
             (rate, block, guard),
@@ -907,8 +908,31 @@ where
                 log(events::SIGNAL, &line, json!({"signal": signal}));
                 Err(Exit::clean())
             }
-            None => Ok(m),
+            None => Ok(read),
         }
+    };
+    // Each input's floor source in `/status`, from the default-floor
+    // inputs and the definition of the flow it reads: a replica's from
+    // its log, a singleton's from the domain.
+    let floor_sources = |r: Option<&replica::Replica>, singleton: &[String]| {
+        let default = match r {
+            Some(r) => r.default_floor(),
+            None => Some(singleton.to_vec()),
+        };
+        let now = math.now();
+        let sources: Vec<Option<&str>> = (0..)
+            .zip(&inputs)
+            .map(|(i, spec)| {
+                let def = match r {
+                    Some(r) => (r.commands.get().observed().flow_at(i, now))
+                        .and_then(|f| f.definition.clone()),
+                    None => domain.flow_def(&spec.flow).ok(),
+                };
+                let default = default.as_ref().is_some_and(|d| d.contains(&spec.name));
+                floor_source(default, def.as_deref())
+            })
+            .collect();
+        obs.set_floor_sources(&sources);
     };
     // The booking's raise allowance Y.
     let raise = booking.timing["raiseMs"].as_u64().unwrap_or(0) * 1_000_000;
@@ -931,8 +955,13 @@ where
                 descriptor: &booking.descriptor,
                 timing,
                 first_read: Box::new(|| {
-                    let m = first_read()?;
-                    replica::floor(&booking.descriptor, m, tau, video).ok_or_else(no_timing)
+                    let (m, default_floor) = first_read()?;
+                    let timing =
+                        replica::floor(&booking.descriptor, m, tau, video).ok_or_else(no_timing)?;
+                    Ok(Starting {
+                        timing,
+                        default_floor,
+                    })
                 }),
                 ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
@@ -979,6 +1008,7 @@ where
                         obs.health.beat(Beat::Supervisor);
                         let clock = ClockStatus::read(&math).ok();
                         let rt = (threads.strict, threads.require_fifo);
+                        floor_sources(Some(&r), &[]);
                         obs.publish_status(false, clock, 0, rt);
                         if let Some(signal) = wait_signal(signals, PUBLISH) {
                             let line = format!("signal {signal} before the log gave the timing");
@@ -993,8 +1023,9 @@ where
         }
         None => None,
     };
-    let m = match &replica {
-        Some((_, t)) => t.m,
+    // A singleton reads its inputs at every start, as it has no marker.
+    let (m, singleton_default) = match &replica {
+        Some((_, t)) => (t.m, Vec::new()),
         None => first_read()?,
     };
     // A class-3 replica copies its state for a peer's core request, a
@@ -1255,6 +1286,7 @@ where
                     }
                     let clock = ClockStatus::read(&math).ok();
                     let rt = (threads.strict, threads.require_fifo);
+                    floor_sources(r.map(|(r, _)| r), &singleton_default);
                     obs.publish_status(obs.health.ready(), clock, 0, rt);
                 };
                 wait.store(true, Ordering::Release);
@@ -2070,6 +2102,7 @@ where
             if published.is_none_or(|at| at.elapsed() >= PUBLISH) {
                 published = Some(Instant::now());
                 let rt = (threads.strict, threads.require_fifo);
+                floor_sources(replica.as_ref().map(|(r, _)| r), &singleton_default);
                 obs.publish_status(obs.health.ready(), clock, stepped, rt);
                 let outputs: Vec<Value> = booking
                     .outputs
@@ -2498,17 +2531,18 @@ const INPUTS_WAIT: Duration = Duration::from_secs(120);
 
 /// The starting margin: the largest floor of the inputs at clock guard `g`
 /// ([`replica::input_floor`]), each from its flow's definition as `read`
-/// gives it. While some are not there, `wait` waits with their names and
-/// returns false once the wait is over; a followed input still absent then
-/// takes no floor, as the lane waits for it, and any other its booked or
-/// default floor.
+/// gives it, and the names of the inputs on the default floor. While some
+/// are not there, `wait` waits with their names and returns false once the
+/// wait is over; a followed input still absent then takes no floor, as the
+/// lane waits for it, and any other the default floor, its booked one or
+/// `max(2 periods, 12 ms)`.
 fn starting_margin(
     inputs: &[InputSpec],
     followed: &[u16],
     (rate, block, g): (Rate, u64, u64),
     read: impl Fn(&str) -> Option<String>,
     mut wait: impl FnMut(&[&str]) -> bool,
-) -> u64 {
+) -> (u64, Vec<String>) {
     loop {
         let defs: Vec<Option<String>> = inputs.iter().map(|spec| read(&spec.flow)).collect();
         let absent: Vec<&str> = (inputs.iter().zip(&defs))
@@ -2516,15 +2550,31 @@ fn starting_margin(
             .map(|(spec, _)| spec.name.as_str())
             .collect();
         if absent.is_empty() || !wait(&absent) {
-            return (0..)
+            let floored = (0..)
                 .zip(inputs.iter().zip(&defs))
-                .filter(|(i, (_, def))| def.is_some() || !followed.contains(i))
+                .filter(|(i, (_, def))| def.is_some() || !followed.contains(i));
+            let m = (floored.clone())
                 .map(|(_, (spec, def))| {
                     replica::input_floor(spec, def.as_deref(), (rate, block), g).m
                 })
                 .max()
                 .unwrap_or(0);
+            let default = floored.filter(|(_, (_, def))| def.is_none());
+            return (m, default.map(|(_, (spec, _))| spec.name.clone()).collect());
         }
+    }
+}
+
+/// An input's floor source: `default` for one the set started on the
+/// default floor, else `flow` or `untagged` as the definition `def` of the
+/// flow it reads carries the upstream's write lateness or not; none while
+/// no flow is known.
+fn floor_source(default: bool, def: Option<&str>) -> Option<&'static str> {
+    match (default, def.map(lateness)) {
+        (true, _) => Some("default"),
+        (false, Some(Some(_))) => Some("flow"),
+        (false, Some(None)) => Some("untagged"),
+        (false, None) => None,
     }
 }
 
@@ -3497,7 +3547,8 @@ mod tests {
     // The first read takes each input's floor from its flow: it reads
     // again while one is absent, and once the wait is over a followed
     // input still absent takes no floor and any other its default, two
-    // periods of its rate and at least 12 ms. A tagged flow counts the
+    // periods of its rate and at least 12 ms, named among the inputs on
+    // the default floor. A tagged flow counts the
     // upstream's write lateness, here 30 ms plus 2g + J_w + 2 ms and the
     // ordered-merge tolerance, and a flow written 50 ms ahead none.
     #[test]
@@ -3541,14 +3592,43 @@ mod tests {
             let (reads, mut waited) = (std::cell::Cell::new(0), Vec::new());
             let read =
                 |flow: &str| (flow == "a" && reads.get() >= 2).then(|| def(rate, w * MS as i64));
-            let m = starting_margin(&specs, followed, (rate, 1, g), read, |absent| {
+            let (m, default) = starting_margin(&specs, followed, (rate, 1, g), read, |absent| {
                 waited.push(absent.join(","));
                 reads.set(reads.get() + 1);
                 reads.get() < 4
             });
             assert_eq!(m, want, "{n}/1, W {w} ms");
+            // `b` is absent at the end: on the default floor unless followed.
+            let want: &[&str] = if followed.is_empty() { &["b"] } else { &[] };
+            assert_eq!(default, want, "{n}/1");
             assert_eq!(waited, ["a,b", "a,b", "b", "b"], "{n}/1");
         }
+    }
+
+    // An input the set started on the default floor names it for the
+    // booking's life, whatever flow it reads later; any other names
+    // whether its flow carries the upstream's write lateness, and none
+    // before a flow is known.
+    #[test]
+    fn an_input_names_where_its_floor_comes_from() {
+        let def = |lateness| {
+            FlowDef {
+                id: "62f5ff9a-ea32-52b7-a860-675db9301c2d".into(),
+                label: "up".into(),
+                group_hint: "up:out".into(),
+                lateness,
+                its_shift: vec![],
+                rate: Rate::new(50, 1).unwrap(),
+                essence: Essence::Data { max_bytes: 64 },
+            }
+            .to_json()
+        };
+        let (tagged, untagged) = (def(Some((30_000_000, 0))), def(None));
+        assert_eq!(floor_source(true, Some(&tagged)), Some("default"));
+        assert_eq!(floor_source(true, None), Some("default"));
+        assert_eq!(floor_source(false, Some(&tagged)), Some("flow"));
+        assert_eq!(floor_source(false, Some(&untagged)), Some("untagged"));
+        assert_eq!(floor_source(false, None), None);
     }
 
     #[test]
