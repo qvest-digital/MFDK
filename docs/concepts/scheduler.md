@@ -39,8 +39,8 @@ a singleton, and E, `M + K - X`, the earliest an on-time member commits,
 X the write-ahead of [Writing ahead](#writing-ahead), 0 for a replica.
 Both are built from the declared floor the schedule is made with: M at
 its floor, the declared C, and the declared J or 0. The definition is
-written once, so the W it carries is that starting W plus the booking's
-raise allowance Y (`timing.raiseMs`), which stays true for the booking's
+written once, so the W it carries is that starting W plus the instance's
+raise allowance Y (`timing.raiseMs`), which stays true for the instance's
 life. A raise of the timing in force enters only as far as W stays
 within it: a replica's leader raises w first, then M, and a singleton's
 margin rises at most Y past its floor. The rest is refused and counted

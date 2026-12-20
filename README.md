@@ -20,11 +20,11 @@ output.
   960 samples a tick.
 - **hard-rt, pull:** on a hard-rt domain the runtime owns the tick thread;
   on a soft-rt pull domain the function's own loop asks for each tick.
-- **Booking:** one deployment of a function, with its values: parameters,
+- **Instance:** one deployment of a function, with its values: parameters,
   mode, and the flows its ports read and write.
 - **Descriptor:** the function's declaration as canonical JSON, which
   its binary prints with `--mfdk-describe`.
-- **Engine, replica, witness:** an engine is one process of a booking
+- **Engine, replica, witness:** an engine is one process of an instance
   that computes the ticks; the replicas of a set are its engines and, at
   2 + W, the witness, a third voter that stores the log and votes but
   runs no function code.

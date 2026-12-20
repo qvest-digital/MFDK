@@ -386,7 +386,7 @@ fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
     again.end();
 }
 
-// A journal of another booking's config is refused, exit 78, before
+// A journal of another instance's config is refused, exit 78, before
 // anything of it is replayed.
 #[test]
 fn a_journal_of_another_config_hash_is_refused() {

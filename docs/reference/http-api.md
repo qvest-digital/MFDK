@@ -59,7 +59,7 @@ was recorded at, an instant as a command's activation time is written:
 | Member | Holds |
 | --- | --- |
 | `state` | the component's state with every field, defaulted ones too, but those declared `view = skip`; null before the first tick |
-| `config` | the booking's values of its key- and breaking-class parameters |
+| `config` | the instance's values of its key- and breaking-class parameters |
 | `io.inputs` | per input port, `live` or `lost` by the set's liveness observations, and the fill it declares or null |
 | `io.outputs` | per output port, `enabled`; no control disables an output |
 

@@ -32,7 +32,7 @@ running replica set depends on its class:
 
 ## Mode and replicas
 
-The mode is chosen per booking where the function's profile offers more
+The mode is chosen per instance where the function's profile offers more
 than one. `redundancy.enabled: true` runs lockstep N; adding
 `redundancy.witness: true` runs 2 + W;
 [Chart](../reference/chart.md#modes) has the keys. The witness pod of
@@ -51,12 +51,12 @@ Error: UPGRADE FAILED: execution error at (tcgen/templates/function.yaml:1:4): m
 ```
 
 `1`, `n` and `2w` are the [modes](../reference/chart.md#modes): the
-singleton, lockstep N and 2 + W. A lockstep or
-2 + W booking with a booked output renders an `MxlFlowRedundancySet` per
+singleton, lockstep N and 2 + W. A lockstep or 2 + W instance with a
+configured output renders an `MxlFlowRedundancySet` per
 output flow, a custom resource of
 [mxl-k8s](https://github.com/qvest-digital/mxl-k8s), so it installs only
 on a cluster that runs mxl-k8s; on the kind cluster here Helm refuses it
-with `no matches for kind "MxlFlowRedundancySet"`. The fresh booking
+with `no matches for kind "MxlFlowRedundancySet"`. The fresh install
 a mode change needs removes the release and installs it again with the
 mode's keys:
 

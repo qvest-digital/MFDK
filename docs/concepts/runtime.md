@@ -63,10 +63,10 @@ Each check refuses the start with exit 78 and names its cause:
 | the lock | not the lock of the linked descriptor, or an extension pin not at the version the binary links |
 | `MFDK_MODE` | unset, or not the mode `parameters.json` selects: `1` a singleton, `n` lockstep, `2w` 2 + W |
 | `MFDK_ENGINES` | n: not an odd count within the descriptor's `replicas`; 2w: not 2 |
-| `MFDK_POD_NAME` | n and 2w: not `<MFDK_STATEFULSET>-<slot>` with the slot below `MFDK_ENGINES`, so the booking gives it no member flows |
+| `MFDK_POD_NAME` | n and 2w: not `<MFDK_STATEFULSET>-<slot>` with the slot below `MFDK_ENGINES`, so the instance gives it no member flows |
 | `parameters.json` | not JSON, or its values, the mode keys left out, do not decode to the function's parameters |
-| `io.json` | an entry that is not an MXL port, a port no port or family of its direction declares, a literal port or a family member booked other than once, an input family's members outside its cardinality |
-| `plan` | refuses the booking, its family members included |
+| `io.json` | an entry that is not an MXL port, a port no port or family of its direction declares, a literal port or a family member configured other than once, an input family's members outside its cardinality |
+| `plan` | refuses the instance, its family members included |
 | the domain | not one domain, or its execution is not the entry point's |
 | `depth_exceeds_one` | n and 2w, an `unbounded` state: the domain's depth is above 1 |
 | `compute_exceeds_half_tick` | n and 2w, an `unbounded` state: `2 x C(B)` exceeds the tick, by an integer check, so nothing rounds |
@@ -81,9 +81,9 @@ defaults are where the chart and the image put them:
 ## The lane
 
 The domain's rate and block come from the descriptor, a parameter taken
-at the booking's value. A singleton's schedule has the margin below,
+at the instance's value. A singleton's schedule has the margin below,
 and a tick's hold D, its contact window w and J are 0. C is the declared
-`computeUs`, which holds at the largest block, scaled to the booked
+`computeUs`, which holds at the largest block, scaled to the configured
 block B and rounded up: `C(B) = computeUs x B / B_max`, with `B_max`
 the top of the block parameter's range, or the literal block. The
 bound and the withhold of each tick, and the write lateness W the
@@ -91,13 +91,13 @@ output flows publish
 ([Flows of the process](mxl-io.md#flows-of-the-process)), follow from
 it. Each output writes
 the flow id `io.json` gives its port, its geometry resolved from the
-booking's config, labelled `<function> <port>` with the group hint
+instance's config, labelled `<function> <port>` with the group hint
 `<function>:<port>`. The first tick is due at least 50 ms after the
 start. A singleton's params come from its
 [live reducer](reducer.md) as an engine's do, over the commands its
 journal holds.
 
-Each booked input reads the flow id `io.json` gives its port, a family
+Each configured input reads the flow id `io.json` gives its port, a family
 member as its family declares: the kind, the initial content offset,
 the default fill, and the caps, static or from `plan`, whose frame is
 the input's frame cap and whose channels its silence's. A silence fill
@@ -119,7 +119,7 @@ member name.
 
 `process` reaches member `n` of a family through `FAMILY.at(n)`, for `n`
 below `ins.len(FAMILY)` or `outs.len(FAMILY)`: the `n`-th of the
-family's booked names in byte-wise order, the order the start resolved,
+family's configured names in byte-wise order, the order the start resolved,
 on the tick thread and in a replay alike. A member past the last is
 never asked of the host and never panics: as an input it reads
 `Missing`, its state is `Unbooked` and it has no source; as an output
@@ -412,7 +412,7 @@ engine its newest configuration does not name a voter, which hears its
 group's Raft leader report another config hash, exits 78 before it
 joins, so a roll that changes a `breaking` value stops at the first
 engine it restarts. Each engine reports the compatibility key it computes under:
-the descriptor's key components and the booking's `key` values, with
+the descriptor's key components and the instance's `key` values, with
 this core's content and NMOS projection versions, its admission bounds,
 the binary's target triple and the CPU baseline of its arch, the
 descriptor's raised one where it declares one. It reports the versions
@@ -535,7 +535,7 @@ message naming the step.
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, the termination message `rejoin: <cause>` naming the rule or `diverged` ([replication](replication.md#restart-empty)) |
-| 78 | a start check refused the booking, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+| 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
 
 A lane that builds on its followed inputs does not exit 78 when its
 build is refused for the definitions those inputs give: a flow held with

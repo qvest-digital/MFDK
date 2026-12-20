@@ -282,14 +282,14 @@ The descriptor is refused, with the JSON Pointer of the entry, for:
   baseline without a reason;
 - a rate parameter without an allowed-rate set (`rates`): the
   admission checks, the output rings and the skew budget are taken at
-  every rate a booking can choose;
+  every rate an instance can choose;
 - a name pattern that does not compile, does not anchor every branch at
   `^` and `$`, or holds a nested class or a class set operation (`&&`,
   `--`, `~~`), which RE2 does not have and reads as literal characters;
 - an accelerator `arch` naming no string parameter of class `key`;
 - a parameter that sizes a domain's rate or block, an output geometry
   or an input family's cardinality and is not `breaking`;
-- a domain the admission checks refuse, or a booking the change-class
+- a domain the admission checks refuse, or an instance the change-class
   sweep refuses: see [Change classes](../concepts/change-classes.md).
 
 ### Admission
@@ -374,7 +374,7 @@ of field names below that entry.
 
 ### Profile and mode keys
 
-The profile lists the modes a booking may run in: `singleton`, `lockstep`
+The profile lists the modes an instance may run in: `singleton`, `lockstep`
 and, with `witness`, two engines and a witness (`2w`). Without
 `.default(..)` the default is the singleton where offered, else
 lockstep.
@@ -401,7 +401,7 @@ is then ignored.
 
 ### Timing keys
 
-The group `timing` holds the MFDK's timing keys of a booking, derived
+The group `timing` holds the MFDK's timing keys of an instance, derived
 from the component as the mode keys are from the profile. A domain
 declares `ahead: {maxMs}` with `.ahead_ms(ms)`, in C
 `mfdk_d_domain_ahead_ms`; at least 1.
@@ -422,10 +422,10 @@ each offset 0. The declared `ahead.maxMs` only bounds `aheadMs`, so a
 domain that newly declares `ahead`, configured at 0, keeps its hash. A
 change of a key, or of a declared offset, starts a new instance of the
 function rather than rolling it, and timing at the baseline hashes as
-one made before the timing keys existed. A set booked before them whose
-component declares a non-zero initial offset hashes anew once: its
+one made before the timing keys existed. A set configured before them
+whose component declares a non-zero initial offset hashes anew once: its
 upgrade halts at exit 78 on the first restarted pod, and the operator
-books it anew. The runtime reads each
+installs it afresh. The runtime reads each
 input's offset and floor from these keys.
 
 ### Digests and keys
@@ -435,21 +435,21 @@ flowchart LR
   cmd["command entry<br/>(defaults resolved, docs out)"] -- "sha256 of RFC 8785" --> digest["digest"]
   desc["descriptor"] --> comps["key components"]
   comps --> key["compatibility key"]
-  kv["booking: key values"] --> key
+  kv["instance: key values"] --> key
   core["core and binary:<br/>content and NMOS projection versions,<br/>admission bounds, target triple,<br/>CPU baseline, version and digest<br/>of content-affecting extensions"] --> key
-  bv["booking: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
+  bv["instance: breaking values,<br/>mode keys, family members"] --> hash["config hash"]
   depth["descriptor: depth of a domain<br/>with an output, if not 1"] --> hash
 ```
 
 A domain's depth is a key component. The depth of a domain with an
 output also enters the config hash where it is not 1: it moves the
 write lateness and earliest commit the outputs publish, which readers
-size their margins by, so a change of it books the function again
-rather than rolling it. A domain without an output publishes nothing
-and keeps its depth in the compatibility key alone. A set booked before
-this whose domain with an output is deeper than 1 hashes anew once: its
-upgrade halts at exit 78 on the first restarted pod, and the operator
-books it anew.
+size their margins by, so a change of it needs a fresh install rather
+than a roll. A domain without an output publishes nothing
+and keeps its depth in the compatibility key alone. A set configured
+before this whose domain with an output is deeper than 1 hashes anew
+once: its upgrade halts at exit 78 on the first restarted pod, and the
+operator installs it afresh.
 
 Each command entry carries `digest`: the SHA-256 of the RFC 8785 bytes
 of the entry with every default resolved and descriptions and `ui` left
@@ -460,7 +460,7 @@ the digest.
 version and `maxBytes`, an `unbounded` component's `signalMaxBytes`,
 each domain's depth, the names of the
 content-affecting extensions and the device backends from a descriptor.
-`key::compatibility_key` adds the booking's `key` values and the facts
+`key::compatibility_key` adds the instance's `key` values and the facts
 of the core and the binary, which the caller passes as `key::Core`; its
 CPU baseline is the one the binary is built at, the descriptor's raised
 `cpuBaseline` for that arch where one is declared, and of the
@@ -472,18 +472,18 @@ another extension peer. A content-affecting extension of the descriptor
 that `Core::extensions` does not pin is refused with
 `key::UnpinnedExtension`, naming it.
 
-`key::config_hash` covers the booking's `breaking` values, the mode its
+`key::config_hash` covers the instance's `breaking` values, the mode its
 mode keys select, and the member names of each input and output family.
 The mode is resolved against the profile, an omitted key taking the
 default mode's value, so `{"enabled": false}` and
 `{"enabled": false, "witness": true}` hash alike. All three are
 SHA-256 over RFC 8785 bytes.
 
-`family::resolve` maps a claim's port names to the descriptor's ports:
+`family::resolve` maps an instance's port names to the descriptor's ports:
 a literal name first, then the first family of the direction, in
 declaration order, whose pattern matches. Members are ordered byte-wise.
 An unmatched port and an input family outside its cardinality are
-refused; a cardinality bounded by a parameter the booking omits takes
+refused; a cardinality bounded by a parameter the instance omits takes
 the parameter's default. Patterns are matched with the `regex` crate,
 byte-wise with Unicode classes off. Its syntax is close to RE2's; the
 two constructs it adds inside a class, nesting and set operations, are

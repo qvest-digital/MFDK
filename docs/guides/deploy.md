@@ -10,7 +10,7 @@ Helm 4.2.
 flowchart LR
   image["image mfdk-example-timecode:local"] -- "kind load" --> node["kind node"]
   chart["chart/fixtures/timecode + mfdk-chart"] -- "helm install" --> sts["StatefulSet timecode-tcgen"]
-  values["values: image, MXL domain, booked flow"] --> sts
+  values["values: image, MXL domain, configured flow"] --> sts
   sts --> pod["pod timecode-tcgen-0"]
   node --> pod
 ```
@@ -49,9 +49,9 @@ It prints `Successfully packaged chart and saved it to:
 chart/fixtures/timecode/charts/mfdk-chart-0.0.0.tgz`. No MFDK chart is
 published yet, so the dependency is packaged from the source.
 
-## 4. Book it
+## 4. Configure it
 
-A booking's values say which image runs, where the MXL domain is, and
+An instance's values say which image runs, where the MXL domain is, and
 which flow each port writes. The MXL domain is shared memory between the
 processes on one node; here it is an `emptyDir` in memory. The flow id is
 any UUID:
@@ -127,5 +127,5 @@ kind delete cluster --name mfdk
 
 - A chart for a function outside this repository has no command to
   generate it yet; `chart/fixtures` holds the examples' charts.
-- [Customize](customize.md) changes the booking: parameters, mode and
+- [Customize](customize.md) changes the instance: parameters, mode and
   replicas, and the image base.

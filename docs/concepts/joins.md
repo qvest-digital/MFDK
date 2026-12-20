@@ -372,7 +372,7 @@ diverged | observations | changed
 
 - **Format.** A build reads and writes one snapshot format. A snapshot
   of another is refused, exit 78.
-- **Config hash.** The hash of the booking's `breaking` values, its mode
+- **Config hash.** The hash of the instance's `breaking` values, its mode
   and its family member names. A replica of another config hash refuses
   the snapshot before it writes anything, exit 78. `Store::bind_config`
   binds a store to the config hash on its first call, and refuses

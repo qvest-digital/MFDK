@@ -129,7 +129,7 @@ read again after it is hashed, and the hash is dropped when the read
 fails: the writer reopened the grain slot, or reached the samples a
 ring on, while it was hashed. The header fields hashed are the grain's
 index and length, and the instance seed is the first eight bytes of the
-booking's config hash, alike on every replica of the set. The runtime
+instance's config hash, alike on every replica of the set. The runtime
 applies no log entry to a tick's params, so each record's entry
 fingerprint is 0. `verify: full` on a video output hashes every grain
 whole.

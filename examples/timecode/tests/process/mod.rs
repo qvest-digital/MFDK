@@ -68,7 +68,7 @@ impl Booking {
                 ("MFDK_LOCK", format!("{DIR}/mfdk.lock.json")),
                 ("MFDK_CONFIG", dir.join("config").display().to_string()),
                 ("MFDK_MXL_DOMAIN", dir.join("mxl").display().to_string()),
-                // A singleton's journal, fresh for each booking.
+                // A singleton's journal, fresh for each instance.
                 ("MFDK_STORE", dir.join("store").display().to_string()),
                 // Engines of a set run side by side.
                 ("MFDK_OPS_LISTEN", "127.0.0.1:0".into()),
