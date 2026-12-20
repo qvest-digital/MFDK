@@ -32,10 +32,10 @@ class. The ticks a singleton skips are not computed; each output's fill
 covers them, the newest the pending queue takes on the hard-rt host and
 every one the clock thread withholds on the pull host.
 
-A fresh lane starts at the first tick due at least the build lead from
-now. A replica checks each candidate at the margin its contact core
-applies at the tick's start. A raise learned too late cannot move the
-first tick back.
+A lane starts at the first tick due at least the build lead from now
+and starting no earlier than the build point, if any. A replica checks
+each candidate at the margin its contact core applies at the tick's
+start. A raise learned too late cannot move the first tick back.
 
 Each output publishes its write lateness in its member flow's
 definition: W, `M + K + D + w` for a replica and `M + K + C + J - X` for

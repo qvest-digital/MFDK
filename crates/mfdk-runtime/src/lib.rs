@@ -471,6 +471,19 @@ fn unsettled(on: &Record, record: Option<&Record>, unresolved: bool) -> bool {
     record != Some(on) || unresolved
 }
 
+fn select_first<M: IndexMath>(
+    engine: Option<&replica::Replica>,
+    schedule: &mut Schedule<M>,
+    now: u64,
+    minimum: u64,
+) -> Result<u64, Exit> {
+    match engine {
+        Some(r) => r.first_tick(schedule, now, minimum),
+        None => schedule.first_tick(now, LEAD_NS).map(|k| k.max(minimum)),
+    }
+    .ok_or_else(|| Exit::error("no tick on the timeline"))
+}
+
 /// The start tick of a kept lane built for `defs` on the settled `record`,
 /// by `start`, the start tick of an apply point; none where the record's
 /// definitions build another lane, which releases the kept one.
@@ -1448,20 +1461,14 @@ where
             }
         };
         let start = |at| start_tick(&math, rate, block, at);
-        let select = |schedule: &mut Schedule<_>, now, minimum| {
-            match &replica {
-                Some((r, _)) => r.first_tick(schedule, now, minimum),
-                None => schedule.first_tick(now, LEAD_NS),
-            }
-            .ok_or_else(|| Exit::error("no tick on the timeline"))
-        };
+        let engine = replica.as_ref().map(|(r, _)| r);
         if let Some((defs, bundle)) = kept.take()
             && let Some(i) = built
                 .as_ref()
                 .and_then(|record| kept_start(&defs, record, start))
         {
             let (lane, _, _, reducer, verified, decider, catch, halted, steps) = bundle;
-            let first = select(&mut schedule, math.now(), i)?;
+            let first = select_first(engine, &mut schedule, math.now(), i)?;
             log(
                 events::OUTPUT_BUILT,
                 &format!("the lane built is kept for tick {i}, from tick {first}"),
@@ -1544,7 +1551,7 @@ where
         };
         let now = math.now();
         let minimum = built.as_ref().map(|(at, _)| start(*at));
-        let first = select(&mut schedule, now, minimum.unwrap_or(0))?;
+        let first = select_first(engine, &mut schedule, now, minimum.unwrap_or(0))?;
         if let Some(i) = minimum {
             log(
                 events::OUTPUT_BUILT,
@@ -2847,6 +2854,24 @@ mod tests {
         };
         let rate = Rate::new(50, 1).unwrap();
         Schedule::new(Harness, rate, 1, 1, false, Profile::Singleton, timing).unwrap()
+    }
+
+    #[test]
+    fn a_singleton_waits_for_both_the_definition_and_the_build_lead() {
+        const MS: u64 = 1_000_000;
+        let rate = Rate::new(5, 1).unwrap();
+        let timing = singleton(0).timing();
+        let mut schedule =
+            Schedule::new(Harness, rate, 1, 1, false, Profile::Singleton, timing).unwrap();
+        let k = 10;
+        let start = Harness.time_of(rate, k);
+        let minimum = start_tick(&Harness, rate, 1, start + 10 * MS);
+        assert_eq!(minimum, k + 1);
+        // Tick k clears the lead but starts before the definition applies.
+        let mut first = |now| select_first(None, &mut schedule, now, minimum).unwrap();
+        assert_eq!(first(start + 20 * MS), k + 1);
+        // With only 20 ms left in the next tick, the lead wins.
+        assert_eq!(first(start + 380 * MS), k + 2);
     }
 
     // The release after a departure's Leave has MARGIN, cut short so it
