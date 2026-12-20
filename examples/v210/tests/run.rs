@@ -463,9 +463,11 @@ fn spawn_slow(b: &process::Booking, ms: u64) -> (std::process::Child, mpsc::Rece
 
 /// The tick the lane of the engine whose `lines` these are starts from:
 /// that of the last lane it says it built or kept before it is ready and
-/// not withdrawn, writing what the set writes.
-fn starts_from(lines: &mpsc::Receiver<String>) -> (u64, usize) {
+/// not withdrawn, writing what the set writes, with its builds and the
+/// line that gave the tick.
+fn starts_from(lines: &mpsc::Receiver<String>) -> (u64, usize, String) {
     let (mut first, mut ready, mut withdrawn, mut builds) = (None, false, false, 0);
+    let mut path = String::new();
     loop {
         let line = said_line(lines, "mfdk: ");
         match line.as_str() {
@@ -474,10 +476,12 @@ fn starts_from(lines: &mpsc::Receiver<String>) -> (u64, usize) {
             _ => {}
         }
         if ready && !withdrawn {
-            return (first.expect("no lane built"), builds);
+            return (first.expect("no lane built"), builds, path);
         }
         builds += usize::from(line.starts_with(BUILDS));
-        first = start_line(&line).or(first);
+        if let Some(tick) = start_line(&line) {
+            (first, path) = (Some(tick), line);
+        }
     }
 }
 
@@ -686,8 +690,11 @@ fn an_engine_whose_build_fails_holds_opening_until_it_builds() {
 
 // Engines whose state takes 1.5 s to construct build their lanes past
 // the building entry's deadline, so no engine applies it: the leader
-// restamps it, every engine keeps the lane it built, and every lane
-// starts from the restamped record's start tick, on the same grains.
+// restamps it, every engine keeps the lane it built for the restamped
+// record, and the lanes write the same grains. A lane starts at the
+// record's start tick, or, built after it, as a stall of the host makes
+// it, at its next tick (docs/concepts/runtime.md, the lane): each start
+// line names the record's tick and the tick the lane starts from.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn lanes_built_late_everywhere_start_at_the_restamped_tick() {
@@ -699,13 +706,18 @@ fn lanes_built_late_everywhere_start_at_the_restamped_tick() {
         listening(lines);
     }
     let _sources = Sources::start(&mxl);
-    let starts: Vec<u64> = engines
-        .0
-        .iter()
-        .map(|(_, lines)| starts_from(lines).0)
-        .collect();
-    assert!(starts.iter().all(|&s| s == starts[0]), "{starts:?}");
-    same_grains(&mxl, 0);
+    let starts: Vec<_> = engines.0.iter().map(|(_, l)| starts_from(l)).collect();
+    let paths: Vec<&str> = starts.iter().map(|s| s.2.as_str()).collect();
+    let record = |line: &str| {
+        let (_, tick) = line.split_once(" tick ")?;
+        tick.split_once(", from tick ")?.0.parse::<u64>().ok()
+    };
+    let records: Vec<Option<u64>> = paths.iter().map(|l| record(l)).collect();
+    assert!(records[0].is_some(), "{paths:#?}");
+    assert!(records.iter().all(|r| *r == records[0]), "{paths:#?}");
+    assert!(starts.iter().all(|s| Some(s.0) >= records[0]), "{paths:#?}");
+    let last = (0..3).max_by_key(|&k| starts[k].0).unwrap();
+    same_grains(&mxl, last);
     engines.end();
 }
 
