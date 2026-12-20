@@ -1158,6 +1158,41 @@ async fn three_in_contact(ca: &Ca, dirs: &[TempDir; 3], links: bool) -> (Vec<Vot
     (v, contacts)
 }
 
+// A voter counts a report from the node the `Hello` of the connection it
+// came in on names. An older incarnation of slot 2 accepted on voter 1's
+// listener after the live one leaves the live one's connection as it was:
+// voter 1 still names voter 2 as the node running slot 2, folds its
+// reports, and is in contact with it past w from that `Hello`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_incarnation_accepted_after_the_live_one_leaves_its_reports_counted() {
+    let ca = Ca::new();
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let (_v, contacts) = three_in_contact(&ca, &dirs, false).await;
+    let older = Hello {
+        slot: "2".into(),
+        incarnation_seq: 0,
+        node: 92,
+        wire: WIRE,
+        digests: vec![],
+    };
+    let (_, connector) = ca.tls();
+    let network = Network::new(connector, Endpoint::new(older, false).0);
+    network.hello("1", &contacts.addrs[0].0).await.unwrap();
+    // The leader's membership growth asks the exchange which node runs a
+    // slot: still the live one.
+    assert_eq!(contacts.of(1).peer_of("2"), Some(2));
+    let after = contacts.of(1).with(|_, now| now) + TIMING.w;
+    until(
+        "voter 1 hears voter 2 directly past w from the older Hello",
+        || {
+            contacts
+                .of(1)
+                .with(|c, now| now > after && c.in_contact(2, now))
+        },
+    )
+    .await;
+}
+
 // Every report carries its sender's group epoch. A voter refuses a report
 // of another group's epoch before decoding it and answers on its own
 // contact stream with a refusal carrying its epoch, so each side learns

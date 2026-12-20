@@ -87,6 +87,9 @@ struct Frame {
     len: usize,
     /// When it arrived, on the TAI clock.
     at: u64,
+    /// The node the `Hello` of the connection it came in on names; 0 for
+    /// a frame going out.
+    node: NodeId,
     fresh: bool,
 }
 
@@ -100,6 +103,7 @@ impl Slot {
                 buf: Box::new([0; MAX_REPORT]),
                 len: 0,
                 at: 0,
+                node: 0,
                 fresh: false,
             }),
             ready: Notify::new(),
@@ -110,10 +114,10 @@ impl Slot {
         self.peer.load(Ordering::Acquire)
     }
 
-    fn put(&self, bytes: &[u8], at: u64) {
+    fn put(&self, bytes: &[u8], at: u64, node: NodeId) {
         let mut f = lock(&self.frame);
         f.buf[..bytes.len()].copy_from_slice(bytes);
-        (f.len, f.at, f.fresh) = (bytes.len(), at, true);
+        (f.len, f.at, f.node, f.fresh) = (bytes.len(), at, node, true);
         drop(f);
         self.ready.notify_one();
     }
@@ -137,16 +141,16 @@ impl Slot {
         self.ready.notify_one();
     }
 
-    /// Copies a frame not taken before into `into`; returns its length and
-    /// arrival.
-    fn take(&self, into: &mut [u8]) -> Option<(usize, u64)> {
+    /// Copies a frame not taken before into `into`; returns its length,
+    /// arrival and the node its connection's `Hello` names.
+    fn take(&self, into: &mut [u8]) -> Option<(usize, u64, NodeId)> {
         let mut f = lock(&self.frame);
         if !f.fresh {
             return None;
         }
         f.fresh = false;
         into[..f.len].copy_from_slice(&f.buf[..f.len]);
-        Some((f.len, f.at))
+        Some((f.len, f.at, f.node))
     }
 }
 
@@ -349,10 +353,13 @@ impl Exchange {
         });
     }
 
-    /// The node id of the incarnation running `slot`, as the latest `Hello`
-    /// on its contact streams names it.
+    /// The node id of the incarnation running `slot`: as the `Hello` of
+    /// the listener this voter dials at its address names it, else as the
+    /// latest `Hello` accepted from it. An older incarnation accepted after
+    /// the live one names the slot's inbox, never its outbox.
     pub fn peer_of(&self, slot: &str) -> Option<NodeId> {
-        let named = self.boxes.iter().filter(|b| b.name == slot);
+        // The boxes hold the inboxes, then the outboxes.
+        let named = self.boxes.iter().rev().filter(|b| b.name == slot);
         named.map(|b| b.peer()).find(|&id| id != 0)
     }
 
@@ -523,9 +530,12 @@ fn run(shared: &Shared, raft: &Raft, inboxes: &[Arc<Slot>], outboxes: &[Arc<Slot
         shared.w.store(contact.timing(now).w, Ordering::Relaxed);
         let mut latest = lock(&shared.latest);
         for (slot, latest) in inboxes.iter().zip(latest.iter_mut()) {
-            if let Some((len, at)) = slot.take(&mut frame[..])
+            // A report counts from the node its own connection's `Hello`
+            // names, so an older incarnation accepted after the live one
+            // leaves the live one's reports counted.
+            if let Some((len, at, node)) = slot.take(&mut frame[..])
                 && let Ok(report) = decode(&frame[..len])
-                && report.from == slot.peer()
+                && report.from == node
             {
                 contact.fold(&report, at, now);
                 *latest = Some(Latest {
@@ -637,7 +647,7 @@ async fn send(
                 });
             dial_at = tokio::time::Instant::now() + REDIAL;
         }
-        let Some((len, _)) = slot.take(&mut buf) else {
+        let Some((len, _, _)) = slot.take(&mut buf) else {
             continue;
         };
         let Some(stream) = conn.as_mut() else {
@@ -725,7 +735,7 @@ async fn read_reports(
         if len == HEADER {
             endpoint.epochs().note(from, epoch);
         } else if endpoint.epochs().admit(Kind::Report, from, epoch)? {
-            slot.put(&buf[..len], tai_now());
+            slot.put(&buf[..len], tai_now(), from);
         }
     }
 }
