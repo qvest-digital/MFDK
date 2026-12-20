@@ -21,25 +21,27 @@ use mfdk_kind::release;
 use mfdk_kind::report::{self, Outcome, Status};
 use serde_json::Value;
 
-const CASES: [&str; 6] = [
+const CASES: [&str; 7] = [
     "MFDK-KND-001",
     "MFDK-RED-009",
     "MFDK-RED-001",
     "MFDK-RED-007",
     "MFDK-CFG-003",
     "MFDK-CFG-004",
+    "MFDK-CFG-005",
 ];
 
 /// A case that installs the function.
 type Case = fn(&Run) -> Outcome;
 
 /// The cases that install the function, in the order they run.
-const INSTALLED: [(&str, Case); 5] = [
+const INSTALLED: [(&str, Case); 6] = [
     ("MFDK-RED-009", cases::red_009),
     ("MFDK-CFG-004", cases::cfg_004),
     ("MFDK-RED-001", cases::red_001),
     ("MFDK-RED-007", cases::red_007),
     ("MFDK-CFG-003", cases::cfg_003),
+    ("MFDK-CFG-005", cases::cfg_005),
 ];
 
 #[derive(Default)]

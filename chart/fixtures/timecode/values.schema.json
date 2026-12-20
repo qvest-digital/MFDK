@@ -206,7 +206,7 @@
           "type": "object"
         },
         "descriptorDigest": {
-          "const": "sha256:6fe9b84afcd2005eaaf9e0c09b4a5359788192d62a608a33ebb6b6f744e5713b"
+          "const": "sha256:f49bc5b773ef3542620a824ae459b8f9235559d6f6faa5927af737f3e1b11062"
         },
         "devices": {
           "const": []
@@ -568,6 +568,13 @@
     "timing": {
       "additionalProperties": false,
       "properties": {
+        "aheadMs": {
+          "default": 0,
+          "description": "How far ahead of the clock the domain writes, in ms, at most its declared ahead.maxMs. An immediate command takes effect this much later on the timeline.",
+          "maximum": 40,
+          "minimum": 0,
+          "type": "integer"
+        },
         "raiseMs": {
           "default": 1,
           "description": "The raise allowance Y in ms: how far a raise of the margin or the contact window may take an output's write lateness past its starting value, which its member flows publish as W_0 + Y. 0 allows no raise.",

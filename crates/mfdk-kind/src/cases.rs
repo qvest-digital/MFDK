@@ -28,6 +28,7 @@ const RED_001: &str = "MFDK-RED-001";
 const RED_007: &str = "MFDK-RED-007";
 const CFG_003: &str = "MFDK-CFG-003";
 const CFG_004: &str = "MFDK-CFG-004";
+const CFG_005: &str = "MFDK-CFG-005";
 
 /// How long the nodes have to turn Ready, and a cold install its handle.
 const READY_WITHIN: Duration = Duration::from_secs(300);
@@ -362,8 +363,22 @@ fn installed(
     chart: &Path,
     check: impl FnOnce(&Release) -> Result<Result<(), String>, Infra>,
 ) -> Outcome {
+    installed_with(run, id, expected, (mode, chart), |_| {}, check)
+}
+
+/// As [`installed`], with the release's values changed by `values`.
+fn installed_with(
+    run: &Run,
+    id: &'static str,
+    expected: &str,
+    (mode, chart): (Mode, &Path),
+    values: impl FnOnce(&mut Value),
+    check: impl FnOnce(&Release) -> Result<Result<(), String>, Infra>,
+) -> Outcome {
     let namespace = format!("{}-{}", id.to_lowercase(), mode.name());
-    let values = release::values(run.descriptor, mode, &namespace);
+    let mut values_of = release::values(run.descriptor, mode, &namespace);
+    values(&mut values_of);
+    let values = values_of;
     let work = run.out.join("work");
     let checked = match Release::install(run.cluster, chart, "fn", &namespace, &values, &work) {
         Ok(Ok(rel)) => check(&rel),
@@ -388,6 +403,53 @@ fn installed(
         o = Outcome::error(id, &e);
     }
     o
+}
+
+/// MFDK-CFG-005: a singleton configured to write 20 ms ahead of the
+/// clock, `timing.aheadMs` in the chart's values, turns ready and exports
+/// the write-ahead in force, 0.02 s. A function that offers no singleton,
+/// or whose domain declares no write-ahead of 20 ms, passes without an
+/// install.
+pub fn cfg_005(run: &Run) -> Outcome {
+    let expected = "a singleton with timing.aheadMs 20: the release ready, mfdk_output_write_ahead_seconds 0.02";
+    if !writes_ahead(run.descriptor) {
+        return Outcome::pass(CFG_005, expected);
+    }
+    let ahead = |v: &mut Value| v["timing"] = json!({"aheadMs": 20});
+    let chart = (Mode::Singleton, run.chart);
+    installed_with(run, CFG_005, expected, chart, ahead, |rel| {
+        if let Err(why) = ready(run, rel)? {
+            return Ok(Err(why));
+        }
+        let (engines, _) = pods(run.cluster, rel)?;
+        let Some(engine) = engines.first() else {
+            return Ok(Err("the release runs no engine".into()));
+        };
+        let ns = &rel.namespace;
+        let path = format!("/api/v1/namespaces/{ns}/pods/{engine}:9090/proxy/metrics");
+        let metrics = match run.cluster.kubectl(&["get", "--raw", &path]) {
+            Ok(text) => text,
+            Err(e) => {
+                run.cluster.get(&["get", "pod", engine, "-n", ns])?;
+                return Ok(Err(format!("{engine} does not serve /metrics: {e}")));
+            }
+        };
+        let series = "mfdk_output_write_ahead_seconds 0.02";
+        Ok(match metrics.lines().any(|l| l == series) {
+            true => Ok(()),
+            false => Err(format!("{engine} exports no `{series}`")),
+        })
+    })
+}
+
+/// Whether MFDK-CFG-005 installs the function of `descriptor`: it offers
+/// a singleton, and a domain of its component declares a write-ahead of
+/// at least 20 ms.
+fn writes_ahead(descriptor: &Value) -> bool {
+    let component = &descriptor["components"][0];
+    let mut domains = component["domains"].as_object().into_iter().flatten();
+    domains.any(|(_, d)| d["ahead"]["maxMs"].as_u64() >= Some(20))
+        && Mode::offered(descriptor).contains(&Mode::Singleton)
 }
 
 /// A cold install's checks once the release is ready: the sets the mode
@@ -784,6 +846,20 @@ mod tests {
             "../../../examples/timecode/mfdk.descriptor.json"
         ))
         .unwrap()
+    }
+
+    // The timecode example declares a write-ahead of up to 40 ms and
+    // offers a singleton, so MFDK-CFG-005 installs it; without the
+    // declaration, or below 20 ms, it does not.
+    #[test]
+    fn the_write_ahead_case_installs_a_function_declaring_one() {
+        let timecode = descriptor();
+        assert!(writes_ahead(&timecode));
+        for ahead in [json!(null), json!({"maxMs": 19})] {
+            let mut d = timecode.clone();
+            d["components"][0]["domains"]["tc"]["ahead"] = ahead;
+            assert!(!writes_ahead(&d));
+        }
     }
 
     fn set(name: &str, replicas: u64) -> Value {

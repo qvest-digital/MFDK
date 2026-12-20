@@ -123,15 +123,17 @@ comparisons and `?:`. Any other construct is an error, which reads as
 not ready.
 
 The cases that install the function run in the order MFDK-RED-009,
-MFDK-CFG-004, MFDK-RED-001, MFDK-RED-007, MFDK-CFG-003, each release in
-a namespace `<case>-<mode>` of its own. After its case, also when its
-install failed or was refused, the release, its pods and the namespace
-are removed, whichever of them exists, the pods without their grace
-period, so the next install finds the nodes' CPU free. An engine
-commits when, within 60 s, every output of its `/status` has ticks past
-an earlier read and its member is `committing`. MFDK-CFG-004 installs
-the chart rendered from the descriptor with its first description
-changed, which configures the same values under another digest.
+MFDK-CFG-004, MFDK-RED-001, MFDK-RED-007, MFDK-CFG-003, MFDK-CFG-005,
+each release in a namespace `<case>-<mode>` of its own. After its case,
+also when its install failed or was refused, the release, its pods and
+the namespace are removed, whichever of them exists, the pods without
+their grace period, so the next install finds the nodes' CPU free. An
+engine commits when, within 60 s, every output of its `/status` has
+ticks past an earlier read and its member is `committing`. MFDK-CFG-004
+installs the chart rendered from the descriptor with its first
+description changed, which configures the same values under another
+digest. MFDK-CFG-005 also sets `timing.aheadMs` to 20 in the chart's
+values.
 
 ## Cases
 
@@ -143,6 +145,7 @@ changed, which configures the same values under another digest.
 | MFDK-RED-007 | at 2 + W, the witness pod is deleted: both engines keep committing, the replacement turns Ready within 300 s with a committed timing, and the release is ready |
 | MFDK-CFG-003 | in a running set, at N if offered or else at 2 + W, once every engine commits and is available, an upgrade changes a `breaking` parameter, a rational one to another allowed rate before a flag: the first engine the roll replaces, the highest ordinal, exits 78 within 300 s while every other engine stays on the old revision; 30 s later every other engine still runs the old revision and commits, and the release is ready |
 | MFDK-CFG-004 | the function's image under a chart rendered from another build's descriptor: the engine exits 78 within 300 s, and the release is not ready |
+| MFDK-CFG-005 | where the profile offers a singleton and a domain declares a write-ahead `ahead.maxMs` of at least 20, a singleton configured with `timing.aheadMs` 20 turns ready within 300 s and its engine's `/metrics` holds `mfdk_output_write_ahead_seconds 0.02`; any other function passes it without an install |
 
 ## Report
 
