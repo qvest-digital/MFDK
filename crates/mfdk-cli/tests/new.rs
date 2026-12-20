@@ -308,6 +308,32 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     );
     assert_eq!(git(&["status", "--porcelain"]), "");
 
+    // Moved after mfdk new built it, as when it is mounted at another
+    // path, the scaffold's descriptor test reads the directory it runs
+    // in: cargo reuses the build, so a path fixed at compile time would
+    // name the old directory.
+    let moved = tmp.path().join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    let out = Command::new("cargo")
+        .current_dir(&moved)
+        .env("CARGO_TARGET_DIR", target())
+        .env_remove("RUSTFLAGS")
+        .args([
+            "test",
+            "--locked",
+            "--lib",
+            "--",
+            "mfdk_descriptor_is_current",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "the moved scaffold's descriptor test: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    fs::rename(&moved, &dir).unwrap();
+
     let cargo = |args: &[&str]| {
         let mut c = Command::new("cargo");
         c.current_dir(&dir)

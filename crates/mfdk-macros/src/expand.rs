@@ -977,11 +977,15 @@ pub fn function(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         }
 
         /// The committed descriptor and lock are the ones `describe`
-        /// declares; `MFDK_BLESS=1` rewrites them.
+        /// declares; `MFDK_BLESS=1` rewrites them. The directory is the
+        /// one cargo runs the test in: a build reused after the crate
+        /// moved keeps the compile-time one.
         #[cfg(test)]
         #[test]
         fn mfdk_descriptor_is_current() {
-            #k::descriptor::assert_current::<#ident>(::core::env!("CARGO_MANIFEST_DIR"));
+            let dir = ::std::env::var("CARGO_MANIFEST_DIR")
+                .unwrap_or_else(|_| ::core::env!("CARGO_MANIFEST_DIR").to_owned());
+            #k::descriptor::assert_current::<#ident>(&dir);
         }
     })
 }
