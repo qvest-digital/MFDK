@@ -79,10 +79,16 @@ struct Running {
 }
 
 fn run(dir: &std::path::Path) -> Running {
-    start(dir, [1; 32]).unwrap_or_else(|e| panic!("{}", e.message))
+    start(dir, [1; 32], |_| {}).unwrap_or_else(|e| panic!("{}", e.message))
 }
 
-fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime::exit::Exit> {
+/// The singleton on `dir`, which runs `held` on its API's address in its
+/// start hold: serving, before its leader's first turn.
+fn start(
+    dir: &std::path::Path,
+    hash: [u8; 32],
+    held: impl FnOnce(std::net::SocketAddr),
+) -> Result<Running, mfdk_runtime::exit::Exit> {
     let descriptor = Box::leak(Box::new(descriptor("stateless")));
     let var = |name: &str| {
         Some(match name {
@@ -118,6 +124,7 @@ fn start(dir: &std::path::Path, hash: [u8; 32]) -> Result<Running, mfdk_runtime:
     };
     let mut single = Single::start(start, var)?;
     let api = single.api.unwrap();
+    held(api);
     let live = single.commands.clone();
     let first_start = single.first_start;
     let timing = Timing {
@@ -269,6 +276,27 @@ fn a_singleton_applies_a_rest_command_and_keeps_it_across_a_restart() {
     again.end();
 }
 
+// A command posted in the start hold of a later start, the journal having
+// enabled its digest, waits for a turn that no thread runs yet. The API
+// answers it `not_applied` once its wait passed, so the first turn after
+// the hold drops it rather than committing it.
+#[test]
+fn a_command_answered_not_applied_in_the_start_hold_does_not_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = run(dir.path());
+    assert_eq!(post(first.api, "set", r#"{"args": {"to": 5}}"#).0, 200);
+    first.end();
+
+    let held = |api| {
+        let (status, body) = http(api, "/api/v1/commands/set", r#"{"args": {"to": 7}}"#);
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["code"], "not_applied", "{body}");
+    };
+    let mut again = start(dir.path(), [1; 32], held).unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(again.params(again.first + 100), 5, "the command committed");
+    again.end();
+}
+
 /// Posts `body` to the command `name` until the leader enabled its digest,
 /// and returns the status and record it answers.
 fn post(api: std::net::SocketAddr, name: &str, body: &str) -> (u16, Value) {
@@ -364,7 +392,7 @@ fn a_compaction_before_a_fault_keeps_the_entry_its_void_needs() {
 fn a_journal_of_another_config_hash_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     run(dir.path()).end();
-    let refused = start(dir.path(), [2; 32]).err().expect("refused");
+    let refused = start(dir.path(), [2; 32], |_| {}).err().expect("refused");
     assert_eq!(refused.code, mfdk_runtime::exit::REFUSED);
 }
 

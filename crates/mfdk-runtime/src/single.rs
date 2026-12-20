@@ -417,6 +417,13 @@ impl Single {
                 }
             }
         }
+        // A command its turn comes too late for, as one posted in the
+        // start hold before any turn runs: the API answered it
+        // `not_applied`, so it must not commit.
+        let wait = (api::WAIT - api::UNQUEUE_MARGIN).as_nanos() as u64;
+        for id in leader.unqueue(now.saturating_sub(wait)) {
+            self.answer(id, Err(Forward::NotLeading));
+        }
         let announced = [self.known.as_slice()];
         let enable = to_enable(
             self.commands.get().admission().enabled(),

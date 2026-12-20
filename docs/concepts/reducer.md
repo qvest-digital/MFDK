@@ -195,6 +195,11 @@ input observation -----------^                        |
   ([Common-mode faults](faults.md#on-a-singletons-reducer-thread)).
 - The stamp lead is the contact core's `c + M`, with no window, skew or
   hold, since no peer is waited for.
+- The leader takes its first turn once the lane is built. A command
+  posted in the start hold waits for it, and the API answers it
+  `not_applied` 2 s after receipt. A turn drops each command received
+  more than 2 s less 62 ms before, as a replica's leader does, so a
+  command answered `not_applied` does not commit.
 
 The directory is the pod's `emptyDir` on disk, or the claim of a
 `persistent` profile. An `emptyDir` lives as long as the pod: a container
