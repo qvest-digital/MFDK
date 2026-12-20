@@ -25,7 +25,8 @@
 //! the bootstrap marker, read by every engine at its start:
 //! GET /api/v1/namespaces/<ns>/configmaps/<MFDK_MARKER>
 //!   data.timing: the set's starting timing, JSON   404: absent
-//! and created by slot 0 on an empty store that found none:
+//! and created by slot 0 on an empty store, or a singleton, that found
+//! none:
 //! POST /api/v1/namespaces/<ns>/configmaps  name: MFDK_MARKER, data.timing
 //!   201: created, the first start   409: present, a restart
 //! ```
@@ -260,7 +261,8 @@ impl Kube {
 /// set's first start from a later one, as the empty store cannot, and
 /// what carries the values the set started with past the loss of every
 /// store. Slot 0 creates it and initialises the set alone; finding it
-/// present, it joins like any other slot.
+/// present, it joins like any other slot. A singleton creates one too,
+/// and a later start of it takes the values it carries.
 pub trait Marker {
     /// What the marker holds.
     fn read(&self) -> impl Future<Output = io::Result<Found>> + Send;
@@ -280,8 +282,8 @@ pub enum Found {
     Present(Option<Starting>),
 }
 
-/// The values a set started with, from slot 0's first read of its
-/// inputs.
+/// The values a set or a singleton started with, from the first read of
+/// its inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Starting {
     pub timing: Timing,

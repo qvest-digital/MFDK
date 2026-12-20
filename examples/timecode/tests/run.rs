@@ -304,6 +304,70 @@ fn a_producing_singleton_serves_its_metrics() {
     assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
 }
 
+// A singleton in a cluster reads its inputs at its first start, here
+// none, so M is 0, and creates the bootstrap marker. A replacement takes
+// the marker's values instead: with a marker carrying M 30 ms, its flow
+// publishes the earliest commit E = M + K 30 ms later.
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_replaced_singleton_starts_at_the_markers_margin() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let earliest = |name: &str, bootstrap: Option<String>| {
+        let mut b = Booking::new(name);
+        process::pki(&b.dir);
+        let sa = b.dir.join("sa");
+        fs::create_dir_all(&sa).unwrap();
+        fs::copy(b.dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
+        fs::write(sa.join("token"), "token").unwrap();
+        let port = process::api(&b.dir, &runtime, String::new(), bootstrap);
+        for (n, v) in [
+            ("KUBERNETES_SERVICE_HOST", "127.0.0.1".to_owned()),
+            ("KUBERNETES_SERVICE_PORT", port.to_string()),
+            ("MFDK_SERVICE_ACCOUNT", sa.display().to_string()),
+            ("MFDK_NAMESPACE", "ns".to_owned()),
+            ("MFDK_STATEFULSET", NAME.to_owned()),
+            ("MFDK_POD_NAME", format!("{NAME}-0")),
+            ("MFDK_REVISION", format!("{NAME}-1")),
+            ("MFDK_MARKER", "marker".to_owned()),
+        ] {
+            b.set(n, &v);
+        }
+        let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
+        let lines = lines(&mut child);
+        wait_for(&lines, "mfdk: ready");
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let libmxl = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let def = Domain::open(&libmxl, &b.dir.join("mxl"))
+            .unwrap()
+            .flow_def(FLOW)
+            .unwrap();
+        let def: serde_json::Value = serde_json::from_str(&def).unwrap();
+        // SAFETY: kill reads its two integer arguments.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        assert_eq!(wait(&mut child, Duration::from_secs(5)), Some(0));
+        let e = def["tags"]["urn:x-mfdk:earliest-commit-ns"][0].as_str();
+        e.unwrap().parse::<i64>().unwrap()
+    };
+    let first = earliest("marker-first", None);
+    let timing = mfdk_replica::contact::Timing {
+        w: 8_000_000,
+        g: 6_000_000,
+        d: 10_000_000,
+        m: 30_000_000,
+        cap: 100_000_000,
+    };
+    let marker = serde_json::json!({"data": {
+        "timing": serde_json::to_string(&timing).unwrap(),
+        "defaultFloor": "[]",
+    }});
+    let replaced = earliest("marker-replaced", Some(marker.to_string()));
+    assert_eq!(replaced - first, 30_000_000);
+}
+
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn another_producer_of_the_flow_ends_the_process_with_73() {
