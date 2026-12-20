@@ -93,9 +93,9 @@ it. Each output writes
 the flow id `io.json` gives its port, its geometry resolved from the
 booking's config, labelled `<function> <port>` with the group hint
 `<function>:<port>`. The first tick is due at least 50 ms after the
-start. A singleton's params are `derive` of the default state and the
-booking's config, covering every tick from the first; an engine's come
-from its [live reducer](reducer.md).
+start. A singleton's params come from its
+[live reducer](reducer.md) as an engine's do, over the commands its
+journal holds.
 
 Each booked input reads the flow id `io.json` gives its port, a family
 member as its family declares: the kind, the initial content offset,
