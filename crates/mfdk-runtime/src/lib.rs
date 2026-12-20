@@ -917,6 +917,15 @@ where
     let continuous = declared.iter().any(audio);
     let tau = tick_ns(rate, block);
     let guard = replica::guard(&booking.descriptor);
+    // Every output is pending until the lane runs, from before the first
+    // read and the wait for the log's starting timing on.
+    let undelivered: Vec<Value> = booking
+        .outputs
+        .iter()
+        .map(|o| json!({"name": o.name, "pending": true}))
+        .collect();
+    let undelivered = json!({ "outputs": undelivered });
+    obs.health.publish("/delivering", undelivered.clone());
     // The first read of every input, held `inputs_pending` while it waits
     // for a flow: a set's first start, or a singleton's start.
     let first_read = || {
@@ -1333,13 +1342,7 @@ where
                         Some((_, _, why, _)) if opening => obs::Hold::Opening(why.clone()),
                         failed => obs::Hold::LaneBuilding(failed.as_ref().map(|f| f.2.clone())),
                     }));
-                    let outputs: Vec<Value> = booking
-                        .outputs
-                        .iter()
-                        .map(|o| json!({"name": o.name, "pending": true}))
-                        .collect();
-                    obs.health
-                        .publish("/delivering", json!({ "outputs": outputs }));
+                    obs.health.publish("/delivering", undelivered.clone());
                     let (majority, booked) = r.map_or((true, true), |(r, _)| {
                         r.exchange
                             .with(|c, at| (c.majority_contact(at), c.booked_majority(at)))

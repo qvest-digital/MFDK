@@ -36,7 +36,7 @@ chart's `networkPolicy.opsFrom` names who else may reach the port.
 | `/startupz` | 200 once the supervisor runs, else 503 |
 | `/readyz` | 200 while the process is ready and not draining, else 503 |
 | `/status` | JSON, `schemas/mfdk-status-v1.schema.json` |
-| `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock, or `pending` while a followed input holds the lane unbuilt; an engine only |
+| `/delivering` | JSON: per output, the newest tick written and whether the process is at the clock, or `pending` until the lane runs: through the first read of the inputs, the wait for the set's starting timing, and while a followed input holds the lane unbuilt; an engine only |
 | `/replicas` | JSON: whether this replica is ready, and per voter of the set whether it hears that voter directly, `direct`, and what it last heard from it; a replica only; and the slots of the set it has heard no report from since their contact last broke, `unheard`, which a fresh voter waits on before it proposes a restart empty. The witness's also says whether it still measures w, `measuring` |
 | `/metrics` | the registry in the Prometheus text format 0.0.4 |
 
