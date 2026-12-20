@@ -13,7 +13,7 @@
 //! pushes a [`Change`] from the first tick it applies to before it covers
 //! that tick, so a covered tick finds every change in force at it. So
 //! does a replicated set's margin M, as a [`Margin`] from the first tick
-//! a timing entry applies to.
+//! a timing entry applies to, on a log any thread reads ([`Margins`]).
 
 use std::mem;
 use std::sync::Arc;
@@ -27,6 +27,8 @@ pub use mfdk_time::W_ARM_NS;
 
 /// The slots the RT side holds pending.
 pub const PENDING: usize = 256;
+/// The margin changes the log keeps.
+const MARGINS: usize = 16;
 
 /// A change of the params from tick `from` on; `None` halts processing
 /// from there.
@@ -102,13 +104,51 @@ struct Shared {
     covered: Padded,
     /// Params the RT side leaked; the RT side writes it.
     leaked: Padded,
+    /// The last [`MARGINS`] margin changes, change j at `j % MARGINS`,
+    /// as `(from, margin)`; the reducer writes them.
+    margins: [(AtomicU64, AtomicU64); MARGINS],
+    /// The margin changes the reducer began to write, then wrote.
+    begun: Padded,
+    pushed: Padded,
+}
+
+impl Shared {
+    /// The margin of the last change from `k` or earlier, `None` without
+    /// one in the log.
+    fn margin_at(&self, k: u64) -> Option<u64> {
+        let pushed = self.pushed.0.load(Ordering::Acquire);
+        for j in (pushed.saturating_sub(MARGINS as u64)..pushed).rev() {
+            let (from, margin) = &self.margins[j as usize % MARGINS];
+            let (from, margin) = (from.load(Ordering::Acquire), margin.load(Ordering::Acquire));
+            // Read after both, it tells whether the reducer began to
+            // overwrite them meanwhile.
+            if self.begun.0.load(Ordering::Acquire) > j + MARGINS as u64 {
+                return None;
+            }
+            if from <= k {
+                return Some(margin);
+            }
+        }
+        None
+    }
+}
+
+/// The margin changes of a feed, for a thread beside the RT one: a pull
+/// host's clock thread.
+pub struct Margins(Arc<Shared>);
+
+impl Margins {
+    /// The margin from the last change from tick `k` or earlier, covered
+    /// or not; `None` without one.
+    pub fn at(&self, k: u64) -> Option<u64> {
+        self.0.margin_at(k)
+    }
 }
 
 /// The reducer's end.
 pub struct Feeder<P> {
     slots: Producer<Slot<P>>,
     changes: Producer<Change>,
-    margins: Producer<Margin>,
     returns: Consumer<Box<P>>,
     shared: Arc<Shared>,
 }
@@ -118,8 +158,6 @@ pub struct Taker<P> {
     slots: Consumer<Slot<P>>,
     changes: Consumer<Change>,
     next_change: Option<Change>,
-    margins: Consumer<Margin>,
-    next_margin: Option<Margin>,
     returns: Producer<Box<P>>,
     shared: Arc<Shared>,
     next: Option<Slot<P>>,
@@ -133,15 +171,16 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
     let (slots_tx, slots_rx) = ring(PENDING);
     let (returns_tx, returns_rx) = ring(PENDING);
     let (changes_tx, changes_rx) = ring(PENDING);
-    let (margins_tx, margins_rx) = ring(PENDING);
     let shared = Arc::new(Shared {
         covered: Padded(AtomicU64::new(0)),
         leaked: Padded(AtomicU64::new(0)),
+        margins: std::array::from_fn(|_| (AtomicU64::new(0), AtomicU64::new(0))),
+        begun: Padded(AtomicU64::new(0)),
+        pushed: Padded(AtomicU64::new(0)),
     });
     let feeder = Feeder {
         slots: slots_tx,
         changes: changes_tx,
-        margins: margins_tx,
         returns: returns_rx,
         shared: shared.clone(),
     };
@@ -149,8 +188,6 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
         slots: slots_rx,
         changes: changes_rx,
         next_change: None,
-        margins: margins_rx,
-        next_margin: None,
         returns: returns_tx,
         shared,
         next: None,
@@ -181,12 +218,21 @@ impl<P> Feeder<P> {
         self.changes.push(change).map_err(Unpushed::Busy)
     }
 
-    /// Pushes the margin `change`, as [`Feeder::change`] does an input's.
+    /// Pushes the margin `change` on the log, as [`Feeder::change`] does
+    /// an input's change, never `Busy`: the log overwrites its oldest.
     pub fn margin(&mut self, change: Margin) -> Result<(), Unpushed<Margin>> {
-        if change.from < self.shared.covered.0.load(Ordering::Relaxed) {
+        let s = &self.shared;
+        // Only this end writes `covered` and the log.
+        if change.from < s.covered.0.load(Ordering::Relaxed) {
             return Err(Unpushed::Covered(change));
         }
-        self.margins.push(change).map_err(Unpushed::Busy)
+        let j = s.pushed.0.load(Ordering::Relaxed);
+        s.begun.0.store(j + 1, Ordering::Relaxed);
+        let (from, margin) = &s.margins[j as usize % MARGINS];
+        from.store(change.from, Ordering::Release);
+        margin.store(change.margin, Ordering::Release);
+        s.pushed.0.store(j + 1, Ordering::Release);
+        Ok(())
     }
 
     /// Declares the params of every tick below `tick` final: every slot
@@ -258,22 +304,18 @@ impl<P> Taker<P> {
         }
     }
 
-    /// The margin in force at tick `k`, once the params cover k, if a
-    /// change from k or earlier came out since the last call: the last of
-    /// them.
-    pub fn margin(&mut self, k: u64) -> Option<u64> {
+    /// The margin in force at tick `k` once the params cover k, from the
+    /// last change from k or earlier; `None` without one.
+    pub fn margin(&self, k: u64) -> Option<u64> {
         if self.shared.covered.0.load(Ordering::Acquire) <= k {
             return None;
         }
-        let mut margin = None;
-        while let Some(next) = self.next_margin.take().or_else(|| self.margins.pop()) {
-            if next.from > k {
-                self.next_margin = Some(next);
-                break;
-            }
-            margin = Some(next.margin);
-        }
-        margin
+        self.shared.margin_at(k)
+    }
+
+    /// The margin changes, for a thread beside this one.
+    pub fn margins(&self) -> Margins {
+        Margins(self.shared.clone())
     }
 }
 
@@ -362,24 +404,48 @@ mod tests {
 
     // A margin change waits for the params to cover its tick; a tick takes
     // the last one from it or earlier, and one from a tick already covered
-    // comes back.
+    // comes back. The clock thread's view reads them covered or not, and
+    // each tick its own, whatever ticks were asked before.
     #[test]
     fn a_margin_change_comes_out_once_its_tick_is_covered() {
-        let (mut tx, mut rx) = feed::<u32>();
+        let (mut tx, rx) = feed::<u32>();
+        let clock = rx.margins();
         let margin = |from, margin| Margin { from, margin };
         for change in [margin(3, 30), margin(4, 40), margin(6, 20)] {
             assert!(tx.margin(change).is_ok());
         }
         assert_eq!(rx.margin(4), None, "not covered");
+        assert_eq!(clock.at(6), Some(20));
         tx.cover(5);
         assert_eq!(rx.margin(2), None, "from 3 on");
         assert_eq!(rx.margin(4), Some(40));
-        assert_eq!(rx.margin(4), None, "taken");
+        assert_eq!(rx.margin(3), Some(30));
         tx.cover(7);
-        assert_eq!(rx.margin(5), None);
+        assert_eq!(rx.margin(5), Some(40));
         assert_eq!(rx.margin(6), Some(20));
+        assert_eq!(clock.at(5), Some(40));
         let behind = margin(6, 10);
         assert_eq!(tx.margin(behind), Err(Unpushed::Covered(behind)));
+    }
+
+    // The log keeps the last 16 changes: a tick before all of them finds
+    // none, the ticks they cover find theirs.
+    #[test]
+    fn the_margin_log_keeps_its_last_changes() {
+        let (mut tx, rx) = feed::<u32>();
+        for from in 1..=MARGINS as u64 + 1 {
+            assert!(
+                tx.margin(Margin {
+                    from,
+                    margin: from * 10
+                })
+                .is_ok()
+            );
+        }
+        tx.cover(u64::MAX);
+        assert_eq!(rx.margin(1), None, "overwritten");
+        assert_eq!(rx.margin(2), Some(20));
+        assert_eq!(rx.margin(u64::MAX - 1), Some(170));
     }
 
     #[test]

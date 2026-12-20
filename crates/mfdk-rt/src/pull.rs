@@ -58,7 +58,7 @@ use crate::lane::{
     self, Commits, Fate, Fence, Lane, Output, POLL_NS, Pending, Place, Reason, Report, Stop,
     TickInputs, TickOutputs, Verdict,
 };
-use crate::params::Take;
+use crate::params::{Margins, Take};
 use crate::schedule::{Next, Profile, Schedule};
 use crate::token::Holder;
 
@@ -82,7 +82,11 @@ where
 {
     let done = AtomicBool::new(false);
     let schedule = lane.schedule;
-    let margin = Arc::clone(&lane.margin);
+    let margin = MarginAt {
+        log: lane.params.margins(),
+        start: (schedule.profile() == Profile::Replicated).then(|| schedule.timing().margin),
+        lane: Arc::clone(&lane.margin),
+    };
     let outputs = Arc::clone(&lane.outputs);
     let start = Arc::clone(&lane.start);
     let mut commits = if lane.audio {
@@ -135,12 +139,27 @@ impl Drop for Done<'_> {
     }
 }
 
+/// The margin a clock thread times tick k at: the one the params carry
+/// for k, from the tick its timing entry applies to; before the first, a
+/// replica's M at the start and a singleton's own, which it raises.
+struct MarginAt {
+    log: Margins,
+    start: Option<u64>,
+    lane: Arc<AtomicU64>,
+}
+
+impl MarginAt {
+    fn at(&self, k: u64) -> u64 {
+        (self.log.at(k).or(self.start)).unwrap_or_else(|| self.lane.load(Ordering::Acquire))
+    }
+}
+
 /// The clock thread: withholds each output's tick once its last instant
-/// passed and nobody claimed it, at the `margin` the lane has in force.
+/// passed and nobody claimed it, at the margin in force at that tick.
 #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
 fn guard<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
-    margin: &AtomicU64,
+    margin: &MarginAt,
     outputs: &[Output<'_, '_>],
     mut watch: Option<&mut Watch>,
     clock: &impl Clock,
@@ -148,13 +167,13 @@ fn guard<M: IndexMath + Copy>(
 ) {
     let singleton = schedule.profile() == Profile::Singleton;
     while !done.load(Ordering::Acquire) {
-        let mut schedule = *schedule;
-        // At the margin the lane has in force, which the lane checked.
-        let _ = schedule.set_margin(margin.load(Ordering::Acquire));
         let now = clock::wake(watch.as_deref_mut(), clock);
         let mut wake = u64::MAX;
         for output in outputs {
             let k = output.token.turn();
+            let mut schedule = *schedule;
+            // An M past the timeline keeps the schedule's.
+            let _ = schedule.set_margin(margin.at(k));
             let (Some(times), Some(range)) = (schedule.times(k), schedule.range(k)) else {
                 continue;
             };
@@ -178,8 +197,8 @@ fn guard<M: IndexMath + Copy>(
     }
 }
 
-/// The clock thread of a lane whose outputs are all audio, at the `margin`
-/// the lane has in force: it commits each tick the step handed over once
+/// The clock thread of a lane whose outputs are all audio, at the margin
+/// in force at each tick: it commits each tick the step handed over once
 /// its verdict is in, withholds each tick nobody handed over by its last
 /// instant, and reports what became of every tick handed over.
 #[cfg_attr(mfdk_rtsan, sanitize(realtime = "nonblocking"))]
@@ -189,7 +208,7 @@ fn guard<M: IndexMath + Copy>(
 )]
 fn commit<M: IndexMath + Copy>(
     schedule: &Schedule<M>,
-    margin: &AtomicU64,
+    margin: &MarginAt,
     outputs: &[Output<'_, '_>],
     commits: &mut Commits,
     fence: &mut Option<Box<dyn Fence + Send>>,
@@ -199,12 +218,12 @@ fn commit<M: IndexMath + Copy>(
 ) {
     let singleton = schedule.profile() == Profile::Singleton;
     while !done.load(Ordering::Acquire) {
-        let mut schedule = *schedule;
-        // At the margin the lane has in force, which the lane checked.
-        let _ = schedule.set_margin(margin.load(Ordering::Acquire));
         let now = clock::wake(watch.as_deref_mut(), clock);
         // Every output's token passes on this thread alone, together.
         let k = outputs[0].token.turn();
+        let mut schedule = *schedule;
+        // An M past the timeline keeps the schedule's.
+        let _ = schedule.set_margin(margin.at(k));
         commits.take();
         let front = commits.taken.front().copied();
         let (Some(times), Some(range)) = (schedule.times(k), schedule.range(k)) else {

@@ -994,6 +994,59 @@ fn an_engine_reduces_no_tick_before_its_apply_deadline() {
     }
 }
 
+// An engine hands its lane the margin of the timing entry in force at
+// each tick's start, from the tick the entry applies to and with the
+// params of that tick: a raise reaches no tick before it. The M in force
+// now, which a joiner sizes its read window by, moves at the same point.
+#[test]
+fn an_engine_hands_its_lane_the_margin_in_force_at_each_tick() {
+    let (_set, replicas, leader, _) = set();
+    let runtime = current_thread();
+    let raised = mfdk_replica::contact::Timing {
+        m: TIMING.m + 20 * MS,
+        ..TIMING
+    };
+    let now = tai_now();
+    let apply = Harness.first_index_from(rate(), now + TIMING.cap + TIMING.guard());
+    let body = Body::Timing {
+        timing: raised,
+        apply_ns: t(apply),
+    };
+    write(&runtime, &replicas[leader], &entry(now, body));
+    wait("every engine takes the timing", || {
+        replicas
+            .iter()
+            .all(|r| r.exchange.with(|c, _| c.timing(t(apply))) == raised)
+    });
+    let first = apply - 3;
+    assert!(replicas.iter().all(|r| r.margin_now() == TIMING.m));
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        let mut takers: Vec<_> = replicas.iter().map(|r| start(s, r, first, &stop)).collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for k in first..apply + 3 {
+            for (e, rx) in takers.iter_mut().enumerate() {
+                while matches!(rx.take(k), Take::Uncovered) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "engine {e}: tick {k} not covered"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let m = if k < apply { TIMING.m } else { raised.m };
+                assert_eq!(rx.margin(k), Some(m), "engine {e} tick {k}");
+            }
+        }
+    });
+    // A joiner's read window takes the M in force once it applies.
+    wait("the raise applies", || tai_now() >= t(apply));
+    assert!(replicas.iter().all(|r| r.margin_now() == raised.m));
+    for r in replicas {
+        r.stop();
+    }
+}
+
 // While every engine's reduce, then its derive, does not return, the log
 // still commits and applies an entry on every engine, and each fence's
 // decider still answers: the function's code runs with the timeline

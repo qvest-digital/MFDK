@@ -2038,9 +2038,12 @@ impl<'d, 'l, P, M: IndexMath> Lane<'d, 'l, P, M> {
 
     /// Takes the margin the params carry for the next tick, once they
     /// cover it, so that tick and every later one is due at it: a
-    /// replicated set's M, from the tick its timing entry applies to.
+    /// replicated set's M, from the tick its timing entry applies to. An M
+    /// the timeline cannot hold (`Overflow`) leaves the lane at the M
+    /// before.
     pub(crate) fn follow_margin(&mut self) {
         if let Some(m) = self.params.margin(self.next)
+            && m != self.schedule.timing().margin
             && self.schedule.set_margin(m).is_ok()
         {
             self.margin.store(m, Ordering::Release);

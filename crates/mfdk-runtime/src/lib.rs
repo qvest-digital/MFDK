@@ -79,7 +79,7 @@ use mfdk_rt::lane::{
 use mfdk_rt::params::{PENDING, Taker, feed};
 use mfdk_rt::pull::{self, Puller};
 use mfdk_rt::ring::ring;
-use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing};
+use mfdk_rt::schedule::{Error as ScheduleError, Profile, Schedule, Timing, catch_up_budget};
 use mfdk_rt::setup::{self, Process, Thread};
 use mfdk_rt::{donor, handoff, hard, opener};
 use mfdk_time::{ClockStatus, IndexMath, Mxl, Rate};
@@ -1038,9 +1038,13 @@ where
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
                 fixed: fixed(&booking),
-                timings: Box::new(move |floor| {
-                    mfdk_replica::observe::Timings::new(floor, tau, video, raise)
-                }),
+                timings: {
+                    // Schedule::new refuses the overflow.
+                    let budget = catch_up_budget(rate, block, continuous).unwrap_or(1);
+                    Box::new(move |floor| {
+                        mfdk_replica::observe::Timings::new(floor, tau, video, budget, raise)
+                    })
+                },
                 floor: {
                     let (specs, g) = (inputs.clone(), timing.g);
                     Box::new(move |input, def| {
@@ -1153,10 +1157,10 @@ where
             })
         })?;
     schedule.allow_raise(raise);
-    // A replica starts at the margin in force, which the log raised.
+    // A replica starts at the margin in force, which the log moved.
     if let Some((r, _)) = &replica {
         let in_force = r.commands.get().observed().timing_at(math.now());
-        let _ = schedule.raise_margin(in_force.map_or(m, |t| t.m));
+        let _ = schedule.set_margin(in_force.map_or(m, |t| t.m));
     }
     // A singleton writes ahead of the clock by the configured aheadMs, within
     // the declared maximum and fixed for its life; the start check refused

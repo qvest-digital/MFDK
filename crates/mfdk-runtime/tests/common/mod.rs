@@ -254,7 +254,7 @@ impl Set {
         // started with.
         let (timings, floor): (Observer, InputFloor) = match self.raise {
             None => (
-                Box::new(|_| Timings::new(Requirement::default(), 20 * MS, true, 0)),
+                Box::new(|_| Timings::new(Requirement::default(), 20 * MS, true, 1, 0)),
                 Box::new(|_, _| Default::default()),
             ),
             Some(raise) => {
@@ -265,7 +265,7 @@ impl Set {
                 };
                 let spec = data_input();
                 let at = move |_, def: Option<&str>| input_floor(&spec, def, (rate(), 1), MS);
-                let observer = move |_| Timings::new(floor, 20 * MS, true, raise);
+                let observer = move |_| Timings::new(floor, 20 * MS, true, 1, raise);
                 (Box::new(observer), Box::new(at))
             }
         };

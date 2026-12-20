@@ -7,9 +7,10 @@
 //! The leader enters the largest requirement at once, bounded by the
 //! checks the set started with, and lowers a value only after the
 //! requirement stayed below it for [`STABLE_NS`], never below the floor
-//! the descriptor gives, and M by at most one tick at a time. An engine
-//! requiring more than the checks allow cannot take part and is alarmed;
-//! the others' requirements are entered without it. Input liveness, an input's readable history and its flow
+//! the descriptor gives, and M by at most the lanes' catch-up budget less
+//! one tick an entry. An engine requiring more than the checks allow
+//! cannot take part and is alarmed; the others' requirements are entered
+//! without it. Input liveness, an input's readable history and its flow
 //! are aggregates of the same reports. Each takes effect from its entry's
 //! apply point.
 
@@ -152,16 +153,19 @@ pub struct Timings {
     /// raise allowance Y, so the write lateness `M + K + D + w` stays
     /// within the `W_0 + Y` the member flows publish.
     ceiling: u64,
+    /// The most one lowering takes off M, in ns.
+    step: u64,
     /// Since when the requirement has been below the timing in force.
     lower_since: Option<u64>,
 }
 
 impl Timings {
     /// `floor` is the initial timing: w from the table, g and M from the
-    /// descriptor. `raise` is the booking's raise allowance Y in ns.
-    /// `floor` derives a timing at `tau`: a set without one is refused
-    /// before it starts.
-    pub fn new(floor: Requirement, tau: u64, video: bool, raise: u64) -> Timings {
+    /// descriptor. `budget` is the lanes' catch-up budget in ticks
+    /// (`mfdk_rt::schedule::catch_up_budget`), `raise` the raise allowance
+    /// Y in ns. `floor` derives a timing at `tau`: a set without one is
+    /// refused before it starts.
+    pub fn new(floor: Requirement, tau: u64, video: bool, budget: u64, raise: u64) -> Timings {
         let ceiling = derive(floor, tau, video)
             .map_or(0, |t| t.m.saturating_add(t.d).saturating_add(t.w))
             .saturating_add(raise);
@@ -170,6 +174,11 @@ impl Timings {
             tau,
             video,
             ceiling,
+            // A lowering of M brings due at once as many ticks as it takes
+            // off M, rounded up. On top of a replica already one tick
+            // behind they stay within the budget at `budget - 1` whole
+            // ticks; at a budget of one tick M is never lowered.
+            step: budget.saturating_sub(1).saturating_mul(tau),
             lower_since: None,
         }
     }
@@ -285,14 +294,14 @@ impl Timings {
             None
         } else {
             let since = *self.lower_since.get_or_insert(now);
-            if now.saturating_sub(since) < STABLE_NS {
+            // M falls by at most `step`; w and g move no tick's due.
+            let m = target.m.max(held.m.saturating_sub(self.step));
+            let lowered = Requirement { m, ..target };
+            if now.saturating_sub(since) < STABLE_NS || lowered == held {
                 None
             } else {
                 self.lower_since = None;
-                // M falls one tick at a time: the ticks a lowering brings
-                // due at once stay within every lane's catch-up budget.
-                let m = target.m.max(held.m.saturating_sub(self.tau));
-                derive(Requirement { m, ..target })
+                derive(lowered)
             }
         };
         Observation {
@@ -897,7 +906,7 @@ mod tests {
     // enters, and a requirement within the allowance enters whole.
     #[test]
     fn a_raise_past_the_allowance_enters_up_to_it() {
-        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let mut t = Timings::new(FLOOR, TAU, true, 1, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let late = |r: Requirement| [(1, r)];
         let m = t.observe(
@@ -946,7 +955,7 @@ mod tests {
     #[test]
     fn a_raise_enters_w_before_m() {
         let tau = 60 * MS;
-        let mut t = Timings::new(FLOOR, tau, true, Y);
+        let mut t = Timings::new(FLOOR, tau, true, 1, Y);
         let current = derive(FLOOR, tau, true).unwrap();
         let both = Requirement {
             w: 30 * MS,
@@ -982,7 +991,7 @@ mod tests {
 
     #[test]
     fn the_first_timing_is_the_floor() {
-        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let mut t = Timings::new(FLOOR, TAU, true, 1, Y);
         let first = t.observe(None, &[], Floors::default(), |_| true, 0);
         assert_eq!(first.to, derive(FLOOR, TAU, true));
     }
@@ -991,7 +1000,7 @@ mod tests {
     // held for 300 s, and never below the floor.
     #[test]
     fn a_raise_enters_at_once_and_a_lowering_after_300_s() {
-        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let mut t = Timings::new(FLOOR, TAU, true, 1, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let high = [(
             1,
@@ -1021,71 +1030,74 @@ mod tests {
         assert_eq!(lowered.to, Some(current));
     }
 
-    // A lowering of M by more than a tick enters one tick at a time, each
-    // after the requirement held below it for 300 s: a lane computes the
-    // ticks a lowering brings due at once back to back, and one tick of
-    // them is within any lane's catch-up budget.
+    // A lowering of M enters in steps of the catch-up budget less one
+    // tick, each after the requirement held below it for 300 s: a lane
+    // computes the ticks a lowering brings due at once back to back, and
+    // on top of a replica already one tick behind they stay within its
+    // budget. Video at 100/1 and below has a budget of one tick, so M is
+    // never lowered there; audio at ticks of 200 ms falls one tick a step,
+    // at 1 ms ticks nine.
     #[test]
-    fn a_lowering_of_the_margin_enters_one_tick_at_a_time() {
-        let mut t = Timings::new(FLOOR, TAU, true, 100 * MS);
-        let floor = derive(FLOOR, TAU, true).unwrap();
-        let high = [(
-            1,
-            Requirement {
-                m: FLOOR.m + 2 * TAU + MS,
-                ..FLOOR
-            },
-        )];
-        let raised = t
-            .observe(Some(floor), &high, Floors::default(), |_| true, 0)
-            .to
-            .unwrap();
-        assert_eq!(raised.m, FLOOR.m + 2 * TAU + MS);
-        let low = [(1, FLOOR)];
-        let mut current = raised;
-        let mut steps = Vec::new();
-        for step in 0..4 {
-            assert_eq!(
-                t.observe(
-                    Some(current),
-                    &low,
-                    Floors::default(),
-                    |_| true,
-                    step * STABLE_NS
-                )
-                .to,
-                None
-            );
-            let to = t.observe(
-                Some(current),
-                &low,
-                Floors::default(),
-                |_| true,
-                (step + 1) * STABLE_NS - 1,
-            );
-            assert_eq!(to.to, None, "before 300 s");
-            if let Some(to) = t
-                .observe(
-                    Some(current),
-                    &low,
-                    Floors::default(),
-                    |_| true,
-                    (step + 1) * STABLE_NS,
-                )
+    fn a_lowering_of_the_margin_keeps_a_lagging_lane_within_its_budget() {
+        use mfdk_rt::schedule::catch_up_budget;
+        use mfdk_time::Rate;
+        let rows = [
+            // rate, block, video, the steps M falls by in ticks
+            ((5, 1), 1, true, &[][..]),
+            ((50, 1), 1, true, &[]),
+            ((120, 1), 1, true, &[1, 1, 1, 1, 1, 1]),
+            ((48000, 1), 9600, false, &[1, 1, 1, 1, 1, 1]),
+            ((48000, 1), 48, false, &[9, 9, 9, 9, 9, 9]),
+        ];
+        for ((n, d), block, video, steps) in rows {
+            let rate = Rate::new(n, d).unwrap();
+            let budget = catch_up_budget(rate, block, !video).unwrap();
+            let tau = 1_000_000_000 * d as u64 * block / n as u64;
+            let floor = Requirement { w: 0, g: 0, m: MS };
+            let mut t = Timings::new(floor, tau, video, budget, 1_000_000 * MS);
+            let start = derive(floor, tau, video).unwrap();
+            let high = [(
+                1,
+                Requirement {
+                    m: MS + 54 * tau + tau / 2,
+                    ..floor
+                },
+            )];
+            let mut current = t
+                .observe(Some(start), &high, Floors::default(), |_| true, 0)
                 .to
-            {
-                steps.push(to.m);
+                .unwrap();
+            let mut fell = Vec::new();
+            for k in 1..=6 {
+                let mut at = |now| {
+                    t.observe(
+                        Some(current),
+                        &[(1, floor)],
+                        Floors::default(),
+                        |_| true,
+                        now,
+                    )
+                    .to
+                };
+                assert_eq!(at((k - 1) * 2 * STABLE_NS + 1), None, "{n}/{d}");
+                let Some(to) = at((k - 1) * 2 * STABLE_NS + 1 + STABLE_NS) else {
+                    continue;
+                };
+                let ticks = (current.m - to.m).div_ceil(tau);
+                assert!(
+                    ticks < budget,
+                    "{n}/{d}: {ticks} ticks at once on one behind"
+                );
+                fell.push((current.m - to.m) / tau);
                 current = to;
             }
+            assert_eq!(fell, steps, "{n}/{d}, budget {budget}");
         }
-        let m = FLOOR.m;
-        assert_eq!(steps, [m + TAU + MS, m + MS, m]);
-        assert_eq!(current, floor);
     }
 
     #[test]
     fn a_raise_past_the_checks_is_refused_and_alarmed() {
-        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let mut t = Timings::new(FLOOR, TAU, true, 1, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let high = [(2, Requirement { g: 9 * MS, ..FLOOR })];
         let fits = |t: &Timing| 2 * t.g < 10 * MS;
@@ -1116,7 +1128,7 @@ mod tests {
     // w rises to 12 ms, and only 3 is alarmed.
     #[test]
     fn an_engine_past_the_checks_costs_only_its_own_slot() {
-        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let mut t = Timings::new(FLOOR, TAU, true, 1, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let fits = |t: &Timing| t.w <= 20 * MS;
         let required = [
@@ -1148,7 +1160,7 @@ mod tests {
     // is the booking's or the default.
     #[test]
     fn a_committed_input_flow_raises_m_to_its_floor_up_to_the_allowance() {
-        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let mut t = Timings::new(FLOOR, TAU, true, 1, Y);
         let current = derive(FLOOR, TAU, true).unwrap();
         let mut seen = |floors| t.observe(Some(current), &[(1, FLOOR)], floors, |_| true, 0);
         let tagged = |m| Floors {
@@ -1180,10 +1192,11 @@ mod tests {
     // An engine's arrival raised M to 13 ms; once every engine needs only
     // the floor for 300 s M is lowered, but not below a committed flow's
     // floor of 9 ms, and a floor at the M in force cancels the lowering.
+    // Audio ticks of 20 ms lower M a tick a step.
     #[test]
     fn a_lowering_stops_at_the_floor_of_a_committed_flow() {
-        let mut t = Timings::new(FLOOR, TAU, true, Y);
-        let current = derive(FLOOR, TAU, true).unwrap();
+        let mut t = Timings::new(FLOOR, TAU, false, 2, Y);
+        let current = derive(FLOOR, TAU, false).unwrap();
         let late = [(
             1,
             Requirement {
@@ -1213,7 +1226,8 @@ mod tests {
     // definition. A switch to a flow publishing a lower write lateness
     // drops the floor from its apply point on, and with it the bound a
     // lowering stops at: M raised to 50 ms for the first flow is lowered
-    // to the new flow's 20 ms once the requirement stayed below for 300 s.
+    // to the new flow's 20 ms once the requirement stayed below for 300 s,
+    // in one step at audio ticks of 120 ms.
     #[test]
     fn a_switch_to_a_lower_flow_drops_the_floor_from_its_apply_point() {
         let mut o = Observed::default();
@@ -1250,8 +1264,8 @@ mod tests {
         assert_eq!(o.floors(10 * MS, rule).tagged, 20 * MS, "switched");
 
         let tau = 120 * MS;
-        let mut t = Timings::new(FLOOR, tau, true, 100 * MS);
-        let current = derive(FLOOR, tau, true).unwrap();
+        let mut t = Timings::new(FLOOR, tau, false, 2, 100 * MS);
+        let current = derive(FLOOR, tau, false).unwrap();
         let mut seen = |at, now| {
             t.observe(
                 Some(current),
@@ -1264,7 +1278,7 @@ mod tests {
         };
         let raised = seen(0, 0).unwrap();
         assert_eq!(raised.m, 50 * MS);
-        let mut t = Timings::new(FLOOR, tau, true, 100 * MS);
+        let mut t = Timings::new(FLOOR, tau, false, 2, 100 * MS);
         let mut lower = |at, now| {
             t.observe(
                 Some(raised),

@@ -4691,7 +4691,7 @@ mod tests {
             g: 2 * MS,
             m: 4 * MS,
         };
-        crate::observe::Timings::new(floor, 20 * MS, true, 50 * MS)
+        crate::observe::Timings::new(floor, 20 * MS, true, 1, 50 * MS)
     }
 
     // An input readable 29.5 ms after its tick, as one read from a

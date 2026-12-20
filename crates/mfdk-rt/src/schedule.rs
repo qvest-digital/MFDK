@@ -124,10 +124,8 @@ pub enum Error {
 impl<M: IndexMath> Schedule<M> {
     /// The schedule of a domain at `rate` with `block` indices per tick
     /// and `depth` ticks in flight, at the declared `floor`: M at its
-    /// floor, the declared C, and the declared J or 0. A continuous
-    /// domain, audio, may run two ticks behind before it is beyond its
-    /// catch-up budget, a discrete one, video and data, one, and either
-    /// as many as cover 10 ms where that is more.
+    /// floor, the declared C, and the declared J or 0, with the
+    /// [`catch_up_budget`].
     pub fn new(
         math: M,
         rate: Rate,
@@ -155,9 +153,7 @@ impl<M: IndexMath> Schedule<M> {
             timing: floor,
             ceiling: u64::MAX,
             ahead: 0,
-            budget: CATCH_UP_FLOOR_NS
-                .div_ceil(tick_ns)
-                .max(if continuous { 2 } else { 1 }),
+            budget: catch_up_budget(rate, block, continuous).ok_or(Error::Overflow)?,
         };
         // Every tick's instants are the end plus these durations.
         schedule.span(&floor).ok_or(Error::Overflow)?;
@@ -399,6 +395,15 @@ pub struct Lateness {
     pub write: i64,
     /// E: `M + K - X`, the earliest an on-time member commits.
     pub earliest: i64,
+}
+
+/// How many ticks a domain at `rate` with `block` indices per tick may run
+/// behind before it is beyond its catch-up budget: two for a continuous
+/// domain, audio, one for a discrete one, video and data, and either as
+/// many as cover 10 ms where that is more. `None` on overflow.
+pub fn catch_up_budget(rate: Rate, block: u64, continuous: bool) -> Option<u64> {
+    let ticks = CATCH_UP_FLOOR_NS.div_ceil(tick_ns(rate, block)?);
+    Some(ticks.max(if continuous { 2 } else { 1 }))
 }
 
 /// The period of a tick of `block` indices at `rate`, rounded up to a whole

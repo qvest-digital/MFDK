@@ -2218,6 +2218,47 @@ fn a_pull_lane_hands_out_each_tick_at_its_due_under_the_margin_in_force() {
     assert_eq!(fates, committed);
 }
 
+// A pull lane's clock thread times each tick at the margin the params
+// carry for that tick, not at the lane's, which moves only once the
+// function thread asks for the tick: asked for past its withhold under the
+// margin before, the first tick of a raise still runs at its due under the
+// raise and commits.
+#[test]
+#[ignore = "needs a domain runtime in MFDK_DOMAIN_RUNTIME"]
+fn a_pull_clock_thread_times_each_tick_at_the_margin_its_params_carry() {
+    let raise = |first, tau| {
+        vec![Margin {
+            from: first + 1,
+            margin: timing().margin + 3 * tau,
+        }]
+    };
+    let (k, fates) = pull_audio(
+        "pull-margin-clock",
+        480,
+        raise,
+        |puller, clock, schedule, reports| {
+            let mut tick = puller.next_tick().unwrap();
+            let k = tick.index();
+            tick.run(render).unwrap();
+            assert_eq!(tick.commit(), None);
+            let before = schedule.times(k + 1).unwrap().withhold;
+            clock.sleep(before + MS - clock.now());
+            let mut tick = puller.next_tick().unwrap();
+            let raised = (tick.index(), clock.now());
+            tick.run(render).unwrap();
+            assert_eq!(tick.commit(), None);
+            clock.sleep(30 * MS);
+            let changes = raise(k, schedule.tick_ns());
+            assert_eq!(
+                raised,
+                (k + 1, due_under(schedule, timing().margin, &changes, k + 1))
+            );
+            (k, fates(reports))
+        },
+    );
+    assert_eq!(fates, [(k, Fate::Committed), (k + 1, Fate::Committed)]);
+}
+
 // A block longer than half its flow's ring is longer than libmxl writes at
 // once, which the lane names: every write of it fails, and each tick's
 // failed write is reported directly ahead of the tick, a tick handed out

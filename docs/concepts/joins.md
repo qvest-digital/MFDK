@@ -355,7 +355,8 @@ flowchart LR
   log, so `Observed::join_history` has no input to bound the budget by.
   The joiner takes it from its own rings: the least span an input ring
   holds, `grainCount - 1` grains or half the samples, at the rate the
-  input reads at, less its read window `(catchup + 2) tau + M + |d|`.
+  input reads at, less its read window `(catchup + 2) tau + M + |d|` at
+  the set's M in force.
   An input whose flow does not open bounds nothing, and with no inputs
   the history has no bound.
 
