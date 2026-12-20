@@ -253,7 +253,7 @@ runtime leaves it as the environment gives it.
 | `replica.restamped` | warn | a leader stamps a `Restart` no voter held by its start tick again; `restamps` counts them, `lead_ns` is the lead it stamps with |
 | `replica.restart_turn` | debug | a turn of the restart rules whose reading or decision differs from the last one logged: the replica's group, leading, emptiness, vote and act, and each slot's report as read, each ballot with its proposer's slot |
 | `replica.build_restamped` | warn | the leader restamped the building flow, learned late by every engine; `input`, `restamps` counts them, `lead_ns` is the lead it stamps with |
-| `replica.start_moved` | warn | a decision moved the record a replica's lane was handed over on after the lane started, to a start tick less than the build lead ahead, or onto other definitions, so the lane runs on a start tick the record no longer names: the replica diverges; `at`, the apply point it was built for, and `moved_to`, the one the record names, none once voided |
+| `replica.start_moved` | warn | the replica diverges if the record is voided, changes definitions, moves after the lane starts or leaves too little build lead. A tick below the takeover limit also causes divergence even with enough lead. `at` is the original apply point and `moved_to` the revised one, absent on void. |
 | `replica.restarted_empty` | error | this replica formed a group in place by restart empty; `epoch` and `cause` |
 | `replica.start_held` | warn | the start is held: an output's ring bound is below the write-ahead, so nothing is written |
 | `replica.no_majority_hash` | error | a unit without a strict majority hash |

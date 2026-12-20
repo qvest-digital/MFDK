@@ -8,6 +8,7 @@ mod process;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -359,11 +360,6 @@ fn another_producer_of_the_flow_ends_the_process_with_73() {
     }
 }
 
-// A process that takes over the flow of a writer still ahead of the clock
-// starts past that writer's head, so it writes no grain the other
-// committed and the head never steps back. The other writer leads the
-// clock by the 50 ms build lead and 2 s more, counted in grains of each
-// rate, ahead of any start-up time of the process.
 #[test]
 #[ignore = "needs the domain runtime at /opt/mxl"]
 fn a_flow_taken_over_from_a_writer_ahead_is_written_past_its_head() {
@@ -431,8 +427,36 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
         // The process ends; the flow stays, held by the writer here.
         assert_eq!(libc::kill(old.id() as i32, libc::SIGTERM), 0);
         assert_eq!(wait(&mut old, Duration::from_secs(5)), Some(0));
+        // The lane opens the existing definition after choosing its proposed
+        // tick and before reading the head. A write lease blocks that open
+        // until the raw writer has committed. Poll the lease without SIGIO.
+        let definition = fs::File::options()
+            .write(true)
+            .open(domain.flow_path(&flow).join("flow_def.json"))
+            .unwrap();
+        let fd = definition.as_raw_fd();
+        assert_eq!(libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK), 0);
+        assert_eq!(libc::fcntl(fd, libc::F_SETOWN, 0), 0);
+        let spawn = |engine: &Booking| {
+            let mut child = engine.command().stdout(Stdio::piped()).spawn().unwrap();
+            let said = lines(&mut child);
+            (child, said)
+        };
+        // Only the engine taking over can break the lease.
+        let engine = set.as_ref().map_or(&b, |set| &set.engines[0]);
+        let mut children = process::Engines(vec![spawn(engine)]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let lease = libc::fcntl(fd, libc::F_GETLEASE);
+            assert!(lease >= 0);
+            if lease != libc::F_WRLCK {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no definition read");
+            thread::sleep(Duration::from_millis(1));
+        }
         let now = mxl.now();
-        let ahead = mxl.index_at(rate, now + 2_050_000_000);
+        let ahead = mxl.index_at(rate, now + 500_000_000);
         for i in mxl.index_at(rate, now) + 1..=ahead {
             let status = libmxl.mxlFlowWriterOpenGrain(writer, i, &mut info, &mut payload);
             assert_eq!(status, MXL_STATUS_OK);
@@ -443,14 +467,19 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
             );
         }
         assert_eq!(reader.head(), Ok(ahead));
-        let mut children = if let Some(set) = &set {
-            set.spawn()
-        } else {
-            let mut child = b.command().stdout(Stdio::piped()).spawn().unwrap();
-            let said = lines(&mut child);
-            process::Engines(vec![(child, said)])
-        };
+        drop(definition);
         let said = &children.0[0].1;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let selected = format!(
+            "mfdk: an output's flow holds commits from another writer up to before tick {}: the lane starts there,",
+            ahead + 1
+        );
+        let mut logged = false;
+        while !logged && Instant::now() < deadline {
+            logged = said
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok_and(|l| l.starts_with(&selected));
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         let head = loop {
             match reader.head() {
@@ -460,23 +489,19 @@ fn taken_over_ahead(num: i64, den: i64, set: Option<Set>) {
                 h => break h,
             }
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let taken = |l: &String| l.starts_with("mfdk: an output's flow holds commits from another");
-        let mut logged = false;
-        while !logged && Instant::now() < deadline {
-            logged = said
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .is_ok_and(|l| taken(&l));
-        }
         libmxl.mxlReleaseFlowWriter(instance, writer);
         libmxl.mxlDestroyInstance(instance);
+        assert!(logged, "{num}/{den}: missing {selected}");
         let head = head.unwrap();
         assert!(
             head > ahead,
             "{num}/{den}: the head went from {ahead} to {head}, not past it"
         );
-        assert!(logged, "{num}/{den}: no output.taken_over line");
         if let Some(set) = &set {
+            children.0.extend(set.engines[1..].iter().map(spawn));
+            for (_, said) in &children.0[1..] {
+                wait_for(said, "mfdk: ready");
+            }
             set.commit_alike_from(3, ahead + 1);
         }
         children.end();

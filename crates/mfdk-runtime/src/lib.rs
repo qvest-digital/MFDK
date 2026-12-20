@@ -2009,12 +2009,10 @@ where
         // Once the lane was asked to stop, the arrival observer ends within
         // the same bound.
         while !lane_end.is_finished() || term.is_some() && control.runs(ARRIVALS) {
-            // A decision moved the record on the lane's definitions: the
-            // lane starts at its start tick unless it already started, the
-            // ticks it ran then not the set's, or the tick is less than the
-            // build lead ahead, too soon to start at; either way it
-            // diverged. On other definitions the lane built is not the
-            // record's either.
+            // A revised record can move only an unstarted lane on the same
+            // definitions. Even with enough build lead, a tick below the
+            // takeover limit would reopen committed data. The replica
+            // diverges if it cannot adopt the revision.
             if let (Some((r, _)), Some(on)) = (&replica, &handed)
                 && let now = recorded(r.commands.get().observed())
                 && now != *on
@@ -2828,22 +2826,28 @@ mod tests {
     #[test]
     fn a_revised_record_can_move_to_the_takeover_limit_but_no_earlier() {
         let on = (120, vec!["flow".to_owned()]);
-        for (at, expected) in [(99, None), (100, Some(100))] {
-            let start = mfdk_rt::start::Start::new(on.0);
-            let now = (at, on.1.clone());
-            assert_eq!(
-                move_start(
-                    Some(&on),
-                    Some(&now),
-                    &start,
-                    |i| Some(i.max(90)),
-                    100,
-                    |i| i
-                ),
-                expected
-            );
-            assert_eq!(start.first(), expected.unwrap_or(on.0));
-            assert!(!start.started());
+        for ahead in [0, 20_000_000] {
+            let mut schedule = singleton(1_000_000);
+            schedule.write_ahead(ahead).unwrap();
+            let fresh = schedule.first_tick(1_770_000_000, LEAD_NS);
+            assert_eq!(fresh, Some(if ahead == 0 { 90 } else { 91 }));
+            for (at, expected) in [(99, None), (100, Some(100))] {
+                let start = mfdk_rt::start::Start::new(on.0);
+                let now = (at, on.1.clone());
+                assert_eq!(
+                    move_start(
+                        Some(&on),
+                        Some(&now),
+                        &start,
+                        |i| select_first(None, &mut schedule, 1_770_000_000, i).ok(),
+                        100,
+                        |i| i
+                    ),
+                    expected
+                );
+                assert_eq!(start.first(), expected.unwrap_or(on.0));
+                assert!(!start.started());
+            }
         }
     }
 
