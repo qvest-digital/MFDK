@@ -1122,6 +1122,10 @@ impl Commands {
     /// and a restamp moves the hold of the fault it ended to the new apply
     /// point. One that stands takes effect; where it ended this replica's
     /// fault and was held back past its apply point, this state diverged.
+    ///
+    /// The log holds at most one decision per entry, as the leader
+    /// guarantees: a second would find what the first moved as taken out
+    /// and diverge every replica.
     fn decide(&mut self, index: u64, of: u64, verdicts: &[Verdict]) {
         if (self.observed).decide_flow(of, index, verdicts.first(), &self.followed) {
             return;
