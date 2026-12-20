@@ -521,7 +521,9 @@ impl Replica {
         ));
         let unbounded = component["state"]["class"] == "unbounded";
         let built = Arc::new(AtomicBool::new(!(unbounded && !starts)));
+        let target = s.replica.engines as usize + usize::from(s.replica.witness);
         let mut contact = Contact::new(id, Role::Engine, s.timing);
+        contact.set_booked(target);
         contact.set_identity(s.replica.key, s.replica.versions, s.replica.config_hash);
         // Interim, until state is handed over to a joiner: no command
         // enters the log yet, so every state but an unbounded set's is the
@@ -595,7 +597,6 @@ impl Replica {
                 .block_on(raft.initialize(alone))
                 .map_err(|e| Exit::error(format!("initialise the set: {e}")))?;
         }
-        let target = s.replica.engines as usize + usize::from(s.replica.witness);
         let engines = (0..s.replica.engines).map(|k| k.to_string());
         let witness = s
             .replica

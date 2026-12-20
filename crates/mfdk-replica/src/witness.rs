@@ -212,10 +212,11 @@ pub fn stranded(
     leads && engines.iter().any(needs) && engines.iter().all(|e| needs(e) || e.silent)
 }
 
-/// The witness's readiness. It is ready once joined: its log holds the
-/// known commit, it knows the timing in force and its clock is verified.
-/// From then on it turns unready only after [`T_UNREADY_NS`] without being
-/// healthy: in majority contact, its clock verified, and not late.
+/// The witness's readiness. It is ready once joined, its log holding the
+/// known commit, the timing in force known and its clock verified, and in
+/// contact with a majority of the booked voters. From then on it turns
+/// unready only after [`T_UNREADY_NS`] without being healthy: in majority
+/// contact, its clock verified, and not late.
 ///
 /// ```
 /// use mfdk_replica::witness::{Readiness, T_UNREADY_NS};
@@ -323,6 +324,7 @@ impl Witness {
         let listener = TcpListener::from_std(p.listener)?;
         let server = serve(listener, p.acceptor.clone(), raft.clone(), endpoint.clone());
         let mut contact = Contact::new(id, Role::Witness, p.timing);
+        contact.set_booked(p.peers.len() + 1);
         contact.restore(&timings.observed());
         let engines = p.peers.iter().map(|x| x.slot.clone());
         let booking = engines.chain([SLOT.to_owned()]).collect();
@@ -399,13 +401,14 @@ impl Witness {
         let own = self.store.snapshot_index();
         let at_cap = self.store.bytes() >= LOG_CAP;
         let timing_known = !self.timings.observed().timing.is_empty();
-        let (engines, joined, healthy) = self.exchange.with(|c, now| {
+        let (engines, joined, healthy, booked) = self.exchange.with(|c, now| {
             let engines = engines(c, now);
             let caught_up = c.known_commit().is_some_and(|k| applied >= Some(k));
             let verified = c.clock_verified(now);
             let late = c.measured_w(now).is_some_and(|w| w > c.timing(now).w);
             let healthy = c.majority_contact(now) && verified && !late;
-            (engines, caught_up && timing_known && verified, healthy)
+            let joined = caught_up && timing_known && verified;
+            (engines, joined, healthy, c.booked_majority(now))
         });
         if stranded(leads, &declined, &engines) {
             self.store.empty()?;
@@ -418,7 +421,7 @@ impl Witness {
         if joined {
             self.endpoint.joined();
         }
-        let ready = self.readiness.observe(joined, healthy, now);
+        let ready = self.readiness.observe(joined && booked, healthy, now);
         self.exchange.with(|c, _| c.set_ready(ready));
         Ok(ready)
     }
