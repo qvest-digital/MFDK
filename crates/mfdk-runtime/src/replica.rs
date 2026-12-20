@@ -2762,6 +2762,59 @@ mod tests {
         assert_eq!(cap, s.times(8).unwrap().end + (4 + 20 + 10 + 16 + 12) * MS);
     }
 
+    // A tick's hold cap is its due at the margin in force at its start,
+    // whatever margin the leader's lane started at: a raise applied from
+    // tick 8's start moves tick 8's cap by the raise and tick 7's not, and
+    // a lowering from tick 10's start moves tick 10's cap back down, at 5
+    // and 120 ticks a second.
+    #[test]
+    fn the_hold_cap_follows_the_margin_in_force() {
+        for (num, raise, lower) in [(5, 300 * MS, 100 * MS), (120, 30 * MS, 8 * MS)] {
+            let rate = Rate::new(num, 1).unwrap();
+            let lane = |margin| {
+                let floor = mfdk_rt::schedule::Timing {
+                    margin,
+                    hold: 2 * MS,
+                    window: 2 * MS,
+                    compute: 0,
+                    jitter: 0,
+                };
+                Schedule::new(Harness, rate, 1, 2, false, Profile::Replicated, floor).unwrap()
+            };
+            let before = Timing {
+                w: 2 * MS,
+                g: MS,
+                d: 2 * MS,
+                m: 4 * MS,
+                cap: 60 * MS,
+            };
+            let raised = Timing {
+                m: before.m + raise,
+                ..before
+            };
+            let lowered = Timing {
+                m: raised.m - lower,
+                ..before
+            };
+            let s = lane(4 * MS);
+            let [from8, from10] = [8, 10].map(|k| s.times(k).unwrap().start);
+            let timing = |start: u64| match start {
+                _ if start < from8 => before,
+                _ if start < from10 => raised,
+                _ => lowered,
+            };
+            let rest = s.allowance() + before.d + before.w + 2 * before.g;
+            let want = |k: u64, m: u64| s.times(k).unwrap().end + m + rest;
+            for started in [4 * MS, 20 * MS] {
+                let s = lane(started);
+                let cap = |k: u64| hold_cap(&s, timing, s.times(k).unwrap().start).unwrap();
+                assert_eq!(cap(7), want(7, before.m), "{num}/1 from {started}");
+                assert_eq!(cap(8), want(8, raised.m), "{num}/1 from {started}");
+                assert_eq!(cap(10), want(10, lowered.m), "{num}/1 from {started}");
+            }
+        }
+    }
+
     // The leader reads the keys of each command from the descriptor, so
     // a late command restamped never reverts a newer one on a key both
     // write.
