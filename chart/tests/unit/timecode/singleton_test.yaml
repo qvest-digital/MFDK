@@ -48,3 +48,14 @@ tests:
         documentSelector: *engine
       - notExists: {path: spec.template.spec.affinity}
         documentSelector: *engine
+  # The singleton reads the bootstrap marker at every start and creates it
+  # at its first; nothing updates or deletes it.
+  - it: lets the engine read the marker and create ConfigMaps, nothing more
+    documentSelector: {path: kind, value: Role}
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - {apiGroups: [apps], resources: [statefulsets], verbs: [get], resourceNames: [r-tcgen]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [get], resourceNames: [r-tcgen-bootstrap]}
+            - {apiGroups: [""], resources: [configmaps], verbs: [create]}

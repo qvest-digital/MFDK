@@ -351,6 +351,52 @@ async fn read_again(marker: impl Marker, marked: Marked) {
     }
 }
 
+/// A singleton's starting values. A replacement takes those of the
+/// bootstrap marker the first start created and reads no input; the
+/// first start runs `first_read` and creates the marker carrying its
+/// values. A marker that does not answer ends the start with exit 1, as
+/// a read of the inputs in its place could take other values. Outside a
+/// cluster no marker survives the process, so every start reads.
+pub fn singleton_starting(
+    first_read: impl FnOnce() -> Result<Starting, Exit>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Starting, Exit> {
+    #[expect(
+        deprecated,
+        reason = "deprecated for lacking post-quantum key exchange; ring builds with a C compiler alone"
+    )]
+    let provider = Arc::new(ring::default_provider());
+    match Kube::from_env(&var, provider).map_err(Exit::refused)? {
+        Some(kube) => singleton_starting_on(kube, first_read),
+        None => first_read(),
+    }
+}
+
+/// As [`singleton_starting`], on the bootstrap marker `marker`.
+fn singleton_starting_on(
+    marker: impl Marker,
+    first_read: impl FnOnce() -> Result<Starting, Exit>,
+) -> Result<Starting, Exit> {
+    let marked = |e: String| Exit::error(format!("bootstrap marker: {e}"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Exit::error(format!("marker runtime: {e}")))?;
+    let found = runtime
+        .block_on(marker.read())
+        .map_err(|e| marked(e.to_string()))?;
+    if let Found::Present(Some(s)) = found {
+        return Ok(s);
+    }
+    let s = first_read()?;
+    let claim = || runtime.block_on(marker.claim(&s));
+    match found == Found::Absent && !claim().map_err(|e| marked(e.to_string()))? {
+        // Another start created it meanwhile: its values hold.
+        true => given(runtime.block_on(marker.read())).map_err(marked),
+        false => Ok(s),
+    }
+}
+
 /// The exit of a replica error: its own code and message.
 fn exit(e: Error) -> Exit {
     Exit::new(e.exit_code(), e.to_string())
@@ -2549,6 +2595,72 @@ mod tests {
         let declared = json!({"clock": {"guardMs": 3}, "components": [{}]});
         assert_eq!(floor(&declared, 0, 20 * MS, true).unwrap().g, 3 * MS);
         assert_eq!(floor(&none, 0, 16 * MS, true).unwrap().d, 8 * MS);
+    }
+
+    /// A marker another start creates, carrying `0`, between this start's
+    /// read and its create.
+    struct Raced(Starting, Memory);
+
+    impl Marker for Raced {
+        async fn read(&self) -> std::io::Result<Found> {
+            self.1.read().await
+        }
+
+        async fn claim(&self, starting: &Starting) -> std::io::Result<bool> {
+            self.1.claim(&self.0).await?;
+            self.1.claim(starting).await
+        }
+    }
+
+    /// A marker whose API does not answer.
+    struct Unanswered;
+
+    impl Marker for Unanswered {
+        async fn read(&self) -> std::io::Result<Found> {
+            Err(std::io::Error::other("connection refused"))
+        }
+
+        async fn claim(&self, _: &Starting) -> std::io::Result<bool> {
+            unreachable!("claimed after a failed read")
+        }
+    }
+
+    // A singleton's first start reads its inputs and creates the bootstrap
+    // marker carrying their values. Its replacement takes them from the
+    // marker without a read, so without the first read's wait, even where
+    // a read would give others, as after an upstream changed its floor.
+    // Where another start created the marker between the read and the
+    // create, its values hold; a marker the API does not answer for ends
+    // the start rather than read the inputs in its place.
+    #[test]
+    fn a_replaced_singleton_takes_the_markers_values_without_a_read() {
+        let at = |m| Starting {
+            timing: floor(&json!({"components": [{}]}), m, 20 * MS, true).unwrap(),
+            default_floor: vec!["key".into()],
+        };
+        let marker = Memory::default();
+        let first = singleton_starting_on(marker.clone(), || Ok(at(40 * MS)));
+        assert_eq!(first, Ok(at(40 * MS)));
+        let unread = || -> Result<Starting, Exit> { panic!("the replacement read its inputs") };
+        assert_eq!(
+            singleton_starting_on(marker.clone(), unread),
+            Ok(at(40 * MS))
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(
+            rt.block_on(marker.read()).unwrap(),
+            Found::Present(Some(at(40 * MS)))
+        );
+        let raced = Raced(at(30 * MS), Memory::default());
+        assert_eq!(
+            singleton_starting_on(raced, || Ok(at(40 * MS))),
+            Ok(at(30 * MS))
+        );
+        let failed = singleton_starting_on(Unanswered, unread).unwrap_err();
+        assert_eq!(failed.code, crate::exit::ERROR, "{failed:?}");
+        assert!(failed.message.contains("bootstrap marker"), "{failed:?}");
     }
 
     // An audio tick completes the page that holds its last sample. Of

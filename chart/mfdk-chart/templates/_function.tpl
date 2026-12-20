@@ -102,7 +102,6 @@ rules:
     resources: [statefulsets]
     verbs: [get]
     resourceNames: [{{ $name }}{{ if eq $mode "2w" }}, {{ include "mfdk.witnessName" . }}{{ end }}]
-  {{- if $replicated }}
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [get]
@@ -110,7 +109,6 @@ rules:
   - apiGroups: [""]
     resources: [configmaps]
     verbs: [create]
-  {{- end }}
   {{- if eq $mode "2w" }}
   - apiGroups: [""]
     resources: [pods]
