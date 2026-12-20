@@ -31,12 +31,14 @@ and `mfdk.lock.json` are what the declarations produce, and
 7 at index 40. [`mfdk new`](../reference/new.md#the-scaffold) lists
 every file.
 
-The scenario is the only place `set_offset` takes effect in this
-version. A singleton takes no commands yet:
-[The live reducer](../concepts/reducer.md#not-done-yet). At lockstep N
-and 2 + W the chart renders an `MxlFlowRedundancySet` per output, a
-custom resource of [mxl-k8s](https://github.com/qvest-digital/mxl-k8s),
-and 2 + W also runs a witness image;
+A singleton takes `set_offset` over the
+[HTTP API](../reference/http-api.md) too, and keeps each command in a
+journal on its store:
+[A singleton's journal](../concepts/reducer.md#a-singletons-journal). At
+lockstep N and 2 + W the chart renders an `MxlFlowRedundancySet` per
+output, a custom resource of
+[mxl-k8s](https://github.com/qvest-digital/mxl-k8s), and 2 + W also
+runs a witness image;
 [Customize](customize.md#run-lockstep-and-send-a-command) sets up both
 for the timecode example.
 
