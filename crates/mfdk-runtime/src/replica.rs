@@ -83,7 +83,7 @@ use mfdk_rt::lane::{Content, Fence, Held, InputSpec, continuous_rate};
 use mfdk_rt::ring::{Consumer, Producer, ring};
 use mfdk_rt::schedule::{Error as ScheduleError, Schedule};
 use mfdk_time::{IndexMath, Rate};
-use openraft::{EntryPayload, LogId, RaftLogReader, ServerState};
+use openraft::{EntryPayload, LogId, RaftLogReader, RaftMetrics, ServerState};
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -610,6 +610,7 @@ impl Replica {
             (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
         let mut lead = Form {
             raft: raft.clone(),
+            store: store.clone(),
             endpoint: joining.then(|| endpoint.clone()),
             network: lead_network,
             exchange: exchange.clone(),
@@ -1195,6 +1196,8 @@ pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
 /// The replica's turn, and the leader's: what forms the set.
 struct Form {
     raft: Raft,
+    /// The log, read for an entry of the turn's not yet applied.
+    store: Store,
     /// A joiner's endpoint, until it joined.
     endpoint: Option<Endpoint>,
     /// The log's network, whose peers' `Hello`s name their slots.
@@ -1267,6 +1270,14 @@ impl Form {
             endpoint.joined();
         }
         if m.state != ServerState::Leader || !self.exchange.may_lead() {
+            return;
+        }
+        // A `Timing` or `Restart` in the log is waited for in the applied
+        // state, never proposed again: on a leader that cannot commit, as
+        // a lead taken up again on its own store beside emptied ones, a
+        // turn that proposed one would wait on it, and the restart rules
+        // with it.
+        if self.unapplied(&m).await {
             return;
         }
         let now = tai_now();
@@ -1414,6 +1425,20 @@ impl Form {
         if let Ok(bytes) = entry.encode() {
             let _ = self.raft.client_write(bytes).await;
         }
+    }
+
+    /// Whether the log holds a `Timing` or `Restart` entry not yet applied.
+    async fn unapplied(&mut self, m: &RaftMetrics<NodeId, Member>) -> bool {
+        let from = m.last_applied.map_or(0, |l| l.index + 1);
+        let Some(last) = m.last_log_index.filter(|&last| last >= from) else {
+            return false;
+        };
+        let read = self.store.try_get_log_entries(from..=last).await;
+        read.unwrap_or_default().iter().any(|e| match &e.payload {
+            EntryPayload::Normal(body) => Entry::decode(body)
+                .is_ok_and(|e| matches!(e.body, Body::Timing { .. } | Body::Restart { .. })),
+            _ => false,
+        })
     }
 }
 
