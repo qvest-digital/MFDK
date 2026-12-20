@@ -200,7 +200,8 @@ broke:
    newer configuration nor leading. Leading here is the Raft role, with
    or without a quorum; rule 4 reads leading within a quorum.
 4. Restart. An empty engine that heard every other slot of the booking
-   and some group epoch proposes an epoch: the highest epoch it heard
+   and some group epoch, or slot 0 on an empty store that found the
+   bootstrap marker, proposes an epoch: the highest epoch it heard
    plus an increment in [1, 2^32], proposed again above every epoch
    heard when it did not form within 10 to 20 report periods. An empty
    replica votes for the highest proposal it hears from its proposer
@@ -219,11 +220,14 @@ broke:
    it, and the slots slot 0 adds at a first start stay held before and
    after their addition. An engine that heard no group epoch at all is
    at a first start, which only slot 0 begins, through the bootstrap
-   marker. A majority of the booking's slots voting for a proposal forms
-   the group: every slot of the booking, by the incarnation the proposer
-   heard it run. A proposer whose replica holds a group epoch at or
-   above its proposal's epoch forms nothing. A proposer whose proposal
-   forms counts the proposal's epoch as a group epoch it heard.
+   marker. Slot 0 finding the marker present on an empty store proposes
+   all the same, since every record of the set may be lost, and the
+   others vote once they hear its vote. A majority of the booking's
+   slots voting for a proposal forms the group: every slot of the
+   booking, by the incarnation the proposer heard it run. A proposer
+   whose replica holds a group epoch at or above its proposal's epoch
+   forms nothing. A proposer whose proposal forms counts the proposal's
+   epoch as a group epoch it heard.
 5. Floor. A vote for another replica's epoch E bars the voter from
    every group below E and its entries, through joining E and through
    rule 6. It lapses when that slot runs another incarnation or reports

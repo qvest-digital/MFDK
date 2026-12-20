@@ -36,11 +36,14 @@ pub struct Rejoin {
     told: String,
     /// How many slots the booking holds.
     slots: usize,
+    /// Slot 0 on an empty store that found the bootstrap marker.
+    marked: bool,
 }
 
 impl Rejoin {
     /// The rules for the voter `id` of `slot` in `booking`, every slot,
-    /// from the restart record of `store`.
+    /// from the restart record of `store`; `marked` for slot 0 on an empty
+    /// store that found the bootstrap marker.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         booking: Vec<String>,
@@ -51,6 +54,7 @@ impl Rejoin {
         incarnation_seq: u64,
         engine: bool,
         logs: BTreeMap<String, String>,
+        marked: bool,
     ) -> Rejoin {
         let slots = booking.len();
         let restart = Restart::new(booking, store.record().unwrap_or_default());
@@ -68,6 +72,7 @@ impl Rejoin {
             formed: None,
             told: String::new(),
             slots,
+            marked,
         }
     }
 
@@ -119,6 +124,7 @@ impl Rejoin {
             leader: m.state == ServerState::Leader,
             newest: &newest,
             seq: exchange.seq(),
+            marked: self.marked,
         };
         let heard: BTreeMap<String, Heard> = exchange
             .latest()
@@ -453,6 +459,7 @@ mod tests {
                 1,
                 engine,
                 logs,
+                false,
             )
         };
         let (node, member, to) = rejoin("0", 10, true).swap_of(&newest, &heard).unwrap();

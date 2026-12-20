@@ -225,6 +225,7 @@ impl Set {
             identity.seq,
             slot.engine,
             logs.collect(),
+            false,
         );
         let (r, x) = (raft.clone(), exchange.clone());
         let rules = tokio::spawn(async move {
