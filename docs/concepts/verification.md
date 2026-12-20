@@ -294,6 +294,24 @@ when U's merge is ordered and `(Skew_U - 1) tau_U` for an input that
 must not degrade. W_U is U's write lateness, m the mirror latency of a
 cross-node hop and q the merge publish latency.
 
+The leader computes each input's floor from the definition its
+committed `InputFlow` entry carries, so every replica reads one value:
+W_U is that definition's `urn:x-mfdk:write-lateness-ns` tag, signed.
+m, q and U's tolerance are unknown to the reader and count 0, and the
+skew term is not applied. Where the entry carries its digest alone, or
+the definition no tag, the floor is the input's `floorMs`, else two
+input periods and at least 12 ms. Either is less the input's content
+offset in input periods.
+
+When an `InputFlow` commits, the leader enters a timing that raises M
+to the largest floor of the committed flows, up to the raise allowance.
+The rest is refused, and counted in
+`mfdk_replica_raise_refused_total{field="margin_ceiling"}` and
+`mfdk_replica_raise_capped` only for a floor from the tag. A lowering
+of M after 300 s below the requirement stops at these floors, and a
+floor at the M in force cancels it. The lane reads its inputs at the
+margin it started with: the replicated M sets the stamping lead.
+
 ## Inputs
 
 Each engine reports which inputs it reads, one bit per input. The leader

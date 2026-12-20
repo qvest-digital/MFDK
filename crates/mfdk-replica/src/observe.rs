@@ -109,8 +109,27 @@ pub struct Observation {
     pub exceeds: Vec<NodeId>,
     /// The raise the requirements ask for moves the write lateness past
     /// the starting one plus the raise allowance: it enters up to there
-    /// and the rest is refused (`margin_ceiling`).
+    /// and the rest is refused (`margin_ceiling`). A floor from the
+    /// booking or the default alone enters up to there uncounted.
     pub capped: bool,
+}
+
+/// The margin one input's committed flow requires, in ns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Floor {
+    pub m: u64,
+    /// Taken from the write lateness the upstream publishes in the flow's
+    /// definition, not from the booking or the default.
+    pub tagged: bool,
+}
+
+/// The largest margin the committed input flows require
+/// ([`Observed::floors`]), those from an upstream's published write
+/// lateness and the others apart, in ns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Floors {
+    pub tagged: u64,
+    pub untagged: u64,
 }
 
 /// The leader's timing observer of one set.
@@ -193,9 +212,11 @@ impl Timings {
     }
 
     /// What to enter at `now`, from the timing in force `current` (`None`
-    /// before the first timing entry, which then enters the floor) and
-    /// each engine's requirement `required`
-    /// ([`crate::contact::Contact::requirements`]). `fits` holds the checks
+    /// before the first timing entry, which then enters the floor), each
+    /// engine's requirement `required`
+    /// ([`crate::contact::Contact::requirements`]) and the margin the
+    /// committed input flows require, `floors`: M is raised to them up to
+    /// the allowance and never lowered below them. `fits` holds the checks
     /// the set started with: compute admission, `D + w <= tau` at depth 1,
     /// the audio hold ring, the skew budget and `2g + J_w` within the
     /// merge tolerance.
@@ -208,6 +229,7 @@ impl Timings {
         &mut self,
         current: Option<Timing>,
         required: &[(NodeId, Requirement)],
+        floors: Floors,
         fits: impl Fn(&Timing) -> bool,
         now: u64,
     ) -> Observation {
@@ -225,18 +247,26 @@ impl Timings {
         };
         let mut engines = required.to_vec();
         engines.sort_unstable_by_key(|(v, r)| (r.lead(), *v));
-        let mut target = self.floor;
+        let m = |m| Requirement {
+            m,
+            ..Requirement::default()
+        };
+        // What counts towards `margin_ceiling`: all but the untagged floors.
+        let mut counted = self.floor.max(m(floors.tagged));
+        let mut target = counted.max(m(floors.untagged));
         let mut exceeds = Vec::new();
         for (v, r) in engines {
             let next = target.max(r);
             if derive(held.max(next)).is_some_and(|t| fits(&t)) {
                 target = next;
+                counted = counted.max(r);
             } else {
                 exceeds.push(v);
             }
         }
         exceeds.sort_unstable();
         let (raised, capped) = self.within(held, held.max(target));
+        let counted = capped && self.within(held, held.max(counted)).1;
         let to = if raised != held {
             self.lower_since = None;
             derive(raised)
@@ -255,7 +285,7 @@ impl Timings {
         Observation {
             to,
             exceeds,
-            capped,
+            capped: counted,
         }
     }
 }
@@ -264,8 +294,9 @@ impl Timings {
 /// `margin: auto`, in ns: `W_U + m + q + x + 2 ms`, with `x = 2g + J_w`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Upstream {
-    /// The upstream output's published write lateness W_U.
-    pub w: u64,
+    /// The upstream output's published write lateness W_U, negative for
+    /// an output written ahead of the clock.
+    pub w: i64,
     /// The mirror latency m of a cross-node hop; 0 on the writer's node.
     pub mirror: u64,
     /// The merge publish latency q; 0 for an unmerged output.
@@ -277,21 +308,22 @@ pub struct Upstream {
 }
 
 /// The margin floor of an input read from `u`, for the clock guard `g`
-/// and the write jitter `write_jitter`. `None` on overflow.
+/// and the write jitter `write_jitter`, at least 0. `None` on overflow.
 pub fn margin_floor(u: &Upstream, g: u64, write_jitter: u64) -> Option<u64> {
     let x = g.checked_mul(2)?.checked_add(write_jitter)?;
-    let mut m =
-        u.w.checked_add(u.mirror)?
-            .checked_add(u.publish)?
-            .checked_add(x)?
-            .checked_add(2 * MS)?;
+    let mut m = u
+        .mirror
+        .checked_add(u.publish)?
+        .checked_add(x)?
+        .checked_add(2 * MS)?;
     if let Some(tol) = u.ordered_tolerance {
         m = m.checked_add(tol)?;
     }
     if let Some((skew, tau)) = u.skew {
         m = m.checked_add(skew.saturating_sub(1).checked_mul(tau)?)?;
     }
-    Some(m)
+    let m = i128::from(m) + i128::from(u.w);
+    u64::try_from(m.max(0)).ok()
 }
 
 /// The margin one engine requires from the largest p99.99 of
@@ -564,6 +596,25 @@ impl Observed {
         self.flow.get(&input).and_then(|s| at(s, t))
     }
 
+    /// The largest margin `floor` gives an input's committed flow, of
+    /// every flow kept: the one in force and those scheduled after it.
+    /// `floor` reads the flow's definition where the entry carried one,
+    /// so every replica computes it alike from the log.
+    pub fn floors(&self, floor: impl Fn(u16, Option<&str>) -> Floor) -> Floors {
+        let mut floors = Floors::default();
+        for (&input, schedule) in &self.flow {
+            for (_, flow) in schedule {
+                let f = floor(input, flow.definition.as_deref());
+                let to = match f.tagged {
+                    true => &mut floors.tagged,
+                    false => &mut floors.untagged,
+                };
+                *to = (*to).max(f.m);
+            }
+        }
+        floors
+    }
+
     /// The input observations the leader enters at `apply_ns`, from the
     /// engines' input records ([`crate::contact::Contact::input_records`])
     /// when `engines` engine voters are counted:
@@ -825,6 +876,7 @@ mod tests {
                 m: 20 * MS,
                 ..FLOOR
             }),
+            Floors::default(),
             |_| true,
             0,
         );
@@ -835,12 +887,12 @@ mod tests {
             m: 20 * MS,
             ..FLOOR
         };
-        let wm = t.observe(Some(current), &late(both), |_| true, 0);
+        let wm = t.observe(Some(current), &late(both), Floors::default(), |_| true, 0);
         assert_eq!(
             wm.to.map(|t| (t.m, t.d, t.w)),
             Some((12 * MS, 2 * MS, 18 * MS))
         );
-        let at_cap = t.observe(wm.to, &late(both), |_| true, 0);
+        let at_cap = t.observe(wm.to, &late(both), Floors::default(), |_| true, 0);
         assert_eq!((at_cap.to, at_cap.capped), (None, true));
         let within = t.observe(
             Some(current),
@@ -848,6 +900,7 @@ mod tests {
                 m: 14 * MS,
                 ..FLOOR
             }),
+            Floors::default(),
             |_| true,
             0,
         );
@@ -870,7 +923,7 @@ mod tests {
             m: 20 * MS,
             ..FLOOR
         };
-        let o = t.observe(Some(current), &[(1, both)], |_| true, 0);
+        let o = t.observe(Some(current), &[(1, both)], Floors::default(), |_| true, 0);
         assert!(o.capped);
         assert_eq!(o.to.map(|t| (t.m, t.w)), Some((4 * MS, 18 * MS)));
     }
@@ -900,7 +953,7 @@ mod tests {
     #[test]
     fn the_first_timing_is_the_floor() {
         let mut t = Timings::new(FLOOR, TAU, true, Y);
-        let first = t.observe(None, &[], |_| true, 0);
+        let first = t.observe(None, &[], Floors::default(), |_| true, 0);
         assert_eq!(first.to, derive(FLOOR, TAU, true));
     }
 
@@ -917,15 +970,24 @@ mod tests {
                 ..FLOOR
             },
         )];
-        let raised = t.observe(Some(current), &high, |_| true, 0).to.unwrap();
+        let raised = t
+            .observe(Some(current), &high, Floors::default(), |_| true, 0)
+            .to
+            .unwrap();
         assert_eq!(raised.w, 12 * MS);
         let low = [(1, Requirement { w: MS, ..FLOOR })];
         let unchanged = Observation::default();
-        assert_eq!(t.observe(Some(raised), &low, |_| true, MS), unchanged);
+        assert_eq!(
+            t.observe(Some(raised), &low, Floors::default(), |_| true, MS),
+            unchanged
+        );
         let before = MS + STABLE_NS - 1;
-        assert_eq!(t.observe(Some(raised), &low, |_| true, before), unchanged);
+        assert_eq!(
+            t.observe(Some(raised), &low, Floors::default(), |_| true, before),
+            unchanged
+        );
         let after = MS + STABLE_NS;
-        let lowered = t.observe(Some(raised), &low, |_| true, after);
+        let lowered = t.observe(Some(raised), &low, Floors::default(), |_| true, after);
         assert_eq!(lowered.to, Some(current));
     }
 
@@ -940,7 +1002,10 @@ mod tests {
             exceeds: vec![2],
             capped: false,
         };
-        assert_eq!(t.observe(Some(current), &high, fits, 0), refused);
+        assert_eq!(
+            t.observe(Some(current), &high, Floors::default(), fits, 0),
+            refused
+        );
         // No timing at all: a margin past the arrival windows' span.
         let unbounded = [(
             2,
@@ -949,7 +1014,10 @@ mod tests {
                 ..FLOOR
             },
         )];
-        assert_eq!(t.observe(Some(current), &unbounded, |_| true, 0), refused);
+        assert_eq!(
+            t.observe(Some(current), &unbounded, Floors::default(), |_| true, 0),
+            refused
+        );
     }
 
     // 1 requires w = 12 ms, which fits, 3 requires 30 ms, which does not:
@@ -976,9 +1044,119 @@ mod tests {
             ),
             (2, FLOOR),
         ];
-        let seen = t.observe(Some(current), &required, fits, 0);
+        let seen = t.observe(Some(current), &required, Floors::default(), fits, 0);
         assert_eq!(seen.to.map(|t| t.w), Some(12 * MS));
         assert_eq!(seen.exceeds, [3]);
+    }
+
+    // At the floor M + D + w is 22 ms and the allowance lets it reach
+    // 32 ms, so M may rise to 14 ms. A committed flow's floor raises M at
+    // once, up to there: past it the rest is refused and counted when the
+    // floor is the upstream's published write lateness, uncounted when it
+    // is the booking's or the default.
+    #[test]
+    fn a_committed_input_flow_raises_m_to_its_floor_up_to_the_allowance() {
+        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let current = derive(FLOOR, TAU, true).unwrap();
+        let mut seen = |floors| t.observe(Some(current), &[(1, FLOOR)], floors, |_| true, 0);
+        let tagged = |m| Floors {
+            tagged: m,
+            untagged: 0,
+        };
+        let within = seen(tagged(12 * MS));
+        assert_eq!(
+            (within.to.map(|t| t.m), within.capped),
+            (Some(12 * MS), false)
+        );
+        let past = seen(tagged(20 * MS));
+        assert_eq!((past.to.map(|t| t.m), past.capped), (Some(14 * MS), true));
+        let untagged = seen(Floors {
+            tagged: 0,
+            untagged: 20 * MS,
+        });
+        assert_eq!(
+            (untagged.to.map(|t| t.m), untagged.capped),
+            (Some(14 * MS), false)
+        );
+        let both = seen(Floors {
+            tagged: 20 * MS,
+            untagged: 20 * MS,
+        });
+        assert!(both.capped);
+    }
+
+    // An engine's arrival raised M to 13 ms; once every engine needs only
+    // the floor for 300 s M is lowered, but not below a committed flow's
+    // floor of 9 ms, and a floor at the M in force cancels the lowering.
+    #[test]
+    fn a_lowering_stops_at_the_floor_of_a_committed_flow() {
+        let mut t = Timings::new(FLOOR, TAU, true, Y);
+        let current = derive(FLOOR, TAU, true).unwrap();
+        let late = [(
+            1,
+            Requirement {
+                m: 13 * MS,
+                ..FLOOR
+            },
+        )];
+        let raised = t.observe(Some(current), &late, Floors::default(), |_| true, 0);
+        let raised = raised.to.unwrap();
+        let floors = |m| Floors {
+            tagged: m,
+            untagged: 0,
+        };
+        let mut lower = |m, now| {
+            t.observe(Some(raised), &[(1, FLOOR)], floors(m), |_| true, now)
+                .to
+        };
+        assert_eq!(lower(9 * MS, MS), None);
+        let lowered = lower(9 * MS, MS + STABLE_NS).map(|t| t.m);
+        assert_eq!(lowered, Some(9 * MS));
+        assert_eq!(lower(13 * MS, 2 * MS), None);
+        assert_eq!(lower(13 * MS, 2 * MS + STABLE_NS), None, "cancelled");
+    }
+
+    // Every flow kept counts, the one in force and one scheduled after it,
+    // and a flow entered with its digest alone reaches the rule without a
+    // definition.
+    #[test]
+    fn the_floors_are_the_largest_of_every_committed_flow() {
+        let mut o = Observed::default();
+        let flow = |input, definition: Option<&str>, apply_ns| Body::InputFlow {
+            input,
+            digest: 1,
+            definition: definition.map(str::to_owned),
+            apply_ns,
+        };
+        o.apply(&flow(0, Some("30"), 0));
+        o.apply(&flow(0, Some("50"), 10 * MS));
+        o.apply(&flow(1, None, 0));
+        o.apply(&flow(2, Some("untagged"), 0));
+        let rule = |input: u16, def: Option<&str>| match def.map(str::parse::<u64>) {
+            Some(Ok(ms)) => Floor {
+                m: ms * MS,
+                tagged: true,
+            },
+            Some(Err(_)) => Floor {
+                m: 7 * MS,
+                tagged: false,
+            },
+            None => Floor {
+                m: u64::from(input) * MS,
+                tagged: false,
+            },
+        };
+        assert_eq!(
+            o.floors(rule),
+            Floors {
+                tagged: 50 * MS,
+                untagged: 7 * MS,
+            }
+        );
+        o.prune(10 * MS);
+        o.apply(&flow(0, Some("20"), 20 * MS));
+        o.prune(20 * MS);
+        assert_eq!(o.floors(rule).tagged, 20 * MS, "pruned");
     }
 
     // W_U 50 + m 1 + q 2 + 2g 4 + J_w 0.2 + 2 = 59.2 ms; an ordered merge
@@ -986,12 +1164,17 @@ mod tests {
     #[test]
     fn the_margin_floor_sums_its_terms() {
         let mut u = Upstream {
-            w: 50 * MS,
+            w: 50_000_000,
             mirror: MS,
             publish: 2 * MS,
             ..Upstream::default()
         };
         assert_eq!(margin_floor(&u, 2 * MS, MS / 5), Some(59 * MS + MS / 5));
+        // An upstream written ahead publishes a negative W, which lowers
+        // the floor, never below 0.
+        let ahead = |w| margin_floor(&Upstream { w, ..u }, 2 * MS, MS / 5);
+        assert_eq!(ahead(-5_000_000), Some(4 * MS + MS / 5));
+        assert_eq!(ahead(-20_000_000), Some(0));
         u.ordered_tolerance = Some(20 * MS);
         u.skew = Some((3, TAU));
         assert_eq!(margin_floor(&u, 2 * MS, MS / 5), Some(119 * MS + MS / 5));
