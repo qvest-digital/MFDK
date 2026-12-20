@@ -10,7 +10,7 @@
 //! ```
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -161,6 +161,9 @@ pub struct Obs {
     outputs: Vec<Output>,
     reopens: Vec<Counter>,
     inputs: Vec<Input>,
+    /// Input changes not yet in force, in the order queued: input, state
+    /// and the tick they apply from.
+    changes: Mutex<VecDeque<(usize, InputState, u64)>>,
     replica: Option<Replica>,
     steps: Counter,
     telemetry_dropped: Counter,
@@ -367,6 +370,7 @@ impl Obs {
             outputs,
             reopens,
             inputs,
+            changes: Mutex::default(),
             replica,
             steps: r.counter("mfdk_clock_steps_total", &[]),
             telemetry_dropped: r.counter("mfdk_telemetry_dropped_total", &[]),
@@ -566,10 +570,31 @@ impl Obs {
         }
     }
 
+    /// Input `input` is in `state` from tick `from` on: its state moves
+    /// once a tick from `from` on is reported, so a dropped report delays
+    /// it to the next.
+    pub fn input_change(&self, input: usize, state: InputState, from: u64) {
+        let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        changes.push_back((input, state, from));
+    }
+
     /// Takes one of the lane's reports.
     pub fn report(&self, report: &Report) {
         match *report {
-            Report::Tick { fate, .. } => {
+            Report::Tick { tick, fate, .. } => {
+                let mut changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some(&(input, state, _)) = changes.front().filter(|c| c.2 <= tick) {
+                    changes.pop_front();
+                    if let Some(i) = self.inputs.get(input) {
+                        i.state.set(match state {
+                            InputState::Live => "live",
+                            InputState::Filled(_) => "filled",
+                            InputState::Absent => "refused",
+                            InputState::Unbooked => "unconfigured",
+                        });
+                    }
+                }
+                drop(changes);
                 self.tick_beat.inc();
                 self.health.beat(Beat::Tick);
                 let (outcome, member) = match fate {
@@ -613,16 +638,6 @@ impl Obs {
             Report::Foreign { output, .. } => {
                 if let Some(o) = self.outputs.get(output) {
                     o.member.set("stopped");
-                }
-            }
-            Report::Input { input, state } => {
-                if let Some(i) = self.inputs.get(input) {
-                    i.state.set(match state {
-                        InputState::Live => "live",
-                        InputState::Filled(_) => "filled",
-                        InputState::Absent => "refused",
-                        InputState::Unbooked => "unconfigured",
-                    });
                 }
             }
             Report::Reopen { input } => {
@@ -1317,10 +1332,19 @@ mod tests {
             // An input's state moves when the lane takes its change, not
             // before.
             assert_eq!(status["inputs"][0]["state"], "live");
-            o.report(&Report::Input {
-                input: 0,
-                state: InputState::Absent,
-            });
+            let at = |tick| Report::Tick {
+                tick,
+                fate: Fate::Committed,
+                digest: 0,
+            };
+            o.input_change(0, InputState::Absent, 5);
+            o.report(&at(4));
+            o.publish_status(true, Some(clock), 0, (false, true));
+            let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
+            let status: Value = serde_json::from_slice(&page.body).unwrap();
+            assert_eq!(status["inputs"][0]["state"], "live");
+            // Tick 5's report dropped, tick 6's moves it.
+            o.report(&at(6));
             o.publish_status(true, Some(clock), 0, (false, true));
             let page = (o.health.clone().routes(o.registry.clone()))("/status").unwrap();
             let status: Value = serde_json::from_slice(&page.body).unwrap();

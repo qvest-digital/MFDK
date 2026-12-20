@@ -431,17 +431,11 @@ fn two_replicas_read_one_input_alike() {
         );
         assert_eq!(stopped, Stop::Stopped);
         let mut digests = vec![];
-        // Each state the lane took, with the newest tick reported before.
-        let mut taken = vec![];
         while let Some(report) = reports.pop() {
-            match report {
-                Report::Tick { tick, fate, digest } if tick <= first + 8 => {
-                    digests.push((tick - first, digest != 0, fate));
-                }
-                Report::Input { input, state } => {
-                    taken.push((digests.last().map(|d| d.0), input, state));
-                }
-                _ => {}
+            if let Report::Tick { tick, fate, digest } = report
+                && tick <= first + 8
+            {
+                digests.push((tick - first, digest != 0, fate));
             }
         }
         let r = domain
@@ -452,19 +446,13 @@ fn two_replicas_read_one_input_alike() {
         let written: Vec<Option<Vec<u8>>> = (first..first + 9)
             .map(|i| r.grain(i).ok().map(|g| g.payload.to_vec()))
             .collect();
-        runs.push((seen, digests, written, taken));
+        runs.push((seen, digests, written));
     }
-    let (seen, digests, written, taken) = &runs[0];
+    let (seen, digests, written) = &runs[0];
     assert_eq!(runs[1], runs[0], "the replicas differ");
     let states: Vec<_> = seen.iter().map(|s| (s.0, s.1, (s.3).0)).collect();
     let (live, down) = (InputState::Live, InputState::Filled(Fill::Constant));
     let absent = InputState::Absent;
-    // The lane reports a state at the tick it takes it, after the tick
-    // before, though the feeder held every change from the start.
-    assert_eq!(
-        *taken,
-        [(Some(2), 0, down), (Some(4), 0, absent), (Some(6), 0, live)]
-    );
     assert_eq!(
         states,
         [

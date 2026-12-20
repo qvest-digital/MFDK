@@ -209,6 +209,9 @@ impl InputChanges {
             if state == *last_state && flow == *last_flow {
                 continue;
             }
+            if let Some(o) = crate::obs::get() {
+                o.input_change(i, state, k);
+            }
             self.pending.push_back(Change {
                 from: k,
                 input: i,
