@@ -1105,11 +1105,11 @@ where
     };
     // A singleton's replacement takes its starting values from the
     // bootstrap marker, as a replica's later start takes them from the log.
-    let (m, singleton_default) = match &replica {
-        Some((_, t)) => (t.m, Vec::new()),
+    let (m, singleton_default, singleton_first) = match &replica {
+        Some((_, t)) => (t.m, Vec::new(), false),
         None => {
-            let s = replica::singleton_starting(starting_values, |n| env::var(n).ok())?;
-            (s.timing.m, s.default_floor)
+            let (s, first) = replica::singleton_starting(starting_values, |n| env::var(n).ok())?;
+            (s.timing.m, s.default_floor, first)
         }
     };
     // A class-3 replica copies its state for a peer's core request, a
@@ -1309,8 +1309,8 @@ where
             obs.health.start(0);
             let waits = match (&replica, &single) {
                 (Some((r, _)), _) => r.first_start,
-                (None, Some(s)) => s.first_start,
-                (None, None) => true,
+                (None, Some(s)) => singleton_first && s.first_start,
+                (None, None) => singleton_first,
             };
             let waits = waits.then_some(started);
             let wait = AtomicBool::new(false);
