@@ -1143,22 +1143,15 @@ where
         Some(_) => Profile::Replicated,
         None => Profile::Singleton,
     };
-    // The leader's copy of the schedule has the margin its hold cap counts.
-    let (mut schedule, held) = schedules(
-        math,
-        (rate, block, depth),
-        (continuous, profile),
-        timing,
-        &inputs,
-    )
-    .map_err(|e| {
-        Exit::refused(match e {
-            ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
-            ScheduleError::Overflow => {
-                format!("domain {name}: a tick of block {block} does not fit the timeline")
-            }
-        })
-    })?;
+    let mut schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)
+        .map_err(|e| {
+            Exit::refused(match e {
+                ScheduleError::Shape => format!("domain {name}: no schedule at depth {depth}"),
+                ScheduleError::Overflow => {
+                    format!("domain {name}: a tick of block {block} does not fit the timeline")
+                }
+            })
+        })?;
     schedule.allow_raise(raise);
     // A replica starts at the margin in force, which the log raised.
     if let Some((r, _)) = &replica {
@@ -1183,6 +1176,9 @@ where
         .zip(&discrete)
         .map(|(output, grain)| Splice::new(output, tick_rate, block, !grain))
         .collect();
+    // The leader's copy, which gives each tick's instants: set up as the
+    // lane's is, its margin moved to each entry's.
+    let led = schedule;
     let single_seen = std::sync::Mutex::default();
     let seen_store = replica.as_ref().map_or(&single_seen, |(r, _)| &r.seen);
     // A singleton's log of one: its journal, replayed here, and the command
@@ -1325,10 +1321,10 @@ where
                     )
                 });
                 if let Some((r, t)) = r {
-                    let (held, splices, followed) = (&held, &splices, &followed);
+                    let (led, splices, followed) = (&led, &splices, &followed);
                     let leading: (_, _, &[u16], Passes<'_>) =
                         (tick_rate, t.lead_min(), followed, &passes);
-                    s.spawn(move || r.lead(held, splices, leading, wait));
+                    s.spawn(move || r.lead(led, splices, leading, wait));
                 }
                 let owned = |(at, defs): (u64, Vec<&str>)| {
                     (at, defs.into_iter().map(str::to_owned).collect::<Vec<_>>())
@@ -1875,12 +1871,7 @@ where
             let lead_min = t.lead_min();
             let (stop, splices, followed, passes) = (&stop, &splices, &followed, &passes);
             let spawned = control.spawn(s, "leader", move || {
-                r.lead(
-                    &held,
-                    splices,
-                    (tick_rate, lead_min, followed, passes),
-                    stop,
-                )
+                r.lead(&led, splices, (tick_rate, lead_min, followed, passes), stop)
             });
             if let Err(e) = spawned {
                 return e;
@@ -2130,8 +2121,6 @@ where
                     verified[output].foreign.store(true, Ordering::Release);
                 }
                 if let Report::Margin { input, margin } = report {
-                    // The lane raised it, past no overflow.
-                    let _ = schedule.raise_margin(margin);
                     let name = &booking.inputs[input].name;
                     log(
                         events::INPUT_MARGIN,
@@ -2179,8 +2168,9 @@ where
                     json!({"input": name}),
                 );
             }
-            // The lane raised it, and the report saying so may be dropped.
-            let _ = schedule.raise_margin(margin_in_force.load(Ordering::Acquire));
+            // The lane moved it, past no overflow, and a report saying so
+            // may be dropped.
+            let _ = schedule.set_margin(margin_in_force.load(Ordering::Acquire));
             let timing = (
                 schedule.timing(),
                 replica
@@ -2783,19 +2773,6 @@ fn margin(inputs: &[InputSpec], flow_rate: impl Fn(&str) -> Option<Rate>) -> u64
         })
         .max()
         .unwrap_or(0)
-}
-
-/// The lane's schedule at `timing`, and a replicated leader's copy of it at
-/// the margin its hold cap counts ([`replica::Capped`]).
-fn schedules<M: IndexMath + Copy>(
-    math: M,
-    (rate, block, depth): (Rate, u64, u8),
-    (continuous, profile): (bool, Profile),
-    timing: Timing,
-    inputs: &[InputSpec],
-) -> Result<(Schedule<M>, replica::Capped<M>), ScheduleError> {
-    let schedule = Schedule::new(math, rate, block, depth, continuous, profile, timing)?;
-    Ok((schedule, replica::Capped::new(schedule, inputs, block)?))
 }
 
 /// A process's `/readyz`: ready once it was ready and, a replica, in
@@ -3935,80 +3912,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(margin(&mic, |_| None), 0);
-    }
-
-    // A replicated leader's hold cap counts each audio input at the largest
-    // margin any flow rate gives it, two 20 ms ticks here: a replica whose
-    // flow is absent at start, and which starts with a smaller M, caps
-    // where one with the flow caps, and neither before its own due.
-    #[test]
-    fn the_hold_cap_does_not_move_when_a_flow_is_absent_at_start() {
-        let fifty = Rate::new(50, 1).unwrap();
-        let mic = inputs(
-            &ported(),
-            &resolved(&ported()),
-            &[booked("mic-0", 2)],
-            fifty,
-            planned,
-            content,
-        )
-        .unwrap();
-        let dues = |m: u64| {
-            let timing = Timing {
-                margin: m,
-                hold: 0,
-                window: 0,
-                compute: 0,
-                jitter: 0,
-            };
-            let shape = (false, Profile::Replicated);
-            let (lane, leader) = schedules(Harness, (fifty, 1, 1), shape, timing, &mic).unwrap();
-            (
-                lane.times(10).unwrap().due,
-                leader.schedule().times(10).unwrap().due,
-            )
-        };
-        let (absent, present) = (margin(&mic, |_| None), margin(&mic, khz48));
-        assert_eq!((absent, present), (0, 12_000_000));
-        assert_eq!(dues(absent).1, dues(present).1);
-        assert_eq!(dues(present).1, dues(present).0 + 28_000_000);
-    }
-
-    // The cap counts two ticks in one division, as the lane counts two
-    // periods: at 30000/1001 a tick is 33 366 666.67 ns, and twice the
-    // tick rounded down would cap a leader without the flow 1 ns before
-    // the due of a voter whose flow runs at the domain's rate.
-    #[test]
-    fn the_hold_cap_counts_two_ticks_as_the_lane_does() {
-        let rate = Rate::new(30000, 1001).unwrap();
-        let mic = inputs(
-            &ported(),
-            &resolved(&ported()),
-            &[booked("mic-0", 2)],
-            rate,
-            planned,
-            content,
-        )
-        .unwrap();
-        let schedules = |m: u64| {
-            let timing = Timing {
-                margin: m,
-                hold: 0,
-                window: 0,
-                compute: 0,
-                jitter: 0,
-            };
-            let shape = (false, Profile::Replicated);
-            schedules(Harness, (rate, 1, 1), shape, timing, &mic).unwrap()
-        };
-        let with_flow = mic[0].margin(rate);
-        assert_eq!(with_flow, 66_733_333);
-        let (_, leader) = schedules(0);
-        let (voter, _) = schedules(with_flow);
-        assert_eq!(
-            leader.schedule().times(10).unwrap().due,
-            voter.times(10).unwrap().due
-        );
     }
 
     // A replica's withheld tick is written INVALID, so it does not count as

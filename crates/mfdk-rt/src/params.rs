@@ -11,7 +11,9 @@
 //!
 //! The committed state of each input travels the same way: the reducer
 //! pushes a [`Change`] from the first tick it applies to before it covers
-//! that tick, so a covered tick finds every change in force at it.
+//! that tick, so a covered tick finds every change in force at it. So
+//! does a replicated set's margin M, as a [`Margin`] from the first tick
+//! a timing entry applies to.
 
 use std::mem;
 use std::sync::Arc;
@@ -56,6 +58,13 @@ pub struct Change {
     pub flow: Option<Flow>,
 }
 
+/// The set's margin M in force from tick `from` on, in ns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Margin {
+    pub from: u64,
+    pub margin: u64,
+}
+
 /// The flow the set committed for an input, as this replica holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Flow {
@@ -79,12 +88,12 @@ pub enum Refused<P> {
 
 /// Why a change was not pushed; the change comes back.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Unpushed {
+pub enum Unpushed<C = Change> {
     /// The change ring is full.
-    Busy(Change),
+    Busy(C),
     /// The params already cover its first tick, which a replica may have
     /// computed without it: replicas would take it at different ticks.
-    Covered(Change),
+    Covered(C),
 }
 
 /// What both ends share, each value on a line of its own.
@@ -99,6 +108,7 @@ struct Shared {
 pub struct Feeder<P> {
     slots: Producer<Slot<P>>,
     changes: Producer<Change>,
+    margins: Producer<Margin>,
     returns: Consumer<Box<P>>,
     shared: Arc<Shared>,
 }
@@ -108,6 +118,8 @@ pub struct Taker<P> {
     slots: Consumer<Slot<P>>,
     changes: Consumer<Change>,
     next_change: Option<Change>,
+    margins: Consumer<Margin>,
+    next_margin: Option<Margin>,
     returns: Producer<Box<P>>,
     shared: Arc<Shared>,
     next: Option<Slot<P>>,
@@ -121,6 +133,7 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
     let (slots_tx, slots_rx) = ring(PENDING);
     let (returns_tx, returns_rx) = ring(PENDING);
     let (changes_tx, changes_rx) = ring(PENDING);
+    let (margins_tx, margins_rx) = ring(PENDING);
     let shared = Arc::new(Shared {
         covered: Padded(AtomicU64::new(0)),
         leaked: Padded(AtomicU64::new(0)),
@@ -128,6 +141,7 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
     let feeder = Feeder {
         slots: slots_tx,
         changes: changes_tx,
+        margins: margins_tx,
         returns: returns_rx,
         shared: shared.clone(),
     };
@@ -135,6 +149,8 @@ pub fn feed<P>() -> (Feeder<P>, Taker<P>) {
         slots: slots_rx,
         changes: changes_rx,
         next_change: None,
+        margins: margins_rx,
+        next_margin: None,
         returns: returns_tx,
         shared,
         next: None,
@@ -163,6 +179,14 @@ impl<P> Feeder<P> {
             return Err(Unpushed::Covered(change));
         }
         self.changes.push(change).map_err(Unpushed::Busy)
+    }
+
+    /// Pushes the margin `change`, as [`Feeder::change`] does an input's.
+    pub fn margin(&mut self, change: Margin) -> Result<(), Unpushed<Margin>> {
+        if change.from < self.shared.covered.0.load(Ordering::Relaxed) {
+            return Err(Unpushed::Covered(change));
+        }
+        self.margins.push(change).map_err(Unpushed::Busy)
     }
 
     /// Declares the params of every tick below `tick` final: every slot
@@ -232,6 +256,24 @@ impl<P> Taker<P> {
             self.next_change = Some(next);
             None
         }
+    }
+
+    /// The margin in force at tick `k`, once the params cover k, if a
+    /// change from k or earlier came out since the last call: the last of
+    /// them.
+    pub fn margin(&mut self, k: u64) -> Option<u64> {
+        if self.shared.covered.0.load(Ordering::Acquire) <= k {
+            return None;
+        }
+        let mut margin = None;
+        while let Some(next) = self.next_margin.take().or_else(|| self.margins.pop()) {
+            if next.from > k {
+                self.next_margin = Some(next);
+                break;
+            }
+            margin = Some(next.margin);
+        }
+        margin
     }
 }
 
@@ -316,6 +358,28 @@ mod tests {
         }
         let full = change(PENDING as u64 + 8, InputState::Live);
         assert_eq!(tx.change(full.clone()), Err(Unpushed::Busy(full)));
+    }
+
+    // A margin change waits for the params to cover its tick; a tick takes
+    // the last one from it or earlier, and one from a tick already covered
+    // comes back.
+    #[test]
+    fn a_margin_change_comes_out_once_its_tick_is_covered() {
+        let (mut tx, mut rx) = feed::<u32>();
+        let margin = |from, margin| Margin { from, margin };
+        for change in [margin(3, 30), margin(4, 40), margin(6, 20)] {
+            assert!(tx.margin(change).is_ok());
+        }
+        assert_eq!(rx.margin(4), None, "not covered");
+        tx.cover(5);
+        assert_eq!(rx.margin(2), None, "from 3 on");
+        assert_eq!(rx.margin(4), Some(40));
+        assert_eq!(rx.margin(4), None, "taken");
+        tx.cover(7);
+        assert_eq!(rx.margin(5), None);
+        assert_eq!(rx.margin(6), Some(20));
+        let behind = margin(6, 10);
+        assert_eq!(tx.margin(behind), Err(Unpushed::Covered(behind)));
     }
 
     #[test]

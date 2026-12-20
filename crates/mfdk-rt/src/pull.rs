@@ -149,8 +149,8 @@ fn guard<M: IndexMath + Copy>(
     let singleton = schedule.profile() == Profile::Singleton;
     while !done.load(Ordering::Acquire) {
         let mut schedule = *schedule;
-        // Raised as far as the lane raised it, which a lane checked.
-        let _ = schedule.raise_margin(margin.load(Ordering::Acquire));
+        // At the margin the lane has in force, which the lane checked.
+        let _ = schedule.set_margin(margin.load(Ordering::Acquire));
         let now = clock::wake(watch.as_deref_mut(), clock);
         let mut wake = u64::MAX;
         for output in outputs {
@@ -200,8 +200,8 @@ fn commit<M: IndexMath + Copy>(
     let singleton = schedule.profile() == Profile::Singleton;
     while !done.load(Ordering::Acquire) {
         let mut schedule = *schedule;
-        // Raised as far as the lane raised it, which a lane checked.
-        let _ = schedule.raise_margin(margin.load(Ordering::Acquire));
+        // At the margin the lane has in force, which the lane checked.
+        let _ = schedule.set_margin(margin.load(Ordering::Acquire));
         let now = clock::wake(watch.as_deref_mut(), clock);
         // Every output's token passes on this thread alone, together.
         let k = outputs[0].token.turn();
@@ -309,6 +309,7 @@ impl<'d, 'l, P, M: IndexMath, C: Clock> Puller<'_, 'd, 'l, P, M, C> {
             }
             let lane = &mut *self.lane;
             let now = self.clock.now();
+            lane.follow_margin();
             match lane.schedule.next(lane.next, now) {
                 None => return Err(Stop::Timeline),
                 // A period at most, so a backward step idles a period at a

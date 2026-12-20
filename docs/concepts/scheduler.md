@@ -121,6 +121,21 @@ may have computed that tick without it, and a full ring `Busy`. Once
 tick k's params are taken, the lane takes every change from k or
 earlier, so `process` sees the state in force at the tick's index.
 
+The set's margin M travels on a ring of its own the same way: a
+`Margin` names M and the first tick it applies to, the M of the
+timing entry in force at that tick's start, and the reducer
+pushes it before it covers that tick. Before it waits for tick k, the
+lane takes every margin change from k or earlier once the params cover
+k, so k and every later tick are due at that M, and the pull host's
+clock thread reads it from the lane. A replicated lane so runs at the
+log's M from its first tick, below its own floor too. A tick its params
+do not cover yet when it is due under the M before is not computed at
+once: the hard-rt host polls for them and takes the margin then, and
+the pull host hands the tick out and runs it at the instants of the M
+before once they cover it. The leader lowers M by at most one tick an
+entry, so the ticks a lowering brings due at once stay within the
+catch-up budget.
+
 The writer token of an output names a tick and its holder, the thread
 that runs `process` or the clock thread. Each claims the tick by
 compare-and-swap; the holder releases it to the next tick after its

@@ -92,6 +92,7 @@ pub fn run_step<P, M: IndexMath>(
             step.settled(tick, next);
             continue;
         }
+        lane.follow_margin();
         let next = match lane.schedule.next(lane.next, now) {
             None => return Stop::Timeline,
             Some(next) => next,

@@ -212,8 +212,3 @@ input observation -----------^                        |
 The directory is the pod's `emptyDir` on disk, or the claim of a
 `persistent` profile. An `emptyDir` lives as long as the pod: a container
 restart replays the journal, a pod replacement starts empty.
-
-## Not done yet
-
-- The lane's schedule does not follow timing entries; the contact
-  core's timing does, and so does each later apply deadline.

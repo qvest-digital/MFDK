@@ -287,7 +287,7 @@ to every one the set's checks still allow on top of those taken. An
 engine whose requirement they do not allow cannot take part and is
 alarmed; the others' raises enter without it. A value is lowered only
 after the requirement stayed below it for 300 s, never below the
-floor. D is `min(10 ms, tau - w)` for video and 10 ms for audio; the
+floor, and M by at most one tick an entry. D is `min(10 ms, tau - w)` for video and 10 ms for audio; the
 lead cap is `max(50 ms, c + w + 2g + M + tau)` in whole ticks, at least
 two, with `c = 4 ms`. A `Timing` entry applies from its apply point once
 the voter holds it in time.

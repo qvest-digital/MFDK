@@ -7,9 +7,9 @@
 //! The leader enters the largest requirement at once, bounded by the
 //! checks the set started with, and lowers a value only after the
 //! requirement stayed below it for [`STABLE_NS`], never below the floor
-//! the descriptor gives. An engine requiring more than the checks allow
-//! cannot take part and is alarmed; the others' requirements are entered
-//! without it. Input liveness, an input's readable history and its flow
+//! the descriptor gives, and M by at most one tick at a time. An engine
+//! requiring more than the checks allow cannot take part and is alarmed;
+//! the others' requirements are entered without it. Input liveness, an input's readable history and its flow
 //! are aggregates of the same reports. Each takes effect from its entry's
 //! apply point.
 
@@ -289,7 +289,10 @@ impl Timings {
                 None
             } else {
                 self.lower_since = None;
-                derive(target)
+                // M falls one tick at a time: the ticks a lowering brings
+                // due at once stay within every lane's catch-up budget.
+                let m = target.m.max(held.m.saturating_sub(self.tau));
+                derive(Requirement { m, ..target })
             }
         };
         Observation {
@@ -1016,6 +1019,68 @@ mod tests {
         let after = MS + STABLE_NS;
         let lowered = t.observe(Some(raised), &low, Floors::default(), |_| true, after);
         assert_eq!(lowered.to, Some(current));
+    }
+
+    // A lowering of M by more than a tick enters one tick at a time, each
+    // after the requirement held below it for 300 s: a lane computes the
+    // ticks a lowering brings due at once back to back, and one tick of
+    // them is within any lane's catch-up budget.
+    #[test]
+    fn a_lowering_of_the_margin_enters_one_tick_at_a_time() {
+        let mut t = Timings::new(FLOOR, TAU, true, 100 * MS);
+        let floor = derive(FLOOR, TAU, true).unwrap();
+        let high = [(
+            1,
+            Requirement {
+                m: FLOOR.m + 2 * TAU + MS,
+                ..FLOOR
+            },
+        )];
+        let raised = t
+            .observe(Some(floor), &high, Floors::default(), |_| true, 0)
+            .to
+            .unwrap();
+        assert_eq!(raised.m, FLOOR.m + 2 * TAU + MS);
+        let low = [(1, FLOOR)];
+        let mut current = raised;
+        let mut steps = Vec::new();
+        for step in 0..4 {
+            assert_eq!(
+                t.observe(
+                    Some(current),
+                    &low,
+                    Floors::default(),
+                    |_| true,
+                    step * STABLE_NS
+                )
+                .to,
+                None
+            );
+            let to = t.observe(
+                Some(current),
+                &low,
+                Floors::default(),
+                |_| true,
+                (step + 1) * STABLE_NS - 1,
+            );
+            assert_eq!(to.to, None, "before 300 s");
+            if let Some(to) = t
+                .observe(
+                    Some(current),
+                    &low,
+                    Floors::default(),
+                    |_| true,
+                    (step + 1) * STABLE_NS,
+                )
+                .to
+            {
+                steps.push(to.m);
+                current = to;
+            }
+        }
+        let m = FLOOR.m;
+        assert_eq!(steps, [m + TAU + MS, m + MS, m]);
+        assert_eq!(current, floor);
     }
 
     #[test]
