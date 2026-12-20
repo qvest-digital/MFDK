@@ -80,7 +80,9 @@ A changed or dropped command needs a major version: a higher major
 version, or below 1.0.0 a higher minor version. Without one
 `mfdk-compare` exits 1 and the release stops before anything is pushed.
 A new command needs none. [`mfdk check`](check.md) holds a branch to
-the same rule against its package version. Without a previous release,
+the same rule against its package version, or with `--breaking`, which a
+scaffold's CI passes for a `!` in the pull request's title or in a
+commit subject since the last `v*` tag, accepts the change. Without a previous release,
 or without a descriptor at its tag, nothing is compared and `change` is
 empty.
 

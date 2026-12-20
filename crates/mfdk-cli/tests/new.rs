@@ -487,3 +487,65 @@ fn a_scaffold_passes_its_checks_and_runs_as_a_singleton() {
     let _ = fs::remove_dir_all(&booking);
     assert_eq!(code, Some(0), "a SIGTERM ends it clean");
 }
+
+/// The scaffold CI's `breaking` step, the lines of its `run` block.
+fn breaking_step() -> String {
+    let ci = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/rust/.github/workflows/ci.yml"),
+    )
+    .unwrap();
+    let step = &ci[ci.find("- id: breaking").expect("a breaking step")..];
+    let run = &step[step.find("run: |\n").unwrap() + "run: |\n".len()..];
+    run.lines()
+        .take_while(|l| l.starts_with("          ") || l.is_empty())
+        .take_while(|l| !l.is_empty())
+        .map(|l| format!("{}\n", &l[10..]))
+        .collect()
+}
+
+// The CI marks a change breaking for a `!` in the title or in a subject
+// since the last v* tag, and not for one before it.
+#[test]
+fn the_scaffold_ci_marks_a_change_breaking_by_its_title_or_its_subjects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, config) = (tmp.path().join("repo"), tmp.path().join("gitconfig"));
+    fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let commit = |subject: &str| git(&["commit", "-q", "--allow-empty", "-m", subject]);
+    let flag = |title: &str| {
+        let output = tmp.path().join("output");
+        fs::write(&output, "").unwrap();
+        let out = Command::new("bash")
+            .args(["-c", &breaking_step()])
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GITHUB_WORKSPACE", &repo)
+            .env("GITHUB_OUTPUT", &output)
+            .env("TITLE", title)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::read_to_string(&output).unwrap()
+    };
+    git(&["init", "-q"]);
+    commit("feat!: drop a command of the first release");
+    git(&["tag", "v1.0.0"]);
+    commit("fix: a fix");
+    assert_eq!(flag("feat: a feature"), "");
+    assert_eq!(flag("feat(api)!: drop hold"), "flag=--breaking\n");
+    commit("feat(api)!: drop hold");
+    assert_eq!(flag("fix: another fix"), "flag=--breaking\n");
+}

@@ -241,6 +241,13 @@ fn a_change_since_the_release_fails_the_keys_and_a_major_version_passes_the_comm
     assert_eq!(status, "fail");
     assert!(reason.starts_with("unintended change"), "{reason}");
 
+    // A change marked breaking passes the commands at the same version.
+    let (_, report) = check(dir, &["--breaking"]);
+    assert_eq!(
+        result(&report, "keys", Some("MFDK-KEY-003")),
+        ("pass", "against v0.1.0, marked breaking")
+    );
+
     // Below 1.0.0 a minor version is a major one.
     let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
     write(

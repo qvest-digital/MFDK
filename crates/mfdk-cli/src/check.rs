@@ -89,6 +89,9 @@ pub struct Options {
     require: Vec<Step>,
     json: bool,
     base: Option<String>,
+    /// The change is marked breaking, as a `!` in a pull request's title
+    /// marks it for release-please.
+    breaking: bool,
     manifest: PathBuf,
     /// The reports of each CI cell, to check against each other.
     merge: Vec<PathBuf>,
@@ -100,6 +103,7 @@ impl Options {
             require: Vec::new(),
             json: false,
             base: None,
+            breaking: false,
             manifest: "Cargo.toml".into(),
             merge: Vec::new(),
         };
@@ -125,6 +129,7 @@ impl Options {
                     other => return Err(format!("--format is json, not {other}")),
                 },
                 "--base" => options.base = Some(value()?),
+                "--breaking" => options.breaking = true,
                 "--manifest-path" => options.manifest = value()?.into(),
                 "--merge" => merge = true,
                 flag if flag.starts_with('-') => return Err(format!("unknown argument {flag}")),
@@ -337,7 +342,7 @@ fn check(function: &Function, options: &Options) -> Report {
     if built {
         unit(function, &triples, &mut report);
         let rows = golden_step(function, options.base.as_deref(), &mut report);
-        keys(function, rows.as_deref(), &mut report);
+        keys(function, rows.as_deref(), options.breaking, &mut report);
     } else {
         let why = format!("{host} did not build");
         for step in [Step::Unit, Step::Golden, Step::Keys] {
@@ -871,7 +876,7 @@ fn content_changes(native: &[Row], released: &Table) -> (Vec<String>, Vec<String
     (outputs, state)
 }
 
-fn keys(function: &Function, native: Option<&[Row]>, report: &mut Report) {
+fn keys(function: &Function, native: Option<&[Row]>, breaking: bool, report: &mut Report) {
     let step = Step::Keys;
     let ids = ["MFDK-KEY-001", "MFDK-KEY-002", "MFDK-KEY-003"];
     let all = |report: &mut Report, status, reason: &str, observed: &str| {
@@ -946,7 +951,8 @@ fn keys(function: &Function, native: Option<&[Row]>, report: &mut Report) {
         },
     }
     // MFDK-KEY-003: a released command changed or dropped needs a major
-    // version of the package, by the rule of a release's mfdk-compare.
+    // version of the package, by the rule of a release's mfdk-compare,
+    // or a change marked breaking, which release-please bumps to one.
     let tagged = tag.trim_start_matches('v');
     report.push(match (released, now) {
         (Ok(released), Ok(now)) => {
@@ -967,6 +973,12 @@ fn keys(function: &Function, native: Option<&[Row]>, report: &mut Report) {
                     ),
                 ),
                 Some(s) if !s.refused() => Outcome::new(step, Some(ids[2]), Status::Pass, &at),
+                Some(_) if breaking => Outcome::new(
+                    step,
+                    Some(ids[2]),
+                    Status::Pass,
+                    &format!("{at}, marked breaking"),
+                ),
                 Some(s) => Outcome::new(
                     step,
                     Some(ids[2]),
@@ -1087,6 +1099,12 @@ mod tests {
 
     fn outcome(step: Step, status: Status, reason: &str) -> Outcome {
         Outcome::new(step, None, status, reason)
+    }
+
+    #[test]
+    fn breaking_marks_the_change() {
+        assert!(!parse(&[]).unwrap().breaking);
+        assert!(parse(&["--breaking"]).unwrap().breaking);
     }
 
     fn report(required: &[Step], outcomes: &[Outcome]) -> Report {

@@ -5,7 +5,7 @@ result. It runs in the function's checkout with cargo; its golden step
 runs golden mode, which loads libmxl from `/opt/mxl`.
 
 ```
-mfdk check [--require <step>]... [--format json] [--base <ref>]
+mfdk check [--require <step>]... [--format json] [--base <ref>] [--breaking]
            [--manifest-path <Cargo.toml>]
 mfdk check --merge <report.json> <report.json>...
 ```
@@ -32,6 +32,11 @@ flowchart LR
 | budget | not run: `skip` with reason `not_built`. No measured compute time against `compute_us`; the admission check of the declared figure fails `describe`, so the descriptor test | |
 | decisions | the descriptor's provisional marks: `skip` with reason `provisional`, naming each by JSON pointer, while one remains | MFDK-DEC-001 |
 | kind | not run: `skip` with reason `not_built`. No kind suite | |
+
+`--breaking` marks the change breaking, so MFDK-KEY-003 passes a changed
+or dropped command at the same version; a scaffold's CI passes it when
+the pull request's title or a commit subject since the last `v*` tag
+carries the `!` release-please bumps the major version for.
 
 `--base` is the ref whose merge base with HEAD holds the merged rows,
 as for `mfdk bless`: by default `origin/HEAD`, else, in a repository
