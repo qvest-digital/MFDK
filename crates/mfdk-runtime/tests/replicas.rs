@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use mfdk_replica::entry::{Body, Entry};
 use mfdk_replica::exchange::tai_now;
 use mfdk_replica::kube::{Found, Marker, Memory};
 use mfdk_replica::observe::COMMIT_NS;
-use mfdk_replica::report::Ballot;
+use mfdk_replica::report::{Ballot, Names};
 use mfdk_replica::restart::Cause;
 use mfdk_replica::store::{Store, store_bound};
 use mfdk_replica::withhold::Branch;
@@ -684,7 +685,7 @@ fn restarted(r: &Replica) -> Option<Option<mfdk_replica::contact::Timing>> {
 fn again_with(set: &Set, k: u32, marker: Memory) -> Replica {
     let deadline = Instant::now() + STUCK;
     loop {
-        match set.engine_with(k, [7; 32], tai_now, marker.clone()) {
+        match set.engine_with(k, [7; 32], tai_now, marker.clone(), |_| None) {
             Ok(r) => return r,
             Err(e) => assert!(Instant::now() < deadline, "{}", e.message),
         }
@@ -928,7 +929,9 @@ fn slot_0_restarted_before_its_first_timing_waits_for_the_marker() {
     set.starting = read;
     untimed(&mut set);
     let unread = Unread(set.marker.clone(), Default::default());
-    let zero = set.engine_with(0, [7; 32], tai_now, unread).unwrap();
+    let zero = set
+        .engine_with(0, [7; 32], tai_now, unread, |_| None)
+        .unwrap();
     std::thread::sleep(Duration::from_secs(1));
     assert!(timings(&log(&zero)).is_empty(), "entered while unread");
     assert_eq!(first_timings(&zero), [read]);
@@ -995,7 +998,7 @@ fn a_marker_read_that_never_answers_holds_up_no_default_floor_read() {
     let set = Set::new(3, false);
     let marker = Unanswered::default();
     let r = set
-        .engine_with(2, [7; 32], tai_now, marker.clone())
+        .engine_with(2, [7; 32], tai_now, marker.clone(), |_| None)
         .unwrap();
     let (read, floor) = std::sync::mpsc::channel();
     let started = Instant::now();
@@ -1613,9 +1616,48 @@ fn leader(replicas: &[Replica]) -> usize {
         if let Some(k) = led {
             return k;
         }
-        assert!(Instant::now() < deadline, "no replica leads");
+        assert!(
+            Instant::now() < deadline,
+            "no replica leads:\n{}",
+            states(replicas)
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Each replica's raft state, whether it may lead and the exit its log
+/// stopped with, for a test that fails or tries again.
+fn states(replicas: &[Replica]) -> String {
+    let state = |r: &Replica| {
+        let m = r.raft.metrics().borrow().clone();
+        format!(
+            "{}: {:?}, term {}, leader {:?}, vote {:?}, last log {:?}, applied {:?}, group epoch {:?}, may lead {}, stopped {:?}\n",
+            r.id,
+            m.state,
+            m.current_term,
+            m.current_leader,
+            m.vote,
+            m.last_log_index,
+            m.last_applied,
+            r.store.group_epoch(),
+            r.exchange.may_lead(),
+            r.stopped().map(|e| (e.code, e.message)),
+        )
+    };
+    replicas.iter().map(state).collect()
+}
+
+/// Runs `attempt` up to three times while it returns why it showed
+/// nothing: a leader under load can miss the turns a case needs before
+/// its quorum gate shuts. A failure the case shows is never tried again.
+fn retried(attempt: fn() -> Result<(), String>) {
+    for k in 1..=3 {
+        match attempt() {
+            Ok(()) => return,
+            Err(cause) => eprintln!("attempt {k} showed nothing: {cause}"),
+        }
+    }
+    panic!("three attempts showed nothing");
 }
 
 /// Decides ticks past `tick` on every fence until every engine committed
@@ -1809,6 +1851,452 @@ fn engines_scaled_in_are_removed_from_the_voters() {
     for r in replicas {
         r.stop();
     }
+}
+
+/// The voters of `r`'s newest configuration: one set, or the old and the
+/// new half of a joint one.
+fn halves(r: &Replica) -> Vec<BTreeSet<NodeId>> {
+    let m = r.raft.metrics().borrow().clone();
+    m.membership_config.membership().get_joint_config().clone()
+}
+
+// openraft leaves a change in its joint configuration when the leader
+// that began it loses leadership before the second step commits; here
+// the change of the leader to itself alone is dropped after its first
+// step, which leaves the same: a committed joint configuration and no
+// change in flight. The leader completes it to its new half, and the
+// set then grows back to three as at a first start. Left joint, every
+// election and commit needs a majority of both halves.
+#[test]
+fn a_committed_joint_configuration_is_completed() {
+    let set = Set::new(3, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    let uniform = |r: &Replica, voters: &BTreeSet<NodeId>| {
+        let m = r.raft.metrics().borrow().clone();
+        halves(r) == [voters.clone()] && m.last_applied >= *m.membership_config.log_id()
+    };
+    let l = &replicas[leader(&replicas)];
+    let deadline = Instant::now() + STUCK;
+    while !uniform(l, &set.ids()) {
+        assert!(Instant::now() < deadline, "the set never formed uniform");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let alone = BTreeSet::from([l.id]);
+    {
+        // Polled once, the change sends its first step; dropped, it never
+        // sends the second.
+        let change = std::pin::pin!(l.raft.change_membership(alone.clone(), false));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(change.poll(&mut cx).is_pending());
+    }
+    while halves(l) != [set.ids(), alone.clone()] {
+        assert!(Instant::now() < deadline, "never joint: {:?}", halves(l));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (mut was_alone, deadline) = (false, Instant::now() + STUCK);
+    while !(was_alone && replicas.iter().all(|r| uniform(r, &set.ids()))) {
+        assert!(
+            Instant::now() < deadline,
+            "never completed: {:?}",
+            replicas.iter().map(halves).collect::<Vec<_>>()
+        );
+        was_alone |= uniform(l, &alone);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A committed `unknown` Departure has the leader read the API for the
+// StatefulSet's replicas, and here the API holds every answer until the
+// set completed a joint configuration: a turn that waited on the read
+// would leave the set joint. The read stays in flight across turns, the
+// change completes, and the late answer, one engine, scales the departed
+// voter in.
+#[test]
+fn a_joint_configuration_completes_while_the_api_holds_its_answer() {
+    let set = Set::new(3, false);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let released = std::sync::Arc::new(AtomicBool::new(false));
+    let release = released.clone();
+    let answer = move |line: &str| {
+        while !release.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match line {
+            "GET /apis/apps/v1/namespaces/ns/statefulsets/tc" => {
+                let status = r#""updateRevision":"tc-1""#;
+                (
+                    200,
+                    format!(r#"{{"spec":{{"replicas":1}},"status":{{{status}}}}}"#),
+                )
+            }
+            _ => (404, String::new()),
+        }
+    };
+    let dir = set.path("");
+    let (var, requests) = common::api(&dir, &runtime, answer);
+    // Releases the API also when a check fails, so the runtime can stop.
+    let _release = Stop(&released);
+    let replicas: Vec<Replica> = (0..3)
+        .map(|k| {
+            set.engine_with(k, [7; 32], tai_now, set.marker.clone(), &var)
+                .unwrap()
+        })
+        .collect();
+    formed(&replicas, &set.ids());
+    let uniform = |r: &Replica, voters: &BTreeSet<NodeId>| {
+        let m = r.raft.metrics().borrow().clone();
+        halves(r) == [voters.clone()] && m.last_applied >= *m.membership_config.log_id()
+    };
+    let l = leader(&replicas);
+    let deadline = Instant::now() + STUCK;
+    while !uniform(&replicas[l], &set.ids()) {
+        assert!(Instant::now() < deadline, "the set never formed uniform");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Slot 1 or 2, at or above the API's one engine.
+    let departed = replicas[if l == 2 { 1 } else { 2 }].id;
+    let departure = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::Departure(mfdk_replica::depart::Departure {
+            voter: departed,
+            class: Class::Unknown,
+            apply_ns: tai_now() + 600_000 * MS,
+        }),
+    }
+    .encode()
+    .unwrap();
+    runtime
+        .block_on(replicas[l].raft.client_write(departure))
+        .unwrap();
+    let reading = || {
+        let requests = requests.lock().unwrap();
+        requests
+            .iter()
+            .any(|r| r.starts_with("GET /apis/apps/v1/namespaces/ns/statefulsets/tc "))
+    };
+    while !reading() {
+        assert!(Instant::now() < deadline, "the leader never read the API");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let alone = BTreeSet::from([replicas[l].id]);
+    {
+        // Polled once, the change sends its first step; dropped, it never
+        // sends the second.
+        let change = std::pin::pin!(replicas[l].raft.change_membership(alone.clone(), false));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(change.poll(&mut cx).is_pending());
+    }
+    let deadline = Instant::now() + STUCK;
+    while !uniform(&replicas[l], &alone) {
+        assert!(
+            Instant::now() < deadline,
+            "never completed: {:?}",
+            halves(&replicas[l])
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    released.store(true, Ordering::Release);
+    let leaving = || replicas[l].exchange.with(|c, _| c.leaving());
+    while !leaving().contains(&departed) {
+        assert!(Instant::now() < deadline, "the answer was not taken");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// The same, with the leader that began the change lost before its
+// second step: the leader of three changes to the other two, and stops
+// once both hold the joint configuration, which they may not know
+// committed yet. Either then leads under it and completes it, once its
+// own term commits it. When the lost leader completed it first, the set
+// is formed again.
+#[test]
+fn a_joint_configuration_its_leader_left_is_completed_by_the_next() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for _ in 0..5 {
+        let set = Set::new(3, false);
+        let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+        formed(&replicas, &set.ids());
+        let uniform = |r: &Replica, voters: &BTreeSet<NodeId>| {
+            let m = r.raft.metrics().borrow().clone();
+            halves(r) == [voters.clone()] && m.last_applied >= *m.membership_config.log_id()
+        };
+        let l = leader(&replicas);
+        let deadline = Instant::now() + STUCK;
+        while !uniform(&replicas[l], &set.ids()) {
+            assert!(Instant::now() < deadline, "the set never formed uniform");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lost = replicas[l].id;
+        let rest: BTreeSet<NodeId> = set.ids().into_iter().filter(|&id| id != lost).collect();
+        let others = || replicas.iter().filter(|r| r.id != lost);
+        {
+            let change = std::pin::pin!(replicas[l].raft.change_membership(rest.clone(), false));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(change.poll(&mut cx).is_pending());
+        }
+        while !others().all(|r| halves(r) == [set.ids(), rest.clone()]) {
+            assert!(Instant::now() < deadline, "never joint");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        runtime.block_on(replicas[l].raft.shutdown()).unwrap();
+        let deadline = Instant::now() + STUCK;
+        while !others().all(|r| uniform(r, &rest)) {
+            assert!(
+                Instant::now() < deadline,
+                "never completed: {:?}",
+                others().map(halves).collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let by = |r: &Replica| {
+            let m = r.raft.metrics().borrow().clone();
+            m.membership_config.log_id().map(|id| id.leader_id.node_id)
+        };
+        let completed_by = others().map(by).collect::<Vec<_>>();
+        for r in replicas {
+            r.stop();
+        }
+        if completed_by.iter().all(|&by| by != Some(lost)) {
+            return;
+        }
+    }
+    panic!("the lost leader completed its change each time");
+}
+
+// openraft answers an add only once its entry commits or is truncated,
+// and one a leader entered as its quorum went silent may never be: the
+// restart rules, which run at the start of every turn, would stop with
+// the turn waiting on it. Here three of five engines form a set; the
+// leader's ticks stop, so its quorum gate keeps the last acknowledgement
+// and stays open, and the other two voters' logs stop while their
+// contact runs on. Slot 3 then starts, and the leader adds it
+// by an entry nothing commits. Its next report names slot 3, which only
+// the restart rules' turn writes. A run whose leader's gate shut before
+// the add shows nothing and runs again.
+#[test]
+fn the_restart_rules_run_on_while_an_add_cannot_commit() {
+    retried(an_add_cannot_commit);
+}
+
+fn an_add_cannot_commit() -> Result<(), String> {
+    let set = Set::new(5, false);
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &replicas.iter().map(|r| r.id).collect());
+    let l = leader(&replicas);
+    let followers = || replicas.iter().enumerate().filter(|(k, _)| *k != l);
+    for (_, r) in followers() {
+        r.raft.runtime_config().elect(false);
+    }
+    replicas[l].raft.runtime_config().tick(false);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (_, r) in followers() {
+        runtime.block_on(r.raft.shutdown()).unwrap();
+    }
+    let fresh = set.engine(3, [7; 32]).unwrap();
+    let m = || replicas[l].raft.metrics().borrow().clone();
+    let added = || {
+        m().membership_config
+            .membership()
+            .learner_ids()
+            .any(|id| id == fresh.id)
+    };
+    let deadline = Instant::now() + STUCK;
+    while !added() {
+        // The add's own entry shuts the gate, so it is read again after.
+        if !replicas[l].exchange.may_lead() && !added() {
+            let cause = format!("its gate shut before the add:\n{}", states(&replicas));
+            fresh.stop();
+            replicas.into_iter().for_each(Replica::stop);
+            return Err(cause);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "slot 3 was never added:\n{}",
+            states(&replicas)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let named = || {
+        let latest = fresh.exchange.latest();
+        latest
+            .get(&l.to_string())
+            .is_some_and(|r| r.names == Names::This)
+    };
+    // Turns are 100 ms apart, and a bounded one returns within another
+    // 100 ms; an unbounded one never does.
+    let deadline = Instant::now() + STUCK;
+    while !named() {
+        assert!(
+            Instant::now() < deadline,
+            "the leader's rules stopped at the add"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let m = m();
+    assert!(
+        m.last_applied < *m.membership_config.log_id(),
+        "the add committed"
+    );
+    fresh.stop();
+    for r in replicas {
+        r.stop();
+    }
+    Ok(())
+}
+
+// A Hello to a peer that never answers hangs until its own timeout of
+// 5 s, and the turn's TURN cuts it off. Here two un-added peers of
+// five engines take every connection and answer none: each turn ends
+// at the one it reached, and the next dials the other first, well within
+// the 5 s a Hello alone would hold the turn.
+#[test]
+fn a_peer_a_turn_did_not_reach_is_dialled_at_the_next() {
+    let set = Set::new(5, false);
+    let silent: Vec<TcpListener> = (3..5)
+        .map(|k| {
+            let l = TcpListener::bind(set.log(k)).unwrap();
+            l.set_nonblocking(true).unwrap();
+            l
+        })
+        .collect();
+    let replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    // Accepted and held open, unanswered, as the kernel's backlog would.
+    let mut held = Vec::new();
+    let mut dialled = [None; 2];
+    let deadline = Instant::now() + STUCK;
+    loop {
+        for (k, l) in silent.iter().enumerate() {
+            while let Ok((stream, _)) = l.accept() {
+                held.push(stream);
+                dialled[k].get_or_insert_with(Instant::now);
+            }
+        }
+        match dialled {
+            [Some(_), Some(_)] => break,
+            [Some(t), None] | [None, Some(t)] => assert!(
+                t.elapsed() < Duration::from_millis(2500),
+                "the turns never went on to the other peer"
+            ),
+            [None, None] => assert!(Instant::now() < deadline, "no peer dialled"),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for r in replicas {
+        r.stop();
+    }
+}
+
+// A `Restart` nothing commits is entered once: a copy entered after it
+// would commit after it, and the engines take the last one applied as
+// the start they reset at. Here the leader of an unbounded set is an
+// unbuilt joiner with no built peer to join from, and a `Restart` went
+// unheld past its start, so the leader stamps it again; the other
+// voter's log stops first, so the new copy cannot commit, and the leader
+// enters it once. A run whose leader's gate shut before it stamped again
+// shows nothing and runs again; a second copy entered is the failure.
+#[test]
+fn a_restart_stamped_again_while_nothing_commits_is_entered_once() {
+    retried(a_restart_nothing_commits);
+}
+
+fn a_restart_nothing_commits() -> Result<(), String> {
+    let set = Set::of("unbounded", 3, false);
+    let mut replicas: Vec<Replica> = (0..3).map(|k| set.engine(k, [7; 32]).unwrap()).collect();
+    formed(&replicas, &set.ids());
+    // Slot 0 started the set: the one engine built.
+    replicas.remove(0).stop();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let l = leader(&replicas);
+    let f = 1 - l;
+    let deadline = Instant::now() + STUCK;
+    while !replicas[l].exchange.may_lead() {
+        assert!(Instant::now() < deadline, "the leader never led its quorum");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Unheld by 2g + w past its start five seconds from now, when slot 0
+    // is long silent.
+    let due = tai_now() + 5_000 * MS;
+    let restart = Entry {
+        e_ns: 0,
+        floor_ns: 0,
+        body: Body::Restart {
+            timing: TIMING,
+            start_ns: due - 2 * TIMING.g - TIMING.w,
+            formed_ns: 0,
+            cause: mfdk_replica::restart::Cause::MajorityLost,
+        },
+    };
+    let restart = restart.encode().unwrap();
+    runtime
+        .block_on(replicas[l].raft.client_write(restart))
+        .unwrap();
+    let restarts = || {
+        let restart = |e: &LogEntry| match &e.payload {
+            EntryPayload::Normal(bytes) => {
+                matches!(
+                    Entry::decode(bytes).map(|e| e.body),
+                    Ok(Body::Restart { .. })
+                )
+            }
+            _ => false,
+        };
+        log(&replicas[l]).iter().filter(|e| restart(e)).count()
+    };
+    // The follower stops a turn before the restart is due. The leader's
+    // ticks stop first, so its quorum gate keeps the follower's last
+    // acknowledgement until the copy's own entry reports how long ago that
+    // was: within the gate's 300 ms, a turn later the gate is still open.
+    std::thread::sleep(Duration::from_nanos(
+        due.saturating_sub(100 * MS + tai_now()),
+    ));
+    // Counted before the shutdown: a copy stamped while it runs is the
+    // one the case checks, not a reason to run again.
+    let before = restarts();
+    replicas[f].raft.runtime_config().elect(false);
+    replicas[l].raft.runtime_config().tick(false);
+    runtime.block_on(replicas[f].raft.shutdown()).unwrap();
+    if before > 1 {
+        let cause = format!(
+            "restamped before the follower stopped:\n{}",
+            states(&replicas)
+        );
+        replicas.into_iter().for_each(Replica::stop);
+        return Err(cause);
+    }
+    let deadline = Instant::now() + STUCK;
+    while restarts() < 2 {
+        // A copy entered as the gate shut is in the log once it shut.
+        if !replicas[l].exchange.may_lead() && restarts() < 2 {
+            let cause = format!("its gate shut before a restamp:\n{}", states(&replicas));
+            replicas.into_iter().for_each(Replica::stop);
+            return Err(cause);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never stamped again:\n{}",
+            states(&replicas)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(restarts(), 2, "entered again");
+    let m = replicas[l].raft.metrics().borrow().clone();
+    assert!(
+        m.last_applied.map(|a| a.index) < m.last_log_index,
+        "the copy committed"
+    );
+    for r in replicas {
+        r.stop();
+    }
+    Ok(())
 }
 
 // A roll departs the witness of a 2 + W set first. Its own StatefulSet
