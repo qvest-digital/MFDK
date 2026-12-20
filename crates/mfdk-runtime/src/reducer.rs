@@ -289,25 +289,31 @@ where
 
     /// Loads and derives before the clock read that selects the first tick.
     pub(crate) fn prepared(
-        commands: &Commands,
+        (commands, record, recorded): (&Commands, &fault::Record, Option<&Recorded>),
         config: &'a F::Config,
         at: (usize, Domain, Rate, u64),
         math: &'a (dyn IndexMath + Sync),
         ring: (Feeder<F::Params>, Producer<Applied>),
     ) -> Result<Self, Exit> {
+        let mut armed = record
+            .arm()
+            .map_err(|e| Exit::error(format!("fault record: {e}")))?;
         let mut reducer = Reducer::new(commands, config, at, math, ring)?;
-        reducer.prepare();
+        if recorded.is_none() {
+            // No start tick yet. The state is exactly the loaded product.
+            let last = commands.last().map(|id| id.0);
+            let _call = armed.enter(fault::Stage::Derive, reducer.loaded_at, last, &[]);
+            reducer.prepare();
+        }
         Ok(reducer)
     }
 
-    /// [`Reducer::new`] with the params of the loaded state prepared
-    /// ([`Reducer::prepare`]), and then the start tick: `now` is read once
-    /// both are done, and the tick is the first of `schedule` due at least
-    /// `lead` after that time ([`Schedule::first_tick`]), so a state slow
-    /// to construct or derive delays the start rather than leave the first
-    /// tick uncovered. Returns the reducer and that tick.
+    /// Arms the start thread while loading the state and deriving its
+    /// params. With a fault on file, restart decides whether to halt
+    /// before the first step derives. The clock read follows preparation
+    /// so a slow derive delays the start and leaves no tick uncovered.
     pub fn start<M: IndexMath>(
-        commands: &Commands,
+        log: (&Commands, &fault::Record, Option<&Recorded>),
         config: &'a F::Config,
         at: (usize, Domain, Rate, u64),
         math: &'a (dyn IndexMath + Sync),
@@ -315,7 +321,7 @@ where
         (schedule, lead): (&Schedule<M>, u64),
         now: impl Fn() -> u64,
     ) -> Result<(Self, u64), Exit> {
-        let reducer = Self::prepared(commands, config, at, math, ring)?;
+        let reducer = Self::prepared(log, config, at, math, ring)?;
         let first = schedule
             .first_tick(now(), lead)
             .ok_or_else(|| Exit::error("no tick on the timeline"))?;

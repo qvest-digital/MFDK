@@ -239,8 +239,10 @@ fn the_start_derives_before_it_chooses_the_start_tick() {
         at_clock.set(Some(derives() - before));
         t(100)
     };
+    let dir = tempfile::tempdir().unwrap();
+    let (record, _) = mfdk_rt::fault::Record::open(&dir.path().join("fault")).unwrap();
     let (mut r, first) = Reducer::<Counter>::start(
-        &c.lock().unwrap(),
+        (&c.lock().unwrap(), &record, None),
         &CONFIG,
         at,
         &Harness,

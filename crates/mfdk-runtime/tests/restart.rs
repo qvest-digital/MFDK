@@ -27,8 +27,9 @@ use mfdk_rt::fault::{Call, Record, Recorded, Stage, install};
 use mfdk_rt::halt::HaltView;
 use mfdk_rt::params::{PENDING, Take, feed};
 use mfdk_rt::ring::ring;
+use mfdk_rt::schedule::{Profile, Schedule, Timing};
 use mfdk_runtime::catch::Catch;
-use mfdk_runtime::reducer::Reducer;
+use mfdk_runtime::reducer::{Reducer, Reduction};
 use mfdk_time::{Harness, IndexMath, Rate};
 
 const CHILD: &str = "MFDK_RESTART_CHILD";
@@ -103,8 +104,24 @@ fn child() -> bool {
     let (feeder, mut taker) = feed::<u64>();
     let (told, applied) = ring(PENDING);
     let at = (1 << 20, Domain::new("tick"), rate(), 1);
-    let mut r =
-        Reducer::<Counter>::new(&c.lock().unwrap(), &CONFIG, at, &Harness, (feeder, told)).unwrap();
+    let timing = Timing {
+        margin: 0,
+        hold: 0,
+        window: 0,
+        compute: 0,
+        jitter: 0,
+    };
+    let schedule = Schedule::new(Harness, rate(), 1, 1, false, Profile::Singleton, timing).unwrap();
+    let (mut r, first) = Reducer::<Counter>::start(
+        (&c.lock().unwrap(), record, recorded.as_ref()),
+        &CONFIG,
+        at,
+        &Harness,
+        (feeder, told),
+        (&schedule, 0),
+        || t(first + 1),
+    )
+    .unwrap();
     let (faults, _) = ring(4);
     let (skips, _) = ring(64);
     let view = Arc::new(HaltView::default());
@@ -112,6 +129,13 @@ fn child() -> bool {
     let mut armed = catch.arm().unwrap();
     if let Some(fault) = &recorded {
         r.restart(&c, fault, |_| false, Some(&mut armed)).unwrap();
+    }
+    if recorded
+        .as_ref()
+        .and_then(|f| f.call.as_ref())
+        .is_some_and(|call| call.stage == Stage::Derive && call.count == 0)
+    {
+        assert!(c.lock().unwrap().halts(t(first)));
     }
     for k in first..12 {
         r.step(&c, k, t(k), |_| false, Some(&mut armed)).unwrap();
@@ -251,4 +275,29 @@ fn a_restart_halts_at_the_tick_derive_died_at() {
     assert_eq!(died, (Some(libc::SIGABRT), derive.clone()));
     let restarted = restart(name, dir.path(), &before);
     assert_eq!(restarted, (None, derive));
+}
+
+// A new derive can crash on a state an earlier version saved. Build
+// the snapshot without deriving, then start twice on that same state.
+#[test]
+fn a_restart_halts_on_a_crash_deriving_the_loaded_state() {
+    if child() {
+        return;
+    }
+    let name = "a_restart_halts_on_a_crash_deriving_the_loaded_state";
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = timeline();
+    commit(&mut c, 1, &enable());
+    commit(&mut c, 2, &commands(0, 1, &[(Cmd::Park { at: 6 }, t(2))]));
+    let at = (1 << 20, Domain::new("tick"), rate(), 1);
+    let mut reduction = Reduction::<Counter>::new(&CONFIG, at, &Harness);
+    let due = c.take(t(2), |_| false);
+    c.record(reduction.reduce(&due, None)).unwrap();
+    let snapshot = c.encode();
+    let fault = fault_in(Stage::Derive, libc::SIGABRT, (2, 1, &[]));
+    assert_eq!(
+        restart(name, dir.path(), &snapshot),
+        (Some(libc::SIGABRT), fault.clone())
+    );
+    assert_eq!(restart(name, dir.path(), &snapshot), (None, fault));
 }

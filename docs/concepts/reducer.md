@@ -78,10 +78,11 @@ chosen, and holds that state for its life: a state loaded from an empty
 product, at the start or on a reset, is a copy of it, so a reset never
 constructs one on a running lane. A large `Default` state takes its
 memory once more.
-It derives the params of the state it loaded then as well, and the
-first tick takes them unless a command, a reset or a restore changed
-the state since: a slow first `derive` delays the start, not the first
-tick.
+Unless the [fault record](faults.md#the-fault-record) holds a fault,
+the start thread derives the loaded state's params before choosing the
+first tick. That tick takes them unless a command, reset or restore
+changed the state. With a fault on file, the reducer checks for a halt
+before deriving again.
 
 A snapshot install on a running engine, and the restore after a fault
 Void, replace the timeline's state and pending commands. The reducer
