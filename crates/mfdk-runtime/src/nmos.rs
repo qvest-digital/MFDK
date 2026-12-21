@@ -3,10 +3,11 @@
 //! lease. The witness has no NMOS role.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mfdk_nmos::discovery::Discovery;
 use mfdk_nmos::register::{self, Error, Fenced, Held, Http, Registration};
 use mfdk_nmos::{Ids, Instance, Kind, Receiver, Sender};
 use mfdk_obs::log::{events, log};
@@ -25,11 +26,58 @@ const TURN: Duration = Duration::from_secs(1);
 /// The backoff after a failed request, doubling up to [`MAX_BACKOFF`].
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
+
+// DNS changes do not reset the HTTP retry clock.
+struct Schedule {
+    due: Instant,
+    backoff: Duration,
+}
+
+impl Schedule {
+    fn new() -> Self {
+        Self {
+            due: Instant::now(),
+            backoff: MIN_BACKOFF,
+        }
+    }
+
+    fn ready(
+        &self,
+        now: Instant,
+        reg: &mut Registration,
+        old: Option<&[Http]>,
+        endpoints: &[Http],
+    ) -> bool {
+        if let Some(old) = old {
+            reg.refresh(old, endpoints);
+        }
+        !endpoints.is_empty() && now >= self.due
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.due = now + self.backoff;
+        self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
 /// The Node API's port when `MFDK_NMOS_LISTEN` names none.
 pub const PORT: u16 = 8081;
 
 /// The resources the Node API answers with.
 pub type Served = Mutex<Vec<(Kind, Value)>>;
+
+pub(crate) fn listen(addr: &str, served: Arc<Served>) -> Result<std::net::SocketAddr, Exit> {
+    let listener = mfdk_obs::ops::bind(Some(addr))
+        .map_err(|e| Exit::refused(format!("MFDK_NMOS_LISTEN {addr}: {e}")))?;
+    let routes = mfdk_nmos::node::routes(move || {
+        served
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    });
+    mfdk_obs::ops::serve_any_origin(listener, routes)
+        .map_err(|e| Exit::error(format!("the NMOS listener: {e}")))
+}
 
 /// What the instance's documents and registration need from its start.
 pub struct Nmos {
@@ -53,9 +101,9 @@ pub struct Nmos {
     /// were built from: a set's starting timing, a singleton's starting
     /// margin.
     pub base: Timing,
-    /// Set by [`Nmos::delete`]; held over each step of [`Nmos::run`], so
-    /// no step runs after the Node is deleted.
-    deleted: Mutex<bool>,
+    /// Held across each step. A stop takes the last endpoints and
+    /// prevents a later step from registering the Node again.
+    discovery: Mutex<Option<Discovery>>,
 }
 
 impl Nmos {
@@ -100,12 +148,19 @@ impl Nmos {
                 .ok_or_else(|| Exit::refused(format!("MFDK_NMOS_LISTEN {listen:?}")))?,
             None => PORT,
         };
+        let pod_ip = need("MFDK_POD_IP")?;
+        let local = pod_ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+            && var("MFDK_POD_NAME").is_none()
+            && var("KUBERNETES_SERVICE_HOST").is_none();
         Ok(Some(Nmos {
             label: var("MFDK_NMOS_NODE_LABEL")
                 .unwrap_or_else(|| format!("{} {}", ids.instance, ids.namespace)),
             ids,
-            pod_ip: need("MFDK_POD_IP")?,
+            pod_ip,
             port,
+            discovery: Mutex::new(Some(Discovery::new(registries.clone(), !local))),
             registries,
             senders: Vec::new(),
             receivers: Vec::new(),
@@ -121,7 +176,6 @@ impl Nmos {
                 m: 0,
                 cap: 0,
             },
-            deleted: Mutex::new(false),
         }))
     }
 
@@ -199,7 +253,8 @@ impl Nmos {
         stop: &AtomicBool,
     ) {
         let mut reg = Registration::default();
-        let (mut backoff, mut due) = (MIN_BACKOFF, Instant::now());
+        let mut warned = false;
+        let mut schedule = Schedule::new();
         // When this leader last asked the log to name it registrar.
         let mut asked: Option<Instant> = None;
         // This process recorded the set's first registration as begun, in
@@ -210,10 +265,13 @@ impl Nmos {
         let mut alone = (self.base.m, self.started);
         while !stop.load(Ordering::Acquire) {
             thread::sleep(TURN);
-            let deleted = self.deleted.lock().unwrap_or_else(PoisonError::into_inner);
-            if *deleted {
+            let mut guard = self
+                .discovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(discovery) = guard.as_mut() else {
                 return;
-            }
+            };
             // The term first, then whether it leads, then one read of the
             // log for the documents and the registration: a view read in a
             // later term than the one captured fails the fence below.
@@ -232,7 +290,8 @@ impl Nmos {
             // Leadership can change twice between samples.
             if owner != term.zip(stamp) {
                 owner = term.zip(stamp);
-                (reg, asked, fresh, due) = (Registration::default(), None, false, Instant::now());
+                (reg, asked, fresh, schedule) =
+                    (Registration::default(), None, false, Schedule::new());
             }
             let m = margin.load(Ordering::Acquire);
             if m != alone.0 {
@@ -275,22 +334,32 @@ impl Nmos {
                     continue;
                 }
             };
-            if self.registries.is_empty() || Instant::now() < due {
+            let now = Instant::now();
+            let old = discovery.refresh(now);
+            let endpoints = discovery.current();
+            if endpoints.is_empty() && !warned {
+                log(
+                    events::NMOS_UNREGISTERED,
+                    "No compatible registry found. The Node API stays available while discovery retries.",
+                    Value::Null,
+                );
+            }
+            warned = endpoints.is_empty();
+            if !schedule.ready(now, &mut reg, old.as_deref(), endpoints) {
                 continue;
             }
             let held = (recorded.as_ref())
                 .filter(|_| !fresh)
                 .map(|r| r.iter().filter_map(held).collect::<Vec<_>>());
             // Each request only in the reign the step began in.
-            let mut registries: Vec<_> = (self.registries.iter())
+            let mut registries: Vec<_> = endpoints
+                .iter()
                 .map(|h| Fenced {
                     inner: h.clone(),
                     holds,
                 })
                 .collect();
-            let at = self.registries[reg.current() % self.registries.len()]
-                .addr
-                .clone();
+            let at = endpoints[reg.current()].addr.clone();
             match reg.step(&mut registries, &resources, held.as_deref()) {
                 Ok(changed) => {
                     fresh = false;
@@ -313,7 +382,10 @@ impl Nmos {
                             });
                         }
                     }
-                    (backoff, due) = (MIN_BACKOFF, Instant::now() + HEARTBEAT);
+                    schedule = Schedule {
+                        backoff: MIN_BACKOFF,
+                        due: Instant::now() + HEARTBEAT,
+                    };
                 }
                 // Deposed mid-step: the next turn starts over.
                 Err(_) if !holds() => {}
@@ -325,8 +397,7 @@ impl Nmos {
                 ) => {
                     let msg = format!("NMOS registry {at}: {why}");
                     log(events::NMOS_REGISTRY_FAILED, &msg, json!({"registry": at}));
-                    due = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    schedule.failed(Instant::now());
                 }
             }
         }
@@ -335,10 +406,16 @@ impl Nmos {
     /// Removes the Node, and with it every resource of the instance, from
     /// every registry, as any of them may hold it.
     pub fn delete(&self) {
-        let mut deleted = self.deleted.lock().unwrap_or_else(PoisonError::into_inner);
-        *deleted = true;
+        let Some(discovery) = self
+            .discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
         let node = self.ids.id(&["node"]);
-        for registry in &self.registries {
+        for registry in discovery.current() {
             let _ = register::delete(&mut registry.clone(), Kind::Node, &node);
         }
     }
@@ -457,6 +534,53 @@ mod tests {
                 _ => return None,
             };
             (name != unset).then(|| v.to_owned())
+        }
+    }
+
+    #[test]
+    fn dns_churn_cannot_shorten_a_total_outage_backoff() {
+        let urls = Http::parse("http://a:80,http://b:80,http://c:80").unwrap();
+        let mut schedule = Schedule::new();
+        let start = schedule.due;
+        let mut reg = Registration::default();
+        let mut attempts = Vec::new();
+        for t in 0..=35 {
+            let now = start + Duration::from_secs(t);
+            let n = 2 + (t % 2) as usize;
+            if schedule.ready(now, &mut reg, Some(&urls[..5 - n]), &urls[..n]) {
+                attempts.push(t);
+                schedule.failed(now);
+            }
+        }
+        assert_eq!(attempts, [0, 1, 3, 7, 15, 25, 35]);
+    }
+
+    #[test]
+    fn only_explicit_local_addresses_without_cluster_markers_allow_multicast() {
+        for (ip, marker, allowed) in [
+            ("10.0.0.7", "", false),
+            ("invalid", "", false),
+            ("127.0.0.1", "MFDK_POD_NAME", false),
+            ("127.0.0.1", "KUBERNETES_SERVICE_HOST", false),
+            ("127.0.0.1", "", true),
+        ] {
+            let var = |key: &str| match key {
+                "MFDK_POD_IP" => Some(ip.into()),
+                k if k == marker => Some("present".into()),
+                k => env("MFDK_NMOS_REGISTRY")(k),
+            };
+            let n = Nmos::from_env(&json!({"nmos":{"is04":true}}), var, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                n.discovery
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .allows_multicast(),
+                allowed
+            );
         }
     }
 
@@ -750,13 +874,28 @@ mod tests {
             "MFDK_NMOS_REGISTRY" => None,
             n => env("")(n),
         };
-        let n = sending(Nmos::from_env(&on, var, 7).unwrap().unwrap());
+        let mut n = sending(Nmos::from_env(&on, var, 7).unwrap().unwrap());
+        // No DNS answers. The listener must keep serving through retries.
+        n.discovery = Mutex::new(Some(Discovery::from_resolv_conf(b"", true)));
         let (served, stop, margin) = (
-            Served::default(),
+            Arc::new(Served::default()),
             AtomicBool::new(false),
             AtomicU64::new(100),
         );
-        let now = || flow(served.lock().unwrap().clone());
+        let addr = listen("127.0.0.1:0", Arc::clone(&served)).unwrap();
+        let now = || {
+            use std::io::{Read, Write};
+            let mut socket = std::net::TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket.write_all(b"GET /x-nmos/node/v1.3/flows HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            let (header, body) = reply.split_once("\r\n\r\n").unwrap();
+            assert!(header.contains(" 200 "), "{header}");
+            serde_json::from_str::<Value>(body).unwrap()[0].clone()
+        };
         let (started, raised, at) = thread::scope(|s| {
             s.spawn(|| n.run(None, &margin, &served, &stop));
             thread::sleep(TURN + TURN / 2);
