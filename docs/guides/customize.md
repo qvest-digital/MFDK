@@ -126,31 +126,47 @@ local port 18080. `jam` needs the `operator`
 role, which the token carries. Until the set has a leader that stamps
 commands, the API can return 503 `not_applied`. If the connection is
 refused, curl prints `000` and the forward may close. The loop opens a
-new forward for each attempt and keeps the same `Idempotency-Key`.
+new forward for each attempt and limits each request to 10 seconds.
+
+A 202 response includes the scheduled record. The loop prints it and
+resends the same payload with the same `Idempotency-Key` to read the
+original command's updated record. The parentheses keep a failed
+attempt sequence from closing the shell.
 
 ```sh
-token=$(kubectl get secret timecode-tcgen-api -o jsonpath='{.data.token}' | base64 -d)
-for i in $(seq 60); do
-  kubectl port-forward service/timecode 18080:8080 > target/port-forward.log 2>&1 &
-  forward=$!
-  sleep 3
-  code=$(curl -s -o target/jam.json -w '%{http_code}' -H "Authorization: Bearer $token" \
-    -H 'Content-Type: application/json' -H 'Idempotency-Key: jam-90000' \
-    -d '{"args": {"tc_frames": 90000}}' localhost:18080/api/v1/commands/jam) || code=000
-  kill "$forward" 2>/dev/null || true
-  wait "$forward" 2>/dev/null || true
-  case "$code" in
-    000|503) sleep 5 ;;
-    *) break ;;
-  esac
-done
-echo "$code"
-if [ "$code" = 200 ]; then cat target/jam.json; echo; fi
+(
+  token=$(kubectl get secret timecode-tcgen-api -o jsonpath='{.data.token}' | base64 -d)
+  for i in $(seq 60); do
+    kubectl port-forward service/timecode 18080:8080 > target/port-forward.log 2>&1 &
+    forward=$!
+    sleep 3
+    code=$(curl -sS --max-time 10 -o target/jam.json -w '%{http_code}' \
+      -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+      -H 'Idempotency-Key: jam-90000' -d '{"args": {"tc_frames": 90000}}' \
+      localhost:18080/api/v1/commands/jam) || code=000
+    kill "$forward" 2>/dev/null || true
+    wait "$forward" 2>/dev/null || true
+    echo "$code"
+    case "$code" in
+      000|503) ;;
+      202) cat target/jam.json; echo ;;
+      200)
+        cat target/jam.json; echo
+        yq -e '.name == "jam" and .status == "applied"' target/jam.json >/dev/null && exit 0
+        echo "Jam was not applied" >&2
+        exit 1 ;;
+      *) echo "Jam failed with HTTP $code" >&2; exit 1 ;;
+    esac
+    sleep 5
+  done
+  echo "Jam still unconfirmed after 60 attempts (last code $code)" >&2
+  exit 1
+)
 ```
 
-On success the loop prints `200` and the command's record, `"name":"jam"`
-with `"status":"applied"`. [Command HTTP API](../reference/http-api.md) lists the routes and the
-record a command answers with.
+Only a 200 response with `"name":"jam"` and `"status":"applied"` passes
+the check. Any other final response or 60 attempts without confirmation
+exits 1. See [Command HTTP API](../reference/http-api.md).
 
 If the set stays unready, check the restart counts and the previous
 log of a restarted pod (here slot 0):

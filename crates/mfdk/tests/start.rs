@@ -1,4 +1,4 @@
-//! The start checks of a singleton booking: each refuses the start with
+//! The start checks of a singleton instance: each refuses the start with
 //! exit 78 and names its cause, before anything is opened.
 
 use std::collections::BTreeMap;
@@ -39,7 +39,7 @@ pub struct St {
 
 /// A component over `Config` whose `describe` adds `more` to one data
 /// output on a 50/1 domain, and whose `plan` is `plan`, unless given one
-/// that refuses a booking with `refuse` set.
+/// that refuses an instance with `refuse` set.
 macro_rules! component {
     ($name:ident, $more:expr) => {
         component!($name, $more, |config: &Config, _: &InputFlows| {
@@ -105,8 +105,8 @@ component!(WithInput, |d: &mut Describe| {
     d.input(In::<Data>::new("in")).formats(["video/smpte291"]);
 });
 const MICS: InFamily<Audio> = InFamily::new("mics", "^mic-[0-9]$");
-// Caps for the sweep's bookings, which have no members, and none once a
-// member is booked.
+// Caps for the sweep's instances, which have no members, and none once a
+// member is configured.
 component!(
     PlannedByMembers,
     |d: &mut Describe| {
@@ -184,7 +184,7 @@ fn port(direction: &str, name: &str) -> Value {
 
 /// The start was refused with exit 78, for a cause naming `why`.
 // A content-affecting extension the lock pins at the version the binary
-// links starts, and the booking carries its pin; a lock that pins it at
+// links starts, and the instance carries its pin; a lock that pins it at
 // another version, or not at all, or pins one the binary links no
 // version of, is refused before anything runs.
 #[test]
@@ -272,7 +272,7 @@ fn a_descriptor_describe_refuses_is_refused_at_start() {
     refused(pod.check::<Unsnapshotted>(), "mfdk::Snapshot");
 }
 
-// The singleton booking the chart renders passes: the mode keys left out,
+// The singleton instance the chart renders passes: the mode keys left out,
 // every parameter at its value, each output at the flow id io.json gives.
 #[test]
 fn a_singleton_booking_starts() {
@@ -330,7 +330,7 @@ impl Pod {
 }
 
 // A lockstep engine runs as the slot its pod name gives, within the set
-// size the profile allows, its store bound to the booking's config hash.
+// size the profile allows, its store bound to the instance's config hash.
 #[test]
 fn a_lockstep_engine_starts_as_its_slot() {
     let pod = Pod::of::<Lockstep>().engine("n", 3, "2");
@@ -433,7 +433,7 @@ fn the_input_lateness_histogram_is_off_unless_configured() {
     refused(pod.check::<Lockstep>(), "parameters.json: metrics");
 }
 
-// The mode is the one the booking's parameters select: a chart that
+// The mode is the one the instance's parameters select: a chart that
 // passes another never starts.
 #[test]
 fn a_mode_other_than_the_parameters_select_is_refused() {
@@ -465,12 +465,15 @@ fn a_set_size_the_profile_does_not_allow_is_refused() {
     refused(pod.check::<TwoW>(), "MFDK_ENGINES 3: 2 + W runs 2 engines");
 }
 
-// A pod that is not a slot of the set has no member flows the booking
+// A pod that is not a slot of the set has no member flows the instance
 // gives: past the engine count, or of another StatefulSet.
 #[test]
 fn a_slot_outside_the_set_is_refused() {
     let pod = Pod::of::<Lockstep>().engine("n", 3, "3");
-    refused(pod.check::<Lockstep>(), "not a slot of the 3 engines");
+    refused(
+        pod.check::<Lockstep>(),
+        "not a slot of the 3 engines of rel-fixture, so the instance gives it no member flows",
+    );
     let mut pod = Pod::of::<Lockstep>().engine("n", 3, "0");
     pod.env.insert("MFDK_POD_NAME", "other-0".to_owned());
     refused(pod.check::<Lockstep>(), "MFDK_POD_NAME other-0");
@@ -488,9 +491,9 @@ fn an_io_json_of_other_ports_is_refused() {
     refused(pod.check::<Singleton>(), "is not an MXL port");
 }
 
-// An input and the members of an output family are booked at the flow
+// An input and the members of an output family are configured at the flow
 // ids io.json gives them, in the descriptor's order, members byte-wise; a
-// literal input left out or booked twice is refused.
+// literal input left out or configured twice is refused.
 #[test]
 fn inputs_and_family_members_are_booked_once() {
     let booked = |name: &str, entry| Booked {
@@ -534,7 +537,7 @@ fn inputs_and_family_members_are_booked_once() {
     assert!(b.inputs.is_empty());
 }
 
-// The sweep checks only plans of bookings without members. A booking's
+// The sweep checks only plans of instances without members. An instance's
 // own plan that leaves an input declared caps_from_plan without caps is
 // refused, rather than reading the input uncapped.
 #[test]
@@ -546,17 +549,17 @@ fn a_booking_plan_without_planned_caps_is_refused() {
     );
     refused(
         pod.check::<PlannedByMembers>(),
-        "the booking's plan: plan gives this input no caps at `/components/0/inputs/0/caps`",
+        "invalid input capabilities: plan gives this input no caps at `/components/0/inputs/0/caps`",
     );
 }
 
-// plan judges the booking's config, and its refusal names its reason.
+// plan judges the instance's config, and its refusal names its reason.
 #[test]
 fn a_booking_plan_refuses_is_refused() {
     let mut pod = Pod::of::<Singleton>();
     pod.write("parameters.json", json!({"refuse": true}));
     refused(
         pod.check::<Singleton>(),
-        "plan refuses the booking: refused",
+        "plan refuses the configuration: refused",
     );
 }
