@@ -42,7 +42,9 @@ main thread                         other threads
   exit 0, or the lane's exit code
 ```
 
-## Arguments
+## Running a function
+
+### Arguments
 
 `<binary> --mfdk-describe` prints the descriptor the binary links, in
 its canonical bytes, and exits 0. It reads no environment and loads no
@@ -52,7 +54,7 @@ libmxl.
 binary's image and exits 0, or 78 naming the step that failed:
 [Images](../reference/images.md#self-check).
 
-## Start checks
+### Start checks
 
 Each check refuses the start with exit 78 and names its cause:
 
@@ -77,6 +79,54 @@ The runtime reads `parameters.json` and `io.json` from `MFDK_CONFIG`,
 the MXL domain from `MFDK_MXL_DOMAIN` and the lock from `MFDK_LOCK`. The
 defaults are where the chart and the image put them:
 `/etc/mfdk/config`, `/run/mxl` and `/opt/mfdk/share/mfdk/lock.json`.
+
+### Exit codes
+
+| code | cause |
+|---|---|
+| 0 | a signal drained, or the pull loop returned `Ok` |
+| 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica exceeded its [catch-up budget](scheduler.md#a-ticks-instants), a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
+| 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
+| 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
+| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
+| 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
+
+A lane that builds on its followed inputs does not exit 78 when its
+build is refused for the definitions those inputs give: a flow held with
+another definition, a member flow included, a flow whose files do not
+hold what a write reaches, a fill it cannot render, or a frame cap on an
+input that is not video. It logs `output.build_failed` and builds again,
+as [the lane](#the-lane) shows. Any other build failure exits with its
+code.
+
+At the set's first start, slot 0's on an empty store that created the
+bootstrap marker, an input whose flow holds less readable
+history than its reader needs exits 78 `history_short`, naming the
+input, its history, the need and the upstream's earliest commit E_up.
+The need is `M + d + C + catch-up + 50 ms - E_up`: the starting margin,
+the content offset, the declared compute, the catch-up budget and the
+resync budget, less E_up from the flow definition's
+`urn:x-mfdk:earliest-commit-ns` tag, 0 without one. Any other start,
+a replica joining on an empty store or a replaced pod included, and an
+input whose flow, history or margin changes later, does not exit: the
+input is refused from the committed history and flow at the M in
+force, reads its fill alike on every replica, `mfdk_input_state` shows
+it `refused` from the tick the lane takes that, `/status` names the
+input's readable history and the upstream's earliest commit, and
+`MfdkInputRefused` fires after a minute. Every start of a singleton is
+a first start.
+
+The input reads again once its flow's history covers the need: a
+source whose upstream writes further ahead, a smaller margin or
+compute, or an MXL domain configured with a longer history, in ns, as
+`urn:x-mxl:option:history_duration/v1.0` in the `options.json` at the
+domain's root. libmxl fixes a flow's history when the flow is created:
+a flow created before the domain changed keeps its history.
+
+The message of every exit but a clean one is logged as `exit.failed`
+and written to `/dev/termination-log`, which Kubernetes shows as the
+container's last termination reason. The log, the metrics and the ops
+listener are in [Observability](../reference/observability.md).
 
 ## The lane
 
@@ -543,51 +593,3 @@ and stops the lane at `Leave`. Its release then has 10 s instead of
 `T_drain`, ending 1 s before the grace counted from the signal at the
 latest, and a `Leave` a deadline cut short exits 0 with a termination
 message naming the step.
-
-## Exit codes
-
-| code | cause |
-|---|---|
-| 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
-| 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
-| 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
-| 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, or slot 0 at a first start heard a group epoch, held a vote or found the bootstrap marker created, the termination message `rejoin: <cause>` naming the rule, `diverged` or what slot 0 found ([replication](replication.md#restart-empty)) |
-| 78 | a start check refused the instance, an extension refused it or ran past a deadline, the lane cannot be built for it, `rt.strict` met a degraded set-up step, or a replica's store, its config hash or a peer's wire version while joining was refused |
-
-A lane that builds on its followed inputs does not exit 78 when its
-build is refused for the definitions those inputs give: a flow held with
-another definition, a member flow included, a flow whose files do not
-hold what a write reaches, a fill it cannot render, or a frame cap on an
-input that is not video. It logs `output.build_failed` and builds again,
-as [the lane](#the-lane) shows. Any other build failure exits with its
-code.
-
-At the set's first start, slot 0's on an empty store that created the
-bootstrap marker, an input whose flow holds less readable
-history than its reader needs exits 78 `history_short`, naming the
-input, its history, the need and the upstream's earliest commit E_up.
-The need is `M + d + C + catch-up + 50 ms - E_up`: the starting margin,
-the content offset, the declared compute, the catch-up budget and the
-resync budget, less E_up from the flow definition's
-`urn:x-mfdk:earliest-commit-ns` tag, 0 without one. Any other start,
-a replica joining on an empty store or a replaced pod included, and an
-input whose flow, history or margin changes later, does not exit: the
-input is refused from the committed history and flow at the M in
-force, reads its fill alike on every replica, `mfdk_input_state` shows
-it `refused` from the tick the lane takes that, `/status` names the
-input's readable history and the upstream's earliest commit, and
-`MfdkInputRefused` fires after a minute. Every start of a singleton is
-a first start.
-
-The input reads again once its flow's history covers the need: a
-source whose upstream writes further ahead, a smaller margin or
-compute, or an MXL domain configured with a longer history, in ns, as
-`urn:x-mxl:option:history_duration/v1.0` in the `options.json` at the
-domain's root. libmxl fixes a flow's history when the flow is created:
-a flow created before the domain changed keeps its history.
-
-The message of every exit but a clean one is logged as `exit.failed`
-and written to `/dev/termination-log`, which Kubernetes shows as the
-container's last termination reason. The log, the metrics and the ops
-listener are in [Observability](../reference/observability.md).

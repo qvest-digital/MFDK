@@ -10,11 +10,11 @@
 //!                         replicas; 2w: 2
 //! MFDK_POD_NAME           n and 2w: <MFDK_STATEFULSET>-<slot>, the slot
 //!                         below MFDK_ENGINES, whose member flows it writes
-//! parameters.json         the booking's config, decoded to Config, and
+//! parameters.json         the instance's config, decoded to Config, and
 //!                         the MFDK's groups redundancy and timing
-//! io.json                 every literal port booked once, every member of
+//! io.json                 every literal port configured once, every member of
 //!                         a family once, every port declared
-//! plan                    the function takes the booking and its members,
+//! plan                    the function takes the instance and its members,
 //!                         and gives caps to the inputs that take them so
 //! ```
 
@@ -40,7 +40,7 @@ use crate::exit::Exit;
 
 /// The MFDK version a chart passes as `MFDK_CHART_CONTRACT`.
 pub const CONTRACT: &str = env!("CARGO_PKG_VERSION");
-/// Where the chart mounts the booking's `parameters.json` and `io.json`;
+/// Where the chart mounts the instance's `parameters.json` and `io.json`;
 /// `MFDK_CONFIG` names another directory.
 pub const CONFIG_DIR: &str = "/etc/mfdk/config";
 /// Where the chart mounts the MXL domain; `MFDK_MXL_DOMAIN` names another.
@@ -54,26 +54,26 @@ pub const LOCK: &str = "/opt/mfdk/share/mfdk/lock.json";
 pub struct Booking<F: Component> {
     pub descriptor: Value,
     pub config: F::Config,
-    /// The booking's config as JSON, every parameter at its value.
+    /// The instance's config as JSON, every parameter at its value.
     pub values: Value,
-    /// The booking's timing keys, every key at its value, `null` for a
+    /// The instance's timing keys, every key at its value, `null` for a
     /// component that takes none ([`mfdk_describe::timing`]).
     pub timing: Value,
     /// Whether each input exports its commit lateness histogram
     /// ([`mfdk_describe::metrics`]).
     pub input_histogram: bool,
-    /// The booked inputs, in the descriptor's order, a family's members
+    /// The configured inputs, in the descriptor's order, a family's members
     /// ordered byte-wise.
     pub inputs: Vec<Booked>,
-    /// The booked outputs, ordered as the inputs.
+    /// The configured outputs, ordered as the inputs.
     pub outputs: Vec<Booked>,
     /// Each family's member names, ordered byte-wise.
     pub members: Families,
-    /// What `plan` gave the booking: the caps of the inputs declared
+    /// What `plan` gave the instance: the caps of the inputs declared
     /// `caps_from_plan`.
     pub plan: Plan,
     pub domain: PathBuf,
-    /// The replica of a lockstep or 2 + W booking; `None` for a singleton.
+    /// The replica of a lockstep or 2 + W instance; `None` for a singleton.
     pub replica: Option<Replica>,
     /// The instance's config hash, which binds a singleton's journal.
     pub config_hash: [u8; 32],
@@ -81,7 +81,7 @@ pub struct Booking<F: Component> {
     pub pins: BTreeMap<String, ExtensionPin>,
 }
 
-/// A redundant booking's replica: its place in the set and what binds its
+/// A redundant instance's replica: its place in the set and what binds its
 /// store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replica {
@@ -91,7 +91,7 @@ pub struct Replica {
     pub engines: u32,
     /// The StatefulSet ordinal: the member flows it writes.
     pub slot: u32,
-    /// The booking's config hash: its breaking values, mode and family
+    /// The instance's config hash: its breaking values, mode and family
     /// members.
     pub config_hash: [u8; 32],
     /// The compatibility key it computes under, and the versions of it.
@@ -99,7 +99,7 @@ pub struct Replica {
     pub versions: Versions,
 }
 
-/// A booked port: a literal port, or a member of a family.
+/// A configured port: a literal port, or a member of a family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Booked {
     /// The port name: the literal one, or the member's.
@@ -125,7 +125,7 @@ pub fn descriptor_bytes<F: Component>() -> Result<(Value, Vec<u8>), Exit> {
     Ok((d, bytes))
 }
 
-/// Runs the start checks of a booking. `var` reads the environment and
+/// Runs the start checks of an instance. `var` reads the environment and
 /// `read` a file.
 pub fn check<F: Component>(
     var: impl Fn(&str) -> Option<String>,
@@ -185,7 +185,7 @@ pub fn check<F: Component>(
         .map_err(|e| e.to_string())
         .and_then(|b| F::Config::decode(&b).map_err(|e| e.to_string()))
         .map_err(|e| Exit::refused(format!("parameters.json: {e}")))?;
-    // Every parameter the booking leaves out at its default.
+    // Every parameter the instance leaves out at its default.
     let values = config.to_value();
     let (ins, outs) = ports(&json("io.json")?)?;
     let in_ports: Vec<&str> = ins.iter().map(|(p, _)| p.as_str()).collect();
@@ -211,8 +211,9 @@ pub fn check<F: Component>(
         )?),
     };
     let plan = F::plan(&config, &InputFlows::new(families.clone()))
-        .map_err(|r| Exit::refused(format!("plan refuses the booking: {}", r.reason)))?;
-    check_plan::<F>(&plan).map_err(|e| Exit::refused(format!("the booking's plan: {e}")))?;
+        .map_err(|r| Exit::refused(format!("plan refuses the configuration: {}", r.reason)))?;
+    check_plan::<F>(&plan)
+        .map_err(|e| Exit::refused(format!("invalid input capabilities: {e}")))?;
     Ok(Booking {
         descriptor,
         config,
@@ -272,10 +273,10 @@ pub fn locked<F: Component>(
     Ok(pins)
 }
 
-/// The replica of a redundant booking: the engine count `MFDK_ENGINES`
+/// The replica of a redundant instance: the engine count `MFDK_ENGINES`
 /// the profile of `descriptor` allows, two with a `witness`, and the slot
 /// `MFDK_POD_NAME` names, `<MFDK_STATEFULSET>-<slot>`, below it, so the
-/// booking gives the member flows it writes. `hash` is the config hash.
+/// instance gives the member flows it writes. `hash` is the config hash.
 fn replica(
     var: impl Fn(&str) -> Option<String>,
     descriptor: &Value,
@@ -316,7 +317,7 @@ fn replica(
         .ok_or_else(|| {
             Exit::refused(format!(
                 "MFDK_POD_NAME {pod}: not a slot of the {engines} engines of {set}, \
-                 so the booking gives it no member flows"
+                 so the instance gives it no member flows"
             ))
         })?;
     Ok(Replica {
@@ -330,7 +331,7 @@ fn replica(
 }
 
 /// The compatibility key an engine of `descriptor` computes under at the
-/// booking's `values`, and its versions: the core's, the function's
+/// instance's `values`, and its versions: the core's, the function's
 /// compute version and the state's derivation version. The CPU baseline
 /// is the descriptor's raised one for the binary's arch, else the arch's.
 /// `pins` are the lock's extension pins; a content-affecting extension
@@ -368,9 +369,9 @@ pub fn identity(
     Ok((key, versions))
 }
 
-/// The booked ports of one direction, from `declared`, the descriptor's
-/// ports of it, and the `booked` names and flow ids of io.json, which
-/// `members` resolved into families: each literal port booked once, each
+/// The configured ports of one direction, from `declared`, the descriptor's
+/// ports of it, and the port names and flow ids of io.json, which
+/// `members` resolved into families: each literal port configured once, each
 /// member once.
 fn booked(
     direction: &str,
@@ -387,7 +388,7 @@ fn booked(
         match ids[..] {
             [id] => Ok(id.clone()),
             _ => Err(Exit::refused(format!(
-                "io.json books {direction} {name} {} times, not once",
+                "io.json configures {direction} {name} {} times, not once",
                 ids.len()
             ))),
         }
@@ -447,7 +448,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    // An engine computes under the key of its descriptor, its booking's key
+    // An engine computes under the key of its descriptor, its instance's key
     // values and this core, and reports the versions it is built under. A
     // key value moves the key and a roll value keeps it. A content-affecting
     // extension enters the key by its pin, so another version or another

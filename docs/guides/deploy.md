@@ -71,7 +71,7 @@ EOF
 ```
 
 Without the `mfdk.io` entry the process refuses to start: it exits 78
-with `io.json books output timecode 0 times, not once`.
+with `io.json configures output timecode 0 times, not once`.
 
 ## 5. Install it
 

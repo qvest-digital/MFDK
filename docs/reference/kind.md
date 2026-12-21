@@ -8,7 +8,7 @@ cluster.
 flowchart LR
     up["kind create cluster<br/>name from the checkout path"] --> knd["MFDK-KND-001<br/>nodes Ready, evidence"]
     up --> setup["kind load images<br/>apply CRDs<br/>render the chart"]
-    setup --> red["MFDK-RED-009<br/>cold install per mode"]
+    setup --> red["selected installation cases"]
     knd --> down["kind delete cluster"]
     red --> down
     down --> report["report.json, exit code"]
@@ -54,8 +54,9 @@ namespace written, no cluster after teardown`.
 `MFDK-RED-009` also needs the function's image, the witness image and
 the `MxlFlowRedundancySet` CRD. The timecode example's image is the one
 [Build](../guides/build.md#1-build-it) builds. The chart runs the
-witness as `ghcr.io/qvest-digital/mfdk-witness:<chartContract>`, the
-MFDK version ([Pods](chart.md#pods)), and the job takes the CRD from
+witness as `ghcr.io/qvest-digital/mfdk-witness:<chartContract>`, where
+the runner sets `mfdk.chartContract` in the generated values to the
+workspace version in `Cargo.toml`. The job takes the CRD from
 mxl-k8s at the commit it pins as `MXL_K8S_REF`. Over the domain runtime
 of [Install](../guides/install.md#3-build-the-domain-runtime) step 3:
 
@@ -74,11 +75,8 @@ cargo run --locked -p mfdk-kind -- \
   --crd target/mxlflowredundancysets.yaml
 ```
 
-It prints `MFDK-KND-001 Pass`, `MFDK-RED-009 Pass` and the report's
-path, and exits 0. The report's `observed` for `MFDK-RED-009` reads
-`in modes ["1", "n", "2w"]: the handle ready within 300 s, N engines,
-each output's N member flows the runtime's, the witness's timing
-committed`.
+Without `--case`, a successful timecode run prints one `Pass` line for
+each of the seven [cases](#cases), then the report path, and exits 0.
 
 ## Cluster
 
@@ -104,20 +102,20 @@ against the cluster's own kubeconfig, which holds a client key: it is
 written to the temporary directory, not under `--out`, and removed when
 the cluster is.
 
-## Releases and the handle
+## Releases and readiness
 
 The function chart is rendered from the descriptor with `--image` and
 the library chart at `--library`, as [`mfdk-render`](chart.md#rendering-a-chart)
-renders it, not taken from a published bundle. A
-booking's values set only the keys the class schema renders: the mode's
-`redundancy` keys, one booked output id per declared output, and an
+renders it, not taken from a published bundle. The runner sets these
+chart values: the mode's
+`redundancy` keys, one configured output id per declared output, and an
 in-memory `emptyDir` per pod as the MXL domain. An output id is a
 version 4 shaped UUID from a hash of the namespace and the port, so a
-rerun books the same ids.
+rerun uses the same ids.
 
-The handle is the class readiness expression of [chart.md](chart.md#readiness)
-evaluated over every StatefulSet of the release, with the object bound
-as a dynamic value as there. The runner evaluates it itself. The evaluator takes
+The runner evaluates the [readiness expression](chart.md#readiness)
+on each StatefulSet in the release, binding the object as a dynamic
+value. The evaluator takes
 integer and string literals without escapes, field selection, map and
 list indexing, `has()`, `int()`, `string()`, `!`, `&&`, `||`,
 comparisons and `?:`. Any other construct is an error, which reads as
@@ -141,7 +139,7 @@ values.
 | id | checks |
 |---|---|
 | MFDK-KND-001 | every node is Ready within 300 s, the evidence of an empty namespace is written, and kind lists no cluster of the name after teardown |
-| MFDK-RED-009 | a cold install in each mode the profile offers turns its handle ready within 300 s; in a set, one engine StatefulSet runs the mode's N engines (the default replica count at N, two at 2 + W), and each declared output has one MxlFlowRedundancySet listing, slot by slot, the N member flow ids the runtime derives from the booked output id (`mfdk_mxl::member_flow_id`); at 2 + W, one witness StatefulSet runs, and each of its pods' `/status` holds a committed timing with w, g and D |
+| MFDK-RED-009 | a cold install in each mode the profile offers reaches readiness within 300 s; in a set, one engine StatefulSet runs the mode's N engines (the default replica count at N, two at 2 + W), and each declared output has one MxlFlowRedundancySet listing, slot by slot, the N member flow ids the runtime derives from the configured output id (`mfdk_mxl::member_flow_id`); at 2 + W, one witness StatefulSet runs, and each of its pods' `/status` holds a committed timing with w, g and D |
 | MFDK-RED-001 | in each replicated mode the profile offers, an engine pod is deleted: the other engines keep committing, the StatefulSet's replacement turns Ready within 300 s and commits, and the release is ready |
 | MFDK-RED-007 | at 2 + W, the witness pod is deleted: both engines keep committing, the replacement turns Ready within 300 s with a committed timing, and the release is ready |
 | MFDK-CFG-003 | in a running set, at N if offered or else at 2 + W, once every engine commits and is available, an upgrade changes a `breaking` parameter, a rational one to another allowed rate before a flag: the first engine the roll replaces exits 78 within 300 s while every other engine stays on the old revision; 30 s later every other engine still runs the old revision and commits, and the release is ready |
@@ -173,7 +171,7 @@ witness image of the same run. The job loads both, tags the witness
 image with the chart contract version the chart names, and runs every
 case on `examples/timecode`'s descriptor. Before that, `cargo test -p
 mfdk-kind --test readiness -- --ignored`, which needs helm, renders the
-timecode chart in each mode and checks that the handle holds over each
+timecode chart in each mode and checks that the readiness expression holds over each
 rendered StatefulSet exactly when it has its `ready-min` ready pods. The
 job uploads `target/mfdk/kind/` as `kind-<arch>`, after a step that
 fails the job, and skips the upload, if any file there is named like a

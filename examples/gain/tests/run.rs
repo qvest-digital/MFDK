@@ -1,4 +1,4 @@
-//! The gain's binary as pods run it, on a booked input family of three
+//! The gain's binary as pods run it, on a configured input family of three
 //! members: each member on the output channel of its place in byte-wise
 //! order, as a singleton, as lockstep N and as two engines and a witness,
 //! every engine of a set writing the same samples.
@@ -28,7 +28,7 @@ const FLOW: &str = "8e0f3c52-6a1d-4b7e-9c24-5d8a1f3e6b90";
 const PORT: &str = "audio-out";
 const NAME: &str = "gain";
 
-/// The booked members as io.json lists them, not in byte-wise order, with
+/// The configured members as io.json lists them, not in byte-wise order, with
 /// each one's flow and the constant its flow carries.
 const MEMBERS: [(&str, &str, f32); 3] = [
     ("audio-in-02", "2b7d9e41-0c3a-4f6b-8e15-7a9c2d4f6e83", 0.75),
@@ -47,7 +47,7 @@ fn rate() -> Rate {
     Rate::new(48_000, 1).unwrap()
 }
 
-/// io.json booking the members and the output, and parameters.json with
+/// io.json configuring the members and the output, and parameters.json with
 /// three channels, a block of 960 samples and `redundancy`.
 fn book(b: &mut Booking, redundancy: &str) {
     let inputs = MEMBERS.map(|(port, id, _)| {

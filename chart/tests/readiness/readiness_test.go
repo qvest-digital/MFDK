@@ -1,4 +1,4 @@
-// Package readiness evaluates the class readiness expression over a
+// Package readiness evaluates the readiness expression over a
 // StatefulSet bound as dynamic values, where an annotation is a string
 // whatever it holds.
 package readiness

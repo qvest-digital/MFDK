@@ -30,8 +30,13 @@ images/build.sh smoke-timecode target/domain-runtime/opt/mxl --load -t mfdk-exam
 machine's arch, compiling the function in a Rust container.
 `smoke-timecode` is the target holding the timecode example; `--load` and
 `-t` go to `docker buildx build` and put the image into Docker under that
-name. Its output includes the line
-`naming to docker.io/library/mfdk-example-timecode:local`.
+name. Build output varies by driver. Check the tag after the build:
+
+```sh
+docker image ls mfdk-example-timecode:local
+```
+
+The list includes `mfdk-example-timecode` with tag `local`.
 
 ## 2. Check it
 

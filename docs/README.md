@@ -9,7 +9,7 @@ a part works; reference pages list what it holds.
 - [Overview](../README.md): what MFDK is and what works today.
 - [Install](guides/install.md): the source, the `mfdk` command line and
   the domain runtime, and running what needs libmxl.
-- [Examples](../examples/README.md): five functions and the commands that
+- [Examples](../examples/README.md): the functions and the commands that
   build and test them.
 - [Your first function](guides/first-function.md): the function `mfdk
   new` writes, through a change, its tests and its golden rows.
@@ -42,7 +42,7 @@ a part works; reference pages list what it holds.
   the steps and their ids, the results and the report, the exit codes,
   and the merge of the CI cells' reports.
 - [Kind runner](reference/kind.md): the scratch kind cluster of a
-  checkout, the function releases and their handle, the kind cases and
+  checkout, release readiness, the kind cases and
   their report.
 
 ## Run it

@@ -36,7 +36,7 @@ flowchart LR
   an input family's cardinality is `breaking`. Every replica allocates
   by it, so no running set can move it. The rule reads the declaration,
   so it holds for every value.
-- A parameter that changes what `plan` computes is `key` or `breaking`.
+- A parameter that changes what [`Component::plan`](../reference/declarations.md#function) computes is `key` or `breaking`.
   Replicas of one compatibility key run as peers and a roll keeps the
   key, so a `roll` change would leave peers with different input
   capabilities.
@@ -48,7 +48,7 @@ flowchart LR
 family in its values, `InputFlows`, or refuses an instance whose values
 and members cannot run together. It defaults to no capabilities and no
 refusal.
-`Component::accept` judges one committed flow of one input, not a
+`Component::accept` judges one committed flow of one input, not an
 instance, so the sweep does not call it.
 
 ```mermaid

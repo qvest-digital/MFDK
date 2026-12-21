@@ -353,7 +353,7 @@ tar -xzf target/prometheus.tgz -C target --strip-components=1 "$name/promtool"
 ```
 
 `sha256sum` prints `target/prometheus.tgz: OK`, `check rules`
-`SUCCESS: 22 rules found` and `test rules` `SUCCESS`.
+`SUCCESS` with the number of rules found and `test rules` `SUCCESS`.
 
 `alerts/mfdk.rules.yaml` is a Prometheus rule file, which Prometheus
 loads from a path its configuration lists under `rule_files`.

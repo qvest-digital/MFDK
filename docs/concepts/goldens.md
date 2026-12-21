@@ -37,7 +37,9 @@ It writes no row.
   output's whole grain is hashed.
 - Index math is the offline copy of libmxl's two conversions,
   `mfdk_time::Harness`. The module exists only with the `mfdk` feature
-  `harness`, which a test's dev-dependency turns on:
+  `harness`, which a test's dev-dependency turns on.
+  For a scaffolded function, keep the same `git` and `rev` as the main
+  dependency. The path form below is for a local checkout:
 
   ```toml
   [dev-dependencies]
