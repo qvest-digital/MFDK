@@ -112,7 +112,8 @@ pub enum Change<'a> {
     /// The store wrote this entry and holds it.
     Stored(&'a Entry<TypeConfig>),
     /// An entry the store held when observing began above its snapshot's
-    /// last entry: it may still be uncommitted.
+    /// last entry: it may still be uncommitted. One the state machine
+    /// applied before follows as [`Change::Committed`].
     Restored(&'a Entry<TypeConfig>),
     /// The log committed this entry, and the state machine applies it now.
     Committed(&'a Entry<TypeConfig>),
@@ -204,6 +205,10 @@ struct Inner {
     stopped: Option<u8>,
     guard: Option<Guard>,
     observer: Option<Observer>,
+    /// The last entry the state machine applied, and that of the last
+    /// snapshot it installed, since the store was opened.
+    applied: Option<LogId<NodeId>>,
+    installed: Option<LogId<NodeId>>,
     /// Log bytes and entries above the last snapshot's last entry.
     since: (u64, u64),
     /// The log bytes past which the next snapshot is due.
@@ -295,6 +300,8 @@ impl Store {
             stopped: None,
             guard: None,
             observer: None,
+            applied: None,
+            installed: None,
             since: (0, 0),
             every: SNAPSHOT_BYTES,
             holds: 0,
@@ -678,17 +685,30 @@ impl Store {
     /// machine applies it, and each snapshot it saves or installs. A voter
     /// restarted on its store so reports its newest snapshot from the
     /// start, not only after its next one.
+    ///
+    /// The log runs before anything observes it, so the state machine can
+    /// have installed a snapshot or applied entries by then. `f` gets those
+    /// too, the last install as [`Change::Installed`] and each held entry
+    /// applied above the snapshot as [`Change::Committed`] after its
+    /// [`Change::Restored`], under the lock that every commit takes: it
+    /// misses none and gets none twice.
     pub fn observe(&self, f: impl Fn(Change<'_>) + Send + 'static) {
         let mut g = self.lock();
         let applied = g.snapshot.as_ref().and_then(|(m, _)| m.last_log_id);
         if let Some(last) = applied {
             f(Change::Saved(last));
         }
+        if let Some(last) = g.installed {
+            f(Change::Installed(last));
+        }
         for (entry, _) in g.entries.values() {
             if applied.is_some_and(|a| entry.log_id.index <= a.index) {
                 f(Change::Held(entry));
-            } else {
-                f(Change::Restored(entry));
+                continue;
+            }
+            f(Change::Restored(entry));
+            if g.applied.is_some_and(|a| entry.log_id.index <= a.index) {
+                f(Change::Committed(entry));
             }
         }
         g.observer = Some(Box::new(f));
@@ -696,7 +716,9 @@ impl Store {
 
     /// Hands the observer an entry the state machine applies.
     pub(crate) fn committed(&self, entry: &Entry<TypeConfig>) {
-        if let Some(f) = &self.lock().observer {
+        let mut g = self.lock();
+        g.applied = Some(entry.log_id);
+        if let Some(f) = &g.observer {
             f(Change::Committed(entry));
         }
     }
@@ -704,7 +726,9 @@ impl Store {
     /// Hands the observer the last entry of a snapshot the state machine
     /// installed.
     pub(crate) fn installed(&self, last: LogId<NodeId>) {
-        if let Some(f) = &self.lock().observer {
+        let mut g = self.lock();
+        g.installed = Some(last);
+        if let Some(f) = &g.observer {
             f(Change::Installed(last));
         }
     }
@@ -793,6 +817,7 @@ impl Inner {
         self.entries.clear();
         self.snapshot = None;
         self.since = (0, 0);
+        (self.applied, self.installed) = (None, None);
         remove(&self.dir, EPOCH_FILE)?;
         self.epoch = None;
         Ok(())

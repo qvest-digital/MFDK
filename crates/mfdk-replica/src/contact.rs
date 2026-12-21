@@ -237,6 +237,13 @@ impl Order {
         }
     }
 
+    /// Whether `other` is the same order at the same apply point, however
+    /// this voter learned either.
+    fn same(&self, other: &Order) -> bool {
+        (self.at, &self.ids, self.key, self.versions)
+            == (other.at, &other.ids, other.key, other.versions)
+    }
+
     fn named(&self) -> crate::baseline::Named {
         crate::baseline::Named {
             order: self.ids.to_vec(),
@@ -1815,15 +1822,21 @@ impl Contact {
                     {
                         self.shadow = true;
                     }
-                    if self.baselines.is_full() {
-                        self.baselines.remove(0);
-                    }
                     let named = crate::baseline::Named {
                         order,
                         key,
                         versions,
                     };
-                    let _ = self.baselines.push(Order::new(apply_ns, &named, late));
+                    let order = Order::new(apply_ns, &named, late);
+                    // The state this voter restored can hold it already.
+                    if let Some(o) = self.baselines.iter_mut().find(|o| o.same(&order)) {
+                        o.late = late;
+                        return;
+                    }
+                    if self.baselines.is_full() {
+                        self.baselines.remove(0);
+                    }
+                    let _ = self.baselines.push(order);
                 }
             }
         }
@@ -1904,12 +1917,7 @@ impl Contact {
         }
         for (at, named) in &observed.baselines {
             let order = Order::new(*at, named, false);
-            if self.baselines.iter().any(|o| {
-                Order {
-                    late: false,
-                    ..o.clone()
-                } == order
-            }) {
+            if self.baselines.iter().any(|o| o.same(&order)) {
                 continue;
             }
             let mut i = self.baselines.partition_point(|o| o.at <= *at);
