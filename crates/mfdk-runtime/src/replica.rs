@@ -540,6 +540,8 @@ pub(crate) fn exit(e: Error) -> Exit {
 
 /// A running replica's control plane.
 pub struct Replica {
+    /// Takes IS-12 writes to the log, with the command API served.
+    pub is12: Option<api::Is12Submit>,
     pub id: NodeId,
     /// Its slot in the set.
     pub slot: u32,
@@ -695,7 +697,7 @@ impl Replica {
         let component = &s.descriptor["components"][0];
         let max_state = component["state"]["maxBytes"].as_u64().unwrap_or(0);
         let keys = command_keys(component);
-        let known = crate::replica::command_digests(component);
+        let known = crate::replica::command_digests(s.descriptor);
         let store = Store::open(&PathBuf::from(need("MFDK_STORE")?), store_bound(max_state))
             .map_err(exit)?;
         store.bind_config(&s.replica.config_hash).map_err(exit)?;
@@ -861,6 +863,7 @@ impl Replica {
         );
         let intake = api::Intake::new(endpoint.clone(), known.clone().into_iter().collect(), decls);
         let mut api_addr = None;
+        let mut is12 = None;
         if let Some(addr) = var("MFDK_API_LISTEN") {
             let listener = std::net::TcpListener::bind(&addr)
                 .and_then(|l| l.set_nonblocking(true).map(|()| l))
@@ -893,6 +896,7 @@ impl Replica {
             )
             .map(Arc::new)
             .map_err(Exit::refused)?;
+            is12 = Some(served.is12_submit(runtime.handle().clone()));
             served.spawn(&runtime, listener, api);
         } else {
             // Nothing takes them: the records alone are kept.
@@ -980,6 +984,7 @@ impl Replica {
         });
         drop(entered);
         Ok(Replica {
+            is12,
             slot: s.replica.slot,
             id,
             raft,
@@ -2810,12 +2815,22 @@ fn reset(contact: &mut Contact) {
     }
 }
 
-pub(crate) fn command_digests(component: &Value) -> BTreeMap<String, CommandDigest> {
-    component["commands"]
+/// The command digests a build of `descriptor` announces: its commands
+/// and the IS-12 write's with IS-12 on.
+pub(crate) fn command_digests(descriptor: &Value) -> BTreeMap<String, CommandDigest> {
+    let is12 = descriptor["nmos"]["is12"] == true;
+    let is12 = is12.then(|| {
+        (
+            mfdk_replica::entry::IS12.to_owned(),
+            mfdk_replica::entry::is12_digest(),
+        )
+    });
+    descriptor["components"][0]["commands"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(name, c)| Some((name.clone(), digest(c["digest"].as_str()?)?)))
+        .chain(is12)
         .collect()
 }
 

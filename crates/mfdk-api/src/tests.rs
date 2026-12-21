@@ -332,6 +332,8 @@ fn an_audit_record_is_written_once_answered_or_abandoned() {
     let locked = json!({"code": "locked", "status": 423});
     audit("ab:cancel").answered(423, &locked);
     drop(audit("gone"));
+    let object = audit("w").with("object", json!(["root"]));
+    object.answered(405, &json!({"status": "refused"}));
     let written = std::mem::take(&mut *AUDITED.lock().unwrap());
     assert_eq!(
         written[0],
@@ -344,7 +346,11 @@ fn an_audit_record_is_written_once_answered_or_abandoned() {
         (&written[2]["target"], &written[2]["outcome"]),
         (&json!("gone"), &json!("abandoned"))
     );
-    assert_eq!(written.len(), 3);
+    assert_eq!(
+        (&written[3]["object"], &written[3]["outcome"]),
+        (&json!(["root"]), &json!("refused"))
+    );
+    assert_eq!(written.len(), 4);
 }
 
 // A submission or a cancel is audited only once its role and preempt

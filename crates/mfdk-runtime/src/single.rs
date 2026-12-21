@@ -72,6 +72,8 @@ pub struct Start<'a> {
 }
 
 pub struct Single {
+    /// Takes IS-12 writes to the journal, with the command API served.
+    pub is12: Option<api::Is12Submit>,
     pub commands: Live,
     /// The fault record beside the journal, which a fatal signal in a
     /// `reduce` call the reducer thread entered writes before the process
@@ -157,7 +159,7 @@ impl Single {
         let dir =
             PathBuf::from(var("MFDK_STORE").ok_or_else(|| Exit::refused("MFDK_STORE is not set"))?);
         let component = &start.descriptor["components"][0];
-        let known = crate::replica::command_digests(component);
+        let known = crate::replica::command_digests(start.descriptor);
         let decls = api::decls(component);
         let mut commands = Commands::new(known.clone(), start.config_hash, decls.clone());
         commands.follow(start.followed.clone());
@@ -195,6 +197,7 @@ impl Single {
         let me = mfdk_replica::draw();
         let (own, calls) = mpsc::channel(1024);
         let mut single = Single {
+            is12: None,
             commands: Live::new(commands),
             record,
             recorded,
@@ -258,6 +261,7 @@ impl Single {
         )
         .map(Arc::new)
         .map_err(Exit::refused)?;
+        self.is12 = Some(served.is12_submit(runtime.handle().clone()));
         served.spawn(&runtime, listener, api);
         self.runtime = Some(runtime);
         Ok(())
