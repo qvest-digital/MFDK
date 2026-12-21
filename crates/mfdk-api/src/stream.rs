@@ -53,11 +53,11 @@ use mfdk_describe::codec;
 use std::future::Future;
 use std::pin::Pin;
 
-/// The stream protocol's version.
 /// The longest client message: a command request's largest body,
 /// [`MAX_ENVELOPE`], with room for the members a stream `command` adds.
 pub const MAX_MESSAGE: usize = MAX_ENVELOPE + 1024;
 
+/// The stream protocol's version.
 pub const VERSION: u64 = 1;
 
 /// The topics a stream offers; it takes the first two when a `hello`
