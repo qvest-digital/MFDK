@@ -6,7 +6,9 @@ const net = require("node:net");
 const fs = require("node:fs");
 const { chromium } = require("playwright");
 
-let port, connection, refuse = false, hold = false, held, sessions = 0, drops = 0;
+let httpPort, wsPort, connection, refuse = false, hold = false, held;
+let sessions = 0, drops = 0, upgrades = 0, descriptions = 0, pongs = 0;
+const closes = [];
 const server = http.createServer((req, res) => {
     if (req.url === "/" || req.url.startsWith("/auth/login")) {
         res.setHeader("Content-Type", "text/html");
@@ -17,17 +19,19 @@ const server = http.createServer((req, res) => {
         return res.end(fs.readFileSync(__dirname + req.url));
     }
     if (req.url === "/auth/session") sessions++;
-    http.get({ host: "127.0.0.1", port, path: req.url, headers: req.headers }, response => {
+    if (req.url === "/api/v1/describe") descriptions++;
+    http.get({ host: "127.0.0.1", port: httpPort, path: req.url, headers: req.headers }, response => {
         res.writeHead(response.statusCode, response.headers);
         response.pipe(res);
     });
 });
 server.on("upgrade", (req, socket, head) => {
+    upgrades++;
     if (refuse) {
         drops++;
         return socket.destroy();
     }
-    const upstream = net.connect(port, "127.0.0.1");
+    const upstream = net.connect(wsPort, "127.0.0.1");
     connection = socket;
     socket.on("close", () => upstream.destroy());
     upstream.on("close", () => socket.destroy());
@@ -37,17 +41,44 @@ server.on("upgrade", (req, socket, head) => {
         Object.entries(req.headers).map(([k, v]) => k + ": " + v).join("\r\n") + "\r\n\r\n");
     upstream.write(head);
     socket.pipe(upstream);
+    // The test server sends unmasked, unfragmented frames. Separate
+    // them even when a TCP read contains a partial frame or several.
+    let buffer = Buffer.alloc(0), upgraded = false;
     upstream.on("data", bytes => {
-        if (hold) {
-            held = held ? Buffer.concat([held, bytes]) : bytes;
-            return;
+        buffer = Buffer.concat([buffer, bytes]);
+        if (!upgraded) {
+            const end = buffer.indexOf("\r\n\r\n");
+            if (end < 0) return;
+            socket.write(buffer.subarray(0, end + 4));
+            buffer = buffer.subarray(end + 4);
+            upgraded = true;
         }
-        socket.write(bytes);
+        while (buffer.length >= 2) {
+            const opcode = buffer[0] & 15;
+            const size = buffer[1];
+            assert(size < 127);
+            const header = size === 126 ? 4 : 2;
+            if (buffer.length < header) return;
+            const end = header + (size === 126 ? buffer.readUInt16BE(2) : size);
+            if (buffer.length < end) return;
+            const frame = buffer.subarray(0, end);
+            buffer = buffer.subarray(end);
+            if (opcode === 8 && frame.length >= header + 2) closes.push(frame.readUInt16BE(header));
+            if (opcode === 1) {
+                const { type } = JSON.parse(frame.subarray(header));
+                if (type === "pong") pongs++;
+                if (hold && type === "ack") {
+                    held = { socket, frame };
+                    continue;
+                }
+            }
+            socket.write(frame);
+        }
     });
 });
 
 async function test({ ports, cookie }, origin) {
-    port = ports[0];
+    httpPort = wsPort = ports[0];
     const browser = await chromium.launch();
     try {
         const page = await browser.newPage();
@@ -81,22 +112,36 @@ async function test({ ports, cookie }, origin) {
         hold = true;
         await page.click("button");
         const waitAck = async () => {
-            while (!held?.includes('"ack"')) await new Promise(resolve => setTimeout(resolve, 10));
+            const deadline = Date.now() + 2000;
+            const before = pongs;
+            while (!held || before === pongs) {
+                assert(Date.now() < deadline, "missing ack or heartbeat");
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }
+            assert.equal(held.socket, connection);
             assert(await page.isDisabled("button"));
             assert.equal(await page.getAttribute("button", "aria-busy"), "true");
         };
         await waitAck();
         held = null;
         hold = false;
-        port = ports[1];
+        wsPort = ports[1];
         connection.destroy();
         await page.waitForFunction(() => window.answer?.status === "unknown" && events.includes("resume"));
+        // A new stream may initially read the old descriptor.
+        const limit = Date.now() + 3000;
+        while (descriptions < 2) {
+            assert(Date.now() < limit, "missing second descriptor read");
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(await page.evaluate(() => events.includes("sha256:02")), false);
+        httpPort = ports[1];
         await page.waitForFunction(() => events.includes("sha256:02") && events.some(e => e.descriptor === "sha256:02"));
         hold = true;
         await page.click("button");
         await waitAck();
         hold = false;
-        connection.write(held);
+        held.socket.write(held.frame);
         await page.waitForFunction(() => answer.status === "applied");
         assert(await page.isEnabled("button"));
         const refused = await page.evaluate(async () => {
@@ -107,9 +152,12 @@ async function test({ ports, cookie }, origin) {
             }
         });
         assert.equal(refused, "schema");
+        const before = upgrades;
         await page.context().clearCookies();
         connection.destroy();
         await page.waitForURL("**/auth/login?**");
+        assert.equal(upgrades - before, 1);
+        assert.deepEqual(closes, [4003]);
         assert.equal(sessions, 2);
         refuse = true;
         await page.goto(origin);
@@ -118,6 +166,7 @@ async function test({ ports, cookie }, origin) {
             connect();
         });
         await page.waitForURL("**/auth/login?**");
+        assert.equal(upgrades - before, 4);
         assert.equal(drops, 3);
         assert.equal(sessions, 3);
     } finally {

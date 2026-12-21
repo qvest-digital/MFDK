@@ -221,13 +221,20 @@ button.onclick = async () => {
   time since receipt. Network delay and browser scheduling affect
   display time. `pending` carries the current list. `command`, `commands`
   and `status` carry the corresponding stream messages.
-- `sync` names a snapshot or resume. After sync the worker reads
-  `describe`. A changed descriptor digest raises `schemaChanged` even
-  if the view stayed compatible. Changed command UI hints raise
-  `uiChanged`. The API exposes no page bundle digest.
+- `sync` names a snapshot or resume. After sync and every three
+  seconds the worker reads `describe`. A changed descriptor digest
+  raises `schemaChanged` even if the view stayed compatible. Changed
+  command UI hints raise `uiChanged`. These events describe HTTP
+  responses. During a roll another build may answer HTTP, so hints
+  such as rate limits can differ from the stream's until the builds
+  converge. The API exposes no page bundle digest.
 - Optional `standby` searches for a second engine. A healthy standby
-  takes over after disconnect or sustained loss of contact or command
-  availability. The worker checks the session on initial sync, at
+  takes over after disconnect or at least 250 ms of uninterrupted
+  loss of contact or command availability while the standby is healthy.
+  A direct switch needs matching visible cursors and no queued deltas.
+  Otherwise the worker reconnects from the last displayed cursor.
+- The worker detaches a silent socket after 750 ms without a pong and
+  gives a new connection six seconds to sync. It checks the session on initial sync, at
   renewal, on close 4003 or after three abnormal closes without sync.
   A 401 or redirect takes the page to sign-in. Call `client.close()`
   to stop the worker and settle outstanding calls as unknown.

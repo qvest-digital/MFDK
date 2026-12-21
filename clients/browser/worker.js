@@ -59,25 +59,54 @@ function schedule(s) {
     if (s.deadlines.length) s.timer = setTimeout(() => schedule(s), s.deadlines[0].due - now());
 }
 
-function publish(s) {
-    describe(s);
-    emit("status", s.status);
-    emit("view", { view: s.view, cursor: s.visible });
-    emit("pending", [...s.pending.values()]);
-    flush();
+function retire(s) {
+    s.retired = true;
+    clearTimeout(s.timer);
+    clearTimeout(s.refresh);
+    s.socket.close();
 }
 
 function promote() {
     outbox.lost();
     const old = primary;
     unhealthySince = null;
+    retire(old);
+    // Cursors are opaque. A different position could be behind, and
+    // received deltas might not yet be visible on either stream.
+    if (spare.visible !== old.visible || old.deadlines.length || spare.deadlines.length) {
+        retire(spare);
+        spare = null;
+        primary = new Stream();
+        primary.visible = primary.cursor = old.visible;
+        primary.view = old.view;
+        open(primary);
+        return;
+    }
     primary = spare;
     spare = null;
-    old.retired = true;
-    clearTimeout(old.timer);
-    old.socket.close();
-    publish(primary);
+    emit("status", primary.status);
+    emit("pending", [...primary.pending.values()]);
+    refresh(primary);
     seek();
+}
+
+// HTTP and WebSocket requests can reach different builds during a roll.
+async function refresh(s) {
+    const ws = s.socket;
+    clearTimeout(s.refresh);
+    const current = () => s === primary && s.ready && s.socket === ws;
+    try {
+        const response = await request(base + "/describe");
+        if (!response.ok) throw Error("describe failed");
+        const d = await response.json();
+        if (!current()) return;
+        s.description = d;
+        describe(s);
+        flush();
+    } catch {
+        if (current() && !s.description) s.disconnect(1006);
+    }
+    if (current()) s.refresh = setTimeout(() => refresh(s), 3000);
 }
 
 function seek() {
@@ -93,12 +122,13 @@ function open(s) {
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = s.socket = new WebSocket(url);
     s.description = null;
-    const syncTimeout = setTimeout(() => ws.close(), 6000);
-    ws.onopen = () => ws.send(JSON.stringify({
+    let detached = false;
+    const syncTimeout = setTimeout(() => disconnect(1006), 6000);
+    ws.onopen = () => !detached && !s.retired && ws.send(JSON.stringify({
         type: "hello", v: 1, resume: s.cursor, topics: ["view", "status", "pending"]
     }));
     ws.onmessage = ({ data }) => {
-        if (s.retired || ws.readyState !== WebSocket.OPEN) return;
+        if (detached || s.retired || ws.readyState !== WebSocket.OPEN) return;
         const m = JSON.parse(data);
         // Replica ids are u64. Preserve identity beyond Number.MAX_SAFE_INTEGER.
         if (m.type === "welcome") {
@@ -111,12 +141,13 @@ function open(s) {
             return;
         }
         s.receive(m, now());
+        if (m.type === "status") checkPartition();
         if (m.type === "welcome" && s === primary && s.replica === spare?.replica) {
-            spare.socket.close();
+            spare.disconnect(1001);
         }
         if (m.type === "welcome" && s === spare && s.replica === primary.replica) {
             if (++s.misses >= 16) s.retired = true;
-            ws.close();
+            disconnect(1001);
             return;
         }
         if (m.type === "snapshot" || m.type === "resume") {
@@ -137,14 +168,7 @@ function open(s) {
                 }
                 seek();
             }
-            request(base + "/describe").then(async response => {
-                if (!response.ok) throw Error("describe failed");
-                const d = await response.json();
-                if (s.socket !== ws || s.retired || !s.ready) return;
-                s.description = d;
-                describe(s);
-                flush();
-            }).catch(() => ws.close());
+            if (s === primary) refresh(s);
         }
         if (m.type === "delta") schedule(s);
         if (s !== primary) return;
@@ -166,9 +190,16 @@ function open(s) {
         case "pending": emit("pending", [...s.pending.values()]); break;
         }
     };
-    ws.onclose = async ({ code }) => {
+    ws.onclose = ({ code }) => disconnect(code);
+    s.disconnect = disconnect;
+    async function disconnect(code) {
+        if (detached) return;
+        detached = true;
         clearTimeout(syncTimeout);
+        clearTimeout(s.refresh);
+        ws.close();
         if (s.retired) return;
+        unhealthySince = null;
         const delay = s.disconnected(code);
         if (s === primary) {
             outbox.lost();
@@ -179,12 +210,19 @@ function open(s) {
         if (s.retired) return;
         if (s === primary && healthy(spare) && spare.replica !== s.replica) return promote();
         setTimeout(() => open(s), delay);
-    };
+    }
 }
 
 function healthy(s) {
-    return s?.ready && s.status?.commands === "available" && s.status.contact === "ok" &&
+    return s?.ready && s.socket.readyState === WebSocket.OPEN && s.status?.commands === "available" && s.status.contact === "ok" &&
         !s.status.halted && !s.status.leaving && now() - s.pong < 750;
+}
+
+function checkPartition() {
+    if (primary.ready && !healthy(primary) && healthy(spare) && spare.replica !== primary.replica) {
+        unhealthySince ??= now();
+        if (now() - unhealthySince >= 250) promote();
+    } else unhealthySince = null;
 }
 
 onmessage = ({ data }) => {
@@ -195,14 +233,11 @@ onmessage = ({ data }) => {
         open(primary);
         setInterval(() => {
             for (const s of [primary, spare]) {
-                if (!s?.ready || s.socket.readyState !== WebSocket.OPEN) continue;
-                if (now() - s.pong >= 750) s.socket.close();
+                if (!s?.ready) continue;
+                if (s.socket.readyState !== WebSocket.OPEN || now() - s.pong >= 750) s.disconnect(1006);
                 else s.socket.send(JSON.stringify({ type: "ping", t: now() }));
             }
-            if (primary.ready && !healthy(primary) && healthy(spare) && spare.replica !== primary.replica) {
-                unhealthySince ??= now();
-                if (now() - unhealthySince >= 250) promote();
-            } else unhealthySince = null;
+            checkPartition();
         }, 250);
     } else {
         outbox.queue(data, now());
