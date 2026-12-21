@@ -1309,6 +1309,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mfdk-example-tally"
+version = "0.0.0"
+dependencies = [
+ "jsonschema",
+ "libc",
+ "mfdk",
+ "mfdk-mxl",
+ "mfdk-replica",
+ "mfdk-time",
+ "mxl-sys",
+ "openraft",
+ "rcgen",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "mfdk-example-timecode"
 version = "0.0.0"
 dependencies = [

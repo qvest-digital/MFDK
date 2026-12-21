@@ -2,7 +2,7 @@
 
 See [Terms](../README.md#terms) for real time (RT), pull and golden rows.
 
-Six functions, each a crate of the workspace, in the order to read them.
+Seven functions, each a crate of the workspace, in the order to read them.
 Each one's `src/lib.rs` starts with what it does, and its
 `mfdk.descriptor.json` is what it declares. CI builds and tests all of
 them.
@@ -21,6 +21,7 @@ the runtime withholds its result.
 | [v210](v210/) | video: an output whose geometry follows its input's flow, and replicas found computing other pictures by their hashes |
 | [stubdev](stubdev/) | a function on a device behind an extension: the extension hooks, a device fault that makes a tick `Suspect`, and a device absent at start |
 | [probe](probe/) | a function that computes nothing: an input family reading other writers' flows, whose commit windows its input metrics show |
+| [tally](tally/) | map cue IDs to tally IDs by command and write one ordered event envelope per tick, including empty ticks |
 
 The timecode generator also tests the C application binary interface (ABI):
 [tcgen.c](../crates/mfdk-c/tests/c/tcgen.c), whose descriptor equals the
@@ -38,7 +39,7 @@ compiles the selected package and its dependencies. Each example package is
 cargo test --locked -p mfdk-example-gain
 ```
 
-In one build of all six examples, `target/debug` took about 11 GB,
+In one build of six examples, `target/debug` took about 11 GB,
 in addition to the images and demo. Build sizes vary.
 
 Each test binary prints a line starting `test result: ok.` Tests that need
@@ -78,7 +79,7 @@ needs libmxl](../docs/guides/install.md#4-run-what-needs-libmxl).
 
 `mfdk bless --dry-run` computes an example's golden rows on this
 machine's arch and compares them with the committed ones, in the same
-image. timecode, gain and v210 have golden rows:
+image. timecode, gain, v210 and tally have golden rows:
 
 ```sh
 image=$(yq -r '.jobs.golden.container' .github/workflows/ci.yml)

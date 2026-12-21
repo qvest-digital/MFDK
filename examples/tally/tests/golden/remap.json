@@ -1,0 +1,9 @@
+{
+  "range": [0, 12],
+  "inputs": {"cues": "index-stamp@1"},
+  "commands": [
+    {"at": 1, "map_cue": {"cue": 7, "tally": 3}},
+    {"at": 5, "map_cue": {"cue": 7, "tally": 9}},
+    {"at": 8, "map_cue": {"cue": 8, "tally": 0}}
+  ]
+}

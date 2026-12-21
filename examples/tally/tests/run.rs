@@ -1,0 +1,189 @@
+//! A replicated map survives the loss of an engine's local store.
+#[path = "../../timecode/tests/process/mod.rs"]
+mod process;
+
+use mfdk::{Envelope, EnvelopeWriter};
+use mfdk_mxl::domain::Domain;
+use mfdk_mxl::flow::{Essence, FlowDef, Format};
+use mfdk_mxl::member_flow_id;
+use mfdk_time::{IndexMath, Mxl, Rate};
+use mxl_sys::{LIBMXL_PATH, Libmxl};
+use process::{Set, copied, lines, wait_for};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::Stdio;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_mfdk-example-tally")
+}
+const DIR: &str = env!("CARGO_MANIFEST_DIR");
+const FLOW: &str = "8e0f3c52-6a1d-4b7e-9c24-5d8a1f3e6b90";
+const SOURCE: &str = "5c1e8a37-9d2f-4b60-a7c3-1e4f6b8d0a29";
+const PORT: &str = "tally";
+const NAME: &str = "tally";
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn rate() -> Rate {
+    Rate::new(50, 1).unwrap()
+}
+
+fn map_cue(addr: &str) {
+    let deadline = Instant::now() + LIMIT;
+    let body = r#"{"args":{"cue":7,"tally":3}}"#;
+    loop {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        write!(
+            stream,
+            "POST /api/v1/commands/map_cue HTTP/1.1\r\n\
+             host: api\r\nconnection: close\r\nidempotency-key: map7\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        match reply.split_whitespace().nth(1) {
+            Some("200" | "202") => return,
+            Some("409" | "503") if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50))
+            }
+            _ => panic!("{reply}"),
+        }
+    }
+}
+
+// Compare complete grains at a common index after the restart, so stale
+// slots left by the previous writer cannot satisfy the check.
+fn agree(dir: &Path, first: u64, mapped: bool) -> u64 {
+    // SAFETY: the path holds the domain runtime's libmxl.
+    let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+    let domain = Domain::open(&lib, dir).unwrap();
+    let readers = [0, 1, 2].map(|slot| {
+        domain
+            .reader(&member_flow_id(FLOW, slot), Format::Data, rate())
+            .unwrap()
+    });
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let head = readers.iter().map(|r| r.head().unwrap()).min().unwrap();
+        for index in first.max(head.saturating_sub(12))..=head {
+            let Some(grains) = readers
+                .iter()
+                .map(|r| copied(r, index))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            assert!(
+                grains.windows(2).all(|pair| pair[0] == pair[1]),
+                "tick {index}"
+            );
+            let changes = Envelope::read(&grains[0]).unwrap();
+            if mapped && changes.is_empty() {
+                continue;
+            }
+            if mapped {
+                assert_eq!(changes.events().collect::<Vec<_>>(), [&[3, 1], &[3, 0]]);
+            } else {
+                assert!(changes.is_empty());
+            }
+            return index;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no common tally tick from {first}, head {head}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "needs the domain runtime at /opt/mxl"]
+fn a_fresh_engine_replays_the_map_and_writes_the_same_changes() {
+    let mut set = Set::new("remap", 3, false);
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let io = serde_json::json!([
+        {"direction":"Input","port":"cues","type":"MxlFlow","id":SOURCE},
+        {"direction":"Output","port":PORT,"type":"MxlFlow","id":FLOW}
+    ]);
+    for engine in &mut set.engines {
+        engine.write("io.json", &io.to_string());
+        engine.set("MFDK_AUTH_MODE", "off");
+        engine.set("MFDK_API_LISTEN", "127.0.0.1:0");
+    }
+    set.engines[0].set("MFDK_API_LISTEN", &addr);
+    let dir = set.dir.join("mxl");
+    thread::scope(|scope| {
+        let (stop, rx) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = std::sync::mpsc::channel();
+        let path = &dir;
+        scope.spawn(move || {
+            // SAFETY: the path holds the domain runtime's libmxl.
+            let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+            let domain = Domain::open(&lib, path).unwrap();
+            let mut writer = domain
+                .grain_writer(&FlowDef {
+                    id: SOURCE.into(),
+                    label: "cues".into(),
+                    group_hint: "source:cues".into(),
+                    lateness: None,
+                    its_shift: Vec::new(),
+                    rate: rate(),
+                    essence: Essence::Data { max_bytes: 4096 },
+                })
+                .unwrap();
+            let math = Mxl::new(&lib);
+            let mut next = math.index_at(rate(), math.now());
+            ready.send(()).unwrap();
+            while matches!(
+                rx.recv_timeout(Duration::from_millis(2)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let ahead = math.index_at(rate(), math.now()) + 1;
+                for i in next..ahead {
+                    let mut grain = writer.open(i).unwrap();
+                    let mut cues = EnvelopeWriter::start(grain.payload(), 2, 2);
+                    cues.push(&[7, 1]).unwrap();
+                    cues.push(&[7, 0]).unwrap();
+                    grain.commit().unwrap();
+                }
+                next = ahead;
+            }
+        });
+        started.recv_timeout(LIMIT).unwrap();
+        let (mut engines, _) = set.start();
+        let before = agree(&dir, 0, false);
+        map_cue(&addr);
+        agree(&dir, before + 1, true);
+        let (child, said) = &mut engines.0[2];
+        // SAFETY: the path holds the domain runtime's libmxl.
+        let lib = unsafe { Libmxl::new(LIBMXL_PATH) }.unwrap();
+        let domain = Domain::open(&lib, &dir).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(set.dir.join("2")).unwrap();
+        *child = set.engines[2]
+            .command()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        *said = lines(child);
+        wait_for(said, "mfdk: ready");
+        let head = domain
+            .reader(&member_flow_id(FLOW, 2), Format::Data, rate())
+            .unwrap()
+            .head()
+            .unwrap();
+        agree(&dir, head + 1, true);
+        engines.end();
+        drop(stop);
+    });
+}
