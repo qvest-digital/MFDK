@@ -74,6 +74,8 @@ and the chart to a registry on `localhost:5000` and uploads its storage.
 `release-kind` serves that storage on kind's network, points each node's
 containerd at it for `localhost:5000`, and runs `helm install` of the
 pushed chart with its default mode, an MXL volume and a flow per output.
+With `rt.smt=false`, the engine requests three CPUs and leaves one for
+system pods.
 It passes when the release's StatefulSets have rolled out and its pods
 are ready.
 

@@ -1038,8 +1038,9 @@ jobs:
             io=$(jq -c --arg port "$port" --arg id "$(cat /proc/sys/kernel/random/uuid)" \
               '. + [{direction: "Output", port: $port, type: "MxlFlow", id: $id}]' <<< "$io")
           done
+          # Leave one of the runner's four CPUs for system pods.
           helm install demo "$CHART" --version "$VERSION" \
-            --plain-http --namespace demo --create-namespace \
+            --plain-http --namespace demo --create-namespace --set rt.smt=false \
             --set-json 'mxl.volume={"emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}}' \
             --set-json "mfdk.io=$io"
           kubectl -n demo rollout status statefulset -l app.kubernetes.io/instance=demo --timeout 600s
