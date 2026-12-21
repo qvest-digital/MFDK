@@ -1023,6 +1023,17 @@ where
     // The replica's control plane, before the lane: its timing is the
     // schedule's hold and window.
     let no_timing = || Exit::refused(format!("domain {name}: no contact timing"));
+    // The starting values a first read gives, which the bootstrap marker
+    // carries.
+    let starting_values = || {
+        let (m, default_floor) = first_read()?;
+        let timing =
+            replica::floor(&booking.descriptor, m, tau, !continuous).ok_or_else(no_timing)?;
+        Ok(Starting {
+            timing,
+            default_floor,
+        })
+    };
     let replica = match &booking.replica {
         Some(r) => {
             // Until the log gives one, where this start does not
@@ -1038,15 +1049,7 @@ where
                 replica: r,
                 descriptor: &booking.descriptor,
                 timing,
-                first_read: Box::new(|| {
-                    let (m, default_floor) = first_read()?;
-                    let timing =
-                        replica::floor(&booking.descriptor, m, tau, video).ok_or_else(no_timing)?;
-                    Ok(Starting {
-                        timing,
-                        default_floor,
-                    })
-                }),
+                first_read: Box::new(starting_values),
                 ahead_ns: ahead_ns(&booking.timing),
                 followed: followed.clone(),
                 authenticate: auth::authenticator(|n| env::var(n).ok()).map_err(Exit::refused)?,
@@ -1117,10 +1120,14 @@ where
         }
         None => None,
     };
-    // A singleton reads its inputs at every start, as it has no marker.
-    let (m, singleton_default) = match &replica {
-        Some((_, t)) => (t.m, Vec::new()),
-        None => first_read()?,
+    // A singleton's replacement takes its starting values from the
+    // bootstrap marker, as a replica's later start takes them from the log.
+    let (m, singleton_default, singleton_first) = match &replica {
+        Some((_, t)) => (t.m, Vec::new(), false),
+        None => {
+            let (s, first) = replica::singleton_starting(starting_values, |n| env::var(n).ok())?;
+            (s.timing.m, s.default_floor, first)
+        }
     };
     // A class-3 replica copies its state for a peer's core request, a
     // joiner takes the set's state over, and a reset plan swaps the
@@ -1310,8 +1317,8 @@ where
             obs.health.start(0);
             let waits = match (&replica, &single) {
                 (Some((r, _)), _) => r.first_start,
-                (None, Some(s)) => s.first_start,
-                (None, None) => true,
+                (None, Some(s)) => singleton_first && s.first_start,
+                (None, None) => singleton_first,
             };
             let waits = waits.then_some(started);
             let wait = AtomicBool::new(false);

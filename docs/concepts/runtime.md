@@ -135,7 +135,8 @@ flow is absent not at all. Each open of an audio input computes the
 input's floor at its flow's rate off the tick thread, and the lane
 raises M to it, never lowers it, from the tick after the open on,
 logged as the `input.margin` event. The
-outputs' W stays at the M of the start. The singleton does not measure
+outputs' W stays at the M of the first start, which a later start
+takes from the bootstrap marker. The singleton does not measure
 its inputs' arrival or raise M from it, so an input that arrives later
 than M is filled on every tick.
 
@@ -206,12 +207,14 @@ above the frame cap or at another rate, is not read, so it shows as
 heartbeat, as no tick runs yet. It turns ready, so that an install
 completes while the lane waits, once the first start's 120 s have
 passed, and at once on a later start: a replica whose store held
-records at its start, or slot 0 that found the bootstrap marker, and a
-singleton whose journal or snapshot held records at its start. A
-singleton runs its first read of the inputs at every start, journal or
-not, and waits there up to 120 s for an absent input, unready; a later
-start skips only the readiness delay of the held lane after it. A
-replica is ready only in majority contact. From its first ready on, a process
+records at its start, slot 0 that found the bootstrap marker, or a
+singleton with a marker or records in its journal or snapshot.
+A singleton saves its starting margin and absent inputs in the
+marker. A replacement takes both from it. A failed marker read
+ends the start with exit 1. With a missing or empty marker each start
+reads the inputs and can wait up to 120 s even with journal records.
+
+A replica is ready only in majority contact. From its first ready on, a process
 keeps `/readyz` through T_unready ([The witness](witness.md#readiness))
 unhealthy, so it stays ready while the lane builds and starts. A replica
 first turns ready only once the voters it hears directly, itself
@@ -531,7 +534,7 @@ message naming the step.
 | code | cause |
 |---|---|
 | 0 | a signal drained, or the pull loop returned `Ok` |
-| 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop |
+| 1 | unexpected: `process` panicked on a singleton or a pull domain, libmxl did not load, the timeline ended, a replica's `fence` or `leader` thread ended before the stop, the bootstrap marker unread at a singleton's start or at slot 0's on an empty store |
 | 70 | a second writer of a flow within the process; `store_full`, a replica's store refused a write, the store emptied first |
 | 73 | `foreign_writer`: another process committed to an output's flow, found by the tick thread or, after the pull loop returned, by the clock thread |
 | 75 | the MXL domain cannot be opened at start, an extension's device may still appear, or `rejoin`: the restart rules, or a divergence beside a donor, emptied a replica's store to join fresh, the termination message `rejoin: <cause>` naming the rule or `diverged` ([replication](replication.md#restart-empty)) |

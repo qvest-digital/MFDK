@@ -103,6 +103,40 @@ impl Booking {
     pub fn run(&self) -> Output {
         self.command().output().unwrap()
     }
+
+    /// Runs the process as a singleton's pod in a cluster whose API
+    /// server, on `runtime`, answers a read of its bootstrap marker with
+    /// `bootstrap` where given, as [`api`] does.
+    pub fn in_cluster(&mut self, runtime: &tokio::runtime::Runtime, bootstrap: Option<String>) {
+        pki(&self.dir);
+        let sa = self.dir.join("sa");
+        fs::create_dir_all(&sa).unwrap();
+        fs::copy(self.dir.join("ca.pem"), sa.join("ca.crt")).unwrap();
+        fs::write(sa.join("token"), "token").unwrap();
+        let port = api(&self.dir, runtime, String::new(), bootstrap);
+        for (n, v) in [
+            ("KUBERNETES_SERVICE_HOST", "127.0.0.1".to_owned()),
+            ("KUBERNETES_SERVICE_PORT", port.to_string()),
+            ("MFDK_SERVICE_ACCOUNT", sa.display().to_string()),
+            ("MFDK_NAMESPACE", "ns".to_owned()),
+            ("MFDK_STATEFULSET", NAME.to_owned()),
+            ("MFDK_POD_NAME", format!("{NAME}-0")),
+            ("MFDK_REVISION", format!("{NAME}-1")),
+            ("MFDK_MARKER", "marker".to_owned()),
+        ] {
+            self.set(n, &v);
+        }
+    }
+}
+
+/// A bootstrap marker ConfigMap carrying `timing` and no default-floor
+/// input, as the API server answers a read of it.
+pub fn bootstrap(timing: &Timing) -> String {
+    serde_json::json!({"data": {
+        "timing": serde_json::to_string(timing).unwrap(),
+        "defaultFloor": "[]",
+    }})
+    .to_string()
 }
 
 impl Drop for Booking {
@@ -358,7 +392,7 @@ impl Set {
             r#"{{"spec":{{"replicas":{}}},"status":{{"updateRevision":"{update}"}},"metadata":{{}}}}"#,
             self.engines.len()
         );
-        let port = api(&self.dir, runtime, answer);
+        let port = api(&self.dir, runtime, answer, None);
         for b in &mut self.engines {
             b.set("KUBERNETES_SERVICE_HOST", "127.0.0.1");
             b.set("KUBERNETES_SERVICE_PORT", &port.to_string());
@@ -861,10 +895,16 @@ const WITNESS_START: Timing = Timing {
 
 /// An API server on loopback, under the set's CA in `dir`, run on
 /// `runtime`: it answers a GET of the set's StatefulSet in namespace `ns`
-/// with `answer`, the first POST of a ConfigMap there, the bootstrap
-/// marker, with 201 and every later one with 409, and every other request
-/// with 404. Returns its port.
-pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16 {
+/// with `answer`, a GET of the bootstrap marker ConfigMap `marker` with
+/// `bootstrap` where given, the first POST of a ConfigMap there, the
+/// bootstrap marker, with 201 and every later one with 409, and every
+/// other request with 404. Returns its port.
+pub fn api(
+    dir: &Path,
+    runtime: &tokio::runtime::Runtime,
+    answer: String,
+    bootstrap: Option<String>,
+) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsAcceptor;
     use tokio_rustls::rustls::ServerConfig;
@@ -896,7 +936,7 @@ pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16
     runtime.spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (acceptor, answer) = (acceptor.clone(), answer.clone());
-            let claimed = claimed.clone();
+            let (claimed, bootstrap) = (claimed.clone(), bootstrap.clone());
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
@@ -912,11 +952,17 @@ pub fn api(dir: &Path, runtime: &tokio::runtime::Runtime, answer: String) -> u16
                 let path =
                     format!("GET /apis/apps/v1/namespaces/ns/statefulsets/{NAME} HTTP/1.1\r\n");
                 let marker = b"POST /api/v1/namespaces/ns/configmaps HTTP/1.1\r\n";
-                let reply = if request.starts_with(path.as_bytes()) {
+                let read = b"GET /api/v1/namespaces/ns/configmaps/marker HTTP/1.1\r\n";
+                let ok = |body: &str| {
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}",
-                        answer.len()
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
                     )
+                };
+                let reply = if request.starts_with(path.as_bytes()) {
+                    ok(&answer)
+                } else if let Some(b) = bootstrap.filter(|_| request.starts_with(read)) {
+                    ok(&b)
                 } else if !request.starts_with(marker) {
                     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
                 } else if claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {

@@ -258,8 +258,8 @@ for server and client authentication; a leaf a previous render signed
 with the same CA is kept.
 
 The engines' Role grants `get` on their StatefulSet, and the witness's
-at 2w; at n and 2w `get` on the bootstrap marker and `create` on
-ConfigMaps; at 2w `get` and `delete` on the three voters' pods. The
+at 2w; `get` on the bootstrap marker and `create` on ConfigMaps; at 2w
+`get` and `delete` on the three voters' pods. The
 witness's Role grants `get` on its own StatefulSet only.
 
 At n and 2w the engines require one node each by hostname anti-affinity
